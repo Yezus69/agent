@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 15:00): why the agent does not get better from its own pounds is found - its policy cannot tell standing on the post top (Z crouches) from flying above it (Z pounds), and learning raised Z in both; v13 (the trunk learns the difference) is built and tested; O13-curve (frozen learning curve, no LLM) reads about 16:00
+# State (core, 2026-11-05 16:05): the agent gets better from its own play - frozen, no LLM, pounds 6 -> 13 -> 17 from last night's start to today's end (R412, p 0.017); the policy still cannot tell standing on the post top from flying above it (v13 refit reading 16:45); the goal build (one network for every star) is built and tested
 
 ## Where the system stands (the truth, with sources)
 
@@ -20,7 +20,10 @@
   The end network's progress sense rises 1.41 across this run's steps (in sample) but the start's only 0.27 (out of sample).
   Terra calls did not fall: 23.9 per body-h vs 24.0 (O11-6) - the check-rate cap (20 per live minute) binds, so screening 3,533
   tries only shortened the queue. Screening missed 1 step in 571 audited tries; the live rise separates steps from nothing at AUC 0.80.
-- **Running (14:15):** O13-curve - start (20:52) / final (06:52) / O13-train end, same seed 9104, own pay on. Reads about 16:00.
+- **R412 (O13-curve SP, seed 9104, ~52.6 body-h per arm):** pounds on the post start (20:52) 6 / final (06:52) 13 / O13-train end 17
+  (end vs start p 0.017); lives on the post top 55 / 71 / 93 (p 0.0013); within 300 u 11.3 / 12.7 / 13.1 per body-h; release and star
+  1 each for final and end; castle reach flat (21.5 / 23.5 / 20.7). Stays on the top 28 / 35 / 46: landing share 0.14 / 0.29 / 0.24,
+  crouch-first share 0.29 / 0.14 / 0.15 (small numbers). R407's start-over-final verdict reverses under own pay.
 
 ## Why the agent does not get better from its own successes (11-05 afternoon; O13-train telemetry and pads, evaluation only)
 
@@ -38,6 +41,11 @@
 - **v13 (ebefa41f):** --sil-trunk 0.5 lets self-imitation of own verified steps shape the trunk; --inv-trunk 0.25 makes the
   inverse-dynamics loss read the trunk state (which never sees the pads it must name). Both off = the system unchanged (tests, suite
   242 pass). scripts/top_read.py reads post-top stays and the policy's Z wish.
+- **Goal build (e3378eec, --task):** each body's star (the thinker's milestone's star in training) enters the network through an
+  embedding that starts at zero, and a head learns to name the star from the agent's own state - one network can hold every star,
+  and frozen play uses its own estimate (H7). Only a teacher's star is written to the replay. Suite 247 pass; the play loop is not
+  yet traced. Not built: memory beyond the 25.6-s context, practice statistics that transfer across places, a runner that is not
+  wired to SM64 (B4).
 - **Next:** O14-refit (v13 vs control, 40 min each on O13-train's state, read on O11-6's replay: P(Z) AUC airborne vs standing must
   rise by 0.10, no damage to the world model), then O14-frozen (gameplay, no LLM). Then Terra calls by need, not by the clock.
 
