@@ -63,6 +63,9 @@
   484 s (telemetry 0 -> 1; runs/lab/O17-curve2/20261106-023610/start_star_b3.png). Link 5 cancelled (pre-registered).
 - O18-dense (04:22): link 1 rerun from the same start (empty replay, as O16-1) at O15-on's Terra rates, the one variable; about 2
   meter points (73% at 04:20; weekly reset Tue 11-10 07:20). Then O18-curve: dense end vs start vs O16-1's end, frozen, seed 9106.
+  Minutes 5-19: the whole fleet stood on the castle grounds jumping and pounding in place (still 0.83, course share 0.03; O16-1
+  0.4 and 0.5), restarted as lost 20-34 per minute; recovered by minute 23 (still 0.5, course 0.3). Cause not found: Terra's picks
+  were near the post, check reverts are pay-neutral, learner losses match O16-1's.
 
 ## Earlier (R400-R409)
 
