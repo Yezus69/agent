@@ -2156,7 +2156,7 @@ def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_thos
     assert me.body_miles()[9] == 1
 
 
-def test_a_body_listed_with_more_stars_than_its_screen_steadily_shows_drops_the_latest_and_a_misread_star_is_undone(tmp_path):
+def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_follow_the_steady_count(tmp_path):
     from couch.agent.hud import Ledger
     from scripts.one import Thinker
     chomp = "behind chain chomps gate"
@@ -2175,17 +2175,28 @@ def test_a_body_listed_with_more_stars_than_its_screen_steadily_shows_drops_the_
     assert play(0, 200) == [] and me.held_names[3] == [chomp]
     play(200, 320)
     assert me.held_names == {3: [], 5: [chomp]} and set(me.own_miles) == {5}
+    assert json.load(open(tmp_path / "held.json")) == {"3": [], "5": [chomp]}
     s[6] = 1
     play(320, 325)
-    me.held_names[6] = [chomp]
     s[6] = 0
-    assert not any(play(325, 600)) and me.held_names[6] == [chomp] and L.held(6) == 1
-    play(600, 640)
-    assert me.held_names[6] == [] and L.held(6) == 0
-    assert json.load(open(tmp_path / "held.json")) == {"3": [], "5": [chomp], "6": []}
+    play(325, 640)
+    assert ev == [] and L.held(6) == 0
     s[6] = 1
-    play(640, 660)
-    assert [(i, k) for i, _, k, _ in ev] == [(6, "star"), (6, "star")] and L.held(6) == 1 and L.held(5) == 1
+    play(640, 900)
+    assert ev == [] and L.held(6) == 0
+    play(900, 960)
+    assert ev == [(6, 639, "star", 1)] and L.held(6) == 1 and L.held(5) == 1 and L.held(3) == 0
+
+
+def test_a_star_confirmed_after_its_life_ended_marks_that_life_and_no_other(tmp_path):
+    from scripts.one import Lives
+    lv = Lives(tmp_path, 2)
+    lv.end(0, 100, "restart")
+    lv.end(0, 250, "death")
+    lv.end(1, 90, "death")
+    lv.mark_star(0, 120)
+    assert lv.spans[(0, 0)][3] == "restart" and lv.spans[(0, 1)][3] == "star" and lv.spans[(1, 0)][3] == "death"
+    assert lv.spans[(0, 1)][2] - lv.spans[(0, 0)][2] == 1e6 and lv.spans[(0, 1)][4] - lv.spans[(0, 0)][4] == 1e6
 
 
 def test_a_body_without_spots_of_its_own_milestone_is_not_sent_to_another_stars_spots():

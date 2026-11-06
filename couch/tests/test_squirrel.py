@@ -920,10 +920,13 @@ def test_counter_ledger_pays_each_new_coin_once_and_ignores_flicker_and_jumps():
     ev = [e for t, c in enumerate(seq) for e in L.step(t, [c], [0], [True], [False])]
     assert [(k, n) for _, _, k, n in ev] == [("coin", 1), ("coin", 1), ("coin", 1)]
     assert [tick for _, tick, _, _ in ev] == [2, 9, 15]
-    S = Ledger(1)
-    stars = [0] * 6 + [1] * 6 + [3] * 6 + [2] * 6
+    S = Ledger(1, star_sure=3)
+    stars = [0] * 6 + [1] * 8 + [3] * 8 + [2] * 8
     ev = [e for t, s in enumerate(stars) for e in S.step(t, [-1], [s], [False], [False])]
-    assert [(k, n) for _, _, k, n in ev] == [("star", 1), ("star", 1)] and S.held(0) == 2
+    assert [(tick, k, n) for _, tick, k, n in ev] == [(5, "star", 1), (21, "star", 1)] and S.held(0) == 2
+    B = Ledger(1, star_sure=3)
+    held = [B.held(0) for t, s in enumerate([0] * 6 + [1] * 5 + [0] * 10) if not B.step(t, [-1], [s], [False], [False])]
+    assert len(held) == 21 and max(held) == 0 and B.star_ref[0] == 0
 
 
 def test_pain_column_reaches_the_decision_credit_only_when_kept_out(tmp_path):

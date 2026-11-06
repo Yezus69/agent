@@ -290,7 +290,7 @@ class Ledger:
         self.coin_ref = np.full(n, -1, np.int64)
         self.star_ref = np.full(n, -1, np.int64)
         self.star_for = np.zeros(n, np.int64)
-        self.alt, self.alt_for = np.full(n, -1, np.int64), np.zeros(n, np.int64)
+        self.alt, self.alt_for, self.pend = np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
         self.off = np.zeros(n, np.int64)
         self.hist = [deque(maxlen=max(hold, star_hold)) for _ in range(n)]
 
@@ -316,18 +316,20 @@ class Ledger:
                 if self.star_ref[i] < 0:
                     self.star_ref[i] = v
                 elif v == self.star_ref[i] + 1:
-                    out.append((i, list(h)[-self.star_hold][0] - 1, "star", 1))
-                    self.star_ref[i], self.star_for[i] = v, 0
+                    self.star_ref[i], self.star_for[i], self.pend[i] = v, 0, list(h)[-self.star_hold][0] - 1
                 if v == self.star_ref[i]:
                     self.star_for[i], self.alt_for[i] = self.star_for[i] + 1, 0
+                    if self.pend[i] >= 0 and self.star_for[i] >= self.star_sure:
+                        out.append((i, int(self.pend[i]), "star", 1))
+                        self.pend[i] = -1
                 else:
                     self.star_for[i], self.alt_for[i], self.alt[i] = 0, self.alt_for[i] + 1 if v == self.alt[i] else 1, v
                     if v < self.star_ref[i] and self.alt_for[i] >= self.star_sure:
-                        self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
+                        self.star_ref[i], self.star_for[i], self.alt_for[i], self.pend[i] = v, self.alt_for[i], 0, -1
         return out
 
     def held(self, i):
-        return max(0, int(self.star_ref[i]))
+        return max(0, int(self.star_ref[i]) - int(self.pend[i] >= 0))
 
     def steady(self):
         return (self.star_ref >= 0) & (self.star_for >= self.star_sure)

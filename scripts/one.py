@@ -583,6 +583,11 @@ class Lives:
         self.lid[i] += 1
         self.start[i], self.paid[i], self.vpeak[i], self.claim[i], self.new[i], self.fires[i], self.peak[i] = t, 0.0, -1e9, 0.0, 0, 0, -1.0
 
+    def mark_star(self, i, t):
+        for k, s in self.spans.items():
+            if k[0] == i and s[0] <= t < s[1] and s[3] != "star":
+                self.spans[k] = (s[0], s[1], s[2] + 1e6, "star", s[4] + 1e6, s[5])
+
 
 def label(ring, i, row, lo, hi, j):
     if ring is None or not (ring.lo() <= row < ring.t):
@@ -2203,7 +2208,10 @@ def play(a):
                                 thinker.pins_out.append((int(i), int(tick + off - 10), int(chain[-1]), int(po[0]) if po else -1))
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
-                        end(int(i), "star")
+                        if lives.start[i] <= tick:
+                            end(int(i), "star")
+                        else:
+                            lives.mark_star(int(i), int(tick))
                         if thinker is not None:
                             thinker.book(int(counters.star_ref[i]))
             lost, back = pain.step(sensed, first, dark)
