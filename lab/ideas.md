@@ -143,3 +143,12 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   back to a star it holds (re-taking a held star never raises the counter). The life that ends at a star already gets Terra's
   first zoom (priority 1e6), and the game shows the star's name on screen, so the zoom can return the star's name at no extra call;
   until then the milestone's star stands in. Matters once bodies work on more than one star at a time.
+
+- **2026-11-06 08:00, owner - SAM 3 + Terra names.** In training, Terra names what is on screen and SAM 3 turns the names into
+  masks. Masks and names train the agent's own heads, including an outcome sense of which object an action changed (e.g. the
+  post sinking after a pound). Frozen play uses neither Terra nor SAM 3 (H7). Prior art: OWLv2 entity tracks found 0 of 1,215
+  real on-top ticks at confidence >= 0.3 (A45, 10-22); body/object masks + SLAM were built and deleted the same day (A47). Both
+  were run-time inputs or hand rewards, not distilled targets. First test, 0 Codex, offline: SAM 3 on about 200 stored frames
+  around post pounds (does it segment the post, the Chomp and Mario, and does the post's mask shrink?), plus a DINOv3-token probe
+  of a sunk vs a raised post. `scripts/lab.py prior SAM segmentation masks objects`: 0 hits (A45 and A47 are in
+  runs/review_2026-10-25/CATALOGUE.md).
