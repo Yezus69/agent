@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import one as drv
-from couch.agent.one import SIL, STICK, fetch, state
+from couch.agent.one import SIL, STICK, eff_of, fetch, state
 from ladder import POST
 from landings import telemetry
 
@@ -131,7 +131,7 @@ def policy(run, S, nets, dev):
             bt = fetch(ring, np.array([s + off - P for _, s, _ in ch]), np.array([b for b, _, _ in ch]), P + L, dev)
             with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
                 h = state(net, bt, bt["x"].shape[1]).float()
-                z = torch.sigmoid(net.pi(h).float()[..., STICK + 2]).cpu().numpy()
+                z = torch.sigmoid(net.act(h, eff_of(bt["a"][:, :h.shape[1]])).float()[..., STICK + 2]).cpu().numpy()
             h = h.cpu().numpy()
             for j, (b, s, e) in enumerate(ch):
                 for t in range(s, e):

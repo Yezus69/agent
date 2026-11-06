@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, fetch, live, logp, pad32, plan, policy, state, train_loss
+from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, eff_of, fetch, live, logp, pad32, plan, policy, state, train_loss
 from one import load_net, npz_memmap
 
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
@@ -106,7 +106,7 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
-            p1, b1 = policy(net.pi(h[:, P:]).float())
+            p1, b1 = policy(net.act(h[:, P:], eff_of(bt["a"][:, :T1])[:, P:]).float())
             p0, b0 = pp[..., :STICK].clamp(min=1e-6), pp[..., STICK:].clamp(1e-6, 1 - 1e-6)
             k_ = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
             out["kl_played"].append(float(k_[has].mean()))
@@ -160,9 +160,10 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
                 out["death_s"].append((1 - alive.view(N, M + 1)[:, 0]).cpu())
                 out["death_y"].append(torch.stack([bt["dead"][bb, (t0.reshape(-1) + j)] for j in range(1, CHUNK * 10 + 1)], 1).any(1).cpu())
         hs = h[bi, t0].reshape(N, -1)
+        es = eff_of(bt["a"][:, :h.shape[1]])[bi, t0].reshape(N, -1)
         with torch.autocast("cuda", torch.bfloat16):
-            _, tgt, _ = plan(net, th, hs, n=32, k=10)
-        pnow, _ = policy(net.pi(hs).float())
+            _, tgt, _ = plan(net, th, hs, n=32, k=10, eff=es)
+        pnow, _ = policy(net.act(hs, es).float())
         out["plan_agree"].append(float((tgt[:, :STICK].argmax(-1) == pnow.argmax(-1)).float().mean()))
     vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"])])
     r = {"value_corr": round(float(torch.corrcoef(vg)[0, 1]), 4) if vg.shape[1] > 10 else None,
@@ -190,7 +191,7 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
 def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
     rng = np.random.default_rng(seed)
     lo, hi = ring.lo() + 400, ring.t - 2
-    paid = np.argwhere((ring.r - ring.cnt + ring.pain) > 0.05)
+    paid = np.argwhere((ring.r - ring.cnt) > 0.05)
     groups = {}
     for k in ahead:
         sel = []
@@ -225,7 +226,7 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
             for net in (start, end):
                 with torch.autocast("cuda", torch.bfloat16):
                     h = state(net, bt, 301)
-                lps.append(logp(net.pi(h[:, -1]).float(), act))
+                lps.append(logp(net.act(h[:, -1], eff_of(bt["a"][:, :301])[:, -1]).float(), act))
             dl.append((lps[1] - lps[0]).cpu())
         d = torch.cat(dl)
         res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4)}

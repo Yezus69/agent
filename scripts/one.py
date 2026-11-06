@@ -5,6 +5,7 @@ import math
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -84,7 +85,7 @@ class Frozen:
         self.pl = np.load(pl).astype(np.int16) if pl and pl != "-" else np.asarray(z["pl"]) if "pl" in z.files else np.full((self.c, self.n), -1, np.int16)
         mode = np.asarray(z["mode"]) if "mode" in z.files else None
         self.kw = np.where(mode == 3, 0.0, 1.0).astype(np.float16) if mode is not None and "kw" not in z.files else np.asarray(z["kw"]) if "kw" in z.files else np.ones((self.c, self.n), np.float16)
-        self.pr = np.zeros((self.c, self.n, NA), np.float16)
+        self.vp = np.full((self.c, self.n), np.nan, np.float16)
         self.hot = np.asarray(z["hot"]) if "hot" in z.files else np.zeros((self.c, self.n), bool)
         order = (self.t + np.arange(self.c)) % self.c if self.t >= self.c else np.arange(self.t)
         if not live:
@@ -126,7 +127,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
-            "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
+            "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
             "mem": getattr(a, "mem", 0.0)}
 
@@ -1542,11 +1543,12 @@ def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, h
     return arrive, near
 
 
-def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
+def learner(cfg, arrays, rarrays=None, varrays=None):
     from couch.agent.one import Ring, front_rows, front_windows, res_windows, step_rows, step_windows
     a = argparse.Namespace(**cfg)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(8)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     dev = torch.device(a.learn_device)
     torch.cuda.set_device(dev)
     run = Path(a.run)
@@ -1596,13 +1598,6 @@ def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
                 bt = {k: torch.cat([bt[k], b2[k]]) for k in bt}
         with torch.autocast("cuda", torch.bfloat16):
             loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm)
-            if dbuf is not None and int(dbuf[2][0]) >= 256:
-                nd = int(min(int(dbuf[2][0]), dbuf[0].shape[0]))
-                j = torch.as_tensor(rng.integers(0, nd, a.dream_bs))
-                zb, tb = dbuf[0][j].to(dev).float(), dbuf[1][j].to(dev).float()
-                l_dream = kl_probs(tb, net.pi(zb).float()).mean()
-                loss = loss + a.dream_w * l_dream
-                st["dream"] = float(l_dream)
         gn = finite_step(net, opt, loss)
         if gn is None:
             skips += 1
@@ -1622,79 +1617,13 @@ def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
         if now - t_log >= a.log_every:
             jsonl(run / "learn.jsonl", {"minutes": round((now - t0) / 60, 2), "updates": updates, "updates_per_s": round(cnt / (now - t_log), 2), "judged_rows": int(ring.meta[1]),
                                         "reserve_lives": int(res.meta[2]) if res is not None else 0, "vault_lives": int(vault.meta[2]) if vault is not None else 0,
-                                        "dreams": int(dbuf[2][0]) if dbuf is not None else 0} | {k: round(v / cnt, 5) for k, v in acc.items()})
+                                        } | {k: round(v / cnt, 5) for k, v in acc.items()})
             acc, cnt, t_log = {}, 0, now
         if a.keep_min and now - t_keep >= a.keep_min * 60:
             save(run / f"ckpt_u{updates}.pt", full=True)
             t_keep = now
     save(run / "net.pt", full=True)
     save(run / f"ckpt_u{updates}.pt")
-
-
-def dreamer(cfg, arrays, varrays=None, dbuf=None):
-    from couch.agent.one import Ring, dream, res_windows
-    a = argparse.Namespace(**cfg)
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-    torch.set_num_threads(4)
-    dev = torch.device(a.dream_device)
-    torch.cuda.set_device(dev)
-    run = Path(a.run)
-    ring = Ring(a.cap, a.envs, arrays)
-    vault = Ring(a.vault, 1, varrays) if varrays is not None else None
-    dz, dtg, dmeta = dbuf
-    th = TwoHot().to(dev)
-    rng = np.random.default_rng([a.seed, 29])
-    gen = torch.Generator(device=dev).manual_seed(a.seed + 29)
-    parent = torch.multiprocessing.parent_process()
-    net, mt, m, T = None, 0, None, a.P + a.T
-    acc, t_log, t0 = {"batches": 0, "rows": 0, "dreams": 0, "from_vault": 0, "unc": 0.0, "still": 0.0}, time.time(), time.time()
-    while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
-        pub = run / "pub.pt"
-        if pub.exists() and pub.stat().st_mtime_ns != mt:
-            try:
-                s = torch.load(pub, map_location=dev, weights_only=False)
-                mt = pub.stat().st_mtime_ns
-                if net is None:
-                    net = Net(s["cfg"]["size"], ctx=s["cfg"]["ctx"]).to(dev).eval()
-                net.load_state_dict(s["net"])
-            except Exception:
-                time.sleep(1.0)
-                continue
-        if net is None:
-            time.sleep(2.0)
-            continue
-        use_v = vault is not None and vault.meta[2] >= 1 and rng.random() < a.dream_vault
-        src = vault if use_v else ring
-        sb = res_windows(vault, rng, a.dream_windows, T) if use_v else windows(ring, rng, a.dream_windows, T)
-        if sb is None:
-            time.sleep(1.0)
-            continue
-        bt = fetch(src, *sb, T, dev, rng=rng)
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            out = dream(net, th, bt, a.P, picks=a.dream_picks, n=a.cands, k=a.horizon, kappa=a.kappa, m=m, pw=a.pw, depth=a.dream_depth, gen=gen, rng=rng, death=a.plan_death_cost)
-        if out is None:
-            continue
-        bs, ts, tgt, z, zt, st = out
-        m = st["m"] if m is None else 0.99 * m + 0.01 * st["m"]
-        rows = (sb[0][bs] + ts) % src.c
-        src.pr[rows, sb[1][bs]] = tgt.float().cpu().numpy().astype(np.float16)
-        k, i0 = len(z), int(dmeta[0])
-        slots = (i0 + torch.arange(k)) % dz.shape[0]
-        dz[slots] = z.to(torch.float16).cpu()
-        dtg[slots] = zt.to(torch.float16).cpu()
-        dmeta[0] = i0 + k
-        acc["batches"] += 1
-        acc["rows"] += len(rows)
-        acc["dreams"] += k
-        acc["from_vault"] += int(use_v)
-        acc["unc"] += st["unc"]
-        acc["still"] += st["still"]
-        if time.time() - t_log >= a.log_every:
-            nb = max(acc["batches"], 1)
-            jsonl(run / "dream.jsonl", {"minutes": round((time.time() - t0) / 60, 2), "reanalysed_rows": acc["rows"], "imagined": acc["dreams"], "batches": acc["batches"],
-                                        "from_vault": acc["from_vault"], "unc": round(acc["unc"] / nb, 5), "still_pick": round(acc["still"] / nb, 4), "m": None if m is None else round(m, 5)})
-            acc = {k: 0 if isinstance(v, int) else 0.0 for k, v in acc.items()}
-            t_log = time.time()
 
 
 @torch.no_grad()
@@ -1772,13 +1701,14 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EDGE, MOVE, NA as NA_, OWN, STILLBIT, TEMPO, WANDER, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, STILLBIT, TEMPO, WANDER, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
     for name in ("STOP", "STOP_LEARN"):
         (run / name).unlink(missing_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     n, dev = a.envs, torch.device(a.device)
     learn = not a.frozen
     rng = np.random.default_rng(a.seed)
@@ -1812,22 +1742,15 @@ def play(a):
             fb = float(np.percentile(bars, 50)) - 5.0
             print(json.dumps({"frontier_deaths": {name: frontier_deaths(r_, fb, a.death_cost, a.front_death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault"))
                                                   if r_ is not None}, "bar": round(fb, 1)}), flush=True)
-    procs, dbuf = [], None
+    procs = []
     if learn:
         arrays = ring.share()
         rarrays = reserve.share() if reserve is not None else None
         varrays = vault.share() if vault is not None else None
-        if a.dream_device:
-            dbuf = (torch.zeros(a.dream_cap, net.d, dtype=torch.float16).share_memory_(), torch.zeros(a.dream_cap, NA_, dtype=torch.float16).share_memory_(),
-                    torch.zeros(2, dtype=torch.int64).share_memory_())
         ctx = torch.multiprocessing.get_context("spawn")
-        p = ctx.Process(target=learner, args=(vars(a), arrays, rarrays, varrays, dbuf), daemon=True)
+        p = ctx.Process(target=learner, args=(vars(a), arrays, rarrays, varrays), daemon=True)
         p.start()
         procs.append(p)
-        if dbuf is not None:
-            q = ctx.Process(target=dreamer, args=(vars(a), arrays, varrays, dbuf), daemon=True)
-            q.start()
-            procs.append(q)
     json.dump(vars(a) | {"init_updates": s0.get("updates")}, open(run / "config.json", "w"), indent=1)
     if a.rt:
         from couch.adapter.sm64_rt import RtFleet
@@ -1895,6 +1818,7 @@ def play(a):
     t, off = 0, ring.t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
+    hist, lid_seen = np.zeros((n, EFF, NB), np.float32), lives.lid.copy()
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
     m_pub = llm0 = 0
@@ -1975,6 +1899,8 @@ def play(a):
             sensed = health.read(tok).cpu().numpy()
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
             row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, prev_kind, lives.lid.astype(np.int32), sc)
+            hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + NB] > 0).astype(np.float32)], 1)
+            ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             blind, stuck = unstick(blind, lives_seen, first, a.stuck)
             acc["stuck"] += int(stuck.sum())
             for e in events:
@@ -2025,8 +1951,11 @@ def play(a):
                 if mem_on:
                     ring.mem[row % ring.c] = mem_now.cpu().numpy()
                     h, mem_now = mem_tick(net, h, mem_now)
-                lg = net.pi(h).float()
-                vt = net.values(h, th).min(-1).values.float()
+                lg = net.act(h, ef).float()
+                vv = net.values(h, th).float()
+                vt = vv.min(-1).values
+                if learn:
+                    ring.vp[row % ring.c] = vv.mean(-1).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
                 phi = net.prog(h).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
@@ -2052,13 +1981,15 @@ def play(a):
                 li = np.flatnonzero(lit_now)
                 got = front.see(e_now[li], tok_np[li], phi_np[li], stars_now[li], t, layer=lay_now[li], place=place_now[li])
                 np.add.at(lives.new, li[front.born[got] == t], 1)
-            phis = np.where(np.asarray(first, bool), phi_np, 0.9 * phis + 0.1 * phi_np)
+            born = np.asarray(first, bool) | (lives.lid != lid_seen)
+            lid_seen = lives.lid.copy()
+            phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
             aheads = thinker.aheads() if thinker is not None else np.zeros(n, bool)
-            astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.ref, lit_now, np.asarray(first, bool), a.lost_q, 10 * a.lost_s)
+            astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.ref, lit_now, born, a.lost_q, 10 * a.lost_s)
             astray &= ~aheads
             if hasattr(env, "hold"):
                 env.hold(aheads)
@@ -2236,7 +2167,7 @@ def play(a):
                     by_goal = how == "back"
                     dvec = torch.full((len(ids),), float(a.plan_death_cost), device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
-                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
+                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun, eff=ef[idx],
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
                                                still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec,
@@ -2497,7 +2428,6 @@ def play_args(argv):
     ap.add_argument("--device", default="cuda:2")
     ap.add_argument("--gpus", default="2")
     ap.add_argument("--learn-device", default="cuda:1")
-    ap.add_argument("--dream-device", default="cuda:0", help="the process that re-analyses stored decisions and rehearses attempts in imagination; empty for none")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--stick", type=float, default=0.75, help="policy bodies repeat their previous pad with this probability")
     ap.add_argument("--plan", default="all", choices=("all", "off"), help="every body plans, or none (the policy alone, for frozen reads)")
@@ -2544,18 +2474,10 @@ def play_args(argv):
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--awr", type=float, default=1.0)
     ap.add_argument("--kl", type=float, default=0.5)
-    ap.add_argument("--kr", type=float, default=0.5, help="weight of the re-analysed planner targets")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
-    ap.add_argument("--dream-cap", type=int, default=65536)
-    ap.add_argument("--dream-bs", type=int, default=256)
-    ap.add_argument("--dream-w", type=float, default=0.5)
-    ap.add_argument("--dream-windows", type=int, default=8)
-    ap.add_argument("--dream-picks", type=int, default=16)
-    ap.add_argument("--dream-depth", type=int, default=3)
-    ap.add_argument("--dream-vault", type=float, default=0.5, help="share of dream batches drawn from the success store once it holds a life")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--front-death-cost", type=float, default=0.2, help="cost of a death within 10 s of being near Terra's spot for the frontier milestone: going for a new star dies more")

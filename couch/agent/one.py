@@ -30,7 +30,9 @@ NPLACE = 128
 NMEM = 256
 HAZ = 60
 SIL = 30
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.")
+EFF = 8
+LAM = 0.98
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.")
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -41,6 +43,11 @@ def tok(x):
 def pad32(p):
     p = torch.as_tensor(p)
     return torch.cat([F.one_hot(p[..., 0].long(), STICK).float(), (p[..., 1:1 + NB] > 0).float()], -1)
+
+
+def eff_of(a):
+    b = F.pad((a[..., 1:1 + NB] > 0).float(), (0, 0, EFF - 1, 0))
+    return b.unfold(-2, EFF, 1).transpose(-1, -2).flatten(-2)
 
 
 def policy(logits):
@@ -114,9 +121,19 @@ def centred(A, m, sig=0.5, beta=1.0, wmax=20.0):
     on = m > 0
     sd = torch.as_tensor(sig, device=A.device)
     if int(on.sum()) > 1:
-        A, sd = A - A[on].median(), A[on].std().clamp(min=sig)
+        med = A[on].median()
+        A, sd = A - med, (1.4826 * (A[on] - med).abs().median()).clamp(min=sig)
     w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax)
     return w, (w - 1.0) * m
+
+
+def lam_returns(r, v, gamma=GAMMA, lam=LAM):
+    G = torch.empty_like(r)
+    T = r.shape[1]
+    G[:, -1] = r[:, -1] + gamma * v[:, -1]
+    for t in range(T - 2, -1, -1):
+        G[:, t] = r[:, t] + gamma * ((1 - lam) * v[:, t + 1] + lam * G[:, t + 1])
+    return G
 
 
 class Block(nn.Module):
@@ -187,6 +204,9 @@ class Net(nn.Module):
         self.dyn, self.dyn2, self.dec = Dyn(d, c["dyn"]), Dyn(d, c["dyn"]), Dec(d)
         mlp = lambda o, w=512: nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, o))
         self.pi, self.v, self.rew, self.dead, self.pain, self.prog, self.sense = mlp(NA), mlp(2 * BINS), mlp(BINS), mlp(1), mlp(1), mlp(1), mlp(NSC)
+        self.eff = nn.Linear(EFF * NB, 512)
+        nn.init.zeros_(self.eff.weight)
+        nn.init.zeros_(self.eff.bias)
         self.adv, self.ev, self.place = mlp(NMOVE), mlp(1), mlp(NPLACE)
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
@@ -226,6 +246,12 @@ class Net(nn.Module):
 
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
+
+    def act(self, h, e):
+        x = self.pi[0](h)
+        if e is not None:
+            x = x + self.eff(e.to(x.dtype))
+        return self.pi[2](self.pi[1](x))
 
 
 def fit_state(net, sd):
@@ -281,14 +307,14 @@ def improved(lg, first, r, e):
     p, b = policy(lg)
     oh = pad32(first)
     gm = (r * e).sum(1, keepdim=True) / r.sum(1, keepdim=True)
-    mean = lambda on: torch.where(on.sum(1) > 0, ((r * e)[..., None] * on).sum(1) / (r[..., None] * on).sum(1).clamp(min=1e-30), gm)
+    mean = lambda on: torch.where((r[..., None] * on).sum(1) > 0, ((r * e)[..., None] * on).sum(1) / (r[..., None] * on).sum(1).clamp(min=1e-30), gm)
     ts = p * mean(oh[..., :STICK])
     g1, g0 = mean(oh[..., STICK:]), mean(1 - oh[..., STICK:])
     return torch.cat([ts / ts.sum(-1, keepdim=True), b * g1 / (b * g1 + (1 - b) * g0)], -1)
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -299,12 +325,14 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     calm = idx >= n - int(round(still * n))
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
     p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
-    lg0 = net.pi(h).float()
+    lg0 = net.act(h, eff).float()
+    ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
     death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
-        lg = net.pi(hh).float() if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), net.pi(hh).float())
+        lp = net.act(hh, None if ee is None else ee.flatten(1)).float()
+        lg = lp if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), lp)
         pad = sample(lg, gen)
         pad[calm, 0] = STILL
         if force is not None:
@@ -318,6 +346,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
                 pad[sk > 0, 0] = (sk[sk > 0] - 1).to(pad.dtype)
         if j == 0:
             first = pad
+        if ee is not None:
+            ee = torch.cat([ee[:, CHUNK:], (pad[:, 1:1 + NB] > 0).float()[:, None].expand(-1, CHUNK, -1)], 1)
         ach = pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype)
         hh, h2 = net.dyn(hh, ach), net.dyn2(h2, ach)
         d1 = torch.maximum(d1, torch.sigmoid(net.dead(hh).float()[:, 0]))
@@ -347,7 +377,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     first = first.view(B, n, -1)
     rows = torch.arange(B, device=dev)
     pad = first[rows, pick]
-    target = improved(lg0, first, torch.ones_like(f), f.exp())
+    own = (~calm).float().view(B, n)
+    target = improved(lg0, first, torch.where(own.sum(1, keepdim=True) > 0, own, torch.ones_like(own)), f.exp())
     st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean()),
           "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean())}
     if path:
@@ -358,8 +389,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "pain": ((), torch.float32), "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8),
         "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool), "hot": ((), torch.bool),
-        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "pr": ((NA,), torch.float16), "mem": ((NMEM,), torch.float16)}
-FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "pr", "hot", "mem")
+        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "vp": ((), torch.float16), "mem": ((NMEM,), torch.float16)}
+FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "vp", "hot", "mem")
 
 
 class Ring:
@@ -369,6 +400,7 @@ class Ring:
             arrays = {k: torch.zeros((self.c, n, *s), dtype=d) for k, (s, d) in SPEC.items()}
             arrays["meta"] = torch.zeros(4, dtype=torch.int64)
             arrays["rt"].fill_(float("nan"))
+            arrays["vp"].fill_(float("nan"))
             for k in ("adv", "ev", "pl"):
                 arrays[k].fill_(-1)
             arrays["kw"].fill_(1.0)
@@ -405,7 +437,7 @@ class Ring:
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.lid[k], self.seg[k], self.sc[k] = x, a, f, lit, h, mode, lid, seg, sc
         self.tg[k] = np.arange(self.n)
         self.r[k], self.G[k], self.cnt[k], self.pain[k], self.dead[k], self.pp[k], self.rt[k], self.jd[k] = 0.0, 0.0, 0.0, 0.0, False, 0.0, np.nan, False
-        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.pr[k], self.hot[k], self.mem[k] = -1, -1, -1, 1.0, 0.0, False, 0.0
+        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.vp[k], self.hot[k], self.mem[k] = -1, -1, -1, 1.0, np.nan, False, 0.0
         self.t = t + 1
         return t
 
@@ -581,10 +613,6 @@ def state(net, bt, T):
     return h
 
 
-def advantage(th, vl, G, par):
-    return G - th.mean(vl[torch.arange(len(par), device=vl.device), :, 1 - par])
-
-
 def step_count(evl):
     hit = evl > 1.5
     onset = hit & ~torch.cat([torch.zeros_like(hit[:, :1]), hit[:, :-1]], 1)
@@ -630,7 +658,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     B, dev = h.shape[0], h.device
     zero = torch.zeros((), device=dev)
     act, held, pp = a[:, 1:T + 1], bt["h"][:, 1:T + 1], bt["pp"][:, :T]
-    jd, G, par = bt["jd"][:, :T].float(), bt["G"][:, :T], bt["par"].long()
+    jd, par, e = bt["jd"][:, :T].float(), bt["par"].long(), eff_of(a[:, :T])
     vm = bt["vm"][:, None] if "vm" in bt else torch.ones(B, 1, device=dev)
     rew_t = chunk_sum(bt["r"][:, :T]) * jd
     haz = (ahead(bt["dead"].float(), HAZ)[:, :T] > 0).float()
@@ -653,6 +681,14 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     vl = net.v(hm).view(B, -1, 2, BINS)
     jm = jd[:, P:] * msk * vm
     own = vl[torch.arange(B, device=dev), :, par]
+    with torch.no_grad():
+        rP = bt["r"][:, P:T].float()
+        v_oth = th.mean(vl.detach()[torch.arange(B, device=dev), :, 1 - par]).float()
+        G = torch.zeros(B, T, device=dev)
+        G[:, P:] = lam_returns(rP, v_oth)
+        vp = bt["vp"][:, P:T].float() if "vp" in bt else torch.full_like(v_oth, float("nan"))
+        vb = torch.where(torch.isfinite(vp), vp, v_oth)
+        A_raw = lam_returns(rP, vb) - vb
     l_v = (th.loss(own, G[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
     l_rew = (th.loss(net.rew(hm), rew_t[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
     hk = msk * full[:, P:]
@@ -720,11 +756,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if int(rk.sum()):
             pg = net.prog(hx).float()[:, 0]
             l_ih = l_ih + (F.huber_loss(pg, torch.nan_to_num(rt)[bb, tgt] / 5.0, delta=2.0, reduction="none") * rk).sum() / rk.sum()
-        l_ih = l_ih + (kl_probs(probs(net.pi(ht).float()).detach(), net.pi(hx).float()) * m).sum() / ms
+        l_ih = l_ih + (kl_probs(probs(net.act(ht, e[bb, tgt]).float()).detach(), net.act(hx, e[bb, tgt]).float()) * m).sum() / ms
         if evl is not None:
-            e_on = (evl[bb, tgt] >= 0).float() * m
+            e_on = ((evl[bb, tgt] >= 0) & (evl[bb, tgt] != 1)).float() * m
             if int(e_on.sum()):
-                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(0, 1), pos_weight=torch.tensor(2.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
+                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], (evl[bb, tgt] > 1.5).float(), pos_weight=torch.tensor(2.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
         if pl is not None:
             p_on = (pl[bb, tgt] >= 0) & (m > 0)
             if int(p_on.sum()):
@@ -747,10 +783,10 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     be = F.binary_cross_entropy_with_logits(lo_[..., STICK:], (pads[..., 1:1 + NB] > 0).float(), reduction="none").sum(-1).mean(-1)
     l_inv = ((ce + be) * ok).sum() / ok.sum().clamp(min=1.0)
     hd = hm.detach()
-    lg = net.pi(hd).float()
+    lg = net.act(hd, e[:, P:]).float()
     fresh = (~held[:, P:]).float() * bt["lit"][:, P:T].float()
     pm = fresh * jd[:, P:]
-    A = advantage(th, vl.detach(), G[:, P:], par) * pm
+    A = A_raw * pm
     wt, wc = centred(A.reshape(-1), pm.reshape(-1), w.get("sig", 0.5), w.get("beta", 1.0))
     lp = logp(lg, act[:, P:])
     l_awr = -(wc.view(B, -1) * lp).sum() / pm.sum().clamp(min=1.0)
@@ -763,15 +799,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             l_sil = -((main + w.get("sil_other", 0.1) * side) * lp).sum() / n_sil
         st["sil_rows"], st["sil_other_rows"] = float(main.sum()), float(side.sum())
     kw = bt["kw"][:, P:T].float() if "kw" in bt else torch.ones_like(fresh)
-    has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * fresh * kw
+    has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * pm * kw * (A_raw >= 0).float()
     l_kl = (kl_probs(pp[:, P:], lg) * has_pp).sum() / has_pp.sum().clamp(min=1.0)
-    l_kr = zero
-    if "pr" in bt:
-        pr = bt["pr"][:, P:T]
-        has_pr = (pr.float().sum(-1) > 0.5).float() * fresh
-        if int(has_pr.sum()):
-            l_kr = (kl_probs(pr, lg) * has_pr).sum() / has_pr.sum()
-        st["pr_rows"] = float(has_pr.sum())
+    st["kl_rows"] = float(has_pp.sum())
     l_adv = l_ev = zero
     if "adv" in bt:
         adv = bt["adv"][:, :T].long()
@@ -783,10 +813,10 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             l_adv = -((lpa.gather(-1, codes.clamp(0, NMOVE - 1)) * ok_).sum(-1) / ok_.sum(-1)).mean()
         st["adv_rows"] = float(on.sum())
     if evl is not None:
-        on = (evl >= 0) & (pos > 0)
+        on = (evl >= 0) & (evl != 1) & (pos > 0)
         if int(on.sum()):
-            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], evl[on].clamp(0, 1), pos_weight=torch.tensor(2.0, device=dev))
-        st |= {"ev_rows": float(on.sum()), "ev_pos": float(((evl > 0.5) & (pos > 0)).sum())}
+            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], (evl[on] > 1.5).float(), pos_weight=torch.tensor(2.0, device=dev))
+        st |= {"ev_rows": float(on.sum()), "ev_pos": float(((evl > 1.5) & (pos > 0)).sum())}
     l_goal = l_gpi = zero
     if eg is not None:
         ok2 = gok[:, P:].float()
@@ -796,50 +826,27 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         ng_ = net.gout(h[torch.arange(B, device=dev)[:, None], ni], en[:, None].expand(-1, 8, -1))[..., NA:].float()
         l_goal = (ce * ok2).sum() / ok2.sum().clamp(min=1.0) + F.cross_entropy(ng_.reshape(-1, NG), torch.full((B * 8,), NG - 1, device=dev))
         gm = ok2 * fresh
+        with torch.no_grad():
+            ag = (GGAMMA ** (dt[:, P:].clamp(min=0) / CHUNK) - reach(go[..., NA:].detach())) * gm
+            wg, _ = centred(ag.reshape(-1), gm.reshape(-1), 0.05, 1.0)
+            wg = wg.view(B, -1) * gm
+            wg = wg * gm.sum() / wg.sum().clamp(min=1e-6)
         gl = net.gout(hd, eg.detach()[:, None].expand(-1, hm.shape[1], -1))[..., :NA]
-        l_gpi = -(logp(gl, act[:, P:]) * gm).sum() / gm.sum().clamp(min=1.0)
+        l_gpi = -(logp(gl, act[:, P:]) * wg).sum() / gm.sum().clamp(min=1.0)
         with torch.no_grad():
             st |= {"goal_rows": float(ok2.mean()), "reach_pos": float(reach(go[..., NA:])[ok2 > 0].mean()) if int(ok2.sum()) else 0.0, "reach_neg": float(reach(ng_).mean())}
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 20.0) * l_cons + w.get("dec", 0.25) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
-            + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("kr", 0.5) * l_kr + w.get("goal", 1.0) * l_goal
+            + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("goal", 1.0) * l_goal
             + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step)
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
-               "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl), "kr": float(l_kr),
-               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0,
+               "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl),
+               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
+               "vp_rows": float((torch.isfinite(vp) & (pm > 0)).sum()),
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean()),
                "kw_off": float(((kw < 0.5).float() * (pp[:, P:].float().sum(-1) > 0.5).float() * fresh).sum())}
     return loss, st
-
-
-@torch.no_grad()
-def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None, death=0.0):
-    x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
-    T = x.shape[1] - 1
-    h = state(net, bt, T)
-    ok = (~bt["h"][:, 1:T + 1]) & bt["lit"][:, :T]
-    ok[:, :P] = False
-    rng = rng or np.random.default_rng()
-    bs, ts = [], []
-    for b in range(h.shape[0]):
-        cand = torch.nonzero(ok[b])[:, 0].cpu().numpy()
-        if len(cand):
-            pick = rng.choice(cand, size=min(picks, len(cand)), replace=False)
-            bs += [b] * len(pick)
-            ts += pick.tolist()
-    if not bs:
-        return None
-    bi, ti = torch.as_tensor(bs, device=h.device), torch.as_tensor(ts, device=h.device)
-    hp = h[bi, ti]
-    _, tgt, st = plan(net, th, hp, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, path=True, death=death)
-    zs, zt = [], []
-    for j in range(min(depth, k)):
-        zj = st["path"][:, j].to(hp.dtype)
-        _, tj, _ = plan(net, th, zj, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, death=death)
-        zs.append(zj.float())
-        zt.append(tj)
-    return np.asarray(bs), np.asarray(ts), tgt, torch.cat(zs), torch.cat(zt), st
 
 
 def publish(obj, path):
@@ -948,7 +955,7 @@ def keep(res, ring, lo, hi, i):
         return 0
     dst = (res.t + np.arange(m)) % res.c
     res.jd[dst, 0] = False
-    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "pr", "hot", "mem"):
+    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "vp", "hot", "mem"):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = int(res.meta[2]) + 1
     res.f[dst[0], 0] = True

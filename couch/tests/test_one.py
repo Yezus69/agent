@@ -4,7 +4,7 @@ import pytest
 import numpy as np
 import torch
 
-from couch.agent.one import BINS, CHUNK, NA, NSC, Cache, Net, Ring, TwoHot, advantage, centred, chunk_sum, fetch, kl_probs, plan, prefill, probs, step, train_loss
+from couch.agent.one import BINS, CHUNK, EFF, GAMMA, NA, NB, NSC, Cache, Net, Ring, TwoHot, centred, chunk_sum, eff_of, fetch, kl_probs, lam_returns, plan, prefill, probs, step, train_loss
 
 
 def small(ctx=8):
@@ -67,7 +67,7 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
     assert torch.allclose(wc, wb, atol=1e-5)
 
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "step")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "step")
 
 
 def move_of(bits):
@@ -114,13 +114,51 @@ def test_a_death_reaches_the_death_head_in_the_six_seconds_before_it_real_and_im
     assert float((g[1] - g[0]).abs().max()) > 1e-4
 
 
-def test_the_advantage_comes_from_the_value_head_that_never_saw_the_body():
-    th = TwoHot()
-    vl = torch.zeros(2, 3, 2, BINS)
-    vl[:, :, 0, -1] = 50.0
-    G = torch.zeros(2, 3)
-    A = advantage(th, vl, G, torch.tensor([0, 1]))
-    assert float(A[0].abs().max()) < 1e-3 and float(A[1].max()) < -1.0
+def test_lambda_returns_carry_a_pay_back_to_earlier_rows_through_a_new_life_and_bootstrap_at_the_end():
+    r = torch.zeros(1, 6)
+    r[0, 4] = 1.0
+    G = lam_returns(r, torch.zeros(1, 6), lam=1.0)
+    assert abs(float(G[0, 2]) - GAMMA ** 2) < 1e-6 and abs(float(G[0, 0]) - GAMMA ** 4) < 1e-6 and float(G[0, 5]) == 0.0
+    G = lam_returns(torch.zeros(1, 6), torch.full((1, 6), 2.0), lam=0.0)
+    assert torch.allclose(G, torch.full((1, 6), GAMMA * 2.0))
+    G = lam_returns(r, torch.zeros(1, 6), lam=0.5)
+    assert abs(float(G[0, 3]) - GAMMA * 0.5) < 1e-6 and abs(float(G[0, 2]) - GAMMA ** 2 * 0.25) < 1e-6
+
+
+def test_the_presses_the_policy_sees_are_the_ones_already_made_never_the_one_it_is_choosing():
+    a = torch.zeros(1, 12, 1 + NB, dtype=torch.uint8)
+    a[0, 3, 1] = 1
+    a[0, 5, 3] = 1
+    e = eff_of(a).view(1, 12, EFF, NB)
+    assert e[0, 3, -1, 0] == 1 and e[0, 4, -2, 0] == 1 and e[0, 2].sum() == 0 and e[0, 3 + EFF, :, 0].sum() == 0
+    assert e[0, 5, -1, 2] == 1 and e[0, 5, -3, 0] == 1
+    b = a.clone()
+    b[0, 6:, 1:] = 1
+    assert torch.equal(eff_of(b)[0, :6], eff_of(a)[0, :6])
+
+
+def test_the_policy_in_imagination_sees_the_presses_its_plan_already_made():
+    net, th = small(), TwoHot()
+    torch.nn.init.normal_(net.eff.weight, std=1.0)
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        e0 = torch.zeros(2, EFF * NB)
+        e1 = e0.clone()
+        e1[:, -NB] = 1.0
+        assert not torch.allclose(net.act(h, e0), net.act(h, e1))
+        _, t0, _ = plan(net, th, h, n=8, k=3, gen=torch.Generator().manual_seed(0), eff=e0)
+        _, t1, _ = plan(net, th, h, n=8, k=3, gen=torch.Generator().manual_seed(0), eff=e1)
+    assert not torch.allclose(t0, t1)
+
+
+def test_forced_still_candidates_never_enter_the_planners_target():
+    net, th = small(), TwoHot()
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        _, target, _ = plan(net, th, h, n=16, k=2, still=0.5, gen=torch.Generator().manual_seed(0))
+        p = probs(net.pi(h).float())
+    assert torch.allclose(target[:, :25].sum(-1), torch.ones(2), atol=1e-5)
+    assert float(target[:, 12].max()) < float(p[:, 12].max()) + 0.25
 
 
 def test_pay_sums_over_the_chunk_that_ends_at_each_row():
@@ -148,7 +186,7 @@ def test_one_update_reaches_every_part_of_the_network():
     for t in range(T):
         row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
         ring.pp[row % ring.c] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
-        ring.pr[row % ring.c] = np.r_[np.full(25, 1 / 25), np.full(7, 0.4)].astype(np.float16)
+        ring.vp[row % ring.c] = np.float16(0.1 * (t % 3))
         ring.rt[row % ring.c] = np.float16(t % 7)
         ring.pl[row % ring.c] = t % 5
         if t % 9 == 4:
@@ -165,10 +203,10 @@ def test_one_update_reaches_every_part_of_the_network():
     loss.backward()
     for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dyn2", net.dyn2), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew),
                        ("dead", net.dead), ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev),
-                       ("place", net.place), ("inv", net.inv)]:
+                       ("place", net.place), ("inv", net.inv), ("eff", net.eff)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
-    assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["pr_rows"] > 0 and np.isfinite(float(loss))
+    assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["vp_rows"] > 0 and st["kl_rows"] > 0 and np.isfinite(float(loss))
 
 
 def step_case(T=300, s=150):
@@ -1191,18 +1229,6 @@ def test_the_event_head_and_terra_never_pay_one_moment_twice(tmp_path):
     assert paid2 == [] and float(ring.r[87, 0]) == 1.0
 
 
-def test_the_dreamer_refreshes_targets_of_real_decisions_and_rehearses_from_imagined_states():
-    from couch.agent.one import dream
-    torch.manual_seed(0)
-    net, th = learned_dynamics(Net("S", ctx=16)), TwoHot()
-    ring, _ = blank_ring(2, 121, cap=2 * 128)
-    ring.h[:] = False
-    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
-    bs, ts, tgt, z, zt, st = dream(net, th, bt, 8, picks=4, n=8, k=4, depth=2, rng=np.random.default_rng(0))
-    assert len(bs) == 8 and (ts >= 8).all() and tgt.shape == (8, NA) and z.shape == (16, net.d) and zt.shape == (16, NA)
-    assert torch.allclose(zt[:, :25].sum(-1), torch.ones(16), atol=1e-4) and torch.isfinite(z).all()
-
-
 def test_a_non_finite_loss_never_reaches_the_weights():
     one = drv()
     net = torch.nn.Linear(3, 1)
@@ -1298,6 +1324,9 @@ def test_imagined_progress_that_falls_costs_the_planner_more_than_standing_level
     class Line:
         def __init__(self):
             self.d = 4
+
+        def act(self, h, e):
+            return self.pi(h)
 
         def pi(self, h):
             lg = torch.full((h.shape[0], NA), -30.0)
@@ -1462,6 +1491,9 @@ def test_a_death_the_planner_foresees_costs_it_even_where_every_value_is_negativ
     class Pit:
         def __init__(self):
             self.d = 4
+
+        def act(self, h, e):
+            return self.pi(h)
 
         def pi(self, h):
             lg = torch.full((h.shape[0], NA), -30.0)
@@ -1760,6 +1792,9 @@ def test_each_body_plans_with_its_own_price_of_death():
         def __init__(self):
             self.d = 4
 
+        def act(self, h, e):
+            return self.pi(h)
+
         def pi(self, h):
             lg = torch.full((h.shape[0], NA), -30.0)
             lg[:, [0, 24]] = 0.0
@@ -1875,7 +1910,7 @@ def test_the_pads_before_a_verified_step_are_imitated_and_nothing_else():
     ring.jd[:] = True
     ring.ev[90:94, 0] = 2
     bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
-    w = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "place", "inv", "awr", "kl", "kr", "goal", "gpi", "adv", "ev")} | {"sil": 1.0, "sil_other": 0.1}
+    w = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "place", "inv", "awr", "kl", "goal", "gpi", "adv", "ev")} | {"sil": 1.0, "sil_other": 0.1}
     loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4)
     assert st["sil_rows"] == SIL + 3 and st["sil_other_rows"] == 0
     ring.ev[90:94, 0] = 1
@@ -2547,3 +2582,74 @@ def test_counter_ledger_pays_each_new_coin_once_and_ignores_flicker_and_jumps():
     B = Ledger(1, star_sure=3)
     held = [B.held(0) for t, s in enumerate([0] * 6 + [1] * 5 + [0] * 10) if not B.step(t, [-1], [s], [False], [False])]
     assert len(held) == 21 and max(held) == 0 and B.star_ref[0] == 0
+
+
+def plain_ring(T=121, n=1):
+    ring = Ring(n * 128, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        ring.pp[row % ring.c] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
+    ring.jd[:] = True
+    return ring
+
+
+def test_one_huge_outcome_in_a_batch_does_not_mute_every_other_decision():
+    m = torch.ones(64)
+    A = torch.linspace(-0.5, 0.5, 64)
+    A[0] = 50.0
+    _, wc = centred(A, m)
+    assert float(wc[0]) > 15 and float(wc[-1]) > 1.0 and float(wc[1]) < -0.5
+
+
+def test_the_policy_is_credited_against_its_play_time_value_not_a_critic_that_fitted_the_rows():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    torch.nn.init.normal_(net.v[-1].weight, std=0.3)
+    ring = plain_ring()
+    for r in (40, 70, 100):
+        ring.reward(r, 0, 1.0)
+
+    def awr(vp):
+        ring.vp[:, 0] = vp
+        bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
+        return float(train_loss(net, th, bt, P=8, w=only("awr"), S=4, KD=4, gen=torch.Generator().manual_seed(1))[0])
+
+    a1 = awr(0.0)
+    with torch.no_grad():
+        net.v[-1].weight.mul_(5.0)
+    assert abs(awr(0.0) - a1) < 1e-6
+    b1 = awr(np.nan)
+    with torch.no_grad():
+        net.v[-1].weight.mul_(5.0)
+    assert abs(awr(np.nan) - b1) > 1e-6
+
+
+def test_the_planners_choice_is_copied_only_where_it_did_at_least_as_well_as_expected():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    ring = plain_ring()
+    ring.vp[:, 0] = 0.0
+
+    def rows():
+        bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
+        return train_loss(net, th, bt, P=8, w=only("kl"), S=4, KD=4)[1]["kl_rows"]
+
+    flat = rows()
+    ring.reward(60, 0, -1.0)
+    assert flat == 120 - 8 and rows() == 120 - 61
+
+
+def test_the_event_sense_learns_verified_steps_and_ignores_other_named_events():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    ring = plain_ring()
+    ring.ev[12:30, 0] = 0
+    ring.ev[20:23, 0] = 1
+    bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
+    st = train_loss(net, th, bt, P=8, w=only("ev"), S=4, KD=4)[1]
+    assert st["ev_rows"] == 15 and st["ev_pos"] == 0
+    ring.ev[20:23, 0] = 2
+    bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
+    st = train_loss(net, th, bt, P=8, w=only("ev"), S=4, KD=4)[1]
+    assert st["ev_rows"] == 18 and st["ev_pos"] == 3
