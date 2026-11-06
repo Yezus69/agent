@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 20:45): the agent gets better from its own play (R412); without Terra its progress sense drifted (R416, fixed); tonight a chain of five 100-min Terra-sparse runs (O16-1..5, from 20:30) toward a new star - each body holding a star works toward one it does not hold - then a frozen read with no LLM (~06:10)
+# State (core, 2026-11-05 22:20): the agent gets better from its own play (R412); without Terra its progress sense drifted (R416, fixed); tonight a chain of five 100-min Terra-sparse runs toward a new star (O16-1..5, 20:30-~05:30) - link 1 gave body 21 its first star at 6.9 Terra calls per body-h (R419) - then a frozen read with no LLM (O17-curve, ~05:30-07:15)
 
 ## Where the system stands (the truth, with sources)
 
@@ -13,9 +13,8 @@
 
 ## Frozen reads today (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
 
-- **R407:** final 5 pounds, mid 16, start 17; practice was blind (frozen play wrote no pay), so this under-read the weights.
-- **R410:** with own pay reaching practice: v12 refit 24 pounds and a star, final 21, control continuation 11 (v12 > control p 0.02;
-  v12 vs final p 0.41). The same final weights: 21 pounds vs 5 in R407 (p 0.001).
+- **R407/R410:** blind practice under-read the weights (final 5 pounds); with own pay reaching practice: v12 refit 24 pounds and a
+  star, final 21, control 11 (v12 > control p 0.02).
 - **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min, no trend across windows), 5 releases, 1 star.
   Terra calls did not fall: 23.9 per body-h vs 24.0 (O11-6) - the check-rate cap binds, so screening only shortened the queue.
 - **R412 (O13-curve SP, seed 9104, ~52.6 body-h per arm):** pounds on the post start (20:52) 6 / final (06:52) 13 / O13-train end 17
@@ -41,17 +40,14 @@
   After A, most misses press Z too early or too late (35 of 58; landed: Z 0.3 s after A, misses 0.6 s). Speed is 0 in both.
 - **The policy head makes these presses** and cannot tell standing from airborne on the top: P(Z) standing 0.25, airborne 0.27,
   AUC 0.49 (O13-train end). What it imitates is right (Z in 41% of airborne rows before verified steps, 9% of standing).
-- **Retries are cut by the Chomp:** after a failed try 77% of the time Mario is beyond 300 u before trying again, median 0.7 s,
-  68% of those after a hit or knockback; 20% retry within 1.7 s.
-- **R413 (O14-refit VN):** letting self-imitation and inverse dynamics shape the trunk (v13) left the Z read at AUC 0.494 vs 0.493
-  and cost the world model 20% consistency (memorised the vault). Queued: an efference copy of own presses as a policy input.
+- **Retries are cut by the Chomp:** after 77% of failed tries Mario is beyond 300 u within a median 0.7 s (68% after a hit).
+- **R413 (O14-refit VN):** v13 (imitation shaping the trunk) left the Z read at AUC 0.494 and cost the world model 20% consistency.
 - **Built today (suite 261 pass):** --mem (D055, a gated recurrent memory per body beyond the 25.6-s window, stored in the replay,
   one fused GRU call per learner window, R415); --task (a star head taught by the thinker's milestone star, a training signal only);
-  star progression (D056: milestones keyed by canonical star names, each body's held stars in runs/core/saves/o8/held.json - bodies
-  9, 12, 14, 20, 28 hold the Chomp star - left out of what Terra is shown, never checked). v13 removed (R413).
-- **Other games (not built, the B4 port):** the token compressor and HUD readers are SM64-trained; the pad is a 25-way stick + 7
-  buttons; time constants are in 0.1-s ticks; the world model is deterministic; the runner is wired to the SM64 fleet. The learning
-  parts (progress sense, inverse dynamics, memory, star head) are game-agnostic. Kept lives from before --mem carry an empty memory.
+  star progression (D056: milestones keyed by canonical star names, each body's held stars in runs/core/saves/o8/held.json, left
+  out of what Terra is shown, never checked). v13 removed (R413).
+- **Other games (not built, B4):** SM64-trained token compressor and HUD readers, a fixed pad, 0.1-s ticks, a deterministic world
+  model, an SM64-wired runner; the learning parts are game-agnostic. Kept lives from before --mem carry an empty memory.
 
 ## Tonight (the owner 19:58-20:12: "get me another star. no cheating pure learning", "only use terra when it is actually needed")
 
@@ -62,14 +58,18 @@
   goals by it and gets Terra's spot picks; milestone ids stay unique (175824d4: O15-on's file had id 25 twice). No save copied
   between consoles: each earns its own stars. In O15-on the 5 holders' reviews already named the slide's 1-star door, Koopa's race,
   the summit and Whomp's Fortress (body 20 entered it).
-- Chain O16-1..5 (20:30-~06:00, 100 min each, from O15-on's 45-min checkpoint): Terra at about half - 6 reviews per 5 min, checks
-  at most 6 per minute, 1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25. Then a frozen read
-  with no LLM, from power-on: the chain's end network vs O13-train's end (pounds, releases, stars).
+- Chain O16-1..5 (20:30-~05:30, 100 min each, from O15-on's 45-min checkpoint): Terra at about half - 6 reviews per 5 min, checks
+  at most 6 per minute, 1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25.
+- R419 (O16-1 PP): body 21 (no star before) released the Chomp and took its first star at minute 78 (6 bodies now hold it); 23
+  pounds (0.47 per course body-h, not rising; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens (checks 62%),
+  meter 70%. The holders' milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057), then King
+  Bob-omb's 'cross the battlefield' and 'enter Bob-omb Battlefield'. Link 2 (O16-2) from 22:17 logs goals per holder.
+- Then O17-curve (no LLM, real time, power-on, new saves, seed 9105): the chain's end vs its middle (O16-3) vs its start.
 
 ## Earlier (R400-R409)
 
-- Last night (O11-1..6): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1; Codex weekly meter 34 -> 67%. v12
-  (e28479f1) put credit in the progress sense (R409). Learned state: runs/lab/O13-train/20261105-122530/learn (latest).
+- Last night (O11-1..6): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1; meter 34 -> 67%. v12 put credit in
+  the progress sense (R409). Learned state tonight: the latest runs/lab/O16-*/*/learn.
 - Tools: one.py --frozen 1 --rt 1, frozen_read.py, post_read.py, top_read.py, ceiling.py, refit.py, one_surgery.py.
 
 ## The owner's direction (11-05)
