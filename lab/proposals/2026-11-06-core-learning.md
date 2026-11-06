@@ -77,7 +77,7 @@ how it learns and behaves.
      the owner's decision.
    - Every stored death costs the full price on resume.
    - A frozen read refuses any training memory (H7).
-   - A resumed frontier drops old Terra pins.
+   - Every run starts its frontier empty and fills it from its own progress sense, as frozen reads do.
    - A capped run re-reads the meter every 30 min.
 
 Size: scripts/one.py 2,637 -> about 2,090 lines; couch/agent/one.py 1,302 -> 1,309; 13 flags gone. Tests: 357 pass. The new
@@ -142,3 +142,8 @@ Judged on post-top lives and P(pound | top) against the start network. A doublin
   - a star life is reviewed against the held count before the star;
   - a dropped clip keeps the event head's provisional pay.
 - The long run must pass --screen 0.8 --audit 0.05 (screening by own evidence) as O18-dense did.
+- For the owner: may a frozen read start from training saves that already hold a star (o8)? That is the only way to measure
+  second-star skill frozen. The read boots from power-on, but the game's own save carries training's progress.
+- A periodic ring save copies live arrays, so a resume after a crash can include a few torn rows. The final save is consistent.
+- Play-time values change when play reloads weights every 30 s. That adds small jumps to the advantage (about 0.016 against a
+  median deviation of 0.02).
