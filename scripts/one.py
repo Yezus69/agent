@@ -337,7 +337,7 @@ class FrontierPay:
         h = self.hist.get(int(L), [])
         if len(h) >= self.need:
             return np.asarray(h, np.float64)
-        return np.asarray(self.all, np.float64) if len(self.all) >= self.need else None
+        return np.asarray(self.all, np.float64) if int(L) <= 0 and len(self.all) >= self.need else None
 
     @property
     def ref(self):
@@ -553,7 +553,7 @@ class Thinker:
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.schema = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "buttons": {"type": "array", "items": {"type": "string"}},
                        "events": ZOOM_EVENTS["properties"]["events"], "star": {"type": "string"}, "milestone": {"type": "string"}, "at": {"type": "array", "items": {"type": "integer"}},
-                       "still": {"type": "boolean"}, "place": {"type": "integer"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still", "place"],
+                       "still": {"type": "boolean"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still"],
                        "additionalProperties": False}
         self.rng = np.random.default_rng([a.seed, 7])
         self.pool = ThreadPoolExecutor(8)
@@ -912,7 +912,7 @@ class Thinker:
                         pay = 0.0
                 hit = np.arange(r_ - 2, r_ + 4)
                 hit = hit[(hit >= ring.lo()) & (hit < ring.t)]
-                ring.ev[hit % ring.c, i] = 2 if ladder else 1
+                ring.ev[hit % ring.c, i] = np.maximum(ring.ev[hit % ring.c, i], 2 if ladder else 1)
                 if len(rows):
                     ring.kw[rows % ring.c, i] = 1.0
                 store = self.vault if ladder else self.res
@@ -1040,17 +1040,14 @@ class Thinker:
         self.stats["asked"] += sent
 
     def advice_text(self, noted):
-        canon = self.places.canon if self.places is not None else []
-        where = ("; ".join(f"{j}: {c}" for j, c in enumerate(canon)) + "; -1: none of these") if canon else "-1: no list yet"
         return (" Also give, as \"buttons\", one to four controller button combinations for the next move that would get nearer the star nearest to being won"
                 + (" - moves it has not tried enough at that spot, or the ones that paid" if noted else "") + ", using only "
                 "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed together with \"+\" (for example \"A\", \"A+Z\", \"B\") and the steps of a move made of "
                 "several presses in a row with \" then \" (for example \"A then Z\"). Say also which star you would go for next, as \"star\" (its letter in your list above); the name "
                 "of its next milestone - the next step this agent has not done yet - as \"milestone\"; the numbers of one to four frames of this recording that show where Mario "
-                "should be when he makes that move, as \"at\"; as \"still\" whether he should hold the stick still (no direction) while pressing the buttons; and as \"place\" the place "
-                "where that move must be made, whether or not this recording reaches it, as the index of one of these places: " + where + ". Answer with JSON: "
+                "should be when he makes that move, as \"at\"; and as \"still\" whether he should hold the stick still (no direction) while pressing the buttons. Answer with JSON: "
                 "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...], \"events\": [{\"n\": <frame number>, "
-                "\"what\": \"<a few words>\"}, ...], \"star\": \"<letter>\", \"milestone\": \"<name>\", \"at\": [<frame number>, ...], \"still\": <true or false>, \"place\": <index>}, one "
+                "\"what\": \"<a few words>\"}, ...], \"star\": \"<letter>\", \"milestone\": \"<name>\", \"at\": [<frame number>, ...], \"still\": <true or false>}, one "
                 "frames entry per frame, in order.")
 
     def rate(self, i, rows, vals, lo=None, hi=None):
@@ -1121,7 +1118,7 @@ class Thinker:
             named.append(int(r_))
             for d in range(-wide, wide + 1):
                 if ring.lo() <= r_ + d < ring.t:
-                    ring.ev[(r_ + d) % ring.c, i] = 1
+                    ring.ev[(r_ + d) % ring.c, i] = max(int(ring.ev[(r_ + d) % ring.c, i]), 1)
             seen = [q for q in evr if abs(r_ - q) <= 30]
             if seen:
                 evr.difference_update(seen)

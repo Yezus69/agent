@@ -2354,7 +2354,7 @@ def test_a_star_holders_own_pay_and_lost_rule_use_lives_of_bodies_holding_as_man
         pay(np.array([peak, 0.0]), lit)
         pay.reset(0)
     pay.lay = np.array([0, 1])
-    assert np.isfinite(pay.thr(0.5)).all() and pay.thr(0.5)[1] == 7.0
+    assert pay.thr(0.5)[0] == 7.0 and np.isnan(pay.thr(0.5)[1])
     for peak in (1.0, 2.0, 3.0):
         pay(np.array([0.0, peak]), lit)
         pay.reset(1)
@@ -2381,3 +2381,11 @@ def test_a_teacher_cut_off_by_the_weekly_cap_comes_back_after_the_meter_resets(t
     th.s2.meter = lambda: (reads.append(1), 0.0)[1]
     th.step(40, 0)
     assert not th.s2.capped and not th.stats["capped"] and len(reads) == 3
+
+
+def test_a_later_review_never_lowers_a_checked_step_to_an_other_event(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    ring.ev[105:115, 0] = 2
+    p = {"row_off": 0, "ticks": list(range(100, 130, 3)), "life": 0}
+    th.events(0, p, {"events": [{"n": 3, "what": "pounded"}]}, 3)
+    assert (ring.ev[105:110, 0] == 2).all() and int(ring.ev[103, 0]) == 1
