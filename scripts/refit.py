@@ -41,7 +41,7 @@ def main():
     rings = ((ring, "replay"), (reserve, "reserve"), (vault, "vault"))
     print(json.dumps({"densified": {n: densify(r_, by_seg=r_ is not ring) for r_, n in rings},
                       "star_steps_relabelled": {n: drv.relabel_steps(r_, a.check_pay) for r_, n in rings},
-                      "repriced_deaths": {n: drv.reprice(r_, a.death_cost, a.front_death_cost) for r_, n in rings}}), flush=True)
+                      "repriced_deaths": {n: drv.reprice(r_, a.death_cost) for r_, n in rings}}), flush=True)
     json.dump(vars(a), open(run / "config.json", "w"), indent=1)
     threading.Timer(a.minutes * 60, lambda: (run / "STOP_LEARN").touch()).start()
     drv.learner(vars(a), ring.arrays, reserve.arrays, vault.arrays, None)

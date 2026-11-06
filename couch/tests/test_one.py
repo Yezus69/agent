@@ -434,7 +434,7 @@ def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
     zoom = next(r for r in rows if r["kind"] == "zoom")
     assert zoom["events_paid"] and float(ring.r[zoom["events_paid"][0] % ring.c, 0]) >= 1.0
     assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any()
-    assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]
+    assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8
 
 
 def test_own_pay_pays_each_new_step_of_a_life_by_the_share_of_recent_lives_that_never_reached_it():
@@ -1074,67 +1074,6 @@ def test_a_resumed_replay_spreads_its_old_ratings_the_same_way_and_never_across_
     assert rt[0] == 20.0 and np.isnan(ring.rt[:, 1].astype(np.float32)).all()
 
 
-def test_terra_labels_every_row_of_a_reviewed_life_and_picks_where_the_next_move_is_made(tmp_path):
-    import json
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    one = drv()
-    n = 2
-    ring, _ = blank_ring(n, 420, cap=n * 600)
-    lives = one.Lives(tmp_path, n)
-    (tmp_path / "rubrics").mkdir()
-    json.dump({"stars": [{"star": "Big Bob-omb", "milestones": [{"name": "climb", "looks": "a slope"}]},
-                         {"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "Reach Chain Chomp", "looks": "a chomp"}, {"name": "First stake pound", "looks": "the stake sinks"}]}]},
-              open(tmp_path / "rubrics" / "stars0.json", "w"))
-    asks = []
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            f, k = Future(), str(key)
-            if k.startswith("places"):
-                f.set_result({"canon": ["castle grounds", "chain chomp enclosure", "barred gate", "beside the stake"], "map": [{"name": "beside the stake", "index": 3}]})
-            elif k.startswith("g"):
-                asks.append((k, len(imgs), text))
-                f.set_result({"best": [2, 1, 99]})
-            else:
-                frames = [{"n": j + 1, "place": "beside the stake", "progress": 40.0 + j} for j in range(96)]
-                f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [{"n": 3, "what": "the stake sank"}] if k.startswith("z") else [], "star": "B",
-                              "milestone": "First stake pound", "at": [5, 6], "still": True, "place": 1})
-            return f
-
-    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=1, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, goal_every=0.0, goal_k=24, goal_min=1, goal_pool=96)
-    places = one.Places(tmp_path)
-    places.canon = ["castle grounds", "chain chomp enclosure", "barred gate"]
-    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
-    th.tbar.hist = [30.0]
-    th.t_tour = 0.0
-    frames = np.zeros((n, 48, 64, 3), np.uint8)
-    for t in range(400):
-        th.tick(t, frames)
-        if t == 300:
-            lives.end(0, t, "death")
-    th.t_next = 0.0
-    for t in range(400, 406):
-        th.tick(t, frames)
-        th.step(t, 0)
-    rt = ring.rt[:, 0].astype(np.float32)
-    assert np.isfinite(rt[:301]).all() and np.isnan(rt[301:]).all() and np.isnan(ring.rt[:, 1].astype(np.float32)).all()
-    assert th.stats["filled_rows"] > 250 and (ring.pl[:298, 0] == 3).mean() > 0.95 and (ring.pl[:, 1] == -1).all()
-    zoom = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "zoom")
-    lo, hi = zoom["lo"], zoom["hi"]
-    ev = ring.ev[lo:hi + 1, 0]
-    assert (ev >= 0).all() and ev.sum() == 5 and (ev == 0).sum() == hi - lo + 1 - 5
-    assert th.mile_places() == {1} and th.mile_text[0][0] == "Behind Chain Chomp's Gate" and th.codes(0) == [one.move_code([1, 4], True)]
-    th.place_hist.append((7, 2))
-    assert th.mile_places() == {1}
-    assert asks and asks[0][1] >= 1 and "First stake pound" in asks[0][2]
-    goal_row = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "goal")
-    m_, won = th.goals_out[0]
-    cands = [c for c in th.cands if c["mile"] == 0]
-    assert m_ == 0 and goal_row["best"] == [2, 1] and len(won) == 2 and {w[1] for w in won} <= {c["row"] for c in cands}
-
-
 def test_terras_picked_moments_become_the_goals_of_their_milestone_and_survive_save_and_load(tmp_path):
     from couch.agent.one import Frontier
     fr = Frontier(cap=16)
@@ -1198,7 +1137,7 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
     i, life, rows_at, codes, mile = th.advice[0]
     assert rows_at == [row["tk"][4], row["tk"][5]] and codes == [move_code([1, 4], True)] and mile == 0 and th.cur_mile == 0
     assert th.miles == {("a star", "first stake pound"): 0} and "beside the stake" in places.pending and len(places.pending["beside the stake"]) >= 8
-    assert th.mile_places() == {1} and row["place"] == 1
+    assert row.get("place", 1) == 1
 
 
 def test_terra_place_names_become_place_labels_of_the_rows_through_its_own_canonical_places(tmp_path):
@@ -1409,63 +1348,6 @@ def test_each_body_heads_for_the_next_step_terra_picked_and_terras_picks_keep_th
     assert abs(fr.prog[stake] - 10.0) < 1e-5 and fr.visits[stake] == 1 and (fr.x[stake] == 0).all()
 
 
-def test_terra_picks_the_frontier_milestone_every_other_round_and_the_steps_on_the_way_between(tmp_path):
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    one = drv()
-    ring, _ = blank_ring(1, 40)
-    asked = []
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            asked.append(text)
-            f = Future()
-            f.set_result({"best": [1]})
-            return f
-
-    th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, goal_every=0.0, goal_min=1, goal_k=24, goal_pool=96), tmp_path, ring, one.Lives(tmp_path, 1),
-                     S2(), "a game", lambda i: 0)
-    jpg = one.Thinker.enc(np.zeros((48, 64, 3), np.uint8))
-    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (0, 42.0), (1, 5.0), (2, 12.0), (2, 14.0), (3, 38.0)])]
-    th.mile_text = {0: ("Behind the Gate", "First stake pound", ""), 1: ("Big Bob-omb", "Enter the castle", ""), 2: ("Behind the Gate", "Enter the course", ""),
-                    3: ("Red Coins", "Elevator red coin", "")}
-    th.cur_mile, th.votes = 0, {(): 0}
-    order = []
-    for _ in range(6):
-        th.tournament()
-        order.append(th.tour["mile"])
-        th.crown()
-    assert order[0::2] == [0, 0, 0] and set(order[1::2]) == {1, 2} and 3 not in order, order
-    assert [m for m, _ in th.goals_out] == order and "Enter the castle" in "".join(asked)
-
-
-def test_a_low_step_of_another_stars_plan_gets_terras_picks_as_a_step_on_the_way_and_a_high_one_does_not(tmp_path):
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    one = drv()
-    ring, _ = blank_ring(1, 40)
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            f = Future()
-            f.set_result({"best": [1]})
-            return f
-
-    th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, goal_every=0.0, goal_min=1, goal_k=24, goal_pool=96), tmp_path, ring, one.Lives(tmp_path, 1),
-                     S2(), "a game", lambda i: 0)
-    jpg = one.Thinker.enc(np.zeros((48, 64, 3), np.uint8))
-    th.miles = {("B", "first stake pound"): 0, ("A", "enter the castle"): 1, ("A", "climb the mountain"): 2}
-    th.mile_text = {0: ("Gate", "First stake pound", ""), 1: ("Summit", "Enter the castle", ""), 2: ("Summit", "Climb the mountain", "")}
-    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (1, 12.0), (2, 35.0)])]
-    th.cur_mile, th.votes = 0, {(): 0}
-    order = []
-    for _ in range(6):
-        th.tournament()
-        order.append(th.tour["mile"])
-        th.crown()
-    assert order == [0, 1, 0, 1, 0, 1], order
-
-
 def test_a_review_of_a_life_that_practised_at_terras_spot_looks_closely_at_the_practice():
     one = drv()
     ks = list(range(0, 3000, 3))
@@ -1631,7 +1513,7 @@ def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_sp
     n = c["ticks"].index(110) + 1
     th.verdict(c, {"done": True, "milestone": "hit it", "frame": n, "what": "it sank"})
     assert float(ring.r[110, 0]) == 3.0 and int(ring.ev[110, 0]) == 2 and int(ring.ev[100, 0]) == 0 and int(ring.ev[120, 0]) == 0
-    assert float(ring.kw[95, 0]) == 1.0 and th.pins_out == [(0, 113, 0, -1)] and th.stats["check_done"] == 1
+    assert float(ring.kw[95, 0]) == 1.0 and th.stats["check_done"] == 1
     th.verdict(c, {"done": True, "milestone": "Hit it", "frame": n, "what": "it sank"})
     assert float(ring.r[110, 0]) == 3.0
     th.verdict(dict(c), {"done": True, "milestone": "Fly away", "frame": n, "what": "?"})
@@ -1762,7 +1644,7 @@ def test_terras_ratings_of_a_checked_try_label_and_fill_its_rows_inside_its_own_
     th.verdict(c, {"frames": fr, "done": False, "milestone": "", "other": False, "frame": 0, "what": "missed"})
     t1, t2 = c["ticks"][1], c["ticks"][2]
     assert abs(float(ring.rt[t1, 0]) - 41.0) < 0.1 and abs(float(ring.rt[t2, 0]) - 42.0) < 0.1 and np.isfinite(float(ring.rt[t1 + 1, 0]))
-    assert th.stats["check_rated"] == len(c["ticks"]) and th.rated[-1][0] == 0
+    assert th.stats["check_rated"] == len(c["ticks"])
 
 
 def test_goals_picked_for_terras_milestones_stay_with_the_star_it_works_on():
@@ -1827,33 +1709,14 @@ def test_each_body_plans_with_its_own_price_of_death():
     assert float(tgt[0, 24]) > 2 * float(tgt[0, 0]) and float(tgt[0, 24]) / float(tgt[0, 0]) > float(tgt[1, 24]) / float(tgt[1, 0])
 
 
-def test_old_deaths_terra_rated_at_the_frontier_are_charged_the_frontier_price_once():
-    one = drv()
-    ring, _ = blank_ring(1, 80)
-    ring.reward(50, 0, -1.0, death=True)
-    ring.reward(20, 0, -1.0, death=True)
-    ring.rt[40:50, 0], ring.rt[10:20, 0] = 48.0, 12.0
-    assert not np.isfinite(float(ring.rt[50, 0]))
-    assert one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 1 and one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 0
-    assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and float(ring.r[20, 0]) == -1.0 and bool(ring.hot[50, 0]) and abs(float(ring.G[49, 0]) + 0.2) < 1e-6
-
-
-def test_a_death_already_priced_at_the_frontier_is_never_charged_again_on_resume():
+def test_on_resume_every_stored_death_costs_the_full_price_once():
     one = drv()
     ring, _ = blank_ring(1, 80)
     ring.reward(50, 0, -0.2, death=True)
-    ring.hot[50, 0] = True
-    ring.reward(30, 0, -0.2, death=True)
+    ring.reward(30, 0, -1.0, death=True)
     ring.reward(10, 0, 0.0, death=True)
-    assert one.reprice(ring, 1.0, 0.2) == 1
-    assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and abs(float(ring.r[30, 0]) + 0.2) < 1e-6 and abs(float(ring.r[10, 0]) + 1.0) < 1e-6
-
-
-def test_terras_most_named_moves_for_a_milestone_lead_its_advice_and_a_confirmed_step_installs_no_move_of_its_own(tmp_path):
-    from couch.agent.one import move_code
-    one, ring, th = check_thinker(tmp_path)
-    th.mile_codes[0] = [[move_code([1, 1, 4])], [move_code([1, 1, 4]), move_code([4, 1])]]
-    assert th.codes(0) == [move_code([1, 1, 4]), move_code([4, 1])] and not hasattr(th, "proven")
+    assert one.reprice(ring, 1.0) == 2 and one.reprice(ring, 1.0) == 0
+    assert all(abs(float(ring.r[q, 0]) + 1.0) < 1e-6 for q in (10, 30, 50))
 
 
 def test_a_terra_goal_out_of_reach_gives_way_to_the_best_reachable_step():
@@ -2053,7 +1916,7 @@ def thinker_stub(tmp_path, held=None):
     me = SimpleNamespace(run=tmp_path, saves=tmp_path, star_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
                          notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={}, mile_hist=[], cur_mile=-1, lives=SimpleNamespace(n=10, lid=np.zeros(10, int)),
                          bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1), votes={(): -1})
-    for f in ("canon", "star_of", "plan_for", "took", "name_mile", "rank", "mkey", "vote", "regroup", "vote_miles", "current", "body_miles", "aheads", "star_miles"):
+    for f in ("canon", "star_of", "plan_for", "took", "name_mile", "rank", "mkey", "vote", "regroup", "vote_miles", "body_miles"):
         setattr(me, f, getattr(Thinker, f).__get__(me))
     me.book = lambda h, names=(): me.notes.get(h)
     return me, plan0, plan1
@@ -2124,8 +1987,7 @@ def test_every_body_works_toward_the_milestone_voted_by_reviews_of_bodies_holdin
     me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1, (coins, "first red coin"): 2}
     me.mile_hist = [(2, 50.0, 0)] * 10 + [(0, 45.0, 0)] * 14 + [(1, 20.0, 1)] * 3
     me.regroup()
-    assert me.cur_mile == 0 and me.body_miles().tolist() == [0] * 9 + [1] and me.current() == [0, 1]
-    assert me.star_miles(1) == {1} and me.star_miles() == {0}
+    assert me.cur_mile == 0 and me.body_miles().tolist() == [0] * 9 + [1]
     me.mile_hist = me.mile_hist + [(1, 99.0, 0)] * 2
     me.regroup()
     assert me.cur_mile == 0 and me.body_miles()[9] == 1
@@ -2156,23 +2018,6 @@ def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_thos
     me.regroup()
     assert me.body_miles()[9] == 1
 
-
-def test_a_bodys_goals_are_spots_of_its_own_star_or_steps_on_the_way_never_another_stars_terra_spots():
-    from types import SimpleNamespace
-    from couch.agent.one import Frontier
-    one = drv()
-    fr = Frontier(cap=8)
-    fr.n = 5
-    fr.tgw[:5], fr.mile[:5], fr.prog[:5] = [1.0, 1.0, 0.0, 0.5, 1.0], [0, 5, -1, 0, 7], [9.0, 8.0, 1.0, 9.0, 1.0]
-    th = SimpleNamespace(star_miles=lambda m: {0, 1} if m == 0 else {5}, upcoming=lambda m, most=3: [1] if m == 0 else [])
-    pick, keep = one.aims(th, fr, 0)
-    assert pick == {0, 7} and keep == {0, 1, 7}
-    assert one.own_weights(fr, np.full(5, 2.0), keep).tolist() == [2.0, 0.0, 2.0, 2.0, 2.0]
-    pick, keep = one.aims(th, fr, 5)
-    assert pick == {5, 7} and keep == {5, 7}
-    assert one.own_weights(fr, None, keep).tolist() == [0.0, 1.0, 1.0, 0.0, 1.0]
-    w = np.full(5, 3.0)
-    assert one.own_weights(fr, w, set()) is w
 
 def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_follow_the_steady_count(tmp_path):
     from couch.agent.hud import Ledger
@@ -2347,21 +2192,6 @@ def test_a_try_toward_a_star_the_body_already_holds_never_reaches_terra(tmp_path
     assert clip_at(th, 1, 100)["body"] == 1
 
 
-def test_a_verified_step_moves_only_that_body_on_to_the_next_milestone_and_only_for_the_rest_of_its_life(tmp_path):
-    one, ring, th = ladder_thinker(tmp_path)
-    late = clip_at(th, 0, 100)
-    verify(th, 0, 200, "Hit it")
-    again = th.miles[("s", "hit it again")]
-    assert th.aheads().tolist() == [True, False] and th.body_miles().tolist() == [again, 0] and th.moved_on == [0] and th.mile_text[again][1] == "Hit it again"
-    c = verify(th, 0, 300, "Hit it again")
-    take = th.miles[("s", "take it")]
-    assert c["mile"] == again and th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again
-    verify(th, 0, 100, "Hit it", late)
-    assert th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again and th.moved_on == [0, 0] and th.stats["check_done"] == 3
-    th.lives.lid[0] = 7
-    assert th.aheads().tolist() == [False, False] and th.body_miles().tolist() == [0, 0]
-
-
 def test_a_milestones_terra_spots_are_its_goals_and_without_them_any_spot_is():
     from couch.agent.one import Frontier
     fr = Frontier(cap=16)
@@ -2418,154 +2248,6 @@ def test_terras_pick_for_a_later_step_at_the_same_place_gets_its_own_spot_and_le
     assert fr.pin(e[6], x[0], 9.7, 0, 13, w=0.5, mile=1) == second and fr.pin(e[6], x[0], 9.1, 0, 14, w=0.5, mile=0) == first
     fr.tgw[first] = 0.0
     assert fr.pin(e[6], x[0], 9.2, 0, 15, w=1.0, mile=2) == first and fr.mile[first] == 2
-
-
-def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_goals_for_its_next_one(tmp_path):
-    from concurrent.futures import Future
-    one, ring, th = ladder_thinker(tmp_path)
-    asked = []
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            asked.append((str(key), text))
-            f = Future()
-            f.set_result({"frames": [{"n": j + 1, "place": "by the gate", "progress": 50.0 + (j == 2) * 30.0} for j in range(24)], "buttons": ["A"], "events": [], "star": "A",
-                          "milestone": "Take it", "at": [3], "still": False, "place": 2})
-            return f
-
-    th.places = one.Places(tmp_path)
-    th.places.canon = ["grounds", "stake", "gate"]
-    frames = np.zeros((2, 48, 64, 3), np.uint8)
-    for t in range(0, 390):
-        th.tick(t, frames)
-    verify(th, 0, 100, "Hit it")
-    th.s2 = S2()
-    th.live_step(390, 0)
-    assert [k for k, _ in asked] == ["l0000_b0"] and "\"Hit it\"" in asked[0][1] and "next milestone is \"Hit it again\"" in asked[0][1]
-    assert "as \"at\" - an empty list if none of these frames shows Mario at the place" in asked[0][1]
-    th.live_step(391, 0)
-    take = th.miles[("s", "take it")]
-    assert len(asked) == 1 and th.stats["live_answered"] == 1 and int(th.bm[0]) == take and th.mplace[take] == [2] and th.mile_codes[take] == [[one.move_code([1])]]
-    i, life, rv, m, codes = th.goals_now.pop()
-    rated = np.isfinite(ring.rt[:, 0].astype(np.float32))
-    assert (i, life, m) == (0, 0, take) and rv[0][1] == 80.0 and rated.sum() == 24 and not np.isfinite(ring.rt[:, 1].astype(np.float32)).any()
-    assert any(c["mile"] == take and c["row"] == rv[0][0] for c in th.cands)
-    th.t_live[0] = 0.0
-    th.live_step(392, 0)
-    assert len(asked) == 2
-    th.lives.lid[0] = 3
-    th.live_step(393, 0)
-    assert len(asked) == 2 and not th.goals_now and th.stats["live_answered"] == 2
-
-
-def test_a_later_milestones_pick_shows_terra_only_frames_at_its_place_when_there_are_enough(tmp_path):
-    from concurrent.futures import Future
-    one, ring, th = ladder_thinker(tmp_path, n=3)
-    shown = []
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            f = Future()
-            f.set_result({"best": [1]} if str(key).startswith("g") else {"steps": []})
-            if str(key).startswith("g"):
-                shown.append(text)
-            return f
-
-    th.s2 = S2()
-    th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
-    th.mile_text[0], th.cur_mile, th.votes = ("S", "Hit it", "it sinks"), 0, {(): 0}
-    frames = np.zeros((3, 48, 64, 3), np.uint8)
-    for t in range(0, 60):
-        th.tick(t, frames, place=np.array([6, 6, 1]), phi=np.array([3.0, 3.0, 9.0]))
-    again, take = th.upcoming()
-    th.mplace[take] = [6, 1]
-    th.cands = [{"body": 2, "life": 0, "tick": 3, "row": 3, "v": 90.0, "mile": take, "jpg": th.jpg[3][2].result()},
-                {"body": 2, "life": 0, "tick": 6, "row": 6, "v": 40.0, "mile": 0, "jpg": th.jpg[6][2].result()}]
-    th.tour_t = {0: 1e12, again: 1e12}
-    th.last_tour = 0
-    th.tournament()
-    assert th.tour["mile"] == take and sorted(c["body"] for c in th.tour["pick"]) == [0, 1]
-    th.places = one.Places(tmp_path)
-    th.places.canon = [f"p{j}" for j in range(8)]
-    look = lambda plc: th.live_answer({"body": 0, "life": 0, "ticks": list(range(0, 60, 3)), "row_off": 0, "mile": take, "done": 0, "held": 0, "key": "l0"},
-                                      {"frames": [{"n": 1, "place": "x", "progress": 50.0}], "buttons": [], "events": [], "star": "A", "milestone": "Take it", "at": [],
-                                       "still": False, "place": plc})
-    look(1)
-    assert th.mplace[take] == [6, 1]
-    look(3)
-    assert th.mplace[take] == [6, 1, 3] and th.place_order(take)[0] == 6
-
-
-def test_each_life_offers_terra_its_frame_where_the_place_sense_is_surest_of_the_place(tmp_path):
-    one, ring, th = ladder_thinker(tmp_path, n=2)
-    frames = np.zeros((2, 48, 64, 3), np.uint8)
-    for t in range(0, 90):
-        th.tick(t, frames, place=np.array([6, 6]), phi=np.array([3.0, 3.0]), conf=np.array([0.95 if t == 30 else 0.6, 0.7]))
-    th.mplace[5] = [6]
-    got = {c["body"]: c["tick"] for c in th.at_place(5, need=2)}
-    assert got[0] == 30 and got[1] == 87
-
-
-def test_an_empty_pick_still_reaches_the_play_loop_so_the_milestones_old_spots_fade(tmp_path):
-    from concurrent.futures import Future
-    one, ring, th = ladder_thinker(tmp_path)
-    f = Future()
-    f.set_result({"best": []})
-    th.tour = {"key": "g000", "mile": 0, "pick": [{"body": 0, "tick": 3, "row": 3, "v": 4.0}], "fut": f}
-    th.crown()
-    assert th.goals_out == [(0, [])] and th.stats["tour_empty"] == 1
-
-
-def test_frames_for_a_later_milestone_come_only_from_the_first_place_terra_named_and_carry_it(tmp_path):
-    one, ring, th = ladder_thinker(tmp_path, n=4)
-    frames = np.zeros((4, 48, 64, 3), np.uint8)
-    for t in range(0, 60):
-        th.tick(t, frames, place=np.array([6, 1, 1, 1]), phi=np.array([3.0, 8.0, 8.0, 8.0]))
-    th.mplace[5] = [6, 1]
-    got = th.at_place(5, need=2)
-    assert [c["body"] for c in got] == [0] and got[0]["place"] == 6
-    for t in range(60, 120):
-        th.tick(t, frames, place=np.array([6, 6, 1, 1]), phi=np.array([3.0, 3.0, 8.0, 8.0]))
-    got = th.at_place(5, need=2)
-    assert sorted(c["body"] for c in got) == [0, 1] and all(c["tick"] >= 60 for c in got)
-
-
-def test_terra_prepares_goals_for_the_milestones_after_the_current_one_from_frames_at_their_places(tmp_path):
-    from concurrent.futures import Future
-    one, ring, th = ladder_thinker(tmp_path)
-    asked = []
-
-    class S2:
-        def ask(self, text, imgs, schema=None, key=None, scale=1):
-            asked.append((str(key), text))
-            f = Future()
-            f.set_result({"best": [1]} if str(key).startswith("g") else {"steps": [{"n": 1, "places": [1]}, {"n": 2, "places": [2, 9]}]})
-            return f
-
-    th.s2, th.places = S2(), one.Places(tmp_path)
-    th.places.canon = ["grounds", "stake", "gate"]
-    th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
-    th.mile_text[0], th.cur_mile, th.votes = ("S", "Hit it", "it sinks"), 0, {(): 0}
-    frames = np.zeros((2, 48, 64, 3), np.uint8)
-    for t in range(0, 300):
-        th.tick(t, frames, place=np.array([2, 1]) if t >= 150 else np.array([0, 0]), phi=np.array([3.0, 8.0]))
-    again, take = th.upcoming()
-    th.plan_places()
-    th.plan_places()
-    assert th.mplace == {again: [1], take: [2]} and "1. Hit it again: it sinks more; 2. Take it: a star" in asked[0][1]
-    reach = th.mile_id("S", "Reach it", 0)
-    th.cands = [{"body": 1, "life": 0, "tick": 3, "row": 3, "v": 40.0, "mile": 0, "jpg": th.jpg[3][1].result()},
-                {"body": 0, "life": 0, "tick": 6, "row": 6, "v": 5.0, "mile": reach, "jpg": th.jpg[6][0].result()}]
-    order = []
-    for _ in range(6):
-        th.tournament()
-        order.append(th.tour["mile"])
-        th.crown()
-    assert order == [0, again, 0, take, 0, reach], order
-    texts = [x for k, x in asked if k.startswith("g")]
-    assert "a later milestone on the way is \"Hit it again\"" in texts[1] and "empty list" in texts[1] and "later milestone" not in texts[0]
-    (m1, won1), (m3, won3) = th.goals_out[1], th.goals_out[3]
-    assert (m1, won1[0][0]) == (again, 1) and (m3, won3[0][0]) == (take, 0) and won3[0][1] >= 150 and won3[0][2] == 15.0
 
 
 def test_counter_ledger_pays_each_new_coin_once_and_ignores_flicker_and_jumps():
@@ -2653,3 +2335,11 @@ def test_the_event_sense_learns_verified_steps_and_ignores_other_named_events():
     bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
     st = train_loss(net, th, bt, P=8, w=only("ev"), S=4, KD=4)[1]
     assert st["ev_rows"] == 18 and st["ev_pos"] == 3
+
+
+def test_a_frozen_read_refuses_any_training_memory(tmp_path):
+    one = drv()
+    for extra in (["--resume-from", str(tmp_path)], ["--frontier-from", str(tmp_path / "f.npz")], ["--places-from", str(tmp_path / "p.json")]):
+        a = one.play_args(["--run", str(tmp_path / "r"), "--ckpt", "fresh:S", "--frozen", "1", "--envs", "1"] + extra)
+        with pytest.raises(SystemExit):
+            one.play(a)
