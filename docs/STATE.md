@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 00:50): the agent gets better from its own play (R412); tonight's chain of Terra-sparse runs toward a new star: bodies 21, 19 and 4 took their first (Chomp) stars (R419-R421); three false stars from the screen counter (fixed: a star counts after 30 s of steady screen reads); time near the post is falling; link 4 from 00:43, link 5 ~02:30, then a frozen read with no LLM (O17-curve, ~04:20)
+# State (core, 2026-11-06 01:25): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.18); three false stars fixed; frozen read with no LLM after link 4 (O17-curve ~02:30-04:15) decides whether link 5 runs
 
 ## Where the system stands (the truth, with sources)
 
@@ -13,8 +13,7 @@
 
 ## Frozen reads today (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
 
-- **R407/R410:** blind practice under-read the weights (final 5 pounds); with own pay reaching practice: v12 refit 24 pounds and a
-  star, final 21, control 11 (v12 > control p 0.02).
+- **R407/R410:** with own pay reaching practice, v12 refit 24 pounds and a star, final 21, control 11 (p 0.02).
 - **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min), 5 releases, 1 star; 23.9 Terra calls per body-h.
 - **R412 (O13-curve SP, seed 9104, ~52.6 body-h per arm):** pounds on the post start (20:52) 6 / final (06:52) 13 / O13-train end 17
   (end vs start p 0.017); lives on the post top 55 / 71 / 93 (p 0.0013); within 300 u 11.3 / 12.7 / 13.1 per body-h; release and star
@@ -45,15 +44,12 @@
 
 ## Tonight (the owner 19:58-20:12: "get me another star. no cheating pure learning", "only use terra when it is actually needed")
 
-- R417 (O15-trace2 SP): star progression in play - names not letters, held stars never checked, 11.6 Terra calls per body-h.
-- R418 (O15-on UP): stopped at 46 min for Terra spend (23.7 calls per body-h); 14 pounds (windows 2, 5, 7), no star. lab.py stop
-  SIGTERMs the group, so the replay ring and net.pt were lost (45-min checkpoint kept): end a live run early by touching its STOP.
-- Built: per-body star targets (b80ae283) - a body holding stars votes its own milestone among stars it does not hold, picks its
-  goals by it and gets Terra's spot picks; milestone ids stay unique (175824d4: O15-on's file had id 25 twice). No save copied
-  between consoles: each earns its own stars. In O15-on the 5 holders' reviews already named the slide's 1-star door, Koopa's race,
-  the summit and Whomp's Fortress (body 20 entered it).
-- Chain O16-1..5 (20:30-~05:30, 100 min each, from O15-on's 45-min checkpoint): Terra at about half - 6 reviews per 5 min, checks
-  at most 6 per minute, 1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25.
+- R417 (O15-trace2 SP) star progression in play. R418 (O15-on UP): stopped at 46 min for spend (23.7 Terra calls per body-h), 14
+  pounds; lab.py stop lost its replay ring and net.pt - end a live run early by touching its STOP.
+- Built: per-body star targets (b80ae283; a body holding stars votes, picks goals and gets spot picks for one it does not hold);
+  unique milestone ids (175824d4). No save copied between consoles: each earns its own stars.
+- Chain O16-1..5 (from 20:30, 100 min each, from O15-on's 45-min checkpoint): 6 reviews per 5 min, checks at most 6 per minute,
+  1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25.
 - R419 (O16-1 PP): body 21 (no star before) released the Chomp and took its first star at minute 78 (6 bodies now hold it); 23
   pounds (0.47 per course body-h, not rising; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens (checks 62%),
   meter 70%. The holders' milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057), then King
@@ -64,6 +60,10 @@
 - R421 (O16-3 BR, stopped at min 32 by STOP): bodies 19 and 0 had false stars (true counts 1 and 0); body 4's star was true. A star
   now counts only after 30 s of steady screen reads, paid at the change (e36a7a7c). Non-holders' time within 300 u of the post:
   4.0% / 3.8% / 1.9% of course time in links 1/2/3; their goals still 73-79% at Chomp's milestone; goals reached 31/29/22%.
+- O16-4 (00:43, both star fixes; bodies 0, 3, 19 corrected from their own screens at minute 2): first 32 min 3 pounds (0.18 per
+  course body-h), course entry to the post 61 s (link 1 45 s), Z 0.26 and stick-still 0.53 of ticks (O15-on 0.14, 0.40). Fixed for
+  link 5 (bac05236): each body votes its milestone only from reviews of bodies holding as many stars (holders had been sent to a
+  red-coins milestone from a non-holder's review). O17-curve amended: end O16-4, mid O16-2, start; link 5 only if end > start.
 - Then O17-curve (no LLM, real time, power-on, new saves, seed 9105): the chain's end vs its middle (O16-3) vs its start.
 
 ## Earlier (R400-R409)
