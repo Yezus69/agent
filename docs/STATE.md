@@ -1,9 +1,9 @@
-# State (core, 2026-11-06 04:25): frozen with no LLM, the night's Terra-sparse chain made a much WORSE player (R424: pounds on the post end 2 / mid 5 / start 16, castle reach 8.7 / 9.2 / 22.2 per body-h); the chain's start took a star with no LLM; link 5 cancelled; O18-dense (04:22) reruns link 1 at O15-on's Terra rates, then O18-curve (~06:15-08:00) reads it frozen
+# State (core, 2026-11-06 06:15): R425 - Terra at its full rate did not hold the Chomp play in training either (16 pounds in 43.8 course body-h, 0.37 vs the sparse link's 0.47, p 0.18), but body 8 took a first Chomp star; O18-curve (06:05-~07:50) reads dense end vs start vs sparse end, frozen, no LLM
 
 ## Where the system stands (the truth, with sources)
 
-- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 5 times in training with Terra in the loop
-  (R402-R405, R411) and 3 times by frozen weights with no LLM (R407 2, R410 1). No rung passed; every run is an instrument card.
+- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 9 times in training with Terra in the loop
+  (R402-R405, R411, R419-R421, R425) and 4 times by frozen weights with no LLM (R407 2, R410 1, R424 1). No rung passed.
 - **H7 (D054, 11-05):** every claim of skill is read from frozen weights, from power-on, no LLM, nothing carried over that holds
   an LLM's labels; LLM calls per body-hour must fall in training.
 - **Legitimate (audit 11-05, 6 runs, 16,900 lives, telemetry for evaluation only):** every restart is a power-on on the castle
@@ -61,11 +61,11 @@
   (start > end p 0.0006), post top 10 / 19 / 86 lives, castle reach 8.7 / 9.2 / 22.2 per body-h, deaths 365 / 403 / 899, coins
   296 / 297 / 1201, still 0.49 / 0.59 / 0.41 - the end is passive. The start took a star: body 3, three pounds in 5.6 s, the star at
   484 s (telemetry 0 -> 1; runs/lab/O17-curve2/20261106-023610/start_star_b3.png). Link 5 cancelled (pre-registered).
-- O18-dense (04:22): link 1 rerun from the same start (empty replay, as O16-1) at O15-on's Terra rates, the one variable; about 2
-  meter points (73% at 04:20; weekly reset Tue 11-10 07:20). Then O18-curve: dense end vs start vs O16-1's end, frozen, seed 9106.
-  Minutes 5-19: the whole fleet stood on the castle grounds jumping and pounding in place (still 0.83, course share 0.03; O16-1
-  0.4 and 0.5), restarted as lost 20-34 per minute; recovered by minute 23 (still 0.5, course 0.3). Cause not found: Terra's picks
-  were near the post, check reverts are pay-neutral, learner losses match O16-1's.
+- R425 (O18-dense VN, 04:22-06:04): link 1 rerun at O15-on's Terra rates (18.3 calls per body-h vs 6.9; 26.6M tokens; meter 73
+  -> 76): 16 pounds in 43.8 course body-h, 0.37 vs O16-1's 0.47 (p 0.18), halves 8 and 8. Minutes 5-19 the fleet stood on the
+  grounds jumping and pounding in place (grounds share 0.76; cause not found), then recovered; end still 0.41, Z 0.10 (sparse
+  chain's end 0.53, 0.26). One first Chomp star in training: body 8, three pounds in 3 s (telemetry 0 -> 1; star_b8.png).
+- O18-curve (06:05-~07:50, frozen, no LLM, seed 9106): dense end vs start vs O16-1's end - does Terra's rate decide the slide?
 
 ## Earlier (R400-R409)
 
