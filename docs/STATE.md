@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 02:30): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.47 -> 0.23 -> 0.10, R422 no star); frozen read with no LLM (O17-curve2, 02:36-~04:25, after R423's start-up crash) decides whether link 5 runs
+# State (core, 2026-11-06 04:25): frozen with no LLM, the night's Terra-sparse chain made a much WORSE player (R424: pounds on the post end 2 / mid 5 / start 16, castle reach 8.7 / 9.2 / 22.2 per body-h); the chain's start took a star with no LLM; link 5 cancelled; O18-dense (04:22) reruns link 1 at O15-on's Terra rates, then O18-curve (~06:15-08:00) reads it frozen
 
 ## Where the system stands (the truth, with sources)
 
@@ -48,24 +48,21 @@
   pounds; lab.py stop lost its replay ring and net.pt - end a live run early by touching its STOP.
 - Built: per-body star targets (b80ae283; a body holding stars votes, picks goals and gets spot picks for one it does not hold);
   unique milestone ids (175824d4). No save copied between consoles: each earns its own stars.
-- Chain O16-1..5 (from 20:30, 100 min each, from O15-on's 45-min checkpoint): 6 reviews per 5 min, checks at most 6 per minute,
-  1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25.
-- R419 (O16-1 PP): body 21 (no star before) released the Chomp and took its first star at minute 78 (6 bodies now hold it); 23
-  pounds (0.47 per course body-h; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens, meter 70%. The holders'
-  milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057).
-- R420 (O16-2 PP): body 19 took its first star (3 pounds in one life); body 3's star was FALSE (screen counter misread for 5 frames
-  on the castle grounds, true count 0; paid 50) - fixed for link 4: the counter returns to a lower count the screen shows steadily
-  for 30 s and held names are cut to it. Pounds 12 (0.23 per course body-h; stays on top 112, landing share 0.08 vs 0.14).
-- R421 (O16-3 BR, stopped at min 32 by STOP): bodies 19 and 0 had false stars (true counts 1 and 0); body 4's star was true. A star
-  now counts only after 30 s of steady screen reads, paid at the change (e36a7a7c). Non-holders' time within 300 u of the post:
-  4.0% / 3.8% / 1.9% of course time in links 1/2/3; their goals still 73-79% at Chomp's milestone; goals reached 31/29/22%.
-- R422 (O16-4 VN): no star, no release; 5 pounds in 51.8 course body-h (0.10; link 1 0.47, p 0.0003); stays on top 62 (link 1
-  159); course entry to the post 56 s; Terra 7.1 calls per body-h, 10.1M tokens, meter 73%. The star fixes held (no false star;
-  telemetry confirms 8 holders: 4, 9, 12, 14, 19, 20, 21, 28). Fixed for link 5 (bac05236): each body votes its milestone only
-  from reviews of bodies holding as many stars (holders had been sent to a red-coins milestone from a non-holder's review).
+- Chain O16-1..4 (20:30-02:25, 100 min each, from O15-on's 45-min checkpoint with an empty replay; Terra at about a third: 6
+  reviews per 5 min, checks <= 6 per min, 1 zoom, spot picks every 5 min, live looks every 2; 6.7-7.4 calls per body-h, ~10.5M
+  tokens and ~1 meter point per link). First Chomp stars for bodies 21 (R419), 19 (R420) and 4 (R421); 8 bodies hold it (telemetry).
+  Pounds per course body-h fell 0.47 / 0.23 / 0.16 / 0.10 (R419-R422); course entries per course body-h 36 / 30 / 18 / 20.
+- Three false stars (screen counter misreads, R420/R421) fixed: a star counts after 30 s of steady reads, paid at the change
+  (e36a7a7c); held names follow the steady count (4682e4a7); each body votes its milestone from same-stage reviews (bac05236).
+- Holders rate the post area ~30 vs non-holders ~45 but give only 0-10% of near-post rated frames - not the slide's main cause.
 - R423 (O17-curve BR): every frozen arm crashed at start - play()'s local 'live' shadowed the helper that turns the memory on (the
-  frozen path of a memory-trained network had never run; fixed 8d00ef82). O17-curve2 (02:36, no LLM, real time, power-on, new saves,
-  seed 9105): end O16-4 vs mid O16-2 vs start, read ~04:25; link 5 only if end > start.
+  frozen path of a memory-trained network had never run; fixed 8d00ef82).
+- R424 (O17-curve2 VN, frozen, no LLM, seed 9105, ~52 body-h per arm): end O16-4 / mid O16-2 / start O15-on-45min: pounds 2 / 5 / 16
+  (start > end p 0.0006), post top 10 / 19 / 86 lives, castle reach 8.7 / 9.2 / 22.2 per body-h, deaths 365 / 403 / 899, coins
+  296 / 297 / 1201, still 0.49 / 0.59 / 0.41 - the end is passive. The start took a star: body 3, three pounds in 5.6 s, the star at
+  484 s (telemetry 0 -> 1; runs/lab/O17-curve2/20261106-023610/start_star_b3.png). Link 5 cancelled (pre-registered).
+- O18-dense (04:22): link 1 rerun from the same start (empty replay, as O16-1) at O15-on's Terra rates, the one variable; about 2
+  meter points (73% at 04:20; weekly reset Tue 11-10 07:20). Then O18-curve: dense end vs start vs O16-1's end, frozen, seed 9106.
 
 ## Earlier (R400-R409)
 
