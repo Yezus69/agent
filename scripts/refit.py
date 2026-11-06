@@ -27,6 +27,8 @@ def load(r_, path):
         r_.t = int(z["t"])
         if "kept" in z.files:
             r_.meta[2] = int(z["kept"])
+        if "t_end" in z.files and int(z["t_end"]) > r_.t:
+            r_.meta[3] = int(z["t_end"]) - r_.c
 
 
 def main():

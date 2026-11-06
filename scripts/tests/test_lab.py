@@ -633,3 +633,24 @@ def test_this_agent_shell_is_not_the_owners_terminal(monkeypatch):
 def test_guard_on_owner_channels(cmd, tool, bad):
     assert blocked(cmd, tool=tool) is bad
 
+
+
+def test_stop_lets_an_agent_run_save_its_replay_before_any_signal(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    monkeypatch.setattr(lab, "STOP_WAIT", (1, 3))
+    monkeypatch.setattr(lab, "STOP_GRACE", 20)
+    cmd = ("mkdir -p $LAB_RUN/learn && echo x > $LAB_RUN/learn/config.json && while [ ! -f $LAB_RUN/learn/STOP ]; do sleep 0.1; done && sleep 1 "
+           "&& echo x > $LAB_RUN/learn/meta.json && sleep 60")
+    p = card(tmp_path, kind="instrument", arms=(), command=cmd)
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    r = json.loads((tmp_path / "state" / "active" / "Q1-C9.json").read_text())
+    base = Path(r["run"])
+    for _ in range(100):
+        if (base / "learn" / "config.json").exists():
+            break
+        time.sleep(0.1)
+    t0 = time.time()
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    assert (base / "learn" / "STOP").exists() and (base / "learn" / "meta.json").exists() and lab.run_pids(r) == [] and time.time() - t0 < 15

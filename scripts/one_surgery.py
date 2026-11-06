@@ -45,7 +45,7 @@ def windows_at(ring, rng, B, T, bodies=None, margin=64):
 
 def weights(a, b):
     out = {}
-    for k in a:
+    for k in [k for k in a if k in b and a[k].shape == b[k].shape]:
         p = part_of(k)
         d = out.setdefault(p, [0.0, 0.0])
         d[0] += float((b[k].float() - a[k].float()).pow(2).sum())

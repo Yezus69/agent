@@ -45,7 +45,7 @@ def main():
     for p in a.nets:
         net, _ = drv.load_net(p, dev)
         with torch.no_grad():
-            h = state(net, bt, W)[:, -1].float()
+            h = torch.cat([state(net, {k: v[j:j + 32] for k, v in bt.items()}, W)[:, -1].float() for j in range(0, len(far), 32)])
             ps, pb = policy(net.act(h, eff_of(bt["a"])[:, -1]).float())
             gs, gb = policy(net.gout(h, net.gemb(goal))[..., :NA].float())
         out["nets"][p] = {"pi_still": round(float(ps[:, STILL].mean()), 4), "pi_Z": round(float(pb[:, 2].mean()), 4), "pi_stick_entropy": round(float(-(ps * ps.clamp(min=1e-9).log()).sum(-1).mean()), 4),

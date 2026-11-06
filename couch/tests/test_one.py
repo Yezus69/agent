@@ -1161,7 +1161,7 @@ def test_the_event_head_and_terra_never_pay_one_moment_twice(tmp_path):
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
                         event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
-    th.paid_rows[(0, 0)] = {50}
+    th.paid_rows[(0, 0)] = {50: 1.0}
     p = {"ticks": list(range(0, 120, 3)), "row_off": 0, "life": 0}
     paid, named = th.events(0, p, {"events": [{"n": 17, "what": "x"}, {"n": 30, "what": "y"}]}, 2)
     assert named == [48, 87] and paid == [87] and float(ring.r[48, 0]) == 0.0 and float(ring.r[87, 0]) == 1.0 and int(ring.ev[48, 0]) == 1
@@ -1970,9 +1970,9 @@ def test_a_milestone_finds_its_star_by_name_in_any_plan_and_ranks_by_name(tmp_pa
 
 def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_takes(tmp_path):
     me, plan0, plan1 = thinker_stub(tmp_path, held={9: ["Behind Chain Chomp's Gate"]})
-    assert [s["star"] for s in me.plan_for(9, 1)] == ["Find the 8 Red Coins"] and len(me.plan_for(3, 1)) == 2 and [s["star"] for s in me.plan_for(9, 0)] == ["Big Bob-omb on the Summit"]
+    assert [s["star"] for s in me.plan_for(9, 1)] == ["Find the 8 Red Coins"] and len(me.plan_for(3, 1)) == 2 and len(me.plan_for(9, 0)) == 2
     me.held_names[4] = ["behind chain chomps gate", "find the 8 red coins"]
-    assert len(me.plan_for(4, 1)) == 2
+    assert [s["star"] for s in me.plan_for(4, 1)] == ["Find the 8 Red Coins"]
     me.mile_text = {5: ("Big Bob-omb on the Summit", "climb", "")}
     me.body_miles = lambda: np.array([5] * 10)
     me.took(2)
@@ -2080,7 +2080,7 @@ def test_the_plan_prompt_names_the_stars_held():
     assert "holds 0 stars. From the manual" in game_rubric_prompt("brief", 0)
 
 
-def test_a_plan_asked_for_without_names_still_names_the_stars_held_by_the_bodies_at_that_count(tmp_path):
+def test_one_plan_per_star_count_lists_every_star_and_each_body_leaves_out_only_its_own(tmp_path):
     from types import SimpleNamespace
     from scripts.one import Thinker
     asked = []
@@ -2089,10 +2089,7 @@ def test_a_plan_asked_for_without_names_still_names_the_stars_held_by_the_bodies
     me = SimpleNamespace(run=tmp_path, notes={}, asks={}, s2=s2, brief="b", held=lambda i: {3: 1, 4: 0, 5: 1}[i],
                          held_names={3: ["behind chain chomps gate"], 4: ["big bobomb on the summit"], 5: ["behind chain chomps gate"]})
     assert Thinker.book.__get__(me)(1) is None
-    assert len(asked) == 1 and "among them behind chain chomps gate - so leave" in asked[0] and "summit" not in asked[0]
-    me.asks = {}
-    Thinker.book.__get__(me)(1, ["find the 8 red coins"])
-    assert "among them find the 8 red coins - so leave" in asked[1]
+    assert len(asked) == 1 and "leave those out" not in asked[0] and "up to 8" in asked[0]
 
 
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
@@ -2417,7 +2414,12 @@ def test_a_resumed_run_keeps_each_star_counts_own_pay_reference(tmp_path):
     one.seed_pay(pay, str(tmp_path / "lives.jsonl"))
     pay.lay = np.array([0, 1])
     thr = pay.thr(0.5)
-    assert len(pay.all) == 51 and abs(thr[0] - 9.2) < 1e-6 and abs(thr[1] - 3.2) < 1e-6
+    assert len(pay.all) == 51 and abs(thr[0] - 9.15) < 1e-6 and abs(thr[1] - 3.2) < 1e-6
+    for k in range(25):
+        pay(np.array([0.0, 0.0]), np.ones(2, bool))
+        pay(np.array([0.5, 0.0]), np.ones(2, bool))
+        pay.reset(0)
+    assert pay.thr(0.5)[0] >= 5.0
 
 
 def test_a_resumed_teacher_knows_the_milestones_of_stars_only_holders_chase(tmp_path):
@@ -2446,3 +2448,52 @@ def test_lambda_returns_in_one_matrix_product_equal_the_backward_recursion():
     with torch.autocast("cpu", torch.bfloat16):
         Gb = lam_returns(r, v)
     assert Gb.dtype == torch.float32 and torch.allclose(Gb, ref, atol=1e-4), (Gb - ref).abs().max()
+
+
+def test_a_checked_step_pays_its_full_price_whether_terras_review_or_its_check_answers_first(tmp_path):
+    for review_first in (True, False):
+        one, ring, th = check_thinker(tmp_path / str(review_first))
+        th.anchor(0, 100, 0, 0.9)
+        th.step(150, 0)
+        c = th.cq.pop()
+        n = c["ticks"].index(110) + 1
+        p = {"row_off": 0, "ticks": list(range(100, 130, 3)), "life": 0}
+        if review_first:
+            th.events(0, p, {"events": [{"n": 4, "what": "pounded"}]}, 3)
+        th.verdict(c, {"done": True, "milestone": "hit it", "frame": n, "what": "it sank"})
+        if not review_first:
+            th.events(0, p, {"events": [{"n": 4, "what": "pounded"}]}, 3)
+        assert abs(float(ring.r[100:130, 0].sum()) - 3.0) < 1e-6, (review_first, float(ring.r[100:130, 0].sum()))
+
+
+def test_a_replay_saved_while_play_went_on_resumes_after_the_rows_the_save_overwrote(tmp_path):
+    ring = Ring(10 * 2, 2)
+    for _ in range(25):
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                 np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    real = np.savez
+
+    def slow(path, **kw):
+        real(path, **kw)
+        for _ in range(3):
+            ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                     np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    np.savez = slow
+    try:
+        ring.save(tmp_path / "r.npz")
+    finally:
+        np.savez = real
+    back = Ring(10 * 2, 2)
+    back.load(tmp_path / "r.npz")
+    assert back.t == 25 and back.lo() == 28 - 10 and Ring(10 * 2, 2).lo() == 0
+
+
+def test_a_taken_star_is_named_from_terras_look_at_the_grab_not_from_the_vote(tmp_path):
+    from scripts.one import Thinker
+    me, _, _ = thinker_stub(tmp_path, held={2: ["big bobomb on the summit"]})
+    named = Thinker.named.__get__(me)
+    named(2, "Find the 8 Red Coins", 0)
+    assert me.held_names[2] == ["find the 8 red coins"] and json.load(open(tmp_path / "held.json"))["2"] == ["find the 8 red coins"]
+    named(2, "Big Bob-omb on the Summit", 1)
+    named(2, "", 0)
+    assert me.held_names[2] == ["find the 8 red coins"]

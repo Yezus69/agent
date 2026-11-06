@@ -609,8 +609,7 @@ class Thinker:
             return self.notes[h]
         f = self.asks.get(h)
         if f is None:
-            names = list(names) or sorted({q for i, v in self.held_names.items() if int(self.held(i)) == h for q in v})
-            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=True, names=names), [], schema=GAME_RUBRIC, key=f"rubric{h}")
+            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, most=8, fine=True), [], schema=GAME_RUBRIC, key=f"rubric{h}")
         elif f.done():
             ans = f.result() or {}
             del self.asks[h]
@@ -666,7 +665,7 @@ class Thinker:
         return self.canon(plan[j].get("star")) if 0 <= j < len(plan) else ""
 
     def plan_for(self, i, h):
-        mine = self.held_names.get(int(i), [])
+        mine = self.held_names.get(int(i), [])[:max(0, int(h))]
         rub = self.book(h, mine)
         if rub is None:
             return None
@@ -678,6 +677,15 @@ class Thinker:
             self.held_names[int(i)].append(name)
             json.dump({str(k): v for k, v in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
             self.regroup()
+
+    def named(self, i, name, h):
+        name = self.canon(name)
+        v = self.held_names.setdefault(int(i), [])
+        if name and len(v) > h and not same_star(v[h], name) and not any(same_star(name, q) for q in v[:h]):
+            v[h] = name
+            json.dump({str(k): w for k, w in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
+            self.regroup()
+            self.stats["star_renamed"] = self.stats.get("star_renamed", 0) + 1
 
     def unheld(self, i, k):
         v = self.held_names.get(int(i), [])
@@ -894,7 +902,7 @@ class Thinker:
         self.stats["check_answered"] += bool(ans)
         rows = np.arange(max(c["ticks"][c["ctx"]] + off, ring.lo()), min(c["ticks"][-1] + off, ring.t - 1) + 1)
         rows = rows[ring.lid[rows % ring.c, i] == life] if len(rows) else rows
-        evr, full = self.ev_rows.setdefault((i, life), set()), self.paid_rows.setdefault((i, life), set())
+        evr, full = self.ev_rows.setdefault((i, life), set()), self.paid_rows.setdefault((i, life), {})
         pay, rev, r_ = 0.0, 0, None
         got = sorted((int(f["n"]), float(f["progress"])) for f in ans.get("frames") or [] if isinstance(f, dict) and isinstance(f.get("n"), (int, float))
                      and isinstance(f.get("progress"), (int, float)) and 1 <= int(f["n"]) <= len(c["ticks"]))
@@ -905,15 +913,14 @@ class Thinker:
         if done:
             r_ = int(c["ticks"][fr - 1] + off)
             if ring.lo() <= r_ < ring.t and ring.lid[r_ % ring.c, i] == life:
-                if not any(abs(r_ - q) <= 30 for q in full):
-                    prov = [q for q in evr if abs(r_ - q) <= 30]
-                    pay = max(0.0, target - (float(self.a.ev_pay) if prov else 0.0))
-                    evr.difference_update(prov)
-                    full.update(prov)
-                    if pay > 0 and not ring.dead[r_ % ring.c, i] and ring.reward(r_, i, pay):
-                        full.add(r_)
-                    else:
-                        pay = 0.0
+                prov = [q for q in evr if abs(r_ - q) <= 30]
+                pay = max(0.0, target - sum(v for q, v in full.items() if abs(r_ - q) <= 30) - (float(self.a.ev_pay) if prov else 0.0))
+                evr.difference_update(prov)
+                full.update({q: float(self.a.ev_pay) for q in prov})
+                if pay > 0 and not ring.dead[r_ % ring.c, i] and ring.reward(r_, i, pay):
+                    full[r_] = full.get(r_, 0.0) + pay
+                else:
+                    pay = 0.0
                 hit = np.arange(r_ - 2, r_ + 4)
                 hit = hit[(hit >= ring.lo()) & (hit < ring.t)]
                 ring.ev[hit % ring.c, i] = np.maximum(ring.ev[hit % ring.c, i], 2 if ladder else 1)
@@ -1109,7 +1116,7 @@ class Thinker:
             r_ = k + off
             if ring.lo() <= r_ < ring.t and ring.ev[r_ % ring.c, i] < 1:
                 ring.ev[r_ % ring.c, i] = 0
-        done = self.paid_rows.setdefault((int(i), int(p["life"])), set())
+        done = self.paid_rows.setdefault((int(i), int(p["life"])), {})
         evr = self.ev_rows.setdefault((int(i), int(p["life"])), set())
         paid, named = [], []
         for n_ in evs[:self.a.events_max]:
@@ -1121,13 +1128,13 @@ class Thinker:
             seen = [q for q in evr if abs(r_ - q) <= 30]
             if seen:
                 evr.difference_update(seen)
-                done.update(seen)
+                done.update({q: float(self.a.ev_pay) for q in seen})
                 continue
             if any(abs(r_ - q) <= 30 for q in done):
                 continue
             if self.a.event_pay > 0 and ring.lo() <= r_ < ring.t and not ring.dead[r_ % ring.c, i] and ring.reward(r_, i, self.a.event_pay):
                 paid.append(int(r_))
-                done.add(int(r_))
+                done[int(r_)] = float(self.a.event_pay)
         self.stats["ev_labelled"] = self.stats.get("ev_labelled", 0) + len(p["ticks"])
         self.stats["events"] = self.stats.get("events", 0) + len(paid)
         return paid, named
@@ -1144,6 +1151,8 @@ class Thinker:
             self.name(i, p, ans)
             if p["kind"] == "zoom":
                 self.stats["zoomed"] += bool(got)
+                if p.get("star") and ans.get("took"):
+                    self.named(i, self.star_of(ans.get("took"), self.plan_for(i, p["held"]) or []), int(p["held"]))
                 self.rate(i, [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["lo"], p["hi"])
                 paid, named = self.events(i, p, ans, 2, dense=True) if got else ([], [])
                 row["events_paid"], row["events_named"] = paid, named
@@ -1217,9 +1226,15 @@ class Thinker:
         imgs = life_sheets([self.frame(k, i) for k in zk], [f"#{n + 1}  t={(k - born) / 10:.1f}s" for n, k in enumerate(zk)])
         key = f"z{self.stats['rounds']:03d}_{self.stats['zoom_asked']:04d}_b{i}"
         text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.plan_for(i, p["held"]) or [], near(zk[0]), near(zk[-1]))
+        schema = ZOOM_EVENTS
+        if p.get("star"):
+            text = text.rsplit(" Answer with JSON:", 1)[0] + (" Mario touches a star in these frames. Say which star it is, as \"took\": its letter in the list of stars above. Answer with JSON: "
+                                                              "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"events\": [{\"n\": <frame number>, "
+                                                              "\"what\": \"<a few words>\"}, ...], \"took\": \"<letter>\"}, one frames entry per frame, in order.")
+            schema = {"type": "object", "properties": dict(ZOOM_EVENTS["properties"], took={"type": "string"}), "required": ZOOM_EVENTS["required"] + ["took"], "additionalProperties": False}
         self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
                              "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"], "mile": p.get("mile", -1),
-                             "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
+                             "fut": self.s2.ask(text, imgs, schema=schema, key=key, scale=1)})
         self.stats["zoom_asked"] += 1
 
     def close(self):
@@ -1406,8 +1421,7 @@ def seed_pay(fpay, path):
         rows = [r for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0]
         fpay.all = [float(r["peak"]) for r in rows][-fpay.keep:]
         for r in rows:
-            if "lay" in r:
-                fpay.hist.setdefault(int(r["lay"]), []).append(float(r["peak"]))
+            fpay.hist.setdefault(int(r.get("lay", 0)), []).append(float(r["peak"]))
         fpay.hist = {L: v[-fpay.keep:] for L, v in fpay.hist.items()}
 
 

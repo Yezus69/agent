@@ -1,4 +1,6 @@
+import io
 import json
+import zipfile
 
 import numpy as np
 import torch
@@ -427,7 +429,7 @@ class Ring:
         self.meta[0] = v
 
     def lo(self):
-        return max(0, self.t - self.c)
+        return max(0, self.t - self.c, int(self.meta[3]))
 
     def add(self, x, a, f, lit, h, mode, lid, sc):
         k, t = self.t % self.c, self.t
@@ -484,7 +486,12 @@ class Ring:
         return self.r[k, i] - self.cnt[k, i]
 
     def save(self, path):
-        np.savez(path, **{k: getattr(self, k) for k in SPEC}, t=self.t, kept=int(self.meta[2]))
+        t0 = self.t
+        np.savez(path, **{k: getattr(self, k) for k in SPEC}, t=t0, kept=int(self.meta[2]))
+        b = io.BytesIO()
+        np.save(b, np.int64(self.t))
+        with zipfile.ZipFile(path, "a") as zf:
+            zf.writestr("t_end.npy", b.getvalue())
 
     def load(self, path):
         with np.load(path) as z:
@@ -494,6 +501,8 @@ class Ring:
             self.t = int(z["t"])
             if "kept" in z.files:
                 self.meta[2] = int(z["kept"])
+            if "t_end" in z.files and int(z["t_end"]) > self.t:
+                self.meta[3] = int(z["t_end"]) - self.c
 
 
 def windows(ring, rng, B, T, bodies=None, margin=64, tries=8):

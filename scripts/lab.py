@@ -43,6 +43,7 @@ SHELL_TOOLS = ("Bash", "Monitor", "mcp__terminal__run_in_terminal")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
 WINDOW_H = 2
 STOP_WAIT = (10, 5)
+STOP_GRACE = 1200
 
 
 def git(*args, cwd=None):
@@ -478,6 +479,14 @@ def cmd_stop(a):
         return 1
     r = json.loads(p.read_text())
     if r.get("boot") == boot_id():
+        base, t0 = Path(r["run"]), time.time()
+        runs = [f.parent for f in list(base.glob("config.json")) + list(base.glob("*/config.json"))]
+        for d in runs:
+            (d / "STOP").touch()
+        for _ in range(STOP_GRACE * 10 if runs else 0):
+            if not running(r) or all((d / "meta.json").exists() and (d / "meta.json").stat().st_mtime >= t0 for d in runs):
+                break
+            time.sleep(0.1)
         for sig, wait in zip((signal.SIGTERM, signal.SIGKILL), STOP_WAIT):
             if not running(r):
                 break
