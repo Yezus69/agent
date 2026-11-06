@@ -51,8 +51,8 @@
 - Practice rows are never imitated. The policy imitates the planner's travel picks, 43-47% of them more than 1,000 u from the post.
 - Passivity: imagination stops preferring movement as the heads sharpen (score gap 0.18 -> 0.05); frozen still share start 0.41,
   chain 0.49-0.59. R430: at play time the planner's still candidates are not the cause; the policy's own picks are.
-- R428-R429 (parent session): the stored DINOv3 tokens barely tell Mario on the post top from beside it (AUC 0.61 whole frame,
-  0.57-0.70 centre); O22-eyes tests finer DINOv3 features.
+- **R431 (O22-eyes, full frames):** the agent's own 64-number tokens read on the post top vs beside 0.973, in the air vs standing
+  0.911; full 768 / 2x grid / 2x zoom add +0.01-0.02. R428-R429's low scores were an under-regularised probe. Eyes fine; learning not.
 - Holders steered to the Summit never rose above y = 1,486 u in O18-dense. Steering works; climbing is not learned.
 
 ## Next (the owner's pick; Codex meter 76% until Tue 11-10 07:20; no Terra run without his go)

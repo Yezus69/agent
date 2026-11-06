@@ -152,3 +152,6 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   around post pounds (does it segment the post, the Chomp and Mario, and does the post's mask shrink?), plus a DINOv3-token probe
   of a sunk vs a raised post. `scripts/lab.py prior SAM segmentation masks objects`: 0 hits (A45 and A47 are in
   runs/review_2026-10-25/CATALOGUE.md).
+  11-06 10:45 update, R431: the agent's own DINOv3 tokens already read on the post top vs beside (0.973) and in the air vs standing
+  (0.911) on full frames; finer DINOv3 adds +0.01-0.02. Perception is not the gap for these facts, so SAM 3 is not needed for them;
+  its only open use would be an effect sense (what changed), which the agent's own world model on these tokens should try first.
