@@ -15,7 +15,7 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   TR=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn
   NET=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn/net.pt
-  cp -r /home/yezus/agent/runs/core/saves/o8 $LAB_RUN/saves
+  cp -r /home/yezus/agent/runs/core/saves/o8_pre_O15on $LAB_RUN/saves
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn --envs 32 --minutes 100 --ckpt $NET --resume-from $TR --keep-min 15 --device cuda:2 --gpus 2 --learn-device cuda:1 --dream-device cuda:0 --seed 661 --judge-every 0 --mem 1 --archive 1 --saves $LAB_RUN/saves > $LAB_RUN/learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/post_read.py $LAB_RUN/learn 30 > $LAB_RUN/post_read.json 2>&1
   ~/venvs/gpu/bin/python scripts/window_read.py $LAB_RUN/learn > $LAB_RUN/window_read.json 2>&1
@@ -25,6 +25,6 @@ command: |
 
 11-05 night. O15-off re-run after R416 (BR): there the progress sense drifted once the 47-minute replay held no Terra-rated
 moment of current play (from about minute 45), because one imagination term trained it toward its own real-state value; that
-term is deleted (a4c6af6c). Same command, seed, weights, state and saves source as O15-off (a copy of runs/core/saves/o8 taken at
-launch, before O15-on touches o8); the drift checks are in the falsifier. It runs after O15-trace2 and before O15-on, because it
-spends no Codex and says whether the fix holds where the old code broke before Terra's calls are spent on O15-on.
+term is deleted (a4c6af6c). Same command, seed, weights, state and saves as O15-off: runs/core/saves/o8_pre_O15on is a copy of
+the lineage saves taken at 19:27, identical to o8 before O15-on plays on it; the drift checks are in the falsifier. It runs after
+O15-on and its frozen read (the owner, 19:26: "i want results" - the Terra-on curve comes first).
