@@ -126,7 +126,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
-            "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "awr_center": getattr(a, "awr_center", 0.0), "imag_pi": getattr(a, "imag_pi", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
+            "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
             "mem": getattr(a, "mem", 0.0)}
 
@@ -2063,8 +2063,6 @@ def play_args(argv):
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
-    ap.add_argument("--imag-pi", type=float, default=1.0, help="weight of making the policy on imagined states match the policy on the real ones")
-    ap.add_argument("--awr-center", type=float, default=0.0, help="1: the advantage weights are re-centred to mean zero over the batch, so the update moves the policy only toward better-than-average outcomes instead of also copying the executed actions (practice holds the stick still on 88 percent of its rows)")
     ap.add_argument("--prog-w", type=float, default=1.0)
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")

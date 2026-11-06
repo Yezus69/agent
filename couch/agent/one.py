@@ -768,7 +768,6 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if int(rk.sum()):
             pg = net.prog(hx).float()[:, 0]
             l_ih = l_ih + (F.huber_loss(pg, torch.nan_to_num(rt)[bb, tgt] / 5.0, delta=2.0, reduction="none") * rk).sum() / rk.sum()
-        l_ih = l_ih + w.get("imag_pi", 1.0) * (kl_probs(probs(net.act(ht, e[bb, tgt]).float()).detach(), net.act(hx, e[bb, tgt]).float()) * m).sum() / ms
         if evl is not None:
             e_on = ((evl[bb, tgt] >= 0) & (evl[bb, tgt] != 1)).float() * m
             if int(e_on.sum()):
@@ -800,9 +799,6 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     pm = fresh * jd[:, P:]
     A = A_raw * pm
     wt, wc = centred(A.reshape(-1), pm.reshape(-1), w.get("sig", 0.5), w.get("beta", 1.0))
-    if w.get("awr_center", 0.0):
-        pf = pm.reshape(-1)
-        wc = (wt - (wt * pf).sum() / pf.sum().clamp(min=1.0)) * pf
     lp = logp(lg, act[:, P:])
     l_awr = -(wc.view(B, -1) * lp).sum() / pm.sum().clamp(min=1.0)
     l_sil = zero
