@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 01:25): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.18); three false stars fixed; frozen read with no LLM after link 4 (O17-curve ~02:30-04:15) decides whether link 5 runs
+# State (core, 2026-11-06 02:30): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.47 -> 0.23 -> 0.10, R422 no star); frozen read with no LLM (O17-curve, 02:28-~04:20) decides whether link 5 runs
 
 ## Where the system stands (the truth, with sources)
 
@@ -60,11 +60,11 @@
 - R421 (O16-3 BR, stopped at min 32 by STOP): bodies 19 and 0 had false stars (true counts 1 and 0); body 4's star was true. A star
   now counts only after 30 s of steady screen reads, paid at the change (e36a7a7c). Non-holders' time within 300 u of the post:
   4.0% / 3.8% / 1.9% of course time in links 1/2/3; their goals still 73-79% at Chomp's milestone; goals reached 31/29/22%.
-- O16-4 (00:43, both star fixes; bodies 0, 3, 19 corrected from their own screens at minute 2): first 32 min 3 pounds (0.18 per
-  course body-h), course entry to the post 61 s (link 1 45 s), Z 0.26 and stick-still 0.53 of ticks (O15-on 0.14, 0.40). Fixed for
-  link 5 (bac05236): each body votes its milestone only from reviews of bodies holding as many stars (holders had been sent to a
-  red-coins milestone from a non-holder's review). O17-curve amended: end O16-4, mid O16-2, start; link 5 only if end > start.
-- Then O17-curve (no LLM, real time, power-on, new saves, seed 9105): the chain's end vs its middle (O16-3) vs its start.
+- R422 (O16-4 VN): no star, no release; 5 pounds in 51.8 course body-h (0.10; link 1 0.47, p 0.0003); stays on top 62 (link 1
+  159); course entry to the post 56 s; Terra 7.1 calls per body-h, 10.1M tokens, meter 73%. The star fixes held (no false star;
+  telemetry confirms 8 holders: 4, 9, 12, 14, 19, 20, 21, 28). Fixed for link 5 (bac05236): each body votes its milestone only
+  from reviews of bodies holding as many stars (holders had been sent to a red-coins milestone from a non-holder's review).
+- O17-curve (02:28, no LLM, real time, power-on, new saves, seed 9105): end O16-4 vs mid O16-2 vs start; link 5 only if end > start.
 
 ## Earlier (R400-R409)
 
