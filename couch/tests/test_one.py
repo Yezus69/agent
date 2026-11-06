@@ -2343,7 +2343,7 @@ def test_the_event_sense_learns_verified_steps_and_ignores_other_named_events():
 
 def test_a_frozen_read_refuses_any_training_memory(tmp_path):
     one = drv()
-    for extra in (["--resume-from", str(tmp_path)], ["--frontier-from", str(tmp_path / "f.npz")], ["--places-from", str(tmp_path / "p.json")], ["--pay-from", str(tmp_path / "l.jsonl")]):
+    for extra in (["--resume-from", str(tmp_path)], ["--places-from", str(tmp_path / "p.json")], ["--pay-from", str(tmp_path / "l.jsonl")]):
         a = one.play_args(["--run", str(tmp_path / "r"), "--ckpt", "fresh:S", "--frozen", "1", "--envs", "1"] + extra)
         with pytest.raises(SystemExit):
             one.play(a)

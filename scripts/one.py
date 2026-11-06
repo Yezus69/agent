@@ -1422,8 +1422,8 @@ def play(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     n, dev = a.envs, torch.device(a.device)
     learn = not a.frozen
-    if a.frozen and (a.resume_from or a.frontier_from or a.places_from or a.pay_from):
-        raise SystemExit("a frozen read starts from the weights alone (H7): no --resume-from, --frontier-from, --places-from or --pay-from")
+    if a.frozen and (a.resume_from or a.places_from or a.pay_from):
+        raise SystemExit("a frozen read starts from the weights alone (H7): no --resume-from, --places-from or --pay-from")
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
@@ -1497,11 +1497,6 @@ def play(a):
     mem_on = a.mem > 0 or live(net.mem_out)
     mem_now = torch.zeros(n, NMEM, device=dev)
     front = Frontier(a.front_cap)
-    if src is not None and (src / "frontier.npz").exists():
-        front.load(src / "frontier.npz")
-    elif a.frontier_from:
-        front.load(a.frontier_from)
-    front.tgw[:], front.mile[:], front.won[:], front.moves, front.pmoves, front.mplaces = 0.0, -1, False, {}, {}, []
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
@@ -2083,7 +2078,6 @@ def play_args(argv):
     ap.add_argument("--lost-s", type=float, default=90.0)
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
     ap.add_argument("--front-cap", type=int, default=4096)
-    ap.add_argument("--frontier-from", default="")
     ap.add_argument("--places-from", default="", help="Terra's canonical places (places.json) to start the place book with")
     ap.add_argument("--judge-every", type=float, default=240.0)
     ap.add_argument("--judge-review", type=int, default=16)
