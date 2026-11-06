@@ -2156,6 +2156,38 @@ def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_thos
     assert me.body_miles()[9] == 1
 
 
+def test_a_body_listed_with_more_stars_than_its_screen_steadily_shows_drops_the_latest_and_a_misread_star_is_undone(tmp_path):
+    from couch.agent.hud import Ledger
+    from scripts.one import Thinker
+    chomp = "behind chain chomps gate"
+    me, _, _ = thinker_stub(tmp_path, held={3: [chomp], 5: [chomp]})
+    me.unheld = Thinker.unheld.__get__(me)
+    me.regroup()
+    L, s = Ledger(8), np.zeros(8, int)
+    s[5] = 1
+    ev = []
+
+    def play(t0, t1):
+        for t in range(t0, t1):
+            ev.extend(L.step(t, [-1] * 8, s, [False] * 8, [False] * 8))
+        return [me.unheld(int(i), int(L.star_ref[i])) for i in np.flatnonzero(L.steady())]
+
+    assert play(0, 200) == [] and me.held_names[3] == [chomp]
+    play(200, 320)
+    assert me.held_names == {3: [], 5: [chomp]} and set(me.own_miles) == {5}
+    s[6] = 1
+    play(320, 325)
+    me.held_names[6] = [chomp]
+    s[6] = 0
+    assert not any(play(325, 600)) and me.held_names[6] == [chomp] and L.held(6) == 1
+    play(600, 640)
+    assert me.held_names[6] == [] and L.held(6) == 0
+    assert json.load(open(tmp_path / "held.json")) == {"3": [], "5": [chomp], "6": []}
+    s[6] = 1
+    play(640, 660)
+    assert [(i, k) for i, _, k, _ in ev] == [(6, "star"), (6, "star")] and L.held(6) == 1 and L.held(5) == 1
+
+
 def test_a_body_without_spots_of_its_own_milestone_is_not_sent_to_another_stars_spots():
     from couch.agent.one import Frontier
     one = drv()

@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 22:20): the agent gets better from its own play (R412); without Terra its progress sense drifted (R416, fixed); tonight a chain of five 100-min Terra-sparse runs toward a new star (O16-1..5, 20:30-~05:30) - link 1 gave body 21 its first star at 6.9 Terra calls per body-h (R419) - then a frozen read with no LLM (O17-curve, ~05:30-07:15)
+# State (core, 2026-11-06 00:20): the agent gets better from its own play (R412); tonight a chain of five 100-min Terra-sparse runs toward a new star (O16-1..5, 20:30-~05:50): bodies 21 and 19 took their first stars (R419, R420), one false star on body 3 (screen misread, fixed for link 4); pounds on the post fell 23 -> 12; then a frozen read with no LLM (O17-curve, ~05:50-07:35)
 
 ## Where the system stands (the truth, with sources)
 
@@ -15,8 +15,7 @@
 
 - **R407/R410:** blind practice under-read the weights (final 5 pounds); with own pay reaching practice: v12 refit 24 pounds and a
   star, final 21, control 11 (v12 > control p 0.02).
-- **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min, no trend across windows), 5 releases, 1 star.
-  Terra calls did not fall: 23.9 per body-h vs 24.0 (O11-6) - the check-rate cap binds, so screening only shortened the queue.
+- **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min), 5 releases, 1 star; 23.9 Terra calls per body-h.
 - **R412 (O13-curve SP, seed 9104, ~52.6 body-h per arm):** pounds on the post start (20:52) 6 / final (06:52) 13 / O13-train end 17
   (end vs start p 0.017); lives on the post top 55 / 71 / 93 (p 0.0013); within 300 u 11.3 / 12.7 / 13.1 per body-h; release and star
   1 each for final and end; castle reach flat (21.5 / 23.5 / 20.7). Stays on the top 28 / 35 / 46: landing share 0.14 / 0.29 / 0.24,
@@ -25,13 +24,11 @@
 ## Without Terra the system broke (R416, O15-off BR, 17:21-19:03, Terra off, 0 Codex)
 
 - Once the 47-minute replay held no Terra-rated moment of current play (minute ~45), the progress sense lost its scale: median on
-  the run's own rows 1 -> 12 -> -350 -> -13,000 (45, 60, 100 min); own pay 6 -> 24,487 per minute; planner gain 0.18 -> 535; the
-  stick held still 92% of ticks in minutes 41-47; 1444 lost restarts. 19 pounds on the post (5.7 per 30 min); end weights unusable.
+  the run's own rows 1 -> -13,000 (45 -> 100 min); own pay 6 -> 24,487 per minute; the stick held still 92%; end weights unusable.
 - Cause: v7's imagination term trained the progress head on imagined states toward its own real-state value; nothing anchored that
   value on unrated rows, so it drifted at the optimiser's step size (end: its only pull, 1095). Deleted (a4c6af6c, test fails on the
   old code); the rated imagination term stays. Surgery now reports the progress spread; every card checks own pay per minute.
-- Audit of every other learned target: all are labels, returns or bounded probabilities anchored on the same rows; this was the
-  only head trained toward itself. Diagnostic only: on its own play the off arm's policy P(Z) airborne vs standing rose 0.48 -> 0.67.
+- Audit of every other learned target: all are labels, returns or bounded probabilities anchored on the same rows.
 
 ## Why the agent does not get better from its own successes (11-05 afternoon; O13-train telemetry and pads, evaluation only)
 
@@ -64,6 +61,9 @@
   pounds (0.47 per course body-h, not rising; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens (checks 62%),
   meter 70%. The holders' milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057), then King
   Bob-omb's 'cross the battlefield' and 'enter Bob-omb Battlefield'. Link 2 (O16-2) from 22:17 logs goals per holder.
+- R420 (O16-2 PP): body 19 took its first star (3 pounds in one life); body 3's star was FALSE (screen counter misread for 5 frames
+  on the castle grounds, true count 0; paid 50) - fixed for link 4: the counter returns to a lower count the screen shows steadily
+  for 30 s and held names are cut to it. Pounds 12 (0.23 per course body-h; stays on top 112, landing share 0.08 vs 0.14).
 - Then O17-curve (no LLM, real time, power-on, new saves, seed 9105): the chain's end vs its middle (O16-3) vs its start.
 
 ## Earlier (R400-R409)

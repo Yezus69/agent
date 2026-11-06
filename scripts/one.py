@@ -894,6 +894,15 @@ class Thinker:
             json.dump({str(k): v for k, v in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
             self.regroup()
 
+    def unheld(self, i, k):
+        v = self.held_names.get(int(i), [])
+        if len(v) <= k:
+            return 0
+        self.held_names[int(i)] = v[:k]
+        json.dump({str(q): w for q, w in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
+        self.regroup()
+        return len(v) - k
+
     def step_done(self, i, life, c, ans):
         k = self.mkey(c["mile"])
         dm = self.mile_id(k[0], ans.get("milestone"), c["held"]) if k else -1
@@ -2609,6 +2618,11 @@ def play(a):
                 t_save = time.time()
             if time.time() - t_log >= a.log_every:
                 now = time.time()
+                if thinker is not None and counters is not None:
+                    for i in np.flatnonzero(counters.steady()):
+                        k = thinker.unheld(int(i), int(counters.star_ref[i]))
+                        if k:
+                            jsonl(run / "events.jsonl", {"kind": "unheld", "tick": int(t), "body": int(i), "held": int(counters.star_ref[i]), "dropped": k})
                 steps = max(acc["ticks"] // n, 1)
                 pr = acc["stick"] / max(acc["stick"].sum(), 1)
                 rowl = {"tick": t, "row": t + off, "minutes": round((now - t_wall) / 60, 3), "body_hours": round(t * n / 36000, 4), "env_steps_per_s": round(acc["ticks"] / (now - t_log), 1),

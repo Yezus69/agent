@@ -285,10 +285,12 @@ class Relabel:
 
 
 class Ledger:
-    def __init__(self, n, hold=3, star_hold=5, step=5, gap=30):
-        self.n, self.hold, self.star_hold, self.step_max, self.gap = n, hold, star_hold, step, gap
+    def __init__(self, n, hold=3, star_hold=5, step=5, gap=30, star_sure=300):
+        self.n, self.hold, self.star_hold, self.step_max, self.gap, self.star_sure = n, hold, star_hold, step, gap, star_sure
         self.coin_ref = np.full(n, -1, np.int64)
         self.star_ref = np.full(n, -1, np.int64)
+        self.star_for = np.zeros(n, np.int64)
+        self.alt, self.alt_for = np.full(n, -1, np.int64), np.zeros(n, np.int64)
         self.off = np.zeros(n, np.int64)
         self.hist = [deque(maxlen=max(hold, star_hold)) for _ in range(n)]
 
@@ -315,8 +317,17 @@ class Ledger:
                     self.star_ref[i] = v
                 elif v == self.star_ref[i] + 1:
                     out.append((i, list(h)[-self.star_hold][0] - 1, "star", 1))
-                    self.star_ref[i] = v
+                    self.star_ref[i], self.star_for[i] = v, 0
+                if v == self.star_ref[i]:
+                    self.star_for[i], self.alt_for[i] = self.star_for[i] + 1, 0
+                else:
+                    self.star_for[i], self.alt_for[i], self.alt[i] = 0, self.alt_for[i] + 1 if v == self.alt[i] else 1, v
+                    if v < self.star_ref[i] and self.alt_for[i] >= self.star_sure:
+                        self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
         return out
 
     def held(self, i):
         return max(0, int(self.star_ref[i]))
+
+    def steady(self):
+        return (self.star_ref >= 0) & (self.star_for >= self.star_sure)
