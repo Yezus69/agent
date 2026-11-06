@@ -55,8 +55,9 @@ how it learns and behaves.
 2. **Policy change grounded in real outcomes:**
    - The advantage is GAE against the value the agent had at play time (stored per row as `vp`; that network never fitted the
      row), with a robust MAD scale.
-   - Planner targets are copied (weight 0.2) only on decisions that did at least as well as expected, and never from forced
-     still candidates.
+   - Planner targets are copied (weight 0.2) only on decisions that did at least as well as expected, only from rows the new
+     loop wrote, never from forced still candidates and never from the reserve or vault. The planner scores the mean of the twin
+     critics.
    - The dreamer (reanalysis and dream KL) is deleted.
    - Imitation of the 3 s before Terra-checked steps is kept.
 3. **Precise acts:** an efference copy of the last 8 presses feeds the policy (zero-initialised, so old weights behave the same
@@ -81,6 +82,23 @@ how it learns and behaves.
 
 Size: scripts/one.py 2,637 -> about 2,090 lines; couch/agent/one.py 1,302 -> 1,309; 13 flags gone. Tests: 357 pass. The new
 tests fail on the old code where it matters (the robust scale: one star muted every other decision to ±0.08).
+
+## Review (three reviewers, each followed by a skeptic; no blocker)
+
+Fixed after review:
+- the training returns' off-by-one (r[t+1] convention) and the last row's double count;
+- the refit call;
+- a 0% meter reading keeping the teacher off;
+- later review labels erasing Terra-checked steps;
+- holders' pay layer falling back to the old star's reference, and that reference not surviving a resume;
+- planner copies from old-planner, reserve and vault rows;
+- the planner taking the minimum of the twin critics (it dropped successes only one parity had seen);
+- goal-advantage binning;
+- own pay unbounded (now capped at 10 per life);
+- the lost rule inside the death-detection window;
+- the frozen guard also refusing --pay-from;
+- the surgery's event and value reads;
+- an unused field Terra was asked for in every review.
 
 ## Kept, with evidence
 
