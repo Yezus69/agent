@@ -775,12 +775,12 @@ class Thinker:
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(mp, "w"), indent=1)
         hp = self.run / "mile_hist.json"
         if hp.exists():
-            self.mile_hist = [(int(m), float(q)) for m, q in json.load(open(hp))][-96:]
+            self.mile_hist = [(int(x[0]), float(x[1]), int(x[2]) if len(x) > 2 else -1) for x in json.load(open(hp))][-96:]
         elif a.bar_from and Path(a.bar_from).exists():
             rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
-            self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max())) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
+            self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max()), int(r.get("held", -1))) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
                               and len(r.get("progress") or []) >= 3][-96:]
-        self.cur_mile = self.vote()
+        self.cur_mile = self.vote(h=0)
         if (self.run / "rubrics" / "stars0.json").exists():
             for (st, nm), mid in self.miles.items():
                 self.name_mile(mid, st, nm, 0)
@@ -1071,7 +1071,7 @@ class Thinker:
         self.stats["tour_empty"] = self.stats.get("tour_empty", 0) + (not won)
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
-    def milestone(self, star, name, peak=0.0):
+    def milestone(self, star, name, peak=0.0, h=-1):
         key = (self.canon(star), key_of(name))
         if not key[1] or not key[0]:
             return self.cur_mile
@@ -1079,9 +1079,9 @@ class Thinker:
             self.miles[key] = max(self.miles.values(), default=-1) + 1
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         mid = self.miles[key]
-        self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0))])[-96:]
+        self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0), int(h))])[-96:]
         json.dump(self.mile_hist, open(self.run / "mile_hist.json", "w"))
-        self.cur_mile = self.vote()
+        self.cur_mile = self.vote(h=0)
         self.regroup()
         return mid
 
@@ -1101,9 +1101,9 @@ class Thinker:
         st = self.rank(m)[0] if m >= 0 else None
         return {v for k, v in self.miles.items() if st is not None and k[0] == st[0]}
 
-    def vote(self, need=3, skip=()):
+    def vote(self, need=3, skip=(), h=None):
         star_of = lambda m: (self.rank(m)[0] or ("?",))[0]
-        hist = [(m, q) for m, q in self.mile_hist if not any(same_star(star_of(m), s) for s in skip)][-24:]
+        hist = [(m, q) for m, q, *e in self.mile_hist if (h is None or not e or e[0] < 0 or e[0] == h) and not any(same_star(star_of(m), s) for s in skip)][-24:]
         if not hist:
             return -1
         star = collections.Counter()
@@ -1120,7 +1120,7 @@ class Thinker:
 
     def regroup(self):
         sets = {int(i): tuple(sorted(v)) for i, v in self.held_names.items() if v and 0 <= int(i) < self.lives.n}
-        votes = {k: self.vote(skip=k) for k in set(sets.values())}
+        votes = {k: self.vote(skip=k, h=len(k)) for k in set(sets.values())}
         self.own_miles = {i: votes[k] for i, k in sets.items()}
 
     @staticmethod
@@ -1621,7 +1621,7 @@ class Thinker:
                 row |= {"buttons": list(ans.get("buttons", []))[:4], "star": ans.get("star"), "milestone": ans.get("milestone"), "at": ans.get("at"), "still": still}
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
                 star = self.star_of(ans.get("star"), p.get("plan") or self.book(p["held"]) or [])
-                mile = self.milestone(star, ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0) if star else -1
+                mile = self.milestone(star, ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0, int(p["held"])) if star else -1
                 row["mile"] = mile
                 if mile >= 0:
                     self.name_mile(mile, star, ans.get("milestone"), p["held"])

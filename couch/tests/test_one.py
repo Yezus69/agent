@@ -2090,7 +2090,7 @@ def test_milestone_ids_stay_unique_after_old_keys_merge_and_a_duplicate_on_load_
     me.miles = {("behind chain chomps gate", "first stake pound"): 0, ("behind chain chomps gate", "reach chain chomp"): 2}
     m = Thinker.mile_id.__get__(me)("Big Bob-omb on the Summit", "climb", 0)
     assert m == 3 and sorted(me.miles.values()) == [0, 2, 3]
-    me.cur_mile, me.mile_hist, me.vote, me.regroup = -1, [], lambda: -1, lambda: None
+    me.cur_mile, me.mile_hist, me.vote, me.regroup = -1, [], lambda **k: -1, lambda: None
     k = Thinker.milestone.__get__(me)("Find the 8 Red Coins", "first red coin")
     assert k == 4 and len(set(me.miles.values())) == len(me.miles) == 4
     fixed = unique_ids({("a", "x"): 25, ("b", "y"): 25, ("c", "z"): 7})
@@ -2139,6 +2139,21 @@ def test_a_body_that_holds_a_star_works_toward_the_star_most_lives_rate_highest_
     me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", "")}
     me.took(4)
     assert me.held_names[4] == [chomp] and me.body_miles()[4] == 1 and me.body_miles()[5] == 0
+
+
+def test_each_body_votes_its_milestone_only_from_reviews_of_bodies_holding_as_many_stars(tmp_path):
+    chomp, summit, coins = "behind chain chomps gate", "big bobomb on the summit", "find the 8 red coins"
+    me, _, _ = thinker_stub(tmp_path, held={9: [chomp]})
+    me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1, (coins, "first red coin"): 2}
+    me.mile_hist = [(2, 50.0, 0)] * 10 + [(0, 45.0, 0)] * 14 + [(1, 20.0, 1)] * 3
+    me.cur_mile = me.vote(h=0)
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles()[9] == 1 and me.body_miles()[3] == 0
+    me.mile_hist = me.mile_hist + [(1, 99.0, 0)] * 2
+    assert me.vote(h=0) == 0
+    me.mile_hist = [(m, q) for m, q, _ in me.mile_hist]
+    me.regroup()
+    assert me.body_miles()[9] == 2
 
 
 def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_those_lives_far_along(tmp_path):
