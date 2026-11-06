@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 00:20): the agent gets better from its own play (R412); tonight a chain of five 100-min Terra-sparse runs toward a new star (O16-1..5, 20:30-~05:50): bodies 21 and 19 took their first stars (R419, R420), one false star on body 3 (screen misread, fixed for link 4); pounds on the post fell 23 -> 12; then a frozen read with no LLM (O17-curve, ~05:50-07:35)
+# State (core, 2026-11-06 00:50): the agent gets better from its own play (R412); tonight's chain of Terra-sparse runs toward a new star: bodies 21, 19 and 4 took their first (Chomp) stars (R419-R421); three false stars from the screen counter (fixed: a star counts after 30 s of steady screen reads); time near the post is falling; link 4 from 00:43, link 5 ~02:30, then a frozen read with no LLM (O17-curve, ~04:20)
 
 ## Where the system stands (the truth, with sources)
 
@@ -33,14 +33,11 @@
 ## Why the agent does not get better from its own successes (11-05 afternoon; O13-train telemetry and pads, evaluation only)
 
 - **The decisive act is rare:** 130 stays on the post top in 65 course body-h (2 per course body-h), 28 landed a pound.
-- **The first press decides the stay:** A first 83 (25 landed), Z first 31 (3 - Z on the ground crouches), stick or none 16 (0).
-  After A, most misses press Z too early or too late (35 of 58; landed: Z 0.3 s after A, misses 0.6 s). Speed is 0 in both.
-- **The policy head makes these presses** and cannot tell standing from airborne on the top: P(Z) standing 0.25, airborne 0.27,
-  AUC 0.49 (O13-train end). What it imitates is right (Z in 41% of airborne rows before verified steps, 9% of standing).
+- **The first press decides the stay:** A first 83 (25 landed), Z first 31 (3 - Z on the ground crouches); most misses press Z
+  too early or late. The policy head cannot tell standing from airborne on the top (P(Z) AUC 0.49, O13-train end).
 - **Retries are cut by the Chomp:** after 77% of failed tries Mario is beyond 300 u within a median 0.7 s (68% after a hit).
 - **R413 (O14-refit VN):** v13 (imitation shaping the trunk) left the Z read at AUC 0.494 and cost the world model 20% consistency.
-- **Built today (suite 261 pass):** --mem (D055, a gated recurrent memory per body beyond the 25.6-s window, stored in the replay,
-  one fused GRU call per learner window, R415); --task (a star head taught by the thinker's milestone star, a training signal only);
+- **Built 11-05:** --mem (D055, a gated recurrent memory per body, R415); --task (a star head, a training signal only);
   star progression (D056: milestones keyed by canonical star names, each body's held stars in runs/core/saves/o8/held.json, left
   out of what Terra is shown, never checked). v13 removed (R413).
 - **Other games (not built, B4):** SM64-trained token compressor and HUD readers, a fixed pad, 0.1-s ticks, a deterministic world
@@ -64,6 +61,9 @@
 - R420 (O16-2 PP): body 19 took its first star (3 pounds in one life); body 3's star was FALSE (screen counter misread for 5 frames
   on the castle grounds, true count 0; paid 50) - fixed for link 4: the counter returns to a lower count the screen shows steadily
   for 30 s and held names are cut to it. Pounds 12 (0.23 per course body-h; stays on top 112, landing share 0.08 vs 0.14).
+- R421 (O16-3 BR, stopped at min 32 by STOP): bodies 19 and 0 had false stars (true counts 1 and 0); body 4's star was true. A star
+  now counts only after 30 s of steady screen reads, paid at the change (e36a7a7c). Non-holders' time within 300 u of the post:
+  4.0% / 3.8% / 1.9% of course time in links 1/2/3; their goals still 73-79% at Chomp's milestone; goals reached 31/29/22%.
 - Then O17-curve (no LLM, real time, power-on, new saves, seed 9105): the chain's end vs its middle (O16-3) vs its start.
 
 ## Earlier (R400-R409)
