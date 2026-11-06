@@ -2123,6 +2123,21 @@ def test_the_plan_prompt_names_the_stars_held():
     assert "holds 0 stars. From the manual" in game_rubric_prompt("brief", 0)
 
 
+def test_a_plan_asked_for_without_names_still_names_the_stars_held_by_the_bodies_at_that_count(tmp_path):
+    from types import SimpleNamespace
+    from scripts.one import Thinker
+    asked = []
+    s2 = SimpleNamespace(ask=lambda text, imgs, schema=None, key=None: asked.append(text))
+    (tmp_path / "rubrics").mkdir()
+    me = SimpleNamespace(run=tmp_path, notes={}, asks={}, s2=s2, brief="b", held=lambda i: {3: 1, 4: 0, 5: 1}[i],
+                         held_names={3: ["behind chain chomps gate"], 4: ["big bobomb on the summit"], 5: ["behind chain chomps gate"]})
+    assert Thinker.book.__get__(me)(1) is None
+    assert len(asked) == 1 and "among them behind chain chomps gate - so leave" in asked[0] and "summit" not in asked[0]
+    me.asks = {}
+    Thinker.book.__get__(me)(1, ["find the 8 red coins"])
+    assert "among them find the 8 red coins - so leave" in asked[1]
+
+
 def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_whatever_letter_a_plan_gives_it(tmp_path):
     me, _, _ = thinker_stub(tmp_path)
     me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", ""), 1: ("Big Bob-omb on the Summit", "enter the castle", ""), 2: ("", "odd", ""),

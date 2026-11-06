@@ -779,6 +779,7 @@ class Thinker:
             return self.notes[h]
         f = self.asks.get(h)
         if f is None:
+            names = list(names) or sorted({q for i, v in self.held_names.items() if int(self.held(i)) == h for q in v})
             self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=True, names=names), [], schema=GAME_RUBRIC, key=f"rubric{h}")
         elif f.done():
             ans = f.result() or {}
