@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 02:30): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.47 -> 0.23 -> 0.10, R422 no star); frozen read with no LLM (O17-curve, 02:28-~04:20) decides whether link 5 runs
+# State (core, 2026-11-06 02:30): the agent gets better from its own play (R412); tonight's Terra-sparse chain gave bodies 21, 19 and 4 their first (Chomp) stars (R419-R421) but the Chomp play fell link by link (pounds per course body-h 0.56 -> 0.47 -> 0.23 -> 0.10, R422 no star); frozen read with no LLM (O17-curve2, 02:36-~04:25, after R423's start-up crash) decides whether link 5 runs
 
 ## Where the system stands (the truth, with sources)
 
@@ -51,9 +51,8 @@
 - Chain O16-1..5 (from 20:30, 100 min each, from O15-on's 45-min checkpoint): 6 reviews per 5 min, checks at most 6 per minute,
   1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25.
 - R419 (O16-1 PP): body 21 (no star before) released the Chomp and took its first star at minute 78 (6 bodies now hold it); 23
-  pounds (0.47 per course body-h, not rising; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens (checks 62%),
-  meter 70%. The holders' milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057), then King
-  Bob-omb's 'cross the battlefield' and 'enter Bob-omb Battlefield'. Link 2 (O16-2) from 22:17 logs goals per holder.
+  pounds (0.47 per course body-h; O15-on 0.56); Terra 6.9 calls per body-h (O15-on 23.7), 10.8M tokens, meter 70%. The holders'
+  milestone sat 35 min on 'enter the castle' with no spots (fixed for link 2, 7c738057).
 - R420 (O16-2 PP): body 19 took its first star (3 pounds in one life); body 3's star was FALSE (screen counter misread for 5 frames
   on the castle grounds, true count 0; paid 50) - fixed for link 4: the counter returns to a lower count the screen shows steadily
   for 30 s and held names are cut to it. Pounds 12 (0.23 per course body-h; stays on top 112, landing share 0.08 vs 0.14).
@@ -64,13 +63,14 @@
   159); course entry to the post 56 s; Terra 7.1 calls per body-h, 10.1M tokens, meter 73%. The star fixes held (no false star;
   telemetry confirms 8 holders: 4, 9, 12, 14, 19, 20, 21, 28). Fixed for link 5 (bac05236): each body votes its milestone only
   from reviews of bodies holding as many stars (holders had been sent to a red-coins milestone from a non-holder's review).
-- O17-curve (02:28, no LLM, real time, power-on, new saves, seed 9105): end O16-4 vs mid O16-2 vs start; link 5 only if end > start.
+- R423 (O17-curve BR): every frozen arm crashed at start - play()'s local 'live' shadowed the helper that turns the memory on (the
+  frozen path of a memory-trained network had never run; fixed 8d00ef82). O17-curve2 (02:36, no LLM, real time, power-on, new saves,
+  seed 9105): end O16-4 vs mid O16-2 vs start, read ~04:25; link 5 only if end > start.
 
 ## Earlier (R400-R409)
 
-- Last night (O11-1..6): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1; meter 34 -> 67%. v12 put credit in
-  the progress sense (R409). Learned state tonight: the latest runs/lab/O16-*/*/learn.
-- Tools: one.py --frozen 1 --rt 1, frozen_read.py, post_read.py, top_read.py, ceiling.py, refit.py, one_surgery.py.
+- O11-1..6 (11-04 night): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1; v12 credit in the progress sense (R409).
+  Learned state: the latest runs/lab/O16-*/*/learn. Tools: frozen_read.py, post_read.py, top_read.py, refit.py, one_surgery.py.
 
 ## The owner's direction (11-05)
 
