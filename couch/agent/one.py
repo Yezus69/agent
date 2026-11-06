@@ -26,6 +26,7 @@ BASIC = tuple(range(8))
 NMOVE = 2 * STILLBIT
 TEMPO = NMOVE
 OWN = 4 * NMOVE
+NQ = 2 * NMOVE + 1
 WANDER = 8 * NMOVE
 EDGE = tuple(c for c in range(25) if c // 5 in (0, 4) or c % 5 in (0, 4))
 NPLACE = 128
@@ -34,7 +35,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.")
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -212,14 +213,14 @@ class Net(nn.Module):
         self.eff = nn.Linear(EFF * NB, 512)
         nn.init.zeros_(self.eff.weight)
         nn.init.zeros_(self.eff.bias)
-        self.adv, self.ev, self.place = mlp(NMOVE), mlp(1), mlp(NPLACE)
+        self.adv, self.ev, self.place, self.q = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ)
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
         self.inv = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, CHUNK * NA))
         self.gn = nn.LayerNorm(d)
         self.goal = nn.Sequential(nn.Linear(3 * d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, NA + NG))
-        for m in (self.v, self.rew):
+        for m in (self.v, self.rew, self.q):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
         nn.init.constant_(self.dead[-1].bias, -4.0)
@@ -394,8 +395,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "pain": ((), torch.float32), "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8),
         "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool),
-        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "vp": ((), torch.float16), "mem": ((NMEM,), torch.float16)}
-FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "vp", "mem")
+        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "vp": ((), torch.float16), "mem": ((NMEM,), torch.float16), "att": ((), torch.int16)}
+FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "vp", "mem", "att")
 
 
 class Ring:
@@ -406,7 +407,7 @@ class Ring:
             arrays["meta"] = torch.zeros(4, dtype=torch.int64)
             arrays["rt"].fill_(float("nan"))
             arrays["vp"].fill_(float("nan"))
-            for k in ("adv", "ev", "pl"):
+            for k in ("adv", "ev", "pl", "att"):
                 arrays[k].fill_(-1)
             arrays["kw"].fill_(1.0)
         self.bind(arrays)
@@ -442,7 +443,7 @@ class Ring:
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.lid[k], self.seg[k], self.sc[k] = x, a, f, lit, h, mode, lid, seg, sc
         self.tg[k] = np.arange(self.n)
         self.r[k], self.G[k], self.cnt[k], self.pain[k], self.dead[k], self.pp[k], self.rt[k], self.jd[k] = 0.0, 0.0, 0.0, 0.0, False, 0.0, np.nan, False
-        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.vp[k], self.mem[k] = -1, -1, -1, 1.0, np.nan, 0.0
+        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.vp[k], self.mem[k], self.att[k] = -1, -1, -1, 1.0, np.nan, 0.0, -1
         self.t = t + 1
         return t
 
@@ -823,6 +824,16 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             ok_ = (codes >= 0).float()
             l_adv = -((lpa.gather(-1, codes.clamp(0, NMOVE - 1)) * ok_).sum(-1) / ok_.sum(-1)).mean()
         st["adv_rows"] = float(on.sum())
+    l_q = zero
+    if "att" in bt:
+        att = bt["att"][:, P:T].long()
+        onq = att >= 0
+        if int(onq.sum()):
+            ai = att[onq]
+            qi = torch.where(ai == OWN, torch.full_like(ai, NQ - 1), ai & (2 * NMOVE - 1))
+            qv = net.q(hd[onq]).float().gather(-1, qi[:, None])[:, 0]
+            l_q = F.huber_loss(qv, symlog(G[:, P:][onq]), delta=1.0)
+        st["q_rows"] = float(onq.sum())
     if evl is not None:
         on = (evl >= 0) & (evl != 1) & (pos > 0)
         if int(on.sum()):
@@ -850,11 +861,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 20.0) * l_cons + w.get("dec", 0.25) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
             + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("goal", 1.0) * l_goal
-            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step)
+            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step + w.get("q", 1.0) * l_q)
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
                "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl),
-               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
+               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "q": float(l_q), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
                "vp_rows": float((torch.isfinite(vp) & (pm > 0)).sum()),
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean()),
                "kw_off": float(((kw < 0.5).float() * (pp[:, P:].float().sum(-1) > 0.5).float() * fresh).sum())}
@@ -967,7 +978,7 @@ def keep(res, ring, lo, hi, i):
         return 0
     dst = (res.t + np.arange(m)) % res.c
     res.jd[dst, 0] = False
-    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "vp", "mem"):
+    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "vp", "mem", "att"):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = int(res.meta[2]) + 1
     res.f[dst[0], 0] = True
@@ -1080,16 +1091,6 @@ class Frontier:
     def baseline(self, ring, j):
         v = [o for k in self.kinds.get(j, ()) for o in self.outcomes(ring, j, k)]
         return float(np.mean(v)) if v else 0.0
-
-    def choose(self, j, prior, ring, rng, c=1.0):
-        ks = sorted(prior)
-        n = np.array([self.att.get((j, k), [0])[0] for k in ks], np.float64)
-        base = self.baseline(ring, j)
-        qs = [self.outcomes(ring, j, k) for k in ks]
-        q = np.array([np.mean(v) - base if v else 0.0 for v in qs])
-        s = q + c * np.array([prior[k] for k in ks]) * np.sqrt(n.sum() + 1.0) / (1.0 + n)
-        top = np.flatnonzero(s >= s.max() - 1e-9)
-        return ks[int(rng.choice(top))]
 
     @torch.no_grad()
     def advice(self, j, e, place=-1):
@@ -1302,6 +1303,19 @@ def schedules(c, n, k, rng, tail=3):
         out[r, :end if still else 0, MOVE] = 1
         out[r, end:min(k, end + tail), MOVE] = 1
     return out
+
+
+def q_index(c):
+    return NQ - 1 if int(c) == OWN else int(c) & (2 * NMOVE - 1)
+
+
+def pick_move(prior, qrow, rng, mix=0.5, temp=0.2):
+    ks = sorted(prior)
+    q = np.array([qrow[q_index(k)] for k in ks], np.float64)
+    pq = np.exp((q - q.max()) / temp)
+    p0 = np.array([prior[k] for k in ks], np.float64)
+    p = (1.0 - mix) * pq / pq.sum() + mix * p0 / p0.sum()
+    return ks[int(rng.choice(len(ks), p=p / p.sum()))]
 
 
 def move_prior(terra, floor=0.02, trust=0.9):

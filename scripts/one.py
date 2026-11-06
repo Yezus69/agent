@@ -82,6 +82,7 @@ class Frozen:
         self.adv = np.asarray(z["adv"]) if "adv" in z.files else np.full((self.c, self.n, 4), -1, np.int16)
         self.ev = np.asarray(z["ev"]) if "ev" in z.files else np.full((self.c, self.n), -1, np.int8)
         self.mem = np.asarray(z["mem"]) if "mem" in z.files else np.zeros((self.c, self.n, NMEM), np.float16)
+        self.att = np.asarray(z["att"]) if "att" in z.files else np.full((self.c, self.n), -1, np.int16)
         self.pl = np.load(pl).astype(np.int16) if pl and pl != "-" else np.asarray(z["pl"]) if "pl" in z.files else np.full((self.c, self.n), -1, np.int16)
         mode = np.asarray(z["mode"]) if "mode" in z.files else None
         self.kw = np.where(mode == 3, 0.0, 1.0).astype(np.float16) if mode is not None and "kw" not in z.files else np.asarray(z["kw"]) if "kw" in z.files else np.ones((self.c, self.n), np.float16)
@@ -1426,7 +1427,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1802,6 +1803,7 @@ def play(a):
                         acc["att_front"] += int(tries[ids].sum())
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                             ap = net.adv(h[idx]).float().softmax(-1).cpu().numpy()
+                            qv = net.q(h[idx]).float().cpu().numpy()
                         for r_, i in enumerate(ids):
                             sp = int(spots[r_])
                             tm = [int(c) for c in np.argsort(-ap[r_])[:4] if c and ap[r_, c] >= a.adv_min]
@@ -1814,7 +1816,7 @@ def play(a):
                                 acc["att_stay"] += 1
                             else:
                                 streak[i] = 0
-                                c = front.choose(sp, move_prior(tm), ring, rng, a.puct)
+                                c = pick_move(move_prior(tm), qv[r_], rng, a.q_mix, a.q_temp)
                                 F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
                             codes.append(c)
                             own[r_] = c == OWN
@@ -1861,6 +1863,8 @@ def play(a):
                             pressed = np.flatnonzero(a_s[i][:, :MOVE].any(-1))
                             a_len[i] = a.horizon if own[r_] else min(a.horizon, (int(pressed[-1]) + 1 if len(pressed) else 0) + a.tail)
                             a_code[i], a_j[i], a_row[i], a_spot[i], a_born[i] = codes[r_], 0, row, spots[r_], front.born[spots[r_]] if spots[r_] >= 0 else -1
+                            if learn:
+                                ring.att[row % ring.c, i] = codes[r_]
                             prac_life[(int(i), int(lives.lid[i]))] = int(spots[r_])
                 a_j[start | cont] += 1
                 since[due] = 0
@@ -2070,7 +2074,8 @@ def play_args(argv):
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")
-    ap.add_argument("--puct", type=float, default=1.0, help="weight of the prior and count term when practice chooses its next move at a spot")
+    ap.add_argument("--q-mix", type=float, default=0.5, help="share of the advice prior (Terra's distilled proposals) when practice picks a move; the rest follows the act values learned from each attempt's real return")
+    ap.add_argument("--q-temp", type=float, default=0.2, help="temperature of the act values (symlog return units) when practice picks a move")
     ap.add_argument("--pw", type=float, default=1.0, help="weight of the imagined rise of the progress sense in the planner's score")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")

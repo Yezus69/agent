@@ -695,19 +695,15 @@ def test_the_policys_own_move_presses_what_the_policy_presses_while_other_moves_
     assert all(x[0] == [1, 1, 1] for x in got) and any(x[1] != [1, 1, 1] for x in got) and move_name(OWN) == "own"
 
 
-def test_practice_tries_every_move_at_a_spot_then_keeps_to_the_one_that_paid():
-    from couch.agent.one import Frontier
-    fr = Frontier(cap=4)
-    fr.n = 1
-    ring = Ring(64 * 2, 2)
+def test_practice_picks_the_move_its_act_values_rate_higher_and_follows_the_advice_while_they_are_flat():
+    from couch.agent.one import NQ, pick_move, q_index
     rng = np.random.default_rng(0)
-    prior = {c: 0.25 for c in (0, 1, 2, 4)}
-    picks = []
-    for k in range(60):
-        c = fr.choose(0, prior, ring, rng)
-        picks.append(c)
-        fr.record(0, c, 0, 0, 3, 1.0 if c == 4 else 0.0, 0)
-    assert set(picks) == {0, 1, 2, 4} and picks[20:].count(4) > 30, picks
+    prior = {1: 0.7, 4: 0.1, 5: 0.1, 33: 0.1}
+    q = np.zeros(NQ)
+    flat = [pick_move(prior, q, rng, mix=0.5) for _ in range(2000)]
+    q[q_index(5)] = 1.0
+    keen = [pick_move(prior, q, rng, mix=0.3) for _ in range(2000)]
+    assert abs(flat.count(1) / 2000 - (0.5 * 0.25 + 0.5 * 0.7)) < 0.04 and keen.count(5) / 2000 > 0.65 and keen.count(1) / 2000 < 0.3, (flat.count(1), keen.count(5))
 
 
 def test_a_pay_that_reaches_the_rows_of_a_try_after_it_ended_counts_for_its_move():
@@ -724,7 +720,6 @@ def test_a_pay_that_reaches_the_rows_of_a_try_after_it_ended_counts_for_its_move
     assert fr.outcomes(ring, 0, 1) == [0.0]
     ring.reward(16, 0, 2.0)
     assert fr.outcomes(ring, 0, 1) == [2.0] and fr.outcomes(ring, 0, 2) == [0.0]
-    assert all(fr.choose(0, {1: 0.5, 2: 0.5}, ring, rng, c=0.1) == 1 for _ in range(10))
 
 
 def test_a_spot_taken_over_by_a_new_place_forgets_its_tries_and_its_advice():
@@ -1034,8 +1029,6 @@ def test_practice_scores_a_move_by_the_pay_its_own_rows_got_against_the_spots_ba
     fr.record(0, 1, 0, 30, 34, 0.0, 0)
     ring.reward(32, 0, 0.5)
     assert fr.outcomes(ring, 0, 0) == [0.0] and fr.outcomes(ring, 0, 1) == [0.5] and abs(fr.baseline(ring, 0) - 0.25) < 1e-9
-    rng = np.random.default_rng(0)
-    assert all(fr.choose(0, {0: 0.5, 1: 0.5}, ring, rng, c=0.1) == 1 for _ in range(10))
 
 
 def test_a_body_arrives_only_at_its_goal_never_by_a_coarse_place_name_alone():
@@ -2497,6 +2490,27 @@ def test_a_taken_star_is_named_from_terras_look_at_the_grab_not_from_the_vote(tm
     named(2, "Big Bob-omb on the Summit", 1)
     named(2, "", 0)
     assert me.held_names[2] == ["find the 8 red coins"]
+
+
+def test_act_values_learn_only_the_moves_actually_tried_toward_their_real_return():
+    from couch.agent.one import OWN, q_index
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.jd[:] = True
+    ring.h[:] = False
+    ring.vp[:] = 0.0
+    ring.att[40, 0], ring.att[60, 1] = 5, OWN
+    ring.r[41:50, 0] = 1.0
+    ring.r[61:66, 1] = -1.0
+    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+    net.zero_grad()
+    loss, st = train_loss(net, th, bt, P=8, w={t: 0.0 for t in TERMS} | {"q": 1.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    loss.backward()
+    g = net.q[2].bias.grad
+    moved = sorted(torch.nonzero(g).flatten().tolist())
+    assert st["q_rows"] == 2 and moved == sorted([q_index(5), q_index(OWN)]) and g[q_index(5)] < 0 < g[q_index(OWN)], (moved, st["q_rows"])
+    assert all(float(p.grad.abs().sum()) == 0.0 for n_, p in net.named_parameters() if p.grad is not None and not n_.startswith("q."))
 
 
 def test_imagination_never_trains_the_policy_head_toward_its_own_output():
