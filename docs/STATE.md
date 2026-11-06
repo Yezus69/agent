@@ -70,11 +70,8 @@
 
 ## Earlier and learned state
 
-- The start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt.
-- Bridge arms for frozen reads: O11-6 net.pt and O13-refit v12.
-- Tools: frozen_read.py, post_read.py, top_read.py, still_read.py, one_surgery.py (value_corr now against lambda returns).
-- Not solved here: search that ranks same-state alternatives (action-contrastive training on same-state variants, options
-  scored by paid outcomes); Terra calls falling by construction; the Frontier's dead pin and advice code.
+- Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt. Tools: frozen_read, post_read, top_read, still_read,
+  probe_top (fixed held-out post-top probe), dream (offline act values), one_surgery.
 
 ## The owner's direction (11-05, 11-06)
 
