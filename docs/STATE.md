@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 19:30): the agent gets better from its own play (R412); without Terra its progress sense drifted (R416 BR) and the self-referential imagination term behind it is deleted; tonight O15-trace2 (star progression) -> O15-off2 (Terra off, fixed) -> O15-on -> O15-curve
+# State (core, 2026-11-05 20:45): the agent gets better from its own play (R412); without Terra its progress sense drifted (R416, fixed); tonight a chain of five 100-min Terra-sparse runs (O16-1..5, from 20:30) toward a new star - each body holding a star works toward one it does not hold - then a frozen read with no LLM (~06:10)
 
 ## Where the system stands (the truth, with sources)
 
@@ -45,24 +45,26 @@
   68% of those after a hit or knockback; 20% retry within 1.7 s.
 - **R413 (O14-refit VN):** letting self-imitation and inverse dynamics shape the trunk (v13) left the Z read at AUC 0.494 vs 0.493
   and cost the world model 20% consistency (memorised the vault). Queued: an efference copy of own presses as a policy input.
-- **Built today (suite 257 pass + 1 adapter lease flake):** --mem (D055) - each body's gated recurrent memory beyond the 25.6-s
-  window, stored in the replay and unrolled by one fused GRU call per learner window (learner 294 updates/min, R415), read out
-  through a layer that starts at zero; --task - a head that learns from the agent's own state and memory which star the body works
-  toward, taught by the thinker's milestone star (a training signal only); star progression (D056, no flag) - milestones keyed by
-  canonical star names (Terra names one star differently in different plans, and O13-train's file mixed two plans' letters), each
-  body's held stars (runs/core/saves/o8/held.json: bodies 9, 12, 14, 20, 28 hold the Chomp star) left out of what Terra is shown and
-  named in its plan requests, tries toward a held star never sent to Terra. v13 removed (R413).
-- **Other games (not built, the B4 port):** the 64-d token compressor and the HUD readers were trained on SM64 frames; the pad is
-  a 25-way stick + 7 buttons and practice moves use A/B/Z; time constants are in 0.1-s ticks; the world model is deterministic (it
-  averages random futures); the runner is wired to the SM64 fleet and brief. The learning parts (own progress sense, inverse
-  dynamics, memory, star head) are game-agnostic. Kept lives from before the memory carry an empty memory state.
+- **Built today (suite 261 pass):** --mem (D055, a gated recurrent memory per body beyond the 25.6-s window, stored in the replay,
+  one fused GRU call per learner window, R415); --task (a star head taught by the thinker's milestone star, a training signal only);
+  star progression (D056: milestones keyed by canonical star names, each body's held stars in runs/core/saves/o8/held.json - bodies
+  9, 12, 14, 20, 28 hold the Chomp star - left out of what Terra is shown, never checked). v13 removed (R413).
+- **Other games (not built, the B4 port):** the token compressor and HUD readers are SM64-trained; the pad is a 25-way stick + 7
+  buttons; time constants are in 0.1-s ticks; the world model is deterministic; the runner is wired to the SM64 fleet. The learning
+  parts (progress sense, inverse dynamics, memory, star head) are game-agnostic. Kept lives from before --mem carry an empty memory.
 
-## Tonight (in order; each read and recorded before the next)
+## Tonight (the owner 19:58-20:12: "get me another star. no cheating pure learning", "only use terra when it is actually needed")
 
-- O15-trace2 (star progression in play, Terra on, 12 min, 19:20), O15-off2 (Terra off with the fix, 100 min, no Codex, ~19:45),
-  O15-on (Terra on, cheaper checks, 100 min, ~21:40), O15-curve (frozen, no LLM, O15-on and O15-off2 ends vs O13-train's end,
-  seed 9106, ~23:40). Terra checks: audits 5%, only tries whose own progress rose 0.8 or whose event sense fired, never toward a
-  held star (trace: 12-18 calls per body-h vs 23.9).
+- R417 (O15-trace2 SP): star progression in play - names not letters, held stars never checked, 11.6 Terra calls per body-h.
+- R418 (O15-on UP): stopped at 46 min for Terra spend (23.7 calls per body-h); 14 pounds (windows 2, 5, 7), no star. lab.py stop
+  SIGTERMs the group, so the replay ring and net.pt were lost (45-min checkpoint kept): end a live run early by touching its STOP.
+- Built: per-body star targets (b80ae283) - a body holding stars votes its own milestone among stars it does not hold, picks its
+  goals by it and gets Terra's spot picks; milestone ids stay unique (175824d4: O15-on's file had id 25 twice). No save copied
+  between consoles: each earns its own stars. In O15-on the 5 holders' reviews already named the slide's 1-star door, Koopa's race,
+  the summit and Whomp's Fortress (body 20 entered it).
+- Chain O16-1..5 (20:30-~06:00, 100 min each, from O15-on's 45-min checkpoint): Terra at about half - 6 reviews per 5 min, checks
+  at most 6 per minute, 1 zoom per round, spot picks every 5 min, live looks every 2. Codex meter 69% at 20:25. Then a frozen read
+  with no LLM, from power-on: the chain's end network vs O13-train's end (pounds, releases, stars).
 
 ## Earlier (R400-R409)
 
