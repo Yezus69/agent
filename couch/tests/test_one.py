@@ -2141,6 +2141,32 @@ def test_a_body_that_holds_a_star_works_toward_the_star_most_lives_rate_highest_
     assert me.held_names[4] == [chomp] and me.body_miles()[4] == 1 and me.body_miles()[5] == 0
 
 
+def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_those_lives_far_along(tmp_path):
+    chomp, summit = "behind chain chomps gate", "big bobomb on the summit"
+    me, plan0, plan1 = thinker_stub(tmp_path, held={9: [chomp]})
+    plan0[0]["milestones"] = [{"name": n, "looks": ""} for n in ("castle grounds", "enter the castle", "enter bob-omb battlefield", "select the summit star")]
+    me.miles = {(chomp, "first stake pound"): 0, (summit, "enter the castle"): 1, (summit, "select the summit star"): 22, (chomp, "reach chain chomp"): 3}
+    assert me.rank(1)[1] == 1 and me.rank(22)[1] == 3 and me.rank(0)[1] == 0
+    me.mile_hist = [(1, 3.0)] * 4 + [(22, 39.0)] + [(0, 45.0)] * 15 + [(3, 27.0)] * 3
+    me.cur_mile = me.vote()
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles()[9] == 22
+    me.mile_hist = [(1, 3.0)] * 4 + [(22, 1.0)] + [(0, 45.0)] * 15
+    me.regroup()
+    assert me.body_miles()[9] == 1
+
+
+def test_a_body_without_spots_of_its_own_milestone_is_not_sent_to_another_stars_spots():
+    from couch.agent.one import Frontier
+    one = drv()
+    fr = Frontier(cap=8)
+    fr.n = 5
+    fr.tgw[:5], fr.mile[:5] = [1.0, 1.0, 0.0, 0.5, 0.0], [0, 5, -1, 0, 7]
+    w = one.own_weights(fr, np.full(5, 2.0), {5})
+    assert w.tolist() == [0.0, 2.0, 2.0, 0.0, 2.0]
+    assert one.own_weights(fr, None, set()).tolist() == [0.0, 0.0, 1.0, 0.0, 1.0]
+
+
 def test_the_next_milestones_come_from_a_plan_that_names_the_star_differently(tmp_path):
     from scripts.one import Thinker
     me, plan0, plan1 = thinker_stub(tmp_path)

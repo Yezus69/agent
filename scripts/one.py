@@ -631,6 +631,13 @@ def by_name(miles, rubrics, canon=star_key):
     return out
 
 
+def own_weights(front, w, allow):
+    n = front.n
+    out = np.ones(n) if w is None else np.asarray(w, np.float64).copy()
+    out[(front.tgw[:n] > 0) & ~np.isin(front.mile[:n], list(allow))] = 0.0
+    return out
+
+
 def unique_ids(miles):
     out, seen, top = {}, set(), max(miles.values(), default=-1)
     for k, v in miles.items():
@@ -1094,7 +1101,7 @@ class Thinker:
             if star_of(m) == s:
                 cnt[m] += 1
                 wt[m] += (1.0 + q) ** 2
-        ok = [m for m, k in cnt.items() if k >= need] or list(cnt)
+        ok = [m for m, k in cnt.items() if k >= need or wt[m] >= 0.25 * sum(wt.values())] or list(cnt)
         return max(ok, key=lambda m: (self.rank(m)[1], wt[m]))
 
     def regroup(self):
@@ -2334,9 +2341,10 @@ def play(a):
                                 g = front.choose_in(rng, w_, mask)
                     acc["bm_goals"] += int(g >= 0)
                 m_i = int(thinker.own_miles.get(int(i), thinker.cur_mile)) if thinker is not None else -1
-                if mode[i] and g < 0 and thinker is not None and m_i != thinker.cur_mile:
-                    g = front.pick(rng, w_, mile=m_i, share=a.mile_share, layer=lay_now[i], places=thinker.places_of(m_i), rank=False,
-                                   allow=thinker.star_miles(m_i) - set(thinker.after(m_i, layer(i), 99)), reach_frac=a.reach_frac)
+                if mode[i] and g < 0 and thinker is not None and m_i != thinker.cur_mile and front.n:
+                    allow_i = thinker.star_miles(m_i) - set(thinker.after(m_i, layer(i), 99))
+                    g = front.pick(rng, own_weights(front, w_, allow_i), mile=m_i, share=a.mile_share, layer=lay_now[i], places=thinker.places_of(m_i), rank=False,
+                                   allow=allow_i, reach_frac=a.reach_frac)
                     acc["own_goals"] += 1
                     acc["own_mile_goals"] += int(g >= 0 and int(front.mile[g]) == m_i)
                 if mode[i] and g < 0:
