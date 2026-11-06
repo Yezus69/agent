@@ -2497,3 +2497,22 @@ def test_a_taken_star_is_named_from_terras_look_at_the_grab_not_from_the_vote(tm
     named(2, "Big Bob-omb on the Summit", 1)
     named(2, "", 0)
     assert me.held_names[2] == ["find the 8 red coins"]
+
+
+def test_centred_advantage_weights_do_not_copy_an_action_that_was_merely_executed_everywhere():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.jd[:] = True
+    ring.h[:] = False
+    ring.vp[:] = 0.0
+    ring.a[:, :, 0] = 12
+    ring.r[:] = np.random.default_rng(3).normal(0.0, 0.02, ring.r.shape).astype(ring.r.dtype)
+    g = []
+    for c in (0.0, 1.0):
+        bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+        net.zero_grad()
+        w = only("awr") | {"sig": 0.02, "awr_center": c}
+        train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+        g.append(float(net.pi[2].bias.grad[12]))
+    assert g[0] < 0 and abs(g[1]) < 0.2 * abs(g[0]), g
