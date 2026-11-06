@@ -1,80 +1,80 @@
-# State (core, 2026-11-06 07:00): HANDOFF to a clean-up session (owner: "clean up your mistakes and mess") - read lab/proposals/2026-11-06-cleanup-handoff.md first; 1 star of 120; tonight's training made the frozen player worse (R424); O18-curve (frozen, no LLM) ends ~07:50, record it as R426
+# State (core, 2026-11-06 08:15): clean-up done; star progression is one rule per body; R426 VN, R427 SP; next = owner's pick
 
 ## Where the system stands (the truth, with sources)
 
 - **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 9 times in training with Terra in the loop
-  (R402-R405, R411, R419-R421, R425) and 4 times by frozen weights with no LLM (R407 2, R410 1, R424 1). No rung passed.
+  (R402-R405, R411, R419-R421, R425) and 5 times by frozen weights with no LLM (R407 2, R410 1, R424 1, R426 1). No rung passed.
 - **H7 (D054, 11-05):** every claim of skill is read from frozen weights, from power-on, no LLM, nothing carried over that holds
   an LLM's labels; LLM calls per body-hour must fall in training.
-- **Legitimate (audit 11-05, 6 runs, 16,900 lives, telemetry for evaluation only):** every restart is a power-on on the castle
-  grounds, every course death goes back to the castle, every course entry is through the painting. Stars are read from the screen.
-  Differences from one player at a TV: 32 consoles and saves sharing one network; training runs lock-step at about 1.8x; Terra's
-  steps for the star come from what the language model knows of SM64 (a prior, H2).
+- **Legitimate (audit 11-05, 16,900 lives, telemetry for evaluation only):** restarts are power-ons, course deaths go back to the
+  castle, course entries are through the painting, stars are read from the screen. Terra's steps come from its SM64 prior (H2).
+- **The owner, 11-06 07:05:** "i am looking to beat the game, after one star agent needs to go get another one with same system".
 
-## Frozen reads today (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
+## The clean-up (11-06 06:30-08:15; table: lab/proposals/2026-11-06-cleanup-audit.md)
 
-- **R407/R410:** with own pay reaching practice, v12 refit 24 pounds and a star, final 21, control 11 (p 0.02).
-- **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min), 5 releases, 1 star; 23.9 Terra calls per body-h.
-- **R412 (O13-curve SP, seed 9104, ~52.6 body-h per arm):** pounds on the post start (20:52) 6 / final (06:52) 13 / O13-train end 17
-  (end vs start p 0.017); lives on the post top 55 / 71 / 93 (p 0.0013); within 300 u 11.3 / 12.7 / 13.1 per body-h; release and star
-  1 each for final and end; castle reach flat (21.5 / 23.5 / 20.7). Stays on the top 28 / 35 / 46: landing share 0.14 / 0.29 / 0.24,
-  crouch-first share 0.29 / 0.14 / 0.15 (small numbers). R407's start-over-final verdict reverses under own pay.
+- Code before it: tag pre-cleanup-2026-11-06 (70248a90). Commits 2d1f088f, 69fcdfaa; the prune 504f94da (tag pre-prune-2026-11-06).
+- **Star progression is one rule for every body** (69fcdfaa).
+  - Each body follows the milestone voted from Terra's reviews of bodies holding as many stars as it, leaving out the stars it
+    holds. Goals, waypoints, spot picks and place plans follow each body's own milestone.
+  - It replaces the holders' special cases: per-body targets b80ae283, holders' vote 7c738057, per-stage votes bac05236.
+  - On O18-dense's real review history it gives the same assignments as before: no-star bodies to 'first stake pound', the 9
+    holders to 'Big Bob-omb on the Summit: enter Bob-omb Battlefield'.
+  - Not yet seen in play (it needs Terra): the next Terra card's first window reads `thinker.votes` in log.jsonl.
+- **Deleted:** the `--task` star head (no measured gain; old checkpoints load); the dead Terra-pays-progress path (`relabel`,
+  `--own-pay`); dream()'s front-death branch; `Frontier.pick(strict)`.
+- **Kept, with evidence:** v8-v11.16 practice (R399-R405, the first four stars); v12 credit (R409-R412); screening (R411); the
+  real-time frozen fleet; `--mem` (the start network needs it; no evidence it helps); every fix.
+- **Pruned (the owner: "do it here"):** the legacy squirrel stack and its tools and one.py's offline teacher/fit/eval
+  subcommands, 6,912 lines; the repo's Python 20,522 -> 13,628. The eight squirrel-era baselines keep their checkpoints; their
+  code is at the tag, as for f5_dyn after the 10-25 trim.
+- Size: `scripts/one.py` 2,897 -> 2,636 lines, `couch/agent/one.py` 1,324 -> 1,302. Tests: couch/tests 196 pass with the game
+  adapter (1 skipped); 334 on CPU with scripts/tests.
+- **O19-clean (R427 SP, 0 Codex):** the start network's first frozen minutes match O18-curve's start arm (minute 1 to three
+  decimals; minutes 3-9 inside its range: still 0.377 vs 0.374, Z 0.097 vs 0.095, late pads 1.2%); a 5-minute Terra-free
+  training run made 1,643 updates, all finite. It does not run the thinker: the star rule is checked by tests and the offline read.
 
-## Without Terra the system broke (R416, O15-off BR, 17:21-19:03, Terra off, 0 Codex)
+## Frozen reads (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
 
-- Once the 47-minute replay held no Terra-rated moment of current play (minute ~45), the progress sense lost its scale: median on
-  the run's own rows 1 -> -13,000 (45 -> 100 min); own pay 6 -> 24,487 per minute; the stick held still 92%; end weights unusable.
-- Cause: v7's imagination term trained the progress head on imagined states toward its own real-state value; nothing anchored that
-  value on unrated rows, so it drifted at the optimiser's step size (end: its only pull, 1095). Deleted (a4c6af6c, test fails on the
-  old code); the rated imagination term stays. Surgery now reports the progress spread; every card checks own pay per minute.
-- Audit of every other learned target: all are labels, returns or bounded probabilities anchored on the same rows.
+- R412 (O13-curve SP): O13-train's end pounded the post 17 times vs its start's 6 (p 0.017); training with Terra helped once.
+- R424 (O17-curve2 VN): the sparse chain O16-1..4 made a worse player: 2 / 5 / 16 pounds (end / mid / start, p 0.0006); castle
+  reached 8.7 / 9.2 / 22.2 per body-h.
+- **R426 (O18-curve VN, seed 9106):** the dense-Terra rerun's end / O16-1's end (sparse) / the start: pounds on the post
+  12 / 5 / 14 (dense > start p 0.72; start > sparse p 0.033), castle reached 15.6 / 10.4 / 20.4 per body-h, post-top lives
+  56 / 37 / 86. The dense end took the star once with no LLM (body 27: two pounds, the Chomp freed, 38 minutes in the enclosure,
+  the star at about 2,539 s; telemetry 0 -> 1; runs/lab/O18-curve/20261106-060451/dense_star_b27.png). Terra's rate is part
+  of the slide (dense > sparse), not all of it: from the same start and an empty replay, dense training still lost castle reach.
 
-## Why the agent does not get better from its own successes (11-05 afternoon; O13-train telemetry and pads, evaluation only)
+## Why the night's training made a worse player (open; runs/lab/O18-dense/20261106-042245/diag/FINDINGS.txt)
 
-- **The decisive act is rare:** 130 stays on the post top in 65 course body-h (2 per course body-h), 28 landed a pound.
-- **The first press decides the stay:** A first 83 (25 landed), Z first 31 (3 - Z on the ground crouches); most misses press Z
-  too early or late. The policy head cannot tell standing from airborne on the top (P(Z) AUC 0.49, O13-train end).
-- **Retries are cut by the Chomp:** after 77% of failed tries Mario is beyond 300 u within a median 0.7 s (68% after a hit).
-- **R413 (O14-refit VN):** v13 (imitation shaping the trunk) left the Z read at AUC 0.494 and cost the world model 20% consistency.
-- **Built 11-05:** --mem (D055, a gated recurrent memory per body, R415); --task (a star head, a training signal only);
-  star progression (D056: milestones keyed by canonical star names, each body's held stars in runs/core/saves/o8/held.json, left
-  out of what Terra is shown, never checked). v13 removed (R413).
-- **Other games (not built, B4):** SM64-trained token compressor and HUD readers, a fixed pad, 0.1-s ticks, a deterministic world
-  model, an SM64-wired runner; the learning parts are game-agnostic. Kept lives from before --mem carry an empty memory.
+- O16-1 and O18-dense both began from an empty replay: `lab.py stop` lost O15-on's ring (R418). That is a confound.
+- The progress sense rates by place, not by pounding; own pay does not pay pounds made on the castle grounds.
+- Practice rows are never imitated. The policy imitates the planner's travel picks, 43-47% of them more than 1,000 u from the post.
+- Candidate mechanism (correlational). As the death head and critic sharpen, imagination stops preferring movement over standing
+  still (score gap 0.18 -> 0.05). The planner's still candidates (25% of practice, 10% of travel) then win, and imitation makes
+  the policy passive (frozen still share: start 0.41, chain 0.49-0.59). O19-clean's dreamer picked still 31% of the time.
+- Holders steered to the Summit never rose above y = 1,486 u in O18-dense. Steering works; climbing is not learned.
 
-## Tonight (the owner 19:58-20:12: "get me another star. no cheating pure learning", "only use terra when it is actually needed")
+## Next (the owner's pick; Codex meter 76% until Tue 11-10 07:20; no Terra run without his go)
 
-- R417 (O15-trace2 SP) star progression in play. R418 (O15-on UP): stopped at 46 min for spend (23.7 Terra calls per body-h), 14
-  pounds; lab.py stop lost its replay ring and net.pt - end a live run early by touching its STOP.
-- Built: per-body star targets (b80ae283; a body holding stars votes, picks goals and gets spot picks for one it does not hold);
-  unique milestone ids (175824d4). No save copied between consoles: each earns its own stars.
-- Chain O16-1..4 (20:30-02:25, 100 min each, from O15-on's 45-min checkpoint with an empty replay; Terra at about a third: 6
-  reviews per 5 min, checks <= 6 per min, 1 zoom, spot picks every 5 min, live looks every 2; 6.7-7.4 calls per body-h, ~10.5M
-  tokens and ~1 meter point per link). First Chomp stars for bodies 21 (R419), 19 (R420) and 4 (R421); 8 bodies hold it (telemetry).
-  Pounds per course body-h fell 0.47 / 0.23 / 0.16 / 0.10 (R419-R422); course entries per course body-h 36 / 30 / 18 / 20.
-- Three false stars (screen counter misreads, R420/R421) fixed: a star counts after 30 s of steady reads, paid at the change
-  (e36a7a7c); held names follow the steady count (4682e4a7); each body votes its milestone from same-stage reviews (bac05236).
-- Holders rate the post area ~30 vs non-holders ~45 but give only 0-10% of near-post rated frames - not the slide's main cause.
-- R423 (O17-curve BR): every frozen arm crashed at start - play()'s local 'live' shadowed the helper that turns the memory on (the
-  frozen path of a memory-trained network had never run; fixed 8d00ef82).
-- R424 (O17-curve2 VN, frozen, no LLM, seed 9105, ~52 body-h per arm): end O16-4 / mid O16-2 / start O15-on-45min: pounds 2 / 5 / 16
-  (start > end p 0.0006), post top 10 / 19 / 86 lives, castle reach 8.7 / 9.2 / 22.2 per body-h, deaths 365 / 403 / 899, coins
-  296 / 297 / 1201, still 0.49 / 0.59 / 0.41 - the end is passive. The start took a star: body 3, three pounds in 5.6 s, the star at
-  484 s (telemetry 0 -> 1; runs/lab/O17-curve2/20261106-023610/start_star_b3.png). Link 5 cancelled (pre-registered).
-- R425 (O18-dense VN, 04:22-06:04): link 1 rerun at O15-on's Terra rates (18.3 calls per body-h vs 6.9; 26.6M tokens; meter 73
-  -> 76): 16 pounds in 43.8 course body-h, 0.37 vs O16-1's 0.47 (p 0.18), halves 8 and 8. Minutes 5-19 the fleet stood on the
-  grounds jumping and pounding in place (grounds share 0.76; cause not found), then recovered; end still 0.41, Z 0.10 (sparse
-  chain's end 0.53, 0.26). One first Chomp star in training: body 8, three pounds in 3 s (telemetry 0 -> 1; star_b8.png).
-- O18-curve (06:05-~07:50, pid 3214592, runs/lab/O18-curve/20261106-060451): dense end vs start vs O16-1's end, frozen, no LLM.
+1. **0 Codex, about 2 h:** a frozen A/B of the planner's stand-still candidates (`--still 0 --still-travel 0` against the
+   defaults) on the dense end and the start network. It tests FINDINGS 7-9's mechanism in play: if passive frozen play comes
+   from the planner's still candidates, removing them raises castle reach and pounds with no training.
+2. **Terra-paid, about 3 meter points and 4 h:** the empty-replay confound. Rerun link 1 at the dense rate from the same start,
+   resuming O13-train's replay as O15-on did, then a frozen read like O18-curve. R412's improving run kept its replay; every
+   degrading run (O16-1..4, O18-dense) started empty.
+3. **Terra-paid, about 6 points and 6 h:** the redesign A/B in the audit file (Terra as teacher only vs the full steering).
+- The second star: holders are steered to the Summit milestone but never climb. The clean-up keeps the steering; learning the
+  climb is the open problem.
 
-## Earlier (R400-R409)
+## Earlier and learned state
 
-- O11-1..6 (11-04 night): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1; v12 credit in the progress sense (R409).
-  Learned state: the latest runs/lab/O16-*/*/learn. Tools: frozen_read.py, post_read.py, top_read.py, refit.py, one_surgery.py.
+- O11-1..6 (11-04 night): pounds 39/27/40/50/40/18, stars 0/0/1/1/1/1; R409-R411: v12 credit, frozen v12 24 pounds vs control 11.
+- The start network, the best frozen player: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt (R424 16 pounds and a star,
+  R426 14). Tools: frozen_read.py, post_read.py, check_read.py, window_read.py, top_read.py, refit.py, one_surgery.py.
 
-## The owner's direction (11-05)
+## The owner's direction (11-05, 11-06)
 
 - The agent must learn to play and beat any game from its own experience, efficiently, gaining capability over time until it
-  surpasses humans - learning is the heart of the problem. Terra teaches during training; the trained network plays alone
-  (H7, D054); every call to Terra costs money, so dependence must fall. One complete system learning together in the run, only
-  DINOv3 frozen; simple beats complex; no brittle per-scene logic; no new bugs; judge by gameplay.
+  surpasses humans; learning is the heart of the problem. Terra teaches during training; the trained network plays alone (H7);
+  every call to Terra costs money, so dependence must fall. One complete system learning together, only DINOv3 frozen; simple
+  beats complex; no brittle per-scene logic; no new bugs; judge by gameplay. After one star, the same system gets another.

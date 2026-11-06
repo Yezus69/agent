@@ -16,7 +16,11 @@ the Summit: enter Bob-omb Battlefield'. Kept: the rest of the two days' code. Th
 which carried the first four stars (R402-R405), and v12's credit, which carried the only learning curve (R412 SP). No ablation
 exists for its parts, so removing them is a redesign that needs a Terra-paid A/B and the owner's go (last section). Sizes:
 `scripts/one.py` 2,897 -> 2,856 lines (176,672 -> 173,192 characters; it was 103,677 at the base); `couch/agent/one.py`
-1,324 -> 1,302; flags 167 -> 165. The frozen path's behaviour is unchanged; O19-clean measures it.
+1,324 -> 1,302; flags 167 -> 165. The frozen path's behaviour is unchanged: O19-clean (R427 SP) measured it.
+
+After the audit the owner asked for the legacy prune ("do it here", 504f94da, tag pre-prune-2026-11-06). It removed the squirrel
+stack, its tools and one.py's offline teacher/fit/eval subcommands: 6,912 lines. The repo's Python went from 20,522 to 13,628 lines
+and `scripts/one.py` to 2,636.
 
 ## The table
 
