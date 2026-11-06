@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 06:15): R425 - Terra at its full rate did not hold the Chomp play in training either (16 pounds in 43.8 course body-h, 0.37 vs the sparse link's 0.47, p 0.18), but body 8 took a first Chomp star; O18-curve (06:05-~07:50) reads dense end vs start vs sparse end, frozen, no LLM
+# State (core, 2026-11-06 07:00): HANDOFF to a clean-up session (owner: "clean up your mistakes and mess") - read lab/proposals/2026-11-06-cleanup-handoff.md first; 1 star of 120; tonight's training made the frozen player worse (R424); O18-curve (frozen, no LLM) ends ~07:50, record it as R426
 
 ## Where the system stands (the truth, with sources)
 
@@ -65,7 +65,7 @@
   -> 76): 16 pounds in 43.8 course body-h, 0.37 vs O16-1's 0.47 (p 0.18), halves 8 and 8. Minutes 5-19 the fleet stood on the
   grounds jumping and pounding in place (grounds share 0.76; cause not found), then recovered; end still 0.41, Z 0.10 (sparse
   chain's end 0.53, 0.26). One first Chomp star in training: body 8, three pounds in 3 s (telemetry 0 -> 1; star_b8.png).
-- O18-curve (06:05-~07:50, frozen, no LLM, seed 9106): dense end vs start vs O16-1's end - does Terra's rate decide the slide?
+- O18-curve (06:05-~07:50, pid 3214592, runs/lab/O18-curve/20261106-060451): dense end vs start vs O16-1's end, frozen, no LLM.
 
 ## Earlier (R400-R409)
 
