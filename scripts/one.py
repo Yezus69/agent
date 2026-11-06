@@ -394,7 +394,7 @@ class Lives:
         self.path, self.n = Path(run) / "lives.jsonl", n
         self.lid, self.start, self.paid, self.vpeak = np.full(n, int(lid0)), np.zeros(n, int), np.zeros(n), np.full(n, -1e9)
         self.claim, self.new, self.fires, self.peak = np.zeros(n), np.zeros(n, int), np.zeros(n, int), np.full(n, -1.0)
-        self.spans = {}
+        self.spans, self.star_at = {}, {}
 
     def end(self, i, t, why, lay=0):
         jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4),
@@ -409,6 +409,7 @@ class Lives:
         for k, s in self.spans.items():
             if k[0] == i and s[0] <= t < s[1] and s[3] != "star":
                 self.spans[k] = (s[0], s[1], s[2] + 1e6, "star", s[4] + 1e6, s[5])
+                self.star_at[k] = int(t)
 
 
 def label(ring, i, row, lo, hi, j):
@@ -591,6 +592,9 @@ class Thinker:
             self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max()), int(r.get("held", -1))) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
                               and len(r.get("progress") or []) >= 3][-96:]
         self.regroup()
+        for q in sorted((self.run / "rubrics").glob("stars*.json")):
+            if q.stem[5:].isdigit():
+                self.notes[int(q.stem[5:])] = json.load(open(q)).get("stars", [])
         if (self.run / "rubrics" / "stars0.json").exists():
             for (st, nm), mid in self.miles.items():
                 self.name_mile(mid, st, nm, 0)
@@ -1084,11 +1088,6 @@ class Thinker:
         self.ring.judge(lo, hi, i)
         self.stats["judged"] += 1
         self.pays = (self.pays + [float(total)])[-200:]
-        if self.vault is not None and star:
-            ev_rows = sorted({int(r) for r in rows}) or [hi]
-            for r0 in ev_rows[:4]:
-                m = keep(self.vault, self.ring, max(lo, r0 - 300), min(hi, r0 + 120), i)
-                self.stats["vaulted"] = self.stats.get("vaulted", 0) + int(m > 0)
         if self.res is None:
             return
         cut = np.percentile(self.pays, 80) if len(self.pays) >= 20 else np.inf
@@ -1208,7 +1207,7 @@ class Thinker:
         from couch.agent.judge import ZOOM_EVENTS, game_zoom_events_prompt, life_sheets
         i, life, born, end = int(p["body"]), int(p["life"]), int(p["born"]), int(p["end"])
         sm = smooth3([v for _, v in ks])
-        kpk = end if p.get("star") else int(self.mtry.get((i, life), ks[int(np.argmax(sm))][0]))
+        kpk = self.lives.star_at.get((i, life), end) if p.get("star") else int(self.mtry.get((i, life), ks[int(np.argmax(sm))][0]))
         zk = self.ticks(i, life, max(born, kpk - int(10 * self.a.zoom_before)), min(end, kpk + int(10 * self.a.zoom_after)))[-96:]
         if len(zk) < 8:
             self.judged(i, lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
@@ -1413,7 +1412,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1637,7 +1636,10 @@ def play(a):
                             thinker.took(int(i))
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
+                        if learn and vault is not None:
+                            keep(vault, ring, tick + off - 300, tick + off + 120, int(i))
                         if lives.start[i] <= tick:
+                            lives.star_at[(int(i), int(lives.lid[i]))] = int(tick)
                             end(int(i), "star")
                         else:
                             lives.mark_star(int(i), int(tick))

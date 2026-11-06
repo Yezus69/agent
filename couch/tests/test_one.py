@@ -2418,3 +2418,17 @@ def test_a_resumed_run_keeps_each_star_counts_own_pay_reference(tmp_path):
     pay.lay = np.array([0, 1])
     thr = pay.thr(0.5)
     assert len(pay.all) == 51 and abs(thr[0] - 9.2) < 1e-6 and abs(thr[1] - 3.2) < 1e-6
+
+
+def test_a_resumed_teacher_knows_the_milestones_of_stars_only_holders_chase(tmp_path):
+    from types import SimpleNamespace
+    one = drv()
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "Gate Star", "milestones": [{"name": "Pound it", "looks": "sinks"}]}]}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+    json.dump({"stars": [{"star": "Summit Star", "milestones": [{"name": "Climb it", "looks": "high up"}]}]}, open(tmp_path / "rubrics" / "stars1.json", "w"))
+    json.dump({"gate star|pound it": 0, "summit star|climb it": 1}, open(tmp_path / "milestones.json", "w"))
+    ring, _ = blank_ring(1, 40)
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
+    th = one.Thinker(a, tmp_path, ring, one.Lives(tmp_path, 1), None, "a game", lambda i: 0)
+    assert th.mile_text[1][:2] == ("Summit Star", "climb it") and th.mile_text[0][0] == "Gate Star"
