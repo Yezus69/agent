@@ -62,7 +62,12 @@
   consistency 0.076; no pre-verified-step imitation 0.689; zero-mean advantage weights 0.990 (negative-weighted likelihood
   pours mass into the mode). The cause was the term that trained the policy head on imagined states toward its own detached
   output on real states; it is deleted (e05dd2f3) and a test keeps imagination off the policy head.
-- **O23-trace4 (running):** the long run's command live without the term (falsifier: drift above +0.02, entropy -0.4).
+- **O23-trace4 (R439 SP):** live without the term the drift is gone: far-travel P(still) 0.225 -> 0.132, entropy 1.33 -> 1.30.
+- **The pound's timing is still not learned:** P(Z) airborne vs standing on post-top moments reads AUC 0.47-0.50 in every
+  network (top_read.py). Fixing the drift was necessary; the decisive act needs its own signal.
+- **O25-learn (running 14:40-16:40) -> O25-frozen (to about 18:40):** 2 h from own play, Terra off, 0 Codex, then start vs end
+  frozen (no LLM, real time, new saves) plus a uniform-pick arm. The first test since the O11 night of whether training makes
+  the frozen agent better. Not a long run.
 - **O23-plan:** frozen planner vs uniform pick vs policy alone (start network, seed 9106); not run yet.
 - **The owner, 11-06 13:44:** no long run until the system's odds of several different stars pass 50%. Today they are
   below 5% (no run has improved frozen play since the O11 night, the policy drifts toward still in every trace).
