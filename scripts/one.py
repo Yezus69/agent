@@ -381,7 +381,7 @@ class FrontierPay:
             if r is None:
                 continue
             v = self.phi(p, r)
-            g = 0.0 if first else v - self.best[i]
+            g = 0.0 if first else min(v - self.best[i], 10.0 - self.claim[i])
             self.best[i] = v
             if g > 1e-4:
                 self.claim[i] += g
@@ -1316,6 +1316,8 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
         for src, wb in ((ring, fb), (res, rb), (vault, vb)):
             if wb is not None:
                 b2 = fetch(src, *wb, T, dev, vm=1.0, rng=rng)
+                if src is not ring:
+                    b2["pp"].zero_()
                 bt = {k: torch.cat([bt[k], b2[k]]) for k in bt}
         with torch.autocast("cuda", torch.bfloat16):
             loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm)

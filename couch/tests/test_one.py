@@ -120,7 +120,7 @@ def test_lambda_returns_carry_a_pay_back_to_earlier_rows_through_a_new_life_and_
     G = lam_returns(r, torch.zeros(1, 6), lam=1.0)
     assert abs(float(G[0, 2]) - GAMMA ** 2) < 1e-6 and abs(float(G[0, 0]) - GAMMA ** 4) < 1e-6 and float(G[0, 5]) == 0.0
     G = lam_returns(torch.zeros(1, 6), torch.full((1, 6), 2.0), lam=0.0)
-    assert torch.allclose(G, torch.full((1, 6), GAMMA * 2.0))
+    assert torch.allclose(G[:, :-1], torch.full((1, 5), GAMMA * 2.0)) and float(G[0, -1]) == 2.0
     G = lam_returns(r, torch.zeros(1, 6), lam=0.5)
     assert abs(float(G[0, 3]) - GAMMA * 0.5) < 1e-6 and abs(float(G[0, 2]) - GAMMA ** 2 * 0.25) < 1e-6
 
@@ -1011,6 +1011,7 @@ def test_a_try_that_did_no_better_than_its_spot_teaches_its_presses_nothing():
     tg = np.r_[np.full(25, 1 / 25), np.full(7, 0.05)].astype(np.float16)
     tg[25] = 0.95
     ring.pp[:] = tg
+    ring.vp[:] = 0.0
     g = []
     for kw in (1.0, 0.0):
         ring.kw[:] = kw
@@ -2308,10 +2309,12 @@ def test_the_policy_is_credited_against_its_play_time_value_not_a_critic_that_fi
     assert abs(awr(np.nan) - b1) > 1e-6
 
 
-def test_the_planners_choice_is_copied_only_where_it_did_at_least_as_well_as_expected():
+def test_the_planners_choice_is_copied_only_where_it_did_at_least_as_well_as_expected_and_only_from_new_rows():
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
     ring = plain_ring()
+    bt = fetch(ring, np.zeros(1, int), np.arange(1), 120, "cpu", rng=np.random.default_rng(0))
+    assert train_loss(net, th, bt, P=8, w=only("kl"), S=4, KD=4)[1]["kl_rows"] == 0
     ring.vp[:, 0] = 0.0
 
     def rows():
@@ -2389,3 +2392,16 @@ def test_a_later_review_never_lowers_a_checked_step_to_an_other_event(tmp_path):
     p = {"row_off": 0, "ticks": list(range(100, 130, 3)), "life": 0}
     th.events(0, p, {"events": [{"n": 3, "what": "pounded"}]}, 3)
     assert (ring.ev[105:110, 0] == 2).all() and int(ring.ev[103, 0]) == 1
+
+
+def test_own_pay_never_exceeds_ten_units_in_one_life_whatever_the_progress_head_does():
+    one = drv()
+    pay = one.FrontierPay(1, need=3)
+    lit = np.ones(1, bool)
+    for peak in (1.0, 2.0, 3.0):
+        pay(np.array([0.0]), lit)
+        pay(np.array([peak]), lit)
+        pay.reset(0)
+    pay(np.array([0.0]), lit)
+    total = sum(g for v in (50.0, 500.0, 5000.0) for _, g in pay(np.array([v]), lit))
+    assert abs(total - 10.0) < 1e-9 and abs(pay.claim[0] - 10.0) < 1e-9

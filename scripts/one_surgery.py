@@ -22,7 +22,7 @@ class Saved:
         self.c, self.n = self.x.shape[:2]
         for k in SPEC:
             if k != "x":
-                setattr(self, k, np.asarray(z[k]) if k in z.files else np.zeros((self.c, self.n, *SPEC[k][0]), np.float16) if k == "mem" else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
+                setattr(self, k, np.asarray(z[k]) if k in z.files else np.zeros((self.c, self.n, *SPEC[k][0]), np.float16) if k == "mem" else np.full((self.c, self.n, *SPEC[k][0]), np.nan, np.float16) if k in ("vp", "rt") else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
         self.meta = np.array([int(z["t"]), 0, 0, 0])
 
     @property
@@ -130,10 +130,10 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             top = net.adv(hp_[on]).float().argmax(-1)
             out["adv_hit"].append(float((advl[on] == top[:, None]).any(-1).float().mean()))
         evl = bt["ev"][:, P:T1]
-        on = evl >= 0
+        on = (evl >= 0) & (evl != 1)
         if bool(on.any()):
             out["ev_s"].append(net.ev(hp_[on]).float()[:, 0].cpu())
-            out["ev_y"].append((evl[on] > 0).cpu())
+            out["ev_y"].append((evl[on] > 1.5).cpu())
         act = bt["a"][:, 1:T1 + 1]
         t0 = torch.randint(P, T1 - CHUNK * KMAX - 1, (B, 8), device=dev)
         bi = torch.arange(B, device=dev)[:, None].expand(B, 8)

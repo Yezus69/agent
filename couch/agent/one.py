@@ -130,7 +130,7 @@ def centred(A, m, sig=0.5, beta=1.0, wmax=20.0):
 def lam_returns(r, v, gamma=GAMMA, lam=LAM):
     G = torch.empty_like(r)
     T = r.shape[1]
-    G[:, -1] = r[:, -1] + gamma * v[:, -1]
+    G[:, -1] = v[:, -1]
     for t in range(T - 2, -1, -1):
         G[:, t] = r[:, t] + gamma * ((1 - lam) * v[:, t + 1] + lam * G[:, t + 1])
     return G
@@ -366,8 +366,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         disc *= GAMMA ** CHUNK
     if not by_goal:
         rise = 0.5 * gain + 0.5 * last
-        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).min(-1).values - d1 * death) + pw * rise
-        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).min(-1).values - d2 * death) + pw * rise
+        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
+        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
     score = torch.minimum(s1, s2).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
@@ -799,7 +799,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             l_sil = -((main + w.get("sil_other", 0.1) * side) * lp).sum() / n_sil
         st["sil_rows"], st["sil_other_rows"] = float(main.sum()), float(side.sum())
     kw = bt["kw"][:, P:T].float() if "kw" in bt else torch.ones_like(fresh)
-    has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * pm * kw * (A_raw >= 0).float()
+    has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * pm * kw * (A_raw >= 0).float() * torch.isfinite(vp).float()
     l_kl = (kl_probs(pp[:, P:], lg) * has_pp).sum() / has_pp.sum().clamp(min=1.0)
     st["kl_rows"] = float(has_pp.sum())
     l_adv = l_ev = zero
@@ -827,7 +827,8 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         l_goal = (ce * ok2).sum() / ok2.sum().clamp(min=1.0) + F.cross_entropy(ng_.reshape(-1, NG), torch.full((B * 8,), NG - 1, device=dev))
         gm = ok2 * fresh
         with torch.no_grad():
-            ag = (GGAMMA ** (dt[:, P:].clamp(min=0) / CHUNK) - reach(go[..., NA:].detach())) * gm
+            mid = (GEDGE[:-1] + GEDGE[1:]).to(dev) / 2
+            ag = (GGAMMA ** mid[gbin(dt[:, P:] / CHUNK).clamp(max=NG - 2)] - reach(go[..., NA:].detach())) * gm
             wg, _ = centred(ag.reshape(-1), gm.reshape(-1), 0.05, 1.0)
             wg = wg.view(B, -1) * gm
             wg = wg * gm.sum() / wg.sum().clamp(min=1e-6)
