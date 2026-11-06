@@ -135,3 +135,10 @@ Judged on post-top lives and P(pound | top) against the start network. A doublin
 - Terra calls do not yet fall by construction: checks are rate-capped and screening does not lower the rate (R411).
 - The Frontier still carries dead pin and advice code: no caller after this change, kept only because its tests cover save/load.
 - lab.py's stop wait (owner's decision).
+- Teacher gaps found by the review skeptic. They matter mostly once a body holds a second star:
+  - a taken star is named from the vote, not from what the body touched;
+  - there is one rubric per star count, not per set of held stars;
+  - if a review names a step before its check arrives, the step pays 0.3 instead of 3.0;
+  - a star life is reviewed against the held count before the star;
+  - a dropped clip keeps the event head's provisional pay.
+- The long run must pass --screen 0.8 --audit 0.05 (screening by own evidence) as O18-dense did.
