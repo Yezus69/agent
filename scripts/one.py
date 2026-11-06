@@ -283,15 +283,15 @@ class Telem:
 
 
 class Archive:
-    def __init__(self, run, every=1000):
-        self.dir, self.every, self.buf, self.t0, self.threads = Path(run) / "archive", every, [], 0, []
+    def __init__(self, run, every=1000, size=96):
+        self.dir, self.every, self.buf, self.t0, self.threads, self.size = Path(run) / "archive", every if size else 100, [], 0, [], size
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def add(self, t, frames, act, lives, first):
         import cv2
         if not self.buf:
             self.t0 = t
-        self.buf.append(([cv2.resize(f, (96, 72), interpolation=cv2.INTER_AREA) for f in frames], act, lives, first))
+        self.buf.append(([cv2.resize(f, (self.size, self.size * 3 // 4), interpolation=cv2.INTER_AREA) if self.size else f.copy() for f in frames], act, lives, first))
         if len(self.buf) >= self.every:
             self.flush()
 
@@ -1843,7 +1843,7 @@ def play(a):
     pain = Pain(n)
     from couch.agent.hud import Ledger
     counters = Ledger(n) if a.reader else None
-    telem, archive = Telem(run), Archive(run) if a.archive else None
+    telem, archive = Telem(run), Archive(run, size=getattr(a, "archive_size", 96)) if a.archive else None
     lid0 = int(ring.lid[: min(ring.t, ring.c)].max()) + 1 if ring.t else 0
     lives, scal = Lives(run, n, lid0), Scalars(n)
     s2 = thinker = places = None
@@ -2512,6 +2512,7 @@ def play_args(argv):
     ap.add_argument("--stuck", type=int, default=250, help="ticks with the lives count unreadable (a game over) before the game restarts")
     ap.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
     ap.add_argument("--archive", type=int, default=0)
+    ap.add_argument("--archive-size", type=int, default=96, help="width of the archived frames (0: the full frame, for perception probes)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)
