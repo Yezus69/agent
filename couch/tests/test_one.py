@@ -70,6 +70,17 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "step")
 
 
+def move_of(bits):
+    from couch.agent.one import MOVE, move_code
+    b = np.asarray(bits).astype(np.int64).reshape(-1, MOVE)
+    steps, prev = [], 0
+    for v in (b[:, 0] | b[:, 1] << 1 | b[:, 2] << 2).tolist():
+        if v and v != prev:
+            steps.append(v)
+        prev = v
+    return move_code(steps)
+
+
 def only(k):
     return {t: float(t == k) for t in TERMS}
 
@@ -238,18 +249,14 @@ def blank_ring(n, T, cap=None):
     return ring, (x, a, sc, f)
 
 
-def test_a_relabel_replaces_old_thinker_pay_but_keeps_deaths_and_coins_and_damage_is_a_label_never_pay():
-    one = drv()
+def test_damage_is_a_label_never_pay_and_coins_are_kept_apart():
     ring, _ = blank_ring(1, 40)
     ring.reward(10, 0, 0.7)
     assert ring.hurt(12, 0, 3)
     ring.reward(14, 0, 0.1, counter=True)
     ring.reward(30, 0, -0.1, death=True)
     assert float(ring.pain[12, 0]) == 3.0 and float(ring.r[12, 0]) == 0.0 and float(ring.G[11, 0]) > 0.0
-    res = one.relabel(ring, 0, 5, 35, [8, 16, 24], [40.0, 50.0, 60.0], bar=30.0)
-    assert res is not None and abs(res["old"] - 0.7) < 1e-6
-    assert abs(float(ring.r[10, 0])) < 1e-6 and float(ring.r[12, 0]) == 0.0 and abs(float(ring.r[14, 0]) - 0.1) < 1e-6 and abs(float(ring.r[30, 0]) + 0.1) < 1e-6
-    assert res["writes"] >= 2 and float(ring.r[24, 0]) > 0 and float(ring.pain[12, 0]) == 3.0
+    assert abs(float(ring.paid(np.arange(5, 36), 0).sum()) - 0.6) < 1e-6 and abs(float(ring.cnt[14, 0]) - 0.1) < 1e-6
 
 
 def test_memory_rebuilt_from_the_replay_after_new_weights_matches_continuous_play():
@@ -417,7 +424,7 @@ def test_terra_audits_the_lives_that_claim_most_progress_then_the_ones_that_foun
     one = drv()
     cand = [(b, 0, 0, 100, 0) for b in range(6)]
     spans = {(b, 0): (0, 100, 0.0, "death", c, nw) for b, c, nw in zip(range(6), [0.1, 3.0, 0.2, 2.0, 0.0, 0.0], [0, 0, 0, 0, 5, 0])}
-    hot, nov, pick = one.pick_reviews(cand, spans, 4, True, np.random.default_rng(0))
+    hot, nov, pick = one.pick_reviews(cand, spans, 4, np.random.default_rng(0))
     assert [q[0] for q in hot] == [1, 3] and [q[0] for q in nov] == [4] and len(pick) == 4 and {1, 3, 4} <= {q[0] for q in pick}
 
 
@@ -440,7 +447,7 @@ def test_with_own_pay_terra_rates_and_labels_events_and_advice_but_pays_no_progr
             return f
 
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0)
     th.tbar.hist = [30.0]
     frames = np.zeros((n, 48, 64, 3), np.uint8)
@@ -578,7 +585,7 @@ def test_frontier_choice_can_reach_every_moment_and_leans_to_the_furthest():
 
 
 def test_a_move_is_its_presses_held_presses_merge_and_a_gap_splits_two():
-    from couch.agent.one import move_code, move_name, move_of
+    from couch.agent.one import move_code, move_name
     a, z = [1, 0, 0], [0, 0, 1]
     assert move_name(move_of([a, a, [0, 0, 0], z, [0, 0, 0]])) == "A then Z"
     assert move_name(move_of([a, [0, 0, 0], a])) == "A then A" and move_name(move_of([a, a])) == "A"
@@ -587,7 +594,7 @@ def test_a_move_is_its_presses_held_presses_merge_and_a_gap_splits_two():
 
 
 def test_every_timing_a_practice_move_is_tried_with_is_that_move_the_timings_differ_and_the_stick_holds_still_as_asked():
-    from couch.agent.one import MOVE, move_code, move_of, move_still, schedules
+    from couch.agent.one import MOVE, move_code, move_still, schedules
     rng = np.random.default_rng(0)
     for steps in ([1, 4], [1, 1, 1], [4, 1], [2], [5]):
         for still in (False, True):
@@ -1058,7 +1065,7 @@ def test_terra_labels_every_row_of_a_reviewed_life_and_picks_where_the_next_move
             return f
 
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=1, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1, goal_every=0.0, goal_k=24, goal_min=1, goal_pool=96)
+                        event_pay=1.0, events_max=4, judge_every=0.0, goal_every=0.0, goal_k=24, goal_min=1, goal_pool=96)
     places = one.Places(tmp_path)
     places.canon = ["castle grounds", "chain chomp enclosure", "barred gate"]
     th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
@@ -1135,7 +1142,7 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
             return f
 
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     places = one.Places(tmp_path)
     places.canon = ["castle grounds", "chain chomp enclosure", "barred gate"]
     th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
@@ -1174,7 +1181,7 @@ def test_the_event_head_and_terra_never_pay_one_moment_twice(tmp_path):
     ring, _ = blank_ring(1, 120)
     lives = one.Lives(tmp_path, 1)
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     th.paid_rows[(0, 0)] = {50}
     p = {"ticks": list(range(0, 120, 3)), "row_off": 0, "life": 0}
@@ -1498,7 +1505,7 @@ def check_thinker(tmp_path, n=1, T=200):
     ring, _ = blank_ring(n, T)
     lives = one.Lives(tmp_path, n)
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
+                        event_pay=1.0, events_max=4, judge_every=0.0, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     th.notes[0] = [{"star": "S", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "Hit it", "looks": "it sinks"}, {"name": "Hit it again", "looks": "it sinks more"}]}]
     th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
@@ -1652,7 +1659,7 @@ def test_the_current_milestone_survives_a_resume_and_the_furthest_lives_outvote_
     old = tmp_path / "old.jsonl"
     old.write_text("".join(json.dumps({"kind": "review", "mile": m, "progress": [p, p, p]}) + "\n" for m, p in [(0, 50.0)] * 3 + [(2, 20.0)] * 6))
     a = SimpleNamespace(seed=0, bar_need=1, bar_from=str(old), judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     assert th.cur_mile == 0
     th.miles = {("B", "first stake pound"): 0, ("B", "enter bob-omb battlefield"): 2}
@@ -1676,7 +1683,7 @@ def test_a_resumed_thinker_knows_its_milestones_words_and_ladder_before_any_new_
     (tmp_path / "milestones.json").write_text(json.dumps({"B|first pound": 0, "B|reach it": 1}))
     (tmp_path / "mile_hist.json").write_text(json.dumps([[0, 50.0], [1, 20.0], [1, 20.0]]))
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     assert th.cur_mile == 0 and th.mile_text[0] == ("Gate", "first pound", "it sinks")
     assert [n for n, _ in th.ladder(0, 0)] == ["First pound", "Second pound"]
@@ -1694,7 +1701,7 @@ def test_the_frontier_milestone_is_the_furthest_step_several_lives_work_on_even_
     (tmp_path / "milestones.json").write_text(json.dumps({"B|first stake pound": 0, "A|enter the castle": 1, "B|enter bob-omb battlefield": 2, "B|second stake pound": 3}))
     (tmp_path / "mile_hist.json").write_text(json.dumps([[2, 43.7], [0, 43.0], [2, 56.0], [2, 50.0], [0, 40.3], [2, 49.7], [0, 47.3], [0, 41.0], [2, 41.0], [0, 43.0], [0, 46.3], [0, 47.3], [0, 45.7], [2, 50.0], [0, 46.7], [2, 53.0], [2, 40.3], [2, 42.3], [2, 42.3], [0, 40.3], [2, 46.7], [0, 47.0], [2, 49.3], [1, 5.7]]))
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
-                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+                        event_pay=1.0, events_max=4, judge_every=0.0)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     assert th.miles == {("gate", "first stake pound"): 0, ("summit", "enter the castle"): 1, ("gate", "enter bob-omb battlefield"): 2, ("gate", "second stake pound"): 3}
     assert json.load(open(tmp_path / "milestones.json"))["gate|second stake pound"] == 3
@@ -1912,60 +1919,13 @@ def test_the_trunk_never_sees_pads_pressed_after_its_tick():
     assert torch.allclose(h1[:, :61], h2[:, :61]) and not torch.allclose(h1[:, 61:], h2[:, 61:])
 
 
-def task_batch(T=121):
+def mem_batch(T=121):
     ring = Ring(2 * 128, 2)
     x, a, sc, f = seq(T, 2)
     for t in range(T):
         ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.zeros(2, np.int32), sc[:, t].numpy())
     ring.jd[:] = True
-    ring.tk[:T, 0] = 3
     return ring, fetch(ring, np.zeros(2, int), np.arange(2), T - 1, "cpu", rng=np.random.default_rng(0))
-
-
-def test_the_task_label_only_adds_its_own_loss_and_off_means_off():
-    ring, bt = task_batch()
-    assert (ring.tk[:120, 1] == -1).all() and (bt["tk"][1] == -1).all() and (bt["tk"][0, :120] == 3).all()
-    torch.manual_seed(0)
-    net, th = Net("S", ctx=16), TwoHot()
-    w = {t: 0.0 for t in TERMS} | {"rec": 1.0}
-    l0, s0 = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-    l1, s1 = train_loss(net, th, bt, P=8, w=w | {"task": 1.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-    assert abs(float(l1) - float(l0) - float(s1["task"])) < 1e-4 and "task_rows" not in s0 and s1["task_rows"] > 0
-
-
-def test_the_task_head_learns_the_known_task_from_known_rows_only():
-    torch.manual_seed(0)
-    net, th = Net("S", ctx=16), TwoHot()
-    _, bt = task_batch()
-    w = {t: 0.0 for t in TERMS} | {"task": 1.0, "rec": 1.0}
-    loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-    assert st["task_rows"] == 120 - 8 and float(st["task"]) > 0
-    loss.backward()
-    g = net.task[-1].bias.grad
-    assert float(g[3]) < 0 and float(g.sum().abs()) < 1e-4
-    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
-    first = float(st["task"])
-    for _ in range(30):
-        opt.zero_grad()
-        loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-        loss.backward()
-        opt.step()
-    assert float(st["task"]) < 0.5 * first
-
-
-def test_replays_saved_before_tasks_existed_load_with_no_task(tmp_path):
-    from scripts.one import Frozen
-    ring, _ = task_batch()
-    ring.save(tmp_path / "new.npz")
-    with np.load(tmp_path / "new.npz") as z:
-        np.savez(tmp_path / "old.npz", **{k: z[k] for k in z.files if k != "tk"})
-    back = Ring(2 * 128, 2)
-    back.load(tmp_path / "old.npz")
-    assert (back.tk == -1).all()
-    fr = Frozen(str(tmp_path / "old.npz"))
-    assert (fr.tk == -1).all()
-    back.load(tmp_path / "new.npz")
-    assert (back.tk[:120, 0] == 3).all()
 
 
 def test_memory_changes_nothing_until_its_read_out_learns():
@@ -1974,7 +1934,7 @@ def test_memory_changes_nothing_until_its_read_out_learns():
     net = Net("S", ctx=16)
     h = torch.randn(2, 7, net.d)
     assert torch.equal(with_mem(net, h, torch.randn(2, NMEM)), h)
-    _, bt = task_batch()
+    _, bt = mem_batch()
     with torch.no_grad():
         assert torch.equal(state(net, bt, 120), net(bt["x"][:, :120], bt["a"][:, :120], bt["sc"][:, :120], bt["f"][:, :120]))
 
@@ -2015,7 +1975,7 @@ def test_the_memory_at_a_tick_holds_only_earlier_ticks():
 
 def test_the_learner_trains_the_memory_only_when_asked_and_its_read_out_can_start_learning():
     torch.manual_seed(0)
-    _, bt = task_batch()
+    _, bt = mem_batch()
     bt["mem"] = torch.randn_like(bt["mem"].float()).to(bt["mem"].dtype)
     out = []
     for m in (0.0, 1.0):
@@ -2030,7 +1990,7 @@ def test_the_learner_trains_the_memory_only_when_asked_and_its_read_out_can_star
 def test_replays_keep_the_memory_and_old_replays_start_it_empty(tmp_path):
     from couch.agent.one import keep
     from scripts.one import Frozen
-    ring, _ = task_batch()
+    ring, _ = mem_batch()
     ring.mem[:120, 0] = 0.5
     res = Ring(1024, 1)
     assert keep(res, ring, 0, 100, 0) == 101 and (res.mem[:101, 0] == 0.5).all()
@@ -2045,15 +2005,6 @@ def test_replays_keep_the_memory_and_old_replays_start_it_empty(tmp_path):
     assert (back.mem[:120, 0] == 0.5).all()
 
 
-def test_kept_lives_carry_their_task():
-    from couch.agent.one import keep
-    ring, _ = task_batch()
-    res = Ring(1024, 1)
-    res.tk[:] = 7
-    assert keep(res, ring, 0, 100, 0) == 101 and (res.tk[:101, 0] == 3).all()
-    assert keep(res, ring, 0, 100, 1) == 101 and (res.tk[101:202, 0] == -1).all()
-
-
 def thinker_stub(tmp_path, held=None):
     from types import SimpleNamespace
     from scripts.one import Thinker
@@ -2064,10 +2015,10 @@ def thinker_stub(tmp_path, held=None):
     (tmp_path / "rubrics").mkdir(exist_ok=True)
     json.dump({"stars": plan0}, open(tmp_path / "rubrics" / "stars0.json", "w"))
     json.dump({"stars": plan1}, open(tmp_path / "rubrics" / "stars1.json", "w"))
-    me = SimpleNamespace(run=tmp_path, saves=tmp_path, task_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
+    me = SimpleNamespace(run=tmp_path, saves=tmp_path, star_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
                          notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={}, mile_hist=[], cur_mile=-1, lives=SimpleNamespace(n=10, lid=np.zeros(10, int)),
-                         bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1), own_miles={})
-    for f in ("task_id", "canon", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey", "vote", "regroup", "body_miles", "aheads", "star_miles"):
+                         bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1))
+    for f in ("canon", "star_of", "plan_for", "took", "name_mile", "rank", "mkey", "vote", "body_miles", "aheads", "star_miles"):
         setattr(me, f, getattr(Thinker, f).__get__(me))
     me.book = lambda h, names=(): me.notes.get(h)
     return me, plan0, plan1
@@ -2077,7 +2028,7 @@ def test_terras_letter_becomes_the_stars_name_through_the_list_it_was_shown(tmp_
     me, plan0, plan1 = thinker_stub(tmp_path)
     chomp, coins = "behind chain chomps gate", "find the 8 red coins"
     assert me.star_of("B", plan0) == chomp and me.star_of("A", plan1) == chomp and me.star_of("b", plan1) == coins and me.star_of("?", plan1) == "" and me.star_of("C", plan1) == ""
-    assert me.task_id(chomp) == 1 and me.task_id("Find the 8  Red Coins") == 2 and json.load(open(tmp_path / "task_ids.json"))[coins] == 2
+    assert me.canon("Find the 8  Red Coins") == coins and me.canon("Bob-omb Battlefield: Behind Chain Chomp's Gate") == chomp and json.load(open(tmp_path / "star_ids.json"))[coins] == 2
 
 
 def test_old_letter_keys_move_to_the_star_whose_plan_lists_that_milestone_and_moving_twice_changes_nothing(tmp_path):
@@ -2098,7 +2049,7 @@ def test_milestone_ids_stay_unique_after_old_keys_merge_and_a_duplicate_on_load_
     me.miles = {("behind chain chomps gate", "first stake pound"): 0, ("behind chain chomps gate", "reach chain chomp"): 2}
     m = Thinker.mile_id.__get__(me)("Big Bob-omb on the Summit", "climb", 0)
     assert m == 3 and sorted(me.miles.values()) == [0, 2, 3]
-    me.cur_mile, me.mile_hist, me.vote, me.regroup = -1, [], lambda **k: -1, lambda: None
+    me.cur_mile, me.mile_hist, me.vote = -1, [], lambda **k: -1
     k = Thinker.milestone.__get__(me)("Find the 8 Red Coins", "first red coin")
     assert k == 4 and len(set(me.miles.values())) == len(me.miles) == 4
     fixed = unique_ids({("a", "x"): 25, ("b", "y"): 25, ("c", "z"): 7})
@@ -2131,61 +2082,12 @@ def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_tak
     assert me.held_names[2] == ["big bobomb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bobomb on the summit"]
 
 
-def test_a_body_that_holds_a_star_works_toward_the_star_most_lives_rate_highest_among_those_it_does_not_hold(tmp_path):
-    chomp, summit = "behind chain chomps gate", "big bobomb on the summit"
-    me, _, _ = thinker_stub(tmp_path, held={9: ["Behind Chain Chomp's Gate"]})
-    me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1}
-    me.mile_hist = [(1, 10.0)] * 30 + [(0, 30.0)] * 24
-    me.cur_mile = me.vote()
-    me.regroup()
-    assert me.cur_mile == 0 and me.body_miles().tolist() == [0] * 9 + [1]
-    assert me.star_miles(1) == {1} and me.star_miles() == {0} and me.tasks().tolist() == [-1] * 10
-    me.held_names[9].append(summit)
-    me.regroup()
-    assert me.body_miles()[9] == -1 and me.body_miles()[3] == 0
-    me.held_names = {}
-    me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", "")}
-    me.took(4)
-    assert me.held_names[4] == [chomp] and me.body_miles()[4] == 1 and me.body_miles()[5] == 0
-
-
-def test_each_body_votes_its_milestone_only_from_reviews_of_bodies_holding_as_many_stars(tmp_path):
-    chomp, summit, coins = "behind chain chomps gate", "big bobomb on the summit", "find the 8 red coins"
-    me, _, _ = thinker_stub(tmp_path, held={9: [chomp]})
-    me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1, (coins, "first red coin"): 2}
-    me.mile_hist = [(2, 50.0, 0)] * 10 + [(0, 45.0, 0)] * 14 + [(1, 20.0, 1)] * 3
-    me.cur_mile = me.vote(h=0)
-    me.regroup()
-    assert me.cur_mile == 0 and me.body_miles()[9] == 1 and me.body_miles()[3] == 0
-    me.mile_hist = me.mile_hist + [(1, 99.0, 0)] * 2
-    assert me.vote(h=0) == 0
-    me.mile_hist = [(m, q) for m, q, _ in me.mile_hist]
-    me.regroup()
-    assert me.body_miles()[9] == 2
-
-
-def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_those_lives_far_along(tmp_path):
-    chomp, summit = "behind chain chomps gate", "big bobomb on the summit"
-    me, plan0, plan1 = thinker_stub(tmp_path, held={9: [chomp]})
-    plan0[0]["milestones"] = [{"name": n, "looks": ""} for n in ("castle grounds", "enter the castle", "enter bob-omb battlefield", "select the summit star")]
-    me.miles = {(chomp, "first stake pound"): 0, (summit, "enter the castle"): 1, (summit, "select the summit star"): 22, (chomp, "reach chain chomp"): 3}
-    assert me.rank(1)[1] == 1 and me.rank(22)[1] == 3 and me.rank(0)[1] == 0
-    me.mile_hist = [(1, 3.0)] * 4 + [(22, 39.0)] + [(0, 45.0)] * 15 + [(3, 27.0)] * 3
-    me.cur_mile = me.vote()
-    me.regroup()
-    assert me.cur_mile == 0 and me.body_miles()[9] == 22
-    me.mile_hist = [(1, 3.0)] * 4 + [(22, 1.0)] + [(0, 45.0)] * 15
-    me.regroup()
-    assert me.body_miles()[9] == 1
-
-
 def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_follow_the_steady_count(tmp_path):
     from couch.agent.hud import Ledger
     from scripts.one import Thinker
     chomp = "behind chain chomps gate"
     me, _, _ = thinker_stub(tmp_path, held={3: [chomp], 5: [chomp]})
     me.unheld = Thinker.unheld.__get__(me)
-    me.regroup()
     L, s = Ledger(8), np.zeros(8, int)
     s[5] = 1
     ev = []
@@ -2197,7 +2099,7 @@ def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_fol
 
     assert play(0, 200) == [] and me.held_names[3] == [chomp]
     play(200, 320)
-    assert me.held_names == {3: [], 5: [chomp]} and set(me.own_miles) == {5}
+    assert me.held_names == {3: [], 5: [chomp]}
     assert json.load(open(tmp_path / "held.json")) == {"3": [], "5": [chomp]}
     s[6] = 1
     play(320, 325)
@@ -2220,17 +2122,6 @@ def test_a_star_confirmed_after_its_life_ended_marks_that_life_and_no_other(tmp_
     lv.mark_star(0, 120)
     assert lv.spans[(0, 0)][3] == "restart" and lv.spans[(0, 1)][3] == "star" and lv.spans[(1, 0)][3] == "death"
     assert lv.spans[(0, 1)][2] - lv.spans[(0, 0)][2] == 1e6 and lv.spans[(0, 1)][4] - lv.spans[(0, 0)][4] == 1e6
-
-
-def test_a_body_without_spots_of_its_own_milestone_is_not_sent_to_another_stars_spots():
-    from couch.agent.one import Frontier
-    one = drv()
-    fr = Frontier(cap=8)
-    fr.n = 5
-    fr.tgw[:5], fr.mile[:5] = [1.0, 1.0, 0.0, 0.5, 0.0], [0, 5, -1, 0, 7]
-    w = one.own_weights(fr, np.full(5, 2.0), {5})
-    assert w.tolist() == [0.0, 2.0, 2.0, 0.0, 2.0]
-    assert one.own_weights(fr, None, set()).tolist() == [0.0, 0.0, 1.0, 0.0, 1.0]
 
 
 def test_the_next_milestones_come_from_a_plan_that_names_the_star_differently(tmp_path):
@@ -2261,15 +2152,6 @@ def test_a_plan_asked_for_without_names_still_names_the_stars_held_by_the_bodies
     me.asks = {}
     Thinker.book.__get__(me)(1, ["find the 8 red coins"])
     assert "among them find the 8 red coins - so leave" in asked[1]
-
-
-def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_whatever_letter_a_plan_gives_it(tmp_path):
-    me, _, _ = thinker_stub(tmp_path)
-    me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", ""), 1: ("Big Bob-omb on the Summit", "enter the castle", ""), 2: ("", "odd", ""),
-                    5: ("behind  chain chomp's gate", "pound again", ""), 6: ("Find the 8 Red Coins", "first red coin", "")}
-    me.body_miles = lambda: np.array([0, 1, 2, -1, 7, 5, 6])
-    assert me.tasks().tolist() == [1, 0, -1, -1, -1, 1, 2]
-    assert json.load(open(tmp_path / "task_ids.json")) == {"big bobomb on the summit": 0, "behind chain chomps gate": 1, "find the 8 red coins": 2}
 
 
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
@@ -2386,7 +2268,7 @@ def test_a_verified_step_moves_only_that_body_on_to_the_next_milestone_and_only_
     assert th.aheads().tolist() == [False, False] and th.body_miles().tolist() == [0, 0]
 
 
-def test_a_body_ahead_takes_only_spots_of_its_next_milestone_or_its_place_and_otherwise_nothing():
+def test_a_milestones_terra_spots_are_its_goals_and_without_them_any_spot_is():
     from couch.agent.one import Frontier
     fr = Frontier(cap=16)
     e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
@@ -2395,15 +2277,11 @@ def test_a_body_ahead_takes_only_spots_of_its_next_milestone_or_its_place_and_ot
     post = fr.pin(e[6], x[0], 9.0, 0, 11, w=1.0, mile=0)
     rng = np.random.default_rng(0)
     w = fr.gains(1.0, np.ones(fr.n))
-    assert fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}, strict=True) == -1
     assert fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}) >= 0
-    assert {fr.pick(rng, w, mile=0, share=1.0, rank=False, allow={0}, strict=True) for _ in range(50)} == {post}
+    assert {fr.pick(rng, w, mile=0, share=1.0, rank=False, allow={0}) for _ in range(50)} == {post}
     gate = fr.pin(e[5], x[0], 3.0, 0, 12, w=1.0, mile=1)
     w = fr.gains(1.0, np.ones(fr.n))
-    assert {fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}, strict=True) for _ in range(50)} == {gate}
-    fr.pl[1] = 4
-    assert {fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={4}, strict=True) for _ in range(50)} == {1}
-    assert fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={9}, strict=True) == -1
+    assert {fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}) for _ in range(50)} == {gate}
 
 
 def test_a_spot_where_a_step_succeeded_stays_marked_through_save_and_load_until_its_slot_is_reused(tmp_path):
