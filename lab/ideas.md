@@ -136,3 +136,10 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   every game with jumps, combos or dodge timing has the same need. Cost: the policy head is called in 12 places, so this is a
   deliberate change with its own offline test (P(Z) AUC on never-imitated moments, as R413), not a run-night edit. Prior hits:
   R052 (chunk critic memorised), R413, R168-R170 (self-imitation of own randomness).
+
+- **2026-11-05 night (claude, from building star progression, D056) - name the star a body took from its own screen, not from
+  its milestone.** Thinker.took() records as held the star of the body's milestone when its star counter rises; a different star
+  taken by accident (a red-coin star while working on the Chomp) would be filed under the wrong name, and that body would be sent
+  back to a star it holds (re-taking a held star never raises the counter). The life that ends at a star already gets Terra's
+  first zoom (priority 1e6), and the game shows the star's name on screen, so the zoom can return the star's name at no extra call;
+  until then the milestone's star stands in. Matters once bodies work on more than one star at a time.
