@@ -114,3 +114,14 @@ Full text in `runs/lab/O18-dense/20261106-042245/diag/FINDINGS.txt`; scripts bes
 - O18-curve recorded as R426.
 - `docs/STATE.md` at 80 lines or fewer, memory updated.
 - No training run with Terra without the owner's go.
+
+## Added 07:10: the owner's requirement for this clean-up (verbatim, 11-06 07:05)
+
+"i am looking to beat the game, after one star agent needs to go get another one with same system"
+
+- Star progression is required: after a star, the same system goes for a star the body does not hold. Do not delete that
+  function. Simplify it into one general mechanism, with no per-star or per-holder special cases.
+- `b80ae283` (per-body star targets) is what steers a holder to a star it lacks. `7c738057` and `bac05236` are plumbing
+  around it. Remove them only with a general replacement, and say which.
+- The gap: in O18-dense the 8 holders headed for "Big Bob-omb on the Summit" but none rose above y = 1,486 u in the
+  course, the same as non-holders. They never climb.
