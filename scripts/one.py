@@ -1545,7 +1545,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
-                        "att_quick": 0, "jammed": 0, "att_front": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
+                        "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
                         "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
@@ -1775,7 +1775,9 @@ def play(a):
             tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, a.try_p, rng)
             if a.q_go > 0:
                 with torch.autocast("cuda", torch.bfloat16):
-                    tries |= q_ready(net, h, a.adv_min, a.q_go) & lit_now & ~busy & mode
+                    qg = q_ready(net, h, a.adv_min, a.q_go) & lit_now & ~busy & mode
+                acc["q_go"] += int(qg.sum())
+                tries |= qg
             at = at0 | tries
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
@@ -1959,7 +1961,7 @@ def play(a):
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds),
-                                 "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "moved": acc["moved"], "jammed": acc["jammed"], "att_front": acc["att_front"], "lost": acc["lost"],
+                                 "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "moved": acc["moved"], "jammed": acc["jammed"], "att_front": acc["att_front"], "q_go": acc["q_go"], "lost": acc["lost"],
                                  "att_own": acc["att_own"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if a.rt:
                     ms = np.concatenate([np.zeros(0)] + acc["pad_ms"])

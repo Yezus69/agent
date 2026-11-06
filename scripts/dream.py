@@ -43,8 +43,16 @@ def feat(a):
         rows = np.concatenate([np.stack([d[ok], np.full(int(ok.sum()), b)], 1) for b in range(n)
                                for ok in [~held[(d + 1) % c, b] & lit[d % c, b] & lit[(d + 1) % c, b]]])
         prac = mode[(rows[:, 0] + 1) % c, rows[:, 1]] == 3
-        keep, rest = np.flatnonzero(prac), np.flatnonzero(~prac)
-        take = rng.choice(rest, size=max(0, min(len(rest), a.per_ring - len(keep))), replace=False)
+        near = np.zeros(len(rows), bool)
+        for b in range(n):
+            mb = np.flatnonzero(rows[:, 1] == b)
+            db, pb = rows[mb, 0], rows[mb, 0][prac[mb]]
+            if len(pb):
+                j = np.searchsorted(pb, db)
+                near[mb] = np.minimum(np.abs(db - pb[np.clip(j - 1, 0, len(pb) - 1)]), np.abs(pb[np.clip(j, 0, len(pb) - 1)] - db)) <= a.near
+        keep, rest = np.flatnonzero(near), np.flatnonzero(~near)
+        keep = rng.choice(keep, size=min(len(keep), a.cap), replace=False)
+        take = rng.choice(rest, size=min(len(rest), a.others), replace=False)
         pick = np.sort(np.concatenate([keep, take]))
         dd, bb, pr = rows[pick, 0], rows[pick, 1], prac[pick]
         has1 = ~held[(dd + 4) % c, bb] & (lid[(dd + 3) % c, bb] == lid[dd % c, bb])
@@ -223,7 +231,9 @@ def main():
     ap.add_argument("--rings", nargs="*", default=[])
     ap.add_argument("--hold", default="O18-dense")
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--per-ring", type=int, default=25000)
+    ap.add_argument("--near", type=int, default=100, help="keep every decision within this many ticks of one of the body's own practice decisions")
+    ap.add_argument("--cap", type=int, default=200000)
+    ap.add_argument("--others", type=int, default=10000)
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--bs", type=int, default=32)
     ap.add_argument("--death-cost", type=float, default=1.0)
