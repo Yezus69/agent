@@ -337,10 +337,10 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         pad[calm, 0] = STILL
         if force is not None:
             fj = torch.as_tensor(force[:, j], device=dev)
-            keep = torch.ones(len(pad), dtype=torch.bool, device=dev) if free is None else ~torch.as_tensor(free, device=dev)
-            pad[keep, 1:1 + MOVE] = fj[keep, :MOVE].to(pad.dtype)
+            fk = torch.ones(len(pad), dtype=torch.bool, device=dev) if free is None else ~torch.as_tensor(free, device=dev)
+            pad[fk, 1:1 + MOVE] = fj[fk, :MOVE].to(pad.dtype)
             if fj.shape[-1] > MOVE:
-                pad[(fj[:, MOVE] > 0) & keep, 0] = STILL
+                pad[(fj[:, MOVE] > 0) & fk, 0] = STILL
             if fj.shape[-1] > MOVE + 1:
                 sk = fj[:, MOVE + 1].long()
                 pad[sk > 0, 0] = (sk[sk > 0] - 1).to(pad.dtype)
@@ -682,7 +682,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     jm = jd[:, P:] * msk * vm
     own = vl[torch.arange(B, device=dev), :, par]
     with torch.no_grad():
-        rP = bt["r"][:, P:T].float()
+        rP = bt["r"][:, P + 1:T + 1].float()
         v_oth = th.mean(vl.detach()[torch.arange(B, device=dev), :, 1 - par]).float()
         G = torch.zeros(B, T, device=dev)
         G[:, P:] = lam_returns(rP, v_oth)

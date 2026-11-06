@@ -9,10 +9,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, eff_of, fetch, live, logp, pad32, plan, policy, state, train_loss
+from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, train_loss
 from one import load_net, npz_memmap
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
 
 
 class Saved:
@@ -91,7 +91,7 @@ def dead_units(net, ring, rng, dev, P, T):
 
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
-    out = {"v": [], "g": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
+    out = {"v": [], "g": [], "gl": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
            "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": [], "phi": []}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
@@ -100,9 +100,11 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             h = state(net, bt, T1).float()
         B = h.shape[0]
         jm = bt["jd"][:, P:T1].bool()
-        v = net.values(h[:, P:], th)[..., 0]
-        out["v"].append(v[jm].float().cpu())
-        out["g"].append(bt["G"][:, P:T1][jm].float().cpu())
+        vv = net.values(h[:, P:], th).float()
+        v = vv[..., 0]
+        out["v"].append(v[jm].cpu())
+        out["g"].append(lam_returns(bt["r"][:, P + 1:T1 + 1].float(), vv[..., 1])[jm].cpu())
+        out["gl"].append(bt["G"][:, P:T1][jm].float().cpu())
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
@@ -165,8 +167,9 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             _, tgt, _ = plan(net, th, hs, n=32, k=10, eff=es)
         pnow, _ = policy(net.act(hs, es).float())
         out["plan_agree"].append(float((tgt[:, :STICK].argmax(-1) == pnow.argmax(-1)).float().mean()))
-    vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"])])
-    r = {"value_corr": round(float(torch.corrcoef(vg)[0, 1]), 4) if vg.shape[1] > 10 else None,
+    vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"]), torch.cat(out["gl"])])
+    r = {"value_corr": round(float(torch.corrcoef(vg[:2])[0, 1]), 4) if vg.shape[1] > 10 else None,
+         "value_corr_life": round(float(torch.corrcoef(vg[::2])[0, 1]), 4) if vg.shape[1] > 10 else None,
          "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) for k, v in out["auc"].items()},
          "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,

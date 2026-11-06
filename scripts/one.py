@@ -981,7 +981,8 @@ class Thinker:
         self.checks()
         if getattr(self.s2, "capped", False) and time.time() >= self.t_meter:
             self.t_meter = time.time() + 1800.0
-            if (self.s2.meter() or 100.0) < self.s2.max_weekly:
+            w = self.s2.meter()
+            if w is not None and w < self.s2.max_weekly:
                 self.s2.capped = False
         self.stats["capped"] = bool(getattr(self.s2, "capped", False))
         if self.pending and all(p["fut"].done() for p in self.pending):
@@ -1999,7 +2000,7 @@ def play_args(argv):
     ap.add_argument("--horizon", type=int, default=10, help="imagined chunks of 0.3 s per plan")
     ap.add_argument("--kappa", type=float, default=2.0, help="search sharpness: imagined score gaps are read in units of kappa times the agent's own typical spread")
     ap.add_argument("--still", type=float, default=0.25, help="share of the planner's candidates that hold the stick still during practice")
-    ap.add_argument("--still-travel", type=float, default=0.1, help="the same while travelling")
+    ap.add_argument("--still-travel", type=float, default=0.0, help="the same while travelling (11-06 audit: a degraded network stood still 0.548 with them vs 0.453 without)")
     ap.add_argument("--cdmg", type=float, default=0.1, help="the planner's cost per wedge of imagined damage (damage is never paid)")
     ap.add_argument("--restart-every", type=float, default=60.0)
     ap.add_argument("--saves", default="")
@@ -2037,7 +2038,7 @@ def play_args(argv):
     ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--awr", type=float, default=1.0)
-    ap.add_argument("--kl", type=float, default=0.5)
+    ap.add_argument("--kl", type=float, default=0.2, help="weight of copying the planner's choice distribution, only on decisions whose real outcome was at least as good as expected (its ranking of same-state alternatives carries no measured signal yet)")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)

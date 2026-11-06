@@ -2320,7 +2320,7 @@ def test_the_planners_choice_is_copied_only_where_it_did_at_least_as_well_as_exp
 
     flat = rows()
     ring.reward(60, 0, -1.0)
-    assert flat == 120 - 8 and rows() == 120 - 61
+    assert flat == 120 - 8 and rows() == 120 - 60
 
 
 def test_the_event_sense_learns_verified_steps_and_ignores_other_named_events():
@@ -2368,12 +2368,16 @@ def test_a_teacher_cut_off_by_the_weekly_cap_comes_back_after_the_meter_resets(t
     from types import SimpleNamespace
     one, ring, th = check_thinker(tmp_path)
     reads = []
-    th.s2 = SimpleNamespace(capped=True, max_weekly=98.0, meter=lambda: reads.append(1) or 99.0)
+    th.s2 = SimpleNamespace(capped=True, max_weekly=98.0, meter=lambda: (reads.append(1), 99.0)[1])
     th.step(10, 0)
     assert th.stats["capped"] and th.s2.capped and len(reads) == 1
     th.step(20, 0)
     assert len(reads) == 1
     th.t_meter = 0.0
-    th.s2.meter = lambda: reads.append(1) or 12.0
+    th.s2.meter = lambda: (reads.append(1), None)[1]
     th.step(30, 0)
-    assert not th.s2.capped and not th.stats["capped"] and len(reads) == 2
+    assert th.s2.capped and len(reads) == 2
+    th.t_meter = 0.0
+    th.s2.meter = lambda: (reads.append(1), 0.0)[1]
+    th.step(40, 0)
+    assert not th.s2.capped and not th.stats["capped"] and len(reads) == 3
