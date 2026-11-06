@@ -2530,6 +2530,28 @@ def test_terra_is_asked_until_the_agents_own_sense_catches_the_steps_it_verifies
     assert 0.4 < np.mean([ask(1) for _ in range(4000)]) < 0.6
 
 
+def test_the_frontier_keeps_its_best_places_fine_so_the_top_of_a_thing_is_not_folded_into_beside_it():
+    import torch.nn.functional as F
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=8)
+    fr.delta, fr.fine, fr.q_fine, fr.hi = 0.85, 0.95, 0.1, 5.0
+    base = F.normalize(torch.randn(16), dim=0)
+    other = F.normalize(torch.randn(16), dim=0)
+    other = F.normalize(other - (other @ base) * base, dim=0)
+    near = F.normalize(0.9 * base + (1 - 0.9 ** 2) ** 0.5 * other, dim=0)
+    x = np.zeros((1, 15, 20, 64), np.int8)
+    fr.see(base[None], x, np.array([1.0]), np.zeros(1, int), 0)
+    assert fr.see(near[None], x, np.array([1.0]), np.zeros(1, int), 1)[0] == 0 and fr.n == 1
+    j = fr.see(near[None], x, np.array([9.0]), np.zeros(1, int), 2)[0]
+    assert fr.n == 2 and j == 1 and fr.tight[1] and not fr.tight[0]
+    assert fr.see(base[None], x, np.array([1.0]), np.zeros(1, int), 3)[0] == 0
+    one = drv()
+    g, anc, cos = np.array([1, 1]), np.zeros(2, bool), np.array([0.90, 0.97])
+    arrive, _ = one.arrived(g, anc, cos, np.array([0.9, 0.0]), np.zeros(2), np.array([True, False]), 0.95, 0.85, tight=np.array([True, True]))
+    loose, _ = one.arrived(g, anc, cos, np.array([0.9, 0.0]), np.zeros(2), np.array([True, False]), 0.95, 0.85)
+    assert arrive.tolist() == [False, True] and loose.tolist() == [True, True]
+
+
 def test_a_decision_is_coded_as_the_presses_it_made_in_the_practice_vocabulary():
     from couch.agent.one import STILL, STILLBIT, TEMPO, micro_codes, move_code
     pad = lambda stick, a=0, b=0, z=0: np.array([stick, a, b, z, 0, 0, 0, 0], np.uint8)

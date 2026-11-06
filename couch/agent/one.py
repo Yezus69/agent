@@ -1011,9 +1011,10 @@ class Frontier:
         self.star, self.lay, self.pl = np.zeros(cap, np.int16), np.zeros(cap, np.int16), np.full(cap, -1, np.int16)
         self.mile = np.full(cap, -1, np.int32)
         self.yld, self.tgw = np.zeros(cap, np.float32), np.zeros(cap, np.float32)
-        self.won = np.zeros(cap, bool)
+        self.won, self.tight = np.zeros(cap, bool), np.zeros(cap, bool)
         self.visits, self.tries, self.hits, self.born, self.ntry = (np.zeros(cap, np.int64) for _ in range(5))
         self.n, self.delta, self.wide, self.fine, self.e, self.ready = 0, 0.9, 0.8, 0.95, None, False
+        self.q_fine, self.hi = 0.0, np.inf
         self.att, self.kinds, self.moves, self.pmoves, self.mplaces = {}, {}, {}, {}, []
 
     def score(self, rank=True):
@@ -1063,7 +1064,7 @@ class Frontier:
         for c in self.kinds.pop(j, set()):
             self.att.pop((j, c), None)
         self.moves.pop(j, None)
-        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j], self.tgw[j], self.won[j] = -1, -1, 0.0, 0, -np.inf, 0.0, False
+        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j], self.tgw[j], self.won[j], self.tight[j] = -1, -1, 0.0, 0, -np.inf, 0.0, False, False
 
     def record(self, j, c, body, r0, r1, o, born, cap=256):
         if j < 0 or j >= self.n or int(self.born[j]) != int(born):
@@ -1169,11 +1170,13 @@ class Frontier:
         for i in range(len(x)):
             p = float(prog[i])
             plc = int(place[i]) if place is not None else -1
+            fine_now = self.q_fine > 0 and p >= self.hi
             if self.n:
                 s = self.e[:self.n] @ e[i].float()
                 s = torch.where(torch.as_tensor(self.lay[:self.n] == lay[i], device=s.device), s, torch.full_like(s, -2.0))
-                j = int(s.argmax())
-                if float(s[j]) >= self.delta:
+                need = torch.as_tensor(np.where(self.tight[:self.n] | fine_now, self.fine, self.delta), device=s.device, dtype=s.dtype)
+                j = int((s - need).argmax())
+                if float(s[j] - need[j]) >= 0:
                     if self.tgw[j] > 0:
                         self.visits[j] += int(count)
                     elif count:
@@ -1192,7 +1195,7 @@ class Frontier:
                     continue
             j = self.n if self.n < self.cap else self.evict()
             self.forget(j)
-            self.x[j], self.prog[j], self.star[j], self.e[j], self.lay[j], self.pl[j] = x[i], p, star[i], e[i].float(), lay[i], plc
+            self.x[j], self.prog[j], self.star[j], self.e[j], self.lay[j], self.pl[j], self.tight[j] = x[i], p, star[i], e[i].float(), lay[i], plc, fine_now
             self.rt[j] = -np.inf if count else p
             self.visits[j], self.tries[j], self.hits[j], self.born[j], self.ntry[j] = int(count), 0, 0, t, 0
             self.n = max(self.n, j + 1)
@@ -1213,6 +1216,7 @@ class Frontier:
             if ok.sum() >= 64:
                 e0, ef, e1, e2 = (F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + d) % ring.c, b[ok]], device=dev)).float(), dim=-1) for d in (0, fine, span, 2 * span))
                 self.delta, self.wide, self.fine, self.ready = float((e0 * e1).sum(-1).median()), float((e0 * e2).sum(-1).median()), float((e0 * ef).sum(-1).median()), True
+        self.hi = float(np.quantile(self.prog[:self.n], 1.0 - self.q_fine)) if self.q_fine > 0 and self.n >= 20 else np.inf
 
     @torch.no_grad()
     def nearest(self, e, layer=None):
@@ -1229,14 +1233,14 @@ class Frontier:
         far = -10 ** 12
         att = [[j, c, a[0], [(r[0], far, far, v) for r, v in zip(a[1], self.outcomes(ring, j, c))] if ring is not None else [(r[0], far, far, r[3]) for r in a[1]]]
                for (j, c), a in self.att.items()]
-        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], tgw=self.tgw[:n], won=self.won[:n], visits=self.visits[:n],
+        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], tgw=self.tgw[:n], won=self.won[:n], tight=self.tight[:n], visits=self.visits[:n],
                  tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n], ntry=self.ntry[:n], delta=self.delta, wide=self.wide, fine=self.fine, att=json.dumps(att),
                  moves=json.dumps({str(j): m for j, m in self.moves.items()}), pmoves=json.dumps({str(p): m for p, m in self.pmoves.items()}), mplaces=json.dumps([int(p) for p in self.mplaces]))
 
     def load(self, path):
         with np.load(path) as z:
             n = min(len(z["prog"]), self.cap)
-            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "tgw", "won", "visits", "tries", "hits", "born", "ntry"):
+            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "tgw", "won", "tight", "visits", "tries", "hits", "born", "ntry"):
                 if k in z.files:
                     getattr(self, k)[:n] = z[k][:n]
             if "tgw" not in z.files:

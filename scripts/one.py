@@ -1291,12 +1291,13 @@ def lost_bodies(phis, best, t_best, t, thr, lit, first, limit):
     return lost, np.where(lost, phis, best), np.where(lost, t, t_best)
 
 
-def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None, loose=None):
+def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None, loose=None, tight=None):
     vic = (cos >= wide) | (close3 >= 0.5)
     ahead = np.zeros(len(goal), bool) if ahead is None else np.asarray(ahead, bool)
     hold = np.ones(len(goal), bool) if hold is None else np.asarray(hold, bool)
     loose = np.zeros(len(goal), bool) if loose is None else np.asarray(loose, bool)
-    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)) | ((ahead | loose) & vic))
+    tight = np.zeros(len(goal), bool) if tight is None else np.asarray(tight, bool)
+    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (~tight & ((close1 >= 0.5) | (pmatch & (cos >= wide)) | ((ahead | loose) & vic))))
     near = (anchor | arrive) & (vic | arrive) & hold
     return arrive, near
 
@@ -1534,6 +1535,7 @@ def play(a):
     mem_on = a.mem > 0 or live(net.mem_out)
     mem_now = torch.zeros(n, NMEM, device=dev)
     front = Frontier(a.front_cap)
+    front.q_fine = a.front_fine
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
@@ -1756,7 +1758,7 @@ def play(a):
             gi = np.clip(goal, 0, None)
             gpl = np.where(goal >= 0, front.pl[gi], -1)
             pmatch = (gpl >= 0) & (place_now == gpl)
-            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide)
+            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide, tight=(goal >= 0) & front.tight[gi])
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
             anchor[arrive], t_anc[arrive], t_near[arrive], p_anc[arrive] = True, t, t, phis[arrive]
@@ -2105,6 +2107,7 @@ def play_args(argv):
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")
     ap.add_argument("--q-mix", type=float, default=0.5, help="share of the advice prior (Terra's distilled proposals) when practice picks a move; the rest follows the act values learned from each attempt's real return")
     ap.add_argument("--q-temp", type=float, default=0.2, help="temperature of the act values (symlog return units) when practice picks a move")
+    ap.add_argument("--front-fine", type=float, default=0.0, help="frontier spots in this top share of the frontier's own progress are kept 1-s apart instead of 5-s, and arriving at one needs a 1-s frame match (0: off)")
     ap.add_argument("--q-go", type=float, default=0.0, help="a body starts a try wherever its own act values give some move an advantage above this (0: off)")
     ap.add_argument("--pw", type=float, default=1.0, help="weight of the imagined rise of the progress sense in the planner's score")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
