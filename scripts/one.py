@@ -1526,7 +1526,7 @@ def play(a):
     t, off = 0, ring.t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
-    hist, lid_seen, t_dark = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9)
+    hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
     m_pub = llm0 = 0
@@ -1565,6 +1565,10 @@ def play(a):
         if learn:
             ring.judge(lives.start[i] + off, t + off - 1, int(i))
         lives.claim[i] = fpay.claim[i] + lives.fires[i]
+        if learn and reserve is not None and (thinker is None or thinker.stats.get("capped")):
+            claims.append(float(lives.claim[i]))
+            if len(claims) >= 20 and claims[-1] > 0 and claims[-1] >= np.percentile(claims[-200:], 80):
+                keep(reserve, ring, lives.start[i] + off, t + off - 1, int(i))
         lives.peak[i] = fpay.peak[i] if np.isfinite(fpay.peak[i]) else -1.0
         lives.end(int(i), t, why, int(fpay.lay[i]))
         fpay.reset(int(i))

@@ -128,11 +128,14 @@ def centred(A, m, sig=0.5, beta=1.0, wmax=20.0):
 
 
 def lam_returns(r, v, gamma=GAMMA, lam=LAM):
-    G = torch.empty_like(r)
-    T = r.shape[1]
+    T, gl = r.shape[1], gamma * lam
+    k = torch.arange(T - 1, device=r.device)
+    d = (k[None, :] - k[:, None]).float()
+    M = torch.where(d >= 0, gl ** d.clamp(min=0), torch.zeros_like(d))
+    G = torch.empty_like(r, dtype=torch.float32)
+    with torch.autocast(r.device.type, enabled=False):
+        G[:, :-1] = (r[:, :-1] + gamma * (1 - lam) * v[:, 1:]).float() @ M.T + v[:, -1:].float() * gl ** (T - 1 - k).float()[None]
     G[:, -1] = v[:, -1]
-    for t in range(T - 2, -1, -1):
-        G[:, t] = r[:, t] + gamma * ((1 - lam) * v[:, t + 1] + lam * G[:, t + 1])
     return G
 
 

@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, train_loss
+from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, train_loss
 from one import load_net, npz_memmap
 
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
@@ -91,10 +91,12 @@ def dead_units(net, ring, rng, dev, P, T):
 
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
-    out = {"v": [], "g": [], "gl": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
+    out = {"v": [], "g": [], "gl": [], "vlong": [], "glong": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
            "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": [], "phi": []}
+    w_long = GAMMA ** np.arange(2000)
     for _ in range(batches):
-        bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
+        s_, b_ = windows_at(ring, rng, 8, P + T)
+        bt = fetch(ring, s_, b_, P + T, dev)
         T1 = bt["x"].shape[1] - 1
         with torch.autocast("cuda", torch.bfloat16):
             h = state(net, bt, T1).float()
@@ -105,6 +107,11 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         out["v"].append(v[jm].cpu())
         out["g"].append(lam_returns(bt["r"][:, P + 1:T1 + 1].float(), vv[..., 1])[jm].cpu())
         out["gl"].append(bt["G"][:, P:T1][jm].float().cpu())
+        for j in range(len(s_)):
+            lo_, hi_ = s_[j] + P + 1, s_[j] + T1 + len(w_long) - 1
+            if hi_ < ring.t:
+                out["glong"].append(np.correlate(ring.r[np.arange(lo_, hi_ + 1) % ring.c, b_[j]].astype(np.float64), w_long, "valid"))
+                out["vlong"].append(vv[j].mean(-1).cpu().numpy())
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
@@ -170,6 +177,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
     vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"]), torch.cat(out["gl"])])
     r = {"value_corr": round(float(torch.corrcoef(vg[:2])[0, 1]), 4) if vg.shape[1] > 10 else None,
          "value_corr_life": round(float(torch.corrcoef(vg[::2])[0, 1]), 4) if vg.shape[1] > 10 else None,
+         "value_corr_long": round(float(np.corrcoef(np.concatenate(out["vlong"]), np.concatenate(out["glong"]))[0, 1]), 4) if out["glong"] else None,
+         "value_bias_long": round(float(np.mean(np.concatenate(out["vlong"]) - np.concatenate(out["glong"]))), 4) if out["glong"] else None,
          "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) for k, v in out["auc"].items()},
          "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,
@@ -262,7 +271,7 @@ def steps(net, th, ring, dev, P, before=15, after=30, K=10, most=256):
                     hh = net.dyn(hh, torch.stack([pad32(acts[:, CHUNK * k + j]) for j in range(CHUNK)], 1).to(hh.dtype))
                     s = s + th.mean(net.rew(hh)).float()
                 ph = net.prog(hh).float()[:, 0]
-                out[nm] = (ph, s + net.values(hh, th).min(-1).values.float() + ph - net.prog(h0).float()[:, 0])
+                out[nm] = (ph, s + net.values(hh, th).mean(-1).float() + ph - net.prog(h0).float()[:, 0])
             gap_phi.append((out["executed"][0] - out["stand"][0]).cpu())
             gap_score.append((out["executed"][1] - out["stand"][1]).cpu())
     rise, gap_phi, gap_score = (torch.cat(x).numpy() for x in (rise, gap_phi, gap_score))

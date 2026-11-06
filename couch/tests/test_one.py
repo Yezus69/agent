@@ -2432,3 +2432,17 @@ def test_a_resumed_teacher_knows_the_milestones_of_stars_only_holders_chase(tmp_
                         event_pay=1.0, events_max=4, judge_every=0.0, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
     th = one.Thinker(a, tmp_path, ring, one.Lives(tmp_path, 1), None, "a game", lambda i: 0)
     assert th.mile_text[1][:2] == ("Summit Star", "climb it") and th.mile_text[0][0] == "Gate Star"
+
+
+def test_lambda_returns_in_one_matrix_product_equal_the_backward_recursion():
+    g = torch.Generator().manual_seed(3)
+    r, v = torch.randn(4, 257, generator=g), torch.randn(4, 257, generator=g)
+    G = lam_returns(r, v)
+    ref = torch.empty_like(r)
+    ref[:, -1] = v[:, -1]
+    for t in range(255, -1, -1):
+        ref[:, t] = r[:, t] + GAMMA * ((1 - 0.98) * v[:, t + 1] + 0.98 * ref[:, t + 1])
+    assert torch.allclose(G, ref, atol=1e-4), (G - ref).abs().max()
+    with torch.autocast("cpu", torch.bfloat16):
+        Gb = lam_returns(r, v)
+    assert Gb.dtype == torch.float32 and torch.allclose(Gb, ref, atol=1e-4), (Gb - ref).abs().max()
