@@ -613,6 +613,23 @@ def by_name(miles, rubrics, canon=star_key):
     return out
 
 
+def aims(th, front, m):
+    star = th.star_miles(m)
+    tgm, mm, pg = front.tgw[:front.n] > 0, front.mile[:front.n], front.prog[:front.n]
+    cur = pg[tgm & (mm == m)]
+    lim = 0.5 * float(cur.max()) if len(cur) else -np.inf
+    way = {int(q) for q in np.unique(mm[tgm]) if q >= 0 and int(q) not in star and float(pg[tgm & (mm == q)].max()) < lim}
+    return (star - set(th.upcoming(m, 99))) | way, star | way
+
+
+def own_weights(front, w, keep):
+    if not keep:
+        return w
+    out = np.ones(front.n) if w is None else np.asarray(w, np.float64).copy()
+    out[(front.tgw[:front.n] > 0) & ~np.isin(front.mile[:front.n], list(keep))] = 0.0
+    return out
+
+
 def unique_ids(miles):
     out, seen, top = {}, set(), max(miles.values(), default=-1)
     for k, v in miles.items():
@@ -727,7 +744,7 @@ class Thinker:
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
-        self.last_tour, self.tour_t, self.ptry = -1, {}, {}
+        self.last_tour, self.tour_t, self.tour_c, self.ptry = -1, {}, {}, {}
         self.star_ids = next((json.load(open(p)) for p in (self.run / "star_ids.json", self.run / "task_ids.json") if p.exists()), {})
         p0 = self.run / "rubrics" / "stars0.json"
         for st in json.load(open(p0)).get("stars", []) if p0.exists() else []:
@@ -744,12 +761,12 @@ class Thinker:
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(mp, "w"), indent=1)
         hp = self.run / "mile_hist.json"
         if hp.exists():
-            self.mile_hist = [(int(x[0]), float(x[1])) for x in json.load(open(hp))][-24:]
+            self.mile_hist = [(int(x[0]), float(x[1]), int(x[2]) if len(x) > 2 else -1) for x in json.load(open(hp))][-96:]
         elif a.bar_from and Path(a.bar_from).exists():
             rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
-            self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max())) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
-                              and len(r.get("progress") or []) >= 3][-24:]
-        self.cur_mile = self.vote()
+            self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max()), int(r.get("held", -1))) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
+                              and len(r.get("progress") or []) >= 3][-96:]
+        self.regroup()
         if (self.run / "rubrics" / "stars0.json").exists():
             for (st, nm), mid in self.miles.items():
                 self.name_mile(mid, st, nm, 0)
@@ -821,14 +838,21 @@ class Thinker:
     def held_now(self):
         return collections.Counter(int(self.held(i)) for i in range(self.lives.n)).most_common(1)[0][0]
 
-    def upcoming(self, most=3):
-        return self.after(self.cur_mile, self.held_now(), most) if self.cur_mile >= 0 else []
+    def upcoming(self, m=None, most=3):
+        m = self.cur_mile if m is None else m
+        return self.after(m, self.held_now(), most) if m >= 0 else []
 
     def aheads(self):
         return (self.bm_life == self.lives.lid) & (self.bm_done >= 0)
 
+    def vote_miles(self):
+        return np.array([self.votes.get(tuple(sorted(self.held_names.get(i, []))), self.cur_mile) for i in range(self.lives.n)])
+
+    def current(self):
+        return list(dict.fromkeys(m for m in [self.cur_mile] + sorted(self.votes.values()) if m >= 0))
+
     def body_miles(self):
-        return np.where(self.aheads(), np.where(self.bm >= 0, self.bm, self.bm_done), self.cur_mile)
+        return np.where(self.aheads(), np.where(self.bm >= 0, self.bm, self.bm_done), self.vote_miles())
 
     def canon(self, name):
         k = star_key(name)
@@ -857,6 +881,7 @@ class Thinker:
         if name and not any(same_star(name, q) for q in self.held_names.setdefault(int(i), [])):
             self.held_names[int(i)].append(name)
             json.dump({str(k): v for k, v in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
+            self.regroup()
 
     def unheld(self, i, k):
         v = self.held_names.get(int(i), [])
@@ -864,6 +889,7 @@ class Thinker:
             return 0
         self.held_names[int(i)] = v[:k]
         json.dump({str(q): w for q, w in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
+        self.regroup()
         return len(v) - k
 
     def step_done(self, i, life, c, ans):
@@ -915,13 +941,15 @@ class Thinker:
                         self.mplace[ms[s["n"] - 1]] = ps
             json.dump({str(k): v for k, v in self.mplace.items()}, open(self.run / "mile_places.json", "w"))
             return
-        if self.places is None or not self.places.canon or self.s2 is None or time.time() < self.t_plan or self.cur_mile not in self.mile_text:
+        if self.places is None or not self.places.canon or self.s2 is None or time.time() < self.t_plan:
             return
-        ms = [m for m in self.upcoming() if m not in self.mplace and m in self.mile_text]
-        if not ms:
+        todo = [(c, [m for m in self.upcoming(c) if m not in self.mplace and m in self.mile_text]) for c in self.current() if c in self.mile_text]
+        todo = [(c, ms) for c, ms in todo if ms]
+        if not todo:
             return
+        cur, ms = todo[0]
         self.t_plan = time.time() + 600.0
-        star, name, _ = self.mile_text[self.cur_mile]
+        star, name, _ = self.mile_text[cur]
         text = ("What the game's manual and its own screens tell a player:\n" + self.brief + f"\nAn agent learning to play this game from its own experience is going for the star \"{star}\". "
                 f"It works on the milestone \"{name}\" now; after it come: " + "; ".join(f"{j + 1}. {self.mile_text[m][1]}: {self.mile_text[m][2]}" for j, m in enumerate(ms)) +
                 ". The places of this game it has named in its own play (index: name): " + "; ".join(f"{j}: {c}" for j, c in enumerate(self.places.canon)) + ". For each of those later "
@@ -963,28 +991,30 @@ class Thinker:
         import cv2
         from couch.agent.judge import life_sheets
         self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
-        need, later = int(getattr(self.a, "goal_min", 6)), self.upcoming(99)
+        cur = min(self.current() or [-1], key=lambda q: self.tour_c.get(q, 0.0))
+        self.tour_c[cur] = time.time()
+        need, later = int(getattr(self.a, "goal_min", 6)), self.upcoming(cur, 99)
         need_l = min(need, 2)
         mine_bm = {int(self.bm[i]) for i in np.flatnonzero(self.aheads()) if self.bm[i] >= 0}
         own = lambda q: [c for c in self.cands if c["mile"] == q]
         pools = {}
-        for q in dict.fromkeys(sorted(mine_bm) + self.upcoming()):
+        for q in dict.fromkeys(sorted(mine_bm) + self.upcoming(cur)):
             if q in self.mile_text:
                 at = self.at_place(q)
                 pools[q] = at if len(at) >= 2 else own(q) + at
         cnt = collections.Counter(c["mile"] for c in self.cands if c["mile"] in self.mile_text)
         ok = [q for q, k in cnt.items() if k >= need and q not in later]
         lvl = lambda q: float(np.median([c["v"] for c in self.cands if c["mile"] == q]))
-        mine = self.star_miles()
-        low = (lambda q: lvl(q) < 0.5 * lvl(self.cur_mile)) if self.cur_mile in cnt else (lambda q: False)
-        steps = [q for q in ok if q != self.cur_mile and (not mine or q in mine or low(q)) and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
-        rest = [q for q, p in pools.items() if len(p) >= need_l and q != self.cur_mile]
+        mine = self.star_miles(cur)
+        low = (lambda q: lvl(q) < 0.5 * lvl(cur)) if cur in cnt else (lambda q: False)
+        steps = [q for q in ok if q != cur and (not mine or q in mine or low(q)) and (cur not in cnt or lvl(q) < 0.75 * lvl(cur))]
+        rest = [q for q, p in pools.items() if len(p) >= need_l and q != cur]
         rest += [q for q in steps if q not in rest]
         urgent = [q for q in rest if q in mine_bm and time.time() - self.tour_t.get(q, 0.0) >= 60.0]
         if urgent:
             m = urgent[0]
-        elif self.cur_mile in ok and (self.last_tour != self.cur_mile or not rest):
-            m = self.cur_mile
+        elif cur in ok and (self.last_tour != cur or not rest):
+            m = cur
         elif rest:
             m = min(rest, key=lambda q: self.tour_t.get(q, 0.0))
         else:
@@ -999,7 +1029,7 @@ class Thinker:
         pick += [c for c in pool if all(c is not q for q in pick)]
         pick = pick[:int(getattr(self.a, "goal_k", 24))]
         star, name, looks = self.mile_text[m]
-        first = self.mile_text[self.cur_mile][1] if m in later and self.cur_mile in self.mile_text else None
+        first = self.mile_text[cur][1] if m in later and cur in self.mile_text else None
         what = (f"Its next milestone is \"{name}\"" + (f": {looks}" if looks else "") + "\n") if first is None else (
                 f"It works on the milestone \"{first}\" now, and a later milestone on the way is \"{name}\"" + (f": {looks}" if looks else "") + ". These moments may show the world as "
                 "it is before the milestones that come first are done.\n")
@@ -1029,7 +1059,7 @@ class Thinker:
         self.stats["tour_empty"] = self.stats.get("tour_empty", 0) + (not won)
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
-    def milestone(self, star, name, peak=0.0):
+    def milestone(self, star, name, peak=0.0, h=-1):
         key = (self.canon(star), key_of(name))
         if not key[1] or not key[0]:
             return self.cur_mile
@@ -1037,9 +1067,9 @@ class Thinker:
             self.miles[key] = max(self.miles.values(), default=-1) + 1
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         mid = self.miles[key]
-        self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0))])[-24:]
+        self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0), int(h))])[-96:]
         json.dump(self.mile_hist, open(self.run / "mile_hist.json", "w"))
-        self.cur_mile = self.vote()
+        self.regroup()
         return mid
 
     def rank(self, m):
@@ -1053,25 +1083,32 @@ class Thinker:
                 return key, next((q for q, x in enumerate(st.get("milestones", [])) if key_of(x.get("name")) == key_of(key[1])), -1)
         return key, -1
 
-    def star_miles(self):
-        st = self.rank(self.cur_mile)[0] if self.cur_mile >= 0 else None
+    def star_miles(self, m=None):
+        m = self.cur_mile if m is None else m
+        st = self.rank(m)[0] if m >= 0 else None
         return {v for k, v in self.miles.items() if st is not None and k[0] == st[0]}
 
-    def vote(self, need=3):
-        if not self.mile_hist:
-            return -1
+    def vote(self, held=(), need=3):
         star_of = lambda m: (self.rank(m)[0] or ("?",))[0]
+        hist = [(m, q) for m, q, h in self.mile_hist if h in (-1, len(held)) and not any(same_star(star_of(m), s) for s in held)][-24:]
+        if not hist:
+            return -1
         star = collections.Counter()
-        for m, q in self.mile_hist:
+        for m, q in hist:
             star[star_of(m)] += (1.0 + q) ** 2
         s = max(star, key=star.get)
         cnt, wt = collections.Counter(), collections.Counter()
-        for m, q in self.mile_hist:
+        for m, q in hist:
             if star_of(m) == s:
                 cnt[m] += 1
                 wt[m] += (1.0 + q) ** 2
-        ok = [m for m, k in cnt.items() if k >= need] or list(cnt)
+        ok = [m for m, k in cnt.items() if k >= need or wt[m] >= 0.25 * sum(wt.values())] or list(cnt)
         return max(ok, key=lambda m: (self.rank(m)[1], wt[m]))
+
+    def regroup(self):
+        keys = {()} | {tuple(sorted(v)) for i, v in self.held_names.items() if 0 <= int(i) < self.lives.n}
+        self.votes = {k: self.vote(k) for k in keys}
+        self.cur_mile = self.votes[()]
 
     @staticmethod
     def enc(f):
@@ -1567,7 +1604,7 @@ class Thinker:
                 row |= {"buttons": list(ans.get("buttons", []))[:4], "star": ans.get("star"), "milestone": ans.get("milestone"), "at": ans.get("at"), "still": still}
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
                 star = self.star_of(ans.get("star"), p.get("plan") or self.book(p["held"]) or [])
-                mile = self.milestone(star, ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0) if star else -1
+                mile = self.milestone(star, ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0, int(p["held"])) if star else -1
                 row["mile"] = mile
                 if mile >= 0:
                     self.name_mile(mile, star, ans.get("milestone"), p["held"])
@@ -2255,8 +2292,9 @@ def play(a):
             mile_places = thinker.mile_places() if thinker is not None else set(front.mplaces)
             if thinker is not None and mile_places:
                 front.mplaces = sorted(mile_places)
-            cur_mile = thinker.cur_mile if thinker is not None else "any"
-            named = (goal >= 0) & ((front.tgw[gi] > 0) | np.isin(front.pl[gi], list(mile_places)))
+            vmv = thinker.vote_miles() if thinker is not None else np.full(n, -1)
+            plc = {int(m): thinker.places_of(int(m)) for m in set(vmv.tolist())} if thinker is not None else {-1: mile_places}
+            named = (goal >= 0) & ((front.tgw[gi] > 0) | np.array([int(front.pl[gi[i]]) in plc[int(vmv[i])] for i in range(n)]))
             mult = np.where(named, a.mile_practise, 1.0)
             moved = anchor & (goal >= 0) & (phis > p_anc + a.moved)
             acc["moved"] += int(moved.sum())
@@ -2266,14 +2304,7 @@ def play(a):
             for i in np.flatnonzero((done | (lost > 0)) & trying):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             repick[:] = False
-            star_now = thinker.star_miles() if thinker is not None else set()
-            allow_now = star_now
-            if thinker is not None and done.any() and front.n:
-                tgm, mm, pg = front.tgw[:front.n] > 0, front.mile[:front.n], front.prog[:front.n]
-                cur_p = pg[tgm & (mm == thinker.cur_mile)]
-                lim = 0.5 * float(cur_p.max()) if len(cur_p) else -np.inf
-                way = {int(q) for q in np.unique(mm[tgm]) if q >= 0 and int(q) not in star_now and float(pg[tgm & (mm == q)].max()) < lim}
-                allow_now = (star_now - set(thinker.upcoming(99))) | way
+            aim = {}
             for i in np.flatnonzero(done):
                 w_ = None
                 if mode[i] and front.n:
@@ -2293,14 +2324,18 @@ def play(a):
                             if m_ >= 0 and g < 0:
                                 g = front.choose_in(rng, w_, mask)
                     acc["bm_goals"] += int(g >= 0)
+                m_i = int(vmv[i])
                 if mode[i] and g < 0:
-                    g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=allow_now, reach_frac=a.reach_frac)
+                    if m_i not in aim:
+                        aim[m_i] = aims(thinker, front, m_i) if thinker is not None else (set(), set())
+                    g = front.pick(rng, own_weights(front, w_, aim[m_i][1]), mile=m_i if thinker is not None else "any", share=a.mile_share, layer=lay_now[i], places=plc[m_i],
+                                   rank=False, allow=aim[m_i][0], reach_frac=a.reach_frac)
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
-                    acc["mile_goals"] += int(front.tgw[g] > 0 or int(front.pl[g]) in mile_places)
+                    acc["mile_goals"] += int(front.tgw[g] > 0 or int(front.pl[g]) in plc[m_i])
                     acc["tg_goals"] += int(front.tgw[g] > 0)
             at0 = anchor & near
             tries = frontier_tries(phis, fpay.ref, lit_now, at0 | ((a_code >= 0) & (a_j < a_len)), a.try_q, a.try_p, rng)
@@ -2366,7 +2401,7 @@ def play(a):
                             acc["att_still"] += int(move_still(c))
                             acc["att_quick"] += int(move_quick(c))
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
-                            if thinker is not None and 0 <= sp < front.n and (front.tgw[sp] > 0 or int(front.pl[sp]) in mile_places):
+                            if thinker is not None and 0 <= sp < front.n and (front.tgw[sp] > 0 or int(front.pl[sp]) in plc[int(vmv[i])]):
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
                                 if front.tgw[sp] > 0:
                                     thinker.ptry.setdefault((int(i), int(lives.lid[i])), []).append(int(t))
@@ -2416,7 +2451,7 @@ def play(a):
                 ring.pp[row % ring.c] = pp
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
             acc["v"] += float(vt_np.mean())
-            if thinker is not None and thinker.cur_mile >= 0 and front.n:
+            if thinker is not None and front.n and (cmv >= 0).any():
                 g2 = np.clip(goal, 0, None)
                 hot = (goal >= 0) & (front.tgw[g2] > 0) & ((front.mile[g2] == cmv) | ((cdv >= 0) & (front.mile[g2] == cdv))) & (at0 | (close3 >= 0.5) | (cos >= front.wide)) & lit_now
                 press = ((hp[:, 1:1 + MOVE] > 0) & (prev_pad[:, 1:1 + MOVE] == 0)).any(-1)
@@ -2589,7 +2624,8 @@ def play(a):
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
                                                              "check_queue": len(thinker.cq), "checking": len(thinker.checking),
-                                                             "miles": len(thinker.miles), "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
+                                                             "miles": len(thinker.miles), "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())],
+                                                             "votes": {str(len(k)) + ":" + "|".join(k): int(m) for k, m in thinker.votes.items()}}
                     if places is not None:
                         rowl["places"] = dict(places.stats) | {"canon": len(places.canon), "pending": len(places.pending)}
                 jsonl(run / "log.jsonl", rowl)

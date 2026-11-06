@@ -1400,7 +1400,7 @@ def test_terra_picks_the_frontier_milestone_every_other_round_and_the_steps_on_t
     th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (0, 42.0), (1, 5.0), (2, 12.0), (2, 14.0), (3, 38.0)])]
     th.mile_text = {0: ("Behind the Gate", "First stake pound", ""), 1: ("Big Bob-omb", "Enter the castle", ""), 2: ("Behind the Gate", "Enter the course", ""),
                     3: ("Red Coins", "Elevator red coin", "")}
-    th.cur_mile = 0
+    th.cur_mile, th.votes = 0, {(): 0}
     order = []
     for _ in range(6):
         th.tournament()
@@ -1428,7 +1428,7 @@ def test_a_low_step_of_another_stars_plan_gets_terras_picks_as_a_step_on_the_way
     th.miles = {("B", "first stake pound"): 0, ("A", "enter the castle"): 1, ("A", "climb the mountain"): 2}
     th.mile_text = {0: ("Gate", "First stake pound", ""), 1: ("Summit", "Enter the castle", ""), 2: ("Summit", "Climb the mountain", "")}
     th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (1, 12.0), (2, 35.0)])]
-    th.cur_mile = 0
+    th.cur_mile, th.votes = 0, {(): 0}
     order = []
     for _ in range(6):
         th.tournament()
@@ -1508,7 +1508,7 @@ def check_thinker(tmp_path, n=1, T=200):
                         event_pay=1.0, events_max=4, judge_every=0.0, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     th.notes[0] = [{"star": "S", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "Hit it", "looks": "it sinks"}, {"name": "Hit it again", "looks": "it sinks more"}]}]
-    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    th.mile_text[0], th.cur_mile, th.votes = ("S", "Hit it", "it sinks"), 0, {(): 0}
     jpg = __import__("cv2").imencode(".jpg", np.zeros((24, 32, 3), np.uint8))[1]
     for t in range(0, T, 2):
         f = Future()
@@ -2017,8 +2017,8 @@ def thinker_stub(tmp_path, held=None):
     json.dump({"stars": plan1}, open(tmp_path / "rubrics" / "stars1.json", "w"))
     me = SimpleNamespace(run=tmp_path, saves=tmp_path, star_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
                          notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={}, mile_hist=[], cur_mile=-1, lives=SimpleNamespace(n=10, lid=np.zeros(10, int)),
-                         bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1))
-    for f in ("canon", "star_of", "plan_for", "took", "name_mile", "rank", "mkey", "vote", "body_miles", "aheads", "star_miles"):
+                         bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1), votes={(): -1})
+    for f in ("canon", "star_of", "plan_for", "took", "name_mile", "rank", "mkey", "vote", "regroup", "vote_miles", "current", "body_miles", "aheads", "star_miles"):
         setattr(me, f, getattr(Thinker, f).__get__(me))
     me.book = lambda h, names=(): me.notes.get(h)
     return me, plan0, plan1
@@ -2049,7 +2049,7 @@ def test_milestone_ids_stay_unique_after_old_keys_merge_and_a_duplicate_on_load_
     me.miles = {("behind chain chomps gate", "first stake pound"): 0, ("behind chain chomps gate", "reach chain chomp"): 2}
     m = Thinker.mile_id.__get__(me)("Big Bob-omb on the Summit", "climb", 0)
     assert m == 3 and sorted(me.miles.values()) == [0, 2, 3]
-    me.cur_mile, me.mile_hist, me.vote = -1, [], lambda **k: -1
+    me.cur_mile, me.mile_hist, me.regroup = -1, [], lambda: None
     k = Thinker.milestone.__get__(me)("Find the 8 Red Coins", "first red coin")
     assert k == 4 and len(set(me.miles.values())) == len(me.miles) == 4
     fixed = unique_ids({("a", "x"): 25, ("b", "y"): 25, ("c", "z"): 7})
@@ -2082,12 +2082,71 @@ def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_tak
     assert me.held_names[2] == ["big bobomb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bobomb on the summit"]
 
 
+
+def test_every_body_works_toward_the_milestone_voted_by_reviews_of_bodies_holding_as_many_stars_never_a_star_it_holds(tmp_path):
+    chomp, summit, coins = "behind chain chomps gate", "big bobomb on the summit", "find the 8 red coins"
+    me, _, _ = thinker_stub(tmp_path, held={9: [chomp]})
+    me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1, (coins, "first red coin"): 2}
+    me.mile_hist = [(2, 50.0, 0)] * 10 + [(0, 45.0, 0)] * 14 + [(1, 20.0, 1)] * 3
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles().tolist() == [0] * 9 + [1] and me.current() == [0, 1]
+    assert me.star_miles(1) == {1} and me.star_miles() == {0}
+    me.mile_hist = me.mile_hist + [(1, 99.0, 0)] * 2
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles()[9] == 1
+    me.mile_hist = [(m, q, -1) for m, q, _ in me.mile_hist]
+    me.regroup()
+    assert me.body_miles()[9] == 2
+    me.held_names[9].append(summit)
+    me.regroup()
+    assert me.body_miles()[9] == 2 and me.body_miles()[3] == 0
+    me.held_names = {}
+    me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", "")}
+    me.mile_hist = [(0, 45.0, 0)] * 5 + [(1, 20.0, 1)] * 3
+    me.regroup()
+    me.took(4)
+    assert me.held_names[4] == [chomp] and me.body_miles()[4] == 1 and me.body_miles()[5] == 0
+
+
+def test_a_milestone_few_lives_reached_still_wins_the_vote_when_terra_rates_those_lives_far_along(tmp_path):
+    chomp, summit = "behind chain chomps gate", "big bobomb on the summit"
+    me, plan0, plan1 = thinker_stub(tmp_path, held={9: [chomp]})
+    plan0[0]["milestones"] = [{"name": n, "looks": ""} for n in ("castle grounds", "enter the castle", "enter bob-omb battlefield", "select the summit star")]
+    me.miles = {(chomp, "first stake pound"): 0, (summit, "enter the castle"): 1, (summit, "select the summit star"): 22, (chomp, "reach chain chomp"): 3}
+    assert me.rank(1)[1] == 1 and me.rank(22)[1] == 3 and me.rank(0)[1] == 0
+    me.mile_hist = [(1, 3.0, 1)] * 4 + [(22, 39.0, 1)] + [(0, 45.0, 0)] * 15 + [(3, 27.0, 0)] * 3
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles()[9] == 22
+    me.mile_hist = [(1, 3.0, 1)] * 4 + [(22, 1.0, 1)] + [(0, 45.0, 0)] * 15
+    me.regroup()
+    assert me.body_miles()[9] == 1
+
+
+def test_a_bodys_goals_are_spots_of_its_own_star_or_steps_on_the_way_never_another_stars_terra_spots():
+    from types import SimpleNamespace
+    from couch.agent.one import Frontier
+    one = drv()
+    fr = Frontier(cap=8)
+    fr.n = 5
+    fr.tgw[:5], fr.mile[:5], fr.prog[:5] = [1.0, 1.0, 0.0, 0.5, 1.0], [0, 5, -1, 0, 7], [9.0, 8.0, 1.0, 9.0, 1.0]
+    th = SimpleNamespace(star_miles=lambda m: {0, 1} if m == 0 else {5}, upcoming=lambda m, most=3: [1] if m == 0 else [])
+    pick, keep = one.aims(th, fr, 0)
+    assert pick == {0, 7} and keep == {0, 1, 7}
+    assert one.own_weights(fr, np.full(5, 2.0), keep).tolist() == [2.0, 0.0, 2.0, 2.0, 2.0]
+    pick, keep = one.aims(th, fr, 5)
+    assert pick == {5, 7} and keep == {5, 7}
+    assert one.own_weights(fr, None, keep).tolist() == [0.0, 1.0, 1.0, 0.0, 1.0]
+    w = np.full(5, 3.0)
+    assert one.own_weights(fr, w, set()) is w
+
 def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_follow_the_steady_count(tmp_path):
     from couch.agent.hud import Ledger
     from scripts.one import Thinker
     chomp = "behind chain chomps gate"
     me, _, _ = thinker_stub(tmp_path, held={3: [chomp], 5: [chomp]})
     me.unheld = Thinker.unheld.__get__(me)
+    me.miles, me.mile_hist = {(chomp, "first stake pound"): 0, ("big bobomb on the summit", "climb"): 1}, [(0, 40.0, 0)] * 3 + [(1, 20.0, 1)] * 3
+    me.regroup()
     L, s = Ledger(8), np.zeros(8, int)
     s[5] = 1
     ev = []
@@ -2099,7 +2158,7 @@ def test_a_star_counts_only_once_the_screen_shows_it_for_30_s_and_held_names_fol
 
     assert play(0, 200) == [] and me.held_names[3] == [chomp]
     play(200, 320)
-    assert me.held_names == {3: [], 5: [chomp]}
+    assert me.held_names == {3: [], 5: [chomp]} and me.body_miles()[3] == 0 and me.body_miles()[5] == 1
     assert json.load(open(tmp_path / "held.json")) == {"3": [], "5": [chomp]}
     s[6] = 1
     play(320, 325)
@@ -2379,7 +2438,7 @@ def test_a_later_milestones_pick_shows_terra_only_frames_at_its_place_when_there
 
     th.s2 = S2()
     th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
-    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    th.mile_text[0], th.cur_mile, th.votes = ("S", "Hit it", "it sinks"), 0, {(): 0}
     frames = np.zeros((3, 48, 64, 3), np.uint8)
     for t in range(0, 60):
         th.tick(t, frames, place=np.array([6, 6, 1]), phi=np.array([3.0, 3.0, 9.0]))
@@ -2451,7 +2510,7 @@ def test_terra_prepares_goals_for_the_milestones_after_the_current_one_from_fram
     th.s2, th.places = S2(), one.Places(tmp_path)
     th.places.canon = ["grounds", "stake", "gate"]
     th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
-    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    th.mile_text[0], th.cur_mile, th.votes = ("S", "Hit it", "it sinks"), 0, {(): 0}
     frames = np.zeros((2, 48, 64, 3), np.uint8)
     for t in range(0, 300):
         th.tick(t, frames, place=np.array([2, 1]) if t >= 150 else np.array([0, 0]), phi=np.array([3.0, 8.0]))
