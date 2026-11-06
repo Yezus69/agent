@@ -44,7 +44,7 @@ def main():
                       "repriced_deaths": {n: drv.reprice(r_, a.death_cost) for r_, n in rings}}), flush=True)
     json.dump(vars(a), open(run / "config.json", "w"), indent=1)
     threading.Timer(a.minutes * 60, lambda: (run / "STOP_LEARN").touch()).start()
-    drv.learner(vars(a), ring.arrays, reserve.arrays, vault.arrays, None)
+    drv.learner(vars(a), ring.arrays, reserve.arrays, vault.arrays)
 
 
 if __name__ == "__main__":
