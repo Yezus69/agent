@@ -2058,7 +2058,7 @@ def play(a):
         front.load(a.frontier_from)
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
-    anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
+    anchor, phis, p_anc, own_hit = np.zeros(n, bool), np.zeros(n), np.zeros(n), np.zeros(n, int)
     a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
     a_s = np.zeros((n, a.horizon, MOVE + 2), np.uint8)
     prac_life, kinds_seen = {}, {}
@@ -2347,6 +2347,7 @@ def play(a):
                                    allow=allow_i, reach_frac=a.reach_frac)
                     acc["own_goals"] += 1
                     acc["own_mile_goals"] += int(g >= 0 and int(front.mile[g]) == m_i)
+                    own_hit[i] += int(g >= 0 and int(front.mile[g]) == m_i)
                 if mode[i] and g < 0:
                     g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=allow_now, reach_frac=a.reach_frac)
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
@@ -2640,7 +2641,8 @@ def play(a):
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
                                                              "check_queue": len(thinker.cq), "checking": len(thinker.checking),
-                                                             "miles": len(thinker.miles), "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())], "own_miles": {str(i): int(m) for i, m in thinker.own_miles.items()}}
+                                                             "miles": len(thinker.miles), "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())], "own_miles": {str(i): int(m) for i, m in thinker.own_miles.items()},
+                                                             "own_mile_goals_by_body": {str(i): int(own_hit[i]) for i in thinker.own_miles}}
                     if places is not None:
                         rowl["places"] = dict(places.stats) | {"canon": len(places.canon), "pending": len(places.pending)}
                 jsonl(run / "log.jsonl", rowl)
