@@ -1427,7 +1427,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1771,7 +1771,11 @@ def play(a):
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
             at0 = anchor & near
-            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, at0 | ((a_code >= 0) & (a_j < a_len)), a.try_p, rng)
+            busy = at0 | ((a_code >= 0) & (a_j < a_len))
+            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, a.try_p, rng)
+            if a.q_go > 0:
+                with torch.autocast("cuda", torch.bfloat16):
+                    tries |= q_ready(net, h, a.adv_min, a.q_go) & lit_now & ~busy & mode
             at = at0 | tries
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
@@ -2076,6 +2080,7 @@ def play_args(argv):
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")
     ap.add_argument("--q-mix", type=float, default=0.5, help="share of the advice prior (Terra's distilled proposals) when practice picks a move; the rest follows the act values learned from each attempt's real return")
     ap.add_argument("--q-temp", type=float, default=0.2, help="temperature of the act values (symlog return units) when practice picks a move")
+    ap.add_argument("--q-go", type=float, default=0.0, help="a body starts a try wherever its own act values give some move an advantage above this (0: off)")
     ap.add_argument("--pw", type=float, default=1.0, help="weight of the imagined rise of the progress sense in the planner's score")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")

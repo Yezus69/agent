@@ -2493,7 +2493,7 @@ def test_a_taken_star_is_named_from_terras_look_at_the_grab_not_from_the_vote(tm
 
 
 def test_act_values_learn_only_the_moves_actually_tried_toward_their_real_return():
-    from couch.agent.one import OWN, q_index
+    from couch.agent.one import NQ, OWN, q_index
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
     ring, _ = blank_ring(2, 121, cap=2 * 128)
@@ -2509,8 +2509,29 @@ def test_act_values_learn_only_the_moves_actually_tried_toward_their_real_return
     loss.backward()
     g = net.q[2].bias.grad
     moved = sorted(torch.nonzero(g).flatten().tolist())
-    assert st["q_rows"] == 2 and moved == sorted([q_index(5), q_index(OWN)]) and g[q_index(5)] < 0 < g[q_index(OWN)], (moved, st["q_rows"])
+    assert st["q_rows"] == 2 and {q_index(5), q_index(OWN)} <= set(moved) <= {q_index(5), q_index(OWN), NQ} and g[q_index(5)] < 0 < g[q_index(OWN)], (moved, st["q_rows"])
     assert all(float(p.grad.abs().sum()) == 0.0 for n_, p in net.named_parameters() if p.grad is not None and not n_.startswith("q."))
+
+
+def test_a_decision_is_coded_as_the_presses_it_made_in_the_practice_vocabulary():
+    from couch.agent.one import STILL, STILLBIT, TEMPO, micro_codes, move_code
+    pad = lambda stick, a=0, b=0, z=0: np.array([stick, a, b, z, 0, 0, 0, 0], np.uint8)
+    p0 = np.stack([pad(STILL, a=1), pad(STILL, a=1, z=1), pad(3, a=1), pad(STILL), pad(STILL, a=1), pad(STILL, a=1)])
+    p1 = np.stack([pad(STILL, z=1), pad(STILL), pad(3, z=1), pad(STILL, z=1), pad(STILL, a=1), pad(STILL, z=1)])
+    has1 = np.array([True, True, True, True, True, False])
+    got = micro_codes(p0, p1, has1).tolist()
+    assert got == [move_code([1, 4], True) | TEMPO, 5 | STILLBIT, move_code([1, 4], False) | TEMPO, STILLBIT, 1 | STILLBIT, 1 | STILLBIT], got
+
+
+def test_a_body_is_ready_to_try_only_where_its_own_act_values_know_a_better_move():
+    from couch.agent.one import q_index, q_ready
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    h = torch.randn(2, net.d)
+    assert not q_ready(net, h, 0.15, 0.1).any()
+    with torch.no_grad():
+        net.q[2].bias[q_index(5)] = 0.5
+    assert q_ready(net, h, 0.15, 0.1).all() and not q_ready(net, h, 0.15, 0.6).any()
 
 
 def test_imagination_never_trains_the_policy_head_toward_its_own_output():

@@ -213,7 +213,7 @@ class Net(nn.Module):
         self.eff = nn.Linear(EFF * NB, 512)
         nn.init.zeros_(self.eff.weight)
         nn.init.zeros_(self.eff.bias)
-        self.adv, self.ev, self.place, self.q = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ)
+        self.adv, self.ev, self.place, self.q = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ + 1)
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
@@ -831,7 +831,8 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if int(onq.sum()):
             ai = att[onq]
             qi = torch.where(ai == OWN, torch.full_like(ai, NQ - 1), ai & (2 * NMOVE - 1))
-            qv = net.q(hd[onq]).float().gather(-1, qi[:, None])[:, 0]
+            qo = net.q(hd[onq]).float()
+            qv = qo.gather(-1, qi[:, None])[:, 0] + qo[:, NQ]
             l_q = F.huber_loss(qv, symlog(G[:, P:][onq]), delta=1.0)
         st["q_rows"] = float(onq.sum())
     if evl is not None:
@@ -1307,6 +1308,22 @@ def schedules(c, n, k, rng, tail=3):
 
 def q_index(c):
     return NQ - 1 if int(c) == OWN else int(c) & (2 * NMOVE - 1)
+
+
+def micro_codes(p0, p1, has1):
+    bits = lambda p: p[:, 1].astype(np.int64) | p[:, 2].astype(np.int64) << 1 | p[:, 3].astype(np.int64) << 2
+    b0, b1 = bits(p0), np.where(has1, bits(p1), 0)
+    two = (b0 > 0) & (b1 > 0) & (b1 != b0)
+    still = (p0[:, 0] == STILL) & (~two | (p1[:, 0] == STILL))
+    return np.where(two, b0 | b1 << 3 | TEMPO, b0) | np.where(still, STILLBIT, 0)
+
+
+@torch.no_grad()
+def q_ready(net, h, adv_min, q_go):
+    ap = net.adv(h).float().softmax(-1).cpu().numpy()
+    qa = net.q(h).float().cpu().numpy()
+    return np.array([max(qa[i, q_index(c)] for c in move_prior([int(c) for c in np.argsort(-ap[i])[:4] if c and ap[i, c] >= adv_min])) > q_go
+                     for i in range(len(ap))])
 
 
 def pick_move(prior, qrow, rng, mix=0.5, temp=0.2):
