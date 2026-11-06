@@ -2284,7 +2284,7 @@ def play(a):
                         thinker.ev_rows.setdefault((int(i), int(lives.lid[i])), set()).add(int(row))
                         thinker.anchor(int(i), t, 1, 1.0)
             lives.claim[:] = fpay.claim + lives.fires
-            live = a_code >= 0
+            trying = a_code >= 0
             close3, close1 = gp[:, :7].sum(-1).cpu().numpy(), gp[:, :2].sum(-1).cpu().numpy()
             cos = (e_now * gvec).sum(-1).cpu().numpy()
             gi = np.clip(goal, 0, None)
@@ -2327,7 +2327,7 @@ def play(a):
             wayp = anchor & (goal >= 0) & (front.tgw[gi] > 0) & ~mine_spot & (cmv >= 0)
             acc["waypoints"] += int(wayp.sum())
             done = np.asarray(first, bool) | late | gone | moved | wayp | repick | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
-            for i in np.flatnonzero((done | (lost > 0)) & live):
+            for i in np.flatnonzero((done | (lost > 0)) & trying):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             repick[:] = False
             star_now = thinker.star_miles() if thinker is not None else set()
@@ -2391,11 +2391,11 @@ def play(a):
             if due.any():
                 for i in np.flatnonzero(due & (a_code >= 0) & (a_j >= a_len)):
                     finish(i, row, "end")
-                live = a_code >= 0
-                start, cont = due & at & ~live, due & live
+                trying = a_code >= 0
+                start, cont = due & at & ~trying, due & trying
                 terra = sorted({move_code(q) for qs in thinker.combos[-8:] for q in qs} - {0}) if thinker is not None else []
                 far = close3 < a.far_close
-                groups = ((start, "start"), (cont, "cont"), (due & toward & ~live & ~far, "back"), (due & toward & ~live & far, "far"), (due & (goal < 0) & ~live & ~at, "free"))
+                groups = ((start, "start"), (cont, "cont"), (due & toward & ~trying & ~far, "back"), (due & toward & ~trying & far, "far"), (due & (goal < 0) & ~trying & ~at, "free"))
                 for grp, how in groups:
                     if not grp.any():
                         continue

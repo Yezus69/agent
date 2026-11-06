@@ -282,6 +282,14 @@ def test_real_time_play_is_frozen_only():
         one.play_args(["--run", "x", "--ckpt", "y", "--rt", "1"])
 
 
+def test_play_reads_every_imported_helper_as_the_helper_in_frozen_play():
+    one = drv()
+    co = one.play.__code__
+    helpers = {k for k, v in vars(one).items() if callable(v) and getattr(v, "__module__", "") == "couch.agent.one"}
+    assert "live" in helpers and "live" in co.co_names + co.co_varnames + co.co_cellvars
+    assert not helpers & set(co.co_varnames + co.co_cellvars)
+
+
 def test_kept_lives_are_drawn_whole_and_keep_the_parity_of_their_body():
     from couch.agent.one import keep, res_windows
     ring, _ = blank_ring(3, 400, cap=3 * 500)
