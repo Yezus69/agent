@@ -58,8 +58,11 @@
   the critic tracks long returns 0.862 -> 0.966; the progress sense's within-life rank fell 0.656 -> 0.531 with Terra off.
 - **O23-trace3 (R437 VN):** with the copy off the policy collapsed toward still, 0.218 -> 0.419, entropy 1.49 -> 0.95;
   log-probability of executed actions on random rows -1.23 nats.
-- **O23-ablate (running):** offline refits on O23-trace3's play, one arm per suspect: current, advantage weights re-centred
-  to mean zero (--awr-center 1), no imitation of pre-verified steps (--sil 0), no imagination consistency (--imag-pi 0).
+- **O23-ablate (R438):** offline on O23-trace3's play, far-travel P(still) from 0.218: current 0.469; no imagination
+  consistency 0.076; no pre-verified-step imitation 0.689; zero-mean advantage weights 0.990 (negative-weighted likelihood
+  pours mass into the mode). The cause was the term that trained the policy head on imagined states toward its own detached
+  output on real states; it is deleted (e05dd2f3) and a test keeps imagination off the policy head.
+- **O23-trace4 (running):** the long run's command live without the term (falsifier: drift above +0.02, entropy -0.4).
 - **O23-plan:** frozen planner vs uniform pick vs policy alone (start network, seed 9106); not run yet.
 - **The owner, 11-06 13:44:** no long run until the system's odds of several different stars pass 50%. Today they are
   below 5% (no run has improved frozen play since the O11 night, the policy drifts toward still in every trace).
