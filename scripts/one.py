@@ -571,6 +571,7 @@ class Thinker:
                       "tours": 0, "tour_won": 0, "clips": 0, "checks": 0, "check_answered": 0, "check_done": 0, "check_paid": 0.0, "check_reverted": 0, "check_dropped": 0}
         self.clipbuf = [collections.deque(maxlen=64) for _ in range(lives.n)]
         self.anchors, self.cq, self.checking, self.t_check, self.ev_rows, self.pins_out, self.off = {}, [], [], 0.0, {}, [], 0
+        self.rec, self.prec = collections.deque(maxlen=40), collections.deque(maxlen=40)
         self.pays, self.res, self.vault, self.advice, self.note = [], None, None, [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.mile_text = {}, {}, {}, [], -1, {}
         self.star_ids = next((json.load(open(p)) for p in (self.run / "star_ids.json", self.run / "task_ids.json") if p.exists()), {})
@@ -786,6 +787,16 @@ class Thinker:
         else:
             a["last"], a["kind"], a["near"] = int(t), max(a["kind"], int(kind)), max(a["near"], float(near))
 
+    def sense(self, ev):
+        for i, a in self.anchors.items():
+            a["sev"] = max(a.get("sev", 0.0), float(ev[i]))
+
+    def ask(self, kind):
+        h = self.prec if kind else self.rec
+        p = max(float(self.a.ask_min), 1.0 - (float(np.mean(h)) if len(h) >= 10 else 0.0))
+        self.stats["ask_p_" + ("claim" if kind else "quiet")] = round(p, 3)
+        return self.rng.random() < p
+
     def lift(self, i, v, kind=1):
         a = self.anchors.get(int(i))
         if a is not None and a["life"] == int(self.lives.lid[i]):
@@ -813,12 +824,16 @@ class Thinker:
             self.stats["held_skip"] = self.stats.get("held_skip", 0) + 1
             self.clog(a | {"body": int(i)}, "screened", rise=rise, why="held")
             return
+        if getattr(self.a, "ask_gate", 0) and not self.ask(a["kind"]):
+            self.stats["unasked"] = self.stats.get("unasked", 0) + 1
+            self.clog(a | {"body": int(i)}, "screened", rise=rise, why="student")
+            return
         screen = getattr(self.a, "screen", 0.0)
         if screen > 0 and a["kind"] == 0 and rise is not None and rise < screen and self.rng.random() >= getattr(self.a, "audit", 0.1):
             self.stats["screened"] = self.stats.get("screened", 0) + 1
             self.clog(a | {"body": int(i)}, "screened", rise=rise)
             return
-        self.cq.append({"body": int(i), "life": a["life"], "ticks": [k for k, _ in ctx + buf], "jpg": [f for _, f in ctx + buf], "first": a["first"], "last": a["last"], "kind": a["kind"],
+        self.cq.append({"body": int(i), "life": a["life"], "ticks": [k for k, _ in ctx + buf], "jpg": [f for _, f in ctx + buf], "first": a["first"], "last": a["last"], "kind": a["kind"], "sev": float(a.get("sev", 0.0)),
                         "near": a["near"], "mile": a["mile"], "held": int(self.held(i)), "ctx": len(ctx), "born": time.time()})
         self.stats["clips"] += 1
         self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]), rise=rise, audit=bool(screen > 0 and a["kind"] == 0 and rise is not None and rise < screen))
@@ -899,6 +914,13 @@ class Thinker:
         fr = int(ans["frame"]) if isinstance(ans.get("frame"), (int, float)) else 0
         ladder = bool(ans.get("done")) and key_of(ans.get("milestone")) in lad
         done = (ladder or bool(ans.get("other"))) and c["ctx"] < fr <= len(c["ticks"])
+        if ans:
+            if ladder:
+                self.rec.append(c.get("sev", 0.0) > 0.5)
+            if c["kind"]:
+                self.prec.append(bool(ladder))
+            self.stats["recall"] = round(float(np.mean(self.rec)), 3) if self.rec else None
+            self.stats["precision"] = round(float(np.mean(self.prec)), 3) if self.prec else None
         target = float(self.a.check_pay) if ladder else float(self.a.event_pay)
         self.stats["check_answered"] += bool(ans)
         rows = np.arange(max(c["ticks"][c["ctx"]] + off, ring.lo()), min(c["ticks"][-1] + off, ring.t - 1) + 1)
@@ -1686,6 +1708,7 @@ def play(a):
                 ev_rise[i] = [t] + [x for x in ev_rise[i] if t - x <= 100]
             ev_hi = hi
             if thinker is not None:
+                thinker.sense(ev_np)
                 for i in np.flatnonzero(hi):
                     thinker.lift(i, ev_np[i], 2 if len(ev_rise[i]) >= 2 else 1)
             c2 = time.perf_counter()
@@ -2113,6 +2136,8 @@ def play_args(argv):
     ap.add_argument("--judge-workers", type=int, default=20)
     ap.add_argument("--check-pay", type=float, default=3.0, help="pay of a try that Terra's close-up check finds completed one of its next milestones toward the star")
     ap.add_argument("--check-rate", type=float, default=30.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
+    ap.add_argument("--ask-gate", type=int, default=0, help="1: send a try to Terra only while the agent's own event sense still misses the steps Terra verifies (quiet tries) or its own claims still fail (claimed tries); calls fall as the sense learns")
+    ap.add_argument("--ask-min", type=float, default=0.05, help="share of tries still sent to Terra once the agent senses steps itself, to keep measuring")
     ap.add_argument("--screen", type=float, default=0.0, help="a try whose event sense never fired and across which the agent's own progress sense rose less than this is not sent to Terra (0: every try is sent)")
     ap.add_argument("--audit", type=float, default=0.1, help="share of screened tries still sent to Terra, to measure the steps screening misses")
     ap.add_argument("--check-inflight", type=int, default=16)

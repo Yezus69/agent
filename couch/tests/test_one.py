@@ -2513,6 +2513,23 @@ def test_act_values_learn_only_the_moves_actually_tried_toward_their_real_return
     assert all(float(p.grad.abs().sum()) == 0.0 for n_, p in net.named_parameters() if p.grad is not None and not n_.startswith("q."))
 
 
+def test_terra_is_asked_until_the_agents_own_sense_catches_the_steps_it_verifies_then_only_at_the_audit_share():
+    import collections
+    from types import SimpleNamespace
+    from scripts.one import Thinker
+    me = SimpleNamespace(a=SimpleNamespace(ask_min=0.05), rng=np.random.default_rng(0), stats={}, rec=collections.deque(maxlen=40), prec=collections.deque(maxlen=40))
+    ask = Thinker.ask.__get__(me)
+    assert all(ask(0) for _ in range(50)) and all(ask(1) for _ in range(50))
+    me.rec.extend([False] * 20)
+    assert all(ask(0) for _ in range(50))
+    me.rec.extend([True] * 40)
+    me.prec.extend([True] * 40)
+    quiet, claim = np.mean([ask(0) for _ in range(4000)]), np.mean([ask(1) for _ in range(4000)])
+    assert 0.03 < quiet < 0.07 and 0.03 < claim < 0.07, (quiet, claim)
+    me.prec.extend([False] * 20 + [True] * 20)
+    assert 0.4 < np.mean([ask(1) for _ in range(4000)]) < 0.6
+
+
 def test_a_decision_is_coded_as_the_presses_it_made_in_the_practice_vocabulary():
     from couch.agent.one import STILL, STILLBIT, TEMPO, micro_codes, move_code
     pad = lambda stick, a=0, b=0, z=0: np.array([stick, a, b, z, 0, 0, 0, 0], np.uint8)
