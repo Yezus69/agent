@@ -92,7 +92,7 @@ def dead_units(net, ring, rng, dev, P, T):
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
     out = {"v": [], "g": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
-           "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": []}
+           "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": [], "phi": []}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
         T1 = bt["x"].shape[1] - 1
@@ -112,6 +112,7 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             out["kl_played"].append(float(k_[has].mean()))
         rt, lid = bt["rt"][:, P:T1].float(), bt["lid"][:, P:T1]
         phi = net.prog(h[:, P:]).float()[..., 0]
+        out["phi"].append(phi.reshape(-1).cpu())
         for b in range(B):
             ok = torch.isfinite(rt[b])
             for life in lid[b][ok].unique():
@@ -169,7 +170,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
          "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,
          "progress_rank_corr_within_life": round(float(np.nanmean(out["prog"])), 4) if out["prog"] else None, "progress_lives": len(out["prog"]),
-         "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4)}
+         "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4),
+         "progress_pct_1_50_99": [round(float(q), 3) for q in np.percentile(torch.cat(out["phi"]).numpy(), [1, 50, 99])]}
     r["advice_top1_in_terra"] = round(float(np.mean(out["adv_hit"])), 4) if out["adv_hit"] else None
     if out["ev_s"]:
         es, ey = torch.cat(out["ev_s"]), torch.cat(out["ev_y"])
