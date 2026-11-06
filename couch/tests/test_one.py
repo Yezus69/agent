@@ -898,17 +898,21 @@ def test_a_fresh_world_model_predicts_no_change_and_once_trained_every_block_hea
         assert float((one_block(h, a1) - one_block(h, a0)).abs().max()) > 1e-4, k
 
 
-def test_the_planners_progress_and_policy_heads_learn_on_imagined_states_without_any_rating_or_plan():
+def test_the_progress_sense_learns_on_imagined_states_only_from_ratings_and_the_policy_without_any_plan():
     torch.manual_seed(0)
     net, th = learned_dynamics(Net("S", ctx=16)), TwoHot()
     ring, _ = blank_ring(2, 121, cap=2 * 128)
     ring.jd[:] = True
-    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
-    assert not torch.isfinite(bt["rt"].float()).any() and float(bt["pp"].float().sum()) == 0.0
-    net.zero_grad()
-    train_loss(net, th, bt, P=8, w=only("imag"), S=8, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
-    for part in (net.prog, net.pi):
-        assert sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None) > 0
+    grads = []
+    for rated in (False, True):
+        if rated:
+            ring.rt[:121] = np.float16(40.0)
+        bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+        assert torch.isfinite(bt["rt"].float()).any() == rated and float(bt["pp"].float().sum()) == 0.0
+        net.zero_grad()
+        train_loss(net, th, bt, P=8, w=only("imag"), S=8, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+        grads.append([sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None) for part in (net.prog, net.pi)])
+    assert grads[0][0] == 0.0 and grads[1][0] > 0 and grads[0][1] > 0, grads
 
 
 def test_the_planner_can_hold_the_stick_still_and_reads_the_worse_of_its_two_world_models():

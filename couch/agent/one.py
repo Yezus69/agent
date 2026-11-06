@@ -718,10 +718,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         hx = hh.detach()
         l_ih = l_ih + ((net.pain(hx).float()[:, 0] - symlog(pain_t[bb, tgt])).pow(2) * m).sum() / ms
         l_ih = l_ih + ((net.sense(hh).float() - sc[bb, tgt].float()).pow(2).mean(-1) * m).sum() / ms
-        pg = net.prog(hx).float()[:, 0]
-        l_ih = l_ih + (F.huber_loss(pg, phi[bb, tgt].detach(), delta=2.0, reduction="none") * m).sum() / ms
         rk = rated[bb, tgt].float() * m
         if int(rk.sum()):
+            pg = net.prog(hx).float()[:, 0]
             l_ih = l_ih + (F.huber_loss(pg, torch.nan_to_num(rt)[bb, tgt] / 5.0, delta=2.0, reduction="none") * rk).sum() / rk.sum()
         l_ih = l_ih + (kl_probs(probs(net.pi(ht).float()).detach(), net.pi(hx).float()) * m).sum() / ms
         if evl is not None:
