@@ -2083,6 +2083,20 @@ def test_old_letter_keys_move_to_the_star_whose_plan_lists_that_milestone_and_mo
     assert by_name(new, tmp_path / "rubrics", me.canon) == new
 
 
+def test_milestone_ids_stay_unique_after_old_keys_merge_and_a_duplicate_on_load_gets_a_new_id(tmp_path):
+    from scripts.one import Thinker, unique_ids
+    me, _, _ = thinker_stub(tmp_path)
+    me.mile_text, me.name_mile = {}, lambda *a: None
+    me.miles = {("behind chain chomps gate", "first stake pound"): 0, ("behind chain chomps gate", "reach chain chomp"): 2}
+    m = Thinker.mile_id.__get__(me)("Big Bob-omb on the Summit", "climb", 0)
+    assert m == 3 and sorted(me.miles.values()) == [0, 2, 3]
+    me.cur_mile, me.mile_hist, me.vote, me.regroup = -1, [], lambda: -1, lambda: None
+    k = Thinker.milestone.__get__(me)("Find the 8 Red Coins", "first red coin")
+    assert k == 4 and len(set(me.miles.values())) == len(me.miles) == 4
+    fixed = unique_ids({("a", "x"): 25, ("b", "y"): 25, ("c", "z"): 7})
+    assert fixed == {("a", "x"): 25, ("b", "y"): 26, ("c", "z"): 7}
+
+
 def test_a_milestone_finds_its_star_by_name_in_any_plan_and_ranks_by_name(tmp_path):
     me, plan0, plan1 = thinker_stub(tmp_path)
     me.name_mile(7, "find the 8 red coins", "first red coin", 1)

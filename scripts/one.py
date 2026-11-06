@@ -631,6 +631,17 @@ def by_name(miles, rubrics, canon=star_key):
     return out
 
 
+def unique_ids(miles):
+    out, seen, top = {}, set(), max(miles.values(), default=-1)
+    for k, v in miles.items():
+        if v in seen:
+            top += 1
+            v = top
+        seen.add(v)
+        out[k] = v
+    return out
+
+
 class Places:
     SCHEMA = {"type": "object", "properties": {"canon": {"type": "array", "items": {"type": "string"}}, "map": {"type": "array", "items": {"type": "object", "properties": {
               "name": {"type": "string"}, "index": {"type": "integer"}}, "required": ["name", "index"], "additionalProperties": False}}}, "required": ["canon", "map"], "additionalProperties": False}
@@ -748,7 +759,7 @@ class Thinker:
             self.mplace = {int(k): [int(p) for p in v] for k, v in json.load(open(self.run / "mile_places.json")).items()}
         mp = self.run / "milestones.json"
         if mp.exists():
-            self.miles = by_name({tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}, self.run / "rubrics", self.canon)
+            self.miles = unique_ids(by_name({tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}, self.run / "rubrics", self.canon))
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(mp, "w"), indent=1)
         hp = self.run / "mile_hist.json"
         if hp.exists():
@@ -808,7 +819,7 @@ class Thinker:
         if not key[1] or not key[0]:
             return -1
         if key not in self.miles:
-            self.miles[key] = len(self.miles)
+            self.miles[key] = max(self.miles.values(), default=-1) + 1
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         m = self.miles[key]
         if m not in self.mile_text:
@@ -1044,7 +1055,7 @@ class Thinker:
         if not key[1] or not key[0]:
             return self.cur_mile
         if key not in self.miles:
-            self.miles[key] = len(self.miles)
+            self.miles[key] = max(self.miles.values(), default=-1) + 1
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         mid = self.miles[key]
         self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0))])[-96:]
