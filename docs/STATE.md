@@ -35,8 +35,9 @@
 - **Credit:** lambda returns at train time (0.98, the r[t+1] convention), continuing through deaths. Advantages are GAE against
   the play-time value stored per row (vp), with a MAD-robust AWR scale.
 - **Policy:**
-  - Planner targets are copied at weight 0.2, only where the decision did at least as well as expected, and never from forced
-    still candidates.
+  - The planner copy is off by default (--kl 0, 2599cfb7), but that made the drift worse (R437): far-travel P(still)
+    0.218 -> 0.419 in 15 minutes against 0.236 -> 0.321 with it on. R435's causal reading was wrong; the copy slowed the
+    drift. With the start network the planner itself does not lean still (target 0.248 vs pi 0.262).
   - The dreamer is deleted.
   - Goal imitation is weighted by reach advantage.
   - The event head learns Terra-checked steps only.
@@ -49,12 +50,22 @@
   save and needs the owner's decision).
 - **Size and tests:** scripts/one.py 2,637 -> about 2,090 lines; 357 tests pass.
 
-## Checks running or next (0 Codex)
+## Checks (0 Codex)
 
-- **O23-refit:** new vs old learner offline from the start network on O18-dense's play. Primary: far-travel P(still), and P(Z)
-  airborne vs standing on never-imitated post-top moments.
-- **O23-trace:** the long run's command with Terra off for 15 minutes. It checks the critical path, vp in the replay and the save.
-- **O23-plan:** frozen planner vs uniform pick vs policy alone (start network, seed 9106). Does search help today?
+- **O23-refit (R433 VN):** offline the new learner still drifted toward standing still on O18-dense's passive play.
+- **O23-trace (R434 PP):** the command runs end to end; practice tries flooded (fixed in 74fbc8a8); drift 0.252 -> 0.317.
+- **O23-trace2 (R436 SP):** every check passes, tries 0-25 per minute; drift repeats with the copy on, 0.236 -> 0.321;
+  the critic tracks long returns 0.862 -> 0.966; the progress sense's within-life rank fell 0.656 -> 0.531 with Terra off.
+- **O23-trace3 (R437 VN):** with the copy off the policy collapsed toward still, 0.218 -> 0.419, entropy 1.49 -> 0.95;
+  log-probability of executed actions on random rows -1.23 nats.
+- **O23-ablate (running):** offline refits on O23-trace3's play, one arm per suspect: current, advantage weights re-centred
+  to mean zero (--awr-center 1), no imitation of pre-verified steps (--sil 0), no imagination consistency (--imag-pi 0).
+- **O23-plan:** frozen planner vs uniform pick vs policy alone (start network, seed 9106); not run yet.
+- **The owner, 11-06 13:44:** no long run until the system's odds of several different stars pass 50%. Today they are
+  below 5% (no run has improved frozen play since the O11 night, the policy drifts toward still in every trace).
+- **Known limit:** the advantage weights barely move the policy (scale floor 0.5 against a typical advantage of 0.02, weights
+  about 1 +- 0.04). A lower floor would copy the executed mix, which stands still 88% of practice rows, unless the weights
+  are re-centred to mean zero.
 
 ## The long run (needs the owner's go; Codex meter about 76%, about 12 h of dense Terra before Tue 11-10 07:20)
 
