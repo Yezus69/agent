@@ -1,9 +1,9 @@
-# State (core, 2026-11-06 08:15): clean-up done; star progression is one rule per body; R426 VN, R427 SP; next = owner's pick
+# State (core, 2026-11-06 10:10): clean-up done; star rule one per body; R430 VN: still candidates not the cause; next = owner
 
 ## Where the system stands (the truth, with sources)
 
 - **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 9 times in training with Terra in the loop
-  (R402-R405, R411, R419-R421, R425) and 5 times by frozen weights with no LLM (R407 2, R410 1, R424 1, R426 1). No rung passed.
+  (R402-R405, R411, R419-R421, R425) and 6 times by frozen weights with no LLM (R407 2, R410, R424, R426, R430). No rung passed.
 - **H7 (D054, 11-05):** every claim of skill is read from frozen weights, from power-on, no LLM, nothing carried over that holds
   an LLM's labels; LLM calls per body-hour must fall in training.
 - **Legitimate (audit 11-05, 16,900 lives, telemetry for evaluation only):** restarts are power-ons, course deaths go back to the
@@ -36,33 +36,31 @@
 ## Frozen reads (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
 
 - R412 (O13-curve SP): O13-train's end pounded the post 17 times vs its start's 6 (p 0.017); training with Terra helped once.
-- R424 (O17-curve2 VN): the sparse chain O16-1..4 made a worse player: 2 / 5 / 16 pounds (end / mid / start, p 0.0006); castle
-  reached 8.7 / 9.2 / 22.2 per body-h.
-- **R426 (O18-curve VN, seed 9106):** the dense-Terra rerun's end / O16-1's end (sparse) / the start: pounds on the post
-  12 / 5 / 14 (dense > start p 0.72; start > sparse p 0.033), castle reached 15.6 / 10.4 / 20.4 per body-h, post-top lives
-  56 / 37 / 86. The dense end took the star once with no LLM (body 27: two pounds, the Chomp freed, 38 minutes in the enclosure,
-  the star at about 2,539 s; telemetry 0 -> 1; runs/lab/O18-curve/20261106-060451/dense_star_b27.png). Terra's rate is part
-  of the slide (dense > sparse), not all of it: from the same start and an empty replay, dense training still lost castle reach.
+- R424 (O17-curve2 VN): the sparse chain O16-1..4 made a worse player: 2 / 5 / 16 pounds (end / mid / start, p 0.0006).
+- **R426 (O18-curve VN, seed 9106):** dense-Terra rerun's end / O16-1's end (sparse) / start: pounds 12 / 5 / 14 (dense > start
+  p 0.72), castle 15.6 / 10.4 / 20.4 per body-h. Terra's rate is part of the slide, not all of it. The dense end took the star
+  (body 27; runs/lab/O18-curve/20261106-060451/dense_star_b27.png).
+- **R430 (O20-still VN, the owner's go):** with the planner's stand-still candidates off, the start network stood still as
+  much (0.402 vs 0.412) and reached the castle as often (20.9 vs 21.6 per body-h, p 0.78): its stillness is its own policy's.
+  It took the star (body 29). Post pounds vary 4-14 between identical frozen runs, so per-arm pound gaps are noise.
 
 ## Why the night's training made a worse player (open; runs/lab/O18-dense/20261106-042245/diag/FINDINGS.txt)
 
 - O16-1 and O18-dense both began from an empty replay: `lab.py stop` lost O15-on's ring (R418). That is a confound.
 - The progress sense rates by place, not by pounding; own pay does not pay pounds made on the castle grounds.
 - Practice rows are never imitated. The policy imitates the planner's travel picks, 43-47% of them more than 1,000 u from the post.
-- Candidate mechanism (correlational). As the death head and critic sharpen, imagination stops preferring movement over standing
-  still (score gap 0.18 -> 0.05). The planner's still candidates (25% of practice, 10% of travel) then win, and imitation makes
-  the policy passive (frozen still share: start 0.41, chain 0.49-0.59). O19-clean's dreamer picked still 31% of the time.
+- Passivity: imagination stops preferring movement as the heads sharpen (score gap 0.18 -> 0.05); frozen still share start 0.41,
+  chain 0.49-0.59. R430: at play time the planner's still candidates are not the cause; the policy's own picks are.
+- R428-R429 (parent session): the stored DINOv3 tokens barely tell Mario on the post top from beside it (AUC 0.61 whole frame,
+  0.57-0.70 centre); O22-eyes tests finer DINOv3 features.
 - Holders steered to the Summit never rose above y = 1,486 u in O18-dense. Steering works; climbing is not learned.
 
 ## Next (the owner's pick; Codex meter 76% until Tue 11-10 07:20; no Terra run without his go)
 
-1. **0 Codex, about 2 h:** a frozen A/B of the planner's stand-still candidates (`--still 0 --still-travel 0` against the
-   defaults) on the dense end and the start network. It tests FINDINGS 7-9's mechanism in play: if passive frozen play comes
-   from the planner's still candidates, removing them raises castle reach and pounds with no training.
-2. **Terra-paid, about 3 meter points and 4 h:** the empty-replay confound. Rerun link 1 at the dense rate from the same start,
+1. **Terra-paid, about 3 meter points and 4 h:** the empty-replay confound. Rerun link 1 at the dense rate from the same start,
    resuming O13-train's replay as O15-on did, then a frozen read like O18-curve. R412's improving run kept its replay; every
    degrading run (O16-1..4, O18-dense) started empty.
-3. **Terra-paid, about 6 points and 6 h:** the redesign A/B in the audit file (Terra as teacher only vs the full steering).
+2. **Terra-paid, about 6 points and 6 h:** the redesign A/B in the audit file (Terra as teacher only vs the full steering).
 - The second star: holders are steered to the Summit milestone but never climb. The clean-up keeps the steering; learning the
   climb is the open problem.
 
