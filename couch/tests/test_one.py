@@ -2057,8 +2057,9 @@ def thinker_stub(tmp_path, held=None):
     json.dump({"stars": plan0}, open(tmp_path / "rubrics" / "stars0.json", "w"))
     json.dump({"stars": plan1}, open(tmp_path / "rubrics" / "stars1.json", "w"))
     me = SimpleNamespace(run=tmp_path, saves=tmp_path, task_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
-                         notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={})
-    for f in ("task_id", "canon", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey"):
+                         notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={}, mile_hist=[], cur_mile=-1, lives=SimpleNamespace(n=10, lid=np.zeros(10, int)),
+                         bm=np.full(10, -1), bm_done=np.full(10, -1), bm_life=np.full(10, -1), own_miles={})
+    for f in ("task_id", "canon", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey", "vote", "regroup", "body_miles", "aheads", "star_miles"):
         setattr(me, f, getattr(Thinker, f).__get__(me))
     me.book = lambda h, names=(): me.notes.get(h)
     return me, plan0, plan1
@@ -2106,6 +2107,24 @@ def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_tak
     me.mile_text = {5: ("Bob-omb Battlefield: Big Bob-omb on the Summit", "climb", "")}
     me.took(2)
     assert me.held_names[2] == ["big bobomb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bobomb on the summit"]
+
+
+def test_a_body_that_holds_a_star_works_toward_the_star_most_lives_rate_highest_among_those_it_does_not_hold(tmp_path):
+    chomp, summit = "behind chain chomps gate", "big bobomb on the summit"
+    me, _, _ = thinker_stub(tmp_path, held={9: ["Behind Chain Chomp's Gate"]})
+    me.miles = {(chomp, "first stake pound"): 0, (summit, "climb"): 1}
+    me.mile_hist = [(1, 10.0)] * 30 + [(0, 30.0)] * 24
+    me.cur_mile = me.vote()
+    me.regroup()
+    assert me.cur_mile == 0 and me.body_miles().tolist() == [0] * 9 + [1]
+    assert me.star_miles(1) == {1} and me.star_miles() == {0} and me.tasks().tolist() == [-1] * 10
+    me.held_names[9].append(summit)
+    me.regroup()
+    assert me.body_miles()[9] == -1 and me.body_miles()[3] == 0
+    me.held_names = {}
+    me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", "")}
+    me.took(4)
+    assert me.held_names[4] == [chomp] and me.body_miles()[4] == 1 and me.body_miles()[5] == 0
 
 
 def test_the_next_milestones_come_from_a_plan_that_names_the_star_differently(tmp_path):
