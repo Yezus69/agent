@@ -330,22 +330,44 @@ def pick_reviews(cand, spans, k, rng):
 class FrontierPay:
     def __init__(self, n, need=20, keep=400):
         self.need, self.keep = need, keep
-        self.best, self.peak, self.claim, self.hist, self.ref = np.zeros(n), np.full(n, -np.inf), np.zeros(n), [], None
+        self.best, self.peak, self.claim, self.lay = np.zeros(n), np.full(n, -np.inf), np.zeros(n), np.zeros(n, int)
+        self.all, self.hist = [], {}
+
+    def ref_of(self, L):
+        h = self.hist.get(int(L), [])
+        if len(h) >= self.need:
+            return np.asarray(h, np.float64)
+        return np.asarray(self.all, np.float64) if len(self.all) >= self.need else None
+
+    @property
+    def ref(self):
+        return self.ref_of(-1)
 
     def level(self):
-        return float(np.median(self.ref)) if self.ref is not None else None
+        r = self.ref
+        return float(np.median(r)) if r is not None else None
 
-    def phi(self, p):
-        return float(np.maximum(0.0, p - self.ref).mean())
+    def thr(self, q):
+        out = np.full(len(self.best), np.nan)
+        for L in np.unique(self.lay):
+            r = self.ref_of(L)
+            if r is not None:
+                out[self.lay == L] = np.quantile(r, q)
+        return out
+
+    def phi(self, p, r):
+        return float(np.maximum(0.0, p - r).mean())
 
     def reset(self, i):
         if np.isfinite(self.peak[i]):
-            self.hist.append(float(self.peak[i]))
-        self.best[i], self.peak[i], self.claim[i] = 0.0, -np.inf, 0.0
-        if len(self.hist) >= self.need:
-            self.ref = np.asarray(self.hist[-self.keep:], np.float64)
+            L = int(self.lay[i])
+            self.hist[L] = (self.hist.get(L, []) + [float(self.peak[i])])[-self.keep:]
+            self.all = (self.all + [float(self.peak[i])])[-self.keep:]
             for j in np.flatnonzero(np.isfinite(self.peak)):
-                self.best[j] = self.phi(self.peak[j])
+                r = self.ref_of(self.lay[j])
+                if r is not None:
+                    self.best[j] = self.phi(self.peak[j], r)
+        self.best[i], self.peak[i], self.claim[i] = 0.0, -np.inf, 0.0
 
     def __call__(self, phis, lit):
         out = []
@@ -355,9 +377,10 @@ class FrontierPay:
                 continue
             first = not np.isfinite(self.peak[i])
             self.peak[i] = p
-            if self.ref is None:
+            r = self.ref_of(self.lay[i])
+            if r is None:
                 continue
-            v = self.phi(p)
+            v = self.phi(p, r)
             g = 0.0 if first else v - self.best[i]
             self.best[i] = v
             if g > 1e-4:
@@ -541,7 +564,7 @@ class Thinker:
         if a.bar_from and Path(a.bar_from).exists():
             rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
             self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
-        self.t_next = time.time() + 30.0
+        self.t_next, self.t_meter = time.time() + 30.0, 0.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0, "filled_rows": 0,
                       "tours": 0, "tour_won": 0, "clips": 0, "checks": 0, "check_answered": 0, "check_done": 0, "check_paid": 0.0, "check_reverted": 0, "check_dropped": 0}
         self.clipbuf = [collections.deque(maxlen=64) for _ in range(lives.n)]
@@ -956,8 +979,11 @@ class Thinker:
         for i in [i for i, a in self.anchors.items() if t - a["last"] >= 30 or a["life"] != int(self.lives.lid[i])]:
             self.clip(i, self.anchors.pop(i))
         self.checks()
-        if getattr(self.s2, "capped", False):
-            self.stats["capped"] = True
+        if getattr(self.s2, "capped", False) and time.time() >= self.t_meter:
+            self.t_meter = time.time() + 1800.0
+            if (self.s2.meter() or 100.0) < self.s2.max_weekly:
+                self.s2.capped = False
+        self.stats["capped"] = bool(getattr(self.s2, "capped", False))
         if self.pending and all(p["fut"].done() for p in self.pending):
             self.collect()
         if not self.pending and time.time() >= self.t_next and not self.stats.get("capped"):
@@ -1217,16 +1243,16 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
-def frontier_tries(phis, ref, lit, busy, q, p, rng):
-    if ref is None or p <= 0:
+def frontier_tries(phis, thr, lit, busy, p, rng):
+    if p <= 0:
         return np.zeros(len(phis), bool)
-    return np.asarray(lit, bool) & (phis >= np.quantile(ref, q)) & ~np.asarray(busy, bool) & (rng.random(len(phis)) < p)
+    return np.asarray(lit, bool) & (phis >= thr) & ~np.asarray(busy, bool) & (rng.random(len(phis)) < p)
 
 
-def lost_bodies(phis, best, t_best, t, ref, lit, first, q, limit):
+def lost_bodies(phis, best, t_best, t, thr, lit, first, limit):
     up = np.asarray(lit, bool) & (phis > best)
     best, t_best = np.where(first, phis, np.where(up, phis, best)), np.where(first | up, t, t_best)
-    lost = np.zeros(len(phis), bool) if ref is None else np.asarray(lit, bool) & ~np.asarray(first, bool) & (t - t_best >= limit) & (phis < np.quantile(ref, q))
+    lost = np.asarray(lit, bool) & ~np.asarray(first, bool) & (t - t_best >= limit) & (phis < thr)
     return lost, np.where(lost, phis, best), np.where(lost, t, t_best)
 
 
@@ -1378,9 +1404,7 @@ def reprice(ring, cost):
 
 def seed_pay(fpay, path):
     if path and Path(path).exists():
-        fpay.hist = [float(r["peak"]) for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0][-fpay.keep:]
-        if len(fpay.hist) >= fpay.need:
-            fpay.ref = np.asarray(fpay.hist, np.float64)
+        fpay.all = [float(r["peak"]) for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0][-fpay.keep:]
 
 
 def play(a):
@@ -1657,11 +1681,12 @@ def play(a):
             born = np.asarray(first, bool) | (lives.lid != lid_seen)
             lid_seen = lives.lid.copy()
             phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
+            fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
-            astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.ref, lit_now, born, a.lost_q, 10 * a.lost_s)
+            astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             for i in np.flatnonzero(astray):
                 acc["lost"] += 1
                 ring.reward(row, int(i), -a.death_cost)
@@ -1723,7 +1748,7 @@ def play(a):
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
             at0 = anchor & near
-            tries = frontier_tries(phis, fpay.ref, lit_now, at0 | ((a_code >= 0) & (a_j < a_len)), a.try_q, a.try_p, rng)
+            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, at0 | ((a_code >= 0) & (a_j < a_len)), a.try_p, rng)
             at = at0 | tries
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
@@ -1824,9 +1849,9 @@ def play(a):
                 ring.pp[row % ring.c] = pp
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
             acc["v"] += float(vt_np.mean())
-            if thinker is not None and fpay.ref is not None:
+            if thinker is not None:
                 press = ((hp[:, 1:1 + MOVE] > 0) & (prev_pad[:, 1:1 + MOVE] == 0)).any(-1)
-                aim = (np.maximum(phi_np, phis) >= np.quantile(fpay.ref, a.check_q)) & lit_now
+                aim = (np.maximum(phi_np, phis) >= fpay.thr(a.check_q)) & lit_now
                 for i in np.flatnonzero(aim & press):
                     thinker.anchor(int(i), t, 0, float(phis[i]))
             if thinker is not None:

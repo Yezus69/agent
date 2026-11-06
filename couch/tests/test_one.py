@@ -1738,26 +1738,27 @@ def test_a_body_at_its_own_frontier_tries_moves_wherever_its_goal_is():
     phis = np.array([9.0, 9.0, 9.0, 5.0, 9.0])
     lit = np.array([True, True, False, True, True])
     busy = np.array([False, True, False, False, False])
-    got = np.mean([frontier_tries(phis, ref, lit, busy, 0.75, 0.7, np.random.default_rng(s)) for s in range(400)], 0)
+    thr = np.full(5, np.quantile(ref, 0.75))
+    got = np.mean([frontier_tries(phis, thr, lit, busy, 0.7, np.random.default_rng(s)) for s in range(400)], 0)
     assert abs(got[0] - 0.7) < 0.08 and abs(got[4] - 0.7) < 0.08
     assert got[1] == 0 and got[2] == 0 and got[3] == 0
-    assert not frontier_tries(phis, None, lit, busy, 0.75, 0.7, np.random.default_rng(0)).any()
+    assert not frontier_tries(phis, np.full(5, np.nan), lit, busy, 0.7, np.random.default_rng(0)).any()
 
 
 def test_a_body_far_below_the_frontier_that_stops_improving_is_lost():
     from one import lost_bodies
-    ref = np.linspace(0.0, 10.0, 101)
+    thr = np.full(3, np.quantile(np.linspace(0.0, 10.0, 101), 0.1))
     best, t_best = np.full(3, -np.inf), np.zeros(3, int)
     lit, first = np.ones(3, bool), np.zeros(3, bool)
-    lost, best, t_best = lost_bodies(np.array([0.5, 0.5, 6.0]), best, t_best, 0, ref, lit, first, 0.1, 1800)
+    lost, best, t_best = lost_bodies(np.array([0.5, 0.5, 6.0]), best, t_best, 0, thr, lit, first, 1800)
     assert not lost.any()
     for t in range(1, 1800, 100):
-        lost, best, t_best = lost_bodies(np.array([0.4, 0.5 + t / 1000, 5.0]), best, t_best, t, ref, lit, first, 0.1, 1800)
+        lost, best, t_best = lost_bodies(np.array([0.4, 0.5 + t / 1000, 5.0]), best, t_best, t, thr, lit, first, 1800)
         assert not lost.any()
-    lost, best, t_best = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1800, ref, lit, first, 0.1, 1800)
+    lost, best, t_best = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1800, thr, lit, first, 1800)
     assert lost.tolist() == [True, False, False]
     assert t_best[0] == 1800
-    lost, _, _ = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1801, ref, lit, np.array([True, False, False]), 0.1, 1800)
+    lost, _, _ = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1801, thr, lit, np.array([True, False, False]), 1800)
     assert not lost[0]
 
 
@@ -2343,3 +2344,36 @@ def test_a_frozen_read_refuses_any_training_memory(tmp_path):
         a = one.play_args(["--run", str(tmp_path / "r"), "--ckpt", "fresh:S", "--frozen", "1", "--envs", "1"] + extra)
         with pytest.raises(SystemExit):
             one.play(a)
+
+
+def test_a_star_holders_own_pay_and_lost_rule_use_lives_of_bodies_holding_as_many_stars():
+    one = drv()
+    pay = one.FrontierPay(2, need=3)
+    lit = np.ones(2, bool)
+    for peak in (6.0, 7.0, 8.0):
+        pay(np.array([peak, 0.0]), lit)
+        pay.reset(0)
+    pay.lay = np.array([0, 1])
+    assert np.isfinite(pay.thr(0.5)).all() and pay.thr(0.5)[1] == 7.0
+    for peak in (1.0, 2.0, 3.0):
+        pay(np.array([0.0, peak]), lit)
+        pay.reset(1)
+    assert pay.thr(0.5).tolist() == [7.0, 2.0]
+    assert pay(np.array([0.0, 0.0]), lit) == []
+    got = pay(np.array([0.0, 2.5]), lit)
+    assert got and got[0][0] == 1 and abs(got[0][1] - (0.5 + 1.5) / 3) < 1e-9
+
+
+def test_a_teacher_cut_off_by_the_weekly_cap_comes_back_after_the_meter_resets(tmp_path):
+    from types import SimpleNamespace
+    one, ring, th = check_thinker(tmp_path)
+    reads = []
+    th.s2 = SimpleNamespace(capped=True, max_weekly=98.0, meter=lambda: reads.append(1) or 99.0)
+    th.step(10, 0)
+    assert th.stats["capped"] and th.s2.capped and len(reads) == 1
+    th.step(20, 0)
+    assert len(reads) == 1
+    th.t_meter = 0.0
+    th.s2.meter = lambda: reads.append(1) or 12.0
+    th.step(30, 0)
+    assert not th.s2.capped and not th.stats["capped"] and len(reads) == 2
