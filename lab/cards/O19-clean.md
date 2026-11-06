@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: 339cbdd1c1be
-hypothesis: The 11-06 clean-up (holders' per-body star targets, holders' vote and per-stage votes deleted; the star head --task deleted; the dead Terra-pays-progress, dream front-death and strict-pick paths deleted) leaves the frozen path playing as before and the learning path running - the start network (O15-on at 45 minutes), frozen with no LLM in real time on new saves at O18-curve's seed, plays its first 10 minutes like O18-curve's start arm, and a 5-minute Terra-free learning run from it updates without error
+hypothesis: The 11-06 clean-up (the holders' special cases replaced by one star-progression rule for every body; the star head --task deleted; the dead Terra-pays-progress, dream front-death and strict-pick paths deleted) leaves the frozen path playing as before and the learning path running - the start network (O15-on at 45 minutes), frozen with no LLM in real time on new saves at O18-curve's seed, plays its first 10 minutes like O18-curve's start arm, and a 5-minute Terra-free learning run from it updates without error
 falsifier: Read from frozen/log.jsonl, learn.log, learn/learn.jsonl and learn/log.jsonl - a crash, NaN or error in either arm; frozen late pads at or above 5% of body-ticks over minutes 3-10, or at or above 10% in any minute after minute 2; the frozen arm's mean over minutes 3-10 of still share, stick entropy, Z share, A share or plans per minute outside the range of O18-curve's start arm's minutes 3-10 (still 0.317-0.429, entropy 1.85-2.12, Z 0.083-0.117, A 0.161-0.251, plans 5739-6124; runs/lab/O18-curve/20261106-060451/start/log.jsonl); fewer than 100 learner updates in the learning arm, a non-finite loss, or no pub.pt reload by play; any LLM call
 primary: the frozen arm's per-minute play statistics against O18-curve's start arm (same network, same seed, same GPU); beside them late pads, frame-to-pad latency, learner updates and every loss term of the learning arm
 max_hours: 0.75
@@ -27,3 +27,5 @@ command: |
 change to play() can break every frozen arm at start, so the frozen path is read first, against the same network's own frozen
 play at the same seed in O18-curve (its start arm). The learning arm checks the learner, dreamer and replay after the star head and
 its replay field left the network; it uses no Terra and its weights are never used. Neither arm is a learning result.
+Neither arm runs the thinker, so the star-progression rule is checked by unit tests and an offline read of O18-dense's
+review history; the first window of the next Terra card checks it in play (log thinker.votes).
