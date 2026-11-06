@@ -57,11 +57,14 @@
   learns); practice picks moves by it mixed with the advice prior, the same in training and frozen play. Per-run PUCT deleted.
 - Not yet: unscreened checks for attempts at decisive states (flag --screen 0), exposure at the decisive state (the post top
   is visited about once per body-h), holder grading toward new ground, offline consolidation of all stored attempts.
-- **Offline consolidation (R442, R443 VN, 0 Codex, frozen read not run by the surgery rule):** the agent's own stored play
-  holds about 35 decisions on the post top per 50 body-h and almost no aimed jumps, so act values fitted offline change nothing
-  (delta R2 0.005). The critic values the post area at -0.5 (far course +0.11): the Chomp kills 80% of near-post lives and
-  nothing there pays crisply, so the agent does not stay to practise. The progress sense ranks on top over beside only at
-  AUC 0.70.
+- **Offline consolidation (R442, R443 VN):** stored play holds about 35 on-top decisions per 50 body-h, so offline act values
+  change nothing; the critic values the post area -0.5 (far +0.11).
+- **Coached run (R444 VN, stopped at 30 min for spend, meter 76 -> 77):** Terra asked only where the agent cannot sense the
+  outcome (--ask-gate) found nothing to teach: the agent stood on the post top 21.5 s in 28 body-h (0.75-1.13 s per body-h in
+  every run today) and Terra verified no pound. Terra's own frame ratings rate the top only +1-3 over beside.
+- **Why the agent never stands on the top:** the frontier merges places 5 s of travel apart, folding the top into 'beside the
+  post' (89.6% of on-top frames above the merge threshold), although the agent's embedding separates them (nearest-neighbour
+  0.989). --front-fine keeps the frontier's best places 1 s apart; O28-fine tests it frozen, 0 Codex.
 - **Odds (calibrated):** several different stars from a long run today under 5%. A reliable first star needs the act loop to
   learn the top act and aimed jumps; a second star needs the same loop in new ground. See the next step in chat.
 
