@@ -2059,7 +2059,7 @@ def play_args(argv):
     ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--awr", type=float, default=1.0)
-    ap.add_argument("--kl", type=float, default=0.2, help="weight of copying the planner's choice distribution, only on decisions whose real outcome was at least as good as expected (its ranking of same-state alternatives carries no measured signal yet)")
+    ap.add_argument("--kl", type=float, default=0.0, help="weight of copying the planner's choice distribution on decisions whose real outcome was at least as good as expected; off: on far travel its targets held still 0.345 against the policy's 0.254 while real outcomes did not favour still, and the policy matched them in 15 minutes (O23-trace)")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
