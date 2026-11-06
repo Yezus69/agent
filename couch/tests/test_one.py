@@ -2343,7 +2343,7 @@ def test_the_event_sense_learns_verified_steps_and_ignores_other_named_events():
 
 def test_a_frozen_read_refuses_any_training_memory(tmp_path):
     one = drv()
-    for extra in (["--resume-from", str(tmp_path)], ["--frontier-from", str(tmp_path / "f.npz")], ["--places-from", str(tmp_path / "p.json")]):
+    for extra in (["--resume-from", str(tmp_path)], ["--frontier-from", str(tmp_path / "f.npz")], ["--places-from", str(tmp_path / "p.json")], ["--pay-from", str(tmp_path / "l.jsonl")]):
         a = one.play_args(["--run", str(tmp_path / "r"), "--ckpt", "fresh:S", "--frozen", "1", "--envs", "1"] + extra)
         with pytest.raises(SystemExit):
             one.play(a)
@@ -2405,3 +2405,16 @@ def test_own_pay_never_exceeds_ten_units_in_one_life_whatever_the_progress_head_
     pay(np.array([0.0]), lit)
     total = sum(g for v in (50.0, 500.0, 5000.0) for _, g in pay(np.array([v]), lit))
     assert abs(total - 10.0) < 1e-9 and abs(pay.claim[0] - 10.0) < 1e-9
+
+
+def test_a_resumed_run_keeps_each_star_counts_own_pay_reference(tmp_path):
+    one = drv()
+    rows = [{"peak": 8.0 + 0.1 * k, "lay": 0} for k in range(25)] + [{"peak": 2.0 + 0.1 * k, "lay": 1} for k in range(25)] + [{"peak": 5.0}]
+    with open(tmp_path / "lives.jsonl", "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    pay = one.FrontierPay(2, need=20)
+    one.seed_pay(pay, str(tmp_path / "lives.jsonl"))
+    pay.lay = np.array([0, 1])
+    thr = pay.thr(0.5)
+    assert len(pay.all) == 51 and abs(thr[0] - 9.2) < 1e-6 and abs(thr[1] - 3.2) < 1e-6

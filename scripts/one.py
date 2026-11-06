@@ -396,10 +396,10 @@ class Lives:
         self.claim, self.new, self.fires, self.peak = np.zeros(n), np.zeros(n, int), np.zeros(n, int), np.full(n, -1.0)
         self.spans = {}
 
-    def end(self, i, t, why):
+    def end(self, i, t, why, lay=0):
         jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4),
                           "vpeak": round(float(self.vpeak[i]), 4), "claim": round(float(self.claim[i]), 4), "new_places": int(self.new[i]), "fires": int(self.fires[i]),
-                          "peak": round(float(self.peak[i]), 4)})
+                          "peak": round(float(self.peak[i]), 4), "lay": int(lay)})
         star = 1e6 if why == "star" else 0.0
         self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t), float(self.vpeak[i]) + star, why, float(self.claim[i]) + star, int(self.new[i]))
         self.lid[i] += 1
@@ -1404,7 +1404,12 @@ def reprice(ring, cost):
 
 def seed_pay(fpay, path):
     if path and Path(path).exists():
-        fpay.all = [float(r["peak"]) for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0][-fpay.keep:]
+        rows = [r for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0]
+        fpay.all = [float(r["peak"]) for r in rows][-fpay.keep:]
+        for r in rows:
+            if "lay" in r:
+                fpay.hist.setdefault(int(r["lay"]), []).append(float(r["peak"]))
+        fpay.hist = {L: v[-fpay.keep:] for L, v in fpay.hist.items()}
 
 
 def play(a):
@@ -1418,8 +1423,8 @@ def play(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     n, dev = a.envs, torch.device(a.device)
     learn = not a.frozen
-    if a.frozen and (a.resume_from or a.frontier_from or a.places_from):
-        raise SystemExit("a frozen read starts from the weights alone (H7): no --resume-from, --frontier-from or --places-from")
+    if a.frozen and (a.resume_from or a.frontier_from or a.places_from or a.pay_from):
+        raise SystemExit("a frozen read starts from the weights alone (H7): no --resume-from, --frontier-from, --places-from or --pay-from")
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
@@ -1522,7 +1527,7 @@ def play(a):
     t, off = 0, ring.t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
-    hist, lid_seen = np.zeros((n, EFF, NB), np.float32), lives.lid.copy()
+    hist, lid_seen, t_dark = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9)
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
     m_pub = llm0 = 0
@@ -1562,7 +1567,7 @@ def play(a):
             ring.judge(lives.start[i] + off, t + off - 1, int(i))
         lives.claim[i] = fpay.claim[i] + lives.fires[i]
         lives.peak[i] = fpay.peak[i] if np.isfinite(fpay.peak[i]) else -1.0
-        lives.end(int(i), t, why)
+        lives.end(int(i), t, why, int(fpay.lay[i]))
         fpay.reset(int(i))
 
     def save_state(final=False):
@@ -1686,7 +1691,9 @@ def play(a):
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
+            t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
+            astray &= t - t_dark > 100
             for i in np.flatnonzero(astray):
                 acc["lost"] += 1
                 ring.reward(row, int(i), -a.death_cost)
@@ -1801,7 +1808,7 @@ def play(a):
                             acc["att_still"] += int(move_still(c))
                             acc["att_quick"] += int(move_quick(c))
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
-                            if thinker is not None:
+                            if thinker is not None and tries[i]:
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
                     elif how == "cont":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 2), np.uint8)
