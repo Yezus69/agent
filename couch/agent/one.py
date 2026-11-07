@@ -36,7 +36,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "fast_")
 CF_K = (1, 2, 4, 8, 16)
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
@@ -226,6 +226,9 @@ class Net(nn.Module):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
         nn.init.constant_(self.dead[-1].bias, -4.0)
+        self.register_buffer("fast_w", torch.zeros(NA, d))
+        self.register_buffer("fast_mu", torch.zeros(d))
+        self.register_buffer("fast_sd", torch.ones(d))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
@@ -259,7 +262,7 @@ class Net(nn.Module):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
-        return self.pi[2](self.pi[1](x))
+        return self.pi[2](self.pi[1](x)).float() + ((h.float() - self.fast_mu) / self.fast_sd) @ self.fast_w.T
 
 
 def fit_state(net, sd):

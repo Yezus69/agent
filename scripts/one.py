@@ -264,6 +264,82 @@ class Scalars:
         return sc
 
 
+class Writer:
+    def __init__(self, net, n, dev, a):
+        d = net.d
+        self.net, self.n, self.dev, self.a, self.d = net, n, dev, a, d
+        self.hist = collections.deque(maxlen=a.write_window + 40)
+        self.A = torch.zeros(d, d, device=dev, dtype=torch.float64)
+        self.B = torch.zeros(NA, d, device=dev, dtype=torch.float64)
+        self.s1, self.s2, self.nb, self.C = torch.zeros(d, device=dev, dtype=torch.float64), torch.zeros(d, d, device=dev, dtype=torch.float64), 0, None
+        self.todo, self.last = [], np.full(n, -10 ** 9)
+        self.rng = np.random.default_rng(a.seed + 7)
+        self.stats = {"pos": 0, "neg": 0, "rows": 0, "solves": 0, "fast_norm": 0.0}
+
+    def see(self, row, h, pad, lg, made):
+        from couch.agent.one import probs
+        k, m = h.float(), torch.as_tensor(made, device=self.dev)
+        if self.C is None and int(m.sum()):
+            km = k[m].double()
+            self.s1 += km.sum(0)
+            self.s2 += km.T @ km
+            self.nb += int(m.sum())
+            if self.nb >= self.a.write_warm:
+                mu = self.s1 / self.nb
+                sd = (self.s2.diagonal() / self.nb - mu ** 2).clamp(min=1e-6).sqrt()
+                self.C = (self.s2 / self.nb - torch.outer(mu, mu)) / torch.outer(sd, sd)
+                self.net.fast_mu.copy_(mu.float())
+                self.net.fast_sd.copy_(sd.float())
+        self.hist.append((int(row), k, torch.as_tensor(pad, device=self.dev), probs(lg).float(), m))
+
+    def outcome(self, row, i, v, death=False, counter=False):
+        if self.C is None or v == 0 or not (death or counter or v > 0):
+            return
+        if v > 0 and row - self.last[i] < self.a.write_gap:
+            return
+        if v > 0:
+            self.last[i] = row
+        self.todo.append((int(row), int(i), 1.0 if v > 0 else -1.0))
+        self.stats["pos" if v > 0 else "neg"] += 1
+
+    def flush(self):
+        from couch.agent.one import pad32
+        if not self.todo or self.C is None:
+            return
+        X, Y, Wt = [], [], []
+        for ro, i, s in self.todo:
+            for rd, k, pad, p, m in self.hist:
+                dt = ro - rd
+                if not (0 <= dt <= self.a.write_window and bool(m[i])):
+                    continue
+                j = i
+                if self.a.write_shuffle:
+                    _, k, pad, p, _ = self.hist[int(self.rng.integers(len(self.hist)))]
+                    j = int(self.rng.integers(self.n))
+                X.append(k[j])
+                Y.append(s * self.a.write * (pad32(pad[j][None].long())[0].to(self.dev) - p[j]))
+                Wt.append(math.exp(-dt / self.a.write_tau))
+        self.todo = []
+        if X:
+            x = ((torch.stack(X).double() - self.net.fast_mu.double()) / self.net.fast_sd.double())
+            w = torch.as_tensor(Wt, device=self.dev, dtype=torch.float64)[:, None]
+            self.A += (x * w).T @ x
+            self.B += (torch.stack(Y).double() * w).T @ x
+            self.stats["rows"] += len(X)
+
+    def solve(self):
+        if self.C is None or not self.stats["rows"]:
+            return
+        M = self.A + self.a.write_prior * self.d * self.C + 1e-3 * self.d * torch.eye(self.d, device=self.dev, dtype=torch.float64)
+        F = torch.linalg.solve(M, self.B.T).T
+        self.net.fast_w.copy_(F.float())
+        self.stats["solves"] += 1
+        self.stats["fast_norm"] = round(float(F.norm()), 4)
+
+    def save(self, path):
+        torch.save({"A": self.A.cpu(), "B": self.B.cpu(), "C": None if self.C is None else self.C.cpu(), "stats": self.stats}, path)
+
+
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -1473,6 +1549,14 @@ def play(a):
     net, s0 = load_net(a.ckpt, dev)
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 512, n)
+    writer = Writer(net, n, dev, a) if a.write > 0 else None
+    if writer is not None:
+        paid_ = ring.reward
+
+        def written(row, i, v, death=False, counter=False):
+            writer.outcome(row, i, v, death, counter)
+            return paid_(row, i, v, death=death, counter=counter)
+        ring.reward = written
     reserve = Ring(a.reserve, 1) if learn and a.reserve else None
     vault = Ring(a.vault, 1) if learn and a.vault else None
     src = Path(a.resume_from) if a.resume_from else None
@@ -1571,7 +1655,7 @@ def play(a):
     if a.oracle_pound > 0:
         from ladder import POST
     frames = env.step(pads(prev_pad, n))
-    t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
+    t_wall = t_log = t_load = t_front = t_save = t_ring = t_wsave = time.time()
     m_pub = llm0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
@@ -1938,6 +2022,11 @@ def play(a):
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
+            if writer is not None:
+                writer.see(row, h, hp, lg, ~held)
+                writer.flush()
+                if t % a.write_every == 0:
+                    writer.solve()
             c5 = time.perf_counter()
             secs["think"] += c5 - c4
             frames = env.step(pads(hp, n))
@@ -2000,6 +2089,11 @@ def play(a):
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"], "oracle": acc["oracle"]},"plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
+                if writer is not None:
+                    rowl["write"] = dict(writer.stats)
+                    if now - t_wsave >= 900:
+                        torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": s0.get("updates", 0)}, run / f"net_w{int((now - t_wall) / 60):03d}.pt")
+                        t_wsave = now
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2040,6 +2134,10 @@ def play(a):
                     print(json.dumps({"close_failed": repr(e)}), flush=True)
         if saver is not None:
             saver.join(1800)
+        if writer is not None:
+            writer.solve()
+            torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": s0.get("updates", 0)}, run / ("net.pt" if not learn else "net_written.pt"))
+            writer.save(run / "writer.pt")
         save_state(final=True)
         try:
             json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
@@ -2128,6 +2226,14 @@ def play_args(argv):
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
+    ap.add_argument("--write", type=float, default=0.0, help="outcome writes: each own-sensed pay (coin, star, progress record +, death -) is written in closed form into the policy's fast layer for the decisions of the 3 s before it, at this logit size (0: off)")
+    ap.add_argument("--write-shuffle", type=int, default=0, help="control: credit the same number of random decisions instead of the ones before each outcome")
+    ap.add_argument("--write-window", type=int, default=30, help="ticks before an outcome whose decisions it credits")
+    ap.add_argument("--write-tau", type=float, default=10.0, help="credit decays with this many ticks before the outcome")
+    ap.add_argument("--write-prior", type=float, default=1.0, help="weight of the agent's own typical states, where the fast layer must stay near zero (times the key width)")
+    ap.add_argument("--write-every", type=int, default=100, help="ticks between closed-form solves")
+    ap.add_argument("--write-warm", type=int, default=20000, help="decisions that set the key statistics before the first write")
+    ap.add_argument("--write-gap", type=int, default=10, help="ticks between two positive outcomes of one body")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")

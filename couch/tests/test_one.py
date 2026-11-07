@@ -2654,3 +2654,44 @@ def test_imagination_never_trains_the_policy_head_toward_its_own_output():
     moved = [p.grad.abs().sum() for p in list(net.pi.parameters()) + list(net.eff.parameters()) if p.grad is not None]
     assert float(sum(moved, torch.zeros(()))) == 0.0
     assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in net.dyn.parameters())
+
+
+def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_local():
+    import types
+    from scripts.one import Writer
+    net = small()
+    d, n = net.d, 4
+    a = types.SimpleNamespace(write=4.0, write_shuffle=0, write_window=30, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
+    g = torch.Generator().manual_seed(3)
+    mix = torch.randn(d, d, generator=g) / d ** 0.5
+    pad = np.zeros((n, 8), np.uint8)
+    pad[:, 0] = 12
+    w = Writer(net, n, torch.device("cpu"), a)
+    for r in range(120):
+        h = torch.randn(n, d, generator=g) @ mix
+        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
+    assert w.C is not None
+    k_hit, k_after = torch.randn(1, d, generator=g) @ mix, torch.randn(1, d, generator=g) @ mix
+    hit, after = pad.copy(), pad.copy()
+    hit[0, 0], hit[0, 3] = 5, 1
+    after[0, 0], after[0, 3] = 20, 1
+    ks = lambda k: torch.cat([k, torch.randn(n - 1, d, generator=g) @ mix])
+    w.see(200, ks(k_hit), hit, net.act(ks(k_hit), None), np.array([True, False, False, False]))
+    w.see(204, ks(k_after), after, net.act(ks(k_after), None), np.array([True, False, False, False]))
+    before = [net.act(k, None)[0].clone() for k in (k_hit, k_after)]
+    typical = torch.randn(256, d, generator=g) @ mix
+    t0 = net.act(typical, None).clone()
+    w.outcome(203, 0, 1.0, counter=True)
+    w.flush()
+    w.solve()
+    gain_hit = net.act(k_hit, None)[0] - before[0]
+    gain_after = net.act(k_after, None)[0] - before[1]
+    assert gain_hit[5] > 0.5 and gain_hit[25 + 2] > 0.5, gain_hit
+    assert gain_after.abs().max() < 0.25 * gain_hit[5], (gain_after.abs().max(), gain_hit[5])
+    spill = (net.act(typical, None) - t0).abs()[:, 5].mean()
+    assert spill < 0.2 * gain_hit[5], (spill, gain_hit[5])
+    w.outcome(203, 0, -1.0, death=True)
+    w.outcome(203, 0, -1.0, death=True)
+    w.flush()
+    w.solve()
+    assert (net.act(k_hit, None)[0] - before[0])[5] < 0, "two deaths after the same decision must outweigh one reward"
