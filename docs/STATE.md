@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 07:45): the learning rule is why play never improves (offline on real replays); outcome writes built; first game test null (R462: 98% of own outcomes were progress records, two defects of mine since fixed); O45-hud (HUD outcomes only) reads about 08:35
+# State (core, 2026-11-07 08:40): first gameplay gain from the agent's own outcomes, no gradient step, no LLM (R463 PP: HUD outcomes + deaths written into a fast policy layer, coins +17%, post pounds 17 vs 7, a star; one seed); sealed frozen read O46 and replication O47 read about 10:10-10:25
 
 ## Where the system stands (the truth, with sources)
 
@@ -41,11 +41,16 @@
   Defects found in the reading, both fixed with failing-first tests (commit 0aa59a04): the target compared the move with the
   policy, not with the planner/practice distribution it was drawn from (writes copied the planner's habits); the control credited
   held ticks. --write-progress 0 writes only HUD outcomes (coins, stars) and deaths.
-- **O45-hud (running 07:31-08:32):** O44's design, fixed, HUD outcomes and deaths only; same primary.
+- **O45-hud R463 PP:** fixed writer, HUD outcomes (coin, star +) and deaths (-) only, 60 lock-step min, seed 9191: coins 26.1 vs
+  22.4 per body-h in minutes 30-60 for shuffled writes (+17%, bootstrap over minutes CI +0.5..+36.5), post pound landings 17 (10
+  bodies) vs 7 (6), body-clustered p 0.047, 91 vs 64.5 s on the post top, one star (body 5) vs none. Partial: one seed, deaths
+  unchanged, and the policy moved the same way everywhere (press A more, +0.10..+0.19; KL 0.11-0.15), not place by place.
+- **Running (08:35):** O46-read - O45's written net vs the start network, frozen, real time, seed 9301, 90 min (4090s).
+  O47-hud2 - O45 repeated on seed 9301 for 105 min, both arms lock-step on the PRO 5000. O47 stops if O46 shows late pads > 5%.
 
 ## Next, in order
 
-1. Read O45 (scratchpad o43_curve.py, where_changed.py). A gap: sealed real-time frozen read of the written net on a new seed.
+1. Read O46 (frozen: does it stay in the weights) and O47 (does it replicate and keep rising).
 2. The pound needs an outcome the agent does not sense itself. Owner's pick pending: Terra checks the tries on the post top and
    each verified pound (+) and checked failure (-) is written once (contrast teaches when; Codex ~1-2% of the meter per hour;
    needs check targeting), or the quarantined oracle (D004) as a zero-cost B0 test of this learner first.
