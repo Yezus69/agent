@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 01:00): the live learner forgets its route and goes passive on its own play (R450, R453); a memory of past lives slows it (R454); frozen read O37 running
+# State (core, 2026-11-07 02:00): learning from its own play rewrites the agent's trunk and destroys its route in 40 min, memory or not (R453-R455); O38 tests a frozen trunk
 
 ## Where the system stands (the truth, with sources)
 
@@ -19,10 +19,15 @@
   rose to 0.40 (R453 VN): the planner, which reads the worse of its two imaginations, also prefers standing still.
 - **It is myopic.** gamma 0.997 = 33-s horizon: a death 5 s away weighs -0.86, the lost restart 90 s away -0.07, a star minutes
   after a release ~0. ONE_GAMMA env var now sets it (default unchanged, untested).
-- **A memory of past best lives helps (R454 PP).** Half of each batch from O27-coach's kept-lives store (200k rows): course share
-  by quarter 25.7/44.8/46.9/46.9% (memory only; looks like 15 bodies parked) and 17.3/54.9/53.8/12.7% (memory + success-only
-  + entropy floor; active mid-run, lost the route late after 30 game-overs). **O37-read** (frozen, real time, seed 9181, start vs
-  anchor_fix on the 4090s, anchor on the PRO 5000) decides what they learned.
+- **A memory of past best lives does not save it (R454 PP in training, R455 VN frozen).** Half of each batch from O27-coach's
+  kept-lives store kept bodies in the course during training, but frozen from power-on the learned networks reach the castle
+  3.1 and 0.6 times per body-h against 19.6 for the start network (seed 9181): the training-time share was parked bodies.
+- **Mechanism: the shared trunk is rewritten.** After 40 min its state for the same moments has cosine 0.69 with the start
+  network's (difference larger than the state), weights 10% changed in norm (policy 10%, imagination 23%), so every head reads a
+  different representation. **O38-trunk** (same learner, trunk frozen, then a frozen read beside the start network, seed 9191,
+  read ~03:35) tests it. If the route survives, the fix is a slow, anchored trunk with fast heads (distillation to its own past
+  features plus the memory). Note: since the q and cf heads were added, load_net drops the start checkpoint's optimizer state
+  (missing keys), so recent live runs began with a fresh Adam - fix when building the anchored trunk.
 
 ## The imagination (R449, R451, R452)
 
@@ -47,9 +52,9 @@
 
 ## Next, in order (each a card; 0 Codex)
 
-1. O37-read verdict. If anchor_fix is not worse than start: make the memory permanent and lineage-wide (a reservoir over all
-   stored replays, not one run's kept lives), keep success-only updates + entropy floor, then a learning-curve run with frozen
-   reads every 30-60 min - the first test of "better with its own experience".
+1. O38-trunk verdict. If a frozen trunk keeps the route: an anchored trunk (slow learning rate, distillation to its own past
+   features on the memory) with fast heads, success-only updates and the entropy floor; then a learning-curve run with frozen
+   reads every 30-60 min - the first test of "better with its own experience". If not, the heads drift too: anchor them as well.
 2. Myopia: ONE_GAMMA 0.999 on the same design (passivity and credit to stars).
 3. An act sense: presses whose imagined effect lasts after the body settles (the post sinking) - needs a press-faithful
    imagination first (R449 is a start; the 11-06 night check of lasting effects on the stake was flat).
