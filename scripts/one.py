@@ -2081,10 +2081,10 @@ def play(a):
                 acc["down"] += int((~env.live()).sum())
             tl = env.telem()
             telem.add(t + off, tl)
-            if a.oracle_pound > 0 and learn:
+            if a.oracle_pound > 0 and (learn or writer is not None):
                 gp = tl["action"] == 0x0080023C
                 for i in np.flatnonzero(gp & ~gp_was & (tl["level"] == 9) & (np.hypot(tl["x"] - POST[0], tl["z"] - POST[1]) < 60) & (tl["y"] > 800)):
-                    ring.reward(row, int(i), a.oracle_pound)
+                    ring.reward(row, int(i), a.oracle_pound, counter=not learn)
                     ring.ev[row % ring.c, int(i)] = 2
                     if vault is not None:
                         keep(vault, ring, row - 300, row, int(i))
