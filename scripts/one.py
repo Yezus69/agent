@@ -276,9 +276,12 @@ class Writer:
         self.rng = np.random.default_rng(a.seed + 7)
         self.stats = {"pos": 0, "neg": 0, "rows": 0, "solves": 0, "fast_norm": 0.0}
 
-    def see(self, row, h, pad, lg, made):
+    def see(self, row, h, pad, lg, made, drawn=None):
         from couch.agent.one import probs
-        k, m = h.float(), torch.as_tensor(made, device=self.dev)
+        k, m, p = h.float(), torch.as_tensor(made, device=self.dev), probs(lg).float()
+        if drawn is not None:
+            b = torch.as_tensor(np.asarray(drawn, np.float32), device=self.dev)
+            p = torch.where((b.sum(-1) > 0.5)[:, None], b, p)
         if self.C is None and int(m.sum()):
             km = k[m].double()
             self.s1 += km.sum(0)
@@ -290,10 +293,10 @@ class Writer:
                 self.C = (self.s2 / self.nb - torch.outer(mu, mu)) / torch.outer(sd, sd)
                 self.net.fast_mu.copy_(mu.float())
                 self.net.fast_sd.copy_(sd.float())
-        self.hist.append((int(row), k, torch.as_tensor(pad, device=self.dev), probs(lg).float(), m))
+        self.hist.append((int(row), k, torch.as_tensor(pad, device=self.dev), p, m))
 
     def outcome(self, row, i, v, death=False, counter=False):
-        if self.C is None or v == 0 or not (death or counter or v > 0):
+        if self.C is None or v == 0 or not (death or counter or (v > 0 and self.a.write_progress)):
             return
         if v > 0 and row - self.last[i] < self.a.write_gap:
             return
@@ -314,8 +317,11 @@ class Writer:
                     continue
                 j = i
                 if self.a.write_shuffle:
-                    _, k, pad, p, _ = self.hist[int(self.rng.integers(len(self.hist)))]
-                    j = int(self.rng.integers(self.n))
+                    for _ in range(50):
+                        _, k, pad, p, m2 = self.hist[int(self.rng.integers(len(self.hist)))]
+                        j = int(self.rng.integers(self.n))
+                        if bool(m2[j]):
+                            break
                 X.append(k[j])
                 Y.append(s * self.a.write * (pad32(pad[j][None].long())[0].to(self.dev) - p[j]))
                 Wt.append(math.exp(-dt / self.a.write_tau))
@@ -2023,7 +2029,7 @@ def play(a):
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
             if writer is not None:
-                writer.see(row, h, hp, lg, ~held & lit_now)
+                writer.see(row, h, hp, lg, ~held & lit_now, pp)
                 writer.flush()
                 if t % a.write_every == 0:
                     writer.solve()
@@ -2227,6 +2233,7 @@ def play_args(argv):
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
     ap.add_argument("--write", type=float, default=0.0, help="outcome writes: each own-sensed pay (coin, star, progress record +, death -) is written in closed form into the policy's fast layer for the decisions of the 3 s before it, at this logit size (0: off)")
+    ap.add_argument("--write-progress", type=int, default=1, help="also write progress records (own progress-sense pay); 0: only the HUD (coins, stars) and deaths")
     ap.add_argument("--write-shuffle", type=int, default=0, help="control: credit the same number of random decisions instead of the ones before each outcome")
     ap.add_argument("--write-window", type=int, default=30, help="ticks before an outcome whose decisions it credits")
     ap.add_argument("--write-keep", type=int, default=240, help="ticks of decisions kept for credit; a sensed death arrives about 6 s after the screen goes dark, so this must cover that lag plus the window")

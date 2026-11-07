@@ -2661,7 +2661,7 @@ def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_loc
     from scripts.one import Writer
     net = small()
     d, n = net.d, 4
-    a = types.SimpleNamespace(write=4.0, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
+    a = types.SimpleNamespace(write=4.0, write_progress=1, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
     g = torch.Generator().manual_seed(3)
     mix = torch.randn(d, d, generator=g) / d ** 0.5
     pad = np.zeros((n, 8), np.uint8)
@@ -2698,3 +2698,33 @@ def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_loc
     w.flush()
     w.solve()
     assert (net.act(k_hit, None)[0] - before[0])[5] < 0, "two deaths sensed ~10 s late must still reach the decision and outweigh one reward"
+
+
+def test_outcome_writes_compare_the_move_with_what_it_was_drawn_from():
+    import types
+    from scripts.one import Writer
+    net = small()
+    d, n = net.d, 2
+    a = types.SimpleNamespace(write=4.0, write_progress=1, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=200, write_gap=10, seed=0)
+    g = torch.Generator().manual_seed(5)
+    pad = np.zeros((n, 8), np.uint8)
+    pad[:, 0] = 12
+    w = Writer(net, n, torch.device("cpu"), a)
+    for r in range(120):
+        h = torch.randn(n, d, generator=g)
+        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
+    k_forced, k_free = torch.randn(1, d, generator=g), torch.randn(1, d, generator=g)
+    move = pad.copy()
+    move[:, 0], move[:, 3] = 7, 1
+    forced = np.zeros((n, 32), np.float32)
+    forced[:, 7], forced[:, 25 + 2] = 1.0, 1.0
+    b0 = [net.act(k, None)[0].clone() for k in (k_forced, k_free)]
+    w.see(200, torch.cat([k_forced, k_free]), move, net.act(torch.cat([k_forced, k_free]), None), np.ones(n, bool), forced[[0, 0]] * np.array([[1.0], [0.0]], np.float32))
+    w.outcome(203, 0, 1.0, counter=True)
+    w.outcome(203, 1, 1.0, counter=True)
+    w.flush()
+    w.solve()
+    g_forced = net.act(k_forced, None)[0] - b0[0]
+    g_free = net.act(k_free, None)[0] - b0[1]
+    assert g_free[7] > 0.5, g_free[7]
+    assert g_forced[7].abs() < 0.2 * g_free[7], (g_forced[7], g_free[7])
