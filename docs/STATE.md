@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 03:30): own-play learning rewrote the trunk and destroyed the route (R453-R455); a frozen trunk keeps it (R456) but the heads unlearn the pound; O39/O40 ask if a perfect pound sense would teach it (B0)
+# State (core, 2026-11-07 06:00): own-play learning rewrote the trunk and destroyed the route (R453-R455); a frozen trunk keeps it (R456) but the heads unlearn the pound; my first B0 test was void (R457/R458); the clean rerun O41/O42 reads about 08:15
 
 ## Where the system stands (the truth, with sources)
 
@@ -31,20 +31,20 @@
   Z on held-out stake states 0.107 vs 0.132. Nothing it is paid for values the pound (own pay at a pound 0.31 vs 0.20 standing on
   the post; R432's audit), the Chomp punishes standing there, and its memory held 27 verified-step rows to imitate (0 in batches by
   the end). A stable learner with this signal reliably learns away from the act a star needs.
-- Note: since the q and cf heads were added, load_net drops the start checkpoint's optimizer state (missing keys), so recent live
-  runs began with a fresh Adam - fix with the anchored trunk.
+- **A self-made outcome sense trained on a few positives fires on the act anywhere, and paying it wrecks play (R457/R458 BR).**
+  My B0 oracle arm kept the event head's provisional pay (0.3; only Terra takes it back, and Terra was off). Trained on the oracle's
+  27 post landings, the head fired 2,169 times on pounds anywhere. Frozen, that network pounded everywhere (+35% in the course), sat
+  in the dirt pit and reached the castle 5.9 vs 20.0 times per body-h. Any learned outcome sense needs negatives of the same act
+  elsewhere, or no pay without a check.
 
 ## The imagination (R449, R451, R452)
 
 - Root read: the agent never compares two press sequences from one moment, and its imagination ignored presses (one chunk ahead
   0.0885 error vs 0.0921 for 'nothing changes'; real presses best of 15 alternatives 32.5% on held-out stake states).
-- **--cf (counterfactual contrast):** from one moment, the future imagined under the executed presses must match the real next
-  frame's own embedding better than futures under other presses (--cf-hard: same stick, other A/B/Z). R449 PP: 36.6/34.1/41.5% vs
-  29.3/32.5/36.6% at 0.3/0.9/1.5 s (modest). No frozen gameplay gain from swapping only the imagination (R451 BR: PRO 5000 late
-  pads; the plain refit even hurt). **--opt** (read the better imagination): no detectable gain (R452 VN).
-- **--re (practice in imagination, the learner re-runs the planner's search on replay moments):** collapsed the policy to still in
-  6 min (R450) - distilling a pessimistic planner self-reinforces. Off until redesigned (mean of twins, broad proposals, anchor).
-- **Frozen-read noise:** same weights, same seed: 1.25 vs 1.67 post-top lives per body-h (R451 vs R452). A ~26 body-h read cannot
+- **--cf (counterfactual contrast)**, the imagined future under the executed presses must beat futures under other presses: R449 PP
+  (36.6/34.1/41.5% vs 29.3/32.5/36.6% at 0.3/0.9/1.5 s); no frozen gain from swapping only the imagination (R451 BR); **--opt**
+  (read the better imagination) R452 VN. **--re** (practice in imagination) collapsed the policy to still in 6 min (R450).
+- **Frozen-read noise:** same weights and seed: 1.25 vs 1.67 post-top lives per body-h (R451 vs R452); a ~26 body-h read cannot
   resolve under ~30% on that metric; keep frozen reads on the 4090s (PRO 5000: 6-7% late pads).
 
 ## Still true from the 11-06 deep diagnosis (runs/lab/deep-2026-11-06/findings.json)
@@ -57,16 +57,16 @@
 
 ## Next, in order (each a card; 0 Codex)
 
-1. **B0 for the pound (running, 0 Codex):** O39-oracle (03:26-04:57) - two arms from the start network, trunk frozen, R456's
-   settings, 90 min: a quarantined telemetry oracle (--oracle-pound 3.0, D004) pays and labels every pound landing on the post as a
-   verified step (pay, self-imitation of the 3 s before it, success store); the control has no oracle. O40-read (about 05:05-06:00)
-   reads both frozen at seed 9191 beside O38's start read (12 landings in 23.7 body-h). The oracle's weights are never a parent.
+1. **B0 for the pound, clean (running, 0 Codex):** O41-oracle (05:50-07:21): two arms (seeds 771, 772) from the start network,
+   trunk frozen, R456's settings, 90 min; a quarantined telemetry oracle (--oracle-pound 3.0, D004) pays and labels every pound
+   landing on the post as a verified step, and nothing else pays pounds (--ev-pay 0 --win-ev 2). O42-read (about 07:22-08:15) reads
+   both frozen at seed 9191 beside the start read (12 landings in 23.7 body-h) and O40's control (1). Never a parent.
    - Oracle network pounds 2x+ the start's: the sense is the blocker. Next: the agent's own outcome sense for lasting changes it
      causes (or Terra's checks distilled into it), with the oracle's curve as its target.
    - At or below the start's: even a perfect sense does not teach this learner the pound in 90 min. The learner or its exposure
      (68 s on the stake top per 40 min of 32 bodies) blocks; fix those first.
 2. Long runs: frozen or slow, anchored trunk (distillation to its own past features on the memory), fast heads, success-only
-   updates, entropy floor, optimizer-state fix; learning-curve reads every 30-60 min.
+   updates, entropy floor, optimizer-state fix (load_net drops Adam's state since the q/cf heads were added); reads every 30-60 min.
 3. Myopia: ONE_GAMMA 0.999 on the same design (passivity and credit to stars).
 - **Odds (calibrated):** several different stars from a long run started now: under 5%. The first precondition - a learner that
   does not destroy what it knows - is met by freezing the trunk (R456); nothing yet values the pound or reaches a 2nd star.
