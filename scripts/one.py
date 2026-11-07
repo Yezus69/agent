@@ -129,7 +129,7 @@ def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
-            "mem": getattr(a, "mem", 0.0)}
+            "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -1317,8 +1317,12 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     net, s = load_net(a.ckpt, dev)
     net.train()
     th = TwoHot().to(dev)
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
-    if s.get("opt") and s.get("kind") == "one" and s.get("live") and len(s["opt"]["param_groups"][0]["params"]) == len(list(net.parameters())):
+    if getattr(a, "train_only", ""):
+        for name, p_ in net.named_parameters():
+            p_.requires_grad_(name.startswith(tuple(a.train_only.split(","))))
+    params = [p_ for p_ in net.parameters() if p_.requires_grad]
+    opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
+    if s.get("opt") and s.get("kind") == "one" and s.get("live") and len(s["opt"]["param_groups"][0]["params"]) == len(params):
         opt.load_state_dict(s["opt"])
         for g in opt.param_groups:
             g["lr"] = a.lr
@@ -2096,6 +2100,10 @@ def play_args(argv):
     ap.add_argument("--awr", type=float, default=1.0)
     ap.add_argument("--kl", type=float, default=0.0, help="weight of copying the planner's choice distribution on decisions whose real outcome was at least as good as expected; off: on far travel its targets held still 0.345 against the policy's 0.254 while real outcomes did not favour still, and the policy matched them in 15 minutes (O23-trace)")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
+    ap.add_argument("--cf", type=float, default=0.0, help="weight of counterfactual contrast: from the same moment, the future imagined under the executed presses must match the real next frames better than futures imagined under other presses (0: off)")
+    ap.add_argument("--cf-neg", type=int, default=4, help="other press sequences per moment in the counterfactual contrast")
+    ap.add_argument("--cf-tau", type=float, default=0.05)
+    ap.add_argument("--train-only", default="", help="comma-separated parameter-name prefixes the learner updates; the rest stay frozen (empty: all)")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)

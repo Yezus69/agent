@@ -35,7 +35,8 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.")
+CF_K = (1, 2, 4, 8, 16)
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -213,7 +214,7 @@ class Net(nn.Module):
         self.eff = nn.Linear(EFF * NB, 512)
         nn.init.zeros_(self.eff.weight)
         nn.init.zeros_(self.eff.bias)
-        self.adv, self.ev, self.place, self.q = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ + 1)
+        self.adv, self.ev, self.place, self.q, self.cf = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ + 1), mlp(d)
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
@@ -743,8 +744,12 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     h2 = hh
     bpar = par[:, None].expand(B, S).reshape(-1)
     bb = bi.reshape(-1)
-    l_cons = l_dec = l_ih = zero
-    wsum = 0.0
+    l_cons = l_dec = l_ih = l_cf = zero
+    wsum, n_cf, cf_acc = 0.0, 0, []
+    ncf, N = int(w.get("cf_neg", 4)) if w.get("cf", 0.0) > 0 else 0, B * S
+    if ncf:
+        cperm = torch.stack([torch.randperm(N, device=dev, generator=gen) for _ in range(ncf)]).reshape(-1)
+        hn = hn2 = hh.repeat(ncf, 1)
     for k in range(1, KD + 1):
         idx = t0 + CHUNK * (k - 1)
         ach = torch.stack([pad32(act[bi, idx + j]) for j in range(CHUNK)], 2).reshape(B * S, CHUNK, NA).to(hh.dtype)
@@ -752,6 +757,19 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         tgt = (t0 + CHUNK * k).reshape(-1)
         m = pos[bb, tgt]
         ms = m.sum().clamp(min=1.0)
+        if ncf:
+            an = ach[cperm]
+            hn, hn2 = net.dyn(hn, an), net.dyn2(hn2, an)
+            if k in CF_K:
+                e = F.normalize(net.gemb(x[bb, tgt]).float(), dim=-1).detach()
+                other = (an.view(ncf, N, -1) != ach.view(1, N, -1)).any(-1).T
+                for pa, pn in ((hh, hn), (h2, hn2)):
+                    sp = (F.normalize(net.cf(pa).float(), dim=-1) * e).sum(-1)
+                    sn = (F.normalize(net.cf(pn).float(), dim=-1).view(ncf, N, -1) * e[None]).sum(-1).T.masked_fill(~other, -1e4)
+                    ce = F.cross_entropy(torch.cat([sp[:, None], sn], 1) / w.get("cf_tau", 0.05), torch.zeros(N, dtype=torch.long, device=dev), reduction="none")
+                    l_cf = l_cf + ((ce + 1.0 - sp) * m).sum() / ms
+                    n_cf += 1
+                    cf_acc.append(((sp[:, None] > sn).all(-1).float() * other.any(-1).float()).sum() / other.any(-1).float().sum().clamp(min=1.0))
         ht = h[bb, tgt].detach()
         wk = rho ** (k - 1)
         wsum += wk
@@ -784,7 +802,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if k in (1, KD // 2, KD):
             sub = torch.randperm(len(bb), device=dev, generator=gen)[: max(1, len(bb) // 4)]
             l_dec = l_dec + (net.dec(hh[sub]).float() - tok(x[bb[sub], tgt[sub]])).pow(2).mean()
-    l_cons, l_ih = l_cons / wsum, l_ih / KD
+    l_cons, l_ih, l_cf = l_cons / wsum, l_ih / KD, l_cf / max(n_cf, 1)
     ti = torch.randint(P, T - CHUNK, (B, NI), device=dev, generator=gen)
     bix = torch.arange(B, device=dev)[:, None].expand(B, NI)
     ok = (bt["lit"][bix, ti] & bt["lit"][bix, ti + CHUNK]).float().reshape(-1)
@@ -862,11 +880,13 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 20.0) * l_cons + w.get("dec", 0.25) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
             + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("goal", 1.0) * l_goal
-            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step + w.get("q", 1.0) * l_q)
+            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step + w.get("q", 1.0) * l_q
+            + w.get("cf", 0.0) * l_cf)
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
                "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl),
-               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "q": float(l_q), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
+               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "q": float(l_q), "cf": float(l_cf),
+               "cf_acc": float(torch.stack(cf_acc).mean()) if cf_acc else 0.0, "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
                "vp_rows": float((torch.isfinite(vp) & (pm > 0)).sum()),
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean()),
                "kw_off": float(((kw < 0.5).float() * (pp[:, P:].float().sum(-1) > 0.5).float() * fresh).sum())}

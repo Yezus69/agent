@@ -67,7 +67,7 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
     assert torch.allclose(wc, wb, atol=1e-5)
 
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "step")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "step", "cf")
 
 
 def move_of(bits):
@@ -207,6 +207,32 @@ def test_one_update_reaches_every_part_of_the_network():
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["vp_rows"] > 0 and st["kl_rows"] > 0 and np.isfinite(float(loss))
+
+
+def test_the_counterfactual_contrast_trains_imagination_and_the_trunk_and_skips_identical_presses():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 121
+    x, a, sc, f = seq(T, n)
+    out = []
+    for same in (False, True):
+        aa = a.clone()
+        if same:
+            aa[...] = a[0, 0]
+        ring = Ring(n * 128, n)
+        for t in range(T):
+            ring.add(x[:, t].numpy(), aa[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        ring.jd[:] = True
+        bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+        net.zero_grad()
+        loss, st = train_loss(net, th, bt, P=8, w=only("cf") | {"cf_neg": 3}, S=8, KD=4, gen=torch.Generator().manual_seed(1))
+        loss.backward()
+        out.append(st)
+        if not same:
+            for name, part in (("dyn", net.dyn), ("dyn2", net.dyn2), ("cf", net.cf), ("blocks", net.blocks)):
+                assert sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None) > 0, name
+            assert all(p.grad is None or float(p.grad.abs().sum()) == 0 for p in net.pi.parameters())
+    assert out[1]["cf_acc"] == 0.0 and out[0]["cf"] - out[1]["cf"] > 1.0
 
 
 def step_case(T=300, s=150):
