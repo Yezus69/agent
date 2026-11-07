@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 06:40): the learning rule is why play never improves (offline on real replays, 11-07); outcome writes built - each own-sensed outcome is written into a fast policy layer in closed form, no gradient step; O44-write reads about 07:30
+# State (core, 2026-11-07 07:45): the learning rule is why play never improves (offline on real replays); outcome writes built; first game test null (R462: 98% of own outcomes were progress records, two defects of mine since fixed); O45-hud (HUD outcomes only) reads about 08:35
 
 ## Where the system stands (the truth, with sources)
 
@@ -36,18 +36,21 @@
   ticks of decisions (a sensed death arrives ~6 s after the fade; R461). --write-shuffle 1 credits random decisions (control).
 - Test: couch/tests/test_one.py::test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_local fails if a
   decision after the outcome is credited or if a 10-s-late death cannot reach its decision.
-- **O44-write (running 06:27-07:28):** start network, frozen, lock-step, 32 bodies per arm, seed 9191, --ev-pay 0, --write 4,
-  writes vs shuffled writes; primary coins per body-h in minutes 30-60 (start's real-time read 23.9 coins, 19.5 deaths per body-h
-  over its second half). The written net (net.pt) gets a sealed real-time frozen read only if there is a gap.
+- **O44-write R462 VN:** 60 lock-step min, coins 22.9 vs 21.5 per body-h (shuffled), deaths 17.7 vs 16.1, flat curve. 98% of
+  outcomes were progress records ("keep moving"): the policy moved little and the same everywhere (KL 0.05, P(still) -0.1).
+  Defects found in the reading, both fixed with failing-first tests (commit 0aa59a04): the target compared the move with the
+  policy, not with the planner/practice distribution it was drawn from (writes copied the planner's habits); the control credited
+  held ticks. --write-progress 0 writes only HUD outcomes (coins, stars) and deaths.
+- **O45-hud (running 07:31-08:32):** O44's design, fixed, HUD outcomes and deaths only; same primary.
 
 ## Next, in order
 
-1. Read O44 (curve by 15-min window, scratchpad o43_curve.py; where_changed.py shows where the fast layer moved the policy).
-2. If it learns: sealed real-time frozen read of the written net on a new seed (the verdict); then the pound - write Terra's
-   verified pounds and the failed tries on the post top (contrast teaches when), so each paid check counts once and forever; then
-   long runs where writes accumulate, with novelty (new frontier states) as a positive outcome for directed exploration.
-3. If not: where_changed.py (did the writes move the policy where outcomes happened), magnitude and prior, outcome informativeness.
-- **Odds (calibrated):** several different stars from a long run started now: under 5%. O44 shows a curve: about 30%.
+1. Read O45 (scratchpad o43_curve.py, where_changed.py). A gap: sealed real-time frozen read of the written net on a new seed.
+2. The pound needs an outcome the agent does not sense itself. Owner's pick pending: Terra checks the tries on the post top and
+   each verified pound (+) and checked failure (-) is written once (contrast teaches when; Codex ~1-2% of the meter per hour;
+   needs check targeting), or the quarantined oracle (D004) as a zero-cost B0 test of this learner first.
+3. Then long runs where writes accumulate, with novelty (new frontier states) as a positive outcome for directed exploration.
+- **Odds (calibrated):** several different stars from a long run started now: under 5%. O45 shows a coin curve: about 25%.
 
 ## Still true
 
