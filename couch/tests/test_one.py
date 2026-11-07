@@ -237,6 +237,28 @@ def test_the_counterfactual_contrast_trains_imagination_and_the_trunk_and_skips_
     assert np.isfinite(float(loss)) and st["cf"] > 0
 
 
+def test_success_only_updates_never_push_a_decision_down_and_the_entropy_floor_lifts_only_a_narrow_policy():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 121
+    x, a, sc, f = seq(T, n)
+    ring = Ring(n * 128, n)
+    for t in range(T):
+        row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        ring.vp[row % ring.c] = np.float16(0.3 * np.sin(t))
+        if t % 7 == 3:
+            ring.reward(row, t % 2, 1.0 if t % 3 else -1.0)
+    ring.jd[:] = True
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+    two = [float(train_loss(net, th, bt, P=8, w=only("awr") | {"awr_pos": p, "sig": 0.01}, S=4, KD=4, pi_on=True)[1]["awr"]) for p in (0, 1)]
+    assert two[1] >= 0.0 and abs(two[1] - two[0]) > 1e-6
+    wide = float(train_loss(net, th, bt, P=8, w=only("awr") | {"ent_floor": 0.1}, S=4, KD=4)[1]["ent"])
+    net.zero_grad()
+    loss, st = train_loss(net, th, bt, P=8, w=only("awr") | {"awr": 0.0, "ent_floor": 10.0}, S=4, KD=4)
+    loss.backward()
+    assert wide == 0.0 and st["ent"] > 0 and sum(float(p.grad.abs().sum()) for p in net.pi.parameters() if p.grad is not None) > 0
+
+
 def test_practice_in_imagination_moves_only_the_policy_toward_its_searched_presses():
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()

@@ -822,8 +822,16 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     pm = fresh * jd[:, P:]
     A = A_raw * pm
     wt, wc = centred(A.reshape(-1), pm.reshape(-1), w.get("sig", 0.5), w.get("beta", 1.0))
+    if w.get("awr_pos", 0.0) > 0:
+        wc = wc.clamp(min=0.0)
     lp = logp(lg, act[:, P:])
     l_awr = -(wc.view(B, -1) * lp).sum() / pm.sum().clamp(min=1.0)
+    l_ent = zero
+    if w.get("ent_floor", 0.0) > 0:
+        ps = policy(lg)[0]
+        hs = -(ps * ps.clamp(min=1e-9).log()).sum(-1)
+        l_ent = (F.relu(w["ent_floor"] - hs) * fresh).sum() / fresh.sum().clamp(min=1.0)
+        st["pi_entropy"] = float((hs * fresh).sum() / fresh.sum().clamp(min=1.0))
     l_sil = zero
     if evl is not None:
         main = (ahead((evl > 1.5).float(), SIL)[:, P:] > 0).float() * fresh
@@ -892,11 +900,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
             + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("goal", 1.0) * l_goal
             + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step + w.get("q", 1.0) * l_q
-            + w.get("cf", 0.0) * l_cf + w.get("re", 0.0) * l_re)
+            + w.get("cf", 0.0) * l_cf + w.get("re", 0.0) * l_re + (l_ent if pi_on else 0.0))
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
                "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl),
-               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "q": float(l_q), "cf": float(l_cf), "re": float(l_re),
+               "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "q": float(l_q), "cf": float(l_cf), "re": float(l_re), "ent": float(l_ent),
                "cf_acc": float(torch.stack(cf_acc).mean()) if cf_acc else 0.0, "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0, "adv_mad": float((A[pm > 0] - A[pm > 0].median()).abs().median()) if int((pm > 0).sum()) > 1 else 0.0,
                "vp_rows": float((torch.isfinite(vp) & (pm > 0)).sum()),
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean()),

@@ -131,7 +131,7 @@ def weights_for(a):
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
             "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05), "cf_hard": getattr(a, "cf_hard", 0.0),
             "re": getattr(a, "re", 0.0), "re_n": getattr(a, "re_n", 16), "re_k": getattr(a, "re_k", 10), "pw": getattr(a, "pw", 1.0), "cdmg": getattr(a, "cdmg", 0.1),
-            "plan_death": getattr(a, "plan_death_cost", 1.0)}
+            "plan_death": getattr(a, "plan_death_cost", 1.0), "awr_pos": float(getattr(a, "awr_pos", 0)), "ent_floor": getattr(a, "ent_floor", 0.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -2106,6 +2106,8 @@ def play_args(argv):
     ap.add_argument("--cf-neg", type=int, default=4, help="other press sequences per moment in the counterfactual contrast")
     ap.add_argument("--cf-tau", type=float, default=0.05)
     ap.add_argument("--cf-hard", type=float, default=0.0, help="share of the other press sequences that keep the executed stick and press other A/B/Z, so the contrast is won only by modelling what the buttons do")
+    ap.add_argument("--awr-pos", type=int, default=0, help="1: the policy is moved only toward decisions that did better than expected; worse outcomes still train the value and danger senses the planner uses, but no longer push the policy's proposals away (R450: those pushes, mostly before deaths, collapsed it)")
+    ap.add_argument("--ent-floor", type=float, default=0.0, help="the policy's stick choice keeps at least this entropy in nats on its own decisions (0: off)")
     ap.add_argument("--re", type=float, default=0.0, help="weight of practice in imagination: at remembered moments the learner re-runs the planner's search with the current model and pulls the policy toward the presses whose imagined futures score better (0: off)")
     ap.add_argument("--re-n", type=int, default=16)
     ap.add_argument("--re-k", type=int, default=10)
