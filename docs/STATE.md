@@ -1,4 +1,4 @@
-# State (core, 2026-11-06 evening): deep diagnosis done; act values learned from outcomes built; no long run under the owner's 50% bar
+# State (core, 2026-11-06 19:10): learner fixed, deep diagnosis done, no robust frozen gain yet (R442-R447); no long run under the owner's 50% bar
 
 ## Where the system stands (the truth, with sources)
 
@@ -64,8 +64,8 @@
   every run today) and Terra verified no pound. Terra's own frame ratings rate the top only +1-3 over beside.
 - **Frontier grain (R445 SP, then R446 VN):** 1-s places at the frontier's top raised time on the post top fivefold on one
   seed but not on the replicate (0.96 vs 0.96 s per body-h). Exposure is about 1 s per body-h whatever the grain, while
-  post-top lives are 1.4-2.2 per body-h: the conversion on the top is the lever. O30-act tests whether the half-uniform move
-  picker (2efae246) dilutes Terra's distilled 'A then Z' on the top.
+  post-top lives are 1.4-2.2 per body-h: the conversion on the top is the lever. The move picker is not it (R447 VN, 0.14 vs
+  0.14 pound lives per post-top life). Nothing tried today robustly improved frozen play.
 - **Odds (calibrated):** several different stars from a long run today under 5%. A reliable first star needs the act loop to
   learn the top act and aimed jumps; a second star needs the same loop in new ground. See the next step in chat.
 
