@@ -62,9 +62,10 @@
 - **Coached run (R444 VN, stopped at 30 min for spend, meter 76 -> 77):** Terra asked only where the agent cannot sense the
   outcome (--ask-gate) found nothing to teach: the agent stood on the post top 21.5 s in 28 body-h (0.75-1.13 s per body-h in
   every run today) and Terra verified no pound. Terra's own frame ratings rate the top only +1-3 over beside.
-- **Why the agent never stands on the top:** the frontier merges places 5 s of travel apart, folding the top into 'beside the
-  post' (89.6% of on-top frames above the merge threshold), although the agent's embedding separates them (nearest-neighbour
-  0.989). --front-fine keeps the frontier's best places 1 s apart; O28-fine tests it frozen, 0 Codex.
+- **Frontier grain (R445 SP, then R446 VN):** 1-s places at the frontier's top raised time on the post top fivefold on one
+  seed but not on the replicate (0.96 vs 0.96 s per body-h). Exposure is about 1 s per body-h whatever the grain, while
+  post-top lives are 1.4-2.2 per body-h: the conversion on the top is the lever. O30-act tests whether the half-uniform move
+  picker (2efae246) dilutes Terra's distilled 'A then Z' on the top.
 - **Odds (calibrated):** several different stars from a long run today under 5%. A reliable first star needs the act loop to
   learn the top act and aimed jumps; a second star needs the same loop in new ground. See the next step in chat.
 
