@@ -1,4 +1,5 @@
 import io
+import os
 import json
 import zipfile
 
@@ -12,7 +13,7 @@ STICK, NB = 25, 7
 NA = STICK + NB
 NSC = 8
 CHUNK = 3
-GAMMA = 0.997
+GAMMA = float(os.environ.get("ONE_GAMMA", "0.997"))
 BINS = 255
 CUT = 30.0
 GEDGE = torch.tensor([0, 1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64, 90, 128, 181, 256, 362, 512, 724, 1024], dtype=torch.float32)
