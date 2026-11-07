@@ -129,7 +129,9 @@ def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
-            "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05)}
+            "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05), "cf_hard": getattr(a, "cf_hard", 0.0),
+            "re": getattr(a, "re", 0.0), "re_n": getattr(a, "re_n", 16), "re_k": getattr(a, "re_k", 10), "pw": getattr(a, "pw", 1.0), "cdmg": getattr(a, "cdmg", 0.1),
+            "plan_death": getattr(a, "plan_death_cost", 1.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -2103,6 +2105,10 @@ def play_args(argv):
     ap.add_argument("--cf", type=float, default=0.0, help="weight of counterfactual contrast: from the same moment, the future imagined under the executed presses must match the real next frames better than futures imagined under other presses (0: off)")
     ap.add_argument("--cf-neg", type=int, default=4, help="other press sequences per moment in the counterfactual contrast")
     ap.add_argument("--cf-tau", type=float, default=0.05)
+    ap.add_argument("--cf-hard", type=float, default=0.0, help="share of the other press sequences that keep the executed stick and press other A/B/Z, so the contrast is won only by modelling what the buttons do")
+    ap.add_argument("--re", type=float, default=0.0, help="weight of practice in imagination: at remembered moments the learner re-runs the planner's search with the current model and pulls the policy toward the presses whose imagined futures score better (0: off)")
+    ap.add_argument("--re-n", type=int, default=16)
+    ap.add_argument("--re-k", type=int, default=10)
     ap.add_argument("--train-only", default="", help="comma-separated parameter-name prefixes the learner updates; the rest stay frozen (empty: all)")
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
