@@ -26,7 +26,7 @@ command: |
   for r in oracle control; do ~/venvs/gpu/bin/python scripts/post_read.py $LAB_RUN/$r 20 > $LAB_RUN/post_read_$r.json 2>&1; done
 ---
 
-11-07 04:30, 0 Codex. Rung B0 for the pound, asked for the first time of a learner that keeps its route (R456). Two learning
+11-07 03:26, 0 Codex. Rung B0 for the pound, asked for the first time of a learner that keeps its route (R456). Two learning
 arms in parallel from the start network with the trunk frozen and O38-trunk's settings (memory of past best lives, success-only
 updates, entropy floor), 90 minutes, same seed: the oracle arm is told every pound landing on the post by telemetry; the control is
 not. Card O40-read then reads both networks frozen, weights only, no oracle, no LLM, beside O38-trunk's read of the start network

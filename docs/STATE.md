@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 02:00): learning from its own play rewrites the agent's trunk and destroys its route in 40 min, memory or not (R453-R455); O38 tests a frozen trunk
+# State (core, 2026-11-07 03:30): own-play learning rewrote the trunk and destroyed the route (R453-R455); a frozen trunk keeps it (R456) but the heads unlearn the pound; O39/O40 ask if a perfect pound sense would teach it (B0)
 
 ## Where the system stands (the truth, with sources)
 
@@ -22,12 +22,17 @@
 - **A memory of past best lives does not save it (R454 PP in training, R455 VN frozen).** Half of each batch from O27-coach's
   kept-lives store kept bodies in the course during training, but frozen from power-on the learned networks reach the castle
   3.1 and 0.6 times per body-h against 19.6 for the start network (seed 9181): the training-time share was parked bodies.
-- **Mechanism: the shared trunk is rewritten.** After 40 min its state for the same moments has cosine 0.69 with the start
-  network's (difference larger than the state), weights 10% changed in norm (policy 10%, imagination 23%), so every head reads a
-  different representation. **O38-trunk** (same learner, trunk frozen, then a frozen read beside the start network, seed 9191,
-  read ~03:35) tests it. If the route survives, the fix is a slow, anchored trunk with fast heads (distillation to its own past
-  features plus the memory). Note: since the q and cf heads were added, load_net drops the start checkpoint's optimizer state
-  (missing keys), so recent live runs began with a fresh Adam - fix when building the anchored trunk.
+- **Mechanism: the shared trunk is rewritten (R456 SP).** After 40 min its state for the same moments has cosine 0.69 with the
+  start network's, weights 10% changed in norm, so every head reads a different representation. With the trunk frozen (heads only,
+  same memory and settings) the frozen player keeps its route: castle 18.35 vs 20.02 per body-h, course 18.09 vs 19.26 (seed
+  9191), where the trunk-learning arm fell to 3.05. The policy head already reads detached features; the trunk's drift comes from
+  the value, goal, advice and event heads and the world-model terms. Fix for long runs: frozen or slow, anchored trunk.
+- **But the heads unlearn the pound (R456).** 0 pound landings on the post vs 12, stake-top episodes 37 vs 60, ground pounds -35%,
+  Z on held-out stake states 0.107 vs 0.132. Nothing it is paid for values the pound (own pay at a pound 0.31 vs 0.20 standing on
+  the post; R432's audit), the Chomp punishes standing there, and its memory held 27 verified-step rows to imitate (0 in batches by
+  the end). A stable learner with this signal reliably learns away from the act a star needs.
+- Note: since the q and cf heads were added, load_net drops the start checkpoint's optimizer state (missing keys), so recent live
+  runs began with a fresh Adam - fix with the anchored trunk.
 
 ## The imagination (R449, R451, R452)
 
@@ -52,14 +57,19 @@
 
 ## Next, in order (each a card; 0 Codex)
 
-1. O38-trunk verdict. If a frozen trunk keeps the route: an anchored trunk (slow learning rate, distillation to its own past
-   features on the memory) with fast heads, success-only updates and the entropy floor; then a learning-curve run with frozen
-   reads every 30-60 min - the first test of "better with its own experience". If not, the heads drift too: anchor them as well.
-2. Myopia: ONE_GAMMA 0.999 on the same design (passivity and credit to stars).
-3. An act sense: presses whose imagined effect lasts after the body settles (the post sinking) - needs a press-faithful
-   imagination first (R449 is a start; the 11-06 night check of lasting effects on the stake was flat).
-- **Odds (calibrated):** several different stars from a long run started now: under 5%. The precondition - a learner that does
-  not destroy what it knows on its own play - is what tonight's cards address; nothing yet values the pound or reaches a 2nd star.
+1. **B0 for the pound (running, 0 Codex):** O39-oracle (03:26-04:57) - two arms from the start network, trunk frozen, R456's
+   settings, 90 min: a quarantined telemetry oracle (--oracle-pound 3.0, D004) pays and labels every pound landing on the post as a
+   verified step (pay, self-imitation of the 3 s before it, success store); the control has no oracle. O40-read (about 05:05-06:00)
+   reads both frozen at seed 9191 beside O38's start read (12 landings in 23.7 body-h). The oracle's weights are never a parent.
+   - Oracle network pounds 2x+ the start's: the sense is the blocker. Next: the agent's own outcome sense for lasting changes it
+     causes (or Terra's checks distilled into it), with the oracle's curve as its target.
+   - At or below the start's: even a perfect sense does not teach this learner the pound in 90 min. The learner or its exposure
+     (68 s on the stake top per 40 min of 32 bodies) blocks; fix those first.
+2. Long runs: frozen or slow, anchored trunk (distillation to its own past features on the memory), fast heads, success-only
+   updates, entropy floor, optimizer-state fix; learning-curve reads every 30-60 min.
+3. Myopia: ONE_GAMMA 0.999 on the same design (passivity and credit to stars).
+- **Odds (calibrated):** several different stars from a long run started now: under 5%. The first precondition - a learner that
+  does not destroy what it knows - is met by freezing the trunk (R456); nothing yet values the pound or reaches a 2nd star.
 
 ## Code and tools
 
