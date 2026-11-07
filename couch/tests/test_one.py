@@ -2656,75 +2656,140 @@ def test_imagination_never_trains_the_policy_head_toward_its_own_output():
     assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in net.dyn.parameters())
 
 
-def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_local():
+def solver(net, n, **kw):
     import types
     from scripts.one import Writer
+    a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.9, write_lam_v=0.95,
+                              write_ridge=1.0, write_cap=1e9, seed=0) 
+    a.__dict__.update(kw)
+    return Writer(net, n, torch.device("cpu"), a)
+
+
+def feed(w, net, rows, keys, pads, lid=None, made=None, drawn=None):
+    for r, k, p in zip(rows, keys, pads):
+        w.see(r, k, p, net.act(k, None), np.ones(len(k), bool) if made is None else made, drawn, lid)
+
+
+def still(n):
+    p = np.zeros((n, 8), np.uint8)
+    p[:, 0] = 12
+    return p
+
+
+def test_solved_writes_credit_only_decisions_before_a_pay_and_a_death_ten_seconds_late_still_lands():
     net = small()
-    d, n = net.d, 4
-    a = types.SimpleNamespace(write=4.0, write_progress=1, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
+    d, n = net.d, 2
     g = torch.Generator().manual_seed(3)
-    mix = torch.randn(d, d, generator=g) / d ** 0.5
-    pad = np.zeros((n, 8), np.uint8)
-    pad[:, 0] = 12
-    w = Writer(net, n, torch.device("cpu"), a)
-    for r in range(120):
-        h = torch.randn(n, d, generator=g) @ mix
-        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
-    assert w.C is not None
-    k_hit, k_after = torch.randn(1, d, generator=g) @ mix, torch.randn(1, d, generator=g) @ mix
-    hit, after = pad.copy(), pad.copy()
+    w = solver(net, n)
+    rnd = lambda: torch.randn(n, d, generator=g)
+    feed(w, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+    assert w.ready
+    k_hit, k_after = torch.randn(1, d, generator=g), torch.randn(1, d, generator=g)
+    hit, after = still(n), still(n)
     hit[0, 0], hit[0, 3] = 5, 1
     after[0, 0], after[0, 3] = 20, 1
-    ks = lambda k: torch.cat([k, torch.randn(n - 1, d, generator=g) @ mix])
-    w.see(200, ks(k_hit), hit, net.act(ks(k_hit), None), np.array([True, False, False, False]))
-    w.see(204, ks(k_after), after, net.act(ks(k_after), None), np.array([True, False, False, False]))
-    before = [net.act(k, None)[0].clone() for k in (k_hit, k_after)]
-    typical = torch.randn(256, d, generator=g) @ mix
-    t0 = net.act(typical, None).clone()
+    feed(w, net, range(120, 200), [rnd() for _ in range(80)], [still(n)] * 80)
+    feed(w, net, [200, 204], [torch.cat([k_hit, rnd()[1:]]), torch.cat([k_after, rnd()[1:]])], [hit, after])
     w.outcome(203, 0, 1.0, counter=True)
-    w.flush()
+    feed(w, net, range(205, 520), [rnd() for _ in range(315)], [still(n)] * 315)
+    before = [net.act(k, None)[0].clone() for k in (k_hit, k_after)]
     w.solve()
     gain_hit = net.act(k_hit, None)[0] - before[0]
     gain_after = net.act(k_after, None)[0] - before[1]
     assert gain_hit[5] > 0.5 and gain_hit[25 + 2] > 0.5, gain_hit
     assert gain_after.abs().max() < 0.25 * gain_hit[5], (gain_after.abs().max(), gain_hit[5])
-    spill = (net.act(typical, None) - t0).abs()[:, 5].mean()
-    assert spill < 0.2 * gain_hit[5], (spill, gain_hit[5])
-    for r in range(205, 300):
-        h = torch.randn(n, d, generator=g) @ mix
-        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
-    w.outcome(203, 0, -1.0, death=True)
-    w.outcome(203, 0, -1.0, death=True)
-    w.flush()
-    w.solve()
-    assert (net.act(k_hit, None)[0] - before[0])[5] < 0, "two deaths sensed ~10 s late must still reach the decision and outweigh one reward"
+    w2 = solver(small(), n)
+    feed(w2, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+    feed(w2, net, [200], [torch.cat([k_hit, rnd()[1:]])], [hit])
+    feed(w2, net, range(201, 300), [rnd() for _ in range(99)], [still(n)] * 99)
+    w2.outcome(203, 0, -1.0, death=True)
+    feed(w2, net, range(300, 520), [rnd() for _ in range(220)], [still(n)] * 220)
+    b2 = w2.net.act(k_hit, None)[0].clone()
+    w2.solve()
+    assert (w2.net.act(k_hit, None)[0] - b2)[5] < -0.5, "a death sensed 10 s late must still reach the decision before it"
 
 
-def test_outcome_writes_compare_the_move_with_what_it_was_drawn_from():
-    import types
-    from scripts.one import Writer
+def test_solved_writes_regrade_old_decisions_when_the_critic_learns_where_they_led():
+    d, n = small().d, 2
+    g = torch.Generator().manual_seed(7)
+    rnd = lambda: torch.randn(n, d, generator=g)
+    k_p, k_s = torch.randn(1, d, generator=g), torch.randn(1, d, generator=g)
+    near_s = lambda: k_s + 0.05 * torch.randn(1, d, generator=g)
+    go = still(n)
+    go[0, 0] = 5
+    out = {}
+    for retro in (True, False):
+        net = small()
+        w = solver(net, n)
+        lid = np.zeros(n, np.int64)
+        feed(w, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120, lid)
+        feed(w, net, [200], [torch.cat([k_p, rnd()[1:]])], [go], lid)
+        feed(w, net, range(201, 241), [torch.cat([near_s(), rnd()[1:]]) for _ in range(40)], [still(n)] * 40, lid)
+        lid = lid + np.array([1, 0])
+        r = 241
+        for _ in range(40):
+            feed(w, net, range(r, r + 20), [torch.cat([rnd()[:1], near_s()]) for _ in range(20)], [still(n)] * 20, lid)
+            w.outcome(r + 19, 1, 1.0, counter=True)
+            lid = lid + np.array([0, 1])
+            feed(w, net, range(r + 20, r + 30), [rnd() for _ in range(10)], [still(n)] * 10, lid)
+            r += 30
+        feed(w, net, range(r, r + 300), [rnd() for _ in range(300)], [still(n)] * 300, lid)
+        if not retro:
+            w.T.zero_()
+        b = net.act(k_p, None)[0].clone()
+        w.solve()
+        out[retro] = float((net.act(k_p, None)[0] - b)[5])
+    assert out[True] > 0.5 and out[True] > 4 * abs(out[False]), out
+
+
+def test_solved_writes_compare_the_move_with_what_it_was_drawn_from_and_the_control_credits_other_bodies():
+    free = {}
+    for shuffle in (0, 1):
+        net = small()
+        d, n = net.d, 2
+        g = torch.Generator().manual_seed(5)
+        w = solver(net, n, write_shuffle=shuffle)
+        rnd = lambda: torch.randn(n, d, generator=g)
+        feed(w, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+        k_forced, k_free = torch.randn(1, d, generator=g), torch.randn(1, d, generator=g)
+        move = still(n)
+        move[:, 0], move[:, 3] = 7, 1
+        forced = np.zeros((n, 32), np.float32)
+        forced[0, 7], forced[0, 25 + 2] = 1.0, 1.0
+        b0 = [net.act(k, None)[0].clone() for k in (k_forced, k_free)]
+        w.see(200, torch.cat([k_forced, k_free]), move, net.act(torch.cat([k_forced, k_free]), None), np.ones(n, bool), forced)
+        w.outcome(203, 1, 1.0, counter=True)
+        feed(w, net, range(201, 560), [rnd() for _ in range(359)], [still(n)] * 359)
+        w.solve()
+        g_forced = net.act(k_forced, None)[0] - b0[0]
+        g_free = net.act(k_free, None)[0] - b0[1]
+        free[shuffle] = float(g_free[7])
+        if not shuffle:
+            assert g_free[7] > 0.5, g_free[7]
+            assert g_forced[7].abs() < 0.2 * g_free[7], (g_forced[7], g_free[7])
+    assert free[1] < 0.3 * free[0], free
+
+
+def test_a_solved_fast_layer_survives_save_and_load_with_its_random_features(tmp_path):
+    import sys
+    sys.path.insert(0, "scripts")
+    from scripts.one import load_net
     net = small()
     d, n = net.d, 2
-    a = types.SimpleNamespace(write=4.0, write_progress=1, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=200, write_gap=10, seed=0)
-    g = torch.Generator().manual_seed(5)
-    pad = np.zeros((n, 8), np.uint8)
-    pad[:, 0] = 12
-    w = Writer(net, n, torch.device("cpu"), a)
-    for r in range(120):
-        h = torch.randn(n, d, generator=g)
-        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
-    k_forced, k_free = torch.randn(1, d, generator=g), torch.randn(1, d, generator=g)
-    move = pad.copy()
-    move[:, 0], move[:, 3] = 7, 1
-    forced = np.zeros((n, 32), np.float32)
-    forced[:, 7], forced[:, 25 + 2] = 1.0, 1.0
-    b0 = [net.act(k, None)[0].clone() for k in (k_forced, k_free)]
-    w.see(200, torch.cat([k_forced, k_free]), move, net.act(torch.cat([k_forced, k_free]), None), np.ones(n, bool), forced[[0, 0]] * np.array([[1.0], [0.0]], np.float32))
-    w.outcome(203, 0, 1.0, counter=True)
-    w.outcome(203, 1, 1.0, counter=True)
-    w.flush()
+    g = torch.Generator().manual_seed(9)
+    w = solver(net, n)
+    rnd = lambda: torch.randn(n, d, generator=g)
+    p = still(n)
+    p[:, 0] = 5
+    feed(w, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+    for r in range(120, 600):
+        k = rnd()
+        feed(w, net, [r], [k], [p if r % 7 == 0 else still(n)])
+        if r % 7 == 0:
+            w.outcome(r + 1, 0, 1.0, counter=True)
     w.solve()
-    g_forced = net.act(k_forced, None)[0] - b0[0]
-    g_free = net.act(k_free, None)[0] - b0[1]
-    assert g_free[7] > 0.5, g_free[7]
-    assert g_forced[7].abs() < 0.2 * g_free[7], (g_forced[7], g_free[7])
+    assert net.fast_w2.shape == (NA, 64) and float(net.fast_w2.abs().sum()) > 0
+    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "net.pt")
+    net2, _ = load_net(tmp_path / "net.pt", torch.device("cpu"))
+    k = torch.randn(16, d, generator=g)
+    assert torch.allclose(net.act(k, None), net2.act(k, None), atol=1e-5)

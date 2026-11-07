@@ -266,84 +266,121 @@ class Scalars:
 
 class Writer:
     def __init__(self, net, n, dev, a):
-        d = net.d
-        self.net, self.n, self.dev, self.a, self.d = net, n, dev, a, d
-        self.hist = collections.deque(maxlen=a.write_keep)
-        self.A = torch.zeros(d, d, device=dev, dtype=torch.float64)
-        self.B = torch.zeros(NA, d, device=dev, dtype=torch.float64)
-        self.s1, self.s2, self.nb, self.C = torch.zeros(d, device=dev, dtype=torch.float64), torch.zeros(d, d, device=dev, dtype=torch.float64), 0, None
-        self.todo, self.last = [], np.full(n, -10 ** 9)
-        self.rng = np.random.default_rng(a.seed + 7)
-        self.stats = {"pos": 0, "neg": 0, "rows": 0, "solves": 0, "fast_norm": 0.0}
+        from couch.agent.one import GAMMA
+        d, nf = net.d, a.write_feats
+        self.net, self.n, self.dev, self.a, self.d, self.nf, self.g = net, n, dev, a, d, nf, GAMMA
+        self.dc, self.da = d + 1, d + nf
+        f64 = dict(device=dev, dtype=torch.float64)
+        self.s1, self.s2, self.nb, self.ready, self.warm = torch.zeros(d, **f64), torch.zeros(d, d, **f64), 0, False, []
+        self.buf, self.rew = collections.deque(), collections.defaultdict(lambda: np.zeros(n))
+        self.Av, self.bv = torch.zeros(self.dc, self.dc, **f64), torch.zeros(self.dc, **f64)
+        self.Ga, self.Fa, self.Bc = torch.zeros(self.da, self.da, **f64), torch.zeros(NA, **f64), torch.zeros(NA, self.da, **f64)
+        self.T = torch.zeros(NA, self.da, self.dc, device=dev)
+        self.z, self.E = torch.zeros(n, self.dc, device=dev), torch.zeros(n, NA, self.da, device=dev)
+        self.w, self.N, self.rows = torch.zeros(self.dc, **f64), 0, 0
+        rng = np.random.default_rng(a.seed + 7)
+        perm = rng.permutation(n)
+        while n > 1 and (perm == np.arange(n)).any():
+            perm = rng.permutation(n)
+        self.perm = torch.as_tensor(perm, device=dev)
+        self.stats = {"rows": 0, "decisions": 0, "pay": 0.0, "solves": 0, "fast_norm": 0.0, "logit_rms": 0.0, "v_sd": 0.0}
 
-    def see(self, row, h, pad, lg, made, drawn=None):
-        from couch.agent.one import probs
-        k, m, p = h.float(), torch.as_tensor(made, device=self.dev), probs(lg).float()
+    def keys(self, h):
+        x = (h.float() - self.net.fast_mu) / self.net.fast_sd
+        return x, torch.cat([x, torch.relu(x @ self.net.fast_rf + self.net.fast_rb) - self.net.fast_rmu], -1)
+
+    @torch.no_grad()
+    def see(self, row, h, pad, lg, made, drawn=None, lid=None):
+        from couch.agent.one import pad32, probs
+        m, p = torch.as_tensor(made, device=self.dev), probs(lg).float()
         if drawn is not None:
             b = torch.as_tensor(np.asarray(drawn, np.float32), device=self.dev)
             p = torch.where((b.sum(-1) > 0.5)[:, None], b, p)
-        if self.C is None and int(m.sum()):
-            km = k[m].double()
-            self.s1 += km.sum(0)
-            self.s2 += km.T @ km
-            self.nb += int(m.sum())
+        if not self.ready:
+            if int(m.sum()):
+                km = h.float()[m].double()
+                self.s1 += km.sum(0)
+                self.s2 += km.T @ km
+                self.nb += int(m.sum())
+                self.warm = (self.warm + [km.float()])[-64:]
             if self.nb >= self.a.write_warm:
                 mu = self.s1 / self.nb
-                sd = (self.s2.diagonal() / self.nb - mu ** 2).clamp(min=1e-6).sqrt()
-                self.C = (self.s2 / self.nb - torch.outer(mu, mu)) / torch.outer(sd, sd)
                 self.net.fast_mu.copy_(mu.float())
-                self.net.fast_sd.copy_(sd.float())
-        self.hist.append((int(row), k, torch.as_tensor(pad, device=self.dev), p, m))
+                self.net.fast_sd.copy_((self.s2.diagonal() / self.nb - mu ** 2).clamp(min=1e-6).sqrt().float())
+                g = torch.Generator(device="cpu").manual_seed(int(self.a.seed) + 11)
+                self.net.fast_rf = (torch.randn(self.d, self.nf, generator=g) / self.d ** 0.5).to(self.dev)
+                self.net.fast_rb = (0.5 * torch.randn(self.nf, generator=g)).to(self.dev)
+                self.net.fast_rmu = torch.zeros(self.nf, device=self.dev)
+                self.net.fast_rmu = self.keys(torch.cat(self.warm))[1][:, self.d:].mean(0)
+                self.net.fast_w2 = torch.zeros(NA, self.nf, device=self.dev)
+                self.ready, self.warm = True, []
+            return
+        x = self.keys(h)
+        psi = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - p) * m[:, None]
+        lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
+        self.buf.append((int(row), x, psi, m, lid))
+        while len(self.buf) >= 2 and row - self.buf[0][0] >= self.a.write_keep:
+            self.step()
 
     def outcome(self, row, i, v, death=False, counter=False):
-        if self.C is None or v == 0 or not (death or counter or (v > 0 and self.a.write_progress)):
+        if not self.ready or v == 0 or not (death or counter or self.a.write_progress):
             return
-        if v > 0 and row - self.last[i] < self.a.write_gap:
+        if self.buf and row < self.buf[0][0]:
             return
-        if v > 0:
-            self.last[i] = row
-        self.todo.append((int(row), int(i), 1.0 if v > 0 else -1.0))
-        self.stats["pos" if v > 0 else "neg"] += 1
+        self.rew[int(row)][int(i)] += float(v)
+        self.stats["pay"] = round(self.stats["pay"] + float(v), 3)
 
     def flush(self):
-        from couch.agent.one import pad32
-        if not self.todo or self.C is None:
-            return
-        X, Y, Wt = [], [], []
-        for ro, i, s in self.todo:
-            for rd, k, pad, p, m in self.hist:
-                dt = ro - rd
-                if not (0 <= dt <= self.a.write_window and bool(m[i])):
-                    continue
-                j = i
-                if self.a.write_shuffle:
-                    for _ in range(50):
-                        _, k, pad, p, m2 = self.hist[int(self.rng.integers(len(self.hist)))]
-                        j = int(self.rng.integers(self.n))
-                        if bool(m2[j]):
-                            break
-                X.append(k[j])
-                Y.append(s * self.a.write * (pad32(pad[j][None].long())[0].to(self.dev) - p[j]))
-                Wt.append(math.exp(-dt / self.a.write_tau))
-        self.todo = []
-        if X:
-            x = ((torch.stack(X).double() - self.net.fast_mu.double()) / self.net.fast_sd.double())
-            w = torch.as_tensor(Wt, device=self.dev, dtype=torch.float64)[:, None]
-            self.A += (x * w).T @ x
-            self.B += (torch.stack(Y).double() * w).T @ x
-            self.stats["rows"] += len(X)
+        pass
 
+    def step(self):
+        (r0, (x0, a0), psi, m, lid0), (r1, (x1, _), _, _, lid1) = self.buf[0], self.buf[1]
+        self.buf.popleft()
+        g, live = self.g, (lid0 == lid1).float()[:, None]
+        r = torch.as_tensor(sum((self.rew.pop(k, 0.0) for k in range(r0, r1)), np.zeros(self.n)), device=self.dev, dtype=torch.float32)
+        one = torch.ones(self.n, 1, device=self.dev)
+        c0, c1 = torch.cat([x0, one], -1), torch.cat([x1, one], -1) * live
+        self.z = g * self.a.write_lam_v * self.z + c0
+        self.Av += (self.z.T @ (c0 - g * c1)).double()
+        self.bv += (self.z.T @ r).double()
+        self.z = self.z * live
+        self.E = g * self.a.write_lam * self.E + psi[:, :, None] * a0[:, None, :]
+        am = a0[m]
+        self.Ga += (am.T @ am).double()
+        self.Fa += (psi[m] ** 2).sum(0).double()
+        E = self.E[self.perm] if self.a.write_shuffle else self.E
+        self.Bc += torch.einsum("bij,b->ij", E, r).double()
+        self.T += torch.einsum("bij,bk->ijk", E, g * c1 - c0)
+        self.E = self.E * live[:, :, None]
+        self.N += int(m.sum())
+        self.rows += self.n
+        self.stats["rows"], self.stats["decisions"] = self.rows, self.N
+
+    @torch.no_grad()
     def solve(self):
-        if self.C is None or not self.stats["rows"]:
+        if not self.ready or self.N < 100:
             return
-        M = self.A + self.a.write_prior * self.d * self.C + 1e-3 * self.d * torch.eye(self.d, device=self.dev, dtype=torch.float64)
-        F = torch.linalg.solve(M, self.B.T).T
-        self.net.fast_w.copy_(F.float())
+        eye = lambda k: torch.eye(k, device=self.dev, dtype=torch.float64)
+        self.w = torch.linalg.solve(self.Av + (1e-5 * self.rows + 10.0 * self.dc) * eye(self.dc), self.bv)
+        B = self.Bc + torch.einsum("ijk,k->ij", self.T.double(), self.w)
+        W = torch.linalg.solve(self.Ga + self.a.write_ridge * self.N * eye(self.da), B.T).T
+        F = (self.a.write * W / (self.Fa / self.N + 0.01)[:, None]).float()
+        if self.buf:
+            xs = torch.cat([b[1][1][b[3]] for b in list(self.buf)[-64:]])
+            if len(xs):
+                rms = float((xs @ F.T).pow(2).mean().sqrt())
+                if rms > self.a.write_cap:
+                    F = F * (self.a.write_cap / rms)
+                self.stats["logit_rms"] = round(min(rms, self.a.write_cap), 4)
+                v = torch.cat([xs[:, :self.d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
+                self.stats["v_sd"] = round(float(v.std()), 4)
+        self.net.fast_w.copy_(F[:, :self.d])
+        self.net.fast_w2 = F[:, self.d:].contiguous()
         self.stats["solves"] += 1
         self.stats["fast_norm"] = round(float(F.norm()), 4)
 
     def save(self, path):
-        torch.save({"A": self.A.cpu(), "B": self.B.cpu(), "C": None if self.C is None else self.C.cpu(), "stats": self.stats}, path)
+        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w")} | {"N": self.N, "rows": self.rows, "stats": self.stats}, path)
 
 
 class Telem:
@@ -2029,7 +2066,7 @@ def play(a):
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
             if writer is not None:
-                writer.see(row, h, hp, lg, ~held & lit_now, pp)
+                writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid)
                 writer.flush()
                 if t % a.write_every == 0:
                     writer.solve()
@@ -2232,16 +2269,17 @@ def play_args(argv):
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
-    ap.add_argument("--write", type=float, default=0.0, help="outcome writes: each own-sensed pay (coin, star, progress record +, death -) is written in closed form into the policy's fast layer for the decisions of the 3 s before it, at this logit size (0: off)")
-    ap.add_argument("--write-progress", type=int, default=1, help="also write progress records (own progress-sense pay); 0: only the HUD (coins, stars) and deaths")
-    ap.add_argument("--write-shuffle", type=int, default=0, help="control: credit the same number of random decisions instead of the ones before each outcome")
-    ap.add_argument("--write-window", type=int, default=30, help="ticks before an outcome whose decisions it credits")
-    ap.add_argument("--write-keep", type=int, default=240, help="ticks of decisions kept for credit; a sensed death arrives about 6 s after the screen goes dark, so this must cover that lag plus the window")
-    ap.add_argument("--write-tau", type=float, default=10.0, help="credit decays with this many ticks before the outcome")
-    ap.add_argument("--write-prior", type=float, default=1.0, help="weight of the agent's own typical states, where the fast layer must stay near zero (times the key width)")
+    ap.add_argument("--write", type=float, default=0.0, help="closed-form actor-critic in the policy's fast layer, no gradient step: a least-squares TD critic of every own pay (HUD coins and stars, deaths, own progress records) grades every decision by its advantage, and the solved natural-gradient correction is scaled by this (0: off)")
+    ap.add_argument("--write-progress", type=int, default=1, help="the critic also counts own progress records and other own pays; 0: only HUD counters and deaths")
+    ap.add_argument("--write-shuffle", type=int, default=0, help="control: every body's decisions are credited with another body's pays and TD errors")
+    ap.add_argument("--write-keep", type=int, default=240, help="ticks a decision waits for late pays before it enters the statistics (a sensed death arrives about 6 s after the fade)")
     ap.add_argument("--write-every", type=int, default=100, help="ticks between closed-form solves")
     ap.add_argument("--write-warm", type=int, default=20000, help="decisions that set the key statistics before the first write")
-    ap.add_argument("--write-gap", type=int, default=10, help="ticks between two positive outcomes of one body")
+    ap.add_argument("--write-feats", type=int, default=2048, help="random ReLU features of the state beside it in the actor (capacity grows with them)")
+    ap.add_argument("--write-lam", type=float, default=0.9, help="credit window of a decision: GAE lambda per tick")
+    ap.add_argument("--write-lam-v", type=float, default=0.95, help="LSTD lambda of the critic")
+    ap.add_argument("--write-ridge", type=float, default=1.0, help="ridge of the actor solve per decision, in whitened units")
+    ap.add_argument("--write-cap", type=float, default=1.0, help="trust region: RMS logit change on recent decisions at most this")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")

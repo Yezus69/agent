@@ -38,6 +38,7 @@ EFF = 8
 LAM = 0.98
 NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "fast_")
 CF_K = (1, 2, 4, 8, 16)
+FASTCAP = 4.0
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -229,6 +230,10 @@ class Net(nn.Module):
         self.register_buffer("fast_w", torch.zeros(NA, d))
         self.register_buffer("fast_mu", torch.zeros(d))
         self.register_buffer("fast_sd", torch.ones(d))
+        self.register_buffer("fast_rf", torch.zeros(d, 0))
+        self.register_buffer("fast_rb", torch.zeros(0))
+        self.register_buffer("fast_rmu", torch.zeros(0))
+        self.register_buffer("fast_w2", torch.zeros(NA, 0))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
@@ -262,10 +267,14 @@ class Net(nn.Module):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
-        return self.pi[2](self.pi[1](x)).float() + ((h.float() - self.fast_mu) / self.fast_sd) @ self.fast_w.T
+        z = (h.float() - self.fast_mu) / self.fast_sd
+        return self.pi[2](self.pi[1](x)).float() + FASTCAP * torch.tanh((z @ self.fast_w.T + (torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu) @ self.fast_w2.T) / FASTCAP)
 
 
 def fit_state(net, sd):
+    for k, v in sd.items():
+        if k.startswith("fast_") and k in net._buffers and net._buffers[k].shape != v.shape:
+            net._buffers[k] = torch.zeros_like(v, device=net._buffers[k].device)
     own = net.state_dict()
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
