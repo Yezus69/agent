@@ -761,11 +761,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             an = ach[cperm]
             hn, hn2 = net.dyn(hn, an), net.dyn2(hn2, an)
             if k in CF_K:
-                e = F.normalize(net.gemb(x[bb, tgt]).float(), dim=-1).detach()
+                ze = F.normalize(net.gemb(x[bb, tgt]).float(), dim=-1).detach()
                 other = (an.view(ncf, N, -1) != ach.view(1, N, -1)).any(-1).T
                 for pa, pn in ((hh, hn), (h2, hn2)):
-                    sp = (F.normalize(net.cf(pa).float(), dim=-1) * e).sum(-1)
-                    sn = (F.normalize(net.cf(pn).float(), dim=-1).view(ncf, N, -1) * e[None]).sum(-1).T.masked_fill(~other, -1e4)
+                    sp = (F.normalize(net.cf(pa).float(), dim=-1) * ze).sum(-1)
+                    sn = (F.normalize(net.cf(pn).float(), dim=-1).view(ncf, N, -1) * ze[None]).sum(-1).T.masked_fill(~other, -1e4)
                     ce = F.cross_entropy(torch.cat([sp[:, None], sn], 1) / w.get("cf_tau", 0.05), torch.zeros(N, dtype=torch.long, device=dev), reduction="none")
                     l_cf = l_cf + ((ce + 1.0 - sp) * m).sum() / ms
                     n_cf += 1
