@@ -1,80 +1,65 @@
-# State (core, 2026-11-06 19:10): learner fixed, deep diagnosis done, no robust frozen gain yet (R442-R447); no long run under the owner's 50% bar
+# State (core, 2026-11-07 01:00): the live learner forgets its route and goes passive on its own play (R450, R453); a memory of past lives slows it (R454); frozen read O37 running
 
 ## Where the system stands (the truth, with sources)
 
 - **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Frozen weights, no LLM: 8 real-time stars in 946 body-h
-  (R407 2, R410, R412 2, R424, R426, R430; the audit recount adds R412's two). Training with Terra: 9 in 1,187 body-h. No rung passed.
+  (R407 2, R410, R412 2, R424, R426, R430). Training with Terra: 9 in 1,187 body-h. No rung passed.
 - **No second star** in 161.5 holder body-h; holders never above y 1,601 (summit 4,193).
+- **No online run has ever made frozen play better** (R432). Tonight's measurements say why (below).
 
-## The 11-06 morning audit (R432; runs/lab/audit-2026-11-06/audit_and_verify.json)
+## Why the agent gets worse, not better, over time (11-06 night, 0 Codex, R448-R454)
 
-- No run since the O11 night improved frozen play; P(pound | post top) 0.118 in all 18 frozen arms. Causes: the policy copied an
-  uninformative planner, the dreamer and goal head pushed still, the critic memorised, own pay (a place rater) is 83-96% of
-  reward. Reliable frozen metrics: post-top lives per body-h and 300-u lives per life (pounds vary 2.5-3.2x between reads).
+- **It forgets on its own play (R453).** With a replay holding only its own recent play - the state every long run reaches once its
+  1.8M-row FIFO replay turns over, about an hour - the learner lost the route within 10-20 min in both arms: course share of
+  body-ticks 15.7% -> 0%, castle reach ~20 -> 2-4 per body-h. Earlier 15-min traces (R439) looked stable only because they
+  resumed a 1.8M-row replay of older play.
+- **It goes passive (R450, R453).** Its policy update pushes away from every decision that did worse than expected - mostly those
+  before deaths (14-17 per body-h) - while progress pay is rare: control far-travel P(still) 0.13 -> 0.87, stick entropy
+  1.65 -> 0.38. Success-only updates (--awr-pos 1) + an entropy floor (--ent-floor 1.2) keep entropy (1.81) but P(still) still
+  rose to 0.40 (R453 VN): the planner, which reads the worse of its two imaginations, also prefers standing still.
+- **It is myopic.** gamma 0.997 = 33-s horizon: a death 5 s away weighs -0.86, the lost restart 90 s away -0.07, a star minutes
+  after a release ~0. ONE_GAMMA env var now sets it (default unchanged, untested).
+- **A memory of past best lives helps (R454 PP).** Half of each batch from O27-coach's kept-lives store (200k rows): course share
+  by quarter 25.7/44.8/46.9/46.9% (memory only; looks like 15 bodies parked) and 17.3/54.9/53.8/12.7% (memory + success-only
+  + entropy floor; active mid-run, lost the route late after 30 game-overs). **O37-read** (frozen, real time, seed 9181, start vs
+  anchor_fix on the 4090s, anchor on the PRO 5000) decides what they learned.
 
-## core-learn (branch core-learn -> core; design lab/proposals/2026-11-06-core-learning.md)
+## The imagination (R449, R451, R452)
 
-- **Credit:** lambda returns at train time (0.98, the r[t+1] convention), continuing through deaths. Advantages are GAE against
-  the play-time value stored per row (vp), with a MAD-robust AWR scale.
-- **Policy:** planner copy off (--kl 0); the drift's cause, the imagination-consistency term, deleted (R437-R439); dreamer
-  deleted; goal imitation weighted by reach advantage; event head on Terra-checked steps only.
-- **Precise acts:** an efference copy of the last 8 presses feeds the policy (zero-initialised) in play and in imagination.
-- **One behaviour:** Terra teaches only through labels (ratings, checked steps, advice). Its runtime steering is deleted; training
-  plays as frozen play does. Travel uses no forced still candidates.
-- **Second star:** own pay, the lost rule, frontier tries and check anchors use lives of bodies holding as many stars.
-- **Fixes:** lost clock per life; full death price on resume; frozen reads refuse training memory; lab.py stop waits for the
-  save (D057). Tests: 368 pass.
+- Root read: the agent never compares two press sequences from one moment, and its imagination ignored presses (one chunk ahead
+  0.0885 error vs 0.0921 for 'nothing changes'; real presses best of 15 alternatives 32.5% on held-out stake states).
+- **--cf (counterfactual contrast):** from one moment, the future imagined under the executed presses must match the real next
+  frame's own embedding better than futures under other presses (--cf-hard: same stick, other A/B/Z). R449 PP: 36.6/34.1/41.5% vs
+  29.3/32.5/36.6% at 0.3/0.9/1.5 s (modest). No frozen gameplay gain from swapping only the imagination (R451 BR: PRO 5000 late
+  pads; the plain refit even hurt). **--opt** (read the better imagination): no detectable gain (R452 VN).
+- **--re (practice in imagination, the learner re-runs the planner's search on replay moments):** collapsed the policy to still in
+  6 min (R450) - distilling a pessimistic planner self-reinforces. Off until redesigned (mean of twins, broad proposals, anchor).
+- **Frozen-read noise:** same weights, same seed: 1.25 vs 1.67 post-top lives per body-h (R451 vs R452). A ~26 body-h read cannot
+  resolve under ~30% on that metric; keep frozen reads on the 4090s (PRO 5000: 6-7% late pads).
 
-## Today's checks (0 Codex)
+## Still true from the 11-06 deep diagnosis (runs/lab/deep-2026-11-06/findings.json)
 
-- Drift to standing still: caused by the policy's imagination-consistency term (R438), deleted; live check R439 SP
-  (far-travel P(still) 0.225 -> 0.132). R435's planner-copy reading was wrong (R437). O25-learn/O25-frozen stopped by the
-  owner (R440, R441 NR). The owner, 11-06 13:44: no long run until the odds of several different stars pass 50%.
+- Post funnel: near the post 7,452 lives -> on top 342 -> pound 105 -> release 11 -> star 5. Near the post the agent hops in
+  place with the stick neutral (practice runs Terra's 'A then Z, stick still' beside the post); on top 62% of decisions press
+  nothing; the Chomp knocks Mario off the top within 0.2-0.4 s (contact sheets 11-06 night).
+- No sense values the pound: own pay is the same for pounding the post and standing on it; event and reward heads memorised the
+  few trained pounds. Holders replay the first star; Whomp's Fortress visits fall off the spawn lawn within 80 s.
 
-## The deep diagnosis (11-06 afternoon; runs/lab/deep-2026-11-06/findings.json, five measured reads)
+## Next, in order (each a card; 0 Codex)
 
-- **One rule fits the whole record:** skills improved only where the outcome was frequent and self-sensed at the act's time
-  scale (castle entries R174, review-paid navigation R237); every precise act failed by an unsensed, too-rare or
-  uncontrasted outcome.
-- **Post funnel (635 frozen body-h):** near the post 7,452 lives -> on top 342 (4.6%) -> pound 105 -> release 11 -> star 5.
-  Near the post the agent hops in place with the stick neutral (84-93%): practice runs Terra's 'A then Z, stick still' beside
-  the post, where it can never count (97% of near-post pounds). Aimed jumps reach the top 8x more often (15.4% vs 1.8%). On
-  the top 62% of decisions press nothing; A+Z or A-then-Z succeed 58-68% but are chosen 11%.
-- **No outcome for the pound:** own pay is the same for pounding the post and landing on it; the event head is a red-coin
-  detector (a red coin sits on the post top); the peak rule pays the 3rd pound least; checks were screened by progress rise
-  (--screen 0.8) and a pound raises it +0.18, so only 6/26 held-out pounds were ever checked.
-- **The policy's state has the cues** (ridge on held-out bodies: airborne 0.971, on top 0.981, height R2 0.936); the world
-  model cannot imagine the act (jump-then-pound = standing within 1 s; 212 on-top rows in 1.8M); event and reward senses
-  memorised the trained pounds (0.62 seen vs 0.21 held out).
-- **Second star:** holders replay the first star (62-63% of their frontier and tries at the stake; 87% of their deaths Chomp
-  bites); 0 steps of any other star in 191 holder body-h; the only new course reached is Whomp's Fortress (54/59 visits fall off
-  the spawn lawn within 80 s), its boss needs the agent's most frequent move (ground pound).
+1. O37-read verdict. If anchor_fix is not worse than start: make the memory permanent and lineage-wide (a reservoir over all
+   stored replays, not one run's kept lives), keep success-only updates + entropy floor, then a learning-curve run with frozen
+   reads every 30-60 min - the first test of "better with its own experience".
+2. Myopia: ONE_GAMMA 0.999 on the same design (passivity and credit to stars).
+3. An act sense: presses whose imagined effect lasts after the body settles (the post sinking) - needs a press-faithful
+   imagination first (R449 is a start; the 11-06 night check of lasting effects on the stake was flat).
+- **Odds (calibrated):** several different stars from a long run started now: under 5%. The precondition - a learner that does
+  not destroy what it knows on its own play - is what tonight's cards address; nothing yet values the pound or reaches a 2nd star.
 
-## Built from it (2efae246)
+## Code and tools
 
-- **Act values kept in weights:** a Q head over practice moves trained on each attempt's real return (only the tried move
-  learns); practice picks moves by it mixed with the advice prior, the same in training and frozen play. Per-run PUCT deleted.
-- Not yet: unscreened checks for attempts at decisive states (flag --screen 0), exposure at the decisive state (the post top
-  is visited about once per body-h), holder grading toward new ground, offline consolidation of all stored attempts.
-- **Offline consolidation (R442, R443 VN):** stored play holds about 35 on-top decisions per 50 body-h, so offline act values
-  change nothing; the critic values the post area -0.5 (far +0.11).
-- **Coached run (R444 VN, stopped at 30 min for spend, meter 76 -> 77):** Terra asked only where the agent cannot sense the
-  outcome (--ask-gate) found nothing to teach: the agent stood on the post top 21.5 s in 28 body-h (0.75-1.13 s per body-h in
-  every run today) and Terra verified no pound. Terra's own frame ratings rate the top only +1-3 over beside.
-- **Frontier grain (R445 SP, then R446 VN):** 1-s places at the frontier's top raised time on the post top fivefold on one
-  seed but not on the replicate (0.96 vs 0.96 s per body-h). Exposure is about 1 s per body-h whatever the grain, while
-  post-top lives are 1.4-2.2 per body-h: the conversion on the top is the lever. The move picker is not it (R447 VN, 0.14 vs
-  0.14 pound lives per post-top life). Nothing tried today robustly improved frozen play.
-- **Odds (calibrated):** several different stars from a long run today under 5%. A reliable first star needs the act loop to
-  learn the top act and aimed jumps; a second star needs the same loop in new ground. See the next step in chat.
-
-## Earlier and learned state
-
-- Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt. Tools: frozen_read, post_read, top_read, still_read,
-  probe_top (fixed held-out post-top probe), dream (offline act values), one_surgery.
-
-## The owner's direction (11-05, 11-06)
-
-The agent must learn to play and beat any game from its own experience, getting better over time; learning is the heart. Terra
-teaches during training; the trained network plays alone (H7); dependence must fall. One complete system learning together; only
-DINOv3 frozen; simple beats complex; no brittle per-scene logic; after one star, the same system gets another.
+- Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt. Flags added 11-06 night: --cf, --cf-hard, --re, --opt,
+  --awr-pos, --ent-floor, --train-only; ONE_GAMMA. scripts/imag_read.py reads imagination faithfulness on the deep-diagnosis
+  collections (valid only for nets whose trunk equals the start network's). Tests (156) run inside cards (the guard blocks pytest).
+- The owner's direction (11-05, 11-06): learn to play any game from own experience, better over time; Terra teaches in training
+  only (H7) and calls must fall; one system learning together; simple beats complex; after one star the same system gets another.
