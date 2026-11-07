@@ -268,7 +268,7 @@ class Writer:
     def __init__(self, net, n, dev, a):
         d = net.d
         self.net, self.n, self.dev, self.a, self.d = net, n, dev, a, d
-        self.hist = collections.deque(maxlen=a.write_window + 40)
+        self.hist = collections.deque(maxlen=a.write_keep)
         self.A = torch.zeros(d, d, device=dev, dtype=torch.float64)
         self.B = torch.zeros(NA, d, device=dev, dtype=torch.float64)
         self.s1, self.s2, self.nb, self.C = torch.zeros(d, device=dev, dtype=torch.float64), torch.zeros(d, d, device=dev, dtype=torch.float64), 0, None
@@ -2023,7 +2023,7 @@ def play(a):
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
             if writer is not None:
-                writer.see(row, h, hp, lg, ~held)
+                writer.see(row, h, hp, lg, ~held & lit_now)
                 writer.flush()
                 if t % a.write_every == 0:
                     writer.solve()
@@ -2229,6 +2229,7 @@ def play_args(argv):
     ap.add_argument("--write", type=float, default=0.0, help="outcome writes: each own-sensed pay (coin, star, progress record +, death -) is written in closed form into the policy's fast layer for the decisions of the 3 s before it, at this logit size (0: off)")
     ap.add_argument("--write-shuffle", type=int, default=0, help="control: credit the same number of random decisions instead of the ones before each outcome")
     ap.add_argument("--write-window", type=int, default=30, help="ticks before an outcome whose decisions it credits")
+    ap.add_argument("--write-keep", type=int, default=240, help="ticks of decisions kept for credit; a sensed death arrives about 6 s after the screen goes dark, so this must cover that lag plus the window")
     ap.add_argument("--write-tau", type=float, default=10.0, help="credit decays with this many ticks before the outcome")
     ap.add_argument("--write-prior", type=float, default=1.0, help="weight of the agent's own typical states, where the fast layer must stay near zero (times the key width)")
     ap.add_argument("--write-every", type=int, default=100, help="ticks between closed-form solves")

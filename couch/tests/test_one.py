@@ -2661,7 +2661,7 @@ def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_loc
     from scripts.one import Writer
     net = small()
     d, n = net.d, 4
-    a = types.SimpleNamespace(write=4.0, write_shuffle=0, write_window=30, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
+    a = types.SimpleNamespace(write=4.0, write_shuffle=0, write_window=30, write_keep=240, write_tau=10.0, write_prior=1.0, write_warm=400, write_gap=10, seed=0)
     g = torch.Generator().manual_seed(3)
     mix = torch.randn(d, d, generator=g) / d ** 0.5
     pad = np.zeros((n, 8), np.uint8)
@@ -2690,8 +2690,11 @@ def test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_loc
     assert gain_after.abs().max() < 0.25 * gain_hit[5], (gain_after.abs().max(), gain_hit[5])
     spill = (net.act(typical, None) - t0).abs()[:, 5].mean()
     assert spill < 0.2 * gain_hit[5], (spill, gain_hit[5])
+    for r in range(205, 300):
+        h = torch.randn(n, d, generator=g) @ mix
+        w.see(r, h, pad, net.act(h, None), np.ones(n, bool))
     w.outcome(203, 0, -1.0, death=True)
     w.outcome(203, 0, -1.0, death=True)
     w.flush()
     w.solve()
-    assert (net.act(k_hit, None)[0] - before[0])[5] < 0, "two deaths after the same decision must outweigh one reward"
+    assert (net.act(k_hit, None)[0] - before[0])[5] < 0, "two deaths sensed ~10 s late must still reach the decision and outweigh one reward"
