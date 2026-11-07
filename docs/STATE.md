@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 10:40): the closed-form actor-critic learns its objective in an hour (R466 VN: deaths -33 percent, falling over the hour) but own HUD pays and deaths make it cautious (coins -29 percent, fewer pounds, away from the Chomp)
+# State (core, 2026-11-07 12:00): the closed-form actor-critic learns caution from the -1 per death (R466 VN, R467 BR): it leaves the Chomp even when an oracle pays the pound; without that fixed cost the critic rates the post area above the course
 
 ## Where the system stands (the truth, with sources)
 
@@ -50,15 +50,17 @@
   optimises; the objective (death -1, coin +0.1) buys safety, as the offline critic predicted.
 - Cleanup D058: 186 replay files deleted (2,367 GB), runs/lab/CLEANUP_2026-11-07_replays.txt; 2.3 TB free.
 
+- **R467 BR (O49-oracle, quarantined):** with a telemetry oracle paying 3.0 per pound landing, the learner got 9 oracle pays (card
+  needed 10; control 15) and pounded 4 vs 8 in minutes 30-60; deaths -44 percent, half the time near the post. Fear from the
+  fixed -1 per death beats a true +3 per pound. Offline, the HUD-only critic (a death only ends the life) rates the post top 0.028,
+  beside 0.022, 1,000-3,000 u away 0.018: the death zone comes from D032's -1, not from the game.
+
 ## Next, in order
 
-1. B0 with this learner (zero Codex, 60 min): the quarantined oracle pays each pound landing on the post (D004, --oracle-pound 3,
-   --ev-pay 0 so no event head fires; R457's confound gone) against the same learner shuffled. Pounds rise -> the learner can
-   learn the decisive act and the outcome sense is the blocker; flat -> the learner.
-2. If the learner passes: an outcome the agent senses for the pound - Terra checks of tries on the top written into the critic's
-   pays during training (the owner's pending pick), with the event head trained on checked successes and failures so calls fall.
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent (exploration and the pound's outcome
-  are unsolved; both linear novelty measures were weak). B0 raising pounds in 60 min: about 40 percent.
+1. Owner's call on D032 (a death costs -1 even before any progress): B0 again with --death-cost 0 (a death costs only the life,
+   its coins and the walk back), oracle on, same seed. Pounds rise -> the learner learns the act once fear is not hand-set.
+2. Then an outcome the agent senses for the pound (teacher-checked tries written into the critic during training).
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. B0 with death cost 0: about 45.
 
 ## Still true
 
