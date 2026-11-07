@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: 339cbdd1c1be
-hypothesis: The live learner destroys the agent's route within 10-20 minutes because its replay holds only recent self-generated play (R453: course share of body-ticks 15.7 -> 0 percent, castle reach about 20 -> 2-4 per body-h); training half of every batch on a memory of the lineage's past best lives (O27-coach's kept-lives store, 200k rows, 6,529 lives) keeps the route while the learner trains on its own new play
+hypothesis: The live learner destroys the agent's route within 10-20 minutes because its replay holds only recent self-generated play (R453, course share of body-ticks 15.7 -> 0 percent, castle reach about 20 -> 2-4 per body-h); training half of every batch on a memory of the lineage's past best lives (O27-coach's kept-lives store, 200k rows, 6,529 lives) keeps the route while the learner trains on its own new play
 falsifier: in both arms the share of body-ticks inside the course in the last quarter is below 5 percent or below half of the first quarter's share (the route is still lost); an instrument failure (a crash, a non-finite loss, under 1 update per second)
 primary: share of body-ticks in the course and in the castle by quarter, castle and course reach per body-h in the last 20 minutes, against R453's unanchored arms at the same seed; beside them policy P(still) and stick entropy on still_read's probe, executed still share, deaths and post-top episodes (diagnostics)
 max_hours: 1.1
