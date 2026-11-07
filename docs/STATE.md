@@ -5,7 +5,6 @@
 - **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Frozen weights, no LLM: 8 real-time stars in 946 body-h
   (R407 2, R410, R412 2, R424, R426, R430; the audit recount adds R412's two). Training with Terra: 9 in 1,187 body-h. No rung passed.
 - **No second star** in 161.5 holder body-h; holders never above y 1,601 (summit 4,193).
-- **H7 (D054):** skill is read from frozen weights from power-on, no LLM; LLM calls per body-hour must fall in training.
 
 ## The 11-06 morning audit (R432; runs/lab/audit-2026-11-06/audit_and_verify.json)
 
