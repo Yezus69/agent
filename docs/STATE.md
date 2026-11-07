@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 08:40): first gameplay gain from the agent's own outcomes, no gradient step, no LLM (R463 PP: HUD outcomes + deaths written into a fast policy layer, coins +17%, post pounds 17 vs 7, a star; one seed); sealed frozen read O46 and replication O47 read about 10:10-10:25
+# State (core, 2026-11-07 10:40): the closed-form actor-critic learns its objective in an hour (R466 VN: deaths -33 percent, falling over the hour) but own HUD pays and deaths make it cautious (coins -29 percent, fewer pounds, away from the Chomp)
 
 ## Where the system stands (the truth, with sources)
 
@@ -27,35 +27,38 @@
 - Writes whose outcome does not depend on the action cancel: the target (executed action - policy) has zero mean when the outcome
   is independent of the choice, so noisy general outcomes (progress, novelty) cannot bias it, only add noise.
 
-## Outcome writes (built 11-07, commits 5eaecbd1, 862f0150)
+## The learner since 11-07 09:30 (commit 6956fcda): closed-form actor-critic in the fast layer
 
-- Net: buffers fast_w (32 x 768), fast_mu, fast_sd; act() adds ((h - mu) / sd) @ fast_w.T. Zero at start: identical play.
-- Driver --write B: every pay through ring.reward with a sign (coin, star, progress record +; death -; not lost restarts) credits
-  the lit decisions of the 30 ticks before it (decay 10 ticks) with target B * sign * (executed pad - policy probs); A += x x', B +=
-  y x'; every 100 ticks fast_w = B (A + prior * d * C + eps)^-1, C = covariance of the first 20,000 decisions' states. Keeps 240
-  ticks of decisions (a sensed death arrives ~6 s after the fade; R461). --write-shuffle 1 credits random decisions (control).
-- Test: couch/tests/test_one.py::test_outcome_writes_credit_only_the_decisions_before_an_outcome_and_stay_local fails if a
-  decision after the outcome is credited or if a 10-s-late death cannot reach its decision.
-- **O44-write R462 VN:** 60 lock-step min, coins 22.9 vs 21.5 per body-h (shuffled), deaths 17.7 vs 16.1, flat curve. 98% of
-  outcomes were progress records ("keep moving"): the policy moved little and the same everywhere (KL 0.05, P(still) -0.1).
-  Defects found in the reading, both fixed with failing-first tests (commit 0aa59a04): the target compared the move with the
-  policy, not with the planner/practice distribution it was drawn from (writes copied the planner's habits); the control credited
-  held ticks. --write-progress 0 writes only HUD outcomes (coins, stars) and deaths.
-- **O45-hud R463 PP:** fixed writer, HUD outcomes (coin, star +) and deaths (-) only, 60 lock-step min, seed 9191: coins 26.1 vs
-  22.4 per body-h in minutes 30-60 for shuffled writes (+17%, bootstrap over minutes CI +0.5..+36.5), post pound landings 17 (10
-  bodies) vs 7 (6), body-clustered p 0.047, 91 vs 64.5 s on the post top, one star (body 5) vs none. Partial: one seed, deaths
-  unchanged, and the policy moved the same way everywhere (press A more, +0.10..+0.19; KL 0.11-0.15), not place by place.
-- **Running (08:35):** O46-read - O45's written net vs the start network, frozen, real time, seed 9301, 90 min (4090s).
-  O47-hud2 - O45 repeated on seed 9301 for 105 min, both arms lock-step on the PRO 5000. O47 stops if O46 shows late pads > 5%.
+- Replaces the 3-s outcome writer. No gradient step, no LLM; the start network stays frozen, only buffers fast_w / fast_w2 change.
+  Critic: LSTD(lambda 0.95) of every own pay on the whitened state + bias (prior 10 rows per weight). Every decision is graded by
+  its GAE advantage (lambda 0.9); the actor statistics are linear in the critic weights (B = Bc + T w), so each solve re-grades
+  the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
+  per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
+  body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
+- Offline on O39's control replay (22 bodies fit, 10 held out; scratchpad off/*.py, session 79f8067c): state encodes airborne
+  (AUC 0.98) and an A press in the last 0.3 s (0.86); the critic predicts held-out 33-s returns at r 0.80 (0.78 HUD + deaths
+  only) and death in 10 s at AUC 0.98; the solved actor predicts held-out advantage at r 0.068-0.070 vs 0.00 shuffled; the old
+  writer on the same data -0.001 (it credited 4,718 of 173,993 decisions). Random features 0 -> 2,048 -> 6,144: 0.061 -> 0.069 ->
+  0.071 (data-limited: train 0.15-0.3). A prior proportional to the data covariance never regularizes the direction.
+- Two negative findings: (1) leverage novelty x'S^-1x in the state finds new places at AUC only 0.64, per-button uncertainty on
+  the post top is only ~20 percent above elsewhere - neither is a usable drive; (2) the critic from own pays values the post area
+  at -0.41..-0.49 against -0.05 elsewhere in the course: learning from HUD and deaths alone steers away from the Chomp. The post
+  top gets 111 decisions in 25 body-h (A pressed 48 percent, Z 23): exposure and an outcome sense for the pound limit it.
+- **R466 VN (O48-solve):** minutes 30-60 solve vs shuffled: deaths 12.9 vs 19.2 per body-h (-33 percent, CI -43..-21; solve falls
+  15.1 -> 12.9 -> 12.4 -> 13.4 while the control rises 16.8 -> 20.2), coins 18.2 vs 25.6 (-29 percent, CI -41..-15, the primary),
+  pounds 17 vs 22, time within 1,000 u of the post 9.9 vs 17.1 percent, still share 0.47 vs 0.38, stars 0 vs 1. The rule
+  optimises; the objective (death -1, coin +0.1) buys safety, as the offline critic predicted.
+- Cleanup D058: 186 replay files deleted (2,367 GB), runs/lab/CLEANUP_2026-11-07_replays.txt; 2.3 TB free.
 
 ## Next, in order
 
-1. Read O46 (frozen: does it stay in the weights) and O47 (does it replicate and keep rising).
-2. The pound needs an outcome the agent does not sense itself. Owner's pick pending: Terra checks the tries on the post top and
-   each verified pound (+) and checked failure (-) is written once (contrast teaches when; Codex ~1-2% of the meter per hour;
-   needs check targeting), or the quarantined oracle (D004) as a zero-cost B0 test of this learner first.
-3. Then long runs where writes accumulate, with novelty (new frontier states) as a positive outcome for directed exploration.
-- **Odds (calibrated):** several different stars from a long run started now: under 5%. O45 shows a coin curve: about 25%.
+1. B0 with this learner (zero Codex, 60 min): the quarantined oracle pays each pound landing on the post (D004, --oracle-pound 3,
+   --ev-pay 0 so no event head fires; R457's confound gone) against the same learner shuffled. Pounds rise -> the learner can
+   learn the decisive act and the outcome sense is the blocker; flat -> the learner.
+2. If the learner passes: an outcome the agent senses for the pound - Terra checks of tries on the top written into the critic's
+   pays during training (the owner's pending pick), with the event head trained on checked successes and failures so calls fall.
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent (exploration and the pound's outcome
+  are unsolved; both linear novelty measures were weak). B0 raising pounds in 60 min: about 40 percent.
 
 ## Still true
 
