@@ -550,7 +550,7 @@ class StarSense:
     def __call__(self, patches, t, lit):
         x = torch.nn.functional.normalize(patches.float(), dim=-1)
         s = (x @ self.key.T).max(-1).values
-        s = torch.where(self.habituated(x) > s, s - 1.0, s)
+        dull = self.habituated(x) > s
         for i in np.flatnonzero(self.chasing & (t - self.last > self.hold)):
             self.chasing[i] = False
             self.bank = torch.cat([self.bank, self.f[i:i + 1]])[-2048:]
@@ -561,7 +561,7 @@ class StarSense:
             self.ema = m if self.ema is None else 0.998 * self.ema + 0.002 * m
         if self.ema is None:
             return np.zeros(self.n, bool)
-        v, j = (s - self.ema).max(-1)
+        v, j = (s - self.ema).masked_fill(dull, -1.0).max(-1)
         v, j = v.cpu().numpy(), j.cpu().numpy()
         self.v = v
         self.seen.extend(v[np.asarray(lit, bool)].tolist())

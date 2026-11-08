@@ -2926,6 +2926,7 @@ def test_a_star_shaped_thing_that_never_pays_stops_pulling_while_a_new_star_stil
             p[1, 58] = star
         f = sense(p, t, lit)
         fires += [(t, int(i)) for i in np.flatnonzero(f)]
+    assert float(sense.ema.abs().max()) < 0.2
     emb = [t for t, i in fires if i == 0 and 2100 <= t < 5000 and t % 400 < 20]
     assert any(t < 2900 for t in emb) and not any(t >= 4400 for t in emb)
     assert any(t >= 5900 and i == 1 for t, i in fires)
