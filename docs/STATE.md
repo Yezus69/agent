@@ -25,14 +25,10 @@
   the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
   per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
   body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
-- **R466 VN / R467 BR (11-07):** with D032's -1 per death the learner learns caution (deaths -33 percent, coins -29) and avoids
-  the Chomp even when an oracle pays the pound.
-
+- **R466/R467 (11-07):** with -1 per death the learner learns caution and avoids the Chomp even when an oracle pays the pound.
 - **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
   the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
-- **R469 VN (O51-hud0, own HUD pays only, death cost 0):** coins 23.2 vs 23.9 (-3 percent, CI -21..+19), pounds 2 vs 9; the fast
-  layer moved no more than its control (logit change 0.057 vs 0.051): coins at 0.1 each are too weak a pay, R466's change came
-  from the -1 per death.
+- **R469 VN (O51):** own HUD pays at --write 50: the fast layer moved no more than its control; R470-R472 needed --write 1000.
 - Offline on O39 control keys (scratchpad off/poundsense.py, 9 post landings, small): after a pound on the post vs one on open
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
@@ -61,9 +57,13 @@
   the sighting, 2 s; decisions go to the writer, so star pay credits them. --star-reflex 1.
 - R479 PP (O60): 5/5 finished releases -> star, release to touch 57-349 s (median 117); 5 stars in 124 body-h; most sightings
   were door/bridge star emblems (v3 fixes). Pounds are still outside the 33-s credit (first sighting 13-67 s after release).
-1. O61-learn (11:32-12:30): learner + reflex vs learner, seed 9107; reflex alone frozen on the PRO 5000.
-2. O62-read: frozen reads of both learners with the reflex OFF (the claim) and ON, seed 9811. Then a real-time read (H5).
-- Odds: O61 reflex learner more stars than plain 45 percent; reflex-off frozen copy more stars 15 percent.
+- R480 PP (O61, seed 9107): learner + reflex 3 stars, plain learner 0, reflex alone 2; 10 of 10 finished releases with the
+  reflex became stars, median 68.5 s to the touch (vs 18 of 41 without, P 0.001). Extra pounds (46 vs 23) came from the reflex
+  itself, from minute 0, not from star credit. v3 had a mean bug (fixed 61636f7b).
+1. O62-read (12:28-13:27): frozen reads of O61's learners, reflex OFF (claim) and ON, seed 9811.
+2. O63-rt: real time (H5), O61 reflex weights, reflex on vs off, 24 bodies x 2, 100 min.
+3. Then merged reflex learners for hours: a star 1 min after the release is worth ~8 at the release (50 x 0.997^600), so star
+  credit can now reach the pounds; read pounds and stars in frozen copies with the reflex off.
 
 ## Still true
 
