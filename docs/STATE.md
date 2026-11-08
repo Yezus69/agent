@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 23:30): with NO teacher, judge or LLM the closed-form actor-critic, accumulating its own HUD coin and star pays across hours, pounds the Chain Chomp's post at about 2x the start network and took the Chomp's star in hour 2 (R471 PP); the copy frozen after hour 1 did not keep it; O54 tests the copy frozen after hour 2
+# State (core, 2026-11-08 00:30): with NO teacher, judge or LLM the closed-form actor-critic accumulating its own HUD pays across hours raises its coin rate with experience (-1, +13, +29 percent vs the start network; frozen 2-h copy +31, R472, post hoc); the pound gain of hour 2 (R471) did not hold; O55 is the pre-registered frozen coin read
 
 ## Where the system stands (the truth, with sources)
 
@@ -51,18 +51,18 @@
   25.2 vs frozen 24.4 (+3 percent, CI -13..+22), shuffled 18.1 (random writes of that size hurt play); deaths -25 percent vs
   frozen but the shuffled arm's fell too; unpaid pounds on the post 20 vs 10 vs 10 (P ratio <= 1 ~0.06), lives with 2+ pounds 8/4/2.
 
-- **R471 PP (O53-hour2, statistics continued from O52, seed 9292):** pounds per body-h solve 0.668 vs start 0.308 (CI 1.14-4.36x,
-  P <= 1.3x 0.06), shuffled 0.212, hour-1 frozen copy 0.361 (1.15x, CI 0.43-2.76: not kept frozen); lives with 3 pounds 4 vs
-  0/0/0; one star: body 17 pounded 3 times in 3 s, the Chomp broke free, the same life took the gate star 8.6 min later (sheets
-  checked). Coins +13 percent vs start (CI -6..+37). The pound rate rises within each learning hour (0.45 -> 0.69, 0.48 -> 0.86).
+- **R471 PP (O53-hour2, statistics continued, seed 9292):** pounds 0.67 vs start 0.31 per body-h (CI 1.14-4.36x), 4 lives
+  with 3 pounds vs 0, the Chomp's gate star (body 17, sheets checked); the 1-h frozen copy kept nothing (1.15x).
+- **R472 VN (O54-hour3, seed 9393):** primary missed - the 2-h frozen copy pounds 0.49 vs start 0.41 per body-h (1.2x), third
+  hour 0.35. Coins over the hour: 2-h frozen copy 28.2 vs start 21.6 (+31, CI +15..+50), third hour 27.9 (+29); start network
+  at its lowest of three seeds (24.3, 23.2, 21.6). Every star so far is the Chomp's gate star (frozen copy, shuffled; sheets).
 
 ## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
 
-1. O54-hour3 (running 23:24-00:25, seed 9393): primary = copy frozen after 2 hours vs start network, pounds per body-h; beside
-   it the third continuing hour. Read with scratchpad pounds.py, curve.py, boot53.py (session 79f8067c).
-2. If the 2-hour frozen copy pounds more: keep accumulating hour by hour, a frozen point each hour (the learning curve), and
-   read stars per body-h from the frozen points. If not: find what the continuing arm has that the frozen copy lacks.
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. O54 frozen 2-h > 1.3x: 30.
+1. O55-coins-read (running 00:27-01:28, seed 9494): primary = coins per body-h, copy frozen after 3 h vs start network, each alone
+   on a 4090, falsifier <= +10 percent; beside it the 4th continuing hour and the shuffled copy. Read: scratchpad coins3.py.
+2. If it holds: the first frozen gameplay gain from own pays alone - keep accumulating, a frozen point per hour (B1-style curve).
+- **Odds (calibrated):** O55 coins > +10 percent: 50. Several different stars from a long run: under 5 percent.
 
 ## Still true
 
