@@ -2906,3 +2906,26 @@ def test_the_star_reflex_ignores_what_is_always_on_screen_fires_on_a_new_star_an
             p[0, (t // 10) % 300] = key[0]
         shown.append(flash(p, t, lit).copy())
     assert not np.array(shown)[2550:, 0].any()
+
+
+def test_a_star_shaped_thing_that_never_pays_stops_pulling_while_a_new_star_still_does():
+    one = drv()
+    torch.manual_seed(1)
+    nz = lambda *s: torch.nn.functional.normalize(torch.randn(*s), dim=-1)
+    key = nz(1, 768)
+    emblem = torch.nn.functional.normalize(key[0] + 0.6 * nz(768), dim=-1)
+    star = torch.nn.functional.normalize(key[0] + 0.6 * nz(768), dim=-1)
+    n, lit = 8, np.ones(8, bool)
+    sense = one.StarSense(key, n, torch.device("cpu"), q=0.99, hold=5)
+    fires = []
+    for t in range(6000):
+        p = nz(n, 300, 768)
+        if 2100 <= t < 5000 and t % 400 < 20:
+            p[0, 40 + (t // 400) % 50] = emblem
+        if t >= 5900:
+            p[1, 58] = star
+        f = sense(p, t, lit)
+        fires += [(t, int(i)) for i in np.flatnonzero(f)]
+    emb = [t for t, i in fires if i == 0 and 2100 <= t < 5000 and t % 400 < 20]
+    assert any(t < 2900 for t in emb) and not any(t >= 4400 for t in emb)
+    assert any(t >= 5900 and i == 1 for t, i in fires)

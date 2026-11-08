@@ -534,10 +534,27 @@ class StarSense:
         self.last, self.rc = np.full(n, -10 ** 9), np.zeros((n, 2))
         self.need, self.near = need, near
         self.hits, self.where = np.zeros((win, n), bool), np.zeros((win, n, 2))
+        self.bank, self.bank_tb = torch.zeros(0, self.key.shape[1], device=dev), np.zeros((0, 2), np.int64)
+        self.f, self.chasing = torch.zeros(n, self.key.shape[1], device=dev), np.zeros(n, bool)
+
+    def habituated(self, x):
+        if len(self.bank) < 5:
+            return torch.zeros(x.shape[:-1], device=x.device)
+        return torch.cat([(x[i:i + 4] @ self.bank.T).topk(5, -1).values.mean(-1) for i in range(0, len(x), 4)])
+
+    def rewarded(self, i, since):
+        keep = ~((self.bank_tb[:, 1] == i) & (self.bank_tb[:, 0] >= since))
+        self.bank, self.bank_tb = self.bank[torch.as_tensor(keep, device=self.bank.device)], self.bank_tb[keep]
 
     @torch.no_grad()
     def __call__(self, patches, t, lit):
-        s = (torch.nn.functional.normalize(patches.float(), dim=-1) @ self.key.T).max(-1).values
+        x = torch.nn.functional.normalize(patches.float(), dim=-1)
+        s = (x @ self.key.T).max(-1).values
+        s = torch.where(self.habituated(x) > s, s - 1.0, s)
+        for i in np.flatnonzero(self.chasing & (t - self.last > self.hold)):
+            self.chasing[i] = False
+            self.bank = torch.cat([self.bank, self.f[i:i + 1]])[-2048:]
+            self.bank_tb = np.concatenate([self.bank_tb, [[t, i]]])[-2048:]
         on = torch.as_tensor(np.asarray(lit, bool), device=s.device)
         if on.any():
             m = s[on].mean(0)
@@ -558,6 +575,10 @@ class StarSense:
         fire = hit & (same.sum(0) >= self.need)
         self.last[fire] = t
         self.rc[fire] = rc[fire]
+        if fire.any():
+            idx = torch.as_tensor(np.flatnonzero(fire), device=x.device)
+            self.f[idx] = x[idx, torch.as_tensor(j[fire], device=x.device)]
+            self.chasing[fire] = True
         return fire
 
     def active(self, t):
@@ -1874,6 +1895,8 @@ def play(a):
                             ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
                         if thinker is not None:
                             thinker.took(int(i))
+                        if star is not None:
+                            star.rewarded(int(i), int(tick) - 600)
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         if learn and vault is not None:
