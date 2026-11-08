@@ -62,8 +62,11 @@
 - Owner 11-08 16:20: SM64 stays the game; the same code must take every star and beat it (and carry to Bloodborne), so a
   hand-written behaviour is not the mechanism. Since 3f382a7a the sense's view (3x4 cells + seen) is an INPUT of the learned
   layer and its critic (--star-sense); star pays teach the pushes; the reflex is a training scaffold; claims read reflex OFF.
-1. O65-sense (16:32-17:30): 3 learners from O64's statistics (padded exactly), reflex scaffold, sense input; merge.
-2. O66-read: reflex OFF, O65 copy vs O64 copy, seed 9921, 80 min: release-to-touch and stars per release.
+- R484 VN (O65-sense): sense as input + reflex scaffold: 1 star in 145 body-h; the learned map pushes down-right in every
+  cell (no direction toward the star): ~1 star per learner-hour cannot teach a skill. R485 NR (O66 stopped, premise failed).
+- Lesson: rare pays only choose; skills must come from dense own experience. Candidates: a sense of persistent world changes
+  the agent causes (post sinks, Chomp leaves, gate breaks; R477: release visible in own tokens AUC 0.99) to pay and credit the
+  steps toward a star; hindsight 'reach what I see' learned from all own motion (prior: learned stick servo 58-60 percent).
 
 ## Still true
 
