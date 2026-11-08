@@ -58,10 +58,8 @@
 - R482 PP (O64): three reflex learners 3 stars in 154 body-h, 2 of 5 releases (3 cut by restarts, two 'lives unreadable'),
   merged 20.8 M rows (runs/lab/O64-three/20261108-132400/merged). DAY TALLY: reflex on 13 stars / 435 body-h, 12 of 15
   finished releases, median 86 s to the touch; reflex off 2 stars / 160 body-h, 2 of 5 (11-13 min). Script: scratchpad tally.py.
-- R483 UP (O63-rt, real time): no release in 39.5 body-h per arm; timing clean (0.42 percent late). Sizing: ~7 h at 24 bodies.
-- Owner 11-08 16:20: SM64 stays the game; the same code must take every star and beat it (and carry to Bloodborne), so a
-  hand-written behaviour is not the mechanism. Since 3f382a7a the sense's view (3x4 cells + seen) is an INPUT of the learned
-  layer and its critic (--star-sense); star pays teach the pushes; the reflex is a training scaffold; claims read reflex OFF.
+- R483 UP (O63-rt): no release in 39.5 real-time body-h per arm; timing clean. Owner 16:20: SM64 stays the game; the same
+  code must take every star and beat it, so no hand-written behaviour; --star-sense (3f382a7a) makes the sense a learned input.
 - R484 VN (O65-sense): sense as input + reflex scaffold: 1 star in 145 body-h; the learned map pushes down-right in every
   cell (no direction toward the star): ~1 star per learner-hour cannot teach a skill. R485 NR (O66 stopped, premise failed).
 - Lesson: rare pays only choose; skills must come from dense own experience. Candidates: a sense of persistent world changes
