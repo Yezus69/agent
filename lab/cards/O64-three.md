@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: 339cbdd1c1be
-hypothesis: With the star reflex, stars come about a minute after the Chain Chomp's release (R479, R480), so a star (pay 50) is worth about 8 at the release with gamma 0.997, against 0.1 for a coin: the closed-form critic can now value the release and the actor can be paid for the pounds. Three learners continuing O61's reflex statistics for 55 min each on three seeds, merged (scripts/merge_write.py), collect several stars each and give a copy whose frozen play, reflex off, pounds the post more than O61's plain learner
+hypothesis: With the star reflex, stars come about a minute after the Chain Chomp's release (R479, R480), so a star (pay 50) is worth about 8 at the release with gamma 0.997, against 0.1 for a coin, so the closed-form critic can now value the release and the actor can be paid for the pounds. Three learners continuing O61's reflex statistics for 55 min each on three seeds, merged (scripts/merge_write.py), collect several stars each and give a copy whose frozen play, reflex off, pounds the post more than O61's plain learner
 falsifier: fewer than 3 stars over the three learners; or an instrument failure (a crash, a learner not solving, the merge failing, ms per tick above 120)
 primary: stars per body-h and stars per finished release of the three reflex learners (own HUD; releases from telemetry, evaluation only), and the merged statistics' star count. The frozen read of the merged copy is the next card
 max_hours: 2
