@@ -1,10 +1,10 @@
-# State (core, 2026-11-08 12:00): no teacher, judge or LLM - a star sense learned in one shot from the agent's own star + a stick reflex turned 5 of 5 finished Chomp releases into the star, median 2 min (R479; before: 18 of 39, ~10 min); coins +18.5 percent in real time (R476)
+# State (core, 2026-11-08 14:30): no teacher, judge or LLM - a star sense learned in one shot from the agent's own star + an innate stick reflex: 13 stars in 435 body-h, 12 of 15 Chomp releases converted in ~1.5 min (R479-R482; reflex off 2 stars in 160 body-h); the walk is not yet learned into the weights (R481)
 
 ## Where the system stands (the truth, with sources)
 
 - **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Frozen weights, no LLM: 8 real-time stars in 946 body-h
   (R407 2, R410, R412 2, R424, R426, R430). Training with Terra: 9 in 1,187 body-h. No rung passed.
-- **No second star** in 161.5 holder body-h; holders never above y 1,601 (summit 4,193). No online run has made frozen play better (R432, R453-R458).
+- **No second kind of star** yet; holders never above y 1,601 (summit 4,193).
 
 ## Why it never improves: the learning rule (11-07 morning, 0 Codex)
 
@@ -39,8 +39,7 @@
 - **Why stars do not move:** in every star life the star came 5.7-22 min after the third pound; the critic's horizon is 33 s
   (gamma 0.997), so a star can never credit the pounds or the release, and from the release the bodies wander for minutes.
 
-- **R475 BR (O57-rt):** real-time read with 32 bodies and three arms: 10-11 percent late decisions in every arm (the planner now
-  costs 18 ms vs 13 on 11-05). With 24 bodies and two arms (O58-rt) late decisions are 0.5 percent.
+- **R475 BR (O57-rt):** real time needs at most 24 bodies and two arms (32 x 3: 10-11 percent late decisions).
 - **R476 PP (O58-rt, real time, seed 9701, 39.4 body-h per arm):** merged copy 26.05 coins per body-h vs start 21.95 (+18.5,
   CI +4..+35, P <= +10 percent 0.13): the gain survives real time at half its lock-step size. Late decisions 0.6 / 0.4 percent,
   frame-to-pad p50 53 ms, p95 109 ms. Deaths equal, stars 0 / 0, post pounds 14 vs 4 (lock-step R474 26 vs 26: not shown).
@@ -61,7 +60,10 @@
   itself, from minute 0, not from star credit. v3 had a mean bug (fixed 61636f7b).
 - R481 UP (O62, seed 9811): reflex-learned weights with the reflex OFF 2 stars vs 0, but 11-13 min after release: the walk
   to the star was NOT learned into the weights; same weights pounded 38 (off) vs 13 (on): per-arm pounds are noise.
-1. O64-three (13:24-14:25): three reflex learners from O61's statistics, merged. Then O63-rt (H5) on the merged weights.
+- R482 PP (O64): three reflex learners 3 stars in 154 body-h, 2 of 5 releases (3 cut by restarts, two 'lives unreadable'),
+  merged 20.8 M rows (runs/lab/O64-three/20261108-132400/merged). DAY TALLY: reflex on 13 stars / 435 body-h, 12 of 15
+  finished releases, median 86 s to the touch; reflex off 2 stars / 160 body-h, 2 of 5 (11-13 min). Script: scratchpad tally.py.
+1. O63-rt (14:20-16:02): real time (H5), O64 merged weights, reflex on vs off, 24 bodies x 2, seed 9902.
 2. Open: the reflex is code (innate orienting; the star it seeks is learned in one shot). Weights-only stars need the walk
    and the pounds learned; next idea: things that vanished before a star (post, Chomp) as second-order attractors.
 
