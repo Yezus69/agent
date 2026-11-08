@@ -33,7 +33,6 @@
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
 
-- **R473 SP (O55, pre-registered, seed 9494):** 3-h frozen copy +26 percent coins vs start (CI +10..+44), shuffled copy -6.
 - **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
   copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
   (CI -8..+24): the coin curve flattens near 30. Pounds 0.48 vs 0.48, stars 0 vs 1 (the start network).
