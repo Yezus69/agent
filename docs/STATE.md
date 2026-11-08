@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 00:30): with NO teacher, judge or LLM the closed-form actor-critic accumulating its own HUD pays across hours raises its coin rate with experience (-1, +13, +29 percent vs the start network; frozen 2-h copy +31, R472, post hoc); the pound gain of hour 2 (R471) did not hold; O55 is the pre-registered frozen coin read
+# State (core, 2026-11-08 01:35): with NO teacher, judge or LLM the closed-form actor-critic learns from its own HUD coin and star pays across hours and its 3-h frozen copy collects 26 percent more coins than the start network (R473 SP, pre-registered); O56 merges three parallel learners for more experience per hour
 
 ## Where the system stands (the truth, with sources)
 
@@ -47,29 +47,29 @@
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
 
-- **R470 VN (O52-coins, own HUD pays, --write 1000, death cost 0, vs shuffled and the frozen start network):** coins 30-60
-  25.2 vs frozen 24.4 (+3 percent, CI -13..+22), shuffled 18.1 (random writes of that size hurt play); deaths -25 percent vs
-  frozen but the shuffled arm's fell too; unpaid pounds on the post 20 vs 10 vs 10 (P ratio <= 1 ~0.06), lives with 2+ pounds 8/4/2.
+- **R470 VN (O52):** hour 1 of own HUD pays (--write 1000): coins = start network, unpaid pounds 2x (P~0.06).
 
-- **R471 PP (O53-hour2, statistics continued, seed 9292):** pounds 0.67 vs start 0.31 per body-h (CI 1.14-4.36x), 4 lives
-  with 3 pounds vs 0, the Chomp's gate star (body 17, sheets checked); the 1-h frozen copy kept nothing (1.15x).
-- **R472 VN (O54-hour3, seed 9393):** primary missed - the 2-h frozen copy pounds 0.49 vs start 0.41 per body-h (1.2x), third
-  hour 0.35. Coins over the hour: 2-h frozen copy 28.2 vs start 21.6 (+31, CI +15..+50), third hour 27.9 (+29); start network
-  at its lowest of three seeds (24.3, 23.2, 21.6). Every star so far is the Chomp's gate star (frozen copy, shuffled; sheets).
+- **R471 PP (O53):** hour 2 continued (--write-from): pounds 2.1x the start network, the Chomp's star; 1-h copy kept nothing.
+- **R472 VN (O54):** 2-h frozen copy pounds only 1.2x (primary missed) but coins +31 percent (post hoc).
+
+- **R473 SP (O55-coins-read, pre-registered, seed 9494):** 3-h frozen copy 28.84 coins per body-h vs start 22.93 (+26, CI +10..+44),
+  shuffled 3-h copy -6 (CI -19..+8): credit, not writing, makes the gain; pounds 0.69 vs 0.34 per body-h. Start network over four
+  seeds 24.3, 23.2, 21.6, 22.9; learning arm 24.0, 26.2, 27.9, 28.9; frozen copies 24.1 (1 h), 28.2 (2 h), 28.8 (3 h). Lock-step.
 
 ## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
 
-1. O55-coins-read (running 00:27-01:28, seed 9494): primary = coins per body-h, copy frozen after 3 h vs start network, each alone
-   on a 4090, falsifier <= +10 percent; beside it the 4th continuing hour and the shuffled copy. Read: scratchpad coins3.py.
-2. If it holds: the first frozen gameplay gain from own pays alone - keep accumulating, a frozen point per hour (B1-style curve).
-- **Odds (calibrated):** O55 coins > +10 percent: 50. Several different stars from a long run: under 5 percent.
+1. O56-three (running 01:32-03:30): three learners continue the 4-h statistics for 55 min each (seeds 9601-9603), merged
+   (scripts/merge_write.py: sums since the common base, test), then a 55-min frozen read at seed 9604: merged copy vs start
+   network (primary, falsifier <= +10 percent) vs 3-h copy (the curve) vs shuffled 3-h copy.
+2. Then: a frozen read paced in real time for B1 (H5), and keep adding merged hours while the curve rises; stars per body-h
+   from the frozen points (every star so far is the Chomp's gate star, in all arms).
+- **Odds (calibrated):** O56 merged copy > +10 percent: 50. Several different stars from a long run: under 5 percent.
 
 ## Still true
 
 - Post funnel (deep diagnosis 11-06): near the post 7,452 lives -> on top 342 -> pound 105 -> release 11 -> star 5; on top 62%
   of decisions press nothing; the Chomp knocks Mario off within 0.2-0.4 s. No own sense values the pound.
-- Myopia: gamma 0.997 = 33-s horizon (ONE_GAMMA, untested). Imagination ignores presses (R449-R452); the planner's ranking of
-  same-state alternatives carries no information about realised outcomes (R432) - the writes bypass it.
+- Myopia: gamma 0.997 = 33-s horizon (ONE_GAMMA, untested). Imagination ignores presses (R449-R452).
 - Frozen-read noise ~30% at ~24 body-h; keep frozen reads on the 4090s (PRO 5000: 6-7% late pads).
 
 ## Code and tools
