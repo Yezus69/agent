@@ -2898,3 +2898,11 @@ def test_the_star_reflex_ignores_what_is_always_on_screen_fires_on_a_new_star_an
     assert fired[2550:, 0].mean() > 0.9 and not fired[2550:, 1].any()
     assert sense.active(2599)[0] and not sense.active(2599)[1]
     assert sense.cells()[0] == 24
+    flash = one.StarSense(key, n, torch.device("cpu"), q=0.99, hold=5)
+    shown = []
+    for t in range(2600):
+        p = noise()
+        if t >= 2550 and t % 10 < 3:
+            p[0, (t // 10) % 300] = key[0]
+        shown.append(flash(p, t, lit).copy())
+    assert not np.array(shown)[2550:, 0].any()

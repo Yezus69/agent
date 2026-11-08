@@ -528,10 +528,12 @@ class FrontierPay:
 
 
 class StarSense:
-    def __init__(self, key, n, dev, q=0.995, hold=20):
+    def __init__(self, key, n, dev, q=0.995, hold=20, win=8, need=5, near=2.0):
         self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
         self.ema, self.seen, self.thr = None, collections.deque(maxlen=20000), float("inf")
         self.last, self.rc = np.full(n, -10 ** 9), np.zeros((n, 2))
+        self.need, self.near = need, near
+        self.hits, self.where = np.zeros((win, n), bool), np.zeros((win, n, 2))
 
     @torch.no_grad()
     def __call__(self, patches, t, lit):
@@ -544,12 +546,18 @@ class StarSense:
             return np.zeros(self.n, bool)
         v, j = (s - self.ema).max(-1)
         v, j = v.cpu().numpy(), j.cpu().numpy()
+        self.v = v
         self.seen.extend(v[np.asarray(lit, bool)].tolist())
         if t % 100 == 0 and len(self.seen) >= 2000:
             self.thr = float(np.quantile(np.asarray(self.seen), self.q))
-        fire = np.asarray(lit, bool) & (v > self.thr)
+        hit = np.asarray(lit, bool) & (v > self.thr)
+        rc = np.stack(divmod(j, 20), -1).astype(float)
+        self.hits, self.where = np.roll(self.hits, 1, 0), np.roll(self.where, 1, 0)
+        self.hits[0], self.where[0] = hit, rc
+        same = self.hits & (np.abs(self.where - rc[None]).max(-1) <= self.near)
+        fire = hit & (same.sum(0) >= self.need)
         self.last[fire] = t
-        self.rc[fire] = np.stack(divmod(j[fire], 20), -1) if fire.any() else self.rc[fire]
+        self.rc[fire] = rc[fire]
         return fire
 
     def active(self, t):
@@ -2123,7 +2131,7 @@ def play(a):
                 acc["star_seen"] += int(fired.sum())
                 for i in np.flatnonzero(fired & (t - star_log >= 50)):
                     star_log[i] = t
-                    jsonl(run / "events.jsonl", {"kind": "star_seen", "tick": int(t), "body": int(i), "rc": [int(v) for v in star.rc[i]], "life": int(lives.lid[i])})
+                    jsonl(run / "events.jsonl", {"kind": "star_seen", "tick": int(t), "body": int(i), "rc": [int(v) for v in star.rc[i]], "dev": round(float(star.v[i]), 4), "thr": round(star.thr, 4), "life": int(lives.lid[i])})
                 acc["star_go"] += int(go.sum())
                 if go.any():
                     hp[go, 0] = star.cells()[go]
@@ -2356,7 +2364,7 @@ def play_args(argv):
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-reflex", type=int, default=0, help="1: when the eyes see what vanished at a remembered star (net.fast_star), push the stick toward it; buttons stay the policy's")
-    ap.add_argument("--star-q", type=float, default=0.995, help="the star sense fires above this quantile of its own recent per-frame scores")
+    ap.add_argument("--star-q", type=float, default=0.98, help="the star sense fires above this quantile of its own recent per-frame scores")
     ap.add_argument("--star-hold", type=int, default=20, help="ticks the reflex keeps going after the star was last seen")
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)
