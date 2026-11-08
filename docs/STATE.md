@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 12:00): the closed-form actor-critic learns caution from the -1 per death (R466 VN, R467 BR): it leaves the Chomp even when an oracle pays the pound; without that fixed cost the critic rates the post area above the course
+# State (core, 2026-11-07 18:20): with deaths costing only the lost life the closed-form actor-critic learns the pound in 30 min when told the true outcome (R468 SP, quarantined: 15 vs 2); on its own HUD senses it learns nothing (R469 VN); no own sense names the pound
 
 ## Where the system stands (the truth, with sources)
 
@@ -15,17 +15,8 @@
   trunk and lost the route in 10-20 min (R453-R456); with the trunk frozen the heads still unlearned the pound (R456: 0 vs 12
   landings; 27 verified rows in memory, 0 in batches by the end). A self-made event sense trained on 27 positives fired on pounds
   anywhere 2,169 times and its pay wrecked play (R457/R458).
-- **Writing an outcome directly into weights is local.** Offline (scratchpad keys.py / write_test.py, three replays O39 control,
-  O38 heads, O18-dense, 24 real pound landings, telemetry for evaluation only): a closed-form write of the 16 pounds of two replays
-  into a linear layer on the policy's state, with the agent's own typical states as the prior, lifts P(Z) airborne above the post
-  top on the third replay 0.27 -> 0.79 while airborne elsewhere moves +0.01 and the background +0.02 (AUC top-air vs elsewhere
-  0.71 -> 0.97). Unwhitened writes spill (+0.13 background).
-- **Successes alone cannot teach timing.** The same writes lift Z standing on the top as much (AUC airborne vs standing 0.44-0.52
-  for every key: state, per-frame view, motion, raw centre tokens). With failures written too, the difference is there: the state
-  separates them at 0.83, state + per-frame view + motion at 0.90 (held-out replay, ridge). Self-imitation and positive-only labels
-  learn where, never when.
-- Writes whose outcome does not depend on the action cancel: the target (executed action - policy) has zero mean when the outcome
-  is independent of the choice, so noisy general outcomes (progress, novelty) cannot bias it, only add noise.
+- Offline (11-07): writing outcomes into a whitened linear layer on the state is local (+0.52 at the post top, +0.02 elsewhere);
+  successes alone teach where, never when - failures must be written too; outcomes independent of the action cancel.
 
 ## The learner since 11-07 09:30 (commit 6956fcda): closed-form actor-critic in the fast layer
 
@@ -35,15 +26,9 @@
   the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
   per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
   body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
-- Offline on O39's control replay (22 bodies fit, 10 held out; scratchpad off/*.py, session 79f8067c): state encodes airborne
-  (AUC 0.98) and an A press in the last 0.3 s (0.86); the critic predicts held-out 33-s returns at r 0.80 (0.78 HUD + deaths
-  only) and death in 10 s at AUC 0.98; the solved actor predicts held-out advantage at r 0.068-0.070 vs 0.00 shuffled; the old
-  writer on the same data -0.001 (it credited 4,718 of 173,993 decisions). Random features 0 -> 2,048 -> 6,144: 0.061 -> 0.069 ->
-  0.071 (data-limited: train 0.15-0.3). A prior proportional to the data covariance never regularizes the direction.
-- Two negative findings: (1) leverage novelty x'S^-1x in the state finds new places at AUC only 0.64, per-button uncertainty on
-  the post top is only ~20 percent above elsewhere - neither is a usable drive; (2) the critic from own pays values the post area
-  at -0.41..-0.49 against -0.05 elsewhere in the course: learning from HUD and deaths alone steers away from the Chomp. The post
-  top gets 111 decisions in 25 body-h (A pressed 48 percent, Z 23): exposure and an outcome sense for the pound limit it.
+- Offline on O39's control replay (scratchpad off/*.py, session 79f8067c): critic r 0.80 on held-out 33-s returns, death in
+  10 s AUC 0.98; solved actor held-out r 0.07 vs 0.00 shuffled (old writer -0.001). Leverage novelty (AUC 0.64) and per-button
+  uncertainty are not usable drives. The critic from own pays with the -1 per death values the post area -0.41..-0.49.
 - **R466 VN (O48-solve):** minutes 30-60 solve vs shuffled: deaths 12.9 vs 19.2 per body-h (-33 percent, CI -43..-21; solve falls
   15.1 -> 12.9 -> 12.4 -> 13.4 while the control rises 16.8 -> 20.2), coins 18.2 vs 25.6 (-29 percent, CI -41..-15, the primary),
   pounds 17 vs 22, time within 1,000 u of the post 9.9 vs 17.1 percent, still share 0.47 vs 0.38, stars 0 vs 1. The rule
@@ -55,12 +40,27 @@
   fixed -1 per death beats a true +3 per pound. Offline, the HUD-only critic (a death only ends the life) rates the post top 0.028,
   beside 0.022, 1,000-3,000 u away 0.018: the death zone comes from D032's -1, not from the game.
 
+- **R468 SP (O50-oracle, quarantined, D059 death cost 0):** oracle 3.0 per pound landing, minutes 30-60 solve 15 pounds on 10
+  bodies vs shuffled 2 on 2 (bootstrap over bodies CI 2.1-39x, P <= 1.3x 0.003); oracle pays by 15 min 5,2,7,8 vs 2,7,2,0;
+  lives with 2+ pounds 6 vs 2, with 3 1 vs 1; deaths 18.7 vs 18.2, coins 26.7 vs 25.0; stars 0 vs 1. B0 answered for this
+  learner: the outcome sense blocks the pound, not the learner, once the fixed death cost is off.
+- **R469 VN (O51-hud0, own HUD pays only, death cost 0):** coins 23.2 vs 23.9 (-3 percent, CI -21..+19), pounds 2 vs 9; the fast
+  layer moved no more than its control (logit change 0.057 vs 0.051): coins at 0.1 each are too weak a pay, R466's change came
+  from the -1 per death.
+- Offline on O39 control keys (scratchpad off/poundsense.py, 9 post landings, small): after a pound on the post vs one on open
+  ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
+  R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
+
 ## Next, in order
 
-1. Owner's call on D032 (a death costs -1 even before any progress): B0 again with --death-cost 0 (a death costs only the life,
-   its coins and the walk back), oracle on, same seed. Pounds rise -> the learner learns the act once fear is not hand-set.
-2. Then an outcome the agent senses for the pound (teacher-checked tries written into the critic during training).
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. B0 with death cost 0: about 45.
+1. An outcome sense for acts that change the world, taught by Terra and learned into the agent's own weights so calls fall (H7):
+   Terra checks a capped number of the agent's own tries; a closed-form head on the same keys as the fast layer learns its
+   verdicts and pays the critic (check pay 3.0, death cost 0); Terra checks fewer tries as the head's audited precision rises.
+   Needs the owner's Codex budget (earlier Terra cards 5-6 percent per 2 h). The existing check path is tied to the thinker's
+   notebook and an event head that cannot learn in frozen-write runs.
+2. Candidate supply is the crux: about 490 ground pounds per course body-h, about 0.6 on the post; random checks find ~1 per hour.
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. Pounds up vs shuffled with
+  Terra-taught pays in 1 h: about 30.
 
 ## Still true
 
