@@ -61,7 +61,7 @@
 - R482 PP (O64): three reflex learners 3 stars in 154 body-h, 2 of 5 releases (3 cut by restarts, two 'lives unreadable'),
   merged 20.8 M rows (runs/lab/O64-three/20261108-132400/merged). DAY TALLY: reflex on 13 stars / 435 body-h, 12 of 15
   finished releases, median 86 s to the touch; reflex off 2 stars / 160 body-h, 2 of 5 (11-13 min). Script: scratchpad tally.py.
-1. O63-rt (14:20-16:02): real time (H5), O64 merged weights, reflex on vs off, 24 bodies x 2, seed 9902.
+- R483 UP (O63-rt, real time): no release in 39.5 body-h per arm; timing clean (0.42 percent late). Sizing: ~7 h at 24 bodies.
 2. Open: the reflex is code (innate orienting; the star it seeks is learned in one shot). Weights-only stars need the walk
    and the pounds learned; next idea: things that vanished before a star (post, Chomp) as second-order attractors.
 
