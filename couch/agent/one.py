@@ -235,6 +235,7 @@ class Net(nn.Module):
         self.register_buffer("fast_rmu", torch.zeros(0))
         self.register_buffer("fast_w2", torch.zeros(NA, 0))
         self.register_buffer("fast_star", torch.zeros(0, 768))
+        self.register_buffer("fast_w3", torch.zeros(NA, 0))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
@@ -264,12 +265,15 @@ class Net(nn.Module):
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
 
-    def act(self, h, e):
+    def act(self, h, e, s=None):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
         z = (h.float() - self.fast_mu) / self.fast_sd
-        return self.pi[2](self.pi[1](x)).float() + FASTCAP * torch.tanh((z @ self.fast_w.T + (torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu) @ self.fast_w2.T) / FASTCAP)
+        f = z @ self.fast_w.T + (torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu) @ self.fast_w2.T
+        if s is not None and self.fast_w3.shape[1]:
+            f = f + s.float() @ self.fast_w3.T
+        return self.pi[2](self.pi[1](x)).float() + FASTCAP * torch.tanh(f / FASTCAP)
 
 
 def fit_state(net, sd):
@@ -335,7 +339,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -346,7 +350,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     calm = idx >= n - int(round(still * n))
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
     p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
-    lg0 = net.act(h, eff).float()
+    lg0 = (net.act(h, eff) if sense is None else net.act(h, eff, sense)).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
