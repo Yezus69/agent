@@ -52,14 +52,17 @@
 - **Why stars do not move:** in every star life the star came 5.7-22 min after the third pound; the critic's horizon is 33 s
   (gamma 0.997), so a star can never credit the pounds or the release, and from the release the bodies wander for minutes.
 
+- **R475 BR (O57-rt):** real-time read with 32 bodies and three arms: 10-11 percent late decisions in every arm (the planner now
+  costs 18 ms vs 13 on 11-05). With 24 bodies and two arms (O58-rt) late decisions are 0.5 percent.
+
 ## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
 
-1. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, frozen reads paced in
-   real time (H5) - the lock-step reads so far pass no rung.
-2. Stars with no teacher: long-horizon credit (gamma 0.9999, ~17-min horizon) so a star can pay the release and the pounds,
-   fresh statistics, three merged learners; odds of a star-rate gain in 2 h about 10-15 percent. A world-change sense for the
-   pound (the post sinks) is the other missing piece; R195's button-contingency sense fired on jumps, not interactions.
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent.
+1. O58-rt (running 03:44-05:26, seed 9701): the merged copy vs the start network in REAL TIME (H5), coins per body-h, falsifier
+   <= +10 percent. Read with scratchpad coins3.py-style minute bootstrap (session 79f8067c).
+2. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, real-time reads.
+3. Stars with no teacher: long-horizon credit (gamma 0.9999) so a star can pay the release and the pounds (stars come 5.7-22 min
+   after the third pound; the critic's horizon is 33 s); a world-change sense for the pound is the other missing piece.
+- **Odds (calibrated):** O58 > +10 percent: 50. Several different stars from a long run started now: under 5 percent.
 
 ## Still true
 
