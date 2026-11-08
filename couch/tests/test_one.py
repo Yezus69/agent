@@ -2825,3 +2825,40 @@ def test_a_resumed_writer_keeps_its_lifetime_and_solves_the_same_layer_as_one_th
     assert torch.allclose(net.fast_w, net2.fast_w, atol=1e-5) and torch.allclose(net.fast_w2, net2.fast_w2, atol=1e-5)
     fresh = solver(small(), n)
     assert not fresh.ready and fresh.N == 0
+
+
+def test_merged_writers_add_what_each_learned_since_their_common_start_and_solve_as_one(tmp_path):
+    import copy
+    import sys
+    sys.path.insert(0, "scripts")
+    from scripts.one import merge_into
+    net = small()
+    d, n = net.d, 2
+    g = torch.Generator().manual_seed(6)
+    rnd = lambda: torch.randn(n, d, generator=g)
+    p = still(n)
+    p[:, 0] = 5
+    def play(w, net_, r0, r1):
+        for r in range(r0, r1):
+            feed(w, net_, [r], [rnd()], [p if r % 5 == 0 else still(n)])
+            if r % 5 == 0:
+                w.outcome(r + 1, r % 2, 1.0, counter=True)
+        while len(w.buf) >= 2:
+            w.step()
+    w0 = solver(net, n)
+    feed(w0, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+    play(w0, net, 120, 400)
+    w0.save(tmp_path / "base.pt")
+    nets = [copy.deepcopy(net) for _ in range(3)]
+    ws = [solver(nets[k], n, write_from=str(tmp_path / "base.pt")) for k in range(2)]
+    for k, w in enumerate(ws):
+        play(w, nets[k], 1000 * (k + 1), 1000 * (k + 1) + 300)
+        w.save(tmp_path / f"p{k}.pt")
+    m = solver(nets[2], n, write_from=str(tmp_path / "base.pt"))
+    merge_into(m, tmp_path / "base.pt", [tmp_path / "p0.pt", tmp_path / "p1.pt"])
+    assert m.N == ws[0].N + ws[1].N - w0.N and m.rows == ws[0].rows + ws[1].rows - w0.rows
+    for k in ("Av", "bv", "Ga", "Fa", "Bc", "T"):
+        want = getattr(ws[0], k) + getattr(ws[1], k) - getattr(w0, k)
+        assert torch.allclose(getattr(m, k).double(), want.double(), rtol=1e-4, atol=1e-4), k
+    m.solve()
+    assert float(nets[2].fast_w.abs().sum()) > 0 and not torch.allclose(nets[2].fast_w, nets[0].fast_w)

@@ -389,6 +389,15 @@ class Writer:
         torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w")} | {"N": self.N, "rows": self.rows, "stats": self.stats}, path)
 
 
+def merge_into(w, base, parts):
+    s0 = torch.load(base, map_location=w.dev, weights_only=False)
+    for path in parts:
+        s = torch.load(path, map_location=w.dev, weights_only=False)
+        for k in ("Av", "bv", "Ga", "Fa", "Bc", "T"):
+            setattr(w, k, getattr(w, k) + (s[k] - s0[k]).to(w.dev, getattr(w, k).dtype))
+        w.N, w.rows = w.N + int(s["N"]) - int(s0["N"]), w.rows + int(s["rows"]) - int(s0["rows"])
+
+
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
