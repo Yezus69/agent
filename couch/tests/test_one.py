@@ -1,3 +1,4 @@
+import collections
 import json
 
 import pytest
@@ -2793,3 +2794,34 @@ def test_a_solved_fast_layer_survives_save_and_load_with_its_random_features(tmp
     net2, _ = load_net(tmp_path / "net.pt", torch.device("cpu"))
     k = torch.randn(16, d, generator=g)
     assert torch.allclose(net.act(k, None), net2.act(k, None), atol=1e-5)
+
+
+def test_a_resumed_writer_keeps_its_lifetime_and_solves_the_same_layer_as_one_that_never_stopped(tmp_path):
+    import sys
+    sys.path.insert(0, "scripts")
+    from scripts.one import load_net
+    net = small()
+    d, n = net.d, 2
+    g = torch.Generator().manual_seed(4)
+    w = solver(net, n)
+    rnd = lambda: torch.randn(n, d, generator=g)
+    p = still(n)
+    p[:, 0] = 5
+    feed(w, net, range(120), [rnd() for _ in range(120)], [still(n)] * 120)
+    for r in range(120, 600):
+        feed(w, net, [r], [rnd()], [p if r % 7 == 0 else still(n)])
+        if r % 7 == 0:
+            w.outcome(r + 1, 0, 1.0, counter=True)
+    while len(w.buf) >= 2:
+        w.step()
+    w.solve()
+    w.save(tmp_path / "writer.pt")
+    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "net.pt")
+    net2, _ = load_net(tmp_path / "net.pt", torch.device("cpu"))
+    w2 = solver(net2, n, write_from=str(tmp_path / "writer.pt"))
+    assert w2.ready and w2.N == w.N > 0 and w2.rows == w.rows
+    w2.buf = collections.deque(list(w.buf))
+    w2.solve()
+    assert torch.allclose(net.fast_w, net2.fast_w, atol=1e-5) and torch.allclose(net.fast_w2, net2.fast_w2, atol=1e-5)
+    fresh = solver(small(), n)
+    assert not fresh.ready and fresh.N == 0

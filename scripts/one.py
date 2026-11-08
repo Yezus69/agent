@@ -284,6 +284,12 @@ class Writer:
             perm = rng.permutation(n)
         self.perm = torch.as_tensor(perm, device=dev)
         self.stats = {"rows": 0, "decisions": 0, "pay": 0.0, "solves": 0, "fast_norm": 0.0, "logit_rms": 0.0, "v_sd": 0.0}
+        if getattr(a, "write_from", ""):
+            s = torch.load(a.write_from, map_location=dev, weights_only=False)
+            for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w"):
+                setattr(self, k, s[k].to(dev, getattr(self, k).dtype))
+            self.N, self.rows, self.ready = int(s["N"]), int(s["rows"]), True
+            assert net.fast_rf.shape == (d, nf), "--write-from needs --ckpt of the net.pt its writer.pt was saved with"
 
     def keys(self, h):
         x = (h.float() - self.net.fast_mu) / self.net.fast_sd
@@ -2280,6 +2286,7 @@ def play_args(argv):
     ap.add_argument("--write-lam-v", type=float, default=0.95, help="LSTD lambda of the critic")
     ap.add_argument("--write-ridge", type=float, default=1.0, help="ridge of the actor solve per decision, in whitened units")
     ap.add_argument("--write-cap", type=float, default=1.0, help="trust region: RMS logit change on recent decisions at most this")
+    ap.add_argument("--write-from", default="", help="writer.pt of an earlier run: its lifetime statistics continue here (with --ckpt that run's net.pt)")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
