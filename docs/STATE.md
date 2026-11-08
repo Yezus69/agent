@@ -51,19 +51,19 @@
 - StarSense (scripts/one.py): per-position running mean removed (HUD icon never fires), 98th-percentile bar, steady 5-of-8
   frames at one spot (sparkles out, R478), habituation to chased shapes that never pay (v3, tested). Reflex: stick only, toward
   the sighting, 2 s; decisions go to the writer, so star pay credits them. --star-reflex 1.
-- R479 PP (O60): 5/5 finished releases -> star, release to touch 57-349 s (median 117); 5 stars in 124 body-h; most sightings
-  were door/bridge star emblems (v3 fixes). Pounds are still outside the 33-s credit (first sighting 13-67 s after release).
-- R480 PP (O61, seed 9107): learner + reflex 3 stars, plain learner 0, reflex alone 2; 10 of 10 finished releases with the
-  reflex became stars, median 68.5 s to the touch (vs 18 of 41 without, P 0.001). Extra pounds (46 vs 23) came from the reflex
-  itself, from minute 0, not from star credit. v3 had a mean bug (fixed 61636f7b).
+- R479/R480 PP (O60, O61): 10 of 10 finished releases with the reflex became stars, median 68.5 s (vs 18 of 41 without,
+  P 0.001); extra pounds came from the reflex itself, not star credit; v3 mean bug fixed 61636f7b.
 - R481 UP (O62, seed 9811): reflex-learned weights with the reflex OFF 2 stars vs 0, but 11-13 min after release: the walk
   to the star was NOT learned into the weights; same weights pounded 38 (off) vs 13 (on): per-arm pounds are noise.
 - R482 PP (O64): three reflex learners 3 stars in 154 body-h, 2 of 5 releases (3 cut by restarts, two 'lives unreadable'),
   merged 20.8 M rows (runs/lab/O64-three/20261108-132400/merged). DAY TALLY: reflex on 13 stars / 435 body-h, 12 of 15
   finished releases, median 86 s to the touch; reflex off 2 stars / 160 body-h, 2 of 5 (11-13 min). Script: scratchpad tally.py.
 - R483 UP (O63-rt, real time): no release in 39.5 body-h per arm; timing clean (0.42 percent late). Sizing: ~7 h at 24 bodies.
-2. Open: the reflex is code (innate orienting; the star it seeks is learned in one shot). Weights-only stars need the walk
-   and the pounds learned; next idea: things that vanished before a star (post, Chomp) as second-order attractors.
+- Owner 11-08 16:20: SM64 stays the game; the same code must take every star and beat it (and carry to Bloodborne), so a
+  hand-written behaviour is not the mechanism. Since 3f382a7a the sense's view (3x4 cells + seen) is an INPUT of the learned
+  layer and its critic (--star-sense); star pays teach the pushes; the reflex is a training scaffold; claims read reflex OFF.
+1. O65-sense (16:32-17:30): 3 learners from O64's statistics (padded exactly), reflex scaffold, sense input; merge.
+2. O66-read: reflex OFF, O65 copy vs O64 copy, seed 9921, 80 min: release-to-touch and stars per release.
 
 ## Still true
 
