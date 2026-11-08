@@ -231,7 +231,8 @@ class Senses:
 
     @torch.no_grad()
     def __call__(self, t, frames, first):
-        tok = self.tokens.encode(self.eyes(frames)[0])
+        self.patches = self.eyes(frames)[0]
+        tok = self.tokens.encode(self.patches)
         lum = frames[:, ::4, ::4].reshape(self.n, -1).mean(1)
         dark = (lum < 24) | (lum > 250)
         lives = np.where(dark, -1, self.lives(frames)["lives"])
@@ -524,6 +525,43 @@ class FrontierPay:
                 self.claim[i] += g
                 out.append((int(i), g))
         return out
+
+
+class StarSense:
+    def __init__(self, key, n, dev, q=0.995, hold=20):
+        self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
+        self.ema, self.seen, self.thr = None, collections.deque(maxlen=20000), float("inf")
+        self.last, self.rc = np.full(n, -10 ** 9), np.zeros((n, 2))
+
+    @torch.no_grad()
+    def __call__(self, patches, t, lit):
+        s = (torch.nn.functional.normalize(patches.float(), dim=-1) @ self.key.T).max(-1).values
+        on = torch.as_tensor(np.asarray(lit, bool), device=s.device)
+        if on.any():
+            m = s[on].mean(0)
+            self.ema = m if self.ema is None else 0.998 * self.ema + 0.002 * m
+        if self.ema is None:
+            return np.zeros(self.n, bool)
+        v, j = (s - self.ema).max(-1)
+        v, j = v.cpu().numpy(), j.cpu().numpy()
+        self.seen.extend(v[np.asarray(lit, bool)].tolist())
+        if t % 100 == 0 and len(self.seen) >= 2000:
+            self.thr = float(np.quantile(np.asarray(self.seen), self.q))
+        fire = np.asarray(lit, bool) & (v > self.thr)
+        self.last[fire] = t
+        self.rc[fire] = np.stack(divmod(j[fire], 20), -1) if fire.any() else self.rc[fire]
+        return fire
+
+    def active(self, t):
+        return t - self.last <= self.hold
+
+    def cells(self, centre=(7.5, 9.5)):
+        dx, dy = self.rc[:, 1] - centre[1], centre[0] - self.rc[:, 0]
+        r = np.hypot(dx, dy) + 1e-9
+        i = np.where(np.abs(dx / r) > 0.38, 2 * np.sign(dx), 0)
+        j = np.where(np.abs(dy / r) > 0.38, 2 * np.sign(dy), 0)
+        j = np.where((i == 0) & (j == 0), 2, j)
+        return (12 + i + 5 * j).astype(np.uint8)
 
 
 class Lives:
@@ -1710,6 +1748,10 @@ def play(a):
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
     gp_was = np.zeros(n, bool)
+    star = StarSense(net.fast_star, n, dev, a.star_q, a.star_hold) if a.star_reflex and net.fast_star.shape[0] else None
+    star_log = np.full(n, -10 ** 9)
+    if a.star_reflex and star is None:
+        raise SystemExit("--star-reflex needs a net whose fast_star holds a remembered star (scripts/star_key.py)")
     if a.oracle_pound > 0:
         from ladder import POST
     frames = env.step(pads(prev_pad, n))
@@ -1721,7 +1763,7 @@ def play(a):
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
-                        "pad_ms": [], "late_pads": 0, "down": 0, "oracle": 0}
+                        "pad_ms": [], "late_pads": 0, "down": 0, "oracle": 0, "star_seen": 0, "star_go": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -2075,6 +2117,18 @@ def play(a):
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[r_ % ring.c, i]]
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
+            if star is not None:
+                fired = star(senses.patches, t, lit_now)
+                go = star.active(t) & lit_now
+                acc["star_seen"] += int(fired.sum())
+                for i in np.flatnonzero(fired & (t - star_log >= 50)):
+                    star_log[i] = t
+                    jsonl(run / "events.jsonl", {"kind": "star_seen", "tick": int(t), "body": int(i), "rc": [int(v) for v in star.rc[i]], "life": int(lives.lid[i])})
+                acc["star_go"] += int(go.sum())
+                if go.any():
+                    hp[go, 0] = star.cells()[go]
+                    pp[go] = probs(lg).cpu().numpy()[go].astype(np.float16)
+                    held[go], kind[go] = False, 6
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if (stuck | astray).any():
@@ -2146,7 +2200,7 @@ def play(a):
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
-                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"], "oracle": acc["oracle"]},"plan_m": None if mrun is None else round(mrun, 5),
+                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"], "oracle": acc["oracle"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -2301,6 +2355,9 @@ def play_args(argv):
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--coin-pay", type=float, default=0.1)
+    ap.add_argument("--star-reflex", type=int, default=0, help="1: when the eyes see what vanished at a remembered star (net.fast_star), push the stick toward it; buttons stay the policy's")
+    ap.add_argument("--star-q", type=float, default=0.995, help="the star sense fires above this quantile of its own recent per-frame scores")
+    ap.add_argument("--star-hold", type=int, default=20, help="ticks the reflex keeps going after the star was last seen")
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")

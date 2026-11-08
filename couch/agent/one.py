@@ -234,6 +234,7 @@ class Net(nn.Module):
         self.register_buffer("fast_rb", torch.zeros(0))
         self.register_buffer("fast_rmu", torch.zeros(0))
         self.register_buffer("fast_w2", torch.zeros(NA, 0))
+        self.register_buffer("fast_star", torch.zeros(0, 768))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))

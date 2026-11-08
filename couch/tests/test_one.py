@@ -2874,3 +2874,27 @@ def test_each_life_records_its_own_coins_and_the_next_life_starts_from_none(tmp_
     lives.end(1, 90, "death")
     rows = [json.loads(l) for l in open(tmp_path / "lives.jsonl")]
     assert [(r["body"], r["coins"]) for r in rows] == [(0, 3), (0, 2), (1, 1)]
+
+
+def test_the_star_reflex_ignores_what_is_always_on_screen_fires_on_a_new_star_and_pushes_toward_it():
+    one = drv()
+    torch.manual_seed(0)
+    key = torch.nn.functional.normalize(torch.randn(1, 768), dim=-1)
+    n = 2
+    sense = one.StarSense(key, n, torch.device("cpu"), q=0.99, hold=5)
+    noise = lambda: torch.nn.functional.normalize(torch.randn(n, 300, 768), dim=-1)
+    lit = np.ones(n, bool)
+    fired, spots = [], []
+    for t in range(2600):
+        p = noise()
+        p[:, 15] = key[0]
+        if t >= 2550:
+            p[0, 2 * 20 + 18] = key[0]
+        f = sense(p, t, lit).copy()
+        fired.append(f)
+        spots += [tuple(sense.rc[i]) for i in np.flatnonzero(f)]
+    fired = np.array(fired)
+    assert fired[2100:2550].mean() < 0.03 and (0, 15) not in spots
+    assert fired[2550:, 0].mean() > 0.9 and not fired[2550:, 1].any()
+    assert sense.active(2599)[0] and not sense.active(2599)[1]
+    assert sense.cells()[0] == 24
