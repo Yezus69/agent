@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 05:40): with NO teacher, judge or LLM the agent learns to collect coins from its own HUD pays - frozen copies +26 (R473) and +39 percent (R474, merged 3 learners) in lock-step, +18.5 percent in REAL TIME (R476 PP); pounds and stars do not improve
+# State (core, 2026-11-08 12:00): no teacher, judge or LLM - a star sense learned in one shot from the agent's own star + a stick reflex turned 5 of 5 finished Chomp releases into the star, median 2 min (R479; before: 18 of 39, ~10 min); coins +18.5 percent in real time (R476)
 
 ## Where the system stands (the truth, with sources)
 
@@ -25,9 +25,6 @@
   the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
   per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
   body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
-- Offline on O39's control replay (scratchpad off/*.py, session 79f8067c): critic r 0.80 on held-out 33-s returns, death in
-  10 s AUC 0.98; solved actor held-out r 0.07 vs 0.00 shuffled (old writer -0.001). Leverage novelty (AUC 0.64) and per-button
-  uncertainty are not usable drives. The critic from own pays with the -1 per death values the post area -0.41..-0.49.
 - **R466 VN / R467 BR (11-07):** with D032's -1 per death the learner learns caution (deaths -33 percent, coins -29) and avoids
   the Chomp even when an oracle pays the pound.
 
@@ -54,16 +51,19 @@
   frame-to-pad p50 53 ms, p95 109 ms. Deaths equal, stars 0 / 0, post pounds 14 vs 4 (lock-step R474 26 vs 26: not shown).
   lives.jsonl now records coins per life (since R476) so coin reads can be bootstrapped over bodies.
 
-## Next, in order (the owner, 11-08 06:00: "more coins doesn't show progress, a star does"; several stars, no LLM, no judge)
+## Star sense and reflex (11-08, commits 2ff62c3b..d7fd2b51; memory project-closed-form-actor-critic-2026-11-08-star.md)
 
-- **R477 [analysis]:** after a release the star is ON SCREEN a short walk away; bodies took it 26 min later or never (3 of 4).
-  If the agent walked to the star it sees, the star would follow the pounds within ~30 s and the present 33-s credit would
-  pay all three pounds (a burst of 3-4 s): no long horizon needed. The release is visible in own tokens (AUC 0.99, 3 lives).
-1. Offline, no fleet: a star memory from the agent's own star moments (frames before the HUD star count rose = what it
-   touched); test it lights on the star in post-release frames and not on coins or the HUD's star icon. Prior art: approach
-   bonuses taught camera spinning and idling (09-21..09-30), so approach must come from the star pay, not a bonus.
-2. Card: merged learner + the star memory as the planner's goal; primary release-to-star time and stars per release.
-- **Odds:** several Chomp stars from frozen weights via this chain about 10 percent; different stars under 5.
+- R477: after the Chomp's release the star is on screen; bodies kept pounding the stump for minutes (habit), star 6-26 min later.
+- Key = the DINOv3 768 patch that VANISHED when the HUD star count rose (scripts/star_key.py, one own star, kept in net.fast_star).
+  64-d tokens, whole-frame gemb and the planner's reach head do not find the star (R477 numbers, scratchpad off/*.py).
+- StarSense (scripts/one.py): per-position running mean removed (HUD icon never fires), 98th-percentile bar, steady 5-of-8
+  frames at one spot (sparkles out, R478), habituation to chased shapes that never pay (v3, tested). Reflex: stick only, toward
+  the sighting, 2 s; decisions go to the writer, so star pay credits them. --star-reflex 1.
+- R479 PP (O60): 5/5 finished releases -> star, release to touch 57-349 s (median 117); 5 stars in 124 body-h; most sightings
+  were door/bridge star emblems (v3 fixes). Pounds are still outside the 33-s credit (first sighting 13-67 s after release).
+1. O61-learn (11:32-12:30): learner + reflex vs learner, seed 9107; reflex alone frozen on the PRO 5000.
+2. O62-read: frozen reads of both learners with the reflex OFF (the claim) and ON, seed 9811. Then a real-time read (H5).
+- Odds: O61 reflex learner more stars than plain 45 percent; reflex-off frozen copy more stars 15 percent.
 
 ## Still true
 
