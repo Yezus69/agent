@@ -1,4 +1,4 @@
-# State (core, 2026-11-07 22:25): no teacher from here (owner 11-07 night). The closed-form actor-critic learns the pound in 30 min when told the outcome (R468, quarantined); on its own HUD pays one hour moves coins nothing over plain play (R469, R470) but doubled post pounds unpaid (R470, P~0.06); O53 continues its statistics for a second hour
+# State (core, 2026-11-07 23:30): with NO teacher, judge or LLM the closed-form actor-critic, accumulating its own HUD coin and star pays across hours, pounds the Chain Chomp's post at about 2x the start network and took the Chomp's star in hour 2 (R471 PP); the copy frozen after hour 1 did not keep it; O54 tests the copy frozen after hour 2
 
 ## Where the system stands (the truth, with sources)
 
@@ -38,10 +38,8 @@
   fixed -1 per death beats a true +3 per pound. Offline, the HUD-only critic (a death only ends the life) rates the post top 0.028,
   beside 0.022, 1,000-3,000 u away 0.018: the death zone comes from D032's -1, not from the game.
 
-- **R468 SP (O50-oracle, quarantined, D059 death cost 0):** oracle 3.0 per pound landing, minutes 30-60 solve 15 pounds on 10
-  bodies vs shuffled 2 on 2 (bootstrap over bodies CI 2.1-39x, P <= 1.3x 0.003); oracle pays by 15 min 5,2,7,8 vs 2,7,2,0;
-  lives with 2+ pounds 6 vs 2, with 3 1 vs 1; deaths 18.7 vs 18.2, coins 26.7 vs 25.0; stars 0 vs 1. B0 answered for this
-  learner: the outcome sense blocks the pound, not the learner, once the fixed death cost is off.
+- **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
+  the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
 - **R469 VN (O51-hud0, own HUD pays only, death cost 0):** coins 23.2 vs 23.9 (-3 percent, CI -21..+19), pounds 2 vs 9; the fast
   layer moved no more than its control (logit change 0.057 vs 0.051): coins at 0.1 each are too weak a pay, R466's change came
   from the -1 per death.
@@ -52,17 +50,19 @@
 - **R470 VN (O52-coins, own HUD pays, --write 1000, death cost 0, vs shuffled and the frozen start network):** coins 30-60
   25.2 vs frozen 24.4 (+3 percent, CI -13..+22), shuffled 18.1 (random writes of that size hurt play); deaths -25 percent vs
   frozen but the shuffled arm's fell too; unpaid pounds on the post 20 vs 10 vs 10 (P ratio <= 1 ~0.06), lives with 2+ pounds 8/4/2.
-- Offline (scratchpad off/actor_hud.py, O39 control keys): HUD-only actor held-out r 0.054 vs shuffled 0.010 - coins carry a
-  move signal, too weak to show in one hour. Kept replays hold no star inside their windows.
 
-## Next, in order (the owner, 11-07 night: improve with no judge or teacher; "humans figure it out on their own")
+- **R471 PP (O53-hour2, statistics continued from O52, seed 9292):** pounds per body-h solve 0.668 vs start 0.308 (CI 1.14-4.36x,
+  P <= 1.3x 0.06), shuffled 0.212, hour-1 frozen copy 0.361 (1.15x, CI 0.43-2.76: not kept frozen); lives with 3 pounds 4 vs
+  0/0/0; one star: body 17 pounded 3 times in 3 s, the Chomp broke free, the same life took the gate star 8.6 min later (sheets
+  checked). Coins +13 percent vs start (CI -6..+37). The pound rate rises within each learning hour (0.45 -> 0.69, 0.48 -> 0.86).
 
-1. O53-hour2 (running 22:20-23:21): writers continue O52's statistics (--write-from, 8770d79e) on seed 9292; primary pounds,
-   continuing solve vs frozen start; the learner frozen after hour 1 is the frozen point of the curve. Read with
-   /tmp/claude-1000/-home-yezus-agent/79f8067c-a316-410e-947f-3a5ec68aab98/scratchpad/{pounds,curve,boot52}.py.
-2. If pounds replicate: keep accumulating hour by hour, each hour a frozen point beside the start network (the learning curve).
-   If not: the own HUD pays are too sparse for the act; the next lever is an own sense of world change for the pound.
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. O53 pounds >1.3x frozen: 35.
+## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
+
+1. O54-hour3 (running 23:24-00:25, seed 9393): primary = copy frozen after 2 hours vs start network, pounds per body-h; beside
+   it the third continuing hour. Read with scratchpad pounds.py, curve.py, boot53.py (session 79f8067c).
+2. If the 2-hour frozen copy pounds more: keep accumulating hour by hour, a frozen point each hour (the learning curve), and
+   read stars per body-h from the frozen points. If not: find what the continuing arm has that the frozen copy lacks.
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent. O54 frozen 2-h > 1.3x: 30.
 
 ## Still true
 
