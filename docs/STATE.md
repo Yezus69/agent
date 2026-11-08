@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 01:35): with NO teacher, judge or LLM the closed-form actor-critic learns from its own HUD coin and star pays across hours and its 3-h frozen copy collects 26 percent more coins than the start network (R473 SP, pre-registered); O56 merges three parallel learners for more experience per hour
+# State (core, 2026-11-08 03:35): with NO teacher, judge or LLM the agent learns to collect coins from its own HUD pays - frozen copies +26 (R473) and +39 percent (R474, merged 3 learners), pre-registered, three seeds; pounds and stars do not improve
 
 ## Where the system stands (the truth, with sources)
 
@@ -28,15 +28,9 @@
 - Offline on O39's control replay (scratchpad off/*.py, session 79f8067c): critic r 0.80 on held-out 33-s returns, death in
   10 s AUC 0.98; solved actor held-out r 0.07 vs 0.00 shuffled (old writer -0.001). Leverage novelty (AUC 0.64) and per-button
   uncertainty are not usable drives. The critic from own pays with the -1 per death values the post area -0.41..-0.49.
-- **R466 VN (O48-solve):** minutes 30-60 solve vs shuffled: deaths 12.9 vs 19.2 per body-h (-33 percent, CI -43..-21; solve falls
-  15.1 -> 12.9 -> 12.4 -> 13.4 while the control rises 16.8 -> 20.2), coins 18.2 vs 25.6 (-29 percent, CI -41..-15, the primary),
-  pounds 17 vs 22, time within 1,000 u of the post 9.9 vs 17.1 percent, still share 0.47 vs 0.38, stars 0 vs 1. The rule
-  optimises; the objective (death -1, coin +0.1) buys safety, as the offline critic predicted.
+- **R466 VN / R467 BR (11-07):** with D032's -1 per death the learner learns caution (deaths -33 percent, coins -29) and avoids
+  the Chomp even when an oracle pays the pound.
 
-- **R467 BR (O49-oracle, quarantined):** with a telemetry oracle paying 3.0 per pound landing, the learner got 9 oracle pays (card
-  needed 10; control 15) and pounded 4 vs 8 in minutes 30-60; deaths -44 percent, half the time near the post. Fear from the
-  fixed -1 per death beats a true +3 per pound. Offline, the HUD-only critic (a death only ends the life) rates the post top 0.028,
-  beside 0.022, 1,000-3,000 u away 0.018: the death zone comes from D032's -1, not from the game.
 
 - **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
   the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
@@ -47,23 +41,25 @@
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
 
-- **R470 VN (O52):** hour 1 of own HUD pays (--write 1000): coins = start network, unpaid pounds 2x (P~0.06).
 
 - **R471 PP (O53):** hour 2 continued (--write-from): pounds 2.1x the start network, the Chomp's star; 1-h copy kept nothing.
-- **R472 VN (O54):** 2-h frozen copy pounds only 1.2x (primary missed) but coins +31 percent (post hoc).
 
-- **R473 SP (O55-coins-read, pre-registered, seed 9494):** 3-h frozen copy 28.84 coins per body-h vs start 22.93 (+26, CI +10..+44),
-  shuffled 3-h copy -6 (CI -19..+8): credit, not writing, makes the gain; pounds 0.69 vs 0.34 per body-h. Start network over four
-  seeds 24.3, 23.2, 21.6, 22.9; learning arm 24.0, 26.2, 27.9, 28.9; frozen copies 24.1 (1 h), 28.2 (2 h), 28.8 (3 h). Lock-step.
+- **R473 SP (O55, pre-registered, seed 9494):** 3-h frozen copy +26 percent coins vs start (CI +10..+44), shuffled copy -6.
+
+- **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
+  copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
+  (CI -8..+24): the coin curve flattens near 30. Pounds 0.48 vs 0.48, stars 0 vs 1 (the start network).
+- **Why stars do not move:** in every star life the star came 5.7-22 min after the third pound; the critic's horizon is 33 s
+  (gamma 0.997), so a star can never credit the pounds or the release, and from the release the bodies wander for minutes.
 
 ## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
 
-1. O56-three (running 01:32-03:30): three learners continue the 4-h statistics for 55 min each (seeds 9601-9603), merged
-   (scripts/merge_write.py: sums since the common base, test), then a 55-min frozen read at seed 9604: merged copy vs start
-   network (primary, falsifier <= +10 percent) vs 3-h copy (the curve) vs shuffled 3-h copy.
-2. Then: a frozen read paced in real time for B1 (H5), and keep adding merged hours while the curve rises; stars per body-h
-   from the frozen points (every star so far is the Chomp's gate star, in all arms).
-- **Odds (calibrated):** O56 merged copy > +10 percent: 50. Several different stars from a long run: under 5 percent.
+1. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, frozen reads paced in
+   real time (H5) - the lock-step reads so far pass no rung.
+2. Stars with no teacher: long-horizon credit (gamma 0.9999, ~17-min horizon) so a star can pay the release and the pounds,
+   fresh statistics, three merged learners; odds of a star-rate gain in 2 h about 10-15 percent. A world-change sense for the
+   pound (the post sinks) is the other missing piece; R195's button-contingency sense fired on jumps, not interactions.
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent.
 
 ## Still true
 
