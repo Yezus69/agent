@@ -531,16 +531,16 @@ class Lives:
         self.path, self.n = Path(run) / "lives.jsonl", n
         self.lid, self.start, self.paid, self.vpeak = np.full(n, int(lid0)), np.zeros(n, int), np.zeros(n), np.full(n, -1e9)
         self.claim, self.new, self.fires, self.peak = np.zeros(n), np.zeros(n, int), np.zeros(n, int), np.full(n, -1.0)
-        self.spans, self.star_at = {}, {}
+        self.spans, self.star_at, self.coins = {}, {}, np.zeros(n, int)
 
     def end(self, i, t, why, lay=0):
-        jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4),
+        jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4), "coins": int(self.coins[i]),
                           "vpeak": round(float(self.vpeak[i]), 4), "claim": round(float(self.claim[i]), 4), "new_places": int(self.new[i]), "fires": int(self.fires[i]),
                           "peak": round(float(self.peak[i]), 4), "lay": int(lay)})
         star = 1e6 if why == "star" else 0.0
         self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t), float(self.vpeak[i]) + star, why, float(self.claim[i]) + star, int(self.new[i]))
         self.lid[i] += 1
-        self.start[i], self.paid[i], self.vpeak[i], self.claim[i], self.new[i], self.fires[i], self.peak[i] = t, 0.0, -1e9, 0.0, 0, 0, -1.0
+        self.start[i], self.paid[i], self.vpeak[i], self.claim[i], self.new[i], self.fires[i], self.peak[i], self.coins[i] = t, 0.0, -1e9, 0.0, 0, 0, -1.0, 0
 
     def mark_star(self, i, t):
         for k, s in self.spans.items():
@@ -1817,6 +1817,7 @@ def play(a):
                     ring.reward(tick + off, int(i), float(v), counter=True)
                     acc[kind] += c_
                     lives.paid[i] += v
+                    lives.coins[i] += c_ if kind == "coin" else 0
                     if kind == "star":
                         if learn:
                             hit = np.arange(tick + off - 2, tick + off + 4)

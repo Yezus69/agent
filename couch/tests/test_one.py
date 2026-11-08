@@ -2862,3 +2862,15 @@ def test_merged_writers_add_what_each_learned_since_their_common_start_and_solve
         assert torch.allclose(getattr(m, k).double(), want.double(), rtol=1e-4, atol=1e-4), k
     m.solve()
     assert float(nets[2].fast_w.abs().sum()) > 0 and not torch.allclose(nets[2].fast_w, nets[0].fast_w)
+
+
+def test_each_life_records_its_own_coins_and_the_next_life_starts_from_none(tmp_path):
+    lives = drv().Lives(tmp_path, 2)
+    lives.coins[0] += 3
+    lives.coins[1] += 1
+    lives.end(0, 50, "death")
+    lives.coins[0] += 2
+    lives.end(0, 90, "death")
+    lives.end(1, 90, "death")
+    rows = [json.loads(l) for l in open(tmp_path / "lives.jsonl")]
+    assert [(r["body"], r["coins"]) for r in rows] == [(0, 3), (0, 2), (1, 1)]

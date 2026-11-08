@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 03:35): with NO teacher, judge or LLM the agent learns to collect coins from its own HUD pays - frozen copies +26 (R473) and +39 percent (R474, merged 3 learners), pre-registered, three seeds; pounds and stars do not improve
+# State (core, 2026-11-08 05:40): with NO teacher, judge or LLM the agent learns to collect coins from its own HUD pays - frozen copies +26 (R473) and +39 percent (R474, merged 3 learners) in lock-step, +18.5 percent in REAL TIME (R476 PP); pounds and stars do not improve
 
 ## Where the system stands (the truth, with sources)
 
@@ -31,7 +31,6 @@
 - **R466 VN / R467 BR (11-07):** with D032's -1 per death the learner learns caution (deaths -33 percent, coins -29) and avoids
   the Chomp even when an oracle pays the pound.
 
-
 - **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
   the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
 - **R469 VN (O51-hud0, own HUD pays only, death cost 0):** coins 23.2 vs 23.9 (-3 percent, CI -21..+19), pounds 2 vs 9; the fast
@@ -41,11 +40,8 @@
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
 
-
 - **R471 PP (O53):** hour 2 continued (--write-from): pounds 2.1x the start network, the Chomp's star; 1-h copy kept nothing.
-
 - **R473 SP (O55, pre-registered, seed 9494):** 3-h frozen copy +26 percent coins vs start (CI +10..+44), shuffled copy -6.
-
 - **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
   copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
   (CI -8..+24): the coin curve flattens near 30. Pounds 0.48 vs 0.48, stars 0 vs 1 (the start network).
@@ -54,15 +50,20 @@
 
 - **R475 BR (O57-rt):** real-time read with 32 bodies and three arms: 10-11 percent late decisions in every arm (the planner now
   costs 18 ms vs 13 on 11-05). With 24 bodies and two arms (O58-rt) late decisions are 0.5 percent.
+- **R476 PP (O58-rt, real time, seed 9701, 39.4 body-h per arm):** merged copy 26.05 coins per body-h vs start 21.95 (+18.5,
+  CI +4..+35, P <= +10 percent 0.13): the gain survives real time at half its lock-step size. Late decisions 0.6 / 0.4 percent,
+  frame-to-pad p50 53 ms, p95 109 ms. Deaths equal, stars 0 / 0, post pounds 14 vs 4 (lock-step R474 26 vs 26: not shown).
+  lives.jsonl now records coins per life (since R476) so coin reads can be bootstrapped over bodies.
 
 ## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
 
-1. O58-rt (running 03:44-05:26, seed 9701): the merged copy vs the start network in REAL TIME (H5), coins per body-h, falsifier
-   <= +10 percent. Read with scratchpad coins3.py-style minute bootstrap (session 79f8067c).
-2. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, real-time reads.
-3. Stars with no teacher: long-horizon credit (gamma 0.9999) so a star can pay the release and the pounds (stars come 5.7-22 min
+1. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, real-time reads.
+2. Stars with no teacher: long-horizon credit (gamma 0.9999) so a star can pay the release and the pounds (stars come 5.7-22 min
    after the third pound; the critic's horizon is 33 s); a world-change sense for the pound is the other missing piece.
-- **Odds (calibrated):** O58 > +10 percent: 50. Several different stars from a long run started now: under 5 percent.
+   Stars are ~1 per 100 body-h, too rare for any credit rule to learn from in hours; the star rate cannot be an A/B primary,
+   so a star card's primary is pound landings on the post and 3-pound lives.
+- **Odds (calibrated):** several different stars from a long run started now: under 5 percent; a gamma-0.9999 learner raising
+   post pounds: about 10 percent.
 
 ## Still true
 
