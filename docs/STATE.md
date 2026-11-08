@@ -40,7 +40,6 @@
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
 
-- **R471 PP (O53):** hour 2 continued (--write-from): pounds 2.1x the start network, the Chomp's star; 1-h copy kept nothing.
 - **R473 SP (O55, pre-registered, seed 9494):** 3-h frozen copy +26 percent coins vs start (CI +10..+44), shuffled copy -6.
 - **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
   copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
@@ -55,15 +54,16 @@
   frame-to-pad p50 53 ms, p95 109 ms. Deaths equal, stars 0 / 0, post pounds 14 vs 4 (lock-step R474 26 vs 26: not shown).
   lives.jsonl now records coins per life (since R476) so coin reads can be bootstrapped over bodies.
 
-## Next, in order (the owner, 11-07 night: improve with no judge or teacher)
+## Next, in order (the owner, 11-08 06:00: "more coins doesn't show progress, a star does"; several stars, no LLM, no judge)
 
-1. Owner: ratify a new protected question in place of Q4 (Terra-paid, outdated): B1 on the own coin curve, real-time reads.
-2. Stars with no teacher: long-horizon credit (gamma 0.9999) so a star can pay the release and the pounds (stars come 5.7-22 min
-   after the third pound; the critic's horizon is 33 s); a world-change sense for the pound is the other missing piece.
-   Stars are ~1 per 100 body-h, too rare for any credit rule to learn from in hours; the star rate cannot be an A/B primary,
-   so a star card's primary is pound landings on the post and 3-pound lives.
-- **Odds (calibrated):** several different stars from a long run started now: under 5 percent; a gamma-0.9999 learner raising
-   post pounds: about 10 percent.
+- **R477 [analysis]:** after a release the star is ON SCREEN a short walk away; bodies took it 26 min later or never (3 of 4).
+  If the agent walked to the star it sees, the star would follow the pounds within ~30 s and the present 33-s credit would
+  pay all three pounds (a burst of 3-4 s): no long horizon needed. The release is visible in own tokens (AUC 0.99, 3 lives).
+1. Offline, no fleet: a star memory from the agent's own star moments (frames before the HUD star count rose = what it
+   touched); test it lights on the star in post-release frames and not on coins or the HUD's star icon. Prior art: approach
+   bonuses taught camera spinning and idling (09-21..09-30), so approach must come from the star pay, not a bonus.
+2. Card: merged learner + the star memory as the planner's goal; primary release-to-star time and stars per release.
+- **Odds:** several Chomp stars from frozen weights via this chain about 10 percent; different stars under 5.
 
 ## Still true
 
