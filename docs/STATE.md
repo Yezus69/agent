@@ -25,7 +25,6 @@
   the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
   per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
   body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
-- **R466/R467 (11-07):** with -1 per death the learner learns caution and avoids the Chomp even when an oracle pays the pound.
 - **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
   the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
 - **R469 VN (O51):** own HUD pays at --write 100: the fast layer moved no more than its control; from O52 on --write 1000.
@@ -36,8 +35,7 @@
 - **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
   copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
   (CI -8..+24): the coin curve flattens near 30. Pounds 0.48 vs 0.48, stars 0 vs 1 (the start network).
-- **Why stars do not move:** in every star life the star came 5.7-22 min after the third pound; the critic's horizon is 33 s
-  (gamma 0.997), so a star can never credit the pounds or the release, and from the release the bodies wander for minutes.
+- **Why stars did not move:** without the reflex the star came 6-22 min after the pounds (bodies kept pounding the stump).
 
 - **R475 BR (O57-rt):** real time needs at most 24 bodies and two arms (32 x 3: 10-11 percent late decisions).
 - **R476 PP (O58-rt, real time, seed 9701, 39.4 body-h per arm):** merged copy 26.05 coins per body-h vs start 21.95 (+18.5,
