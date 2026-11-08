@@ -60,10 +60,11 @@
 - R480 PP (O61, seed 9107): learner + reflex 3 stars, plain learner 0, reflex alone 2; 10 of 10 finished releases with the
   reflex became stars, median 68.5 s to the touch (vs 18 of 41 without, P 0.001). Extra pounds (46 vs 23) came from the reflex
   itself, from minute 0, not from star credit. v3 had a mean bug (fixed 61636f7b).
-1. O62-read (12:28-13:27): frozen reads of O61's learners, reflex OFF (claim) and ON, seed 9811.
-2. O63-rt: real time (H5), O61 reflex weights, reflex on vs off, 24 bodies x 2, 100 min.
-3. Then merged reflex learners for hours: a star 1 min after the release is worth ~8 at the release (50 x 0.997^600), so star
-  credit can now reach the pounds; read pounds and stars in frozen copies with the reflex off.
+- R481 UP (O62, seed 9811): reflex-learned weights with the reflex OFF 2 stars vs 0, but 11-13 min after release: the walk
+  to the star was NOT learned into the weights; same weights pounded 38 (off) vs 13 (on): per-arm pounds are noise.
+1. O64-three (13:24-14:25): three reflex learners from O61's statistics, merged. Then O63-rt (H5) on the merged weights.
+2. Open: the reflex is code (innate orienting; the star it seeks is learned in one shot). Weights-only stars need the walk
+   and the pounds learned; next idea: things that vanished before a star (post, Chomp) as second-order attractors.
 
 ## Still true
 
