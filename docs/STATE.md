@@ -27,7 +27,6 @@
   body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
 - **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
   the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
-- **R469 VN (O51):** own HUD pays at --write 100: the fast layer moved no more than its control; from O52 on --write 1000.
 - Offline on O39 control keys (scratchpad off/poundsense.py, 9 post landings, small): after a pound on the post vs one on open
   ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
   R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
