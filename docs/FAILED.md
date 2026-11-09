@@ -465,6 +465,12 @@ switch, and G3 sat at -0.110 until windows could (+0.008 one hour later, +0.070 
 only after it agrees with it on the planner's own pools (the WM foot cost ran against dyn's at Spearman -0.82).
 
 ## Credit and learners
+- **Arrow-of-time sense as the act-level outcome (R503 VN, 11-09, scripts/arrow.py)** - a linear potential on the fast
+  features, fit from own lives so later moments read higher (its sudden rises = a lasting change), read leave-one-run-out on
+  the 22 star windows: own stars AUC 0.91-0.98, the Chomp's release 0.60 (0 of 18 above random q99), post pounds vs other
+  pounds 0.5; most events are course entries and transitions. Same-place pairs (own place head) did not help (release
+  0.46-0.58). Why: from time order alone the release is one lasting change among many (coins, entries, deaths); only a sense
+  trained on own stars singles it out (R501's precursor, 18 of 18). Revisit only with patch-level tokens, not the trunk state.
 - **Precursor sense in the planner's 3-s search (R495 VN, 11-09, --precursor-plan)** - a ridge sense of how soon an own star
   follows each trunk state (scripts/precursor.py, star windows of own stars, held-out AUC 1.0, Spearman 0.82) is real: high at
   the Chomp's walls and with the star in view. Added to the frozen planner as each candidate's imagined 3-s rise (centred, in
