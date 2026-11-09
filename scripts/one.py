@@ -2539,8 +2539,8 @@ def play(a):
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
                 with torch.no_grad():
-                    where = e_now if a.novelty_space == "view" else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
-                nv = nov(where, lit_now, t).astype(np.float32)
+                    spot = e_now if a.novelty_space == "view" else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
+                nv = nov(spot, lit_now, t).astype(np.float32)
                 if a.novelty_progress:
                     phi_np = nv
                 if a.novelty_reward > 0:
