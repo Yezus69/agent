@@ -9,14 +9,14 @@ falsifier: an instrument failure (a crash, ms per tick above 150, novelty rows c
 primary: lives whose highest point after landing is above 1,600 (and 2,000), per arm; closest approach to the summit (3,702, 4,193, -3,956); course cells (200 units) visited and their curve over the run (scripts/climb_read.py); HUD stars as the exam
 base_rate: lives peaking above 1,600 after landing 0 of 1,284 (start) and 1 of 1,889 (evolve_a) course lives; closest approach 4,343 and 3,874; cells 1,706 and 1,952
 base_rate_source: R500
-max_hours: 3.5
+max_hours: 2
 codex_budget_pct: 0
 p_success: 0.2
-stop: instrument failures only (first window at 15 live minutes); the planned end at 180 live minutes
+stop: instrument failures only (first window at 15 live minutes); the planned end at 110 live minutes
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   B=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
-  F="--frozen 1 --envs 32 --minutes 180 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --ckpt $B/net.pt --lost-s 1000000 --seed 9311 --archive 1"
+  F="--frozen 1 --envs 32 --minutes 110 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --ckpt $B/net.pt --lost-s 1000000 --seed 9311 --archive 1"
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/nov --device cuda:0 --gpus 0 $F --novelty-progress 1 > $LAB_RUN/nov.log 2>&1 &
   sleep 20
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/base --device cuda:1 --gpus 1 $F > $LAB_RUN/base.log 2>&1 &
@@ -33,5 +33,5 @@ mean cosine of the whole-frame embedding to its 16 nearest in a uniform reservoi
 0-10 by its running 1-99 percent range) replaces the progress sense in the practice engine (O79-trace checks the plumbing).
 It steers only where bodies go and practise; the policy is frozen and nothing pays for rarity. The yoked arm runs the same
 engine on another body's rarity, so a gain must come from each body steering by what it itself sees. The frontier archive
-grows within the run, so the climb curve over the 180 minutes is the agent's own exploration memory at work. Lock-step on all
+grows within the run, so the climb curve over the 110 minutes is the agent's own exploration memory at work. Lock-step on all
 three GPUs (no real-time pads, so the PRO 5000 is fine).
