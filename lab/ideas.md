@@ -168,3 +168,14 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   (net.fast_star) then only picks the target, replacing the hand-written reflex. Prior: learned stick servo 58-60 percent of
   1-s motion within 45 degrees vs random 34-37 (09-24, 10-16); image goals +5-7 points; target pixels switch identity (R088).
 
+- **2026-11-08 night, owner: the core truth of how life learned without a teacher, turned into code.** His words: "think of the
+  very first biological structure ... It didn't had any teacher superior than it ... figure that core deep truth ... out and
+  convert that into code for our game playing agent." Answer (claude-opus-5-5): nothing is taught; whatever keeps existing,
+  exists; Price's equation (the change of an average trait = its covariance with copies left) needs heritable variation,
+  selection by the real consequence of whole lives, and copying of the winner. The agent had none: 32 identical bodies (Fisher:
+  fitness rises at the rate of its heritable variance, ours is zero), credit only for the 33 s before a pay, no copying of what
+  succeeded. Built (3e9009ad): per-body genomes (4 low-rank rules on policy logits, planner proposals and practice move values),
+  copied only by stars the body reads off its own HUD; control copies random bodies. Prior: `lab.py prior evolution population
+  PBT genetic neuroevolution fitness darwin` 0 hits; the 50-architecture catalogue has no population selection; BIOLOGICAL_LEARNING
+  (10-26) said an outer evolutionary loop should wait until an inner loop learns (the coin learner now does, R473/R474). Running
+  as O67-evolve (11-08 19:44) and its continuations O68-O71; the frozen population read after the night is the read.

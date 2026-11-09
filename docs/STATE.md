@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 18:00, handoff): the owner judged this session a failure - with no teacher, judge or LLM the weights learned coins, not stars; stars came only from a hand-written reflex, which he rejected as the mechanism
+# State (core, 2026-11-08 20:00): evolution running overnight - per-body genomes copied only by own-sensed stars (O67-O71); before that, the weights learned coins, not stars, and the hand-written reflex was rejected
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -37,13 +37,17 @@
   not fire on it; whole-frame goal embeddings and the planner's reach head do not find the star (R477, analysis files below).
 - Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
-## Next session (nothing is running; GPUs idle)
+## Running (11-08 night): selection by consequences (owner 11-08 night: "the core deep truth" of life without a teacher)
 
-1. Six-line status, then ask the owner what he wants; he said "you failed". Do not relaunch any reflex or star-sense card.
-2. Queued (lab/ideas.md, 11-08): (a) a sense of persistent world changes the agent causes (post sinks, Chomp leaves, gate
-   breaks) as pay and credit; (b) 'bring what I see to me' learned by hindsight from all own motion. Neither built; both need
-   an offline test first (on R431's full-frame capture) and his pick. Run scripts/lab.py prior before proposing.
-3. Propose a protected question to replace Q4 only with his ratification (charter protocol 9).
+- Built 3e9009ad: each body carries a genome (4 low-rank rules on policy logits, planner proposals, practice move values; RMS
+  0.6 logit, 0.15 act value); a star the body reads off its own HUD copies its genome (mutated) over the 4 genomes with fewest
+  stars per body-h (age >= 1 body-h); --breed-shuffle 1 copies a random body instead (control). Two populations of 64 (two
+  processes each) share runs/lab/evolve-2026-11-08/{evolve,control}; paired seeds. Start: R474 merged coin learner, --write 0.
+- O67-evolve 19:44 (100 min), then O68-O71 launched one after another by a driver (touch runs/lab/evolve-2026-11-08/HOLD to
+  stop the chain between cards). Tally: scripts/evolve_tally.py <card run dirs>. Champion: scripts/champion.py <pop dir> <net>
+  <out>. Next: record each card's result; then a frozen read of both populations (--pop-from <dir> --pop-offset 0/32
+  --breed 0 --genomes 4) and of the start network. Odds of a clear star or release gain by morning about 15 percent.
+- Still queued (lab/ideas.md): a sense of persistent world changes the agent causes; 'bring what I see to me' by hindsight.
 
 ## How to run (what worked today)
 
@@ -63,11 +67,12 @@
   20261108-132400/merged; sense-input merged 26.0 M rows (failed): runs/lab/O65-sense/20261108-163207/merged (needs
   --star-sense 1 to play).
 
-## Code (all tests pass: 220; test_adapter_sm64 close/lease is timing-flaky)
+## Code (all tests pass: 394; test_adapter_sm64 close/lease is timing-flaky)
 
 - scripts/one.py: Writer (closed-form actor-critic; pad_stats pads old stats for new inputs), StarSense (key, steadiness,
-  habituation, features), flags --star-reflex / --star-sense / --sense-scale / --star-q / --star-hold (all off by default).
-  couch/agent/one.py: net buffers fast_w, fast_w2, fast_w3 (sense weights), fast_star (key); act(h, e, s).
+  habituation, features), flags --star-reflex / --star-sense / --sense-scale / --star-q / --star-hold (all off by default);
+  Population (genomes, births, shared directory; --genomes / --breed / --breed-shuffle / --pop-dir / --pop-from).
+  couch/agent/one.py: net buffers fast_w, fast_w2, fast_w3, fast_star, fast_gv/gu/gq (a genome); act(h, e, s, g); gene_out.
 - scripts/star_key.py: writes the vanished patch of a run's star events into a copy of a net.
 
 ## Still true
