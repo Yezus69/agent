@@ -383,6 +383,7 @@ def test_processes_learn_as_one_through_a_pool_the_lead_steps_on_everyones_credi
     assert lead.stats["pool"] == 2 and lead.stats["agree"] > 0.5 and gain > 1e-4, (lead.stats, gain)
     w.solve()
     assert torch.equal(layer(net), layer(lead_net)) and not torch.equal(layer(net), f0) and w.stats["steps"] == 1, "it plays the lead's policy"
+    assert w.stats["policy_mark"] == lead.stats["policy_mark"] > 0
     part = torch.load(tmp_path / "pool" / "part_1.pt", weights_only=False)
     assert part["td"].shape[0] == 2 and part["ng"].shape == (2,)
     part["time"] -= 1000.0

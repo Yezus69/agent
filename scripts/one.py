@@ -578,6 +578,7 @@ class Bouts(Writer):
         if len(xs):
             self.stats["logit_rms"] = round(float((xs @ torch.cat([self.net.fast_w, self.net.fast_w2], 1).T).pow(2).mean().sqrt()), 4)
         self.stats["steps"] += 1
+        self.stats["policy_mark"] = round(float(self.net.fast_w.abs().sum() + self.net.fast_w2.abs().sum() + self.net.fast_h.abs().sum()), 3)
 
     def life(self, i):
         ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
@@ -656,7 +657,7 @@ class Bouts(Writer):
             self.net.fast_w.copy_(F[:, :d])
             self.net.fast_w2 = F[:, d:].contiguous()
             self.net.fast_h = Fh[0].contiguous()
-            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1}
+            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1, "policy_mark": round(float(F.abs().sum() + Fh.abs().sum()), 3)}
             if pool:
                 tmp = Path(pool) / ".policy.tmp"
                 torch.save({"fast_w": self.net.fast_w.cpu(), "fast_w2": self.net.fast_w2.cpu(), "fast_h": self.net.fast_h.cpu()}, tmp)
