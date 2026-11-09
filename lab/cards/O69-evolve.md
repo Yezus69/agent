@@ -16,7 +16,7 @@ command: |
   B=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
   P=/home/yezus/agent/runs/lab/evolve-2026-11-08
   for f in $P/evolve/state_0.pt $P/evolve/state_1.pt $P/control/state_0.pt $P/control/state_1.pt; do test -f $f || { echo "missing $f: nothing to continue"; exit 1; }; done
-  G="--frozen 1 --envs 32 --minutes 100 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --ckpt $B/net.pt --genomes 4 --genome-scale 0.6 --genome-qscale 0.15 --breed 4 --breed-min-age 1.0 --mutate 0.25 --jitter 0.1 --star-window 6000"
+  G="--frozen 1 --envs 32 --minutes 100 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --ckpt $B/net.pt --genomes 4 --genome-scale 0.6 --genome-qscale 0.15 --breed 4 --breed-min-age 1.0 --mutate 0.25 --jitter 0.1 --star-window 12000"
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/evolve0 --device cuda:0 --gpus 0 --seed 7121 --archive 1 --pop-dir $P/evolve --pop-proc 0 $G > $LAB_RUN/evolve0.log 2>&1 &
   sleep 20
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/control0 --device cuda:1 --gpus 1 --seed 7121 --archive 1 --pop-dir $P/control --pop-proc 0 --breed-shuffle 1 $G > $LAB_RUN/control0.log 2>&1 &
@@ -32,3 +32,4 @@ command: |
 processes load state_<proc>.pt from runs/lab/evolve-2026-11-08/{evolve,control}, so genomes keep their ages and stars and can
 be replaced from the first star. Archives only on one process per arm (contact sheets), to save disk.
 Amended 11-08 20:30 before launch: --star-window 6000 saves each own star's last 10 game-minutes of trunk states and pads (and two random bodies') for offline precursor learning; play is unchanged (84e197a0).
+Amended 11-08 21:45 before launch: --star-window 12000 (20 game-minutes): without the reflex the star comes a median 10 minutes after the release (R479), so a 10-minute window often misses the pounds; play is unchanged.

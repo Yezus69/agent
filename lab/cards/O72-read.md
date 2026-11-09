@@ -16,7 +16,7 @@ command: |
   B=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
   P=/home/yezus/agent/runs/lab/evolve-2026-11-08
   for f in $P/evolve/state_0.pt $P/evolve/state_1.pt $P/control/state_0.pt $P/control/state_1.pt; do test -f $f || { echo "missing $f"; exit 1; }; done
-  F="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --star-window 6000 --ckpt $B/net.pt"
+  F="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --star-window 12000 --ckpt $B/net.pt"
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/evolve_a --device cuda:0 --gpus 0 --seed 7301 --genomes 4 --pop-from $P/evolve --pop-offset 0 --breed 0 $F > $LAB_RUN/evolve_a.log 2>&1 &
   sleep 20
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/control_a --device cuda:1 --gpus 1 --seed 7301 --genomes 4 --pop-from $P/control --pop-offset 0 --breed 0 $F > $LAB_RUN/control_a.log 2>&1 &
@@ -33,3 +33,4 @@ command: |
 its final 64 genomes (offset 0 and 32), loaded read-only from runs/lab/evolve-2026-11-08 (no shared directory, no copies, so
 nothing is written back). The start network plays as identical clones. Seeds 7301/7302 are new and paired across arms.
 Amended 11-08 20:30 before launch: --star-window 6000 saves each own star's last 10 game-minutes of trunk states and pads (and two random bodies') for offline precursor learning; play is unchanged (84e197a0).
+Amended 11-08 21:45 before launch: --star-window 12000 (20 game-minutes): without the reflex the star comes a median 10 minutes after the release (R479), so a 10-minute window often misses the pounds; play is unchanged.
