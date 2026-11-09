@@ -1,4 +1,4 @@
-# State (core, 2026-11-09 02:35): an own-star precursor sense is real but moved nothing in the 3-s planner (R495) and was hacked as a reward (R497); O76 aims the practice engine with it
+# State (core, 2026-11-09 04:25): the own-star precursor is real but values the result of the decisive act, not the act (0.09 while pounding, 0.55 after the release); three uses null or hacked (R495, R497, R499); O72 then O78 running
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -47,8 +47,11 @@
 - In the 3-s planner (--precursor-plan) it moved nothing (R495 VN): flat where bodies spend 85 percent of course time.
 - Paid to the learner per tick (--precursor-reward) it was hacked (R497 VN): the sense rose tenfold, post pounds 0.57x the
   shuffled twin's. Never pay a learned sense as the goal; O75-read NR (R498).
-- Running: O76-swap (02:31-04:16): the frozen practice engine ranks its frontier spots by phi (--precursor-progress, lost
-  resets off) vs shuffled phi (seed 7441) and vs the usual progress sense (seed 7442). If it passes, O77-rt (real time) next.
+- Ranking the practice engine's frontier (--precursor-progress) moved nothing (R499 VN). Why, measured: phi reads 0.09 while
+  bodies pound the post before a release, 0.55 just after, 0.84 before the star - it values the act's result, not the act.
+- Its sudden rises found all 13 telemetry releases (scripts/precursor_jump.py); a second sense of the next rise rises before
+  releases (held-out AUC 0.64). Running: O72-read (04:12-06:00, evolution populations frozen); then O78-swap2 (frontier ranked
+  by the second sense) launches by itself if its refit keeps its pre-set lines (scratchpad next78.sh).
 
 ## How to run (what worked today)
 
