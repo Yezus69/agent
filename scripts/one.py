@@ -448,7 +448,8 @@ class Surprise:
 
 
 def switch_chance(base, tempo, gate, k):
-    return np.clip(1.0 / (1.0 + np.exp(-(math.log(base / (1.0 - base)) + np.asarray(tempo, np.float64) - k * np.asarray(gate, np.float64)))), 0.01, 0.99)
+    base = np.asarray(base, np.float64)
+    return np.clip(1.0 / (1.0 + np.exp(-(np.log(base / (1.0 - base)) + np.asarray(tempo, np.float64) - k * np.asarray(gate, np.float64)))), 0.01, 0.99)
 
 
 class Bouts(Writer):
@@ -469,6 +470,8 @@ class Bouts(Writer):
             self.nc, self.ns, self.rows, self.lived = float(old["nc"]), float(old["ns"]), float(old["rows"]), int(old["lived"])
         else:
             s = float(a.write_prior) / self.N if self.N else 0.0
+            sv = min(1.0, float(a.write_prior_v) / max(float(self.rows), 1.0))
+            self.Av, self.bv, self.rows = self.Av * sv, self.bv * sv, float(self.rows) * sv
             self.Ga, self.nc, self.ns = self.Ga * s, float(a.write_prior) if self.N else 0.0, 0.0
             self.Fa = torch.cat([self.Fa * s, torch.zeros(1, **f64)])
             self.Bc, self.T = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, self.nw, self.da, self.dc, device=dev)
@@ -857,8 +860,8 @@ class Precursor:
 
 
 class Novelty:
-    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0):
-        self.n, self.dev, self.cap, self.k, self.every, self.scale = n, dev, cap, k, every, scale
+    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0, floor=0.0):
+        self.n, self.dev, self.cap, self.k, self.every, self.scale, self.floor = n, dev, cap, k, every, scale, floor
         self.R, self.m, self.seen, self.raw = None, 0, 0, collections.deque(maxlen=20000)
         self.lo, self.hi, self.rng, self.perm = None, None, np.random.default_rng(seed + 505), None
         if yoke and n > 1:
@@ -869,7 +872,7 @@ class Novelty:
     def add(self, x):
         for v in x:
             self.seen += 1
-            j = self.m if self.m < self.cap else int(self.rng.integers(self.seen))
+            j = self.m if self.m < self.cap else int(self.rng.integers(self.cap)) if self.rng.random() < max(self.cap / self.seen, self.floor) else self.cap
             if j < self.cap:
                 self.R[j] = v
                 self.m = max(self.m, j + 1)
@@ -2326,11 +2329,16 @@ def play(a):
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
-    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke) if a.novelty_progress or a.novelty_reward > 0 else None
+    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke, floor=a.novelty_floor) if a.novelty_progress or a.novelty_reward > 0 else None
+    tstat = None
+    if a.novelty_space == "where":
+        from couch.agent.one import where
+        tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
     if nov is not None and a.novelty_from:
         nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
+    haz = np.full(n, max(a.bout, 1e-6))
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2530,7 +2538,9 @@ def play(a):
                 prec_acc[1] += float(phi_p[lit_now].sum())
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
-                nv = nov(e_now if a.novelty_space == "view" else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1), lit_now, t).astype(np.float32)
+                with torch.no_grad():
+                    where = e_now if a.novelty_space == "view" else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
+                nv = nov(where, lit_now, t).astype(np.float32)
                 if a.novelty_progress:
                     phi_np = nv
                 if a.novelty_reward > 0:
@@ -2549,12 +2559,13 @@ def play(a):
                 np.add.at(lives.new, li[front.born[got] == t], 1)
             born = np.asarray(first, bool) | (lives.lid != lid_seen)
             lid_seen = lives.lid.copy()
-            phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
+            phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
+                pay_now[i] += v if a.write_progress else 0.0
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -2634,9 +2645,10 @@ def play(a):
                 with torch.no_grad():
                     v_now, tempo = net.worth(h).cpu().numpy().astype(np.float64), net.tempo(h).cpu().numpy().astype(np.float64)
                 gate = surprise(v_now, pay_now, lit_now, born)
-                p_sw = switch_chance(a.bout, tempo, gate, a.bout_gate)
+                p_sw = switch_chance(haz, tempo, gate, a.bout_gate)
                 free_sw = lit_now & ~born
                 fresh = np.where(free_sw, rng.random(n) < p_sw, born)
+                haz = np.where(fresh, np.clip(a.bout * a.bout_spread ** rng.uniform(-1.0, 1.0, n), 1e-3, 0.9), haz)
                 bacc.update(sw=int((fresh & free_sw).sum()), free=int(free_sw.sum()), p=float(p_sw[free_sw].sum()), gate2=float((gate[free_sw] ** 2).sum()), tempo2=float((tempo[free_sw] ** 2).sum()))
             else:
                 fresh = ~mode & (rng.random(n) >= a.stick)
@@ -3032,6 +3044,7 @@ def play_args(argv):
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
     ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
@@ -3059,7 +3072,11 @@ def play_args(argv):
     ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
     ap.add_argument("--novelty-reward", type=float, default=0.0, help="the learner is paid this times the rarity of where each body is, each lit tick, centred and scaled by its running mean and spread (places habituate as the memory fills; 0: off)")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
-    ap.add_argument("--novelty-space", default="view", choices=("view", "state"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (tells places apart across lives at AUC 0.92-0.93 on the star windows, R505)")
+    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
+    ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
+    ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
+    ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
+    ap.add_argument("--novelty-floor", type=float, default=0.0, help="a new state replaces a remembered one with at least this chance, so the memory keeps habituating at any age (0: a uniform sample of all history, which habituates ever more slowly)")
     ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
     ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
     ap.add_argument("--novelty-cap", type=int, default=65536)

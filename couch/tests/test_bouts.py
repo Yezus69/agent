@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -180,6 +180,7 @@ def test_surprise_lowers_the_chance_of_a_switch_when_things_go_better_than_expec
     assert gate[0] > 0 > gate[1] and p[0] < p[2] < p[1] and abs(p[2] - 0.1) < 1e-9
     assert np.allclose(switch_chance(0.1, np.zeros(3), gate, 0.0), 0.1), "gate strength 0 leaves the innate chance"
     assert switch_chance(0.1, np.array([1.0]), np.zeros(1), 1.0)[0] > 0.1
+    assert np.allclose(switch_chance(np.array([0.03, 0.3]), np.zeros(2), np.zeros(2), 1.0), [0.03, 0.3]), "each held decision keeps the switch chance it drew"
     s = Surprise(2, 0.99)
     s(np.zeros(2), np.array([1.0, 0.0]), np.ones(2, bool), np.zeros(2, bool), warm=1)
     gate = s(np.zeros(2), np.zeros(2), np.ones(2, bool), np.zeros(2, bool), warm=1)
@@ -232,3 +233,27 @@ def test_a_held_decision_learner_starts_from_a_lifetime_writer_keeping_its_criti
     assert w.ready and torch.equal(w.Av, old.Av) and torch.equal(w.bv, old.bv) and w.rows == float(old.rows)
     assert torch.allclose(w.Ga, old.Ga * 50.0 / old.N) and w.nc == 50.0 and w.Fa.shape == (NA + 1,)
     assert float(w.Bc.abs().sum()) == 0.0 and w.T.shape == (2, NA + 1, w.da, w.dc), "old credit under dithered decisions does not enter the new window"
+    w2 = learner(net, n, write_from=str(tmp_path / "writer.pt"), write_prior_v=240.0)
+    assert torch.allclose(w2.Av, old.Av * 240.0 / old.rows) and abs(w2.rows - 240.0) < 1e-6, "the old pay's critic is a prior the new pay soon outweighs"
+
+
+def test_where_pools_the_frame_tokens_so_a_shifted_view_of_the_same_scene_reads_as_the_same_place():
+    from couch.agent.one import where
+    g = torch.Generator().manual_seed(0)
+    x = torch.randint(-60, 60, (2, 15, 20, 64), generator=g).to(torch.int8)
+    mu, sd = torch.zeros(64), torch.ones(64)
+    a, b = where(x, mu, sd), where(torch.roll(x, 3, 2), mu, sd)
+    assert a.shape == (2, 64) and torch.allclose(a.norm(dim=-1), torch.ones(2), atol=1e-5)
+    assert torch.allclose(a, b, atol=1e-5) and float((a[0] * a[1]).sum()) < 0.9
+
+
+def test_a_memory_with_a_floor_keeps_taking_new_states_at_any_age():
+    from scripts.one import Novelty
+    took = {}
+    for floor in (0.0, 0.5):
+        nov = Novelty(1, torch.device("cpu"), cap=64, k=4, every=1, floor=floor)
+        nov.R = torch.zeros(64, 8)
+        nov.m, nov.seen = 64, 10 ** 9
+        nov.add(torch.ones(400, 8))
+        took[floor] = int((nov.R.sum(-1) > 0).sum())
+    assert took[0.0] == 0 and took[0.5] > 40, took

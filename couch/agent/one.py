@@ -987,22 +987,9 @@ def publish(obj, path):
     tmp.replace(path)
 
 
-class Place(nn.Module):
-    def __init__(self, k=64):
-        super().__init__()
-        self.net = nn.Sequential(nn.Conv2d(K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 256, 3, 2, 1), nn.GELU(), nn.Flatten(),
-                                 nn.Linear(256 * 4 * 5, 512), nn.GELU(), nn.Linear(512, k))
-
-    def forward(self, x):
-        return F.normalize(self.net(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2)).float(), dim=-1)
-
-
-def place_loss(za, zp, life, tick, temp=0.1, gap=150):
-    near = (life[:, None] == life[None, :]) & ((tick[:, None] - tick[None, :]).abs() < gap)
-    near.fill_diagonal_(False)
-    lg = (za @ zp.T / temp).masked_fill(near, float("-inf"))
-    lab = torch.arange(len(za), device=za.device)
-    return 0.5 * (F.cross_entropy(lg, lab) + F.cross_entropy(lg.T, lab))
+def where(x, mu, sd, p=3.0):
+    v = (tok(x.reshape(-1, *GRID, K)) - mu) / sd
+    return F.normalize(torch.sign(v.mean((1, 2))) * v.abs().pow(p).mean((1, 2)).pow(1.0 / p), dim=-1)
 
 
 class Health(nn.Module):
