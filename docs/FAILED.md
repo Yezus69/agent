@@ -471,6 +471,11 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   units of its own spread, matched shuffled control), it moved nothing: pounds 1.08x (CI 0.79-1.48), time within 1,000 units of
   the post 14.7 vs 14.5 percent. The sense is flat (median 0.011) where bodies spend 85 percent of course time, so a 3-s step
   sees no slope. Paid per tick it can reach a 33-s critic (O74-learn); as a potential-shaped pay a critic cancels it (R487).
+- **Own-star precursor paid to the learner each tick (R497 VN, 11-09, --precursor-reward)** - the closed-form learner raised
+  the sense tenfold (0.02 to 0.2, above any star-less body's 99th percentile) and pounded the post 0.57x as often as its
+  shuffled-sense twin (CI 0.36-0.96), no release or star: a learned predictor of reward, maximised as reward, is hacked
+  (Goodhart; Skinner's superstition - presses, camera and standing still changed, not the trip to the post). Use such a sense
+  to choose where to go or what to practise, with the real reward checking it; never pay it as the goal.
 - **Selection by own stars over per-body genomes (R486, R490, 11-08, --genomes --breed)** - copies follow the rule across
   processes, but genomes of RMS 0.6 logit move press rates only 1.2-1.5x the clones' spread, and ~15 stars per arm a night is
   one generation: evolve 8 vs control 3 stars over two cards (P 0.11, both started identical). Selection needs far more
