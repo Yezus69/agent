@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -350,3 +350,20 @@ def test_an_open_rarity_scale_keeps_telling_rarer_from_rare_beyond_its_usual_ran
         out[top] = nov(torch.cat([near(0.05), near(1.0), near(5.0)]), np.ones(3, bool), 100)
     assert out[1.0][1] == out[1.0][2] == 10.0 and out[1.0][0] < 10.0, out[1.0]
     assert out[100.0][2] > out[100.0][1] > 10.0 > out[100.0][0], out[100.0]
+
+
+def test_agreement_is_averaged_over_solves_so_one_lucky_solve_writes_almost_nothing_and_steady_agreement_builds():
+    net, w, k = event(write=1e6, write_step=0.5, write_agree=1000.0)
+    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    w.solve()
+    first = float((torch.cat([net.fast_w, net.fast_w2], 1) - f0).norm())
+    seen = [w.stats["agree"]]
+    for _ in range(30):
+        w.solve()
+        seen.append(w.stats["agree"])
+    net2, w2, k2 = event(write=1e6, write_step=0.5)
+    g0 = torch.cat([net2.fast_w, net2.fast_w2], 1).clone()
+    w2.solve()
+    instant = float((torch.cat([net2.fast_w, net2.fast_w2], 1) - g0).norm())
+    assert 0 < seen[0] < 0.11 and first < 0.25 * instant, (seen[0], first, instant)
+    assert all(b > a for a, b in zip(seen, seen[1:])) and seen[-1] > 0.9, seen[::10]

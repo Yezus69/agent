@@ -468,6 +468,7 @@ class Bouts(Writer):
         self.Bl, self.nl, self.nls = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, **f64), torch.zeros(2, **f64)
         self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(2, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
+        self.cbar = dict(old.get("cbar", {}))
         if old.get("bout"):
             for k in ("Fa", "Bc", "T", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
                 setattr(self, k, old[k].to(dev))
@@ -576,9 +577,11 @@ class Bouts(Writer):
                 rhs = (B / cnt[:, :, None]).reshape(2 * self.nw, self.da).T
                 return (a.write * torch.linalg.solve(C, rhs).T.reshape(2, self.nw, self.da) / den[None, :, None]).float()
 
-            def blend(x, g0, g1):
+            def blend(x, g0, g1, key):
                 u0, u1 = x @ g0.T, x @ g1.T
-                c = float((u0 * u1).sum() / (u0.norm() * u1.norm() + 1e-12))
+                now = float((u0 * u1).sum() / (u0.norm() * u1.norm() + 1e-12))
+                rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
+                c = self.cbar[key] = rc * self.cbar.get(key, 0.0) + (1.0 - rc) * now
                 step = 0.5 * (g0 + g1)
                 rms = float((x @ step.T).pow(2).mean().sqrt())
                 keep = max(0.0, 2.0 * c / (1.0 + c)) * min(1.0, lim / max(rms, 1e-12))
@@ -591,18 +594,18 @@ class Bouts(Writer):
             step, hstep = torch.zeros(NA, self.da, device=self.dev), torch.zeros(1, self.da, device=self.dev)
             if float(self.ng.min()) >= a.write_min:
                 G = natural(self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), self.ng, self.ngs)
-                s1, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA])
-                h1, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
+                s1, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree")
+                h1, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_tempo")
                 step, hstep = step + s1, hstep + h1
             if a.write_long > 0 and float(self.ng.min()) >= a.write_min:
                 G = natural(self.Bm, self.ng, self.ngs)
-                s1, self.stats["agree_long"], self.stats["long_rms"] = blend(xs, G[0, :NA], G[1, :NA])
-                h1, self.stats["agree_long_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
+                s1, self.stats["agree_long"], self.stats["long_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_long")
+                h1, self.stats["agree_long_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_long_tempo")
                 step, hstep = step + s1, hstep + h1
             if a.write_life > 0 and float(self.nl.min()) >= a.write_min:
                 G = natural(self.Bl, self.nl, self.nls)
-                s1, self.stats["agree_life"], self.stats["life_rms"] = blend(xs, G[0, :NA], G[1, :NA])
-                h1, self.stats["agree_life_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
+                s1, self.stats["agree_life"], self.stats["life_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_life")
+                h1, self.stats["agree_life_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_life_tempo")
                 step, hstep = step + s1, hstep + h1
             F, self.stats["logit_rms"] = capped(xs, torch.cat([self.net.fast_w, self.net.fast_w2], 1) + step)
             Fh, self.stats["tempo_rms"] = capped(xt, (self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da, device=self.dev))[None] + hstep)
@@ -620,7 +623,7 @@ class Bouts(Writer):
 
     def save(self, path):
         torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm")}
-                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "bout": True, "stats": self.stats}, path)
+                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "cbar": self.cbar, "bout": True, "stats": self.stats}, path)
 
 
 TEMPER = (("kappa", "log", 0.5, 8.0), ("still", "logit", 0.02, 0.8), ("cdmg", "log", 0.02, 0.5), ("plan_death_cost", "log", 0.1, 5.0), ("tail", "add", 0, 8),
@@ -3086,6 +3089,7 @@ def play_args(argv):
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the two halves' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
     ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
     ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the two halves agree (0: off)")
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
