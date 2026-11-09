@@ -1,4 +1,4 @@
-# State (core, 2026-11-09 14:40, handoff): target Big Bob-omb on the Summit (D061). A learner paid for rarity of place reaches the mountain's foot on its own but has not climbed (R510-R513). RUNNING: O90-gen1 (to ~15:20) and O91-extra (to ~16:00), six rarity-paid learners; next = pool them into generation 2
+# State (core, 2026-11-09 14:35, handoff): target Big Bob-omb on the Summit (D061). A learner paid for rarity of place reaches the mountain's foot on its own but has not climbed (R510-R513). NOTHING RUNNING: the owner stopped O90-gen1 and O91-extra at 14:30 (R514, R515 UP; all learner state kept) and said not to start a new session
 
 ## The owner's binding direction (his words in the transcripts)
 
@@ -33,18 +33,17 @@
 - Infrastructure: 2 of ~17 arms died on "SM64 shard did not answer in 300 s" after a failed game restart (two processes per GPU);
   rerun the arm (O88-shuf did). Saved state (net.pt, writer.pt, novelty.pt, frontier.npz) is written every ~15 min.
 
-## Running now and exactly what to do next
+## Stopped at 14:30 on the owner's order, and what the next step would be (only when he asks)
 
-- O90-gen1 (runs/lab/O90-gen1/20261109-133559): pre-merged O89 learn + O86 learn + O86 full (merge_write.py over O56's writer,
-  merge_novelty.py) into start/; learn1 = 0.001 pay, learn2 = 0.003 pay + --write-cap 2.0, learn3 = 0.001 + rarity steering;
-  100 live min; at the end it merges itself into merged/ and writes climb.json. At 48 min: no climb yet, healthy.
-- O91-extra (runs/lab/O91-extra/20261109-141536): from O90's start/; x1 = 0.003 + cap 2.0 + steering, x2 = 0.01 + cap 3.0,
-  x3 = x1 + --practise 60; 100 min; climb.json only (no merge). Camera presses 0.64-0.72 (farming line 0.85).
-- When both end: record O90 and O91 (scripts/lab.py result); compare the six learners on lives above 1,600, closest summit
-  approach and new cells; build generation 2 by merging all six over O90's start/writer.pt (merge_write.py <out>
-  <O90>/start/writer.pt <six run dirs>; merge_novelty.py <out> <six run dirs>), each learner keeping its own frontier.npz
-  lineage (O90-gen1.md is the template), with the winning lever in more arms; frozen read of each generation's merged net.pt vs
-  the start and a shuffled lineage (O87-read.md is the template).
+- O90-gen1 (runs/lab/O90-gen1/20261109-133559, R514): pre-merged O89 learn + O86 learn + O86 full into start/; learn1 = 0.001
+  pay, learn2 = 0.003 pay + --write-cap 2.0, learn3 = 0.001 + rarity steering; stopped at ~55 of 100 min, no end merge; one life
+  above 1,600 (learn1, 1,675), closest 5,318.
+- O91-extra (runs/lab/O91-extra/20261109-141536, R515): from O90's start/; x1 = 0.003 + cap 2.0 + steering, x2 = 0.01 + cap 3.0,
+  x3 = x1 + --practise 60; stopped at ~15 min; healthy, nothing to compare yet.
+- Every learner's net.pt, writer.pt, novelty.pt and frontier.npz are kept. The next generation, if wanted: merge the six over
+  O90's start/writer.pt (merge_write.py <out> <O90>/start/writer.pt <six run dirs>; merge_novelty.py <out> <six run dirs>), each
+  learner keeping its own frontier.npz lineage (O90-gen1.md is the template); frozen read of each merged net.pt vs the start and a
+  shuffled lineage (O87-read.md is the template).
 - If nothing climbs after two generations: the foot needs a capability, not more time - look at what the learner does there
   (high_sheet.py style sheets of the closest moments) before building; Q4's frontier found the spiral path once in 680 lives.
 
