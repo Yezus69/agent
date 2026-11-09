@@ -154,3 +154,22 @@ def test_a_star_window_holds_the_last_ticks_of_the_star_taker_first_in_time_orde
     S = O.History(tmp_path, 4, 3, 50, seed=1)
     S.add(np.zeros((4, 3)), np.zeros((4, 8), np.uint8), np.zeros(4), np.ones(4, bool))
     assert S.window(0)["ticks"].tolist() == [0]
+
+
+def test_the_precursor_pays_the_discounted_rise_of_its_sense_inside_a_life_and_nothing_across_lives_or_dark(tmp_path):
+    sys.path.insert(0, str(ROOT / "couch" / "tests"))
+    from test_one import fast_net
+    net, D = fast_net(0)
+    w = torch.randn(D) * 0.05
+    torch.save({"w": w, "b": 0.5}, tmp_path / "p.pt")
+    P = O.Precursor(tmp_path / "p.pt", 2, "cpu", beta=2.0, gamma=0.9)
+    hs = [torch.randn(2, net.d) for _ in range(4)]
+    want = [(net.fast_x(x).float() @ w + 0.5).clamp(0, 1).numpy() for x in hs]
+    phi0, pay0 = P(net, hs[0], [0, 0], [True, True])
+    assert np.allclose(phi0, want[0], atol=1e-5) and not pay0.any()
+    phi1, pay1 = P(net, hs[1], [0, 1], [True, True])
+    assert np.isclose(pay1[0], 2.0 * (0.9 * want[1][0] - want[0][0]), atol=1e-5) and pay1[1] == 0
+    phi2, pay2 = P(net, hs[2], [0, 1], [False, True])
+    assert pay2[0] == 0 and np.isclose(pay2[1], 2.0 * (0.9 * want[2][1] - want[1][1]), atol=1e-5)
+    phi3, pay3 = P(net, hs[3], [0, 1], [True, True])
+    assert pay3[0] == 0

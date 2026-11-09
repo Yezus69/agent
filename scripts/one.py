@@ -672,6 +672,22 @@ class History:
             th.join(120)
 
 
+class Precursor:
+    def __init__(self, path, n, dev, beta, gamma):
+        st = torch.load(path, map_location=dev, weights_only=False)
+        self.w, self.b, self.beta, self.g = st["w"].to(dev).float(), float(st["b"]), float(beta), float(gamma)
+        self.prev, self.lid = np.full(n, np.nan), np.full(n, -1, np.int64)
+
+    def __call__(self, net, h, lid, lit):
+        with torch.no_grad():
+            phi = (net.fast_x(h).float() @ self.w + self.b).clamp(0.0, 1.0).cpu().numpy().astype(np.float64)
+        lid, lit = np.asarray(lid, np.int64), np.asarray(lit, bool)
+        same = (lid == self.lid) & lit & np.isfinite(self.prev)
+        pay = np.where(same, self.beta * (self.g * phi - np.nan_to_num(self.prev)), 0.0)
+        self.prev, self.lid = np.where(lit, phi, np.nan), lid.copy()
+        return phi, pay
+
+
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -2072,6 +2088,9 @@ def play(a):
         print(json.dumps({"population": pop.stats() | {"rank": pop.r, "D": pop.D, "proc": pop.k, "dir": str(pop.dir), "from": a.pop_from}}), flush=True)
     press_body = np.zeros((n, NB))
     hist_w = History(run, n, net.d, a.star_window, a.seed) if a.star_window > 0 else None
+    from couch.agent.one import GAMMA as GAMMA_
+    prec = Precursor(a.precursor, n, dev, a.precursor_pay, GAMMA_) if a.precursor else None
+    prec_acc = [0.0, 0.0, 0]
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2255,6 +2274,13 @@ def play(a):
             lit_now = ~np.asarray(dark, bool)
             if hist_w is not None:
                 hist_w.add(h.float().cpu().numpy(), prev_pad, lives.lid, lit_now)
+            if prec is not None:
+                phi_p, pay_p = prec(net, h, lives.lid, lit_now)
+                for i in np.flatnonzero(pay_p != 0):
+                    ring.reward(row, int(i), float(pay_p[i]), counter=True)
+                prec_acc[0] += float(pay_p.sum())
+                prec_acc[1] += float(phi_p[lit_now].sum())
+                prec_acc[2] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
@@ -2558,6 +2584,9 @@ def play(a):
                 press_body[:] = 0
                 if pop is not None:
                     rowl["pop"] = pop.stats()
+                if prec is not None:
+                    rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4)}
+                    prec_acc[:] = [0.0, 0.0, 0]
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
                     if now - t_wsave >= 900:
@@ -2735,6 +2764,8 @@ def play_args(argv):
     ap.add_argument("--pop-proc", type=int, default=0)
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
+    ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
+    ap.add_argument("--precursor-pay", type=float, default=5.0)
     ap.add_argument("--star-window", type=int, default=0, help="ticks of each body's own trunk states and pads kept in memory; each own star saves the star-taker's window and two random other bodies' (0: off)")
     ap.add_argument("--temper", type=float, default=0.0, help="spread of each body's temperament genes (log or logit units per standard deviation) over its planning and practice settings: search sharpness, still share, damage and death prices, tail, move choice mix and temperature, progress weight, optimism, win-stay threshold, practice length, move-on rise, try chance (0: every body uses the flags)")
     ap.add_argument("--temper-jitter", type=float, default=0.3, help="noise on each copied temperament gene, in standard deviations")
