@@ -188,3 +188,11 @@ def test_a_yoked_precursor_pays_each_body_another_bodys_rise_and_never_its_own(t
         p1, a1 = yoke(net, h, [0] * 5, [True] * 5)
         assert np.allclose(p0, p1) and np.allclose(a1, a0[yoke.perm])
     assert np.abs(a0).sum() > 0
+
+
+def test_a_shuffled_precursor_keeps_its_coefficients_but_not_their_places(tmp_path):
+    w = torch.arange(50, dtype=torch.float32)
+    torch.save({"w": w, "b": 0.25}, tmp_path / "p.pt")
+    a, b = O.Precursor(tmp_path / "p.pt", 2, "cpu", 1.0, 0.9), O.Precursor(tmp_path / "p.pt", 2, "cpu", 1.0, 0.9, seed=4, rand=1)
+    assert torch.equal(a.w, w) and b.b == a.b == 0.25
+    assert torch.equal(torch.sort(b.w).values, w) and (b.w != w).float().mean() > 0.9
