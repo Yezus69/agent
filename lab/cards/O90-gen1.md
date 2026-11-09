@@ -25,7 +25,7 @@ command: |
   L="--frozen 1 --envs 32 --minutes 100 --ev-pay 0 --write-progress 0 --death-cost 0 --write 1000 --novelty-reward 0.001 --novelty-space state --lost-s 1000000 --archive 1 --ckpt $S/net.pt --write-from $S/writer.pt --novelty-from $S/novelty.pt"
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn1 --device cuda:0 --gpus 0 --seed 9361 $L --front-from $A/frontier.npz > $LAB_RUN/learn1.log 2>&1 &
   sleep 20
-  ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn2 --device cuda:1 --gpus 1 --seed 9362 $L --front-from ${O6}learn/frontier.npz > $LAB_RUN/learn2.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn2 --device cuda:1 --gpus 1 --seed 9362 $L --novelty-reward 0.003 --write-cap 2.0 --front-from ${O6}learn/frontier.npz > $LAB_RUN/learn2.log 2>&1 &
   sleep 20
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn3 --device cuda:2 --gpus 2 --seed 9363 $L --novelty-progress 1 --front-from ${O6}full/frontier.npz > $LAB_RUN/learn3.log 2>&1 &
   wait
@@ -41,4 +41,6 @@ from here three learners learn in parallel and are pooled after every generation
 the common start, as O56-three did for coins; merge_novelty.py merges their memories so ground one learner explored stops
 paying the others). The same drive covers the later links: a rare state pays, whether it is higher ground, holding a boss or
 a star appearing, and a touched star pays 50. Each learner keeps its own lineage of remembered spots (frontier.npz).
-learn3 also steers its practice engine by rarity. Frozen reads of the merged weights (with controls) are separate cards.
+learn2 gets three times the rarity pay (0.003) and twice the trust region (--write-cap 2.0): at the foot the policy may need a larger
+departure from its habits than the 1.0 RMS logit cap allows (O89 at 85 minutes had not climbed). learn3 also steers its practice
+engine by rarity. Frozen reads of the merged weights (with controls) are separate cards.
