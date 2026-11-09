@@ -2299,6 +2299,8 @@ def play(a):
                 hist_w.add(h.float().cpu().numpy(), prev_pad, lives.lid, lit_now)
             if prec is not None:
                 phi_p, pay_p = prec(net, h, lives.lid, lit_now)
+                if a.precursor_progress:
+                    phi_np = phi_p.astype(np.float32)
                 if a.precursor_reward > 0:
                     pay_p = pay_p + prec.reward(phi_p, lit_now, a.precursor_reward)
                 for i in np.flatnonzero(pay_p != 0):
@@ -2613,7 +2615,7 @@ def play(a):
                 if pop is not None:
                     rowl["pop"] = pop.stats()
                 if prec is not None:
-                    rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4)}
+                    rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4), "progress": bool(a.precursor_progress), "phis_hi": round(float(np.quantile(phis, 0.9)), 4)}
                     prec_acc[:] = [0.0, 0.0, 0]
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -2795,6 +2797,7 @@ def play_args(argv):
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--precursor-pay", type=float, default=5.0)
     ap.add_argument("--precursor-reward", type=float, default=0.0, help="the learner is paid this times the precursor sense each lit tick, centred and scaled by its running mean and spread over lit bodies (a conditioned reinforcer: being where own stars came from pays; 0: off)")
+    ap.add_argument("--precursor-progress", type=int, default=0, help="the precursor sense replaces the progress sense wherever the play loop reads it: frontier spots, goals, practice tries, frontier pay, lost bodies (set --lost-s very large with it; the sense is flat far from stars)")
     ap.add_argument("--precursor-plan", type=float, default=0.0, help="weight of the imagined rise of the precursor sense over each plan in the planner's score (0: off)")
     ap.add_argument("--precursor-rand", type=int, default=0, help="control: the precursor's coefficients shuffled (same size, no learned direction), for both its pay and its plan term")
     ap.add_argument("--precursor-yoke", type=int, default=0, help="control: each body is paid the precursor rise of another body (a fixed derangement), so the pay has the same size but does not follow its own acts")
