@@ -457,7 +457,8 @@ class Bouts(Writer):
         super().__init__(net, n, dev, a)
         assert not self.k, "held decisions do not take the star sense"
         f64 = dict(device=dev, dtype=torch.float64)
-        self.nw = NA + 1
+        self.nw, self.da = NA + 1, self.da + 1
+        self.ridges, self.eig = [float(v) for v in str(a.write_ridges).split(",")], None
         old = torch.load(a.write_from, map_location="cpu", weights_only=False) if getattr(a, "write_from", "") else {}
         if not self.ready and net.fast_rf.shape == (self.d, self.nf):
             self.ready = True
@@ -470,24 +471,40 @@ class Bouts(Writer):
         self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
         self.cbar = dict(old.get("cbar", {}))
+        grow = lambda t, dims: torch.nn.functional.pad(t, [v for q in reversed(range(t.dim())) for v in (0, int(q in dims and t.shape[q] == self.da - 1))])
+        self.Ga = grow(self.Ga, (0, 1))
         if old.get("bout"):
-            for k in ("Fa", "Bc", "T", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
-                setattr(self, k, old[k].to(dev))
+            for k, dims in (("Fa", ()), ("Bc", (2,)), ("T", (2,)), ("ng", ()), ("ngs", ()), ("Bl", (2,)), ("nl", ()), ("nls", ()), ("Bm", (2,))):
+                setattr(self, k, grow(old[k], dims).to(dev))
             self.nc, self.ns, self.rows, self.lived = float(old["nc"]), float(old["ns"]), float(old["rows"]), int(old["lived"])
         else:
             s = float(a.write_prior) / self.N if self.N else 0.0
             sv = min(1.0, float(a.write_prior_v) / max(float(self.rows), 1.0))
             self.Av, self.bv, self.rows = self.Av * sv, self.bv * sv, float(self.rows) * sv
             self.Ga, self.nc, self.ns = self.Ga * s, float(a.write_prior) if self.N else 0.0, 0.0
+            self.Ga[-1, -1] = self.nc
             self.Fa = torch.cat([self.Fa * s, torch.zeros(1, **f64)])
             self.Bc, self.T = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, self.nw, self.da, self.dc, device=dev)
             self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
         self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
 
+    def keys(self, h, s=None):
+        x, xa = super().keys(h)
+        return x, torch.cat([xa, torch.ones(len(xa), 1, device=xa.device)], -1)
+
+    def layer(self):
+        hw = self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da - 1, device=self.dev)
+        return torch.cat([self.net.fast_w, self.net.fast_w2, self.net.fast_b[:, None]], 1), torch.cat([hw, self.net.fast_hb])[None]
+
+    def put(self, F, Fh):
+        self.net.fast_w.copy_(F[:, :self.d])
+        self.net.fast_w2, self.net.fast_b = F[:, self.d:-1].contiguous(), F[:, -1].contiguous()
+        self.net.fast_h, self.net.fast_hb = Fh[0, :-1].contiguous(), Fh[0, -1:].contiguous()
+
     @torch.no_grad()
     def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None):
         if not self.ready:
-            return super().see(row, h, pad, lg, made, drawn, lid)
+            return Writer.see(self, row, h, pad, lg, made, drawn, lid)
         from couch.agent.one import pad32, probs
         m = torch.as_tensor(np.asarray(made, bool), device=self.dev)
         f = torch.as_tensor(np.asarray(free, bool), device=self.dev)
@@ -573,12 +590,12 @@ class Bouts(Writer):
         except Exception:
             return
         self.policy_seen = f.stat().st_mtime_ns
-        self.net.fast_w.copy_(q["fast_w"])
-        self.net.fast_w2, self.net.fast_h = q["fast_w2"].contiguous(), q["fast_h"].contiguous()
+        F, Fh = q["F"].to(self.dev), q["Fh"].to(self.dev)
+        self.put(F, Fh)
         if len(xs):
-            self.stats["logit_rms"] = round(float((xs @ torch.cat([self.net.fast_w, self.net.fast_w2], 1).T).pow(2).mean().sqrt()), 4)
+            self.stats["logit_rms"] = round(float((xs @ F.T).pow(2).mean().sqrt()), 4)
         self.stats["steps"] += 1
-        self.stats["policy_mark"] = round(float(self.net.fast_w.abs().sum() + self.net.fast_w2.abs().sum() + self.net.fast_h.abs().sum()), 3)
+        self.stats["policy_mark"] = round(float(F.abs().sum() + Fh.abs().sum()), 3)
 
     def life(self, i):
         ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
@@ -615,52 +632,56 @@ class Bouts(Writer):
         if pool and not lead:
             self.follow(xs)
         if lead and a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32:
-            C = self.Ga / max(self.nc, 1.0) + a.write_ridge * eye(self.da)
+            if self.eig is None or self.stats["solves"] % int(a.write_eig) == 0:
+                lam, Q = torch.linalg.eigh(self.Ga / max(self.nc, 1.0))
+                self.eig = (lam.clamp(min=0.0), Q)
+            lam, Q = self.eig
             den = torch.cat([self.Fa[:NA] / max(self.nc, 1.0), self.Fa[NA:] / max(self.ns, 1.0)]) + 0.01
             lim = a.write_step * (1.0 - ra)
+            rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
 
-            def natural(B, n, ns):
-                cnt = torch.cat([n[:, None].expand(-1, NA), ns[:, None]], 1).clamp(min=1.0)
-                rhs = (B / cnt[:, :, None]).reshape(-1, self.da).T
-                return (a.write * torch.linalg.solve(C, rhs).T.reshape(len(B), self.nw, self.da) / den[None, :, None]).float()
-
-            def blend(x, G, n, key):
+            def blend(x, B, n, rows, key):
                 ok = torch.nonzero(n >= a.write_min / len(n))[:, 0]
                 if len(ok) < 2:
-                    return torch.zeros_like(G[0]), 0.0, 0.0
-                U = torch.stack([(x @ G[k].T).flatten() for k in ok.tolist()])
-                Un = U / (U.norm(dim=1, keepdim=True) + 1e-12)
-                pairs = (Un @ Un.T)[torch.triu(torch.ones(len(ok), len(ok), dtype=torch.bool, device=x.device), 1)]
-                now = float(pairs.mean()) - (float(pairs.std()) / len(pairs) ** 0.5 if len(ok) > 2 else 0.0)
-                rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
-                c = self.cbar[key] = rc * self.cbar.get(key, 0.0) + (1.0 - rc) * now
-                wk = (n[ok] / n[ok].sum()).float()
-                step = torch.einsum("k,kij->ij", wk, G[ok])
-                rms = float((x @ step.T).pow(2).mean().sqrt())
+                    return torch.zeros(rows.stop - rows.start, self.da, device=self.dev), 0.0, 0.0
+                P = (B[ok][:, rows] / n[ok][:, None, None].clamp(min=1.0)) @ Q
+                XQ, scale, wk = x.double() @ Q, a.write / den[rows], n[ok] / n[ok].sum()
+                up = torch.triu(torch.ones(len(ok), len(ok), dtype=torch.bool, device=self.dev), 1)
+                best = None
+                for rho in self.ridges:
+                    Gp = P / (lam + rho)
+                    U = (torch.einsum("se,kre->ksr", XQ, Gp) * scale).flatten(1)
+                    Un = U / (U.norm(dim=1, keepdim=True) + 1e-12)
+                    pr = (Un @ Un.T)[up]
+                    now = float(pr.mean()) - (float(pr.std()) / len(pr) ** 0.5 if len(ok) > 2 else 0.0)
+                    c = self.cbar[(key, rho)] = rc * self.cbar.get((key, rho), 0.0) + (1.0 - rc) * now
+                    if best is None or c > best[0]:
+                        best = (c, rho, Gp, U)
+                c, rho, Gp, U = best
+                rms = float(torch.einsum("k,ks->s", wk, U).pow(2).mean().sqrt())
                 cp = max(0.0, c)
                 keep = len(ok) * cp / (len(ok) * cp + 1.0 - cp) * min(1.0, lim / max(rms, 1e-12))
-                return step * keep, round(c, 4), round(rms * keep, 5)
+                self.stats[key + "_ridge"] = rho
+                return ((torch.einsum("k,kre->re", wk, Gp) @ Q.T) * scale[:, None] * keep).float(), round(c, 4), round(rms * keep, 5)
 
             def capped(x, F):
                 rms = float((x @ F.T).pow(2).mean().sqrt())
                 return (F * (a.write_cap / rms) if rms > a.write_cap else F), round(min(rms, a.write_cap), 4)
 
-            step, hstep = torch.zeros(NA, self.da, device=self.dev), torch.zeros(1, self.da, device=self.dev)
+            F, Fh = self.layer()
             for name, src, n, ns, on in (("agree", "td", "ng", "ngs", True), ("agree_long", "long", "ng", "ngs", a.write_long > 0), ("agree_life", "life", "nl", "nls", a.write_life > 0)):
                 if on and float(own[n].sum()) >= a.write_min:
-                    G = natural(own[src], own[n], own[ns])
-                    s1, self.stats[name], self.stats[{"agree": "step_rms", "agree_long": "long_rms", "agree_life": "life_rms"}[name]] = blend(xs, G[:, :NA], own[n], name)
-                    h1, self.stats[name + "_tempo"], _ = blend(xt, G[:, NA:], own[ns], name + "_tempo")
-                    step, hstep = step + s1, hstep + h1
-            F, self.stats["logit_rms"] = capped(xs, torch.cat([self.net.fast_w, self.net.fast_w2], 1) + step)
-            Fh, self.stats["tempo_rms"] = capped(xt, (self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da, device=self.dev))[None] + hstep)
-            self.net.fast_w.copy_(F[:, :d])
-            self.net.fast_w2 = F[:, d:].contiguous()
-            self.net.fast_h = Fh[0].contiguous()
-            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1, "policy_mark": round(float(F.abs().sum() + Fh.abs().sum()), 3)}
+                    s1, self.stats[name], self.stats[{"agree": "step_rms", "agree_long": "long_rms", "agree_life": "life_rms"}[name]] = blend(xs, own[src], own[n], slice(0, NA), name)
+                    h1, self.stats[name + "_tempo"], _ = blend(xt, own[src], own[ns], slice(NA, NA + 1), name + "_tempo")
+                    F, Fh = F + s1, Fh + h1
+            F, self.stats["logit_rms"] = capped(xs, F)
+            Fh, self.stats["tempo_rms"] = capped(xt, Fh)
+            self.put(F, Fh)
+            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1, "policy_mark": round(float(F.abs().sum() + Fh.abs().sum()), 3),
+                           "bias_rms": round(float(F[:, -1].pow(2).mean().sqrt()), 4), "tempo_bias": round(float(Fh[0, -1]), 4)}
             if pool:
                 tmp = Path(pool) / ".policy.tmp"
-                torch.save({"fast_w": self.net.fast_w.cpu(), "fast_w2": self.net.fast_w2.cpu(), "fast_h": self.net.fast_h.cpu()}, tmp)
+                torch.save({"F": F.cpu(), "Fh": Fh.cpu()}, tmp)
                 tmp.replace(Path(pool) / "policy.pt")
         for k in ("Bc", "T", "Fa", "Ga", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
             getattr(self, k).mul_(ra)
@@ -3138,6 +3159,8 @@ def play_args(argv):
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--write-ridges", default="1,3,10,30,100", help="held decisions: ridge strengths of the actor's solve, in whitened units; each solve uses, per credit path, the one whose steps the groups agree on most")
+    ap.add_argument("--write-eig", type=int, default=6, help="solves between eigendecompositions of the key statistics")
     ap.add_argument("--write-groups", type=int, default=4, help="held decisions: independent groups of bodies whose credit must agree before a step is written; with more than two, the mean agreement between pairs counts less its own standard error")
     ap.add_argument("--pool", default="", help="held decisions: a directory through which several processes learn as one - each writes the credit its bodies earned, the lead adds the others' to its own, takes the step and writes the policy, the rest play that policy")
     ap.add_argument("--pool-id", type=int, default=0)

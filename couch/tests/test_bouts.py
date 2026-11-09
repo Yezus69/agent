@@ -15,9 +15,13 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, write_ridges="1", write_eig=1, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
+
+
+def layer(net):
+    return torch.cat([net.fast_w, net.fast_w2, net.fast_b[:, None]], 1)
 
 
 def still(n):
@@ -125,13 +129,13 @@ def test_steps_add_up_and_each_solve_moves_the_policy_at_most_its_share_of_the_w
     net, w, k = event(write=1e6, write_step=0.5)
     ra = float(np.exp(-100 / 6000.0))
     xs = torch.cat([b[1][1][b[3]] for b in w.buf])
-    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    f0 = layer(net).clone()
     w.solve()
-    f1 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    f1 = layer(net).clone()
     rms1 = float((xs @ (f1 - f0).T).pow(2).mean().sqrt())
     assert abs(rms1 - 0.5 * (1 - ra) * 2 * w.stats["agree"] / (1 + w.stats["agree"])) < 1e-4, rms1
     w.solve()
-    f2 = torch.cat([net.fast_w, net.fast_w2], 1)
+    f2 = layer(net)
     s1, s2 = (f1 - f0).flatten(), (f2 - f1).flatten()
     assert float(torch.dot(s1, s2) / (s1.norm() * s2.norm())) > 0.999 and abs(float(s2.norm() / s1.norm()) - 1.0) < 0.02, "the same credit a solve later moves the layer by the same step again: steps add up"
     assert w.stats["steps"] == 2
@@ -139,7 +143,7 @@ def test_steps_add_up_and_each_solve_moves_the_policy_at_most_its_share_of_the_w
     xs3 = torch.cat([b[1][1][b[3]] for b in w3.buf])
     w3.solve()
     w3.solve()
-    assert float((xs3 @ torch.cat([net3.fast_w, net3.fast_w2], 1).T).pow(2).mean().sqrt()) <= 0.004 + 1e-6
+    assert float((xs3 @ layer(net3).T).pow(2).mean().sqrt()) <= 0.004 + 1e-6
     frozen_net, wf, kf = event(write_step=0.0)
     b = frozen_net.act(kf, None)[0].clone()
     wf.solve()
@@ -168,7 +172,7 @@ def test_the_tempo_learns_to_switch_where_switching_was_followed_by_pay_and_to_h
     up, w = tempo_case(True)
     down, _ = tempo_case(False)
     assert up > 1e-5 and down < -1e-5 and max(up, -down) < 3.9, (up, down)
-    assert w.net.fast_h.shape == (w.da,) and w.stats["agree_tempo"] > 0.9
+    assert w.net.fast_h.shape == (w.da - 1,) and w.net.fast_hb.shape == (1,) and w.stats["agree_tempo"] > 0.9
 
 
 def test_surprise_lowers_the_chance_of_a_switch_when_things_go_better_than_expected_and_raises_it_when_worse():
@@ -206,7 +210,7 @@ def test_a_saved_held_decision_learner_resumes_with_its_window_and_writes_the_sa
     w.solve()
     w2.solve()
     assert torch.allclose(net.fast_w, net2.fast_w, atol=1e-6) and torch.allclose(net.fast_w2, net2.fast_w2, atol=1e-6)
-    assert float(net.fast_w2.abs().sum()) > 0
+    assert float(net.fast_w2.abs().sum()) > 0 and float(net.fast_b.abs().sum()) > 0
     torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "net3.pt")
     net3, _ = load_net(tmp_path / "net3.pt", torch.device("cpu"))
     h = torch.randn(5, net.d)
@@ -231,7 +235,7 @@ def test_a_held_decision_learner_starts_from_a_lifetime_writer_keeping_its_criti
     old.save(tmp_path / "writer.pt")
     w = learner(net, n, write_from=str(tmp_path / "writer.pt"), write_prior=50.0)
     assert w.ready and torch.equal(w.Av, old.Av) and torch.equal(w.bv, old.bv) and w.rows == float(old.rows)
-    assert torch.allclose(w.Ga, old.Ga * 50.0 / old.N) and w.nc == 50.0 and w.Fa.shape == (NA + 1,)
+    assert torch.allclose(w.Ga[:-1, :-1], old.Ga * 50.0 / old.N) and float(w.Ga[-1, -1]) == 50.0 and float(w.Ga[-1, :-1].abs().sum()) == 0.0 and w.nc == 50.0 and w.Fa.shape == (NA + 1,)
     assert float(w.Bc.abs().sum()) == 0.0 and w.T.shape == (2, NA + 1, w.da, w.dc), "old credit under dithered decisions does not enter the new window"
     w2 = learner(net, n, write_from=str(tmp_path / "writer.pt"), write_prior_v=240.0)
     assert torch.allclose(w2.Av, old.Av * 240.0 / old.rows) and abs(w2.rows - 240.0) < 1e-6, "the old pay's critic is a prior the new pay soon outweighs"
@@ -354,23 +358,22 @@ def test_an_open_rarity_scale_keeps_telling_rarer_from_rare_beyond_its_usual_ran
 
 def test_agreement_is_averaged_over_solves_so_one_lucky_solve_writes_almost_nothing_and_steady_agreement_builds():
     net, w, k = event(write=1e6, write_step=0.5, write_agree=1000.0)
-    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    f0 = layer(net).clone()
     w.solve()
-    first = float((torch.cat([net.fast_w, net.fast_w2], 1) - f0).norm())
+    first = float((layer(net) - f0).norm())
     seen = [w.stats["agree"]]
     for _ in range(30):
         w.solve()
         seen.append(w.stats["agree"])
     net2, w2, k2 = event(write=1e6, write_step=0.5)
-    g0 = torch.cat([net2.fast_w, net2.fast_w2], 1).clone()
+    g0 = layer(net2).clone()
     w2.solve()
-    instant = float((torch.cat([net2.fast_w, net2.fast_w2], 1) - g0).norm())
+    instant = float((layer(net2) - g0).norm())
     assert 0 < seen[0] < 0.11 and first < 0.25 * instant, (seen[0], first, instant)
     assert all(b > a for a, b in zip(seen, seen[1:])) and seen[-1] > 0.9, seen[::10]
 
 
 def test_processes_learn_as_one_through_a_pool_the_lead_steps_on_everyones_credit_and_the_rest_play_its_policy(tmp_path):
-    layer = lambda n: torch.cat([n.fast_w, n.fast_w2], 1)
     pool = str(tmp_path / "pool")
     lead_net, lead, k = event(pool=pool, pool_id=0, pool_lead=1)
     net, w, _ = event(pool=pool, pool_id=1)
@@ -424,3 +427,34 @@ def test_with_more_than_two_groups_agreement_counts_less_its_own_error_so_one_lu
         out[name] = (w.stats["agree"], float((w.net.act(k, None)[0] - b0)[5]), w.K)
     assert out["all"][2] == 4 and out["all"][0] > 0.5 and out["all"][1] > 1e-4, out["all"]
     assert out["pair"][0] <= 0 and out["pair"][1] == 0.0, out["pair"]
+
+
+def test_the_bias_lets_a_press_that_pays_everywhere_rise_everywhere_and_the_ridge_is_the_one_the_groups_agree_on_most():
+    net, n = small(), 8
+    g = torch.Generator().manual_seed(11)
+    w = learner(net, n, write_groups=4, write_ridges="1,30", write=1e3, write_step=0.5)
+    warm(w, net, g, n)
+    rnd = lambda: torch.randn(n, net.d, generator=g)
+    press = still(n)
+    press[:, 1] = 1
+    row = 200
+    for k in range(12):
+        see(w, net, row, rnd(), press if k % 2 == 0 else still(n), np.ones(n, bool))
+        for r in range(row + 1, row + 20):
+            see(w, net, r, rnd(), still(n), None)
+        if k % 2 == 0:
+            for b in range(n):
+                w.outcome(row + 3, b, 1.0, counter=True)
+        row += 20
+    for r in range(row, row + 300):
+        see(w, net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool))
+    fresh = torch.randn(64, net.d, generator=g)
+    b0 = net.act(fresh, None).clone()
+    w.solve()
+    gain = (net.act(fresh, None) - b0)[:, 25]
+    assert float(net.fast_b[25]) > 0 and float(net.fast_b[25]) == float(net.fast_b[25:].max()), net.fast_b[25:]
+    assert float((gain > 0).float().mean()) > 0.7 and float(gain.mean()) > 0, "the press that paid in every state rises in states never seen"
+    assert w.stats["agree_ridge"] in (1.0, 30.0) and w.stats["bias_rms"] > 0 and w.stats["agree"] > 0
+    for rho in (1.0, 30.0):
+        assert ("agree", rho) in w.cbar
+    assert w.cbar[("agree", w.stats["agree_ridge"])] == max(w.cbar[("agree", 1.0)], w.cbar[("agree", 30.0)])

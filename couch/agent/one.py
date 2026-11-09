@@ -242,11 +242,13 @@ class Net(nn.Module):
         self.register_buffer("fast_gk", torch.zeros(0))
         self.register_buffer("fast_h", torch.zeros(0))
         self.register_buffer("fast_v", torch.zeros(0))
+        self.register_buffer("fast_b", torch.zeros(NA))
+        self.register_buffer("fast_hb", torch.zeros(1))
 
     def tempo(self, h):
         if not self.fast_h.numel():
             return torch.zeros(h.shape[:-1], device=h.device)
-        return FASTCAP * torch.tanh(self.fast_x(h) @ self.fast_h / FASTCAP)
+        return FASTCAP * torch.tanh((self.fast_x(h) @ self.fast_h + self.fast_hb) / FASTCAP)
 
     def worth(self, h):
         if not self.fast_v.numel():
@@ -295,7 +297,7 @@ class Net(nn.Module):
             x = x + self.eff(e.to(x.dtype))
         z = (h.float() - self.fast_mu) / self.fast_sd
         r = torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu
-        f = z @ self.fast_w.T + r @ self.fast_w2.T
+        f = z @ self.fast_w.T + r @ self.fast_w2.T + self.fast_b
         if s is not None and self.fast_w3.shape[1]:
             f = f + s.float() @ self.fast_w3.T
         g = self.own_gene() if g is None else g
