@@ -64,9 +64,7 @@
 
 - Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt (trained with Terra on 11-05; allowed by H7).
 - Coin learner, merged three learners (13.25 M rows): runs/lab/O56-three/20261108-013218/merged (R474, R476).
-- With the star key: runs/lab/star-key/{start_star,merged_star}; reflex-learned merged 20.8 M rows: runs/lab/O64-three/
-  20261108-132400/merged; sense-input merged 26.0 M rows (failed): runs/lab/O65-sense/20261108-163207/merged (needs
-  --star-sense 1 to play).
+- Star key: runs/lab/star-key/{start_star,merged_star}; reflex-learned (20.8 M rows) O64-three/20261108-132400/merged.
 
 ## Code (all tests pass: 394; test_adapter_sm64 close/lease is timing-flaky)
 
