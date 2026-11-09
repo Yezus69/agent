@@ -7,7 +7,7 @@ charter: 339cbdd1c1be
 hypothesis: Steered by the rarity of where it is - its standardized trunk state, which tells places apart across lives at AUC 0.92 (R505) - the frozen agent's practice engine goes back to the least-visited reachable ground and practises there, so bodies cover more ground, more lives climb above 1,600 after landing and bodies come closer to the summit than with the usual progress-ranked engine or with that rarity yoked to another body
 falsifier: an instrument failure (a crash, ms per tick above 150, novelty rows constant or memory not growing, a frontier with no goals, any lost reset), or no effect - state at most the larger of base and yoke on lives peaking above 1,600 after landing AND on closest 3-D approach to the summit AND on 200-unit course cells visited (telemetry, evaluation only)
 primary: lives whose highest point after landing is above 1,600 (and 2,000); closest approach to the summit (3,702, 4,193, -3,956); course cells visited and their curve (scripts/climb_read.py); HUD stars as the exam
-base_rate: O80 at 30 minutes (14 course body-h per arm): no life above 1,600 in any arm; closest approach 3,855 (base), 5,584 (view rarity); cells 1,539-1,577
+base_rate: O80 at 30 minutes, 14 course body-h per arm - no life above 1,600 in any arm; closest approach 3,855 (base) and 5,584 (view rarity), cells 1,539-1,577
 base_rate_source: R500
 max_hours: 2
 codex_budget_pct: 0
