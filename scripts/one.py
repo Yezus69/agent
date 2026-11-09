@@ -462,12 +462,13 @@ class Bouts(Writer):
         if not self.ready and net.fast_rf.shape == (self.d, self.nf):
             self.ready = True
         idx = torch.arange(n, device=dev)
-        self.halves = (idx[idx % 2 == 0], idx[idx % 2 == 1])
+        self.K = int(old["Bc"].shape[0]) if old.get("bout") else int(a.write_groups)
+        self.groups = [idx[idx % self.K == k] for k in range(self.K)]
         self.E = torch.zeros(n, self.nw, self.da, device=dev)
         self.S, self.R, self.cd, self.cf = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev)
-        self.Bl, self.nl, self.nls = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, **f64), torch.zeros(2, **f64)
+        self.Bl, self.nl, self.nls = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, **f64), torch.zeros(self.K, **f64)
         self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
-        self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(2, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
+        self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
         self.cbar = dict(old.get("cbar", {}))
         if old.get("bout"):
             for k in ("Fa", "Bc", "T", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
@@ -479,8 +480,8 @@ class Bouts(Writer):
             self.Av, self.bv, self.rows = self.Av * sv, self.bv * sv, float(self.rows) * sv
             self.Ga, self.nc, self.ns = self.Ga * s, float(a.write_prior) if self.N else 0.0, 0.0
             self.Fa = torch.cat([self.Fa * s, torch.zeros(1, **f64)])
-            self.Bc, self.T = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, self.nw, self.da, self.dc, device=dev)
-            self.ng, self.ngs, self.rows, self.lived = torch.zeros(2, **f64), torch.zeros(2, **f64), float(self.rows), 0
+            self.Bc, self.T = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, self.nw, self.da, self.dc, device=dev)
+            self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
         self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
 
     @torch.no_grad()
@@ -518,7 +519,7 @@ class Bouts(Writer):
         self.nc, self.ns = self.nc + int(m.sum()), self.ns + int(f.sum())
         E, mm, ff = (self.E[self.perm], m[self.perm], f[self.perm]) if self.a.write_shuffle else (self.E, m, f)
         dv = g * c1 - c0
-        for k, i in enumerate(self.halves):
+        for k, i in enumerate(self.groups):
             self.Bc[k] += torch.einsum("bij,b->ij", E[i], r[i]).double()
             self.T[k] += torch.einsum("bij,bk->ijk", E[i], dv[i])
             self.ng[k] += int(mm[i].sum())
@@ -527,7 +528,7 @@ class Bouts(Writer):
         if self.a.write_long > 0:
             self.E2 = math.exp(-1.0 / self.a.write_long) * self.E2 + psi[:, :, None] * a0[:, None, :]
             E2 = self.E2[self.perm] if self.a.write_shuffle else self.E2
-            for k, i in enumerate(self.halves):
+            for k, i in enumerate(self.groups):
                 self.Bm[k] += torch.einsum("bij,b->ij", E2[i], r[i] - self.rbar).double()
             self.E2, self.rbar = self.E2 * live[:, :, None], 0.9999 * self.rbar + 0.0001 * float(r.mean())
         if self.a.write_life > 0:
@@ -558,8 +559,7 @@ class Bouts(Writer):
             except Exception:
                 continue
             if time.time() - float(q["time"]) <= stale:
-                for k in out:
-                    out[k] += q[k].to(out[k].dtype)
+                out = {k: torch.cat([out[k], q[k].to(out[k].dtype)]) for k in out}
                 n += 1
         self.stats["pool"] = n
         return out
@@ -585,9 +585,9 @@ class Bouts(Writer):
             if len(self.past) >= self.life_need:
                 past = np.asarray(self.past)
                 w = float(np.clip((ret - past.mean()) / max(float(past.std()), 1e-6), -3.0, 10.0))
-                self.Bl[i % 2] += (w * self.S[j]).double()
-                self.nl[i % 2] += float(self.cd[j])
-                self.nls[i % 2] += float(self.cf[j])
+                self.Bl[i % self.K] += (w * self.S[j]).double()
+                self.nl[i % self.K] += float(self.cd[j])
+                self.nls[i % self.K] += float(self.cf[j])
                 self.stats["lives"] += 1
             self.past.append(ret)
         self.S[i], self.R[i], self.cd[i], self.cf[i] = 0.0, 0.0, 0.0, 0.0
@@ -619,18 +619,25 @@ class Bouts(Writer):
             lim = a.write_step * (1.0 - ra)
 
             def natural(B, n, ns):
-                cnt = torch.cat([n[:, None].expand(2, NA), ns[:, None]], 1).clamp(min=1.0)
-                rhs = (B / cnt[:, :, None]).reshape(2 * self.nw, self.da).T
-                return (a.write * torch.linalg.solve(C, rhs).T.reshape(2, self.nw, self.da) / den[None, :, None]).float()
+                cnt = torch.cat([n[:, None].expand(-1, NA), ns[:, None]], 1).clamp(min=1.0)
+                rhs = (B / cnt[:, :, None]).reshape(-1, self.da).T
+                return (a.write * torch.linalg.solve(C, rhs).T.reshape(len(B), self.nw, self.da) / den[None, :, None]).float()
 
-            def blend(x, g0, g1, key):
-                u0, u1 = x @ g0.T, x @ g1.T
-                now = float((u0 * u1).sum() / (u0.norm() * u1.norm() + 1e-12))
+            def blend(x, G, n, key):
+                ok = torch.nonzero(n >= a.write_min / len(n))[:, 0]
+                if len(ok) < 2:
+                    return torch.zeros_like(G[0]), 0.0, 0.0
+                U = torch.stack([(x @ G[k].T).flatten() for k in ok.tolist()])
+                Un = U / (U.norm(dim=1, keepdim=True) + 1e-12)
+                pairs = (Un @ Un.T)[torch.triu(torch.ones(len(ok), len(ok), dtype=torch.bool, device=x.device), 1)]
+                now = float(pairs.mean()) - (float(pairs.std()) / len(ok) ** 0.5 if len(ok) > 2 else 0.0)
                 rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
                 c = self.cbar[key] = rc * self.cbar.get(key, 0.0) + (1.0 - rc) * now
-                step = 0.5 * (g0 + g1)
+                wk = (n[ok] / n[ok].sum()).float()
+                step = torch.einsum("k,kij->ij", wk, G[ok])
                 rms = float((x @ step.T).pow(2).mean().sqrt())
-                keep = max(0.0, 2.0 * c / (1.0 + c)) * min(1.0, lim / max(rms, 1e-12))
+                cp = max(0.0, c)
+                keep = len(ok) * cp / (len(ok) * cp + 1.0 - cp) * min(1.0, lim / max(rms, 1e-12))
                 return step * keep, round(c, 4), round(rms * keep, 5)
 
             def capped(x, F):
@@ -638,21 +645,12 @@ class Bouts(Writer):
                 return (F * (a.write_cap / rms) if rms > a.write_cap else F), round(min(rms, a.write_cap), 4)
 
             step, hstep = torch.zeros(NA, self.da, device=self.dev), torch.zeros(1, self.da, device=self.dev)
-            if float(own["ng"].min()) >= a.write_min:
-                G = natural(own["td"], own["ng"], own["ngs"])
-                s1, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree")
-                h1, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_tempo")
-                step, hstep = step + s1, hstep + h1
-            if a.write_long > 0 and float(own["ng"].min()) >= a.write_min:
-                G = natural(own["long"], own["ng"], own["ngs"])
-                s1, self.stats["agree_long"], self.stats["long_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_long")
-                h1, self.stats["agree_long_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_long_tempo")
-                step, hstep = step + s1, hstep + h1
-            if a.write_life > 0 and float(own["nl"].min()) >= a.write_min:
-                G = natural(own["life"], own["nl"], own["nls"])
-                s1, self.stats["agree_life"], self.stats["life_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_life")
-                h1, self.stats["agree_life_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_life_tempo")
-                step, hstep = step + s1, hstep + h1
+            for name, src, n, ns, on in (("agree", "td", "ng", "ngs", True), ("agree_long", "long", "ng", "ngs", a.write_long > 0), ("agree_life", "life", "nl", "nls", a.write_life > 0)):
+                if on and float(own[n].sum()) >= a.write_min:
+                    G = natural(own[src], own[n], own[ns])
+                    s1, self.stats[name], self.stats[{"agree": "step_rms", "agree_long": "long_rms", "agree_life": "life_rms"}[name]] = blend(xs, G[:, :NA], own[n], name)
+                    h1, self.stats[name + "_tempo"], _ = blend(xt, G[:, NA:], own[ns], name + "_tempo")
+                    step, hstep = step + s1, hstep + h1
             F, self.stats["logit_rms"] = capped(xs, torch.cat([self.net.fast_w, self.net.fast_w2], 1) + step)
             Fh, self.stats["tempo_rms"] = capped(xt, (self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da, device=self.dev))[None] + hstep)
             self.net.fast_w.copy_(F[:, :d])
@@ -669,7 +667,7 @@ class Bouts(Writer):
         self.bv.mul_(rv)
         self.nc, self.ns, self.rows = self.nc * ra, self.ns * ra, self.rows * rv
         self.stats["solves"] += 1
-        self.stats["window"] = int(float(self.ng.sum()))
+        self.stats["window"], self.stats["groups"] = int(float(self.ng.sum())), self.K
 
     def save(self, path):
         torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm")}
@@ -3133,18 +3131,19 @@ def play_args(argv):
     ap.add_argument("--write-ridge", type=float, default=1.0, help="ridge of the actor solve per decision, in whitened units")
     ap.add_argument("--write-cap", type=float, default=1.0, help="trust region: RMS logit change on recent decisions at most this")
     ap.add_argument("--write-from", default="", help="writer.pt of an earlier run: its lifetime statistics continue here (with --ckpt that run's net.pt)")
-    ap.add_argument("--bout", type=float, default=0.0, help="held decisions: the policy's pad is held until a switch, drawn each lit tick with this innate chance, shifted by the learned tempo and by the agent's own surprise; each held decision is credited as one decision and written by steps both halves of the bodies agree on (0: off; needs --plan off)")
+    ap.add_argument("--bout", type=float, default=0.0, help="held decisions: the policy's pad is held until a switch, drawn each lit tick with this innate chance, shifted by the learned tempo and by the agent's own surprise; each held decision is credited as one decision and written by steps that independent groups of the bodies agree on (0: off; needs --plan off)")
     ap.add_argument("--bout-gate", type=float, default=1.0, help="how strongly the recent TD error of the agent's own critic, in units of its usual size, lowers (better than expected) or raises (worse) the chance of a switch")
-    ap.add_argument("--write-step", type=float, default=0.5, help="held decisions: RMS logit change per --write-window at most, when both halves agree fully (0: the actor and the tempo stay frozen, the critic still learns)")
+    ap.add_argument("--write-step", type=float, default=0.5, help="held decisions: RMS logit change per --write-window at most, when the groups agree fully (0: the actor and the tempo stay frozen, the critic still learns)")
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--write-groups", type=int, default=4, help="held decisions: independent groups of bodies whose credit must agree before a step is written; with more than two, the mean agreement between pairs counts less its own standard error")
     ap.add_argument("--pool", default="", help="held decisions: a directory through which several processes learn as one - each writes the credit its bodies earned, the lead adds the others' to its own, takes the step and writes the policy, the rest play that policy")
     ap.add_argument("--pool-id", type=int, default=0)
     ap.add_argument("--pool-lead", type=int, default=0)
-    ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the two halves' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
+    ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the groups' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
     ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
-    ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the two halves agree (0: off)")
+    ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the groups agree (0: off)")
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
     ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")

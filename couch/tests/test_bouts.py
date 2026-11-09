@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -370,25 +370,56 @@ def test_agreement_is_averaged_over_solves_so_one_lucky_solve_writes_almost_noth
 
 
 def test_processes_learn_as_one_through_a_pool_the_lead_steps_on_everyones_credit_and_the_rest_play_its_policy(tmp_path):
+    layer = lambda n: torch.cat([n.fast_w, n.fast_w2], 1)
     pool = str(tmp_path / "pool")
-    lead_net, lead, _ = event(pays=(0.0, 0.0), pool=pool, pool_id=0, pool_lead=1)
-    net, w, k = event(pool=pool, pool_id=1)
-    start = torch.cat([lead_net.fast_w, lead_net.fast_w2], 1).clone()
+    lead_net, lead, k = event(pool=pool, pool_id=0, pool_lead=1)
+    net, w, _ = event(pool=pool, pool_id=1)
+    f0 = layer(net).clone()
+    w.solve()
+    assert torch.equal(layer(net), f0) and w.stats["steps"] == 0, "a follower takes no step of its own"
     b = lead_net.act(k, None)[0].clone()
     lead.solve()
-    alone = float((lead_net.act(k, None)[0] - b)[5])
-    assert lead.stats["pool"] == 1
-    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
-    w.solve()
-    assert torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), torch.cat([lead_net.fast_w, lead_net.fast_w2], 1)) and w.stats["steps"] == 1, "a follower takes no step of its own; it plays the lead's policy"
-    lead.solve()
     gain = float((lead_net.act(k, None)[0] - b)[5])
-    assert lead.stats["pool"] == 2 and lead.stats["agree"] > 0.5 and gain > 1e-4 and gain > 20 * abs(alone), (lead.stats, gain, alone)
+    assert lead.stats["pool"] == 2 and lead.stats["agree"] > 0.5 and gain > 1e-4, (lead.stats, gain)
     w.solve()
-    assert torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), torch.cat([lead_net.fast_w, lead_net.fast_w2], 1)) and not torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), f0)
+    assert torch.equal(layer(net), layer(lead_net)) and not torch.equal(layer(net), f0) and w.stats["steps"] == 1, "it plays the lead's policy"
     part = torch.load(tmp_path / "pool" / "part_1.pt", weights_only=False)
+    assert part["td"].shape[0] == 2 and part["ng"].shape == (2,)
     part["time"] -= 1000.0
     torch.save(part, tmp_path / "pool" / "part_1.pt")
     lead.solve()
     assert lead.stats["pool"] == 1, "a process that stopped writing is not counted"
-    assert start.shape == (NA, lead.da)
+    pool2 = str(tmp_path / "pool2")
+    lead_net2, lead2, k2 = event(pool=pool2, pool_id=0, pool_lead=1)
+    _, against, _ = event(pays=(-1.0, -1.0), pool=pool2, pool_id=1)
+    against.solve()
+    b2 = lead_net2.act(k2, None)[0].clone()
+    lead2.solve()
+    assert lead2.stats["pool"] == 2 and lead2.stats["agree"] < 0 and torch.equal(lead_net2.act(k2, None)[0], b2), "credit the other process's bodies contradict is not written"
+
+
+def test_with_more_than_two_groups_agreement_counts_less_its_own_error_so_one_lucky_pair_writes_nothing():
+    net, n = small(), 8
+    out = {}
+    for name, paid in (("all", (0, 1, 2, 3)), ("pair", (0, 1))):
+        g = torch.Generator().manual_seed(2)
+        w = learner(net if name == "all" else small(), n, write_groups=4, write_min=0.5)
+        warm(w, w.net, g, n)
+        k = torch.randn(1, w.net.d, generator=g)
+        rnd = lambda: torch.randn(n, w.net.d, generator=g)
+        go = still(n)
+        go[:, 0] = 5
+        see(w, w.net, 200, torch.cat([k] * 4 + [rnd()[4:]]), go, on(n, 0, 1, 2, 3))
+        for r in range(201, 300):
+            see(w, w.net, r, rnd(), still(n), None)
+        for b in paid:
+            w.outcome(205, b, 1.0, counter=True)
+        for b in set(range(4)) - set(paid):
+            w.outcome(205, b, -1.0, counter=True)
+        for r in range(300, 560):
+            see(w, w.net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool))
+        b0 = w.net.act(k, None)[0].clone()
+        w.solve()
+        out[name] = (w.stats["agree"], float((w.net.act(k, None)[0] - b0)[5]), w.K)
+    assert out["all"][2] == 4 and out["all"][0] > 0.5 and out["all"][1] > 1e-4, out["all"]
+    assert out["pair"][0] <= 0 and out["pair"][1] == 0.0, out["pair"]
