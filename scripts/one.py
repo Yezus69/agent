@@ -2098,6 +2098,7 @@ def play(a):
     from couch.agent.one import GAMMA as GAMMA_
     prec = Precursor(a.precursor, n, dev, a.precursor_pay, GAMMA_, a.precursor_yoke, a.seed, a.precursor_rand) if a.precursor else None
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
+    m_prec = None
     prec_acc = [0.0, 0.0, 0]
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2447,7 +2448,7 @@ def play(a):
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else kt("pw", ids),
                                                still=kt("still", ids) if how in ("start", "cont") else a.still_travel, cdmg=kt("cdmg", ids), death=dvec,
                                                free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=kt("opt", ids),
-                                               sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx), prec=prec_plan, pf=a.precursor_plan)
+                                               sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx), prec=prec_plan, pf=a.precursor_plan, pm=m_prec)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -2456,6 +2457,8 @@ def play(a):
                         continue
                     acc["far_plans"] += len(ids) if how == "far" else 0
                     mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
+                    if prec_plan is not None and pst["prec_raw"] > 0:
+                        m_prec = pst["prec_raw"] if m_prec is None else 0.99 * m_prec + 0.01 * pst["prec_raw"]
                     tg = tgt.float().cpu().numpy()
                     if F is not None:
                         tg[~own, STICK:STICK + MOVE] = 0.05 + 0.9 * hp[grp][~own, 1:1 + MOVE]
@@ -2584,7 +2587,7 @@ def play(a):
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "still_share": round(float(pr[12]), 4), "v": round(acc["v"] / steps, 4),
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
-                        "plan_prec": {"spread": round(acc["prec_spread"] / max(acc["plans"], 1), 5), "pick": round(acc["prec_pick"] / max(acc["plans"], 1), 5)},
+                        "plan_prec": {"spread": round(acc["prec_spread"] / max(acc["plans"], 1), 5), "pick": round(acc["prec_pick"] / max(acc["plans"], 1), 5), "scale": None if m_prec is None else round(m_prec, 6)},
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"], "oracle": acc["oracle"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}

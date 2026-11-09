@@ -3087,3 +3087,17 @@ def test_the_planner_picks_the_candidate_whose_imagined_future_raises_the_precur
             lift.append(float((phi(hi["path"][:, -1]) - phi(lo["path"][:, -1])).mean()))
             spread.append(hi["prec_spread"] / 1e4)
         assert np.mean(spread) > 0 and np.mean(lift) > 1.5 * np.mean(spread), (np.mean(lift), np.mean(spread))
+
+
+def test_the_planners_precursor_term_is_read_in_units_of_its_own_typical_spread():
+    net, D = fast_net(2)
+    for o in list(net.dyn.outs) + list(net.dyn2.outs):
+        torch.nn.init.normal_(o.weight, std=0.05)
+    th = TwoHot()
+    prec = (0.1 * torch.randn(D, generator=torch.Generator().manual_seed(7)) / D ** 0.5, 0.5)
+    with torch.no_grad():
+        h = net(*seq(4, n=3, seed=5))[:, -1]
+        _, _, a = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(1), prec=prec, pf=1.0)
+        _, _, b = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(1), prec=prec, pf=1.0, pm=a["prec_raw"] / 2)
+    assert a["prec_raw"] > 0 and abs(b["prec_raw"] - a["prec_raw"]) < 1e-9
+    assert abs(b["prec_spread"] - 2 * a["prec_spread"] / a["prec_raw"]) < 1e-3 * b["prec_spread"] and 1.5 < b["prec_spread"] < 2.0
