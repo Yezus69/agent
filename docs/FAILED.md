@@ -476,6 +476,11 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   11. Bodies already reach within 300 units of the post in 72-76 percent of course lives and stay ~3 s: the gap is the act at
   the post, not the trip. The sense peaks at the enclosure walls and gate (after-release states), so it may pull bodies past
   the post to a closed gate; real-sense guidance arms took 2 stars in ~320 body-h vs 8 in ~258 for shuffled (post hoc).
+  Measured after (13 star lives with the release in the window, telemetry release ticks for evaluation only): the sense reads
+  0.37 in a star life's first 3 min, 0.09 in the 2 min before the release (pounding the post), 0.55 just after, 0.84 in the
+  last minute. A predictor of "star soon" ranks the causal act lowest - most pounding never releases - and ranks its result
+  (Chomp gone, gate open) high. Pavlovian value is not the act's value; the act needs its own outcome (the release, which the
+  agent's vision sees) as the next link back.
 - **Own-star precursor paid to the learner each tick (R497 VN, 11-09, --precursor-reward)** - the closed-form learner raised
   the sense tenfold (0.02 to 0.2, above any star-less body's 99th percentile) and pounded the post 0.57x as often as its
   shuffled-sense twin (CI 0.36-0.96), no release or star: a learned predictor of reward, maximised as reward, is hacked
