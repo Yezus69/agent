@@ -470,7 +470,7 @@ class Bouts(Writer):
         self.Bl, self.nl, self.nls = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, **f64), torch.zeros(self.K, **f64)
         self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
-        self.cbar = dict(old.get("cbar", {}))
+        self.cbar, self.tq = dict(old.get("cbar", {})), []
         self.Be, self.ne = (old["Be"].to(dev), int(old["ne"])) if "Be" in old else (torch.zeros(self.nw, self.da, **f64), 0)
         self.elite_seen, self.elite_todo, self.elite_n = {int(getattr(a, "pool_id", 0)): (self.Be.clone(), self.ne)}, torch.zeros(self.nw, self.da, **f64), 0
         grow = lambda t, dims: torch.nn.functional.pad(t, [v for q in reversed(range(t.dim())) for v in (0, int(q in dims and t.shape[q] == self.da - 1))])
@@ -538,9 +538,11 @@ class Bouts(Writer):
         self.nc, self.ns = self.nc + int(m.sum()), self.ns + int(f.sum())
         E, mm, ff = (self.E[self.perm], m[self.perm], f[self.perm]) if self.a.write_shuffle else (self.E, m, f)
         dv = g * c1 - c0
+        self.tq.append((E, dv))
+        if len(self.tq) >= 4:
+            self.flush_t()
         for k, i in enumerate(self.groups):
             self.Bc[k] += torch.einsum("bij,b->ij", E[i], r[i]).double()
-            self.T[k] += torch.einsum("bij,bk->ijk", E[i], dv[i])
             self.ng[k] += int(mm[i].sum())
             self.ngs[k] += int(ff[i].sum())
         self.E = self.E * live[:, :, None]
@@ -610,6 +612,12 @@ class Bouts(Writer):
         self.stats["steps"] += 1
         self.stats["policy_mark"] = round(float(F.abs().sum() + Fh.abs().sum()), 3)
 
+    def flush_t(self):
+        if self.tq:
+            for k, i in enumerate(self.groups):
+                self.T[k] += torch.einsum("bij,bk->ijk", torch.cat([e[i] for e, _ in self.tq]), torch.cat([v[i] for _, v in self.tq]))
+            self.tq = []
+
     def life(self, i):
         ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
         if float(self.cd[i]) >= self.life_min:
@@ -632,6 +640,7 @@ class Bouts(Writer):
         if not self.ready or self.rows < 100:
             return
         a, d = self.a, self.d
+        self.flush_t()
         eye = lambda k: torch.eye(k, device=self.dev, dtype=torch.float64)
         self.w = torch.linalg.solve(self.Av + (1e-5 * self.rows + 10.0 * self.dc) * eye(self.dc), self.bv)
         self.net.fast_v = self.w.float().contiguous()
@@ -717,6 +726,7 @@ class Bouts(Writer):
         self.stats["window"], self.stats["groups"] = int(float(self.ng.sum())), self.K
 
     def save(self, path):
+        self.flush_t()
         torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm", "Be")}
                    | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "cbar": self.cbar, "ne": self.ne, "bout": True, "stats": self.stats}, path)
 
