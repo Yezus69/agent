@@ -42,3 +42,4 @@ leave-one-star-out reads set for v1 pass again (runs/lab/precursor-2026-11-08/v2
 coefficients shuffled, standardised the same way, so both arms get a reward of the same size and only the direction differs.
 Seeds 7421 (the 4090s) and 7422 (the PRO 5000), each pair matched in speed. Each arm saves its learned net.pt; the frozen read
 (O75) plays those weights with no sense and no reward.
+Amended 11-09 00:34 before launch: the reward waits 3,000 lit ticks for its running statistics (9e1ff474; O74-trace R494 found a tiny early spread blowing it up). First-window check: pay starts after the warm-up and its sum per row stays within a few units of zero in both arms.
