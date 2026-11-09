@@ -12,8 +12,8 @@ def windows(paths, half):
         ws = d["windows"]
         if half:
             ws = [w for w in ws if w["from_tick"] >= d["ticks"] / 2]
-        out += [(w["course_bh"], w["pounds"], w["within_300_pct_of_course"] * w["course_bh"] / 100.0) for w in ws if w["course_bh"] > 0]
-    return np.array(out, np.float64).reshape(-1, 3)
+        out += [(w["course_bh"], w["pounds"], w["within_300_pct_of_course"] * w["course_bh"] / 100.0, w.get("stake_top_episodes", 0)) for w in ws if w["course_bh"] > 0]
+    return np.array(out, np.float64).reshape(-1, 4)
 
 
 def totals(paths):
@@ -47,7 +47,7 @@ if __name__ == "__main__":
     A, B = windows(a.a, a.half), windows(a.b, a.half)
     rng = np.random.default_rng(0)
     out = {"windows": [len(A), len(B)], "totals": [totals(a.a), totals(a.b)]}
-    for j, name in ((1, "pounds_per_course_bh"), (2, "near_post_share")):
+    for j, name in ((1, "pounds_per_course_bh"), (2, "near_post_share"), (3, "stake_top_per_course_bh")):
         boot = []
         for _ in range(a.n):
             ra, rb = A[rng.integers(0, len(A), len(A))], B[rng.integers(0, len(B), len(B))]
