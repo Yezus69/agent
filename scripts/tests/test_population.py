@@ -196,3 +196,16 @@ def test_a_shuffled_precursor_keeps_its_coefficients_but_not_their_places(tmp_pa
     a, b = O.Precursor(tmp_path / "p.pt", 2, "cpu", 1.0, 0.9), O.Precursor(tmp_path / "p.pt", 2, "cpu", 1.0, 0.9, seed=4, rand=1)
     assert torch.equal(a.w, w) and b.b == a.b == 0.25
     assert torch.equal(torch.sort(b.w).values, w) and (b.w != w).float().mean() > 0.9
+
+
+def test_the_precursor_reward_is_the_sense_centred_and_scaled_by_its_running_statistics_and_zero_in_the_dark(tmp_path):
+    torch.save({"w": torch.zeros(4), "b": 0.0}, tmp_path / "p.pt")
+    P = O.Precursor(tmp_path / "p.pt", 3, "cpu", 0.0, 0.9)
+    assert not P.reward(np.array([0.2, 0.4, 0.9]), np.zeros(3, bool), 1.0).any() and P.mu is None
+    phi = np.array([0.1, 0.3, 0.8])
+    r = P.reward(phi, np.ones(3, bool), 2.0)
+    assert np.allclose(r, 2.0 * (phi - phi.mean()) / phi.std()) and abs(r.sum()) < 1e-9
+    r2 = P.reward(np.array([0.1, 0.3, 0.9]), np.array([True, False, True]), 2.0)
+    assert r2[1] == 0 and r2[2] > r2[0] > -10
+    mu = 0.999 * phi.mean() + 0.001 * 0.5
+    assert abs(P.mu - mu) < 1e-12

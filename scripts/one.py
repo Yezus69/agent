@@ -679,6 +679,7 @@ class Precursor:
         if rand:
             self.w = self.w[torch.randperm(len(self.w), generator=torch.Generator().manual_seed(seed + 404)).to(dev)]
         self.prev, self.lid = np.full(n, np.nan), np.full(n, -1, np.int64)
+        self.mu = self.var = None
         rng, self.perm = np.random.default_rng(seed + 303), None
         if yoke and n > 1:
             self.perm = rng.permutation(n)
@@ -686,13 +687,24 @@ class Precursor:
                 self.perm = rng.permutation(n)
 
     def __call__(self, net, h, lid, lit):
-        with torch.no_grad():
-            phi = (net.fast_x(h).float() @ self.w + self.b).clamp(0.0, 1.0).cpu().numpy().astype(np.float64)
+        with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
+            phi = (net.fast_x(h.float()).float() @ self.w + self.b).clamp(0.0, 1.0).cpu().numpy().astype(np.float64)
         lid, lit = np.asarray(lid, np.int64), np.asarray(lit, bool)
         same = (lid == self.lid) & lit & np.isfinite(self.prev)
         pay = np.where(same, self.beta * (self.g * phi - np.nan_to_num(self.prev)), 0.0)
         self.prev, self.lid = np.where(lit, phi, np.nan), lid.copy()
         return phi, (pay if self.perm is None else pay[self.perm])
+
+    def reward(self, phi, lit, k):
+        m = np.asarray(lit, bool)
+        if m.any():
+            x = phi[m]
+            self.mu = float(x.mean()) if self.mu is None else 0.999 * self.mu + 0.001 * float(x.mean())
+            v = float(((x - self.mu) ** 2).mean())
+            self.var = v if self.var is None else 0.999 * self.var + 0.001 * v
+        if self.mu is None:
+            return np.zeros(len(phi))
+        return np.where(m, k * (phi - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
 
 
 class Telem:
@@ -2285,6 +2297,8 @@ def play(a):
                 hist_w.add(h.float().cpu().numpy(), prev_pad, lives.lid, lit_now)
             if prec is not None:
                 phi_p, pay_p = prec(net, h, lives.lid, lit_now)
+                if a.precursor_reward > 0:
+                    pay_p = pay_p + prec.reward(phi_p, lit_now, a.precursor_reward)
                 for i in np.flatnonzero(pay_p != 0):
                     ring.reward(row, int(i), float(pay_p[i]), counter=True)
                 prec_acc[0] += float(pay_p.sum())
@@ -2778,6 +2792,7 @@ def play_args(argv):
     ap.add_argument("--pop-offset", type=int, default=0)
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--precursor-pay", type=float, default=5.0)
+    ap.add_argument("--precursor-reward", type=float, default=0.0, help="the learner is paid this times the precursor sense each lit tick, centred and scaled by its running mean and spread over lit bodies (a conditioned reinforcer: being where own stars came from pays; 0: off)")
     ap.add_argument("--precursor-plan", type=float, default=0.0, help="weight of the imagined rise of the precursor sense over each plan in the planner's score (0: off)")
     ap.add_argument("--precursor-rand", type=int, default=0, help="control: the precursor's coefficients shuffled (same size, no learned direction), for both its pay and its plan term")
     ap.add_argument("--precursor-yoke", type=int, default=0, help="control: each body is paid the precursor rise of another body (a fixed derangement), so the pay has the same size but does not follow its own acts")
