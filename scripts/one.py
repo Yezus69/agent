@@ -673,10 +673,15 @@ class History:
 
 
 class Precursor:
-    def __init__(self, path, n, dev, beta, gamma):
+    def __init__(self, path, n, dev, beta, gamma, yoke=0, seed=0):
         st = torch.load(path, map_location=dev, weights_only=False)
         self.w, self.b, self.beta, self.g = st["w"].to(dev).float(), float(st["b"]), float(beta), float(gamma)
         self.prev, self.lid = np.full(n, np.nan), np.full(n, -1, np.int64)
+        rng, self.perm = np.random.default_rng(seed + 303), None
+        if yoke and n > 1:
+            self.perm = rng.permutation(n)
+            while (self.perm == np.arange(n)).any():
+                self.perm = rng.permutation(n)
 
     def __call__(self, net, h, lid, lit):
         with torch.no_grad():
@@ -685,7 +690,7 @@ class Precursor:
         same = (lid == self.lid) & lit & np.isfinite(self.prev)
         pay = np.where(same, self.beta * (self.g * phi - np.nan_to_num(self.prev)), 0.0)
         self.prev, self.lid = np.where(lit, phi, np.nan), lid.copy()
-        return phi, pay
+        return phi, (pay if self.perm is None else pay[self.perm])
 
 
 class Telem:
@@ -2089,7 +2094,7 @@ def play(a):
     press_body = np.zeros((n, NB))
     hist_w = History(run, n, net.d, a.star_window, a.seed) if a.star_window > 0 else None
     from couch.agent.one import GAMMA as GAMMA_
-    prec = Precursor(a.precursor, n, dev, a.precursor_pay, GAMMA_) if a.precursor else None
+    prec = Precursor(a.precursor, n, dev, a.precursor_pay, GAMMA_, a.precursor_yoke, a.seed) if a.precursor else None
     prec_acc = [0.0, 0.0, 0]
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2766,6 +2771,7 @@ def play_args(argv):
     ap.add_argument("--pop-offset", type=int, default=0)
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--precursor-pay", type=float, default=5.0)
+    ap.add_argument("--precursor-yoke", type=int, default=0, help="control: each body is paid the precursor rise of another body (a fixed derangement), so the pay has the same size but does not follow its own acts")
     ap.add_argument("--star-window", type=int, default=0, help="ticks of each body's own trunk states and pads kept in memory; each own star saves the star-taker's window and two random other bodies' (0: off)")
     ap.add_argument("--temper", type=float, default=0.0, help="spread of each body's temperament genes (log or logit units per standard deviation) over its planning and practice settings: search sharpness, still share, damage and death prices, tail, move choice mix and temperature, progress weight, optimism, win-stay threshold, practice length, move-on rise, try chance (0: every body uses the flags)")
     ap.add_argument("--temper-jitter", type=float, default=0.3, help="noise on each copied temperament gene, in standard deviations")

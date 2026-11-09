@@ -173,3 +173,18 @@ def test_the_precursor_pays_the_discounted_rise_of_its_sense_inside_a_life_and_n
     assert pay2[0] == 0 and np.isclose(pay2[1], 2.0 * (0.9 * want[2][1] - want[1][1]), atol=1e-5)
     phi3, pay3 = P(net, hs[3], [0, 1], [True, True])
     assert pay3[0] == 0
+
+
+def test_a_yoked_precursor_pays_each_body_another_bodys_rise_and_never_its_own(tmp_path):
+    sys.path.insert(0, str(ROOT / "couch" / "tests"))
+    from test_one import fast_net
+    net, D = fast_net(0)
+    torch.save({"w": torch.randn(D) * 0.05, "b": 0.5}, tmp_path / "p.pt")
+    own, yoke = O.Precursor(tmp_path / "p.pt", 5, "cpu", 2.0, 0.9), O.Precursor(tmp_path / "p.pt", 5, "cpu", 2.0, 0.9, yoke=1, seed=3)
+    assert yoke.perm is not None and not (yoke.perm == np.arange(5)).any() and sorted(yoke.perm.tolist()) == list(range(5))
+    for k in range(3):
+        h = torch.randn(5, net.d)
+        p0, a0 = own(net, h, [0] * 5, [True] * 5)
+        p1, a1 = yoke(net, h, [0] * 5, [True] * 5)
+        assert np.allclose(p0, p1) and np.allclose(a1, a0[yoke.perm])
+    assert np.abs(a0).sum() > 0
