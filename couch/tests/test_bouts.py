@@ -335,3 +335,18 @@ def test_the_long_trace_credits_a_decision_with_pay_that_follows_minutes_later_p
     assert torch.allclose(got, want, rtol=1e-3, atol=1e-5), (got - want).abs().max()
     assert float(w.Bm[1].abs().sum()) == 0.0 and float(w.Bc[0, :NA].abs().max()) > 0, "the per-decision credit, with no later decision, also holds; the other half was not paid"
     assert not torch.allclose(got, float(np.exp(-300 / 900.0)) * torch.outer(psi, w.keys(k)[1][0]), rtol=1e-3, atol=1e-5), "another memory must not pass"
+
+
+def test_an_open_rarity_scale_keeps_telling_rarer_from_rare_beyond_its_usual_range():
+    from scripts.one import Novelty
+    out = {}
+    for top in (1.0, 100.0):
+        nov = Novelty(3, torch.device("cpu"), cap=256, k=4, every=10 ** 9, top=top)
+        g = torch.Generator().manual_seed(0)
+        base = torch.nn.functional.normalize(torch.randn(1, 16, generator=g), dim=-1)
+        near = lambda s: torch.nn.functional.normalize(base + s * torch.randn(1, 16, generator=g), dim=-1)
+        nov.R, nov.m, nov.seen = torch.cat([near(0.05) for _ in range(256)]), 256, 256
+        nov.raw.extend((1.0 - (torch.cat([near(0.05) for _ in range(500)]) @ nov.R.T).topk(4, -1).values.mean(-1)).tolist())
+        out[top] = nov(torch.cat([near(0.05), near(1.0), near(5.0)]), np.ones(3, bool), 100)
+    assert out[1.0][1] == out[1.0][2] == 10.0 and out[1.0][0] < 10.0, out[1.0]
+    assert out[100.0][2] > out[100.0][1] > 10.0 > out[100.0][0], out[100.0]

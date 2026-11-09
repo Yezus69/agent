@@ -902,8 +902,8 @@ class Precursor:
 
 
 class Novelty:
-    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0, floor=0.0):
-        self.n, self.dev, self.cap, self.k, self.every, self.scale, self.floor = n, dev, cap, k, every, scale, floor
+    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0, floor=0.0, top=1.0):
+        self.n, self.dev, self.cap, self.k, self.every, self.scale, self.floor, self.top = n, dev, cap, k, every, scale, floor, top
         self.R, self.m, self.seen, self.raw = None, 0, 0, collections.deque(maxlen=20000)
         self.lo, self.hi, self.rng, self.perm = None, None, np.random.default_rng(seed + 505), None
         if yoke and n > 1:
@@ -931,7 +931,7 @@ class Novelty:
             self.raw.extend(raw[lit].tolist())
             if self.lo is None or t % 100 == 0:
                 self.lo, self.hi = np.quantile(np.asarray(self.raw), [0.01, 0.99])
-            out = self.scale * np.clip((raw - self.lo) / max(self.hi - self.lo, 1e-6), 0.0, 1.0)
+            out = self.scale * np.clip((raw - self.lo) / max(self.hi - self.lo, 1e-6), 0.0, self.top)
         if t % self.every == 0 and lit.any():
             self.add(e[torch.as_tensor(np.flatnonzero(lit), device=e.device)])
         out = np.where(lit, out, 0.0)
@@ -2371,7 +2371,7 @@ def play(a):
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
-    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke, floor=a.novelty_floor) if a.novelty_progress or a.novelty_reward > 0 else None
+    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke, floor=a.novelty_floor, top=a.novelty_top) if a.novelty_progress or a.novelty_reward > 0 else None
     tstat = None
     if a.novelty_space == "where":
         from couch.agent.one import where
@@ -3118,6 +3118,7 @@ def play_args(argv):
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
     ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
     ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
+    ap.add_argument("--novelty-top", type=float, default=1.0, help="rarity is read up to this many times its running 1-99 percent range (1: everything beyond the 99th percentile reads the same, so records stop where the scale ends; large: open-ended)")
     ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
     ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
     ap.add_argument("--novelty-floor", type=float, default=0.0, help="a new state replaces a remembered one with at least this chance, so the memory keeps habituating at any age (0: a uniform sample of all history, which habituates ever more slowly)")

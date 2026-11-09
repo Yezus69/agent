@@ -20,7 +20,7 @@ command: |
   test -f /home/yezus/agent/runs/core/senses/token_stats.pt || { echo "missing token stats"; exit 1; }
   C="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off --seed 9411"
   M="--bout 0.09 --bout-spread 3.3 --restart-every 10"
-  D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --write-progress 1 --pay-smooth 0.99"
+  D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --novelty-top 100 --write-progress 1 --pay-smooth 0.99"
   W="--write-life 1 --write-long 1800"
   P=~/venvs/gpu/bin/python
   $P scripts/one.py --run $LAB_RUN/learn --device cuda:0 --gpus 0 $C $M $D $W > $LAB_RUN/learn.log 2>&1 &
