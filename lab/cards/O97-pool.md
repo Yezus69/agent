@@ -8,7 +8,7 @@ hypothesis: The held-decision learner's signal is real but weak with 32 bodies (
 falsifier: an instrument failure (a crash, ms per tick above 150, followers not on the lead's policy - a write.policy_mark that differs from the lead's on rows a minute apart, pool under 5 on the lead after minute 3, a shuffled twin whose layer or tempo still drifts more than 0.05 RMS in 100 minutes); or no gain - the lead's averaged agreement on every path at or under O96 learn's and its layer moved no further by minute 100; or no learning effect on reach - over live minutes 50-100 the pooled bodies have no more lives above 1,600 and 2,000 after landing per course body-h, no closer summit approach and no more course cells than hold (telemetry, evaluation only)
 primary: the lead's write.agree, agree_long, agree_life and logit_rms by minute against O96 learn's; lives peaking above 1,600 / 2,000 / 3,000 after landing per course body-h, closest summit approach, course cells and HUD stars, pooled bodies vs hold (scripts/climb_read.py); what the layer wrote by place (still, presses, tempo)
 base_rate: O96 learn, 32 bodies, two halves - averaged agreement per decision 0.02-0.05, over minutes and per life within 0.03 of zero; its reach against hold's and shuf's is R523
-base_rate_source: R522
+base_rate_source: R523
 max_hours: 2
 codex_budget_pct: 0
 p_success: 0.35
@@ -20,7 +20,7 @@ command: |
   C="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off"
   M="--bout 0.09 --bout-spread 3.3 --restart-every 30"
   D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --novelty-top 100 --write-progress 1 --pay-smooth 0.99"
-  W="--write-life 1 --write-long 1800 --write-elite 5"
+  W="--write-life 1 --write-long 1800 --write-elite 5 --write-window 36000 --write-step 1.5 --write-ridges 1,10,100,1000"
   P=~/venvs/gpu/bin/python
   mkdir -p $LAB_RUN/pool
   $P scripts/one.py --run $LAB_RUN/lead --device cuda:0 --gpus 0 --seed 9431 $C $M $D $W --pool $LAB_RUN/pool --pool-id 0 --pool-lead 1 > $LAB_RUN/lead.log 2>&1 &
@@ -54,8 +54,10 @@ the learner, all from what O93-O96 showed.
   four groups) checks that gate: its tempo and layer should now stay where they are.
 - A bias and a chosen ridge. The first things to learn are the same in every state - press this less, hold longer - and
   the layer had no direct handle for that; it now has a per-action and a tempo bias (net.fast_b, fast_hb). And the
-  actor's ridge, set for a lifetime of decisions, is now chosen each solve among 1, 3, 10, 30 and 100 as the one whose
-  steps the groups agree on most: with a 10-minute window most of a 2,400-feature step is noise at ridge 1.
+  actor's ridge, set for a lifetime of decisions, is now chosen each solve among 1, 10, 100 and 1,000 as the one whose
+  steps the groups agree on most, over a 60-minute window. R523: recomputed on one scale, O96's 60-minute-window learner
+  agrees at +0.06 with ridge 1, +0.18 with 10 and +0.36 with 100, while the 10-minute-window learners sit in the noise at
+  every ridge - the signal needs both the data and the regularisation.
 - Imitating a life far above its peers. A rare decisive life - a star, or a reach nothing else got near - cannot
   replicate across groups when it happens, so the gate alone would discard it. A life paid at least 5 peer spreads above
   its peers is also written directly, 0.15 RMS per life, once (--write-elite). The shuffled twin writes another body's
