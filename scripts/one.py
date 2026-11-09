@@ -540,6 +540,45 @@ class Bouts(Writer):
         self.lived += self.n
         self.stats["rows"], self.stats["decisions"] = self.lived, self.N
 
+    def pooled(self, own, stale=120.0):
+        pool = getattr(self.a, "pool", "")
+        if not pool:
+            return own
+        d, me = Path(pool), f"part_{int(self.a.pool_id)}.pt"
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f".{me}.tmp"
+        torch.save({k: (v.float() if v.dim() > 1 else v).cpu() for k, v in own.items()} | {"time": time.time()}, tmp)
+        tmp.replace(d / me)
+        out, n = {k: v.clone() for k, v in own.items()}, 1
+        for f in sorted(d.glob("part_*.pt")) if self.a.pool_lead else []:
+            if f.name == me:
+                continue
+            try:
+                q = torch.load(f, map_location=self.dev, weights_only=False)
+            except Exception:
+                continue
+            if time.time() - float(q["time"]) <= stale:
+                for k in out:
+                    out[k] += q[k].to(out[k].dtype)
+                n += 1
+        self.stats["pool"] = n
+        return out
+
+    def follow(self, xs):
+        f = Path(self.a.pool) / "policy.pt"
+        if not f.exists() or f.stat().st_mtime_ns == getattr(self, "policy_seen", None):
+            return
+        try:
+            q = torch.load(f, map_location=self.dev, weights_only=False)
+        except Exception:
+            return
+        self.policy_seen = f.stat().st_mtime_ns
+        self.net.fast_w.copy_(q["fast_w"])
+        self.net.fast_w2, self.net.fast_h = q["fast_w2"].contiguous(), q["fast_h"].contiguous()
+        if len(xs):
+            self.stats["logit_rms"] = round(float((xs @ torch.cat([self.net.fast_w, self.net.fast_w2], 1).T).pow(2).mean().sqrt()), 4)
+        self.stats["steps"] += 1
+
     def life(self, i):
         ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
         if float(self.cd[i]) >= self.life_min:
@@ -567,7 +606,14 @@ class Bouts(Writer):
         if len(xs):
             v = torch.cat([xs[:, :d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
             self.stats["v_sd"] = round(float(v.std()), 5) if len(xs) > 1 else 0.0
-        if a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32:
+        pool, lead = getattr(a, "pool", ""), not getattr(a, "pool", "") or bool(a.pool_lead)
+        own = None
+        if pool or (a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32):
+            own = self.pooled({"td": self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
+                               "ng": self.ng, "ngs": self.ngs, "nl": self.nl, "nls": self.nls})
+        if pool and not lead:
+            self.follow(xs)
+        if lead and a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32:
             C = self.Ga / max(self.nc, 1.0) + a.write_ridge * eye(self.da)
             den = torch.cat([self.Fa[:NA] / max(self.nc, 1.0), self.Fa[NA:] / max(self.ns, 1.0)]) + 0.01
             lim = a.write_step * (1.0 - ra)
@@ -592,18 +638,18 @@ class Bouts(Writer):
                 return (F * (a.write_cap / rms) if rms > a.write_cap else F), round(min(rms, a.write_cap), 4)
 
             step, hstep = torch.zeros(NA, self.da, device=self.dev), torch.zeros(1, self.da, device=self.dev)
-            if float(self.ng.min()) >= a.write_min:
-                G = natural(self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), self.ng, self.ngs)
+            if float(own["ng"].min()) >= a.write_min:
+                G = natural(own["td"], own["ng"], own["ngs"])
                 s1, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree")
                 h1, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_tempo")
                 step, hstep = step + s1, hstep + h1
-            if a.write_long > 0 and float(self.ng.min()) >= a.write_min:
-                G = natural(self.Bm, self.ng, self.ngs)
+            if a.write_long > 0 and float(own["ng"].min()) >= a.write_min:
+                G = natural(own["long"], own["ng"], own["ngs"])
                 s1, self.stats["agree_long"], self.stats["long_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_long")
                 h1, self.stats["agree_long_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_long_tempo")
                 step, hstep = step + s1, hstep + h1
-            if a.write_life > 0 and float(self.nl.min()) >= a.write_min:
-                G = natural(self.Bl, self.nl, self.nls)
+            if a.write_life > 0 and float(own["nl"].min()) >= a.write_min:
+                G = natural(own["life"], own["nl"], own["nls"])
                 s1, self.stats["agree_life"], self.stats["life_rms"] = blend(xs, G[0, :NA], G[1, :NA], "agree_life")
                 h1, self.stats["agree_life_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:], "agree_life_tempo")
                 step, hstep = step + s1, hstep + h1
@@ -613,6 +659,10 @@ class Bouts(Writer):
             self.net.fast_w2 = F[:, d:].contiguous()
             self.net.fast_h = Fh[0].contiguous()
             self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1}
+            if pool:
+                tmp = Path(pool) / ".policy.tmp"
+                torch.save({"fast_w": self.net.fast_w.cpu(), "fast_w2": self.net.fast_w2.cpu(), "fast_h": self.net.fast_h.cpu()}, tmp)
+                tmp.replace(Path(pool) / "policy.pt")
         for k in ("Bc", "T", "Fa", "Ga", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
             getattr(self, k).mul_(ra)
         self.Av.mul_(rv)
@@ -3089,6 +3139,9 @@ def play_args(argv):
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--pool", default="", help="held decisions: a directory through which several processes learn as one - each writes the credit its bodies earned, the lead adds the others' to its own, takes the step and writes the policy, the rest play that policy")
+    ap.add_argument("--pool-id", type=int, default=0)
+    ap.add_argument("--pool-lead", type=int, default=0)
     ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the two halves' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
     ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
     ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the two halves agree (0: off)")

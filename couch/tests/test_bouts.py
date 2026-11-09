@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -367,3 +367,28 @@ def test_agreement_is_averaged_over_solves_so_one_lucky_solve_writes_almost_noth
     instant = float((torch.cat([net2.fast_w, net2.fast_w2], 1) - g0).norm())
     assert 0 < seen[0] < 0.11 and first < 0.25 * instant, (seen[0], first, instant)
     assert all(b > a for a, b in zip(seen, seen[1:])) and seen[-1] > 0.9, seen[::10]
+
+
+def test_processes_learn_as_one_through_a_pool_the_lead_steps_on_everyones_credit_and_the_rest_play_its_policy(tmp_path):
+    pool = str(tmp_path / "pool")
+    lead_net, lead, _ = event(pays=(0.0, 0.0), pool=pool, pool_id=0, pool_lead=1)
+    net, w, k = event(pool=pool, pool_id=1)
+    start = torch.cat([lead_net.fast_w, lead_net.fast_w2], 1).clone()
+    b = lead_net.act(k, None)[0].clone()
+    lead.solve()
+    alone = float((lead_net.act(k, None)[0] - b)[5])
+    assert lead.stats["pool"] == 1
+    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    w.solve()
+    assert torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), torch.cat([lead_net.fast_w, lead_net.fast_w2], 1)) and w.stats["steps"] == 1, "a follower takes no step of its own; it plays the lead's policy"
+    lead.solve()
+    gain = float((lead_net.act(k, None)[0] - b)[5])
+    assert lead.stats["pool"] == 2 and lead.stats["agree"] > 0.5 and gain > 1e-4 and gain > 20 * abs(alone), (lead.stats, gain, alone)
+    w.solve()
+    assert torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), torch.cat([lead_net.fast_w, lead_net.fast_w2], 1)) and not torch.equal(torch.cat([net.fast_w, net.fast_w2], 1), f0)
+    part = torch.load(tmp_path / "pool" / "part_1.pt", weights_only=False)
+    part["time"] -= 1000.0
+    torch.save(part, tmp_path / "pool" / "part_1.pt")
+    lead.solve()
+    assert lead.stats["pool"] == 1, "a process that stopped writing is not counted"
+    assert start.shape == (NA, lead.da)
