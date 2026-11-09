@@ -295,6 +295,19 @@ items). Raw data before 10-02 is gone: earlier entries rest on commit-time docum
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **Steering a frozen policy's practice engine by rarity (R508 O80 view rarity, R509 O83 place rarity; 11-09)** - the frontier
+  ranked by rarity of the view or of the standardized trunk state instead of the progress sense, vs the usual engine and a yoked
+  twin, 110 min each: every arm saturates at 1,600-1,800 200-unit cells after game-minute ~45 (0-100 new per 15 game-min), no
+  life above 1,600 after landing, no arm reliably nearer the summit. Why: the frozen policy, not the goal choice, caps where bodies
+  get; returns land 25-70 percent and practice at the edge does not cross it. Revisit only with a policy that learns live.
+- **Temporal InfoNCE place embedding on the trunk state (R505 O81, 11-09)** - positives 0.1-3 s apart in one life: held-out place
+  AUC fell from 0.852 (untrained random MLP) to 0.54 in 1,000 updates (short-time positives are solved by slow cues). The trunk
+  state itself, standardized by net.fast_mu/fast_sd, already reads place across lives at 0.92-0.93: use it (--novelty-space state).
+- **Rarity-of-place pay: what does not carry (R510-R513, 11-09)** - the learner paid 0.001/SD/tick goes to new ground live (+10
+  percent cells, 4.5x time near the mountain, reaches its foot; two seeds) but (a) continued alone with all its state it does not
+  climb and its cell lead vanishes (R512 O89); (b) its frozen weights without the pay do not explore more than the shuffled twin's
+  or the start's (R513 O87: 1,617 vs 1,797 vs 1,794 cells). The effect lives in learning while paid. At the foot lives linger
+  (median 25 s vs 14) with median top height ~500. Open: pooled learners, 3-10x pay, wider trust region (O90-gen1, O91-extra).
 - **Randomized practice of generic motor variations at the thinker-chosen frontier, tuned by CEM on the progress sense (R256 VN instrument, 10-31, runs/lab/Q4-P1-supply)** - a logged coin at frontier states (a readout of Terra's own frontier places) ran practice (commit / follow / run-up / hop, buttons off except hop's A) or the frozen habit; 84 body-h per arm, tuned vs outcome-blind CEM. From white-slope starts path entries 35/6,418 vs 27/6,382 (p 0.19); pooled over both arms no family or parameter range beat the habit (0.52 vs 0.43 percent), the run-up family 3/131 the only weak lead. Tuned = blind: practice scored by the sense the habit was trained on cannot beat that habit, and these families hold no climb to find. Code kept, off by default (couch/agent/practice.py, --drill).
 - **An on-top sense distilled from Sol's labels of own clips (S5, 10-22 11:45-12:30, 561 Sol calls, runs/s5/ONTOP.md)** - 501 clips
   (64 bodies, stratified by telemetry), Sol yes/over then a visible-first confirm pass: 11 standing and 35 on-or-above positives (the first
