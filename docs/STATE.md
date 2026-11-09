@@ -47,7 +47,6 @@
   stop the chain between cards). Tally: scripts/evolve_tally.py <card run dirs>. Champion: scripts/champion.py <pop dir> <net>
   <out>. Next: record each card's result; then a frozen read of both populations (--pop-from <dir> --pop-offset 0/32
   --breed 0 --genomes 4) and of the start network. Odds of a clear star or release gain by morning about 15 percent.
-- Still queued (lab/ideas.md): a sense of persistent world changes the agent causes; 'bring what I see to me' by hindsight.
 
 ## How to run (what worked today)
 
