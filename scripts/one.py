@@ -745,6 +745,18 @@ class Novelty:
         out = np.where(lit, out, 0.0)
         return out if self.perm is None else out[self.perm]
 
+    def reward(self, v, lit, k, warm=3000):
+        m = np.asarray(lit, bool)
+        if m.any():
+            self.paid_t = getattr(self, "paid_t", 0) + 1
+            x = v[m]
+            self.mu = float(x.mean()) if getattr(self, "mu", None) is None else 0.999 * self.mu + 0.001 * float(x.mean())
+            var = float(((x - self.mu) ** 2).mean())
+            self.var = var if getattr(self, "var", None) is None else 0.999 * self.var + 0.001 * var
+        if getattr(self, "mu", None) is None or self.paid_t < warm:
+            return np.zeros(len(v))
+        return np.where(m, k * (v - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
+
     def save(self, path):
         if self.R is not None:
             torch.save({"R": self.R[:self.m].half().cpu(), "seen": self.seen, "raw": list(self.raw)}, path)
@@ -2165,7 +2177,7 @@ def play(a):
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
-    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke) if a.novelty_progress else None
+    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke) if a.novelty_progress or a.novelty_reward > 0 else None
     if nov is not None and a.novelty_from:
         nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
@@ -2366,8 +2378,15 @@ def play(a):
                 prec_acc[1] += float(phi_p[lit_now].sum())
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
-                phi_np = nov(e_now if a.novelty_space == "view" else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1), lit_now, t).astype(np.float32)
-                nov_acc[0] += float(phi_np[lit_now].sum())
+                nv = nov(e_now if a.novelty_space == "view" else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1), lit_now, t).astype(np.float32)
+                if a.novelty_progress:
+                    phi_np = nv
+                if a.novelty_reward > 0:
+                    pay_n = nov.reward(nv, lit_now, a.novelty_reward)
+                    for i in np.flatnonzero(pay_n != 0):
+                        ring.reward(row, int(i), float(pay_n[i]), counter=True)
+                    nov_acc.append(float(pay_n.sum()))
+                nov_acc[0] += float(nv[lit_now].sum())
                 nov_acc[1] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
@@ -2679,7 +2698,7 @@ def play(a):
                     rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4), "progress": bool(a.precursor_progress), "phis_hi": round(float(np.quantile(phis, 0.9)), 4)}
                     prec_acc[:] = [0.0, 0.0, 0]
                 if nov is not None:
-                    rowl["novelty"] = {"mean": round(nov_acc[0] / max(nov_acc[1], 1), 4), "memory": nov.m, "seen": nov.seen, "lo": None if nov.lo is None else round(float(nov.lo), 5),
+                    rowl["novelty"] = {"pay": round(sum(nov_acc[2:]), 3), "mean": round(nov_acc[0] / max(nov_acc[1], 1), 4), "memory": nov.m, "seen": nov.seen, "lo": None if nov.lo is None else round(float(nov.lo), 5),
                                        "hi": None if nov.hi is None else round(float(nov.hi), 5), "yoke": nov.perm is not None}
                     nov_acc[:] = [0.0, 0]
                 if writer is not None:
@@ -2861,6 +2880,7 @@ def play_args(argv):
     ap.add_argument("--pop-offset", type=int, default=0)
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
+    ap.add_argument("--novelty-reward", type=float, default=0.0, help="the learner is paid this times the rarity of where each body is, each lit tick, centred and scaled by its running mean and spread (places habituate as the memory fills; 0: off)")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
     ap.add_argument("--novelty-space", default="view", choices=("view", "state"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (tells places apart across lives at AUC 0.92-0.93 on the star windows, R505)")
     ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
