@@ -179,3 +179,14 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   PBT genetic neuroevolution fitness darwin` 0 hits; the 50-architecture catalogue has no population selection; BIOLOGICAL_LEARNING
   (10-26) said an outer evolutionary loop should wait until an inner loop learns (the coin learner now does, R473/R474). Running
   as O67-evolve (11-08 19:44) and its continuations O68-O71; the frozen population read after the night is the read.
+
+- **2026-11-09 morning, claude-opus-5-5 (after R495-R502): the act at the post needs its own outcome; the star's precursor
+  cannot supply it.** Measured tonight: bodies reach within 300 units of the post in 72-76 percent of course lives (median
+  ~48 s after entering) and stay a median 3 s; the own-star precursor (held-out AUC 1.0) reads 0.09 while they pound the post
+  before a release, 0.55 just after, 0.84 before the star - it values the result, not the act - so steering by it (R495),
+  paying it (R497, hacked) or ranking practice by it (R499) all failed. Two facts point at the next link: its sudden rises are
+  the agent's own release detector (18 of 18 telemetry releases found, 18 of 21 events on one), and the post's sinking is in
+  the agent's own tokens (R431, R477). Proposal: an instrumental loop at the post - the practice engine keeps bodies there
+  (cheap retries), the outcome is sensed at the act's 1-3 s scale (post sank / release jump), and credit goes to the move that
+  preceded it. Any learned sense used as a learner's pay must keep re-learning from current play (extinction: states the
+  learner pushes into without the reward become zeros), or the learner games it (R497).
