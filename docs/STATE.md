@@ -1,4 +1,4 @@
-# State (core, 2026-11-09 evening): one mechanism on held decisions (D062). Held pads put the frozen weights on the mountain's ball path (R517, past every record); a new learner (scripts/one.py Bouts) credits held decisions and is written only as far as groups of bodies agree; its signal is real and weak with 32 bodies (R522). RUNNING: O96-bout until about 17:55, then O97-pool
+# State (core, 2026-11-09 evening): one mechanism on held decisions (D062). Held pads put the frozen weights on the mountain's ball path (R517, past every record); a new learner (scripts/one.py Bouts) credits held decisions and writes only what replicates across groups of bodies; one 32-body learner is too slow to act (O96), so five processes now learn as one. RUNNING: O97-pool to about 18:45; O96's two replication arms to about 17:52
 
 ## The owner's direction (his words)
 
@@ -22,10 +22,15 @@
   (O94). What holds: the frame's tokens pooled over the screen ('where', nothing fit) tell near from far ground at AUC 0.93 /
   0.91, and a life's smoothed peak in it ranks with the true rarity of the ground the life reached at 0.44-0.46. So rarity pays a
   life's records only.
-- **The learner's signal replicates, weakly (R521, R522).** Agreement between independent groups of bodies on the credit:
-  0.02-0.04 per decision in the learn arms, at or under zero in the shuffled twin.
+- **The learner's signal replicates, and needs data and regularisation (R521-R523).** Agreement between independent groups
+  of bodies on the credit: 0.02-0.05 per decision in 32-body learn arms, at or under zero in the shuffled twin - and after 30
+  minutes those learners had changed no press or stick probability in the third decimal. Recomputed on one scale, the
+  60-minute-window learner agrees at +0.06 with ridge 1, +0.18 with 10, +0.36 with 100; 10-minute windows sit in the noise.
+- **10-minute lives starve the course.** From power-on under mixed holds 68 percent of lives never reach the course (median
+  4.5 minutes to get there); course time is 14 percent against 50 percent in hour-long games, where a death puts Mario back
+  beside the painting. O97 plays 30-minute games.
 
-## The mechanism (scripts/one.py: Bouts, Surprise, switch_chance; flags --bout, --write-*, --pool; 16 plumbing tests)
+## The mechanism (scripts/one.py: Bouts, Surprise, switch_chance; flags --bout, --write-*, --pool; 18 plumbing tests in couch/tests/test_bouts.py)
 
 - A decision is a drawn pad that is held. Each hold draws its switch chance (--bout 0.09 --bout-spread 3.3: 0.3-3.7 s), shifted
   by a learned tempo logit (net.fast_h) and by the critic's recent surprise (net.fast_v; nearly inert so far).
@@ -34,25 +39,33 @@
 - Credit, three paths, each forming its own step: per held decision through the critic (--write-lam 0.8 fades once per later
   decision, not per tick); over minutes without a critic (--write-long 1800); selection among whole lives (--write-life 1: a
   life's choices credited with how much more it was paid than its peers' lives - Price's equation as a policy gradient).
-- A step is written only as far as groups of bodies agree (mean pairwise agreement less its standard error, averaged 10
-  minutes), steps add up (--write-step per window, --write-cap in all). Several processes learn as one through --pool.
+- A step is written only as far as groups of bodies agree: four groups per process, the mean agreement between pairs less
+  its standard error, averaged 10 minutes; the ridge is the one the groups agree on most (--write-ridges); a per-action and a
+  tempo bias are learned (net.fast_b, fast_hb); steps add up (--write-step per --write-window, --write-cap in all).
+- Several processes learn as one through --pool (the lead adds every process's groups, steps, writes the policy; the rest
+  play it within a solve; write.policy_mark shows they match). A life at least 5 peer spreads above its peers is also
+  imitated directly, once, 0.15 RMS (--write-elite): a first star cannot replicate when it happens.
 - Not in it: planner, practice engine, frontier memory, thinker. The trunk and pi head stay frozen: the learner is the fast
   layer on top (net.fast_w, fast_w2, fast_h). Making the deep network absorb it is the next build, not done.
 
 ## Running, and exactly what to do next
 
-- O96-bout (runs/lab/O96-bout/20261109-161027, to about 17:55): learn, learn2 (60-min window), shuf, hold (frozen), hold03
-  (R517's command, new seed), hold07, tick (the learner on the old per-tick pay). Read with scripts/climb_read.py (per-window
-  lives above 1,600 / 2,000 / 3,000), scripts/move_read.py, and the run logs' write.agree*, logit_rms. Record R523.
-- Then O97-pool (card written): five processes as one learner (160 bodies, 20 groups) + hold + shuf, 100 minutes.
-- Then a frozen read of the learned layer (H7): the learner's net.pt against the start under the same holds, --write 0,
-  --bout-gate 0, a new seed; then the same on the real-time fleet (H5) before any claim.
+- O96-bout (runs/lab/O96-bout/20261109-161027): its five learner-side arms were stopped at minute 38 (the learners had
+  written nothing; state saved); hold03 (R517's command, new seed) and hold07 run to about 17:52. Read the reach of those
+  two with scripts/climb_read.py and record R524.
+- O97-pool (runs/lab/O97-pool/20261109-170340, to about 18:45): lead + p1-p4 pooled (160 bodies, 60-minute window, ridges
+  1-1,000, elite on, 30-minute games), shuf, hold. First window: write.pool 5 on the lead, equal policy_mark, lives, record
+  pay. Read: the lead's agreements and logit_rms by minute, climb_read.py pooled bodies vs hold, the weights by place
+  (scratch read_weights.py lists still, presses and tempo for castle, grounds and course). Record R525.
+- Then a frozen read of the learned layer (H7): the lead's net.pt against the start under the same holds, --write 0,
+  --bout-gate 0, a new seed; then the same on the real-time fleet (H5, --rt 1 --envs 24, one process per 4090) before any
+  claim. If the pool learns, continue it from its own net.pt and writer.pt (bout format loads as it was saved).
 
 ## How to run
 
 - Every card: --frozen 1 --plan off --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt <net.pt> --write-from <writer.pt>
   --write 1000 --write-lam 0.8 --write-cap 3.0, plus the hold, pay and credit flags above (O96-bout.md is the template).
-- Seven processes fit: two per 4090, three on the PRO 5000, 60-110 ms per tick. Do not run tests beside a live run.
+- Seven to nine processes fit, three per GPU, 60-110 ms per tick (the learner's statistics take about 30 of them).
 - A broken trace: touch <arm>/STOP if an arm started after `lab.py stop` listed the run directories.
 - Reads: climb_read.py, move_read.py, where_read.py (place sense against true positions, evaluation only).
 
