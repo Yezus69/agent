@@ -2366,7 +2366,7 @@ def play(a):
                 prec_acc[1] += float(phi_p[lit_now].sum())
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
-                phi_np = nov(e_now, lit_now, t).astype(np.float32)
+                phi_np = nov(e_now if a.novelty_space == "view" else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1), lit_now, t).astype(np.float32)
                 nov_acc[0] += float(phi_np[lit_now].sum())
                 nov_acc[1] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
@@ -2862,6 +2862,7 @@ def play_args(argv):
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
+    ap.add_argument("--novelty-space", default="view", choices=("view", "state"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (tells places apart across lives at AUC 0.92-0.93 on the star windows, R505)")
     ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
     ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
     ap.add_argument("--novelty-cap", type=int, default=65536)
