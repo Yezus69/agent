@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 22:15): evolution chain (O67-O68) gave weak genomes; a precursor sense learned from own star windows steers the planner next (O73), pending its held-out reads
+# State (core, 2026-11-09 01:10): a precursor sense learned from own star windows is real but did not move the 3-s planner (R495); O74 pays it to the learner per tick, O75 reads the weights frozen
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -39,16 +39,14 @@
 
 ## Running (11-08 night): selection, then conditioned reinforcement (owner: "the core deep truth" of life without a teacher)
 
-- Evolution (3e9009ad): per-body genomes copied only by own HUD stars; O67 R486 PP: copies follow the rule, but genomes move
-  press rates only 1.2-1.5x the clones' spread (falsifier line 1.5x), too weak for ~15 stars a night. Populations kept in
-  runs/lab/evolve-2026-11-08 (O68 running to ~23:10; O69-O72 cards committed, not run if O73 goes).
+- Evolution (3e9009ad): genomes copied only by own HUD stars work as plumbing but are too weak (R486, R490: evolve 8 vs control
+  3 stars over two cards, P 0.11); held after O68 (O69-O71 NR). Populations kept in runs/lab/evolve-2026-11-08 (O72-read).
 - Precursor (conditioned reinforcement): each own star saves 10-20 game-min of the star-taker's trunk states (--star-window);
-  scripts/precursor.py fits a ridge sense phi = how soon a star follows (label exp(-dt/tau)) and reads it leave-one-star-out.
-  3 windows (22:06): AUC last minute vs other bodies 0.99-1.0, Spearman with nearness 0.69-0.93 inside new star lives.
-- Uses: the planner adds each candidate's imagined 3-s rise of phi, centred and in units of its own spread (--precursor-plan,
-  R488/R489); the learner can be paid its rise (--precursor-pay; a critic cancels it as it learns, R487). Imagination ignores
-  presses, so the planner term steers the stick only. O73-learn (plan vs shuffled-phi control, frozen; paid learner vs plain)
-  launches at the O68 boundary only if the pre-set reads pass on all O68 windows (touch the HOLD file first).
+  scripts/precursor.py fits a ridge sense phi = how soon a star follows (exp(-dt/10 min)), read leave-one-star-out. v2 on 11
+  windows: AUC 1.0, Spearman 0.70 (runs/lab/precursor-2026-11-08/v2). Real on sheets: Chomp walls, star in view; flat elsewhere.
+- In the 3-s planner (--precursor-plan) it moved nothing (R495 VN): flat where bodies spend 85 percent of course time.
+- Running: O74-learn (00:49-02:32) pays the learner phi per tick, centred (--precursor-reward 0.003, warm-up 3,000 ticks) vs the
+  same-sized shuffled phi, seeds 7421/7422; then O75-read (frozen copies, no sense) launches by itself (scratchpad next75.sh).
 
 ## How to run (what worked today)
 
