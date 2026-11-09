@@ -239,6 +239,7 @@ class Net(nn.Module):
         self.register_buffer("fast_gv", torch.zeros(0, 0))
         self.register_buffer("fast_gu", torch.zeros(NA, 0))
         self.register_buffer("fast_gq", torch.zeros(NQ + 1, 0))
+        self.register_buffer("fast_gk", torch.zeros(0))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
@@ -368,9 +369,12 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     gg = None if goal is None else goal.repeat_interleave(n, 0)
     idx = torch.arange(B * n, device=dev) % n
     half = (idx < n // 2)[:, None]
-    calm = idx >= n - int(round(still * n))
+    rows = lambda v: v.to(dev).float().repeat_interleave(n) if torch.is_tensor(v) else v
+    calm = idx >= ((n - torch.round(still.to(dev).float() * n)).long().repeat_interleave(n) if torch.is_tensor(still) else n - int(round(still * n)))
+    cdmg, opt = rows(cdmg), rows(opt)
+    pw_on = bool((pw > 0).any()) if torch.is_tensor(pw) else bool(pw)
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
-    p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
+    p0 = net.prog(hh).float()[:, 0] if pw_on and not by_goal else None
     lg0 = (net.act(h, eff) if sense is None and g is None else net.act(h, eff, sense, g=g)).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
@@ -412,12 +416,13 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         disc *= GAMMA ** CHUNK
     if not by_goal:
         rise = 0.5 * gain + 0.5 * last
-        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
-        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
+        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + rows(pw) * rise
+        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + rows(pw) * rise
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
-    f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
+    kap = kappa.to(dev).float().view(B, 1) if torch.is_tensor(kappa) else kappa
+    f = (score - score.max(-1, keepdim=True).values) / (kap * m.clamp(min=1e-8))
     w = f.softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)

@@ -106,3 +106,31 @@ def test_the_champion_is_the_genome_with_most_stars_then_the_richest_lineage(tmp
     assert CH.champion(p) == 2
     p["stars"] = np.array([1, 2, 2, 3])
     assert CH.champion(p) == 3
+
+
+def test_temperament_is_each_flag_at_zero_stays_in_bounds_and_is_copied_with_the_genome(tmp_path):
+    a = args(tmp_path, temper=0.5, temper_jitter=0.0, kappa=2.0, still=0.25, cdmg=0.1, plan_death_cost=1.0, tail=3, q_mix=0.5, q_temp=0.2, pw=1.0, opt=-1.0,
+             win_ev=0.7, practise=30.0, moved=2.0, try_p=0.7)
+    k0 = O.knobs(a, np.zeros((2, O.NT)), 0.5)
+    for name, _, lo, hi in O.TEMPER:
+        assert np.allclose(k0[name], getattr(a, name)), name
+    big = O.knobs(a, np.full((2, O.NT), 40.0) * np.array([[1], [-1]]), 0.5)
+    for name, _, lo, hi in O.TEMPER:
+        assert big[name].min() >= lo and big[name].max() <= hi, name
+    assert big["tail"].dtype.kind == "i"
+    P = O.Population(a, 6, 16, "cpu")
+    assert np.abs(P.T).sum() > 0 and P.knobs()["practise"].std() > 0
+    P.born[:] = [0, -9000, -5000, -100, -8000, 0]
+    P.t = 2000
+    T3 = P.T[3].copy()
+    P.on_star(3, 2000, tmp_path)
+    assert np.array_equal(P.T[1], T3) and np.array_equal(P.T[4], T3) and not np.array_equal(P.T[0], T3)
+    P.dump()
+    R = O.Population(args(tmp_path, pop_dir="", pop_from=str(tmp_path / "pop"), breed=0, temper=0.5, temper_jitter=0.0), 6, 16, "cpu")
+    assert np.array_equal(R.T, P.T)
+    st = torch.load(tmp_path / "pop" / "state_0.pt", weights_only=False)
+    assert st["K"].shape == (6, O.NT) and np.allclose(st["K"][:, [n for n, *_ in O.TEMPER].index("practise")], P.knobs()["practise"])
+    del st["T"]
+    torch.save(st, tmp_path / "old.pt")
+    old = O.Population(args(tmp_path, pop_dir="", pop_from=str(tmp_path / "old.pt"), breed=0), 6, 16, "cpu")
+    assert not old.T.any()

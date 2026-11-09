@@ -431,6 +431,28 @@ def merge_into(w, base, parts):
         w.N, w.rows = w.N + int(s["N"]) - int(s0["N"]), w.rows + int(s["rows"]) - int(s0["rows"])
 
 
+TEMPER = (("kappa", "log", 0.5, 8.0), ("still", "logit", 0.02, 0.8), ("cdmg", "log", 0.02, 0.5), ("plan_death_cost", "log", 0.1, 5.0), ("tail", "add", 0, 8),
+          ("q_mix", "logit", 0.05, 0.95), ("q_temp", "log", 0.05, 1.0), ("pw", "log", 0.2, 5.0), ("opt", "add", -1.0, 1.0), ("win_ev", "logit", 0.3, 0.99),
+          ("practise", "log", 5.0, 120.0), ("moved", "log", 0.5, 8.0), ("try_p", "logit", 0.05, 0.98))
+NT = len(TEMPER)
+
+
+def knobs(a, T, s):
+    out = {}
+    for j, (k, kind, lo, hi) in enumerate(TEMPER):
+        base, x = float(getattr(a, k)), np.asarray(T, np.float64)[:, j] * s
+        if kind == "log":
+            v = base * np.exp(x)
+        elif kind == "logit":
+            b = min(max(base, 1e-4), 1 - 1e-4)
+            v = 1.0 / (1.0 + np.exp(-(np.log(b / (1 - b)) + x)))
+        else:
+            v = base + x * (3.0 if k == "tail" else 1.4)
+        v = np.clip(v, lo, hi)
+        out[k] = np.rint(v).astype(np.int64) if k == "tail" else v
+    return out
+
+
 class Population:
     def __init__(self, a, n, D, dev):
         from couch.agent.one import NQ
@@ -442,6 +464,7 @@ class Population:
         self.id, self.parent, self.root = np.zeros(n, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64)
         self.born, self.age0, self.stars, self.seq, self.t = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), 0, 0
         self.births, self.log = 0, []
+        self.T = np.zeros((n, NT))
         src = Path(a.pop_from) if a.pop_from else (self.dir / f"state_{self.k}.pt" if self.dir and (self.dir / f"state_{self.k}.pt").exists() else None)
         if src is not None:
             self.load(src, a.pop_offset if a.pop_from else 0)
@@ -466,6 +489,7 @@ class Population:
     def fresh(self, i):
         for j in range(self.r):
             self.V[i, :, j], self.U[i, :, j], self.Q[i, :, j] = self.gene()
+        self.T[i] = self.rng.standard_normal(NT) if getattr(self.a, "temper", 0.0) > 0 else 0.0
         self.id[i], self.parent[i], self.root[i] = (x := self.new_id()), -1, x
         self.born[i], self.age0[i], self.stars[i] = self.t, 0, 0
 
@@ -475,6 +499,9 @@ class Population:
 
     def fitness(self):
         return self.stars / np.maximum(self.age() / 36000.0, 1.0)
+
+    def knobs(self):
+        return knobs(self.a, self.T, self.a.temper) if getattr(self.a, "temper", 0.0) > 0 else None
 
     def g(self, idx=None):
         if idx is None:
@@ -502,7 +529,8 @@ class Population:
 
     def remote(self, k, i):
         st = torch.load(self.dir / f"state_{k}.pt", map_location="cpu", weights_only=False)
-        return st["V"][i].float(), st["U"][i].float(), st["Q"][i].float(), int(st["id"][i]), int(st["root"][i])
+        T = np.asarray(st["T"][i]) if "T" in st else np.zeros(NT)
+        return st["V"][i].float(), st["U"][i].float(), st["Q"][i].float(), int(st["id"][i]), int(st["root"][i]), T
 
     def on_star(self, i, t, run):
         self.t = t
@@ -519,11 +547,11 @@ class Population:
         minage = self.a.breed_min_age * 36000
         cand = sorted(r for r in rows if -r[1] >= minage and (r[2], r[3]) != (self.k, int(i)) and (r[2], r[3]) != src)
         if src[0] == self.k:
-            gv, gu, gq, pid, proot = self.V[src[1]].cpu(), self.U[src[1]].cpu(), self.Q[src[1]].cpu(), int(self.id[src[1]]), int(self.root[src[1]])
+            gv, gu, gq, pid, proot, gt = self.V[src[1]].cpu(), self.U[src[1]].cpu(), self.Q[src[1]].cpu(), int(self.id[src[1]]), int(self.root[src[1]]), self.T[src[1]].copy()
         else:
-            gv, gu, gq, pid, proot = self.remote(*src)
+            gv, gu, gq, pid, proot, gt = self.remote(*src)
         for f_, g_, k, j in cand[:self.a.breed]:
-            b = {"target": int(j), "V": gv, "U": gu, "Q": gq, "parent": pid, "root": proot, "src": list(src), "star_by": [self.k, int(i)], "tick_src": int(t),
+            b = {"target": int(j), "V": gv, "U": gu, "Q": gq, "T": gt, "parent": pid, "root": proot, "src": list(src), "star_by": [self.k, int(i)], "tick_src": int(t),
                  "why": "shuffle" if self.a.breed_shuffle else "star"}
             if k == self.k:
                 self.apply(b, run)
@@ -551,6 +579,11 @@ class Population:
                 u[:, c] += self.a.jitter * float(u[:, c].std()) * torch.as_tensor(self.rng.standard_normal(u.shape[0]), dtype=torch.float32, device=self.dev)
                 q[:, c] += self.a.jitter * float(q[:, c].std()) * torch.as_tensor(self.rng.standard_normal(q.shape[0]), dtype=torch.float32, device=self.dev)
         old = int(self.id[j])
+        gt = np.array(b["T"], np.float64) if "T" in b else np.zeros(NT)
+        if getattr(self.a, "temper", 0.0) > 0:
+            new = self.rng.random(NT) < self.a.mutate
+            gt = np.where(new, self.rng.standard_normal(NT), gt + self.a.temper_jitter * self.rng.standard_normal(NT))
+        self.T[j] = gt
         self.V[j], self.U[j], self.Q[j] = v, u, q
         self.id[j], self.parent[j], self.root[j] = self.new_id(), int(b["parent"]), int(b["root"])
         self.born[j], self.age0[j], self.stars[j] = self.t, 0, 0
@@ -572,9 +605,10 @@ class Population:
             path.rename(d / "applied" / path.name)
 
     def state(self):
-        return {"V": self.V.cpu(), "U": self.U.cpu(), "Q": self.Q.cpu(), "id": self.id.copy(), "parent": self.parent.copy(), "root": self.root.copy(),
+        return {"V": self.V.cpu(), "U": self.U.cpu(), "Q": self.Q.cpu(), "T": self.T.copy(), "id": self.id.copy(), "parent": self.parent.copy(), "root": self.root.copy(),
                 "stars": self.stars.copy(), "age": self.age().copy(), "proc": self.k, "n": self.n, "t": int(self.t), "r": self.r, "D": self.D,
-                "scale": self.a.genome_scale, "qscale": self.a.genome_qscale}
+                "scale": self.a.genome_scale, "qscale": self.a.genome_qscale, "temper": getattr(self.a, "temper", 0.0),
+                "K": None if self.knobs() is None else np.stack([np.asarray(v, np.float64) for v in self.knobs().values()], 1)}
 
     def dump(self):
         if self.dir:
@@ -594,6 +628,7 @@ class Population:
         self.V, self.U, self.Q = V[pick].float().to(self.dev), U[pick].float().to(self.dev), Q[pick].float().to(self.dev)
         self.id, self.parent, self.root = cat("id")[pick], cat("parent")[pick], cat("root")[pick]
         self.stars, self.age0, self.born = cat("stars")[pick], cat("age")[pick], np.zeros(self.n, np.int64)
+        self.T = np.concatenate([np.asarray(st["T"]) if "T" in st else np.zeros((len(st["id"]), NT)) for st in sts])[pick].astype(np.float64)
         self.seq = int(max(int(x) % 10 ** 7 for x in self.id)) + 1
 
     def stats(self):
@@ -1693,7 +1728,7 @@ def plan_mask(kind, n):
 
 
 def frontier_tries(phis, thr, lit, busy, p, rng):
-    if p <= 0:
+    if np.all(np.asarray(p) <= 0):
         return np.zeros(len(phis), bool)
     return np.asarray(lit, bool) & (phis >= thr) & ~np.asarray(busy, bool) & (rng.random(len(phis)) < p)
 
@@ -2001,6 +2036,12 @@ def play(a):
         pop = Population(a, n, net.fast_rf.shape[0] + net.fast_rf.shape[1], dev)
         print(json.dumps({"population": pop.stats() | {"rank": pop.r, "D": pop.D, "proc": pop.k, "dir": str(pop.dir), "from": a.pop_from}}), flush=True)
     press_body = np.zeros((n, NB))
+    kn_now = None if pop is None else pop.knobs()
+    if kn_now is None and net.fast_gk.numel():
+        kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
+    kn = lambda k: getattr(a, k) if kn_now is None else kn_now[k]
+    kb = lambda k, i: kn(k)[i] if np.ndim(kn(k)) else kn(k)
+    kt = lambda k, ids: torch.as_tensor(np.asarray(kn(k), np.float32)[ids], device=dev) if np.ndim(kn(k)) else kn(k)
     if a.oracle_pound > 0:
         from ladder import POST
     frames = env.step(pads(prev_pad, n))
@@ -2033,7 +2074,7 @@ def play(a):
         acc["att_gain"] += o
         acc["att_good"] += int(good)
         last_att[int(i)] = (r0, int(r1), int(a_code[i]))
-        win[i] = (int(a_code[i]), a_s[i].copy(), j, int(lives.lid[i])) if a_ev[i] >= a.win_ev and why != "hit" else None
+        win[i] = (int(a_code[i]), a_s[i].copy(), j, int(lives.lid[i])) if a_ev[i] >= kb("win_ev", i) and why != "hit" else None
         acc["att_wins"] += int(win[i] is not None)
         a_code[i], a_ev[i] = -1, 0.0
 
@@ -2127,6 +2168,7 @@ def play(a):
                             star.rewarded(int(i), int(tick) - 600)
                         if pop is not None:
                             pop.on_star(int(i), t, run)
+                            kn_now = pop.knobs() or kn_now
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         if learn and vault is not None:
@@ -2160,7 +2202,7 @@ def play(a):
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
             a_ev[:] = np.where(a_code >= 0, np.maximum(a_ev, ev_np), 0.0)
-            hi = ev_np >= a.win_ev
+            hi = ev_np >= kn("win_ev")
             for i in np.flatnonzero(hi & ~ev_hi):
                 ev_rise[i] = [t] + [x for x in ev_rise[i] if t - x <= 100]
             ev_hi = hi
@@ -2230,9 +2272,9 @@ def play(a):
             acc["ret_timeout"] += int(late.sum())
             acc["anchor_lost"] += int(gone.sum())
             prac[anchor & near] += 1
-            moved = anchor & (goal >= 0) & (phis > p_anc + a.moved)
+            moved = anchor & (goal >= 0) & (phis > p_anc + kn("moved"))
             acc["moved"] += int(moved.sum())
-            done = np.asarray(first, bool) | late | gone | moved | (anchor & ((prac >= 10 * a.practise) | (t - t_anc >= 20 * a.practise))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            done = np.asarray(first, bool) | late | gone | moved | (anchor & ((prac >= 10 * kn("practise")) | (t - t_anc >= 20 * kn("practise")))) | ((goal < 0) & (t - t_goal >= 10 * kn("practise")))
             for i in np.flatnonzero((done | (lost > 0)) & trying):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             for i in np.flatnonzero(done):
@@ -2252,7 +2294,7 @@ def play(a):
                     acc["goals"] += 1
             at0 = anchor & near
             busy = at0 | ((a_code >= 0) & (a_j < a_len))
-            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, a.try_p, rng)
+            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, kn("try_p"), rng)
             if a.q_go > 0:
                 with torch.autocast("cuda", torch.bfloat16):
                     qg = q_ready(net, h, a.adv_min, a.q_go) & lit_now & ~busy & mode
@@ -2306,8 +2348,8 @@ def play(a):
                                 acc["att_stay"] += 1
                             else:
                                 streak[i] = 0
-                                c = pick_move(move_prior(tm), qv[r_], rng, a.q_mix, a.q_temp)
-                                F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
+                                c = pick_move(move_prior(tm), qv[r_], rng, kb("q_mix", i), kb("q_temp", i))
+                                F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, kb("tail", i))
                             codes.append(c)
                             own[r_] = c == OWN
                             acc["att"] += 1
@@ -2324,13 +2366,13 @@ def play(a):
                             seg = a_s[i, a_j[i]:]
                             F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
                     by_goal = how == "back"
-                    dvec = torch.full((len(ids),), float(a.plan_death_cost), device=dev)
+                    dvec = kt("plan_death_cost", ids) if np.ndim(kn("plan_death_cost")) else torch.full((len(ids),), float(a.plan_death_cost), device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
-                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun, eff=ef[idx],
+                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=kt("kappa", ids), m=mgoal if by_goal else mrun, eff=ef[idx],
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
-                                               force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
-                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec,
-                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt,
+                                               force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else kt("pw", ids),
+                                               still=kt("still", ids) if how in ("start", "cont") else a.still_travel, cdmg=kt("cdmg", ids), death=dvec,
+                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=kt("opt", ids),
                                                sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx))
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
@@ -2352,7 +2394,7 @@ def play(a):
                         for r_, i in enumerate(ids):
                             a_s[i] = F[r_ * a.cands + pick[r_]]
                             pressed = np.flatnonzero(a_s[i][:, :MOVE].any(-1))
-                            a_len[i] = a.horizon if own[r_] else min(a.horizon, (int(pressed[-1]) + 1 if len(pressed) else 0) + a.tail)
+                            a_len[i] = a.horizon if own[r_] else min(a.horizon, (int(pressed[-1]) + 1 if len(pressed) else 0) + kb("tail", i))
                             a_code[i], a_j[i], a_row[i], a_spot[i], a_born[i] = codes[r_], 0, row, spots[r_], front.born[spots[r_]] if spots[r_] >= 0 else -1
                             if learn:
                                 ring.att[row % ring.c, i] = codes[r_]
@@ -2428,6 +2470,7 @@ def play(a):
                 pop.t = t
                 if t % 100 == 0:
                     pop.poll(t, run)
+                    kn_now = pop.knobs() or kn_now
                 if t % 600 == 0:
                     pop.dump()
             acc["held"] += int(held.sum())
@@ -2650,6 +2693,8 @@ def play_args(argv):
     ap.add_argument("--pop-proc", type=int, default=0)
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
+    ap.add_argument("--temper", type=float, default=0.0, help="spread of each body's temperament genes (log or logit units per standard deviation) over its planning and practice settings: search sharpness, still share, damage and death prices, tail, move choice mix and temperature, progress weight, optimism, win-stay threshold, practice length, move-on rise, try chance (0: every body uses the flags)")
+    ap.add_argument("--temper-jitter", type=float, default=0.3, help="noise on each copied temperament gene, in standard deviations")
     ap.add_argument("--min-life", type=float, default=20.0)
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")
     ap.add_argument("--q-mix", type=float, default=0.5, help="share of the advice prior (Terra's distilled proposals) when practice picks a move; the rest follows the act values learned from each attempt's real return")

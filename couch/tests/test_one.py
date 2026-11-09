@@ -3047,3 +3047,21 @@ def test_the_planner_imagines_every_candidate_of_a_body_with_that_bodys_own_geno
             picks[(1, int(pad[1, 0]))] += 1
         assert picks[(0, 3)] >= 45 and picks[(1, 20)] >= 45 and picks[(0, 20)] <= 10 and picks[(1, 3)] <= 10, picks
         assert int(target[0, :25].argmax()) == 3 and int(target[1, :25].argmax()) == 20
+
+
+def test_each_body_plans_with_its_own_still_share_and_shared_settings_match_the_scalar_planner():
+    from couch.agent.one import STILL
+    net, D = fast_net(2)
+    th = TwoHot()
+    with torch.no_grad():
+        h = net(*seq(4, seed=3))[:, -1]
+        hits = collections.Counter()
+        for s in range(30):
+            pad, _, _ = plan(net, th, h, n=16, k=2, still=torch.tensor([0.0, 1.0]), gen=torch.Generator().manual_seed(s))
+            hits[0] += int(pad[0, 0]) == STILL
+            hits[1] += int(pad[1, 0]) == STILL
+        assert hits[1] == 30 and hits[0] <= 8, hits
+        a = plan(net, th, h, n=16, k=3, kappa=2.0, pw=1.0, cdmg=0.1, opt=-1.0, still=0.25, gen=torch.Generator().manual_seed(7))
+        b = plan(net, th, h, n=16, k=3, kappa=torch.tensor([2.0, 2.0]), pw=torch.tensor([1.0, 1.0]), cdmg=torch.tensor([0.1, 0.1]), opt=torch.tensor([-1.0, -1.0]),
+                 still=torch.tensor([0.25, 0.25]), gen=torch.Generator().manual_seed(7))
+        assert torch.equal(a[0], b[0]) and torch.allclose(a[1], b[1], atol=1e-6)
