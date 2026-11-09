@@ -18,7 +18,7 @@ command: |
   S=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
   for f in net.pt writer.pt; do test -f $S/$f || { echo "missing $S/$f"; exit 1; }; done
   C="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off"
-  M="--bout 0.09 --bout-spread 3.3 --restart-every 10"
+  M="--bout 0.09 --bout-spread 3.3 --restart-every 30"
   D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --novelty-top 100 --write-progress 1 --pay-smooth 0.99"
   W="--write-life 1 --write-long 1800"
   P=~/venvs/gpu/bin/python
@@ -55,5 +55,9 @@ the learner, all from what O93-O96 showed.
   the layer had no direct handle for that; it now has a per-action and a tempo bias (net.fast_b, fast_hb). And the
   actor's ridge, set for a lifetime of decisions, is now chosen each solve among 1, 3, 10, 30 and 100 as the one whose
   steps the groups agree on most: with a 10-minute window most of a 2,400-feature step is noise at ridge 1.
+- 30-game-minute games. With 10-minute lives from power-on (O95, O96) 68 percent of lives under mixed holds never reach
+  the course (median 4.5 minutes to get there) and course time is 14 percent, against 50 percent for short holds in
+  hour-long games, where a death puts Mario back beside the painting. Thirty minutes keeps power-on practice in every
+  body's hour and gives the course most of the time; lives for the pay and for selection are then mostly death to death.
 - single is one process with the same learner and no pool: against O96's learn it reads the bias and ridge, against the
   pool it reads the pooling. hold is the frozen twin under the same holds and pay.

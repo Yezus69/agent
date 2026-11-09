@@ -18,7 +18,7 @@ command: |
   S=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
   for f in net.pt writer.pt; do test -f $S/$f || { echo "missing $S/$f"; exit 1; }; done
   C="--frozen 1 --envs 32 --minutes 9 --archive 1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off"
-  M="--bout 0.09 --bout-spread 3.3 --restart-every 10"
+  M="--bout 0.09 --bout-spread 3.3 --restart-every 30"
   D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --novelty-top 100 --write-progress 1 --pay-smooth 0.99"
   W="--write-life 1 --write-long 1800"
   P=~/venvs/gpu/bin/python
