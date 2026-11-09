@@ -1,4 +1,4 @@
-# State (core, 2026-11-08 20:00): evolution running overnight - per-body genomes copied only by own-sensed stars (O67-O71); before that, the weights learned coins, not stars, and the hand-written reflex was rejected
+# State (core, 2026-11-08 22:15): evolution chain (O67-O68) gave weak genomes; a precursor sense learned from own star windows steers the planner next (O73), pending its held-out reads
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -37,16 +37,18 @@
   not fire on it; whole-frame goal embeddings and the planner's reach head do not find the star (R477, analysis files below).
 - Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
-## Running (11-08 night): selection by consequences (owner 11-08 night: "the core deep truth" of life without a teacher)
+## Running (11-08 night): selection, then conditioned reinforcement (owner: "the core deep truth" of life without a teacher)
 
-- Built 3e9009ad: each body carries a genome (4 low-rank rules on policy logits, planner proposals, practice move values; RMS
-  0.6 logit, 0.15 act value); a star the body reads off its own HUD copies its genome (mutated) over the 4 genomes with fewest
-  stars per body-h (age >= 1 body-h); --breed-shuffle 1 copies a random body instead (control). Two populations of 64 (two
-  processes each) share runs/lab/evolve-2026-11-08/{evolve,control}; paired seeds. Start: R474 merged coin learner, --write 0.
-- O67-evolve 19:44 (100 min), then O68-O71 launched one after another by a driver (touch runs/lab/evolve-2026-11-08/HOLD to
-  stop the chain between cards). Tally: scripts/evolve_tally.py <card run dirs>. Champion: scripts/champion.py <pop dir> <net>
-  <out>. Next: record each card's result; then a frozen read of both populations (--pop-from <dir> --pop-offset 0/32
-  --breed 0 --genomes 4) and of the start network. Odds of a clear star or release gain by morning about 15 percent.
+- Evolution (3e9009ad): per-body genomes copied only by own HUD stars; O67 R486 PP: copies follow the rule, but genomes move
+  press rates only 1.2-1.5x the clones' spread (falsifier line 1.5x), too weak for ~15 stars a night. Populations kept in
+  runs/lab/evolve-2026-11-08 (O68 running to ~23:10; O69-O72 cards committed, not run if O73 goes).
+- Precursor (conditioned reinforcement): each own star saves 10-20 game-min of the star-taker's trunk states (--star-window);
+  scripts/precursor.py fits a ridge sense phi = how soon a star follows (label exp(-dt/tau)) and reads it leave-one-star-out.
+  3 windows (22:06): AUC last minute vs other bodies 0.99-1.0, Spearman with nearness 0.69-0.93 inside new star lives.
+- Uses: the planner adds each candidate's imagined 3-s rise of phi, centred and in units of its own spread (--precursor-plan,
+  R488/R489); the learner can be paid its rise (--precursor-pay; a critic cancels it as it learns, R487). Imagination ignores
+  presses, so the planner term steers the stick only. O73-learn (plan vs shuffled-phi control, frozen; paid learner vs plain)
+  launches at the O68 boundary only if the pre-set reads pass on all O68 windows (touch the HOLD file first).
 
 ## How to run (what worked today)
 
