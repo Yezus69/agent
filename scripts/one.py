@@ -745,6 +745,18 @@ class Novelty:
         out = np.where(lit, out, 0.0)
         return out if self.perm is None else out[self.perm]
 
+    def save(self, path):
+        if self.R is not None:
+            torch.save({"R": self.R[:self.m].half().cpu(), "seen": self.seen, "raw": list(self.raw)}, path)
+
+    def load(self, path, dev):
+        st = torch.load(path, map_location="cpu", weights_only=False)
+        R = st["R"].float()
+        self.R = torch.zeros(self.cap, R.shape[1], device=dev)
+        self.m = min(len(R), self.cap)
+        self.R[:self.m] = R[:self.m].to(dev)
+        self.seen, self.raw = max(int(st["seen"]), self.m), collections.deque(st["raw"], maxlen=20000)
+
 
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
@@ -2106,6 +2118,8 @@ def play(a):
     mem_now = torch.zeros(n, NMEM, device=dev)
     front = Frontier(a.front_cap)
     front.q_fine = a.front_fine
+    if a.front_from:
+        front.load(a.front_from)
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
@@ -2152,6 +2166,8 @@ def play(a):
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
     nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke) if a.novelty_progress else None
+    if nov is not None and a.novelty_from:
+        nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2211,6 +2227,8 @@ def play(a):
         nonlocal saver
         try:
             atomic(lambda p: front.save(p, ring), run / "frontier.npz")
+            if nov is not None:
+                atomic(nov.save, run / "novelty.pt")
         except Exception as e:
             print(json.dumps({"save_failed": "frontier", "error": repr(e)}), flush=True)
         if not learn:
@@ -2844,6 +2862,8 @@ def play_args(argv):
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
+    ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
+    ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
     ap.add_argument("--novelty-cap", type=int, default=65536)
     ap.add_argument("--novelty-k", type=int, default=16)
     ap.add_argument("--precursor-pay", type=float, default=5.0)
