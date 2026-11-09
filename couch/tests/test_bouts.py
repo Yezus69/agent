@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -313,3 +313,25 @@ def test_a_life_too_short_or_before_peers_exist_is_not_selected_and_the_control_
     w.cd[1], w.R[1] = 1.0, 9.0
     w.life(1)
     assert torch.equal(w.Bl, before) and float(w.S[1].abs().sum()) == 0.0 and len(w.past) == 3
+
+
+def test_the_long_trace_credits_a_decision_with_pay_that_follows_minutes_later_past_many_other_decisions():
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(8)
+    w = learner(net, n, write_long=1800.0)
+    warm(w, net, g, n)
+    k = torch.randn(n, net.d, generator=g)
+    go = still(n)
+    go[:, 0] = 5
+    see(w, net, 200, k, go, on(n, 0))
+    for r in range(201, 502):
+        see(w, net, r, torch.randn(n, net.d, generator=g), still(n), None)
+    w.outcome(500, 0, 1.0, counter=True)
+    while w.buf[0][0] <= 500:
+        w.step()
+    psi = (pad32(torch.as_tensor(go).long()) - probs(net.act(k, None)).float())[0]
+    want = float(np.exp(-300 / 1800.0)) * torch.outer(psi, w.keys(k)[1][0])
+    got = w.Bm[0, :NA].float()
+    assert torch.allclose(got, want, rtol=1e-3, atol=1e-5), (got - want).abs().max()
+    assert float(w.Bm[1].abs().sum()) == 0.0 and float(w.Bc[0, :NA].abs().max()) > 0, "the per-decision credit, with no later decision, also holds; the other half was not paid"
+    assert not torch.allclose(got, float(np.exp(-300 / 900.0)) * torch.outer(psi, w.keys(k)[1][0]), rtol=1e-3, atol=1e-5), "another memory must not pass"
