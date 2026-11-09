@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, write_ridges="1", write_eig=1, write_elite=0.0, write_elite_step=0.15, write_elite_ridge=10.0, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, write_ridges="1", write_eig=1, write_elite=0.0, write_elite_step=0.15, write_elite_ridge=10.0, write_elite_floor=1.0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -466,7 +466,7 @@ def elite_case(elite, shuffle=0):
     w = learner(net, n, write_life=1.0, write_elite=elite, write_shuffle=shuffle)
     if shuffle:
         w.perm = torch.tensor([2, 3, 0, 1])
-    w.life_need, w.life_min = 2, 1
+    w.life_need, w.life_min, w.elite_need = 2, 1, 2
     warm(w, net, g, n)
     k_good, k_other = torch.randn(1, net.d, generator=g), torch.randn(1, net.d, generator=g)
     rnd = lambda: torch.randn(n, net.d, generator=g)
@@ -503,3 +503,29 @@ def test_a_life_far_above_its_peers_is_imitated_at_once_though_no_other_group_ca
     assert w.stats["elite_used"] == 1 and float((xs @ (layer(w.net) - f1).T).pow(2).mean().sqrt()) < 0.01, "a life is imitated once"
     own, far, ws = elite_case(5.0, shuffle=1)
     assert ws.ne == 1 and far > 1e-3 and far > 5 * abs(own), "the shuffled twin imitates another body's choices with the same life's fitness"
+
+
+def test_a_life_is_not_imitated_for_a_few_coins_while_its_peers_have_earned_almost_nothing_or_are_too_few():
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(13)
+    w = learner(net, n, write_life=1.0, write_elite=5.0)
+    w.life_need, w.life_min = 1, 1
+    warm(w, net, g, n)
+    for k in range(60):
+        w.past.append(0.1 * (k % 2))
+    w.S[0] += 1.0
+    w.cd[0], w.R[0] = 5.0, 0.6
+    w.life(0)
+    assert w.ne == 0 and w.stats["lives"] == 1, "0.6 pay is ten spreads above peers who earned 0.05, and still under five floors"
+    w.S[0] += 1.0
+    w.cd[0], w.R[0] = 5.0, 50.0
+    w.life(0)
+    assert w.ne == 1
+    w2 = learner(small(), n, write_life=1.0, write_elite=5.0)
+    w2.life_need, w2.life_min, w2.ready = 1, 1, True
+    for k in range(10):
+        w2.past.append(0.0)
+    w2.S[0] += 1.0
+    w2.cd[0], w2.R[0] = 5.0, 50.0
+    w2.life(0)
+    assert w2.ne == 0, "with fewer than 50 peer lives nothing is called far above them"

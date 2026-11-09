@@ -468,7 +468,7 @@ class Bouts(Writer):
         self.E = torch.zeros(n, self.nw, self.da, device=dev)
         self.S, self.R, self.cd, self.cf = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev)
         self.Bl, self.nl, self.nls = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, **f64), torch.zeros(self.K, **f64)
-        self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
+        self.past, self.life_need, self.life_min, self.elite_need = collections.deque(old.get("past", []), maxlen=400), 20, 10, 50
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
         self.cbar, self.tq = dict(old.get("cbar", {})), []
         self.Be, self.ne = (old["Be"].to(dev), int(old["ne"])) if "Be" in old else (torch.zeros(self.nw, self.da, **f64), 0)
@@ -628,7 +628,7 @@ class Bouts(Writer):
                 self.nl[i % self.K] += float(self.cd[j])
                 self.nls[i % self.K] += float(self.cf[j])
                 self.stats["lives"] += 1
-                if getattr(self.a, "write_elite", 0.0) > 0 and w >= self.a.write_elite:
+                if getattr(self.a, "write_elite", 0.0) > 0 and len(past) >= self.elite_need and ret - past.mean() >= self.a.write_elite * max(float(past.std()), self.a.write_elite_floor):
                     self.Be += self.S[j].double()
                     self.ne += 1
                     self.stats["elite"] = self.ne
@@ -3204,6 +3204,7 @@ def play_args(argv):
     ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
     ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the groups agree (0: off)")
     ap.add_argument("--write-elite", type=float, default=0.0, help="held decisions: a life paid at least this many peer spreads above its peers is also imitated directly - its choices are written by a small fixed step without waiting for other groups to agree, since a rare decisive life cannot replicate at once (0: off)")
+    ap.add_argument("--write-elite-floor", type=float, default=1.0, help="the peers' spread counts as at least this much pay, and 50 peer lives must exist: before pay flows, almost any life is many spreads above peers who earned nothing")
     ap.add_argument("--write-elite-step", type=float, default=0.15, help="RMS logit change per imitated life (at most four lives' worth per solve)")
     ap.add_argument("--write-elite-ridge", type=float, default=10.0)
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
