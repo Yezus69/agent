@@ -134,3 +134,23 @@ def test_temperament_is_each_flag_at_zero_stays_in_bounds_and_is_copied_with_the
     torch.save(st, tmp_path / "old.pt")
     old = O.Population(args(tmp_path, pop_dir="", pop_from=str(tmp_path / "old.pt"), breed=0), 6, 16, "cpu")
     assert not old.T.any()
+
+
+def test_a_star_window_holds_the_last_ticks_of_the_star_taker_first_in_time_order_and_never_raises(tmp_path):
+    H = O.History(tmp_path, 4, 3, 5, seed=1)
+    for t in range(12):
+        H.add(np.full((4, 3), t, np.float32) + np.arange(4)[:, None] * 100, np.full((4, 8), t % 7, np.uint8), np.full(4, t // 6), np.ones(4, bool))
+    w = H.window(2)
+    assert w["ticks"].tolist() == [7, 8, 9, 10, 11] and w["bodies"][0] == 2 and 2 not in w["bodies"][1:] and len(set(w["bodies"].tolist())) == 3
+    assert w["h"][:, 0, 0].tolist() == [207, 208, 209, 210, 211] and w["h"][:, 1, 0].tolist() == [100 * w["bodies"][1] + t for t in range(7, 12)]
+    assert w["lid"][:, 0].tolist() == [1, 1, 1, 1, 1] and w["a"][:, 0, 0].tolist() == [0, 1, 2, 3, 4]
+    H.dump(2, 12, 11)
+    H.close()
+    got = np.load(next((tmp_path / "star_windows").glob("*.npz")))
+    assert got["h"].shape == (5, 3, 3) and int(got["at"]) == 11
+    H.dir = tmp_path / "events.jsonl" / "nope"
+    (tmp_path / "events.jsonl").write_text("")
+    H.dump(1, 13, 12)
+    S = O.History(tmp_path, 4, 3, 50, seed=1)
+    S.add(np.zeros((4, 3)), np.zeros((4, 8), np.uint8), np.zeros(4), np.ones(4, bool))
+    assert S.window(0)["ticks"].tolist() == [0]

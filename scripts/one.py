@@ -637,6 +637,41 @@ class Population:
                 "age_h_min": round(float(age.min()), 3), "with_star": int((self.stars > 0).sum())}
 
 
+class History:
+    def __init__(self, run, n, d, ticks, seed, extra=2):
+        self.dir, self.W, self.n, self.extra = Path(run) / "star_windows", int(ticks), n, extra
+        self.h, self.a = np.zeros((self.W, n, d), np.float16), np.zeros((self.W, n, 1 + NB), np.uint8)
+        self.lid, self.lit = np.zeros((self.W, n), np.int32), np.zeros((self.W, n), bool)
+        self.t, self.rng, self.threads, self.dumps = 0, np.random.default_rng(seed + 202), [], 0
+
+    def add(self, h, pad, lid, lit):
+        k = self.t % self.W
+        self.h[k], self.a[k], self.lid[k], self.lit[k] = h, pad, lid, lit
+        self.t += 1
+
+    def window(self, body):
+        m = min(self.t, self.W)
+        idx = np.arange(self.t - m, self.t) % self.W
+        others = self.rng.choice(np.delete(np.arange(self.n), body), size=min(self.extra, self.n - 1), replace=False)
+        bodies = np.r_[int(body), others].astype(np.int64)
+        sel = np.ix_(idx, bodies)
+        return {"h": self.h[sel], "a": self.a[sel], "lid": self.lid[sel], "lit": self.lit[sel], "ticks": np.arange(self.t - m, self.t), "bodies": bodies}
+
+    def dump(self, body, t, at):
+        try:
+            data = self.window(body) | {"t": int(t), "at": int(at)}
+            self.dir.mkdir(parents=True, exist_ok=True)
+            th = threading.Thread(target=np.savez, args=(self.dir / f"w{int(t):08d}_b{int(body)}.npz",), kwargs=data, daemon=True)
+            th.start()
+            self.threads, self.dumps = [x for x in self.threads if x.is_alive()] + [th], self.dumps + 1
+        except Exception as e:
+            print(json.dumps({"star_window_failed": repr(e)}), flush=True)
+
+    def close(self):
+        for th in self.threads:
+            th.join(120)
+
+
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -2036,6 +2071,7 @@ def play(a):
         pop = Population(a, n, net.fast_rf.shape[0] + net.fast_rf.shape[1], dev)
         print(json.dumps({"population": pop.stats() | {"rank": pop.r, "D": pop.D, "proc": pop.k, "dir": str(pop.dir), "from": a.pop_from}}), flush=True)
     press_body = np.zeros((n, NB))
+    hist_w = History(run, n, net.d, a.star_window, a.seed) if a.star_window > 0 else None
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2169,6 +2205,8 @@ def play(a):
                         if pop is not None:
                             pop.on_star(int(i), t, run)
                             kn_now = pop.knobs() or kn_now
+                        if hist_w is not None:
+                            hist_w.dump(int(i), t, int(tick))
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         if learn and vault is not None:
@@ -2215,6 +2253,8 @@ def play(a):
             pconf = plq.cpu().numpy()
             place_now = np.where(pconf >= 0.5, pli.cpu().numpy(), -1)
             lit_now = ~np.asarray(dark, bool)
+            if hist_w is not None:
+                hist_w.add(h.float().cpu().numpy(), prev_pad, lives.lid, lit_now)
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
@@ -2572,6 +2612,8 @@ def play(a):
             pop.t = t
             pop.dump()
             pop.save(run / "population.pt")
+        if hist_w is not None:
+            hist_w.close()
         try:
             json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
         except Exception:
@@ -2693,6 +2735,7 @@ def play_args(argv):
     ap.add_argument("--pop-proc", type=int, default=0)
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
+    ap.add_argument("--star-window", type=int, default=0, help="ticks of each body's own trunk states and pads kept in memory; each own star saves the star-taker's window and two random other bodies' (0: off)")
     ap.add_argument("--temper", type=float, default=0.0, help="spread of each body's temperament genes (log or logit units per standard deviation) over its planning and practice settings: search sharpness, still share, damage and death prices, tail, move choice mix and temperature, progress weight, optimism, win-stay threshold, practice length, move-on rise, try chance (0: every body uses the flags)")
     ap.add_argument("--temper-jitter", type=float, default=0.3, help="noise on each copied temperament gene, in standard deviations")
     ap.add_argument("--min-life", type=float, default=20.0)
