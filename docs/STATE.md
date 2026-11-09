@@ -35,7 +35,6 @@
   (once an hour) never were.
 - With -1 per death the learner learns caution (R466/R467); use --death-cost 0. An oracle pound pay doubles pounds (R468,
   quarantined): the learner works when the outcome is sensed; no own sense of the pound exists.
-- Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
 ## Night 11-08/09 (done): selection and conditioned reinforcement, all null (details in FAILED.md 'Credit and learners')
 
@@ -61,7 +60,7 @@
 
 - Every card: --frozen 1 (no gradient learner), --ev-pay 0 --write-progress 0 --death-cost 0; learners --write 1000
   --write-from <writer.pt> --ckpt <its net.pt>; merge with scripts/merge_write.py (pass --star-sense 1 if the stats have it).
-- Real time: at most 24 bodies and two arms on the 4090s (R475); the PRO 5000 has late pads.
+- Real time: at most 24 bodies and two arms on the 4090s, the PRO 5000 has late pads (R475); per-arm pound counts are noise.
 - Releases: post_read.py 'after_release'; climb: climb_read.py (after landing; load frames and the entry fall excluded).
 - Lock-step can use all three GPUs; two cards of 3 x 32 bodies side by side run at ~92 ms per tick (limit 150).
 
@@ -69,7 +68,6 @@
 
 - Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt (trained with Terra on 11-05; allowed by H7).
 - Coin learner, merged three learners (13.25 M rows): runs/lab/O56-three/20261108-013218/merged (R474, R476).
-- Star key: runs/lab/star-key/{start_star,merged_star}; reflex-learned (20.8 M rows) O64-three/20261108-132400/merged.
 
 ## Code (all tests pass: 394; test_adapter_sm64 close/lease is timing-flaky)
 
