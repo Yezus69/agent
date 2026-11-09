@@ -190,3 +190,14 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   (cheap retries), the outcome is sensed at the act's 1-3 s scale (post sank / release jump), and credit goes to the move that
   preceded it. Any learned sense used as a learner's pay must keep re-learning from current play (extinction: states the
   learner pushes into without the reward become zeros), or the learner games it (R497).
+
+- **2026-11-09 afternoon, claude-opus-5-5 (after R508-R513, owner D061: the Summit star) - pooled generations of rarity-paid
+  learners, then a capability at the mountain's foot if they stall.** Rarity of place (standardized trunk state, R505) paid to
+  the learner is the only drive that moved the agent toward the summit (R510/R511, two seeds, reaches the foot), but one learner
+  stalls there (R512) and the weights alone do not keep it (R513). Running: O90-gen1 and O91-extra (six learners: 1x/3x/10x pay,
+  trust region 1-3, with and without rarity steering, longer practice). Next: merge the six over O90's start (merge_write.py,
+  merge_novelty.py), weight the winning lever, chain generations, frozen-read each merged net. The same drive should carry the
+  boss (holding King Bob-omb or a star appearing are rare states; a touched star pays 50). If two generations do not climb,
+  look at the foot's sheets before building: a policy capped at logit RMS 1-3 over fixed features may not express the move that
+  leaves the foot. Prior: R250 (white slope, 65 percent slide back), R256 (generic practice families hold no climb), Q4's one
+  spiral-path crossing in 680 lives (R232-R238).
