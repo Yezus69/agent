@@ -19,7 +19,7 @@ command: |
   for f in net.pt writer.pt; do test -f $S/$f || { echo "missing $S/$f"; exit 1; }; done
   test -f /home/yezus/agent/runs/core/senses/token_stats.pt || { echo "missing token stats"; exit 1; }
   C="--frozen 1 --envs 32 --minutes 100 --archive 1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off --seed 9411"
-  M="--bout 0.09 --bout-spread 3.3"
+  M="--bout 0.09 --bout-spread 3.3 --restart-every 10"
   D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --write-progress 1 --pay-smooth 0.99"
   W="--write-life 1 --write-long 1800"
   P=~/venvs/gpu/bin/python
@@ -55,6 +55,11 @@ selection among whole lives - when a life ends, everything it chose is credited 
 peers' recent lives. That last one is Price's equation written as a policy gradient: the change is the covariance of a
 life's fitness with what it chose. A step is written only as far as two independent halves of the bodies agree on it -
 what does not replicate is not inherited - and steps add up, inside a trust region per window and 3.0 RMS in all.
+
+Lives. In O93-trace bodies under held pads died too rarely to give record pay its 20 peer lives inside an hour, so the
+mixed-hold arms play 10-game-minute lives from power-on (--restart-every 10): about 600 lives per arm for the pay's
+reference and for selection, and the whole route practised from the start each time, as the frozen reads play it. The two
+pure-hold arms keep R517's 60 minutes.
 
 Arms. learn (10-minute actor window, at most 0.5 RMS per window) and learn2 (60-minute window, at most 1.5); shuf (learn
 with every body's pays credited to another body's decisions and lives); hold (the same holds and pay, actor and tempo
