@@ -41,14 +41,15 @@ def read(run, win_min=15):
     cbh = c.sum() / 36000
     yc = y[c]
     lives = [json.loads(l) for l in open(Path(run) / "lives.jsonl")] if (Path(run) / "lives.jsonl").exists() else []
-    peak, near = [], []
+    peak, near, ends = [], [], []
     for L in lives:
         s, e, b = max(0, L["start"]), min(T, L["end"]), L["body"]
         m = c[s:e, b]
         if m.any():
             peak.append(float(y[s:e, b][m].max()))
             near.append(float(d3[s:e, b][m].min()))
-    peak, near = np.asarray(peak), np.asarray(near)
+            ends.append(e)
+    peak, near, ends = np.asarray(peak), np.asarray(near), np.asarray(ends)
     cells = set()
     W, curve = int(win_min * 600), []
     for a0 in range(0, T, W):
@@ -57,7 +58,8 @@ def read(run, win_min=15):
         new = {(int(u // CELL), int(v // CELL)) for u, v in zip(p[:, 0], p[:, 2])} - cells
         cells |= new
         curve.append({"from_min": round(a0 / 600, 1), "course_bh": round(float(m.sum() / 36000), 2), "max_y": int(y[a0:a0 + W][m].max()) if m.any() else None,
-                      "closest_summit": int(d3[a0:a0 + W][m].min()) if m.any() else None, "new_cells": len(new), "cells": len(cells)})
+                      "closest_summit": int(d3[a0:a0 + W][m].min()) if m.any() else None, "new_cells": len(new), "cells": len(cells), "lives": int(((ends > a0) & (ends <= a0 + W)).sum()),
+                      "lives_peak_above": {str(h): int(((ends > a0) & (ends <= a0 + W) & (peak > h)).sum()) for h in (1600, 2000, 3000)}})
     per = lambda k: round(float(k / max(cbh, 1e-9)), 2)
     return {"run": str(run), "course_body_h": round(float(cbh), 2), "lives_in_course": int(len(peak)),
             "height": {"q99": int(np.percentile(yc, 99)), "q999": int(np.percentile(yc, 99.9)), "max": int(yc.max())},
