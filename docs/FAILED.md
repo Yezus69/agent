@@ -471,6 +471,11 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   units of its own spread, matched shuffled control), it moved nothing: pounds 1.08x (CI 0.79-1.48), time within 1,000 units of
   the post 14.7 vs 14.5 percent. The sense is flat (median 0.011) where bodies spend 85 percent of course time, so a 3-s step
   sees no slope. Paid per tick it can reach a 33-s critic (O74-learn); as a potential-shaped pay a critic cancels it (R487).
+- **Own-star precursor ranking the practice engine's frontier (R499 VN, 11-09, --precursor-progress)** - frozen; frontiers
+  filled with spots at 0.73-0.79 on the sense, yet pounds 0.90x (CI 0.68-1.18) and time near the post unchanged; releases 4 vs
+  11. Bodies already reach within 300 units of the post in 72-76 percent of course lives and stay ~3 s: the gap is the act at
+  the post, not the trip. The sense peaks at the enclosure walls and gate (after-release states), so it may pull bodies past
+  the post to a closed gate; real-sense guidance arms took 2 stars in ~320 body-h vs 8 in ~258 for shuffled (post hoc).
 - **Own-star precursor paid to the learner each tick (R497 VN, 11-09, --precursor-reward)** - the closed-form learner raised
   the sense tenfold (0.02 to 0.2, above any star-less body's 99th percentile) and pounded the post 0.57x as often as its
   shuffled-sense twin (CI 0.36-0.96), no release or star: a learned predictor of reward, maximised as reward, is hacked
