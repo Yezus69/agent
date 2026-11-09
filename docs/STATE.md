@@ -59,9 +59,7 @@
   --write-from <writer.pt> --ckpt <its net.pt>; merge with scripts/merge_write.py (pass --star-sense 1 if the stats have it).
 - Real time: at most 24 bodies and two arms on the 4090s (R475); the PRO 5000 has late pads.
 - Releases and release-to-star: post_read.py 'after_release'; star events carry 'at' (the touch tick; processed ~40 s later).
-- Full frames for contact sheets only with --archive-size 0 (default archives are 96x72).
-- Analysis code, outputs and contact sheets of 11-08: runs/lab/star-key/analysis (tally.py counts stars per release across
-  cards; releases.py there has a WRONG release detector - use post_read). Results R466-R485 in lab/results.jsonl.
+- Full frames only with --archive-size 0 (default 96x72). Night arms compared with scripts/arm_compare.py (window bootstrap).
 
 ## Weights
 
@@ -71,11 +69,9 @@
 
 ## Code (all tests pass: 394; test_adapter_sm64 close/lease is timing-flaky)
 
-- scripts/one.py: Writer (closed-form actor-critic; pad_stats pads old stats for new inputs), StarSense (key, steadiness,
-  habituation, features), flags --star-reflex / --star-sense / --sense-scale / --star-q / --star-hold (all off by default);
-  Population (genomes, births, shared directory; --genomes / --breed / --breed-shuffle / --pop-dir / --pop-from).
-  couch/agent/one.py: net buffers fast_w, fast_w2, fast_w3, fast_star, fast_gv/gu/gq (a genome); act(h, e, s, g); gene_out.
-- scripts/star_key.py: writes the vanished patch of a run's star events into a copy of a net.
+- scripts/one.py: Writer, StarSense (--star-reflex/--star-sense), Population (--genomes/--breed/--pop-dir), History
+  (--star-window), Precursor (--precursor with -pay/-reward/-plan/-progress/-rand/-yoke; all off by default).
+- scripts/precursor.py, precursor_jump.py: senses fit offline from own star windows, read leave-one-star-out.
 
 ## Still true
 
