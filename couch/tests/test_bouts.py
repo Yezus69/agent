@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -26,10 +26,10 @@ def still(n):
     return p
 
 
-def see(w, net, row, keys, pad, made, sw=None, free=None):
+def see(w, net, row, keys, pad, made, sw=None, free=None, lid=None):
     n = len(keys)
     none = np.zeros(n, bool)
-    w.see(row, keys, pad, net.act(keys, None), none if made is None else made, None, np.zeros(n, np.int64),
+    w.see(row, keys, pad, net.act(keys, None), none if made is None else made, None, np.zeros(n, np.int64) if lid is None else lid,
           sw=none if sw is None else sw, p_sw=np.full(n, 0.1), free=none if free is None else free)
 
 
@@ -257,3 +257,59 @@ def test_a_memory_with_a_floor_keeps_taking_new_states_at_any_age():
         nov.add(torch.ones(400, 8))
         took[floor] = int((nov.R.sum(-1) > 0).sum())
     assert took[0.0] == 0 and took[0.5] > 40, took
+
+
+def test_selection_among_whole_lives_credits_what_a_better_paid_life_chose_long_before_its_pay():
+    out = {}
+    for life in (1.0, 0.0):
+        net, n = small(), 4
+        g = torch.Generator().manual_seed(4)
+        w = learner(net, n, write_life=life)
+        w.life_need, w.life_min = 2, 1
+        warm(w, net, g, n)
+        k_good, k_bad = torch.randn(1, net.d, generator=g), torch.randn(1, net.d, generator=g)
+        rnd = lambda: torch.randn(n, net.d, generator=g)
+        go, other = still(n), still(n)
+        go[:, 0], other[:, 0] = 5, 20
+        row, lid = 200, np.zeros(n, np.int64)
+        for k in range(8):
+            good = k % 2 == 0
+            see(w, net, row, torch.cat([k_good if good else k_bad] * 2 + [rnd()[2:]]), go if good else other, on(n, 0, 1), lid=lid)
+            for r in range(row + 1, row + 60):
+                see(w, net, r, rnd(), still(n), on(n, 0, 1) if r < row + 40 else None, lid=lid)
+            if good:
+                w.outcome(row + 58, 0, 1.0, counter=True)
+                w.outcome(row + 58, 1, 1.0, counter=True)
+            row, lid = row + 60, lid + np.array([1, 1, 0, 0])
+        for r in range(row, row + 300):
+            see(w, net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool), lid=lid)
+        b = [net.act(k, None)[0].clone() for k in (k_good, k_bad)]
+        w.solve()
+        out[life] = (float((net.act(k_good, None)[0] - b[0])[5]), float((net.act(k_bad, None)[0] - b[1])[20]), dict(w.stats))
+    on_, off = out[1.0], out[0.0]
+    assert on_[2]["lives"] == 14 and on_[2]["agree_life"] > 0.02, on_[2]
+    assert on_[0] > 1e-4 and on_[1] < -1e-4, on_[:2]
+    assert on_[0] > 20 * abs(off[0]), "forty decisions before the pay, the per-decision credit has faded; the life's fitness still reaches the choice"
+    assert off[2]["lives"] == 0 and off[2]["agree_life"] == 0.0
+
+
+def test_a_life_too_short_or_before_peers_exist_is_not_selected_and_the_control_credits_another_body():
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(6)
+    w = learner(net, n, write_life=1.0, write_shuffle=1)
+    w.perm = torch.tensor([2, 3, 0, 1])
+    w.life_need, w.life_min = 1, 2
+    warm(w, net, g, n)
+    w.S[2] += 1.0
+    w.S[0] += 5.0
+    w.cd[:], w.R[0] = 3.0, 1.0
+    w.life(0)
+    assert float(w.Bl.abs().sum()) == 0.0 and list(w.past) == [1.0], "the first life only sets what peers earn"
+    w.cd[0], w.R[0] = 3.0, 4.0
+    w.past.append(0.0)
+    w.life(0)
+    assert float(w.Bl[0].sum()) > 0 and torch.allclose(w.Bl[0].float(), w.Bl[0, 0, 0].float() * torch.ones_like(w.S[2])), "the shuffled twin credits body 2's choices with body 0's fitness"
+    before = w.Bl.clone()
+    w.cd[1], w.R[1] = 1.0, 9.0
+    w.life(1)
+    assert torch.equal(w.Bl, before) and float(w.S[1].abs().sum()) == 0.0 and len(w.past) == 3

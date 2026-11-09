@@ -464,8 +464,11 @@ class Bouts(Writer):
         idx = torch.arange(n, device=dev)
         self.halves = (idx[idx % 2 == 0], idx[idx % 2 == 1])
         self.E = torch.zeros(n, self.nw, self.da, device=dev)
+        self.S, self.R, self.cd, self.cf = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev)
+        self.Bl, self.nl, self.nls = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, **f64), torch.zeros(2, **f64)
+        self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
         if old.get("bout"):
-            for k in ("Fa", "Bc", "T", "ng", "ngs"):
+            for k in ("Fa", "Bc", "T", "ng", "ngs", "Bl", "nl", "nls"):
                 setattr(self, k, old[k].to(dev))
             self.nc, self.ns, self.rows, self.lived = float(old["nc"]), float(old["ns"]), float(old["rows"]), int(old["lived"])
         else:
@@ -476,7 +479,7 @@ class Bouts(Writer):
             self.Fa = torch.cat([self.Fa * s, torch.zeros(1, **f64)])
             self.Bc, self.T = torch.zeros(2, self.nw, self.da, **f64), torch.zeros(2, self.nw, self.da, self.dc, device=dev)
             self.ng, self.ngs, self.rows, self.lived = torch.zeros(2, **f64), torch.zeros(2, **f64), float(self.rows), 0
-        self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "step_rms": 0.0, "tempo_rms": 0.0, "steps": 0}
+        self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
 
     @torch.no_grad()
     def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None):
@@ -519,10 +522,28 @@ class Bouts(Writer):
             self.ng[k] += int(mm[i].sum())
             self.ngs[k] += int(ff[i].sum())
         self.E = self.E * live[:, :, None]
+        if self.a.write_life > 0:
+            self.S += psi[:, :, None] * a0[:, None, :]
+            self.R, self.cd, self.cf = self.R + r, self.cd + m.float(), self.cf + f.float()
+            for i in torch.nonzero(lid0 != lid1)[:, 0].tolist():
+                self.life(i)
         self.N += int(m.sum())
         self.rows += self.n
         self.lived += self.n
         self.stats["rows"], self.stats["decisions"] = self.lived, self.N
+
+    def life(self, i):
+        ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
+        if float(self.cd[i]) >= self.life_min:
+            if len(self.past) >= self.life_need:
+                past = np.asarray(self.past)
+                w = float(np.clip((ret - past.mean()) / max(float(past.std()), 1e-6), -3.0, 10.0))
+                self.Bl[i % 2] += (w * self.S[j]).double()
+                self.nl[i % 2] += float(self.cd[j])
+                self.nls[i % 2] += float(self.cf[j])
+                self.stats["lives"] += 1
+            self.past.append(ret)
+        self.S[i], self.R[i], self.cd[i], self.cf[i] = 0.0, 0.0, 0.0, 0.0
 
     @torch.no_grad()
     def solve(self):
@@ -538,14 +559,15 @@ class Bouts(Writer):
         if len(xs):
             v = torch.cat([xs[:, :d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
             self.stats["v_sd"] = round(float(v.std()), 5) if len(xs) > 1 else 0.0
-        if a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32 and float(self.ng.min()) >= a.write_min:
+        if a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32:
             C = self.Ga / max(self.nc, 1.0) + a.write_ridge * eye(self.da)
             den = torch.cat([self.Fa[:NA] / max(self.nc, 1.0), self.Fa[NA:] / max(self.ns, 1.0)]) + 0.01
-            B = self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double()
-            cnt = torch.cat([self.ng[:, None].expand(2, NA), self.ngs[:, None]], 1).clamp(min=1.0)
-            rhs = (B / cnt[:, :, None]).reshape(2 * self.nw, self.da).T
-            G = (a.write * torch.linalg.solve(C, rhs).T.reshape(2, self.nw, self.da) / den[None, :, None]).float()
             lim = a.write_step * (1.0 - ra)
+
+            def natural(B, n, ns):
+                cnt = torch.cat([n[:, None].expand(2, NA), ns[:, None]], 1).clamp(min=1.0)
+                rhs = (B / cnt[:, :, None]).reshape(2 * self.nw, self.da).T
+                return (a.write * torch.linalg.solve(C, rhs).T.reshape(2, self.nw, self.da) / den[None, :, None]).float()
 
             def blend(x, g0, g1):
                 u0, u1 = x @ g0.T, x @ g1.T
@@ -553,22 +575,30 @@ class Bouts(Writer):
                 step = 0.5 * (g0 + g1)
                 rms = float((x @ step.T).pow(2).mean().sqrt())
                 keep = max(0.0, 2.0 * c / (1.0 + c)) * min(1.0, lim / max(rms, 1e-12))
-                return step * keep, c, rms * keep
+                return step * keep, round(c, 4), round(rms * keep, 5)
 
             def capped(x, F):
                 rms = float((x @ F.T).pow(2).mean().sqrt())
-                return (F * (a.write_cap / rms) if rms > a.write_cap else F), min(rms, a.write_cap)
+                return (F * (a.write_cap / rms) if rms > a.write_cap else F), round(min(rms, a.write_cap), 4)
 
-            step, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA])
-            F, rms = capped(xs, torch.cat([self.net.fast_w, self.net.fast_w2], 1) + step)
-            hstep, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
-            Fh, hrms = capped(xt, (self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da, device=self.dev))[None] + hstep)
+            step, hstep = torch.zeros(NA, self.da, device=self.dev), torch.zeros(1, self.da, device=self.dev)
+            if float(self.ng.min()) >= a.write_min:
+                G = natural(self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), self.ng, self.ngs)
+                s1, self.stats["agree"], self.stats["step_rms"] = blend(xs, G[0, :NA], G[1, :NA])
+                h1, self.stats["agree_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
+                step, hstep = step + s1, hstep + h1
+            if a.write_life > 0 and float(self.nl.min()) >= a.write_min:
+                G = natural(self.Bl, self.nl, self.nls)
+                s1, self.stats["agree_life"], self.stats["life_rms"] = blend(xs, G[0, :NA], G[1, :NA])
+                h1, self.stats["agree_life_tempo"], _ = blend(xt, G[0, NA:], G[1, NA:])
+                step, hstep = step + s1, hstep + h1
+            F, self.stats["logit_rms"] = capped(xs, torch.cat([self.net.fast_w, self.net.fast_w2], 1) + step)
+            Fh, self.stats["tempo_rms"] = capped(xt, (self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da, device=self.dev))[None] + hstep)
             self.net.fast_w.copy_(F[:, :d])
             self.net.fast_w2 = F[:, d:].contiguous()
             self.net.fast_h = Fh[0].contiguous()
-            self.stats |= {"logit_rms": round(rms, 4), "tempo_rms": round(hrms, 4), "fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1,
-                           "agree": round(self.stats["agree"], 4), "agree_tempo": round(self.stats["agree_tempo"], 4), "step_rms": round(self.stats["step_rms"], 5)}
-        for k in ("Bc", "T", "Fa", "Ga", "ng", "ngs"):
+            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1}
+        for k in ("Bc", "T", "Fa", "Ga", "ng", "ngs", "Bl", "nl", "nls"):
             getattr(self, k).mul_(ra)
         self.Av.mul_(rv)
         self.bv.mul_(rv)
@@ -577,8 +607,8 @@ class Bouts(Writer):
         self.stats["window"] = int(float(self.ng.sum()))
 
     def save(self, path):
-        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs")}
-                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "bout": True, "stats": self.stats}, path)
+        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls")}
+                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "bout": True, "stats": self.stats}, path)
 
 
 TEMPER = (("kappa", "log", 0.5, 8.0), ("still", "logit", 0.02, 0.8), ("cdmg", "log", 0.02, 0.5), ("plan_death_cost", "log", 0.1, 5.0), ("tail", "add", 0, 8),
@@ -3044,6 +3074,7 @@ def play_args(argv):
     ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
     ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
     ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
+    ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the two halves agree (0: off)")
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
     ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
