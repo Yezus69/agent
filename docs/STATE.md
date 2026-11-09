@@ -1,4 +1,4 @@
-# State (core, 2026-11-09 06:05): night done, nothing running. No learned gain in stars. The own-star precursor is real but values the result of the decisive act, not the act; planner, reward and practice uses null or hacked (R495, R497, R499); evolution too weak (R500)
+# State (core, 2026-11-09 09:20): target switched to Big Bob-omb on the Summit (owner override D061). No body has ever been above ~1,600 after landing (summit 4,193); exploration is capped by the frozen policy (O80). Running: O83-climb (to 10:36); next O85-learn (rarity-of-place pay)
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -6,6 +6,9 @@
   teacher". Coins are not progress: "a star does". He wants several stars and a breakthrough, not essays or idle compute.
 - "Same code will have to get all stars and beat the game sm64. It will have to play bloodborne and beat it." So no
   hand-written behaviour for one kind of goal. "No game change, sm64 is the game you need to figure out."
+- 11-09 (D061, his words): "get Big Bob-omb on the Summit star without cheating ... a star does measure progress"; "i want over
+  50% odds of summit star, we are after beating the whole fucking game ... real results, real hard work". Odds given: about 1
+  percent this week (basis below); he wants work, not answers - report results first, failures in one line.
 - Q4 (Terra-paid, opened 10-30) is outdated; every card since O50 ran under it as an instrument. A new protected question needs
   his ratification (none proposed that he accepted).
 
@@ -30,36 +33,37 @@
 
 - Rare pays only choose between skills; skills must come from dense own experience. Coins (every minute) were learned; stars
   (once an hour) never were.
-- Gradient learning on shared weights forgot (R453-R458); the closed-form fast layer does not forget but needs frequent pays.
 - With -1 per death the learner learns caution (R466/R467); use --death-cost 0. An oracle pound pay doubles pounds (R468,
   quarantined): the learner works when the outcome is sensed; no own sense of the pound exists.
-- The agent's own vision sees the Chomp's release (position-matched AUC 0.99, 3 lives) but a raw same-place token distance does
-  not fire on it; whole-frame goal embeddings and the planner's reach head do not find the star (R477, analysis files below).
 - Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
-## Night 11-08/09 (done, nothing running): selection, then conditioned reinforcement (owner: "the core deep truth")
+## Night 11-08/09 (done): selection and conditioned reinforcement, all null (details in FAILED.md 'Credit and learners')
 
-- Evolution (3e9009ad): genomes copied only by own HUD stars work as plumbing but are too weak (R486, R490); frozen read R500:
-  evolve 4 stars vs control 0, pounds 1.12x control (CI 0.69-1.98) but 0.63x the plain clones' - genomes cost skill.
-- Precursor (conditioned reinforcement): each own star saves 10-20 game-min of the star-taker's trunk states (--star-window);
-  scripts/precursor.py fits a ridge sense phi = how soon a star follows (exp(-dt/10 min)), read leave-one-star-out. v2 on 11
-  windows: AUC 1.0, Spearman 0.70 (runs/lab/precursor-2026-11-08/v2). Real on sheets: Chomp walls, star in view; flat elsewhere.
-- In the 3-s planner (--precursor-plan) it moved nothing (R495 VN): flat where bodies spend 85 percent of course time.
-- Paid to the learner per tick (--precursor-reward) it was hacked (R497 VN): the sense rose tenfold, post pounds 0.57x the
-  shuffled twin's. Never pay a learned sense as the goal; O75-read NR (R498).
-- Ranking the practice engine's frontier (--precursor-progress) moved nothing (R499 VN). Why, measured: phi reads 0.09 while
-  bodies pound the post before a release, 0.55 just after, 0.84 before the star - it values the act's result, not the act.
-- Its sudden rises are the agent's own release detector (18 of 18 telemetry releases, scripts/precursor_jump.py); a second
-  sense of the next rise missed its pre-set line on 22 windows (0.598 vs 0.6), so O78 did not run (R501). Next: lab/ideas.md
-  11-09 - the act at the post needs its own 1-3 s outcome; bodies already reach the post in 72-76 percent of course lives.
+- Evolution by own HUD stars too weak (R486, R490, R500: genomes cost skill). Own-star precursor phi (scripts/precursor.py,
+  runs/lab/precursor-2026-11-08/v2) is real but values the act's result: planner R495, per-tick pay R497 (hacked), frontier R499
+  all null; its sudden rises detect releases (18/18, precursor_jump.py).
+
+## Day 11-09 (owner override D061): the climb
+
+- Arrow-of-time sense (scripts/arrow.py) finds own stars (AUC 0.92) but not the release or a pound (R503 VN).
+- Today's play never climbs: 204 course body-h of O72, max 1,382 after landing (q99.9 1,331), closest to the summit 3,874; the
+  24 highest moments are all jumps on the Chomp's fence (scripts/high_sheet.py, climb_read.py; runs/lab/arrow-2026-11-09).
+- Novelty frontier (--novelty-progress): rarity of the view steers the practice engine (R504 trace). O80: no effect; every arm
+  saturates at ~1,600 200-unit cells, 10-40 new per 15 min after minute 45 - the frozen policy, not goal choice, is the cap.
+- The trunk state, standardized by net.fast_mu/fast_sd, tells places apart across lives at AUC 0.92-0.93 (R505); a temporal
+  InfoNCE embedding trained on top destroyed it (0.54). --novelty-space state uses it (R506 trace). The LLM-named place head is
+  unreliable on BoB ('White slope' at median height 110, 'Title screen' in the course).
+- --novelty-reward k pays the learner the rarity of its place (centred, habituating; R507 trace). O85-learn (learn vs
+  write-shuffle vs learn+steer, 110 min) is the test that the policy learns to cross into new ground.
+- --front-from / --novelty-from carry the exploration memory between runs (novelty.pt saved beside frontier.npz).
 
 ## How to run (what worked today)
 
 - Every card: --frozen 1 (no gradient learner), --ev-pay 0 --write-progress 0 --death-cost 0; learners --write 1000
   --write-from <writer.pt> --ckpt <its net.pt>; merge with scripts/merge_write.py (pass --star-sense 1 if the stats have it).
 - Real time: at most 24 bodies and two arms on the 4090s (R475); the PRO 5000 has late pads.
-- Releases and release-to-star: post_read.py 'after_release'; star events carry 'at' (the touch tick; processed ~40 s later).
-- Full frames only with --archive-size 0 (default 96x72). Night arms compared with scripts/arm_compare.py (window bootstrap).
+- Releases: post_read.py 'after_release'; climb: climb_read.py (after landing; load frames and the entry fall excluded).
+- Lock-step can use all three GPUs; two cards of 3 x 32 bodies side by side run at ~92 ms per tick (limit 150).
 
 ## Weights
 
@@ -70,8 +74,8 @@
 ## Code (all tests pass: 394; test_adapter_sm64 close/lease is timing-flaky)
 
 - scripts/one.py: Writer, StarSense (--star-reflex/--star-sense), Population (--genomes/--breed/--pop-dir), History
-  (--star-window), Precursor (--precursor with -pay/-reward/-plan/-progress/-rand/-yoke; all off by default).
-- scripts/precursor.py, precursor_jump.py: senses fit offline from own star windows, read leave-one-star-out.
+  (--star-window), Precursor (--precursor ...), Novelty (--novelty-progress/-reward/-space/-yoke/-from, --front-from).
+- scripts/precursor.py, precursor_jump.py, arrow.py, place_fit.py: offline fits on own star windows.
 
 ## Still true
 
