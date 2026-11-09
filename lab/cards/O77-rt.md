@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: 339cbdd1c1be
-hypothesis: If the practice engine ranked by the own-star precursor sends bodies to the Chain Chomp's area in lock-step (O76-swap), it does so in real time too (H5): with the same frozen weights and sense, paced at 10 Hz on the 4090s, it spends more course time within 1,000 units of the post and pounds it more per course body-h than the same agent with its usual progress sense, with frame-to-pad latency reported
+hypothesis: If the practice engine ranked by the own-star precursor sends bodies to the Chain Chomp's area in lock-step (O76-swap), it does so in real time too (H5) - with the same frozen weights and sense, paced at 10 Hz on the 4090s, it spends more course time within 1,000 units of the post and pounds it more per course body-h than the same agent with its usual progress sense, with frame-to-pad latency reported
 falsifier: an instrument failure (a crash, late decisions above 2 percent, frame-to-pad p95 above 150 ms), or no effect - the prog arm's share of course time within 1,000 units of the post (telemetry, evaluation only) at most 1.25 times the base arm's and its post pounds per course body-h with a 90 percent window-bootstrap CI that includes 1.0
 primary: share of course time within 1,000 and 300 units of the post and post pound landings per course body-h, prog vs base, real time (scripts/arm_compare.py); late decisions and frame-to-pad latency (H5); releases and HUD stars as diagnostics
 base_rate: real time pounds 18-22 per 40 body-h (R483); course time within 1,000 units 14.5 percent (R495)
