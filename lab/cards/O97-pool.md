@@ -33,9 +33,9 @@ command: |
   sleep 20
   $P scripts/one.py --run $LAB_RUN/p4 --device cuda:1 --gpus 1 --seed 9435 $C $M $D $W --pool $LAB_RUN/pool --pool-id 4 > $LAB_RUN/p4.log 2>&1 &
   sleep 20
-  $P scripts/one.py --run $LAB_RUN/hold --device cuda:2 --gpus 2 --seed 9436 $C $M $D --write-step 0 > $LAB_RUN/hold.log 2>&1 &
+  $P scripts/one.py --run $LAB_RUN/hold --device cuda:1 --gpus 1 --seed 9436 $C $M $D --write-step 0 > $LAB_RUN/hold.log 2>&1 &
   sleep 20
-  $P scripts/one.py --run $LAB_RUN/shuf --device cuda:2 --gpus 2 --seed 9437 $C $M $D $W --write-shuffle 1 > $LAB_RUN/shuf.log 2>&1 &
+  $P scripts/one.py --run $LAB_RUN/shuf --device cuda:0 --gpus 0 --seed 9437 $C $M $D $W --write-shuffle 1 > $LAB_RUN/shuf.log 2>&1 &
   wait
   $P scripts/climb_read.py $LAB_RUN/lead $LAB_RUN/p1 $LAB_RUN/p2 $LAB_RUN/p3 $LAB_RUN/p4 $LAB_RUN/hold $LAB_RUN/shuf > $LAB_RUN/climb.json 2>&1
   $P scripts/move_read.py $LAB_RUN/lead $LAB_RUN/p1 $LAB_RUN/p2 $LAB_RUN/p3 $LAB_RUN/p4 $LAB_RUN/hold $LAB_RUN/shuf > $LAB_RUN/move.json 2>&1
