@@ -7,7 +7,7 @@ charter: 339cbdd1c1be
 hypothesis: Paid each tick for the rarity of where it is (its standardized trunk state against a habituating memory of all bodies' past states, R505), the closed-form learner learns to leave the ground it already covers - so over the run its bodies reach more new 200-unit course cells, climb higher after landing and come closer to the summit than the same learner whose credit is shuffled across bodies
 falsifier: an instrument failure (a crash, ms per tick above 150, no solves, novelty pay at zero after warm-up), or no effect - over live minutes 55-110 the learn arm's new course cells per course body-h at most 1.25 times the shuffled twin's AND no more lives peaking above 1,600 after landing AND a closest summit approach no nearer (telemetry, evaluation only)
 primary: new course cells per course body-h in the second half; lives peaking above 1,600 and 2,000 after landing; closest approach to the summit (scripts/climb_read.py curves); HUD stars; post pounds and deaths as diagnostics
-base_rate: O80 (frozen, three engines): cells saturate near 1,600, 10-40 new per 15 minutes after minute 45; no life above 1,600; closest approach 3,855
+base_rate: O80, frozen, three engines - cells saturate near 1,800, 0-50 new per 15 minutes after minute 45; at most 1 life above 1,600; closest approach 3,855
 base_rate_source: R500
 max_hours: 2
 codex_budget_pct: 0
