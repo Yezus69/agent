@@ -709,6 +709,43 @@ class Precursor:
         return np.where(m, k * (phi - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
 
 
+class Novelty:
+    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0):
+        self.n, self.dev, self.cap, self.k, self.every, self.scale = n, dev, cap, k, every, scale
+        self.R, self.m, self.seen, self.raw = None, 0, 0, collections.deque(maxlen=20000)
+        self.lo, self.hi, self.rng, self.perm = None, None, np.random.default_rng(seed + 505), None
+        if yoke and n > 1:
+            self.perm = self.rng.permutation(n)
+            while (self.perm == np.arange(n)).any():
+                self.perm = self.rng.permutation(n)
+
+    def add(self, x):
+        for v in x:
+            self.seen += 1
+            j = self.m if self.m < self.cap else int(self.rng.integers(self.seen))
+            if j < self.cap:
+                self.R[j] = v
+                self.m = max(self.m, j + 1)
+
+    @torch.no_grad()
+    def __call__(self, e, lit, t):
+        lit = np.asarray(lit, bool)
+        e = e.float()
+        if self.R is None:
+            self.R = torch.zeros(self.cap, e.shape[1], device=e.device)
+        out = np.zeros(len(e))
+        if self.m >= 4 * self.k:
+            raw = (1.0 - (e @ self.R[:self.m].T).topk(self.k, -1).values.mean(-1)).cpu().numpy()
+            self.raw.extend(raw[lit].tolist())
+            if self.lo is None or t % 100 == 0:
+                self.lo, self.hi = np.quantile(np.asarray(self.raw), [0.01, 0.99])
+            out = self.scale * np.clip((raw - self.lo) / max(self.hi - self.lo, 1e-6), 0.0, 1.0)
+        if t % self.every == 0 and lit.any():
+            self.add(e[torch.as_tensor(np.flatnonzero(lit), device=e.device)])
+        out = np.where(lit, out, 0.0)
+        return out if self.perm is None else out[self.perm]
+
+
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -2114,6 +2151,8 @@ def play(a):
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
+    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke) if a.novelty_progress else None
+    nov_acc = [0.0, 0]
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2308,6 +2347,10 @@ def play(a):
                 prec_acc[0] += float(pay_p.sum())
                 prec_acc[1] += float(phi_p[lit_now].sum())
                 prec_acc[2] += int(lit_now.sum())
+            if nov is not None:
+                phi_np = nov(e_now, lit_now, t).astype(np.float32)
+                nov_acc[0] += float(phi_np[lit_now].sum())
+                nov_acc[1] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
@@ -2617,6 +2660,10 @@ def play(a):
                 if prec is not None:
                     rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4), "progress": bool(a.precursor_progress), "phis_hi": round(float(np.quantile(phis, 0.9)), 4)}
                     prec_acc[:] = [0.0, 0.0, 0]
+                if nov is not None:
+                    rowl["novelty"] = {"mean": round(nov_acc[0] / max(nov_acc[1], 1), 4), "memory": nov.m, "seen": nov.seen, "lo": None if nov.lo is None else round(float(nov.lo), 5),
+                                       "hi": None if nov.hi is None else round(float(nov.hi), 5), "yoke": nov.perm is not None}
+                    nov_acc[:] = [0.0, 0]
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
                     if now - t_wsave >= 900:
@@ -2795,6 +2842,10 @@ def play_args(argv):
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
+    ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
+    ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
+    ap.add_argument("--novelty-cap", type=int, default=65536)
+    ap.add_argument("--novelty-k", type=int, default=16)
     ap.add_argument("--precursor-pay", type=float, default=5.0)
     ap.add_argument("--precursor-reward", type=float, default=0.0, help="the learner is paid this times the precursor sense each lit tick, centred and scaled by its running mean and spread over lit bodies (a conditioned reinforcer: being where own stars came from pays; 0: off)")
     ap.add_argument("--precursor-progress", type=int, default=0, help="the precursor sense replaces the progress sense wherever the play loop reads it: frontier spots, goals, practice tries, frontier pay, lost bodies (set --lost-s very large with it; the sense is flat far from stars)")
