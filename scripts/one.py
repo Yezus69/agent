@@ -680,6 +680,7 @@ class Precursor:
             self.w = self.w[torch.randperm(len(self.w), generator=torch.Generator().manual_seed(seed + 404)).to(dev)]
         self.prev, self.lid = np.full(n, np.nan), np.full(n, -1, np.int64)
         self.mu = self.var = None
+        self.seen = 0
         rng, self.perm = np.random.default_rng(seed + 303), None
         if yoke and n > 1:
             self.perm = rng.permutation(n)
@@ -695,14 +696,15 @@ class Precursor:
         self.prev, self.lid = np.where(lit, phi, np.nan), lid.copy()
         return phi, (pay if self.perm is None else pay[self.perm])
 
-    def reward(self, phi, lit, k):
+    def reward(self, phi, lit, k, warm=3000):
         m = np.asarray(lit, bool)
         if m.any():
+            self.seen += 1
             x = phi[m]
             self.mu = float(x.mean()) if self.mu is None else 0.999 * self.mu + 0.001 * float(x.mean())
             v = float(((x - self.mu) ** 2).mean())
             self.var = v if self.var is None else 0.999 * self.var + 0.001 * v
-        if self.mu is None:
+        if self.mu is None or self.seen < warm:
             return np.zeros(len(phi))
         return np.where(m, k * (phi - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
 

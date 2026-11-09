@@ -203,9 +203,19 @@ def test_the_precursor_reward_is_the_sense_centred_and_scaled_by_its_running_sta
     P = O.Precursor(tmp_path / "p.pt", 3, "cpu", 0.0, 0.9)
     assert not P.reward(np.array([0.2, 0.4, 0.9]), np.zeros(3, bool), 1.0).any() and P.mu is None
     phi = np.array([0.1, 0.3, 0.8])
-    r = P.reward(phi, np.ones(3, bool), 2.0)
+    r = P.reward(phi, np.ones(3, bool), 2.0, warm=0)
     assert np.allclose(r, 2.0 * (phi - phi.mean()) / phi.std()) and abs(r.sum()) < 1e-9
-    r2 = P.reward(np.array([0.1, 0.3, 0.9]), np.array([True, False, True]), 2.0)
+    r2 = P.reward(np.array([0.1, 0.3, 0.9]), np.array([True, False, True]), 2.0, warm=0)
     assert r2[1] == 0 and r2[2] > r2[0] > -10
     mu = 0.999 * phi.mean() + 0.001 * 0.5
     assert abs(P.mu - mu) < 1e-12
+
+
+def test_the_precursor_reward_pays_nothing_until_its_running_statistics_have_seen_enough_lit_ticks(tmp_path):
+    torch.save({"w": torch.zeros(4), "b": 0.0}, tmp_path / "p.pt")
+    P = O.Precursor(tmp_path / "p.pt", 3, "cpu", 0.0, 0.9)
+    rng = np.random.default_rng(0)
+    for t in range(5):
+        assert not P.reward(rng.random(3), np.ones(3, bool), 1.0, warm=6).any()
+        assert not P.reward(rng.random(3), np.zeros(3, bool), 1.0, warm=6).any()
+    assert P.reward(rng.random(3), np.ones(3, bool), 1.0, warm=6).any() and P.seen == 6
