@@ -2993,3 +2993,57 @@ def test_a_star_seen_in_one_part_of_the_view_teaches_the_push_that_paid_there():
     on[:, 3] = on[:, -1] = 20.0
     gap = lambda s_: (net.act(k, None, s_)[:, 24] - net.act(k, None, s_)[:, 4]).mean()
     assert float(gap(on) - gap(None)) > 0.05
+
+
+def fast_net(seed=0):
+    from couch.agent.one import Net
+    torch.manual_seed(seed)
+    net = Net("S", ctx=8).eval()
+    d, nf = net.d, 32
+    net.fast_rf, net.fast_rb, net.fast_rmu = torch.randn(d, nf) / d ** 0.5, 0.5 * torch.randn(nf), 0.1 * torch.ones(nf)
+    net.fast_w2 = torch.zeros(NA, nf)
+    return net, d + nf
+
+
+def test_a_genome_adds_its_own_rules_to_the_policy_and_a_net_holding_it_plays_it_exactly():
+    from couch.agent.one import FASTCAP, NQ, gene_out
+    net, D = fast_net()
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        g = torch.Generator().manual_seed(3)
+        V, U, Q = torch.randn(2, D, 3, generator=g), torch.randn(2, NA, 3, generator=g), torch.randn(2, NQ + 1, 3, generator=g)
+        base, got = net.act(h, None), net.act(h, None, g=(V, U, Q))
+        x = net.fast_x(h)
+        f = x @ torch.cat([net.fast_w, net.fast_w2], 1).T
+        rules = torch.stack([U[b] @ (V[b].T @ x[b] / x[b].norm()) for b in range(2)])
+        want = base - FASTCAP * torch.tanh(f / FASTCAP) + FASTCAP * torch.tanh((f + rules) / FASTCAP)
+        assert torch.allclose(got, want, atol=1e-4), (got - want).abs().max()
+        assert torch.allclose(gene_out(x, V, U), rules, atol=1e-4)
+        assert (got - base).abs().max() > 0.05
+        net.fast_gv, net.fast_gu, net.fast_gq = V[1], U[1], Q[1]
+        assert torch.allclose(net.act(h[1:], None), got[1:], atol=1e-5)
+        assert torch.allclose(gene_out(x[1:], *net.own_gene()[::2]), gene_out(x[1:], V[1:], Q[1:]), atol=1e-5)
+
+
+def test_the_planner_imagines_every_candidate_of_a_body_with_that_bodys_own_genome():
+    from couch.agent.one import NQ
+    net, D = fast_net(1)
+    net.pi[2].weight.data.zero_()
+    net.pi[2].bias.data.zero_()
+    th = TwoHot()
+    with torch.no_grad():
+        h = net(*seq(4, seed=2))[:, -1]
+        x = net.fast_x(h)
+        V = torch.zeros(2, D, 1)
+        V[0, :, 0] = (x[0] - x[1]) / (x[0] - x[1]).norm() * D ** 0.5
+        V[1, :, 0] = -V[0, :, 0]
+        U = torch.zeros(2, NA, 1)
+        U[0, 3, 0], U[1, 20, 0] = 400.0, 400.0
+        Q = torch.zeros(2, NQ + 1, 1)
+        picks = collections.Counter()
+        for s in range(100):
+            pad, target, _ = plan(net, th, h, n=16, k=2, kappa=1e9, still=0.0, gen=torch.Generator().manual_seed(s), g=(V, U, Q))
+            picks[(0, int(pad[0, 0]))] += 1
+            picks[(1, int(pad[1, 0]))] += 1
+        assert picks[(0, 3)] >= 45 and picks[(1, 20)] >= 45 and picks[(0, 20)] <= 10 and picks[(1, 3)] <= 10, picks
+        assert int(target[0, :25].argmax()) == 3 and int(target[1, :25].argmax()) == 20

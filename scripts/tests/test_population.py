@@ -1,0 +1,108 @@
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+SPEC = importlib.util.spec_from_file_location("one_script", ROOT / "scripts" / "one.py")
+O = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(O)
+
+
+def args(tmp, k=0, **kw):
+    a = dict(genomes=2, pop_proc=k, pop_dir=str(tmp / "pop"), seed=5, genome_scale=0.6, genome_qscale=0.15, breed=2, breed_shuffle=0, breed_min_age=0.01,
+             mutate=0.0, jitter=0.0, pop_from="", pop_offset=0)
+    return SimpleNamespace(**(a | kw))
+
+
+def events(run):
+    return [json.loads(l) for l in open(run / "events.jsonl")]
+
+
+def test_a_star_copies_the_star_takers_genome_over_the_oldest_starless_genomes_and_nothing_else(tmp_path):
+    P = O.Population(args(tmp_path), 6, 16, "cpu")
+    P.born[:] = [0, -9000, -5000, -100, -8000, 0]
+    P.t = 2000
+    keep = [P.V[i].clone() for i in range(6)]
+    win, roots = P.id[3], P.root.copy()
+    P.on_star(3, 2000, tmp_path)
+    assert P.stars.tolist() == [0, 0, 0, 1, 0, 0]
+    for j in (1, 4):
+        assert torch.equal(P.V[j], keep[3]) and P.parent[j] == win and P.root[j] == roots[3] and P.age(j) == 0
+    for j in (0, 2, 3, 5):
+        assert torch.equal(P.V[j], keep[j])
+    assert P.id[3] == win and len(set(P.id.tolist())) == 6
+    assert [e["kind"] for e in events(tmp_path)] == ["pop_star", "birth", "birth"]
+
+
+def test_the_control_copies_a_random_other_bodys_genome_on_each_star(tmp_path):
+    P = O.Population(args(tmp_path, breed=1, breed_shuffle=1), 8, 16, "cpu")
+    P.born[:] = -np.arange(8) * 1000
+    P.t = 100
+    keep = [P.V[i].clone() for i in range(8)]
+    srcs = set()
+    for s in range(6):
+        P.born[:] = -np.arange(8) * 1000
+        P.on_star(0, 100, tmp_path)
+        b = [e for e in events(tmp_path) if e["kind"] == "birth"][-1]
+        srcs.add(b["src"][1])
+        assert b["src"][1] != 0 and b["body"] not in (0, b["src"][1]) and torch.equal(P.V[b["body"]], keep[b["src"][1]]) and b["why"] == "shuffle"
+        keep[b["body"]] = P.V[b["body"]].clone()
+    assert len(srcs) >= 2
+
+
+def test_a_genome_crosses_processes_through_the_shared_directory_and_a_young_target_is_spared(tmp_path):
+    A, B = O.Population(args(tmp_path, k=0, breed=1), 3, 16, "cpu"), O.Population(args(tmp_path, k=1, breed=1, seed=6), 3, 16, "cpu")
+    A.born[:], B.born[:] = [-500, -500, -500], [-400, -90000, -400]
+    A.t = B.t = 100
+    B.dump()
+    A.on_star(0, 100, tmp_path)
+    got = list((tmp_path / "pop" / "births" / "p1").glob("*.pt"))
+    assert len(got) == 1
+    B.poll(100, tmp_path)
+    assert torch.equal(B.V[1], A.V[0]) and B.parent[1] == A.id[0] and B.age(1) == 0
+    assert len(list((tmp_path / "pop" / "births" / "p1" / "applied").glob("*.pt"))) == 1 and not list((tmp_path / "pop" / "births" / "p1").glob("*.pt"))
+    B.dump()
+    A.born[1:] = A.t
+    A.on_star(0, 100, tmp_path)
+    assert A.births == 0 and len(list((tmp_path / "pop" / "births" / "p1").glob("*.pt"))) == 1
+    B.born[0] = B.t
+    B.poll(100, tmp_path)
+    assert B.parent.tolist() == [-1, A.id[0], A.id[0]] and B.age(2) == 0
+
+
+def test_genomes_survive_dump_and_load_and_a_read_plays_them_by_offset(tmp_path):
+    A, B = O.Population(args(tmp_path, k=0), 3, 16, "cpu"), O.Population(args(tmp_path, k=1, seed=9), 3, 16, "cpu")
+    A.stars[1] = 2
+    A.dump(), B.dump()
+    R = O.Population(args(tmp_path, pop_dir="", pop_from=str(tmp_path / "pop"), pop_offset=2, breed=0), 3, 16, "cpu")
+    for i, (src, j) in enumerate([(A, 2), (B, 0), (B, 1)]):
+        assert torch.equal(R.V[i], src.V[j]) and torch.equal(R.U[i], src.U[j]) and R.id[i] == src.id[j]
+    R2 = O.Population(args(tmp_path, pop_dir="", pop_from=str(tmp_path / "pop"), pop_offset=1, breed=0), 1, 16, "cpu")
+    assert R2.stars[0] == 2
+    R.on_star(0, 10, tmp_path)
+    assert R.births == 0
+
+
+def test_a_continuing_process_keeps_its_genomes_ages_and_stars(tmp_path):
+    A = O.Population(args(tmp_path), 3, 16, "cpu")
+    A.t, A.stars[2] = 5000, 1
+    A.dump()
+    C = O.Population(args(tmp_path), 3, 16, "cpu")
+    assert torch.equal(C.V, A.V) and C.age().tolist() == A.age().tolist() and C.stars[2] == 1
+    C.fresh(0)
+    assert C.id[0] not in A.id.tolist()
+
+
+def test_the_champion_is_the_genome_with_most_stars_then_the_richest_lineage(tmp_path):
+    import champion as CH
+    p = {"stars": np.array([1, 2, 2, 0]), "root": np.array([7, 8, 9, 9]), "age": np.array([5, 1, 9, 3])}
+    assert CH.champion(p) == 2
+    p["stars"] = np.array([1, 2, 2, 3])
+    assert CH.champion(p) == 3

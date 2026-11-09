@@ -236,6 +236,9 @@ class Net(nn.Module):
         self.register_buffer("fast_w2", torch.zeros(NA, 0))
         self.register_buffer("fast_star", torch.zeros(0, 768))
         self.register_buffer("fast_w3", torch.zeros(NA, 0))
+        self.register_buffer("fast_gv", torch.zeros(0, 0))
+        self.register_buffer("fast_gu", torch.zeros(NA, 0))
+        self.register_buffer("fast_gq", torch.zeros(NQ + 1, 0))
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
@@ -265,15 +268,33 @@ class Net(nn.Module):
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
 
-    def act(self, h, e, s=None):
+    def fast_x(self, h):
+        z = (h.float() - self.fast_mu) / self.fast_sd
+        return torch.cat([z, torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu], -1)
+
+    def own_gene(self):
+        return (self.fast_gv[None], self.fast_gu[None], self.fast_gq[None]) if self.fast_gv.numel() else None
+
+    def act(self, h, e, s=None, g=None):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
         z = (h.float() - self.fast_mu) / self.fast_sd
-        f = z @ self.fast_w.T + (torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu) @ self.fast_w2.T
+        r = torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu
+        f = z @ self.fast_w.T + r @ self.fast_w2.T
         if s is not None and self.fast_w3.shape[1]:
             f = f + s.float() @ self.fast_w3.T
+        g = self.own_gene() if g is None else g
+        if g is not None:
+            f = f + gene_out(torch.cat([z, r], -1), g[0], g[1])
         return self.pi[2](self.pi[1](x)).float() + FASTCAP * torch.tanh(f / FASTCAP)
+
+
+def gene_out(x, v, u):
+    b = v.shape[0]
+    x = x.float().view(b, -1, x.shape[-1])
+    p = torch.einsum("bnd,bdk->bnk", x, v.float()) / x.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    return torch.einsum("bnk,bok->bno", p, u.float()).reshape(-1, u.shape[1])
 
 
 def fit_state(net, sd):
@@ -339,7 +360,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None, g=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -350,13 +371,13 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     calm = idx >= n - int(round(still * n))
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
     p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
-    lg0 = (net.act(h, eff) if sense is None else net.act(h, eff, sense)).float()
+    lg0 = (net.act(h, eff) if sense is None and g is None else net.act(h, eff, sense, g=g)).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
     death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
-        lp = net.act(hh, None if ee is None else ee.flatten(1)).float()
+        lp = (net.act(hh, None if ee is None else ee.flatten(1)) if g is None else net.act(hh, None if ee is None else ee.flatten(1), g=g)).float()
         lg = lp if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), lp)
         pad = sample(lg, gen)
         pad[calm, 0] = STILL
