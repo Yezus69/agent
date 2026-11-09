@@ -1,80 +1,76 @@
-# State (core, 2026-11-08 14:30): no teacher, judge or LLM - a star sense learned in one shot from the agent's own star + an innate stick reflex: 13 stars in 435 body-h, 12 of 15 Chomp releases converted in ~1.5 min (R479-R482; reflex off 2 stars in 160 body-h); the walk is not yet learned into the weights (R481)
+# State (core, 2026-11-08 18:00, handoff): the owner judged this session a failure - with no teacher, judge or LLM the weights learned coins, not stars; stars came only from a hand-written reflex, which he rejected as the mechanism
 
-## Where the system stands (the truth, with sources)
+## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
-- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Frozen weights, no LLM: 8 real-time stars in 946 body-h
-  (R407 2, R410, R412 2, R424, R426, R430). Training with Terra: 9 in 1,187 body-h. No rung passed.
-- **No second kind of star** yet; holders never above y 1,601 (summit 4,193).
+- No LLM, no judge, no teacher, no cheating (H1-H7): "figure out how to make our agent improve without the help of a judge or
+  teacher". Coins are not progress: "a star does". He wants several stars and a breakthrough, not essays or idle compute.
+- "Same code will have to get all stars and beat the game sm64. It will have to play bloodborne and beat it." So no
+  hand-written behaviour for one kind of goal. "No game change, sm64 is the game you need to figure out."
+- Q4 (Terra-paid, opened 10-30) is outdated; every card since O50 ran under it as an instrument. A new protected question needs
+  his ratification (none proposed that he accepted).
 
-## Why it never improves: the learning rule (11-07 morning, 0 Codex)
+## Where the system stands (sources)
 
-- **Not the eyes.** The stored 64-number tokens read on-post-top vs beside at AUC 0.97 and airborne vs standing on the top at 0.91
-  (R431); the network's own state keeps on-top (0.99) but airborne only at 0.62 and its A press 2-3 ticks ago at 0.73 (R432).
-- **Gradient learning on shared weights drowns rare successes and rewrites what the agent knows.** Own-play learning rewrote the
-  trunk and lost the route in 10-20 min (R453-R456); with the trunk frozen the heads still unlearned the pound (R456: 0 vs 12
-  landings; 27 verified rows in memory, 0 in batches by the end). A self-made event sense trained on 27 positives fired on pounds
-  anywhere 2,169 times and its pay wrecked play (R457/R458).
-- Offline (11-07): writing outcomes into a whitened linear layer on the state is local (+0.52 at the post top, +0.02 elsewhere);
-  successes alone teach where, never when - failures must be written too; outcomes independent of the action cancel.
+- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'); no second kind of star ever; no rung passed.
+- **Learns from its own HUD, no teacher:** the closed-form actor-critic (scripts/one.py Writer, 11-07) on own coin and star
+  counts, death cost 0: frozen copies +26 / +39 percent coins in lock-step (R473/R474), +18.5 in real time (R476). Pounds and
+  stars unchanged (R472, R474). Coins flatten near 30 per body-h.
+- **Stars:** without help about 1 per 100 body-h; Chomp releases about 3 per 50 body-h; after a release the star is ON SCREEN
+  but bodies keep pounding the stump and take it 6-22 min later or never (R477).
+- **One-shot star memory works as a sense:** the DINOv3 768-number patch that vanished when the HUD star count rose
+  (scripts/star_key.py, one own star, kept in net.fast_star) finds the real star (scores 0.31-0.43 vs bar 0.24) once sightings
+  must be steady (5 of 8 frames at one spot; R478: v1 fired on sparkles) and habituated (star emblems that never pay stop).
+- **The hand-written reflex (rejected):** stick toward the sighting turned 12 of 15 finished releases into stars, median 86 s,
+  13 stars / 435 body-h vs 2 / 160 without (R479-R482; Fisher P 0.001 on 10/10 vs 18/41). Rejected by the owner (not general).
+- **Learning the walk failed twice:** reflex-learned weights with the reflex off took stars 11-13 min after release (R481);
+  with the sense as an input of the learned layer and its critic (--star-sense, reflex as scaffold) three learners took 1 star in
+  145 body-h and learned 'push down-right' in every screen cell (R484 VN). One star per learner-hour cannot teach a skill.
 
-## The learner since 11-07 09:30 (commit 6956fcda): closed-form actor-critic in the fast layer
+## Lessons (with numbers; read docs/FAILED.md 'Credit and learners' and 'Skills and goals' for the 11-07/08 entries)
 
-- Replaces the 3-s outcome writer. No gradient step, no LLM; the start network stays frozen, only buffers fast_w / fast_w2 change.
-  Critic: LSTD(lambda 0.95) of every own pay on the whitened state + bias (prior 10 rows per weight). Every decision is graded by
-  its GAE advantage (lambda 0.9); the actor statistics are linear in the critic weights (B = Bc + T w), so each solve re-grades
-  the whole lifetime with the current critic. Natural-gradient ridge solve over the state and 2,048 random ReLU features of it,
-  per-state change squashed at 4 nats, RMS change capped at --write-cap 1.0. --write-shuffle 1: decisions credited with another
-  body's pays and TD errors. Costs ~7 ms per tick (random features inside the planner).
-- **R468 SP (O50-oracle, quarantined, death cost 0):** oracle pound pay, pounds 30-60 15 vs 2 (CI 2.1-39x): the learner learns
-  the pound in 30 min when paid the outcome and not afraid (R467 with -1 per death: 4 vs 8).
-- Offline on O39 control keys (scratchpad off/poundsense.py, 9 post landings, small): after a pound on the post vs one on open
-  ground the value sense FALLS (AUC 0.16-0.25), progress and event senses ~chance (0.45-0.64); 2-s scene change 0.85 (place-confounded).
-  R195: a world-model button-contingency sense fires on jumps, not interactions. Only Terra's close-up check has named the pound (R385).
+- Rare pays only choose between skills; skills must come from dense own experience. Coins (every minute) were learned; stars
+  (once an hour) never were.
+- Gradient learning on shared weights forgot (R453-R458); the closed-form fast layer does not forget but needs frequent pays.
+- With -1 per death the learner learns caution (R466/R467); use --death-cost 0. An oracle pound pay doubles pounds (R468,
+  quarantined): the learner works when the outcome is sensed; no own sense of the pound exists.
+- The agent's own vision sees the Chomp's release (position-matched AUC 0.99, 3 lives) but a raw same-place token distance does
+  not fire on it; whole-frame goal embeddings and the planner's reach head do not find the star (R477, analysis files below).
+- Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
-- **R474 SP (O56-three, seed 9604):** three learners x 55 min from the 4-h statistics, merged (13.25 M rows, ~380 body-h): frozen
-  copy 29.98 coins per body-h vs start 21.55 (+39, CI +21..+61); 3-h copy +31 again; shuffled copy -3; merged vs 3-h copy +6
-  (CI -8..+24): the coin curve flattens near 30. Pounds 0.48 vs 0.48, stars 0 vs 1 (the start network).
-- **Why stars did not move:** without the reflex the star came 6-22 min after the pounds (bodies kept pounding the stump).
+## Next session (nothing is running; GPUs idle)
 
-- **R475 BR (O57-rt):** real time needs at most 24 bodies and two arms (32 x 3: 10-11 percent late decisions).
-- **R476 PP (O58-rt, real time, seed 9701, 39.4 body-h per arm):** merged copy 26.05 coins per body-h vs start 21.95 (+18.5,
-  CI +4..+35, P <= +10 percent 0.13): the gain survives real time at half its lock-step size. Late decisions 0.6 / 0.4 percent,
-  frame-to-pad p50 53 ms, p95 109 ms. Deaths equal, stars 0 / 0, post pounds 14 vs 4 (lock-step R474 26 vs 26: not shown).
-  lives.jsonl now records coins per life (since R476) so coin reads can be bootstrapped over bodies.
+1. Six-line status, then ask the owner what he wants; he said "you failed". Do not relaunch any reflex or star-sense card.
+2. Queued (lab/ideas.md, 11-08): (a) a sense of persistent world changes the agent causes (post sinks, Chomp leaves, gate
+   breaks) as pay and credit; (b) 'bring what I see to me' learned by hindsight from all own motion. Neither built; both need
+   an offline test first (on R431's full-frame capture) and his pick. Run scripts/lab.py prior before proposing.
+3. Propose a protected question to replace Q4 only with his ratification (charter protocol 9).
 
-## Star sense and reflex (11-08, commits 2ff62c3b..d7fd2b51; memory project-closed-form-actor-critic-2026-11-08-star.md)
+## How to run (what worked today)
 
-- R477: after the Chomp's release the star is on screen; bodies kept pounding the stump for minutes (habit), star 6-26 min later.
-- Key = the DINOv3 768 patch that VANISHED when the HUD star count rose (scripts/star_key.py, one own star, kept in net.fast_star).
-  64-d tokens, whole-frame gemb and the planner's reach head do not find the star (R477 numbers, scratchpad off/*.py).
-- StarSense (scripts/one.py): per-position running mean removed (HUD icon never fires), 98th-percentile bar, steady 5-of-8
-  frames at one spot (sparkles out, R478), habituation to chased shapes that never pay (v3, tested). Reflex: stick only, toward
-  the sighting, 2 s; decisions go to the writer, so star pay credits them. --star-reflex 1.
-- R479/R480 PP (O60, O61): 10 of 10 finished releases with the reflex became stars, median 68.5 s (vs 18 of 41 without,
-  P 0.001); extra pounds came from the reflex itself, not star credit; v3 mean bug fixed 61636f7b.
-- R481 UP (O62, seed 9811): reflex-learned weights with the reflex OFF 2 stars vs 0, but 11-13 min after release: the walk
-  to the star was NOT learned into the weights; same weights pounded 38 (off) vs 13 (on): per-arm pounds are noise.
-- R482 PP (O64): three reflex learners 3 stars in 154 body-h, 2 of 5 releases (3 cut by restarts, two 'lives unreadable'),
-  merged 20.8 M rows (runs/lab/O64-three/20261108-132400/merged). DAY TALLY: reflex on 13 stars / 435 body-h, 12 of 15
-  finished releases, median 86 s to the touch; reflex off 2 stars / 160 body-h, 2 of 5 (11-13 min). Script: scratchpad tally.py.
-- R483 UP (O63-rt): no release in 39.5 real-time body-h per arm; timing clean. Owner 16:20: SM64 stays the game; the same
-  code must take every star and beat it, so no hand-written behaviour; --star-sense (3f382a7a) makes the sense a learned input.
-- R484 VN (O65-sense): sense as input + reflex scaffold: 1 star in 145 body-h; the learned map pushes down-right in every
-  cell (no direction toward the star): ~1 star per learner-hour cannot teach a skill. R485 NR (O66 stopped, premise failed).
-- Lesson: rare pays only choose; skills must come from dense own experience. Candidates: a sense of persistent world changes
-  the agent causes (post sinks, Chomp leaves, gate breaks; R477: release visible in own tokens AUC 0.99) to pay and credit the
-  steps toward a star; hindsight 'reach what I see' learned from all own motion (prior: learned stick servo 58-60 percent).
+- Every card: --frozen 1 (no gradient learner), --ev-pay 0 --write-progress 0 --death-cost 0; learners --write 1000
+  --write-from <writer.pt> --ckpt <its net.pt>; merge with scripts/merge_write.py (pass --star-sense 1 if the stats have it).
+- Real time: at most 24 bodies and two arms on the 4090s (R475); the PRO 5000 has late pads.
+- Releases and release-to-star: post_read.py 'after_release'; star events carry 'at' (the touch tick; processed ~40 s later).
+- Full frames for contact sheets only with --archive-size 0 (default archives are 96x72).
+- Analysis code, outputs and contact sheets of 11-08: runs/lab/star-key/analysis (tally.py counts stars per release across
+  cards; releases.py there has a WRONG release detector - use post_read). Results R466-R485 in lab/results.jsonl.
+
+## Weights
+
+- Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt (trained with Terra on 11-05; allowed by H7).
+- Coin learner, merged three learners (13.25 M rows): runs/lab/O56-three/20261108-013218/merged (R474, R476).
+- With the star key: runs/lab/star-key/{start_star,merged_star}; reflex-learned merged 20.8 M rows: runs/lab/O64-three/
+  20261108-132400/merged; sense-input merged 26.0 M rows (failed): runs/lab/O65-sense/20261108-163207/merged (needs
+  --star-sense 1 to play).
+
+## Code (all tests pass: 220; test_adapter_sm64 close/lease is timing-flaky)
+
+- scripts/one.py: Writer (closed-form actor-critic; pad_stats pads old stats for new inputs), StarSense (key, steadiness,
+  habituation, features), flags --star-reflex / --star-sense / --sense-scale / --star-q / --star-hold (all off by default).
+  couch/agent/one.py: net buffers fast_w, fast_w2, fast_w3 (sense weights), fast_star (key); act(h, e, s).
+- scripts/star_key.py: writes the vanished patch of a run's star events into a copy of a net.
 
 ## Still true
 
-- Post funnel (deep diagnosis 11-06): near the post 7,452 lives -> on top 342 -> pound 105 -> release 11 -> star 5; on top 62%
-  of decisions press nothing; the Chomp knocks Mario off within 0.2-0.4 s. No own sense values the pound.
-- Myopia: gamma 0.997 = 33-s horizon (ONE_GAMMA, untested). Imagination ignores presses (R449-R452).
-- Frozen-read noise ~30% at ~24 body-h; keep frozen reads on the 4090s (PRO 5000: 6-7% late pads).
-
-## Code and tools
-
-- Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt. Flags: --write* (11-07), --oracle-pound (D004
-  quarantined), --cf, --cf-hard, --re, --opt, --awr-pos, --ent-floor, --train-only; ONE_GAMMA. Tests run inside cards.
-- The owner's direction (11-05..11-07): learn to play any game from own experience, better over time; Terra teaches in training
-  only (H7) and calls must fall; simple beats complex; no more runs that hope for a miracle; solve the core learning problem.
+- Post funnel (11-06): near the post 7,452 lives -> on top 342 -> pound 105 -> release 11 -> star 5; P(pound | on top) 0.12.
+- gamma 0.997 = 33-s horizon (ONE_GAMMA); imagination ignores presses (R449-R452); frozen-read noise ~30 percent at ~24 body-h.

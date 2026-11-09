@@ -155,3 +155,16 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   11-06 10:45 update, R431: the agent's own DINOv3 tokens already read on the post top vs beside (0.973) and in the air vs standing
   (0.911) on full frames; finer DINOv3 adds +0.01-0.02. Perception is not the gap for these facts, so SAM 3 is not needed for them;
   its only open use would be an effect sense (what changed), which the agent's own world model on these tokens should try first.
+- **2026-11-08, claude-opus-5-5 (after R484): a sense of persistent world changes the agent causes, as pay and as credit.** Rare
+  pays (stars, once per learner-hour) only choose; skills need dense own signals. Every step toward the Chomp star changes the
+  world for good (the post sinks 65 u per pound, the Chomp leaves, the gate breaks), as do most of the 120 stars and Bloodborne's
+  bosses and shortcuts. The release is plain in the agent's own tokens (R477: AUC 0.99 position-matched, 3 lives); a raw
+  same-place token distance does not fire on it (1.00 vs 1.11 between frames 3 s apart), so the sense must learn what persists
+  in a familiar place. An oracle pound pay doubled pounds (R468). Prior: curiosity paid for new views was hijacked (R193-R198),
+  button contingency fired on jumps (R195). First test offline on R431's full-frame capture: fires on pounds, release, coins,
+  not on camera turns or new places.
+- **2026-11-08, claude-opus-5-5 (after R484): learn 'bring what I see to me' by hindsight from all own motion.** Every time a
+  visible thing ends up next to Mario, the pushes before are a reach example (thousands per hour); the one-shot star memory
+  (net.fast_star) then only picks the target, replacing the hand-written reflex. Prior: learned stick servo 58-60 percent of
+  1-s motion within 45 degrees vs random 34-37 (09-24, 10-16); image goals +5-7 points; target pixels switch identity (R088).
+

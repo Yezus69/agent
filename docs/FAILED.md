@@ -465,6 +465,16 @@ switch, and G3 sat at -0.110 until windows could (+0.008 one hour later, +0.070 
 only after it agrees with it on the planner's own pools (the WM foot cost ran against dyn's at Spearman -0.82).
 
 ## Credit and learners
+- **Closed-form actor-critic on own HUD pays learns coins, not stars (R466-R476, 11-07/08, scripts/one.py Writer, merge_write.py)**
+  - with -1 per death it learns caution and avoids the Chomp even with an oracle pound pay (R466/R467); with death cost 0 an
+  oracle pound pay doubles pounds (R468, quarantined), so the learner works when the outcome is sensed. From own HUD pays alone
+  frozen copies collect +26 / +39 percent coins in lock-step (R473/R474, shuffled -6 / -3) and +18.5 in real time (R476), but
+  pounds and stars do not move (R472, R474: 0.48 = 0.48 pounds per body-h): stars come once per learner-hour and 6-22 min after
+  the pounds, beyond the 33-s critic. Coins flatten near 30 per body-h after ~380 body-h.
+- **The star sense as an input of the learned layer, reflex as a training scaffold (R484 VN, 11-08, --star-sense)** - three
+  learners from 20.8 M rows of statistics (padded exactly) took 1 star in 145 body-h; the learned weights favour pushing
+  down-right in every screen cell, whatever the star's position. One star per learner-hour cannot teach a skill; rare pays can
+  only choose between skills learned from dense experience.
 - **The world model's first lineage: shortcut heads, memory absent (S4 WM couch/agent/wm.py, 10-21 16:36-21:34, both 4090s ~5 h,
   wm 58,698 / t0 66,387 steps; runs/s4/wm/GATES.md, runs/s4/memprobe/RESULT.md)** - action grounding passed (G2 wm-ta +0.10 [+0.03,
   +0.15], 291 positives), but the 15 s memory matched its 2-frame twin: G1 1-wm/t0 +0.2% [+0.0, +0.4]; G3 g_twin -0.017, then
@@ -792,6 +802,19 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   pounds on the post, killed; thinker-off evals 0 pounds in all arms.
 
 ## Skills and goals
+- **A hand-written approach reflex toward the remembered star (R479-R482, 11-08, --star-reflex)** - with it 12 of 15 finished
+  Chain Chomp releases became stars, median 86 s to the touch (without: 18 of 41, about 10 min, Fisher P 0.001), 13 stars in
+  435 body-h vs 2 in 160. Rejected by the owner as the mechanism (11-08: the same code must take every star and beat Bloodborne;
+  no hand-written behaviour), and the weights did not absorb it: the reflex-learned copy with the reflex off took its stars
+  11-13 min after the release (R481). Its extra pounds came from where it took bodies, from minute 0, not from star credit.
+- **Finding the star with the agent's existing representations (R477 and offline 11-08, runs/lab/star-key/analysis: star.py, reachtest.py,
+  starpatch.py, vanish.py)** - the whole-frame goal embedding of the second before other stars scores a held-out approach 0.82-0.88 against
+  a random-play p99 of 0.83 (scene, not star); the planner's reach head says 'close' as often in random play (0.94) as before a
+  touch (0.84-0.95); in the 64-number tokens the star's patches are no rarer than play's (coins look alike). What did find it:
+  the full 768-number DINOv3 patch that vanished when the HUD star count rose (scripts/star_key.py, one own star), kept only when
+  steady (5 of 8 frames at one spot; v1 fired on pound sparkles and emblems, R478) and habituated to star shapes that never pay.
+- **A real-time read of stars per release (R483 UP, 11-08)** - no release in 39.5 body-h per arm in 100 min; such a read needs
+  about 7 h at 24 bodies.
 - **Arrive-and-hold brake keyed on the goal pixel (S4 B34 --brake 60, 10-20, runs/s4/B34/brake_profile.jsonl on the x3C/x3D post
   legs, offline, Opus builder time)** - the rule (goal within 60 px of the feet) fires on 50-52% of post-leg ticks with a goal:
   52% of the ticks > 3,000 units from the stake and 42% at 900-3,000, vs 0-10% within 300 units (n 2 and 39 ticks there). Why:
