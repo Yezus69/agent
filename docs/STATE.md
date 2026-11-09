@@ -1,4 +1,4 @@
-# State (core, 2026-11-09 04:25): the own-star precursor is real but values the result of the decisive act, not the act (0.09 while pounding, 0.55 after the release); three uses null or hacked (R495, R497, R499); O72 then O78 running
+# State (core, 2026-11-09 06:05): night done, nothing running. No learned gain in stars. The own-star precursor is real but values the result of the decisive act, not the act; planner, reward and practice uses null or hacked (R495, R497, R499); evolution too weak (R500)
 
 ## The owner's binding direction (11-07 / 11-08, his words in the transcript)
 
@@ -37,10 +37,10 @@
   not fire on it; whole-frame goal embeddings and the planner's reach head do not find the star (R477, analysis files below).
 - Per-arm pound counts are trajectory noise (same weights 38 vs 13, R481). Real-time reads of releases need ~7 h (R483).
 
-## Running (11-08 night): selection, then conditioned reinforcement (owner: "the core deep truth" of life without a teacher)
+## Night 11-08/09 (done, nothing running): selection, then conditioned reinforcement (owner: "the core deep truth")
 
-- Evolution (3e9009ad): genomes copied only by own HUD stars work as plumbing but are too weak (R486, R490: evolve 8 vs control
-  3 stars over two cards, P 0.11); held after O68 (O69-O71 NR). Populations kept in runs/lab/evolve-2026-11-08 (O72-read).
+- Evolution (3e9009ad): genomes copied only by own HUD stars work as plumbing but are too weak (R486, R490); frozen read R500:
+  evolve 4 stars vs control 0, pounds 1.12x control (CI 0.69-1.98) but 0.63x the plain clones' - genomes cost skill.
 - Precursor (conditioned reinforcement): each own star saves 10-20 game-min of the star-taker's trunk states (--star-window);
   scripts/precursor.py fits a ridge sense phi = how soon a star follows (exp(-dt/10 min)), read leave-one-star-out. v2 on 11
   windows: AUC 1.0, Spearman 0.70 (runs/lab/precursor-2026-11-08/v2). Real on sheets: Chomp walls, star in view; flat elsewhere.
@@ -49,9 +49,9 @@
   shuffled twin's. Never pay a learned sense as the goal; O75-read NR (R498).
 - Ranking the practice engine's frontier (--precursor-progress) moved nothing (R499 VN). Why, measured: phi reads 0.09 while
   bodies pound the post before a release, 0.55 just after, 0.84 before the star - it values the act's result, not the act.
-- Its sudden rises found all 13 telemetry releases (scripts/precursor_jump.py); a second sense of the next rise rises before
-  releases (held-out AUC 0.64). Running: O72-read (04:12-06:00, evolution populations frozen); then O78-swap2 (frontier ranked
-  by the second sense) launches by itself if its refit keeps its pre-set lines (scratchpad next78.sh).
+- Its sudden rises are the agent's own release detector (18 of 18 telemetry releases, scripts/precursor_jump.py); a second
+  sense of the next rise missed its pre-set line on 22 windows (0.598 vs 0.6), so O78 did not run (R501). Next: lab/ideas.md
+  11-09 - the act at the post needs its own 1-3 s outcome; bodies already reach the post in 72-76 percent of course lives.
 
 ## How to run (what worked today)
 
