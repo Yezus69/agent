@@ -27,13 +27,13 @@ command: |
   sleep 20
   $P scripts/one.py --run $LAB_RUN/learn2 --device cuda:1 --gpus 1 $C $M $D $W --write-window 36000 --write-step 1.5 > $LAB_RUN/learn2.log 2>&1 &
   sleep 20
-  $P scripts/one.py --run $LAB_RUN/hold03 --device cuda:2 --gpus 2 $C $D --bout 0.03 --write-step 0 > $LAB_RUN/hold03.log 2>&1 &
+  $P scripts/one.py --run $LAB_RUN/hold03 --device cuda:2 --gpus 2 --frozen 1 --envs 32 --minutes 100 --seed 9411 --archive 1 --ev-pay 0 --write-progress 0 --death-cost 0 --write 0 --lost-s 1000000 --plan off --ckpt $S/net.pt --stick 0.97 > $LAB_RUN/hold03.log 2>&1 &
   sleep 20
   $P scripts/one.py --run $LAB_RUN/shuf --device cuda:0 --gpus 0 $C $M $D $W --write-shuffle 1 > $LAB_RUN/shuf.log 2>&1 &
   sleep 20
   $P scripts/one.py --run $LAB_RUN/hold --device cuda:1 --gpus 1 $C $M $D --write-step 0 > $LAB_RUN/hold.log 2>&1 &
   sleep 20
-  $P scripts/one.py --run $LAB_RUN/hold07 --device cuda:2 --gpus 2 $C $D --bout 0.07 --write-step 0 > $LAB_RUN/hold07.log 2>&1 &
+  $P scripts/one.py --run $LAB_RUN/hold07 --device cuda:2 --gpus 2 $C $D --bout 0.07 --bout-gate 0 --write-step 0 > $LAB_RUN/hold07.log 2>&1 &
   sleep 20
   $P scripts/one.py --run $LAB_RUN/tick --device cuda:2 --gpus 2 $C $M $W --write-progress 0 --novelty-reward 0.001 --novelty-space state > $LAB_RUN/tick.log 2>&1 &
   wait
@@ -63,8 +63,8 @@ pure-hold arms keep R517's 60 minutes.
 
 Arms. learn (10-minute actor window, at most 0.5 RMS per window) and learn2 (60-minute window, at most 1.5); shuf (learn
 with every body's pays credited to another body's decisions and lives); hold (the same holds and pay, actor and tempo
-frozen, critic live for the gate); hold03 and hold07 (R517's pure 3.5-s and 1.5-s holds, frozen, about five times R517's
-exposure); tick (the learner on 11-09's per-tick trunk-state rarity pay, to see what that pay teaches a learner that can
+frozen, critic live for the gate); hold03 (R517's 3.5-s arm, the same command on a new seed, about five times its exposure) and hold07 (pure 1.5-s holds
+through the new code path, gate off, frozen); tick (the learner on 11-09's per-tick trunk-state rarity pay, to see what that pay teaches a learner that can
 follow it). The old system's numbers from the same start are O85-O91's.
 
 What would count. Replication: hold03 puts lives above 2,000 again. Learning: the learn arms' second-half reach above
