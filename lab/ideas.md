@@ -201,3 +201,16 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   look at the foot's sheets before building: a policy capped at logit RMS 1-3 over fixed features may not express the move that
   leaves the foot. Prior: R250 (white slope, 65 percent slide back), R256 (generic practice families hold no climb), Q4's one
   spiral-path crossing in 680 lives (R232-R238).
+
+- **2026-11-09 evening, claude-fable-5-2 (after R516-R522, D062) - three builds the held-decision learner needs next, in
+  order.** (1) Deep consolidation: the learner is a linear layer with a bias on a frozen trunk (net.fast_w, fast_w2, fast_b,
+  fast_h); its trust region (3.0 RMS in all) is a ceiling, and the trunk's features were fit on dithered play. Move what the
+  layer learned into the pi head and trunk by distilling on own states while subtracting it from the layer, so the played
+  policy does not change at the hand-over; then let the trunk's own losses run on held-decision play. Prior: R336-R343 (eight
+  defect classes of the joint learner), R413 (self-imitation memorised), the 11-02 feedback 'never freeze a learned part'.
+  (2) A world model at the hold level: the old Dyn imagined 0.3-s chunks under a policy that re-drew every chunk, so candidate
+  futures barely differed (R323, R449-R452). A hold of 1-3 s has a consequence large enough to model; fit it on held-decision
+  play (which this evening's runs record as pads and frames, not trunk states - add a state dump first) and search over
+  candidate holds at each switch. (3) Variability when nothing pays: a body long without pay keeps drawing from the same
+  habit; raising the stick's temperature with time since the last pay is the run-and-tumble rule at the scale of minutes.
+  Not built: each needs its own offline check first. `lab.py prior` on persistence, empowerment, options, METRA: 0 hits.
