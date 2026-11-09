@@ -240,6 +240,19 @@ class Net(nn.Module):
         self.register_buffer("fast_gu", torch.zeros(NA, 0))
         self.register_buffer("fast_gq", torch.zeros(NQ + 1, 0))
         self.register_buffer("fast_gk", torch.zeros(0))
+        self.register_buffer("fast_h", torch.zeros(0))
+        self.register_buffer("fast_v", torch.zeros(0))
+
+    def tempo(self, h):
+        if not self.fast_h.numel():
+            return torch.zeros(h.shape[:-1], device=h.device)
+        return FASTCAP * torch.tanh(self.fast_x(h) @ self.fast_h / FASTCAP)
+
+    def worth(self, h):
+        if not self.fast_v.numel():
+            return torch.zeros(h.shape[:-1], device=h.device)
+        z = (h.float() - self.fast_mu) / self.fast_sd
+        return z @ self.fast_v[:-1] + self.fast_v[-1]
 
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))

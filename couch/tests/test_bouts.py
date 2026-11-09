@@ -1,0 +1,234 @@
+import collections
+import types
+
+import numpy as np
+import torch
+
+from couch.agent.one import GAMMA, NA, Net, pad32, probs
+from scripts.one import Bouts, Surprise, load_net, switch_chance
+
+
+def small():
+    torch.manual_seed(0)
+    return Net("S", ctx=8).eval()
+
+
+def learner(net, n, **kw):
+    a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, bout=0.1, seed=0)
+    a.__dict__.update(kw)
+    return Bouts(net, n, torch.device("cpu"), a)
+
+
+def still(n):
+    p = np.zeros((n, 8), np.uint8)
+    p[:, 0] = 12
+    return p
+
+
+def see(w, net, row, keys, pad, made, sw=None, free=None):
+    n = len(keys)
+    none = np.zeros(n, bool)
+    w.see(row, keys, pad, net.act(keys, None), none if made is None else made, None, np.zeros(n, np.int64),
+          sw=none if sw is None else sw, p_sw=np.full(n, 0.1), free=none if free is None else free)
+
+
+def warm(w, net, g, n):
+    r = 0
+    while not w.ready:
+        see(w, net, r, torch.randn(n, net.d, generator=g), still(n), np.ones(n, bool))
+        r += 1
+    assert r < 200 and not w.buf
+
+
+def drain(w):
+    while len(w.buf) >= 2:
+        w.step()
+
+
+def on(n, *bodies):
+    m = np.zeros(n, bool)
+    m[list(bodies)] = True
+    return m
+
+
+def test_a_held_decision_is_credited_across_its_whole_hold_and_fades_once_per_later_decision_not_per_tick():
+    net, n = small(), 4
+    d = net.d
+    go, other = still(n), still(n)
+    go[:, 0], go[:, 1] = 5, 1
+    other[:, 0] = 20
+    out = {}
+    for second in (False, True):
+        g = torch.Generator().manual_seed(1)
+        w = learner(net, n)
+        warm(w, net, g, n)
+        keys = {r: torch.randn(n, d, generator=g) for r in range(200, 232)}
+        for r in range(200, 232):
+            dec = r == 200 or (second and r == 215)
+            see(w, net, r, keys[r], go if r == 200 else other if dec else still(n), on(n, 0) if dec else None)
+        w.outcome(229, 0, 1.0, counter=True)
+        drain(w)
+        psi = lambda r, p: (pad32(torch.as_tensor(p).long()) - probs(net.act(keys[r], None)).float())[0]
+        a0 = lambda r: w.keys(keys[r])[1][0]
+        first = torch.outer(psi(200, go), a0(200))
+        want = GAMMA ** 29 * first if not second else 0.8 * GAMMA ** 29 * first + GAMMA ** 14 * torch.outer(psi(215, other), a0(215))
+        got = w.Bc[0, :NA].float()
+        assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), (got - want).abs().max()
+        assert float(w.Bc[1].abs().sum()) == 0.0, "the other half of the bodies made no decision and was not paid"
+        out[second] = (got, first)
+        for wrong in (GAMMA ** 28, GAMMA ** 30, 0.8 ** 29 * GAMMA ** 29):
+            if not second:
+                assert not torch.allclose(got, wrong * first, rtol=1e-4, atol=1e-5), "an off-by-one tick or a per-tick fade must not pass"
+    assert not torch.allclose(out[True][0], out[False][0], rtol=1e-3)
+
+
+def event(shuffle=0, pays=(1.0, 1.0), write=1.0, **kw):
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(2)
+    w = learner(net, n, write_shuffle=shuffle, write=write, **kw)
+    if shuffle:
+        w.perm = torch.tensor([2, 3, 0, 1])
+    warm(w, net, g, n)
+    k = torch.randn(1, net.d, generator=g)
+    rnd = lambda: torch.randn(n, net.d, generator=g)
+    go = still(n)
+    go[:, 0], go[:, 1] = 5, 1
+    see(w, net, 200, torch.cat([k, k, rnd()[2:]]), go, on(n, 0, 1))
+    for r in range(201, 300):
+        see(w, net, r, rnd(), still(n), None)
+    for b, v in enumerate(pays):
+        w.outcome(205, b, v, counter=True)
+    for r in range(300, 560):
+        see(w, net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool))
+    return net, w, k
+
+
+def test_a_step_is_written_only_when_both_halves_of_the_bodies_agree_and_the_shuffled_control_writes_none():
+    net, w, k = event()
+    b = net.act(k, None)[0].clone()
+    w.solve()
+    gain = net.act(k, None)[0] - b
+    assert w.stats["agree"] > 0.9 and gain[5] > 1e-4 and gain[NA - 7] > 1e-4, (w.stats, gain[5])
+    assert gain[5] == gain[:25].max()
+    net2, w2, k2 = event(pays=(1.0, -1.0))
+    b2 = net2.act(k2, None)[0].clone()
+    w2.solve()
+    assert w2.stats["agree"] < 0 and torch.equal(net2.act(k2, None)[0], b2), "credit that does not replicate across the halves is not written"
+    net3, w3, k3 = event(shuffle=1)
+    b3 = net3.act(k3, None)[0].clone()
+    w3.solve()
+    assert (net3.act(k3, None)[0] - b3).abs().max() < 0.05 * gain[5], "credit given to other bodies' decisions writes nothing here"
+
+
+def test_steps_add_up_and_each_solve_moves_the_policy_at_most_its_share_of_the_window():
+    net, w, k = event(write=1e6, write_step=0.5)
+    ra = float(np.exp(-100 / 6000.0))
+    xs = torch.cat([b[1][1][b[3]] for b in w.buf])
+    f0 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    w.solve()
+    f1 = torch.cat([net.fast_w, net.fast_w2], 1).clone()
+    rms1 = float((xs @ (f1 - f0).T).pow(2).mean().sqrt())
+    assert abs(rms1 - 0.5 * (1 - ra) * 2 * w.stats["agree"] / (1 + w.stats["agree"])) < 1e-4, rms1
+    w.solve()
+    f2 = torch.cat([net.fast_w, net.fast_w2], 1)
+    s1, s2 = (f1 - f0).flatten(), (f2 - f1).flatten()
+    assert float(torch.dot(s1, s2) / (s1.norm() * s2.norm())) > 0.999 and abs(float(s2.norm() / s1.norm()) - 1.0) < 0.02, "the same credit a solve later moves the layer by the same step again: steps add up"
+    assert w.stats["steps"] == 2
+    net3, w3, k3 = event(write=1e6, write_step=0.5, write_cap=0.004)
+    xs3 = torch.cat([b[1][1][b[3]] for b in w3.buf])
+    w3.solve()
+    w3.solve()
+    assert float((xs3 @ torch.cat([net3.fast_w, net3.fast_w2], 1).T).pow(2).mean().sqrt()) <= 0.004 + 1e-6
+    frozen_net, wf, kf = event(write_step=0.0)
+    b = frozen_net.act(kf, None)[0].clone()
+    wf.solve()
+    assert torch.equal(frozen_net.act(kf, None)[0], b) and frozen_net.fast_v.numel() == frozen_net.d + 1, "step 0 freezes the actor; the critic still learns"
+
+
+def tempo_case(sw):
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(3)
+    w = learner(net, n, write_step=0.5)
+    warm(w, net, g, n)
+    k = torch.randn(1, net.d, generator=g)
+    rnd = lambda: torch.randn(n, net.d, generator=g)
+    see(w, net, 200, torch.cat([k, k, rnd()[2:]]), still(n), None, sw=on(n, 0, 1) if sw else None, free=on(n, 0, 1))
+    for r in range(201, 300):
+        see(w, net, r, rnd(), still(n), None)
+    w.outcome(203, 0, 1.0, counter=True)
+    w.outcome(203, 1, 1.0, counter=True)
+    for r in range(300, 560):
+        see(w, net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool))
+    w.solve()
+    return float(net.tempo(k)[0]), w
+
+
+def test_the_tempo_learns_to_switch_where_switching_was_followed_by_pay_and_to_hold_where_holding_was():
+    up, w = tempo_case(True)
+    down, _ = tempo_case(False)
+    assert up > 1e-5 and down < -1e-5 and max(up, -down) < 3.9, (up, down)
+    assert w.net.fast_h.shape == (w.da,) and w.stats["agree_tempo"] > 0.9
+
+
+def test_surprise_lowers_the_chance_of_a_switch_when_things_go_better_than_expected_and_raises_it_when_worse():
+    s = Surprise(3, 0.99)
+    lit, born = np.ones(3, bool), np.zeros(3, bool)
+    assert not s(np.zeros(3), np.zeros(3), lit, born, warm=1).any()
+    gate = s(np.array([1.0, -1.0, 0.0]), np.zeros(3), lit, born, warm=1)
+    p = switch_chance(0.1, np.zeros(3), gate, 1.0)
+    assert gate[0] > 0 > gate[1] and p[0] < p[2] < p[1] and abs(p[2] - 0.1) < 1e-9
+    assert np.allclose(switch_chance(0.1, np.zeros(3), gate, 0.0), 0.1), "gate strength 0 leaves the innate chance"
+    assert switch_chance(0.1, np.array([1.0]), np.zeros(1), 1.0)[0] > 0.1
+    s = Surprise(2, 0.99)
+    s(np.zeros(2), np.array([1.0, 0.0]), np.ones(2, bool), np.zeros(2, bool), warm=1)
+    gate = s(np.zeros(2), np.zeros(2), np.ones(2, bool), np.zeros(2, bool), warm=1)
+    assert gate[0] > 0 and gate[1] == 0, "the pay logged on a tick counts in the surprise of the step that follows it"
+    gate = s(np.zeros(2), np.zeros(2), np.ones(2, bool), np.array([True, False]), warm=1)
+    assert gate[0] == 0, "a new life starts without the old life's surprise"
+    dark = s(np.ones(2), np.zeros(2), np.zeros(2, bool), np.zeros(2, bool), warm=1)
+    after = s(np.ones(2) * 5, np.zeros(2), np.ones(2, bool), np.zeros(2, bool), warm=1)
+    assert np.allclose(after, dark * 0.8), "a step out of a dark frame is not a surprise"
+
+
+def test_a_saved_held_decision_learner_resumes_with_its_window_and_writes_the_same_step(tmp_path):
+    net, w, k = event()
+    drain_to = len(w.buf)
+    w.save(tmp_path / "writer.pt")
+    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "net.pt")
+    net2, _ = load_net(tmp_path / "net.pt", torch.device("cpu"))
+    w2 = learner(net2, 4, write_from=str(tmp_path / "writer.pt"))
+    assert w2.ready and w2.N == w.N and w2.rows == w.rows and w2.lived == w.lived and w2.nc == w.nc and len(w.buf) == drain_to
+    for name in ("Av", "bv", "Ga", "Fa", "Bc", "T", "ng", "ngs"):
+        assert torch.equal(getattr(w, name), getattr(w2, name)), name
+    w2.buf = collections.deque(list(w.buf))
+    w.solve()
+    w2.solve()
+    assert torch.allclose(net.fast_w, net2.fast_w, atol=1e-6) and torch.allclose(net.fast_w2, net2.fast_w2, atol=1e-6)
+    assert float(net.fast_w2.abs().sum()) > 0
+    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "net3.pt")
+    net3, _ = load_net(tmp_path / "net3.pt", torch.device("cpu"))
+    h = torch.randn(5, net.d)
+    assert torch.allclose(net.worth(h), net3.worth(h), atol=1e-6) and torch.allclose(net.tempo(h), net3.tempo(h), atol=1e-6)
+    x = (h - net.fast_mu) / net.fast_sd
+    assert torch.allclose(net.worth(h), (torch.cat([x, torch.ones(5, 1)], -1).double() @ w.w).float(), atol=1e-5), "the value the gate reads is the critic's"
+
+
+def test_a_held_decision_learner_starts_from_a_lifetime_writer_keeping_its_critic_and_key_statistics(tmp_path):
+    from scripts.one import Writer
+    net = small()
+    n, g = 4, torch.Generator().manual_seed(5)
+    a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.9, write_lam_v=0.95,
+                              write_ridge=1.0, write_cap=1e9, seed=0)
+    old = Writer(net, n, torch.device("cpu"), a)
+    for r in range(600):
+        k = torch.randn(n, net.d, generator=g)
+        old.see(r, k, still(n), net.act(k, None), np.ones(n, bool), None, np.zeros(n, np.int64))
+        if r % 9 == 0:
+            old.outcome(r, 0, 1.0, counter=True)
+    old.solve()
+    old.save(tmp_path / "writer.pt")
+    w = learner(net, n, write_from=str(tmp_path / "writer.pt"), write_prior=50.0)
+    assert w.ready and torch.equal(w.Av, old.Av) and torch.equal(w.bv, old.bv) and w.rows == float(old.rows)
+    assert torch.allclose(w.Ga, old.Ga * 50.0 / old.N) and w.nc == 50.0 and w.Fa.shape == (NA + 1,)
+    assert float(w.Bc.abs().sum()) == 0.0 and w.T.shape == (2, NA + 1, w.da, w.dc), "old credit under dithered decisions does not enter the new window"
