@@ -465,6 +465,16 @@ switch, and G3 sat at -0.110 until windows could (+0.008 one hour later, +0.070 
 only after it agrees with it on the planner's own pools (the WM foot cost ran against dyn's at Spearman -0.82).
 
 ## Credit and learners
+- **Precursor sense in the planner's 3-s search (R495 VN, 11-09, --precursor-plan)** - a ridge sense of how soon an own star
+  follows each trunk state (scripts/precursor.py, star windows of own stars, held-out AUC 1.0, Spearman 0.82) is real: high at
+  the Chomp's walls and with the star in view. Added to the frozen planner as each candidate's imagined 3-s rise (centred, in
+  units of its own spread, matched shuffled control), it moved nothing: pounds 1.08x (CI 0.79-1.48), time within 1,000 units of
+  the post 14.7 vs 14.5 percent. The sense is flat (median 0.011) where bodies spend 85 percent of course time, so a 3-s step
+  sees no slope. Paid per tick it can reach a 33-s critic (O74-learn); as a potential-shaped pay a critic cancels it (R487).
+- **Selection by own stars over per-body genomes (R486, R490, 11-08, --genomes --breed)** - copies follow the rule across
+  processes, but genomes of RMS 0.6 logit move press rates only 1.2-1.5x the clones' spread, and ~15 stars per arm a night is
+  one generation: evolve 8 vs control 3 stars over two cards (P 0.11, both started identical). Selection needs far more
+  heritable variation or far denser fitness than own stars give.
 - **Closed-form actor-critic on own HUD pays learns coins, not stars (R466-R476, 11-07/08, scripts/one.py Writer, merge_write.py)**
   - with -1 per death it learns caution and avoids the Chomp even with an oracle pound pay (R466/R467); with death cost 0 an
   oracle pound pay doubles pounds (R468, quarantined), so the learner works when the outcome is sensed. From own HUD pays alone
