@@ -433,7 +433,7 @@ def merge_into(w, base, parts):
 
 class Surprise:
     def __init__(self, n, gamma):
-        self.v, self.r, self.lit, self.fast, self.var, self.k, self.g = np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n), 0.0, 0, gamma
+        self.v, self.r, self.lit, self.fast, self.size, self.k, self.g = np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n), 0.0, 0, gamma
 
     def __call__(self, v, pay, lit, born, warm=300):
         lit, born = np.asarray(lit, bool), np.asarray(born, bool)
@@ -441,10 +441,10 @@ class Surprise:
         td = np.where(ok, self.r + self.g * v - self.v, 0.0)
         self.fast = np.where(born, 0.0, 0.8 * self.fast + 0.2 * td)
         if ok.any():
-            m = float((td[ok] ** 2).mean())
-            self.var, self.k = (m if self.k == 0 else 0.999 * self.var + 0.001 * m), self.k + 1
+            m = float(np.abs(td[ok]).mean())
+            self.size, self.k = (m if self.k == 0 else 0.999 * self.size + 0.001 * m), self.k + 1
         self.v, self.r, self.lit = np.asarray(v, np.float64).copy(), np.asarray(pay, np.float64).copy(), lit.copy()
-        return np.clip(self.fast / max(self.var ** 0.5, 1e-12), -3.0, 3.0) if self.k >= warm else np.zeros(len(lit))
+        return np.clip(self.fast / max(self.size, 1e-12), -3.0, 3.0) if self.k >= warm else np.zeros(len(lit))
 
 
 def switch_chance(base, tempo, gate, k):
@@ -2881,7 +2881,7 @@ def play(a):
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_sd": round(surprise.var ** 0.5, 6)}
+                                    "td_size": round(surprise.size, 6)}
                     bacc.clear()
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
