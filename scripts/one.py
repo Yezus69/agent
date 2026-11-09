@@ -630,7 +630,7 @@ class Bouts(Writer):
                 U = torch.stack([(x @ G[k].T).flatten() for k in ok.tolist()])
                 Un = U / (U.norm(dim=1, keepdim=True) + 1e-12)
                 pairs = (Un @ Un.T)[torch.triu(torch.ones(len(ok), len(ok), dtype=torch.bool, device=x.device), 1)]
-                now = float(pairs.mean()) - (float(pairs.std()) / len(ok) ** 0.5 if len(ok) > 2 else 0.0)
+                now = float(pairs.mean()) - (float(pairs.std()) / len(pairs) ** 0.5 if len(ok) > 2 else 0.0)
                 rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
                 c = self.cbar[key] = rc * self.cbar.get(key, 0.0) + (1.0 - rc) * now
                 wk = (n[ok] / n[ok].sum()).float()
