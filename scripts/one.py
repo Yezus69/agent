@@ -471,6 +471,8 @@ class Bouts(Writer):
         self.past, self.life_need, self.life_min = collections.deque(old.get("past", []), maxlen=400), 20, 10
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
         self.cbar = dict(old.get("cbar", {}))
+        self.Be, self.ne = (old["Be"].to(dev), int(old["ne"])) if "Be" in old else (torch.zeros(self.nw, self.da, **f64), 0)
+        self.elite_seen, self.elite_todo, self.elite_n = {int(getattr(a, "pool_id", 0)): (self.Be.clone(), self.ne)}, torch.zeros(self.nw, self.da, **f64), 0
         grow = lambda t, dims: torch.nn.functional.pad(t, [v for q in reversed(range(t.dim())) for v in (0, int(q in dims and t.shape[q] == self.da - 1))])
         self.Ga = grow(self.Ga, (0, 1))
         if old.get("bout"):
@@ -558,14 +560,24 @@ class Bouts(Writer):
         self.lived += self.n
         self.stats["rows"], self.stats["decisions"] = self.lived, self.N
 
+    def elite_from(self, pid, Be, ne):
+        seen, n0 = self.elite_seen.get(int(pid), (torch.zeros_like(self.Be), 0))
+        Be = Be.to(self.Be)
+        if int(ne) > n0:
+            self.elite_todo += Be - seen
+            self.elite_n += int(ne) - n0
+        self.elite_seen[int(pid)] = (Be.clone(), int(ne))
+
     def pooled(self, own, stale=120.0):
         pool = getattr(self.a, "pool", "")
+        if not pool or self.a.pool_lead:
+            self.elite_from(getattr(self.a, "pool_id", 0), self.Be, self.ne)
         if not pool:
             return own
         d, me = Path(pool), f"part_{int(self.a.pool_id)}.pt"
         d.mkdir(parents=True, exist_ok=True)
         tmp = d / f".{me}.tmp"
-        torch.save({k: (v.float() if v.dim() > 1 else v).cpu() for k, v in own.items()} | {"time": time.time()}, tmp)
+        torch.save({k: (v.float() if v.dim() > 1 else v).cpu() for k, v in own.items()} | {"time": time.time(), "elite": self.Be.float().cpu(), "ne": self.ne, "id": int(self.a.pool_id)}, tmp)
         tmp.replace(d / me)
         out, n = {k: v.clone() for k, v in own.items()}, 1
         for f in sorted(d.glob("part_*.pt")) if self.a.pool_lead else []:
@@ -577,6 +589,7 @@ class Bouts(Writer):
                 continue
             if time.time() - float(q["time"]) <= stale:
                 out = {k: torch.cat([out[k], q[k].to(out[k].dtype)]) for k in out}
+                self.elite_from(q["id"], q["elite"], q["ne"])
                 n += 1
         self.stats["pool"] = n
         return out
@@ -607,6 +620,10 @@ class Bouts(Writer):
                 self.nl[i % self.K] += float(self.cd[j])
                 self.nls[i % self.K] += float(self.cf[j])
                 self.stats["lives"] += 1
+                if getattr(self.a, "write_elite", 0.0) > 0 and w >= self.a.write_elite:
+                    self.Be += self.S[j].double()
+                    self.ne += 1
+                    self.stats["elite"] = self.ne
             self.past.append(ret)
         self.S[i], self.R[i], self.cd[i], self.cf[i] = 0.0, 0.0, 0.0, 0.0
 
@@ -674,6 +691,14 @@ class Bouts(Writer):
                     s1, self.stats[name], self.stats[{"agree": "step_rms", "agree_long": "long_rms", "agree_life": "life_rms"}[name]] = blend(xs, own[src], own[n], slice(0, NA), name)
                     h1, self.stats[name + "_tempo"], _ = blend(xt, own[src], own[ns], slice(NA, NA + 1), name + "_tempo")
                     F, Fh = F + s1, Fh + h1
+            if self.elite_n:
+                st = ((((self.elite_todo @ Q) / (lam + a.write_elite_ridge)) @ Q.T) * (a.write / den)[:, None]).float()
+                size = a.write_elite_step * min(self.elite_n, 4)
+                rms, hrms = float((xs @ st[:NA].T).pow(2).mean().sqrt()), float((xt @ st[NA:].T).pow(2).mean().sqrt())
+                F, Fh = F + st[:NA] * (size / max(rms, 1e-12)), Fh + st[NA:] * min(size / max(rms, 1e-12), size / max(hrms, 1e-12))
+                self.stats |= {"elite_used": self.stats.get("elite_used", 0) + self.elite_n, "elite_rms": round(size, 4)}
+                self.elite_todo.zero_()
+                self.elite_n = 0
             F, self.stats["logit_rms"] = capped(xs, F)
             Fh, self.stats["tempo_rms"] = capped(xt, Fh)
             self.put(F, Fh)
@@ -692,8 +717,8 @@ class Bouts(Writer):
         self.stats["window"], self.stats["groups"] = int(float(self.ng.sum())), self.K
 
     def save(self, path):
-        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm")}
-                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "cbar": self.cbar, "bout": True, "stats": self.stats}, path)
+        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm", "Be")}
+                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "cbar": self.cbar, "ne": self.ne, "bout": True, "stats": self.stats}, path)
 
 
 TEMPER = (("kappa", "log", 0.5, 8.0), ("still", "logit", 0.02, 0.8), ("cdmg", "log", 0.02, 0.5), ("plan_death_cost", "log", 0.1, 5.0), ("tail", "add", 0, 8),
@@ -3168,6 +3193,9 @@ def play_args(argv):
     ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the groups' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
     ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
     ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the groups agree (0: off)")
+    ap.add_argument("--write-elite", type=float, default=0.0, help="held decisions: a life paid at least this many peer spreads above its peers is also imitated directly - its choices are written by a small fixed step without waiting for other groups to agree, since a rare decisive life cannot replicate at once (0: off)")
+    ap.add_argument("--write-elite-step", type=float, default=0.15, help="RMS logit change per imitated life (at most four lives' worth per solve)")
+    ap.add_argument("--write-elite-ridge", type=float, default=10.0)
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
     ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
     ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")

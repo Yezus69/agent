@@ -15,7 +15,7 @@ def small():
 
 def learner(net, n, **kw):
     a = types.SimpleNamespace(write=1.0, write_progress=1, write_shuffle=0, write_keep=240, write_every=100, write_warm=200, write_feats=64, write_lam=0.8, write_lam_v=0.95,
-                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, write_ridges="1", write_eig=1, bout=0.1, seed=0)
+                              write_ridge=1.0, write_cap=1e9, write_step=1e9, write_window=6000.0, write_window_v=36000.0, write_min=0.5, write_prior=1000.0, write_prior_v=1e9, write_life=0.0, write_long=0.0, write_agree=0.0, pool="", pool_id=0, pool_lead=0, write_groups=2, write_ridges="1", write_eig=1, write_elite=0.0, write_elite_step=0.15, write_elite_ridge=10.0, bout=0.1, seed=0)
     a.__dict__.update(kw)
     return Bouts(net, n, torch.device("cpu"), a)
 
@@ -458,3 +458,48 @@ def test_the_bias_lets_a_press_that_pays_everywhere_rise_everywhere_and_the_ridg
     for rho in (1.0, 30.0):
         assert ("agree", rho) in w.cbar
     assert w.cbar[("agree", w.stats["agree_ridge"])] == max(w.cbar[("agree", 1.0)], w.cbar[("agree", 30.0)])
+
+
+def elite_case(elite, shuffle=0):
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(12)
+    w = learner(net, n, write_life=1.0, write_elite=elite, write_shuffle=shuffle)
+    if shuffle:
+        w.perm = torch.tensor([2, 3, 0, 1])
+    w.life_need, w.life_min = 2, 1
+    warm(w, net, g, n)
+    k_good, k_other = torch.randn(1, net.d, generator=g), torch.randn(1, net.d, generator=g)
+    rnd = lambda: torch.randn(n, net.d, generator=g)
+    go, other = still(n), still(n)
+    go[:, 0], other[:, 0] = 5, 20
+    row, lid = 200, np.zeros(n, np.int64)
+    for k in range(7):
+        best = k == 6
+        keys = rnd()
+        keys[0], keys[2] = (k_good if best else rnd()[0]), k_other
+        pad = still(n)
+        pad[0], pad[2] = (go[0] if best else still(n)[0]), other[2]
+        see(w, net, row, keys, pad, on(n, 0, 1, 2), lid=lid)
+        for r in range(row + 1, row + 60):
+            see(w, net, r, rnd(), still(n), on(n, 0, 1) if r < row + 40 else None, lid=lid)
+        w.outcome(row + 58, 0, 20.0 if best else 0.1 * (k % 2), counter=True)
+        w.outcome(row + 58, 1, 0.1 * ((k + 1) % 2), counter=True)
+        row, lid = row + 60, lid + np.array([1, 1, 0, 0])
+    for r in range(row, row + 300):
+        see(w, net, r, rnd(), still(n), np.ones(n, bool), free=np.ones(n, bool), lid=lid)
+    b = [net.act(k, None)[0].clone() for k in (k_good, k_other)]
+    w.solve()
+    return float((net.act(k_good, None)[0] - b[0])[5]), float((net.act(k_other, None)[0] - b[1])[20]), w
+
+
+def test_a_life_far_above_its_peers_is_imitated_at_once_though_no_other_group_can_agree_and_only_once():
+    off, _, w0 = elite_case(0.0)
+    gain, _, w = elite_case(5.0)
+    assert w0.ne == 0 and w.ne == 1 and w.stats["elite_used"] == 1, (w.ne, w.stats)
+    assert gain > 1e-3 and gain > 10 * abs(off), (gain, off)
+    xs = torch.cat([b[1][1][b[3]] for b in w.buf])
+    f1 = layer(w.net).clone()
+    w.solve()
+    assert w.stats["elite_used"] == 1 and float((xs @ (layer(w.net) - f1).T).pow(2).mean().sqrt()) < 0.01, "a life is imitated once"
+    own, far, ws = elite_case(5.0, shuffle=1)
+    assert ws.ne == 1 and far > 1e-3 and far > 5 * abs(own), "the shuffled twin imitates another body's choices with the same life's fitness"
