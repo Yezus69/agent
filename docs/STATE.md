@@ -65,7 +65,6 @@
 - Lock-step can use all three GPUs; two cards of 3 x 32 bodies side by side run at ~92 ms per tick (limit 150).
 
 ## Weights
-
 - Start network: runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt (trained with Terra on 11-05; allowed by H7).
 - Coin learner, merged three learners (13.25 M rows): runs/lab/O56-three/20261108-013218/merged (R474, R476).
 
