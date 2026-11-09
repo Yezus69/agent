@@ -17,13 +17,19 @@ def windows(paths, half):
 
 
 def totals(paths):
-    t = {"course_bh": 0.0, "pounds": 0, "releases": 0, "two_pounds": 0}
+    t = {"course_bh": 0.0, "pounds": 0, "releases": 0, "two_pounds": 0, "bh_within_300": 0.0, "bh_within_1000": 0.0, "release_to_star_s": []}
     for p in paths:
         d = json.loads(Path(p).read_text())
         t["course_bh"] += d["course_body_h"]
         t["pounds"] += d["pound_landings_on_post"]
         t["releases"] += d["pounds"].get("lives_with_3", 0)
         t["two_pounds"] += d["pounds"].get("lives_with_2", 0)
+        pct = d["course_time_pct_by_distance_to_post"]
+        t["bh_within_300"] += d["course_body_h"] * sum(pct[k] for k in ("0-60", "60-150", "150-300")) / 100.0
+        t["bh_within_1000"] += d["course_body_h"] * sum(pct[k] for k in ("0-60", "60-150", "150-300", "300-600", "600-1000")) / 100.0
+        t["release_to_star_s"] += [round(r["seconds_after"], 1) for r in d.get("after_release", []) if r.get("ended_by") == "star"]
+    t["share_within_300"] = round(t["bh_within_300"] / max(t["course_bh"], 1e-9), 4)
+    t["share_within_1000"] = round(t["bh_within_1000"] / max(t["course_bh"], 1e-9), 4)
     return t
 
 
