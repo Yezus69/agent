@@ -89,8 +89,15 @@ def mine(D, settle=5, lo=1, hi=20):
 
 
 def load(run, dev):
-    D = far.read(run, keys=("pad", "lid", "lit"), tok=True)
-    D["tok"] = torch.as_tensor(D["tok"], device=dev)
+    D = far.read(run, keys=("pad", "lid", "lit"))
+    toks, ticks = [], []
+    for f in far.chunks(run):
+        with np.load(f) as z:
+            toks.append(torch.as_tensor(z["tok"], device=dev))
+            ticks.append(int(f.stem[1:]) + int(z["stride"]) * np.arange(len(toks[-1])))
+    D["tok"] = torch.cat(toks)
+    D["at"] = np.full(len(D["lid"]), -1, np.int64)
+    D["at"][np.concatenate(ticks) - D["t0"]] = np.arange(len(D["tok"]))
     return D
 
 
