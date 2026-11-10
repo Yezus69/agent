@@ -63,5 +63,9 @@
   scripts/lab.py decide --override "..." --who owner --quote "..." (a plain command, no semicolons in the text). D065
   runs out on 11-11 at 12:30. Cards (lab/cards/W4-main.md is a template) carry the charter hash printed by
   scripts/lab.py status; under an override a run may last 240 h.
-- The hook also blocks shell text that contains training calls: write such files and cards with the Write tool.
+- The hook also blocks shell text that contains training calls: write such files and cards with the Write tool. It lets
+  .claude/settings.json, AGENTS.md and the ledgers change only after an owner decision is logged with his quote.
+- Since 11-10 14:45 (D066) nothing is injected into a new session here: CLAUDE.md is empty, the session-start and
+  per-message hooks are gone, the old memory is set aside. Work in this checkout on branch core; other branches and the
+  old worktrees still carry the old charter.
 - Stop a run by touching STOP in each actor directory and the pool directory. Never pkill -f; never git stash.

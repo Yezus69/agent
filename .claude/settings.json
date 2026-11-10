@@ -1,27 +1,12 @@
 {
+  "claudeMdExcludes": [
+    "/home/yezus/agent/AGENTS.md",
+    "/home/yezus/agent/runs/**/CLAUDE.md",
+    "/home/yezus/agent/runs/**/AGENTS.md",
+    "/home/yezus/agent/.claude/worktrees/**/CLAUDE.md",
+    "/home/yezus/agent/.claude/worktrees/**/AGENTS.md"
+  ],
   "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/lab.py\"; [ -f \"$f\" ] || { echo \"LAB: no scripts/lab.py here; the charter and the lab record live in /home/yezus/agent on branch core\"; exit 0; }; exec ~/venvs/gpu/bin/python \"$f\" status",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/lab.py\"; [ -f \"$f\" ] || exit 0; ~/venvs/gpu/bin/python \"$f\" remind; exit 0",
-            "timeout": 15
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Bash|Monitor|mcp__terminal__run_in_terminal|Edit|Write|NotebookEdit|MultiEdit|SendMessage|mcp__ccd_session_mgmt__send_message|mcp__ccd_session__start_session|mcp__ccd_session__hand_off_to_session|CronCreate|ScheduleWakeup|RemoteTrigger|mcp__scheduled-tasks__create_scheduled_task|mcp__scheduled-tasks__update_scheduled_task|mcp__computer-use__app_type|mcp__computer-use__app_batch|mcp__computer-use__computer_batch|mcp__claude-in-chrome__computer|mcp__claude-in-chrome__form_input|mcp__claude-in-chrome__browser_batch",
