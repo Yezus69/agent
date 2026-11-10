@@ -1272,6 +1272,43 @@ class StarSense:
         return (12 + i + 5 * j).astype(np.uint8)
 
 
+class Dump:
+    def __init__(self, run, stride=3, every=1000):
+        self.dir, self.stride, self.every, self.rows, self.toks, self.pays, self.t0, self.threads = Path(run) / "dump", stride, every, [], [], [], 0, []
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def pay(self, row, i, v, kind):
+        self.pays.append((int(row), int(i), float(v), int(kind)))
+
+    def add(self, t, tok, h, pad, lid, lit, first, sc, phi, phis, fresh):
+        if not self.rows:
+            self.t0 = t
+        if (t - self.t0) % self.stride == 0:
+            self.toks.append(tok.copy())
+        self.rows.append((h.astype(np.float16), pad.astype(np.uint8), np.asarray(lid, np.int32).copy(), np.asarray(lit, bool).copy(), np.asarray(first, bool).copy(), sc.astype(np.float16),
+                          np.asarray(phi, np.float32).copy(), np.asarray(phis, np.float32).copy(), np.asarray(fresh, bool).copy()))
+        if len(self.rows) >= self.every:
+            self.flush()
+
+    def flush(self):
+        if not self.rows:
+            return
+        rows, toks, pays, t0 = self.rows, self.toks, self.pays, self.t0
+        self.rows, self.toks, self.pays = [], [], []
+        th = threading.Thread(target=self._write, args=(rows, toks, pays, t0), daemon=True)
+        th.start()
+        self.threads = [x for x in self.threads if x.is_alive()] + [th]
+
+    def _write(self, rows, toks, pays, t0):
+        cols = ("h", "pad", "lid", "lit", "first", "sc", "phi", "phis", "fresh")
+        np.savez(self.dir / f"d{t0:08d}.npz", tok=np.stack(toks), stride=self.stride, pay=np.asarray(pays, np.float64).reshape(-1, 4), **{c: np.stack([r[j] for r in rows]) for j, c in enumerate(cols)})
+
+    def close(self):
+        self.flush()
+        for th in self.threads:
+            th.join()
+
+
 class Lives:
     def __init__(self, run, n, lid0=0):
         self.path, self.n = Path(run) / "lives.jsonl", n
@@ -2363,6 +2400,14 @@ def play(a):
             writer.outcome(row, i, v, death, counter)
             return paid_(row, i, v, death=death, counter=counter)
         ring.reward = written
+    dump = Dump(run, a.dump) if a.dump > 0 else None
+    if dump is not None:
+        paid_d = ring.reward
+
+        def dumped(row, i, v, death=False, counter=False):
+            dump.pay(row, i, v, 2 if death else 1 if counter else 0)
+            return paid_d(row, i, v, death=death, counter=counter)
+        ring.reward = dumped
     reserve = Ring(a.reserve, 1) if learn and a.reserve else None
     vault = Ring(a.vault, 1) if learn and a.vault else None
     src = Path(a.resume_from) if a.resume_from else None
@@ -2940,6 +2985,8 @@ def play(a):
                     held[go], kind[go] = False, 6
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
+            if dump is not None:
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh)
             if (stuck | astray).any():
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
@@ -3082,7 +3129,7 @@ def play(a):
     finally:
         if procs:
             (run / "STOP_LEARN").touch()
-        for fn in (telem.flush, (archive.close if archive is not None else None), (thinker.close if thinker is not None else None)):
+        for fn in (telem.flush, (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None)):
             if fn is not None:
                 try:
                     fn()
@@ -3143,6 +3190,7 @@ def play_args(argv):
     ap.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
     ap.add_argument("--archive", type=int, default=0)
     ap.add_argument("--archive-size", type=int, default=96, help="width of the archived frames (0: the full frame, for perception probes)")
+    ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)

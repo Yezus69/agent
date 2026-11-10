@@ -529,3 +529,25 @@ def test_a_life_is_not_imitated_for_a_few_coins_while_its_peers_have_earned_almo
     w2.cd[0], w2.R[0] = 5.0, 50.0
     w2.life(0)
     assert w2.ne == 0, "with fewer than 50 peer lives nothing is called far above them"
+
+
+def test_dump_keeps_every_tick_and_every_pay(tmp_path):
+    from scripts.one import Dump
+    d = Dump(tmp_path, stride=3, every=7)
+    rng = np.random.default_rng(0)
+    n, hs, toks = 4, [], []
+    for t in range(100, 114):
+        h, tok = rng.standard_normal((n, 16)).astype(np.float32), rng.integers(-128, 127, (n, 2, 3, 5)).astype(np.int8)
+        if t == 103:
+            d.pay(t, 2, 0.1, 1)
+        hs.append(h)
+        toks.append(tok)
+        d.add(t, tok, h, still(n), np.full(n, t // 105), np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.full(n, t, np.float32), np.zeros(n, np.float32), np.arange(n) == t % n)
+    d.close()
+    files = sorted((tmp_path / "dump").glob("d*.npz"))
+    assert [f.name for f in files] == ["d00000100.npz", "d00000107.npz"]
+    z0, z1 = (np.load(f) for f in files)
+    assert z0["h"].shape == (7, n, 16) and z0["tok"].shape == (3, n, 2, 3, 5) and int(z0["stride"]) == 3
+    assert np.allclose(z0["h"], np.stack(hs[:7]).astype(np.float16)) and np.array_equal(z0["tok"], np.stack(toks[0:7:3])) and np.array_equal(z1["tok"], np.stack(toks[7:14:3]))
+    assert z0["pay"].tolist() == [[103.0, 2.0, 0.1, 1.0]] and z1["pay"].shape == (0, 4)
+    assert z0["phi"][:, 0].tolist() == list(range(100, 107)) and z1["lid"][0, 0] == 1 and z0["fresh"][1].tolist() == [False, True, False, False]
