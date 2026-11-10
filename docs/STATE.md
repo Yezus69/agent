@@ -1,4 +1,4 @@
-# State (2026-11-10, 14:00): the owner handed the codebase over (D065). The learner is rebuilt as ONE world-model agent trained end to end. From nothing it learned to enter the castle in half an hour by curiosity alone (R556); its world model learns SM64 from recorded play (R554). RUNNING: W4-main (from recorded play, cuda:2) and W6-scratch (from nothing, cuda:0), six actors on cuda:1, both until stopped
+# State (2026-11-10, 14:15): NOTHING RUNNING. The owner rejected the Dreamer-style rebuild as a known recipe at its known price (14:05); on his measure he is right - 1.1 M played ticks before the first body went through the castle door (R558), and imagination made the copied policy worse within 20 minutes (R557). Both arms stopped by me. Next is thinking, not a launch: where sample efficiency comes from and what of it can be built under H1-H7
 
 ## The owner's direction (his words, 11-10)
 
@@ -8,6 +8,9 @@
 - 12:30, D065: "This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
   ignore all of the questions and lab stuff. we want a real solution, a true general game playing agent. that could learn
   any hard games. test bed is sm64 for now".
+- 14:05, after my report: "why are you trying to solve a problem same ways others have tried and failed? there exist no
+  solution to this problem and you need to solve it. our agent needs to be extremely sample efficient ... we did get a star
+  once before with LLM but that shit was expensive ... dont waste your and my time".
 - Kept: his hard constraints H1-H7 (AGENTS.md). Set aside: the protected question, cards as a gate, verdict classes. Kept as
   habits: a frozen copy beside every learner, play looked at before a number is believed, nothing deleted, a pay or a
   sense scored offline before a run. The launcher is still how a script that trains or plays must start:
@@ -54,24 +57,22 @@
 - The tests caught one real fault before any run (the value read-out drifted off zero in float32). A resumed learner ran
   a 4090 out of memory (checkpoint copy left on the GPU); fixed.
 
-## Running, and exactly what to do next
+## Stopped, and exactly what to do next
 
-- **W4-main** (runs/lab/W4-main/20261110-134729; state in runs/agent/main/pool, saves in runs/agent/main/saves): from
-  W1's weights, a quarter of updates on the recording at first (falling to none by update 200,000), critics 2,000 updates
-  before imagination moves the actor; learner cuda:2 (7 updates per s, 64 of 72 GB), three actors of 24 on cuda:1.
-- **W6-scratch** (runs/lab/W6-scratch/20261110-135125; state in runs/agent/scratch/pool): W3-scratch continued on the
-  same code; learner cuda:0 (5 updates per s, 22 of 24 GB - watch it), three actors on cuda:1 (130 ms per tick with six).
-- Both run until stopped: touch STOP in each actor directory and in the pool; a relaunch of the card resumes the network.
-- Read every hour or two: scripts/watch.py <run> [n] --moved (levels, course share, net travel, path height held,
-  deaths, coins, stars; telemetry is for reads only), one sheet of frames
-  (runs/lab/W3-scratch/20261110-125759/read/new_sheet.py), then a frozen read of the pool's world.pt (card W5-start is the
-  template) against the arm's start. Judge by play, not losses.
-- Not built yet, in my order: frozen reads on the real-time fleet (H5); a teacher in training (H7 allows it: the thinker's
-  preferences over the agent's own clips distilled into a reward head, calls falling) if curiosity stalls short of a star;
-  goals the agent commits to; saving the learner's memory across restarts; moving the senses out of scripts/one.py and
-  deleting the old learner.
+- **R557, W4-main (from the recorded-play fit): the learner made the copied policy worse.** Within 20 minutes of
+  imagination moving the actor the bodies stood still 0.6-0.7 of the time (0.13-0.17 before), A and Z held; course time
+  stayed at the weak copy's level. Likely cause, not yet tested: a strictly positive curiosity bonus that standing and
+  pressing also earn, and a critic still climbing (v_int 32 to 451) while it steered the actor.
+- **R558, W6-scratch: the sample cost is the finding.** 1.1 M played ticks (32 body-hours) to the first castle entry, 2.75 M
+  before a fifth of the time was inside; restarted from power-on the skill was slow again. A person: under a minute.
+- Networks kept: runs/agent/main/pool, runs/agent/scratch/pool (world.pt). The code stays in the tree; the world model
+  itself is sound (R554) and may be a part of what comes next. Do not relaunch these arms as they are.
+- **Next, before any code or run:** an answer with numbers to where a player's sample efficiency comes from (priors,
+  remembering a single experience, goals understood from what the game shows, practice aimed at what just failed) and
+  which of it can be built under H1-H7 - including why the LLM-taught stars of 11-05 (R402-R405) worked and what made
+  them expensive. State for any proposal the played ticks a named skill should cost, against a person and against R558.
+- To stop a run cleanly: touch STOP in each actor directory and in the pool directory.
 
 ## Honest odds
 
-- A star from the new agent this week: perhaps one in five. That its curve of play rises against its own start: likely.
-  1 of 120 stars so far, never learned.
+- With what exists today: no route to beating the game. 1 of 120 stars so far, never learned.
