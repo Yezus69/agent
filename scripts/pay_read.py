@@ -94,10 +94,11 @@ def read(run, fs, dev, seed=0):
 
 
 def main():
-    from spot_fit import Spot
+    from spot_fit import Spot, Still
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--spot", default="")
+    ap.add_argument("--conv", type=int, default=0)
     ap.add_argument("--where", default="/home/yezus/agent/runs/core/senses/token_stats.pt")
     ap.add_argument("--device", default="cuda:2")
     a = ap.parse_args()
@@ -105,9 +106,13 @@ def main():
     tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
     fs = {"where": lambda x: where(x, *tstat)}
     if a.spot:
-        net = Spot().to(dev).eval()
-        net.load_state_dict(torch.load(a.spot, map_location="cpu", weights_only=False)["net"])
-        fs["spot"] = net
+        st = torch.load(a.spot, map_location="cpu", weights_only=False)
+        if "still" in st:
+            fs["still"] = Still(*tstat).to(dev).eval()
+            fs["still"].load_state_dict(st["still"])
+        if a.conv:
+            fs["spot"] = Spot().to(dev).eval()
+            fs["spot"].load_state_dict(st["net"])
     for r in a.runs:
         print(json.dumps(read(r, fs, dev)), flush=True)
 
