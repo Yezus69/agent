@@ -16,7 +16,7 @@ p_success: 0.6
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/far_fit.py --train $R/b09a $R/b33a --test $R/b09b --steps 300 --pay oracle --extra peak --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/far_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b $R/b67b --steps 4000 --pay oracle --extra peak --device cuda:1 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex.
 
@@ -24,5 +24,6 @@ Oracle, quarantined (H1, D004): the pay here is true height on the mountain from
 a critic on the agent's own trunk state see the climb minutes ahead when the outcome is told truly - and its weights are
 never a parent, input, baseline or pay of anything else. Nothing here passes a rung.
 
-This first launch is a plumbing pass on the first minutes of the recording (two train arms, one test arm, 300 steps); the
-full fit follows when O103-dump has ended.
+Launches: a plumbing pass on the first minutes of the recording (two train arms, 300 steps); an interim fit at about 22
+minutes of recording; the full fit on the whole hour when O103-dump has ended. Train arms b09a b09b b09c b33a b67a, held-out
+arms b09d b09e b33b b67b.
