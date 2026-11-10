@@ -1,78 +1,67 @@
-# State (2026-11-10, 14:15): NOTHING RUNNING. The owner rejected the Dreamer-style rebuild as a known recipe at its known price (14:05); on his measure he is right - 1.1 M played ticks before the first body went through the castle door (R558), and imagination made the copied policy worse within 20 minutes (R557). Both arms stopped by me. Next is thinking, not a launch: where sample efficiency comes from and what of it can be built under H1-H7
+# State (2026-11-10, 14:30): NOTHING RUNNING. The owner is starting a fresh session to invent a new solution. Every approach tried here has failed on his measure, sample efficiency; no direction is carried over. Read this, then H1-H7 in AGENTS.md
 
-## The owner's direction (his words, 11-10)
+## What the owner wants (his words, 11-10)
 
-- 12:20: "are you sure the compute you are spending is worth spending" - and the bar: true learning, the next star cheaper
-  than the last, an understanding of the world (gravity, physics), persistence toward a goal, nothing brittle, every part
-  a learning signal, action choices that improve as it plays. He then stopped the two running pay-sense runs (D064).
-- 12:30, D065: "This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
-  ignore all of the questions and lab stuff. we want a real solution, a true general game playing agent. that could learn
-  any hard games. test bed is sm64 for now".
-- 14:05, after my report: "why are you trying to solve a problem same ways others have tried and failed? there exist no
-  solution to this problem and you need to solve it. our agent needs to be extremely sample efficient ... we did get a star
-  once before with LLM but that shit was expensive ... dont waste your and my time".
-- Kept: his hard constraints H1-H7 (AGENTS.md). Set aside: the protected question, cards as a gate, verdict classes. Kept as
-  habits: a frozen copy beside every learner, play looked at before a number is believed, nothing deleted, a pay or a
-  sense scored offline before a run. The launcher is still how a script that trains or plays must start:
-  scripts/lab.py launch <card> --override D065 (cards now carry charter c4e53746f436; a run may last up to 240 h).
+- The goal: an agent that beats SM64 and, "same code with minimal changes", learns and beats "any other harder games like
+  Bloodborne ... with our HARD constraints. This is why its an open research problem and any traditional will failed very
+  badly. Think about 3d world with extremely sparse reward env and structure ... A new solution is needed".
+- "This codebase is yours: what it's for and how it's built are your call ... ignore all of the questions and lab stuff."
+- True learning: "if it figures out how to get one star, it shouldn't take the same amount of compute and time to get
+  another star"; "an understanding of the world it is in like gravity and physics"; "persistent and keep trying to achieve
+  some goal"; "We can not make the system brittle or fragile in any way. Each part must contribute something in terms of
+  learning signals and optimization pressure."
+- "our agent needs to be extremely sample efficient"; "why are you trying to solve a problem same ways others have tried
+  and failed? there exist no solution to this problem and you need to solve it"; "we did get a star once before with LLM
+  but that shit was expensive"; "dont waste your and my time".
+- He does not want a reply that answers and stops ("you stoped and didnt work"): keep working on the core problem.
 
-## Why the rebuild
+## What is fixed
 
-- Until noon the learner was one linear layer on a frozen network inside 3,500 lines of pay rules (scripts/one.py). It
-  maximised any pay within an hour and every pay was cheapest off the path (R538-R553; memory project-told-vs-seen). It
-  could not learn the world, carry a skill to the next star or keep a goal.
-- The record (runs/review_2026-10-25/CATALOGUE.md A02, A05, A44, A48): world-model agents were tried four times and never
-  trained past 17,289 updates; the published method needs millions. This box now plays 1,000-2,600 ticks a second.
+- H1-H7 in AGENTS.md: pixels in and pad out (telemetry for reads only), no human gameplay data or models trained on it,
+  own experience only, no savestates or placement, real time at 10 Hz, same code for every game, no LLM in the trained
+  agent (one may teach during training; its calls must fall). The rest of AGENTS.md is history.
 
-## The agent (couch/agent/world.py, scripts/learn.py, scripts/act.py, scripts/watch.py; couch/tests/test_world.py, 8 tests)
+## What failed, with the number that matters (details: docs/FAILED.md, lab/results.jsonl, runs/review_2026-10-25)
 
-- Eyes: frozen DINOv3 tokens (15 x 20 x 64 per frame) and six numbers read off the screen (health, lives, coins, stars).
-- World model (98 M parameters, size M): a recurrent latent state (2,048 deterministic + 32 x 32 categorical) that predicts
-  the next frame's tokens, reward and whether the life goes on, from the pad. A tick whose frame is missing is filled from
-  the prediction, so recorded play with a frame every third tick and late frames in real time both work.
-- Actor and two critics learn in imagination: 15-tick rollouts inside the world model from every remembered moment (the
-  practice the constraints allow in place of restores), lambda returns, gamma 0.997.
-- Reward, only what the agent senses: a new star 1.0, a coin 0.02; a death ends the value horizon. Curiosity: the
-  disagreement of eight predictors of the next frame's embedding, its own critic, weight 0.3. No hand-made pay, no place
-  sense, no telemetry in the loop.
-- Memory (learner GPU): newest play, a fair sample of all play ever, and every segment that led to a star.
-- Actors (act.py) play with the published policy, stamp deaths, coins and stars on the tick they happened (60 s held back)
-  and write 250-tick chunks; the learner (learn.py --online 1) takes them in, updates, republishes every 30 s.
-- With --tapes the world model also learns from recorded own play and the actor copies its pads (own replay, H3): the new
-  actor then starts as the old policy and is improved from there.
+- **Model-free RL (Sept-Oct):** learns exactly what is paid, fast, and forgets the rest; curiosity (RND) farmed the camera.
+- **Hand-made pays on a frozen network (to 11-10 noon, scripts/one.py):** every pay was maximised at its cheapest point
+  within an hour - new views through the camera (R543, R549), true height up a dead-end slope (R548). Never the path.
+- **World-model agent with curiosity, the published recipe (11-10 afternoon, couch/agent/world.py):** from nothing, 1.1 M
+  played ticks (32 body-hours) before the first body walked through the castle door (R558); a person needs under a minute.
+  Started from a copy of the old policy, its learner made that policy worse in 20 minutes (R557). Its world model does
+  predict this world from own play and the pads matter (R554) - the one sound piece.
+- **An LLM teaching (to 11-05):** the only stars ever taken (four overnight, R402-R405), at a token cost he rejects; and
+  the trained agent may not use an LLM (H7).
+- Standing: 1 of 120 stars, never learned by the agent's own weights. With what exists there is no route to beating the game.
 
-## Evidence so far (11-10; R554-R556)
+## Facts about the test bed worth having (for reads only, never for the agent)
 
-- **The world model learns this world (R554, W1-world).** Fit on four recorded arms, read on a fifth: after eight frames
-  and then only the pads, the frame predicted 3 / 6 / 15 / 30 ticks ahead is off by 0.31 / 0.38 / 0.52 / 0.67 per token
-  dimension against 0.43 / 0.61 / 0.86 / 1.05 for 'nothing changes' and 0.44 / 0.57 / 0.80 / 0.97 with another body's
-  pads. Recorded pads 1.05 nats a tick (chance 8.07). 30,000 updates in 63 minutes.
-- **From nothing, curiosity alone (R556, W3-scratch; training-time play, looked at on a sheet).** Random pad, no recorded
-  play: no body of 72 left the castle grounds in the first 20 game-minutes; by minutes 30-56 they spent 17-29 percent of
-  their time inside the castle, 29 of 72 had been in, and the courtyard appeared from minute 40. Net travel per 30 s
-  median 930 to 1,020-1,180.
-- **The copied actor is a partial copy (R555, W5-start).** Frozen from power-on at 10,000 updates: castle, course and
-  courtyard reached, at about a quarter of the old policy's course rate (0.05-0.09 against 0.27-0.30) and twice its
-  deaths. At 30,000 updates its pad habits match the old policy's (the main arm's start; not yet read frozen).
-- The tests caught one real fault before any run (the value read-out drifted off zero in float32). A resumed learner ran
-  a 4090 out of memory (checkpoint copy left on the GPU); fixed.
+- From power-on: castle grounds (level 16) -> castle (6) -> painting -> Bob-omb Battlefield (9). The first star needs a
+  2-3 minute climb round a mountain (a warp alcove at height 2,683 jumps to 3,835 near the top) and then a boss.
+- The best any policy here has stood on that path is 2,741; a visit above 1,300 happens about once per 6 course body-hours.
+- Read reach with scripts/climb_read.py path_held_5s and a map of where bodies stood; look at a sheet of frames before
+  believing any number (two results were wrong for five hours on 11-10 for want of one look).
 
-## Stopped, and exactly what to do next
+## What is in the tree
 
-- **R557, W4-main (from the recorded-play fit): the learner made the copied policy worse.** Within 20 minutes of
-  imagination moving the actor the bodies stood still 0.6-0.7 of the time (0.13-0.17 before), A and Z held; course time
-  stayed at the weak copy's level. Likely cause, not yet tested: a strictly positive curiosity bonus that standing and
-  pressing also earn, and a critic still climbing (v_int 32 to 451) while it steered the actor.
-- **R558, W6-scratch: the sample cost is the finding.** 1.1 M played ticks (32 body-hours) to the first castle entry, 2.75 M
-  before a fifth of the time was inside; restarted from power-on the skill was slow again. A person: under a minute.
-- Networks kept: runs/agent/main/pool, runs/agent/scratch/pool (world.pt). The code stays in the tree; the world model
-  itself is sound (R554) and may be a part of what comes next. Do not relaunch these arms as they are.
-- **Next, before any code or run:** an answer with numbers to where a player's sample efficiency comes from (priors,
-  remembering a single experience, goals understood from what the game shows, practice aimed at what just failed) and
-  which of it can be built under H1-H7 - including why the LLM-taught stars of 11-05 (R402-R405) worked and what made
-  them expensive. State for any proposal the played ticks a named skill should cost, against a person and against R558.
-- To stop a run cleanly: touch STOP in each actor directory and in the pool directory.
+- Game: couch/adapter (lock-step and real-time SM64 fleets, ViZDoom), frames in, pad out; 24 bodies per process.
+- Eyes and senses: frozen DINOv3 tokens (15 x 20 x 64), screen-read health, lives, coins, stars, deaths
+  (scripts/one.py Senses, Scalars; couch/agent/hud.py, climb.py). scripts/one.py is the old 3,500-line learner; only its
+  senses are still used.
+- The world-model agent: couch/agent/world.py, scripts/learn.py (offline on recorded play, or online), scripts/act.py
+  (actor; stamps deaths, coins, stars on their tick), scripts/watch.py (reads), couch/tests/test_world.py.
+- Data: runs/lab/O103-dump/20261110-043217 (99 GB: an hour of the old policy's play, 9 arms, tokens every third tick,
+  pads, screen numbers, true positions); networks in runs/agent/main/pool and runs/agent/scratch/pool. runs/ is 2.2 TB,
+  976 GB free; never delete from it.
 
-## Honest odds
+## How to run things
 
-- With what exists today: no route to beating the game. 1 of 120 stars so far, never learned.
+- Box: two RTX 4090 (cuda:0, cuda:1), an RTX PRO 5000 72 GB (cuda:2), 128 GB RAM, no swap. The DINO encoder caps play at
+  about 1,300 frames a second per 4090.
+- A hook lets a script that trains or plays start only through scripts/lab.py launch <card> --override D###, where D###
+  is an owner override with his quote from the last 24 h: log his opening message of the new session with
+  scripts/lab.py decide --override "..." --who owner --quote "..." (a plain command, no semicolons in the text). D065
+  runs out on 11-11 at 12:30. Cards (lab/cards/W4-main.md is a template) carry the charter hash printed by
+  scripts/lab.py status; under an override a run may last 240 h.
+- The hook also blocks shell text that contains training calls: write such files and cards with the Write tool.
+- Stop a run by touching STOP in each actor directory and the pool directory. Never pkill -f; never git stash.
