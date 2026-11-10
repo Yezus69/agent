@@ -257,7 +257,7 @@ class World(nn.Module):
             adv, tgt = 0.0, {}
             for name, r, crit, k in (("ext", r_ext, self.v_ext, 1.0), ("int", r_int, self.v_int, w_int)):
                 v = crit.value(F_)
-                R = lam_returns(r, c, v, lam)
+                R = lam_returns(r, c if name == "ext" else torch.full_like(c, gamma), v, lam)
                 adv = adv + k * (R - v[:-1]) / crit.scale(R)
                 tgt[name] = R
         x = F_[:-1]

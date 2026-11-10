@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from couch.agent.one import NA, STICK, Health
 from couch.agent.world import NSC, World
 from learn import COIN, STAR
-from one import BUTTONS, CORE, NB, NOPAD, Archive, Scalars, Senses, Telem, ignored, jsonl, pads, unstick
+from one import BUTTONS, CORE, NB, NOPAD, Archive, Scalars, Senses, Telem, jsonl, pads, unstick
 
 POLICY = ("enc.", "inp.", "gru.", "gn.", "prior.", "post.", "actor.")
 
@@ -147,8 +147,7 @@ def main():
             rows.add(t, tok.cpu().numpy(), sc, pad, first | fresh)
             fresh[:] = False
             for e in events:
-                if ignored(e, start, t) or e["kind"] != "death":
-                    acc["ignored"] += e["kind"] == "death"
+                if e["kind"] != "death" or e.get("a", t) < start[e["body"]]:
                     continue
                 rows.stamp(e["a"] - 1, e["body"], end=True)
                 rows.stamp(e["a"], e["body"], first=True)
