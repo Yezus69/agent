@@ -42,9 +42,10 @@ command: |
 11-10, owner override D063. No LLM, judge or teacher, no planner, no telemetry in the loop. 0 Codex. Runs beside
 O109-told2 (the quarantined true-height pool, continued); nothing of it is read, loaded or used here.
 
-Why this pay. O106-told answered the fork: told the true height as pay, the same learner moved onto the mountain within the
-hour (course time on it 3 to 79 percent, the stick still on 5 percent of course decisions from 26, one body on the summit
-plateau) - the learner can climb, the pay sense is what blocks. O107-seen beside it, paid for records of rarity sustained
+Why this pay. O106-told answered the fork for the lower mountain: told the true height as pay, the same learner moved onto
+the mountain within the hour (course time on it 3 to 68 percent, the stick still on 5 percent of course decisions from 26,
+lives standing above 1,200 in 64 percent of course lives against 2 percent frozen; not yet above 1,600, and part of its
+pay was a jump's apex) - the learner can climb what it is truly paid for, the pay sense is what blocks. O107-seen beside it, paid for records of rarity sustained
 over 20 s, learned to stand and press C-up (stick still 0.26 to 0.32 of course decisions, C-up 0.17 to 0.21) and left the
 mountain: a sustained reading can only be raised by staying put.
 
