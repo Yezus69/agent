@@ -471,7 +471,7 @@ class Bouts(Writer):
         self.past, self.life_need, self.life_min, self.elite_need = collections.deque(old.get("past", []), maxlen=400), 20, 10, 50
         self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
         self.cbar, self.tq = dict(old.get("cbar", {})), []
-        self.Be, self.ne = (old["Be"].to(dev), int(old["ne"])) if "Be" in old else (torch.zeros(self.nw, self.da, **f64), 0)
+        self.Be, self.ne = torch.zeros(self.nw, self.da, **f64), 0
         self.elite_seen, self.elite_todo, self.elite_n = {int(getattr(a, "pool_id", 0)): (self.Be.clone(), self.ne)}, torch.zeros(self.nw, self.da, **f64), 0
         grow = lambda t, dims: torch.nn.functional.pad(t, [v for q in reversed(range(t.dim())) for v in (0, int(q in dims and t.shape[q] == self.da - 1))])
         self.Ga = grow(self.Ga, (0, 1))
