@@ -2827,7 +2827,7 @@ def play(a):
                 ring.reward(row, i, v)
                 pay_now[i] += v if a.write_progress else 0.0
             if a.pay_own > 0:
-                gain = a.pay_own * own_rec(up_true if a.oracle_up else phis, lit_now, born)
+                gain = a.pay_own * own_rec(up_true if a.oracle_up else phis, lit_now if a.oracle_up or a.pay_quantile < 0 else lit_now & full, born)
                 for i in np.flatnonzero(gain > 0):
                     lives.paid[i] += gain[i]
                     acc["own_up"] += gain[i]

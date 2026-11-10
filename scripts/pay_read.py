@@ -29,7 +29,7 @@ def low_tenth(x, lit, lid, w, q=0.1):
             buf = buf[-w:]
             v = np.asarray(buf)
             ok = np.isfinite(v)
-            out[t, b] = np.quantile(v[ok], q) if ok.sum() >= w // 4 else 0.0
+            out[t, b] = np.quantile(v[ok], q) if ok.sum() >= w // 4 else np.nan
     return out
 
 
@@ -61,7 +61,7 @@ def read(run, fs, dev, seed=0, keep=""):
         ok = ticks < T
         senses[name] = (ticks[ok], raw[ok], low_tenth(raw[ok], D["lit"][ticks[ok]], D["lid"][ticks[ok]], 67))
     tk = next(iter(senses.values()))[0]
-    senses["recorded"] = (tk, None, D["phis"][tk])
+    senses["recorded"] = (tk, None, np.where(D["phis"][tk] > 0, D["phis"][tk], np.nan))
     out = {"run": str(run), "ticks": int(T)}
     lid, lit, up = D["lid"][tk], D["lit"][tk], tr["up"][tk]
     lives = []
@@ -73,7 +73,8 @@ def read(run, fs, dev, seed=0, keep=""):
     L = np.asarray([(l[3], l[4]) for l in lives])
     out["course_lives"], out["lives_above_1600_on_mountain"] = len(lives), int((L[:, 0] > 1.6).sum()) if len(L) else 0
     for name, (_, raw, phis) in senses.items():
-        rec, peak = far.records(phis, lid, lit)
+        rec, peak = far.records(np.nan_to_num(phis), lid, lit & np.isfinite(phis))
+        phis = np.nan_to_num(phis)
         pay = np.asarray([rec[s:e, b].sum() for b, s, e, _, _ in lives])
         row = {"life_pay~mountain_height_spearman": round(spearman(pay, L[:, 0]), 4), "life_pay~highest_point_spearman": round(spearman(pay, L[:, 1]), 4), "life_pay_median": round(float(np.median(pay)), 4), "life_pay_q90": round(float(np.quantile(pay, 0.9)), 4)}
         hi = L[:, 0] > 1.6
