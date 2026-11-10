@@ -15,7 +15,7 @@ p_success: 0.4
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b --steps 4000 --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b --steps 1000 --device cuda:2 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
 
@@ -32,4 +32,10 @@ Prior art: `lab.py prior` on reachability, temporal distance, depth, place - R50
 place), R200/R201 (arrival-time depth is a clock; R530's concept read agrees), R020 (temporal-distance novelty unfarmable
 but undirected). What is different: the positives come from the agent's own stillness, not from closeness in time.
 
-This first launch is a plumbing pass on the first minutes of the recording.
+Amended after the interim fits (the conv net fit by gradient steps drops the camera, 0.93 against the pooled tokens' 0.88,
+but loses place across lives, 0.82-0.86 against 0.90 - it solves its task inside a life). Added a closed-form sense
+(couch/agent/far.py Still): eight pooled statistics of the frame's tokens (512 numbers), whitened by the scatter between
+anchor and positive of still stretches and kept along the 64 directions where still frames of the same life at least 30 s
+apart differ most. Nothing iterated, nothing to overfit. Both are read; the conv net for 1,000 steps only.
+
+Launches: a plumbing pass, two interim fits while O103-dump was recording, the full fit on the whole hour.
