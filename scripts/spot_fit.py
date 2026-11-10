@@ -38,31 +38,34 @@ def fit_still(still, arms, rng, n=40000, extra=None):
 
 
 @torch.no_grad()
-def enclosed(arms, still, thr=0.9, gap=150, ahead=6):
-    A, P, n_pairs = [], [], 0
-    for D, pos, runs, pool, _ in arms:
-        body = {int(q): int(b) for b, q in pos[:, :2]}
-        qs = sorted(body)
-        mid = np.array([runs[q][len(runs[q]) // 2] for q in qs])
-        bs = np.array([body[q] for q in qs])
-        E = embed(still, frames(D, mid, bs)).cpu().numpy()
-        lid = D["lid"][mid, bs]
-        first, last = np.array([runs[q][0] for q in qs]), np.array([runs[q][-1] for q in qs])
-        ia, ip = [], []
-        for i in range(len(qs)):
-            for j in range(i + 2, min(len(qs), i + ahead + 1)):
-                if bs[j] != bs[i] or lid[j] != lid[i] or first[j] - last[i] > gap:
-                    break
-                if float(E[i] @ E[j]) >= thr:
-                    for m in range(i + 1, j):
-                        ia.append(i)
-                        ip.append(m)
-                    break
-        if ia:
-            A.append(pooled(frames(D, mid[ia], bs[ia]), still.mu, still.sd))
-            P.append(pooled(frames(D, mid[ip], bs[ip]), still.mu, still.sd))
-            n_pairs += len(ia)
-    return (torch.cat(A), torch.cat(P)) if A else None, n_pairs
+def enclosed(arms, still, same=0.95, other=0.7, ahead=50, most=4000, seed=0):
+    rng = np.random.default_rng(seed)
+    A, P, n_pairs, n_spans = [], [], 0, 0
+    for D, _, _, _, _ in arms:
+        ticks = np.flatnonzero(D["at"] >= 0)
+        n = D["lid"].shape[1]
+        E = torch.stack([still(D["tok"][D["at"][t]]).float() for t in ticks])
+        lid, lit = torch.as_tensor(D["lid"][ticks], device=E.device), torch.as_tensor(D["lit"][ticks], device=E.device)
+        K = len(ticks)
+        ta, tp, ba = [], [], []
+        back = torch.zeros(K, n, dtype=torch.long, device=E.device)
+        for j in range(2, ahead + 1):
+            ok = ((E[:-j] * E[j:]).sum(-1) >= same) & (lid[:-j] == lid[j:]) & lit[:-j] & lit[j:]
+            back[:-j] = torch.where(ok, torch.full_like(back[:-j], j), back[:-j])
+        for j in range(1, ahead):
+            far_ = ((E[:-j] * E[j:]).sum(-1) <= other) & lit[j:] & (back[:-j] > j)
+            k, bb = torch.nonzero(far_, as_tuple=True)
+            ta.append(k.cpu().numpy())
+            tp.append((k + j).cpu().numpy())
+            ba.append(bb.cpu().numpy())
+        ta, tp, ba = np.concatenate(ta), np.concatenate(tp), np.concatenate(ba)
+        n_spans += int((back > 0).sum())
+        if len(ta):
+            sel = rng.choice(len(ta), min(most, len(ta)), replace=False)
+            A.append(pooled(frames(D, ticks[ta[sel]], ba[sel]), still.mu, still.sd))
+            P.append(pooled(frames(D, ticks[tp[sel]], ba[sel]), still.mu, still.sd))
+            n_pairs += len(ta)
+    return (torch.cat(A), torch.cat(P)) if A else None, {"pairs": n_pairs, "frames_with_a_return": n_spans}
 
 
 def runs_of(ok):
@@ -246,7 +249,7 @@ def main():
     print(json.dumps({"still": fit_still(still, arms, np.random.default_rng(a.seed + 1))}), flush=True)
     extra, n_enc = enclosed(arms, still)
     still2 = Still(*tstat).to(dev)
-    print(json.dumps({"enclosed_pairs": n_enc, "still2": fit_still(still2, arms, np.random.default_rng(a.seed + 1), extra=extra)}), flush=True)
+    print(json.dumps({"enclosed": n_enc, "still2": fit_still(still2, arms, np.random.default_rng(a.seed + 1), extra=extra)}), flush=True)
     fs = {"spot": net, "still": still, "still2": still2, "untrained": blank, "where": lambda x: where(x, *tstat)}
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     log, t0 = [], time.time()

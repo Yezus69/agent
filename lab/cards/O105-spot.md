@@ -48,3 +48,10 @@ those pairs join the within-place scatter at half its weight (still2). New read 
 first-person frame and a third-person frame of the same body within 50 units and 10 s (telemetry names the first-person
 frames for evaluation only), and its AUC against 300 units of travel; near-far place AUC must not fall. Three train arms
 and two held-out arms, so it fits beside the running pools; the conv net is not refit.
+
+Third amendment, after R536 (enclosing by still stretches found 278 pairs and closed nothing) and O108-new's minute 30
+(C-up 0.17 to 0.25 of course decisions under the new-ground pay). The body cannot teleport: when a frame and one up to
+15 s later read as the same view (cosine 0.95 or more in the first fit), the body was back where it was, and every frame
+between them - whatever it shows - was seen from within a few seconds of that place. Frames in between that read as
+somewhere else (cosine 0.7 or less) join the within-place scatter as pairs with the first frame, at half its weight.
+No telemetry, no rule about which button does what. Same reads as the second amendment.
