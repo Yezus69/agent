@@ -6,6 +6,7 @@ import numpy as np
 
 SUMMIT = np.array([3702.0, 4193.0, -3956.0])
 CELL = 200.0
+HOLD, EAST, BANDS = 50, 7000.0, (1200, 1400, 1600, 2000, 2600, 3000, 3800)
 
 
 def telemetry(run):
@@ -43,7 +44,16 @@ def read(run, win_min=15):
     lives = [json.loads(l) for l in open(Path(run) / "lives.jsonl")] if (Path(run) / "lives.jsonl").exists() else []
     ground = (D["action"] & 0x800) == 0
     mount = c & (dh < 5000)
-    peak, near, ends, stood = [], [], [], []
+    yg, last = np.zeros((T, B), np.float32), np.zeros(B, np.float32)
+    for t in range(T):
+        last = np.where(c[t], np.where(ground[t], y[t], last), 0.0)
+        yg[t] = last
+    held, path = np.zeros((T, B), np.float32), np.zeros((T, B), np.float32)
+    if T >= HOLD:
+        held[HOLD - 1:] = np.lib.stride_tricks.sliding_window_view(yg, HOLD, axis=0).min(-1)
+        path[HOLD - 1:] = np.lib.stride_tricks.sliding_window_view(np.where(mount & (pos[..., 0] < EAST), yg, 0.0), HOLD, axis=0).min(-1)
+    warp = c[1:] & (D["action"][1:] == 0x1336) & (D["action"][:-1] != 0x1336)
+    peak, near, ends, stood, kept, way = [], [], [], [], [], []
     for L in lives:
         s, e, b = max(0, L["start"]), min(T, L["end"]), L["body"]
         m = c[s:e, b]
@@ -52,7 +62,9 @@ def read(run, win_min=15):
             near.append(float(d3[s:e, b][m].min()))
             ends.append(e)
             stood.append(float(np.where(mount[s:e, b] & ground[s:e, b], y[s:e, b], 0.0).max()))
-    peak, near, ends, stood = np.asarray(peak), np.asarray(near), np.asarray(ends), np.asarray(stood)
+            kept.append(float(held[s + HOLD - 1:e, b].max()) if e - s >= HOLD else 0.0)
+            way.append(float(path[s + HOLD - 1:e, b].max()) if e - s >= HOLD else 0.0)
+    peak, near, ends, stood, kept, way = (np.asarray(v) for v in (peak, near, ends, stood, kept, way))
     cells = set()
     W, curve = int(win_min * 600), []
     for a0 in range(0, T, W):
@@ -71,6 +83,9 @@ def read(run, win_min=15):
             "lives_within_of_summit": {str(r): int((near < r).sum()) for r in (4000, 3000, 2000, 1000)},
             "stood_on_mountain": {"mean_peak": int(stood.mean()) if len(stood) else None, "lives_above": {str(h): int((stood > h).sum()) for h in (1200, 1400, 1600, 2000, 3000)},
                                   "share_of_course_ticks": {"mountain": round(float(mount.sum() / max(c.sum(), 1)), 4), "air": round(float((c & ~ground).sum() / max(c.sum(), 1)), 4)}},
+            "held_5s": {"mean": int(kept.mean()) if len(kept) else None, "lives_above": {str(h): int((kept > h).sum()) for h in BANDS}},
+            "path_held_5s": {"mean": int(way.mean()) if len(way) else None, "max": int(way.max()) if len(way) else None, "lives_above": {str(h): int((way > h).sum()) for h in BANDS},
+                             "share_of_course_ticks_above": {str(h): round(float((path > h).sum() / max(c.sum(), 1)), 5) for h in (1400, 2000, 2600)}, "warps": int(warp.sum())},
             "closest_summit": int(d3[c].min()), "mountain_max_y": int(y[c & (dh < 5000)].max()) if (c & (dh < 5000)).any() else None,
             "cells_visited": len(cells), "stars": int((st[1:] > st[:-1]).sum()), "curve": curve}
 

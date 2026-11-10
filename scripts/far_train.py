@@ -14,7 +14,20 @@ from couch.agent import far
 class Stream:
     def __init__(self, run, dev, keep):
         self.run, self.dev, self.keep, self.seen, self.parts, self.wait = Path(run), dev, keep, set(), [], None
-        self.x = self.r = self.live = None
+        self.at, self.T = np.zeros(1, np.int64), 0
+
+    def window(self, t, L, b):
+        k = int(np.searchsorted(self.at, t, "right")) - 1
+        xs, rs, ls = [], [], []
+        while L > 0:
+            x, r, live, _ = self.parts[k]
+            o = t - int(self.at[k])
+            m = min(L, len(x) - o)
+            xs.append(x[o:o + m, b])
+            rs.append(r[o:o + m, b])
+            ls.append(live[o:o + m, b])
+            t, L, k = t + m, L - m, k + 1
+        return torch.cat(xs).float(), torch.cat(rs), torch.cat(ls)
 
     def poll(self):
         fs = [f for f in far.chunks(self.run) if f not in self.seen]
@@ -32,10 +45,8 @@ class Stream:
             self.wait = c
         if got:
             self.parts = self.parts[-self.keep:]
-            self.x = torch.cat([p[0] for p in self.parts])
-            self.r, self.live = torch.cat([p[1] for p in self.parts]), torch.cat([p[2] for p in self.parts])
-            lid = np.concatenate([p[3] for p in self.parts])
-            self.live[:-1] = torch.as_tensor(lid[1:] == lid[:-1], device=self.dev).float()
+            self.at = np.cumsum([0] + [len(p[0]) for p in self.parts])
+            self.T = int(self.at[-1])
         return got
 
     def close(self, c, late):
@@ -47,7 +58,11 @@ class Stream:
                 ok = (row >= 0) & (row < T)
                 np.add.at(r, (row[ok], i[ok]), p[ok, 2].astype(np.float32))
         x = torch.cat([torch.as_tensor(c["h"], device=self.dev), torch.as_tensor(np.stack([c["peak"], c["phis"]], -1), device=self.dev, dtype=torch.float16)], -1)
-        self.parts.append((x, torch.as_tensor(r, device=self.dev), torch.ones(T, n, device=self.dev), c["lid"]))
+        live = torch.ones(T, n, device=self.dev)
+        live[:-1] = torch.as_tensor(c["lid"][1:] == c["lid"][:-1], device=self.dev).float()
+        if self.parts:
+            self.parts[-1][2][-1] = torch.as_tensor(c["lid"][0] == self.parts[-1][3], device=self.dev).float()
+        self.parts.append((x, torch.as_tensor(r, device=self.dev), live, c["lid"][-1].copy()))
 
 
 def main():
@@ -79,31 +94,31 @@ def main():
     tgt, opt, t0, t_pub, done, log, acc = None, None, time.time(), time.time(), 0, out.parent / "far_train.jsonl", []
     while time.time() - t0 < a.minutes * 60 and not (out.parent / "STOP").exists():
         new = [s.poll() for s in streams]
-        live = [s for s in streams if s.x is not None and len(s.x) > a.L + 1]
+        live = [s for s in streams if s.T > a.L + 1]
         if not live:
             time.sleep(2.0)
             continue
         if net is None:
-            net = far.Far(live[0].x.shape[-1] - 2, 2).to(dev)
-            z = torch.cat([s.x.flatten(0, 1).float() for s in live])
+            net = far.Far(live[0].parts[0][0].shape[-1] - 2, 2).to(dev)
+            z = torch.cat([p[0].flatten(0, 1).float() for s in live for p in s.parts])
             net.mu.copy_(z.mean(0))
             net.sd.copy_(z.std(0).clamp(min=1e-3))
         if tgt is None:
             tgt = far.Far(**net.cfg()).to(dev)
             tgt.load_state_dict(net.state_dict())
             opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
-        w = np.asarray([len(s.x) for s in live], np.float64)
+        w = np.asarray([s.T for s in live], np.float64)
 
         def draw(B, held):
             xs, rs, ls = [], [], []
             for j in rng.choice(len(live), B, p=w / w.sum()):
                 s = live[j]
-                n = s.x.shape[1]
+                n = s.parts[0][0].shape[1]
                 bs = [b for b in range(n) if (b % a.hold == a.hold - 1) == held]
-                t, b = int(rng.integers(0, len(s.x) - a.L)), int(rng.choice(bs))
-                xs.append(s.x[t:t + a.L, b].float())
-                rs.append(s.r[t:t + a.L, b])
-                ls.append(s.live[t:t + a.L, b])
+                x, r, l = s.window(int(rng.integers(0, s.T - a.L)), a.L, int(rng.choice(bs)))
+                xs.append(x)
+                rs.append(r)
+                ls.append(l)
             return torch.stack(xs, 1), torch.stack(rs, 1), torch.stack(ls, 1)
 
         xb, rb, lb = draw(a.B, False)
@@ -131,7 +146,7 @@ def main():
                 row = {"minutes": round((time.time() - t0) / 60, 2), "steps": steps, "updates": done, "loss": round(float(np.mean([x[0] for x in acc])), 5), "grad": round(float(np.mean([x[1] for x in acc])), 4),
                        "layers_grad_w": layers, "dead_last": round(float((act.abs().max(0).values < 1e-6).float().mean()), 4),
                        "ticks": int(w.sum()), "streams": len(live), "held_ev": ev, "held_v_sd": round(float(vh[..., -1].std()), 5), "held_G_sd": round(float(Gh[..., -1].std()), 5),
-                       "pay_per_body_h": round(float(sum(float(s.r.sum()) for s in live) / (sum(s.r.numel() for s in live) / 36000)), 4)}
+                       "pay_per_body_h": round(float(sum(float(p[1].sum()) for s in live for p in s.parts) / (sum(p[1].numel() for s in live for p in s.parts) / 36000)), 4)}
             net.train()
             far.save(net, out, steps=steps, extra="both", minutes=row["minutes"])
             with open(log, "a") as f:

@@ -531,6 +531,7 @@ class Bouts(Writer):
         f = torch.as_tensor(np.asarray(free, bool), device=self.dev)
         psi = torch.zeros(self.n, self.nw, device=self.dev)
         psi[:, :NA] = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - probs(lg).float()) * m[:, None]
+        psi[:, [STICK + int(j) for j in getattr(self.a, "pad_off", "").split(",") if j]] = 0.0
         psi[:, NA] = (torch.as_tensor(np.asarray(sw, np.float32), device=self.dev) - torch.as_tensor(np.asarray(p_sw, np.float32), device=self.dev)) * f
         lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
         self.buf.append((int(row), self.keys(h), psi, m, lid, f, None if far_x is None else far_x.half()))
@@ -2618,6 +2619,9 @@ def play(a):
         raise SystemExit("--pay-new reads the rarity memory: run it with --novelty-progress 1")
     if a.oracle_up:
         from climb_read import SUMMIT
+    pad_off, pos_true = [int(j) for j in a.pad_off.split(",") if j], np.zeros((n, 4), np.float32)
+    if a.oracle_place > 0:
+        from couch.agent.far import true_place
     payw = np.full((max(int(a.pay_window), 1), n), np.nan)
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2819,7 +2823,7 @@ def play(a):
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
                 with torch.no_grad():
-                    spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
+                    spot = true_place(torch.as_tensor(pos_true, device=dev), a.oracle_place) if a.oracle_place > 0 else e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
                 spot_now, nv_now = spot, nv
                 if travel is not None:
@@ -2970,6 +2974,7 @@ def play(a):
                 fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
+                pa[:, [1 + j for j in pad_off]] = 0
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
@@ -3130,6 +3135,9 @@ def play(a):
                 acc["down"] += int((~env.live()).sum())
             tl = env.telem()
             telem.add(t + off, tl)
+            if a.oracle_place > 0:
+                pos_at = np.stack([tl["x"], tl["y"], tl["z"], tl["level"] * 20.0 * a.oracle_place], 1).astype(np.float32)
+                pos_true = np.where((((tl["action"] & 0x800) == 0) | (pos_at[:, 3] != pos_true[:, 3]))[:, None], pos_at, pos_true)
             if a.oracle_up:
                 c9 = (tl["level"] == 9) & (np.abs(tl["x"]) + np.abs(tl["z"]) > 0)
                 landed = c9 & (landed | (tl["y"] <= 50))
@@ -3316,6 +3324,8 @@ def play_args(argv):
     ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
     ap.add_argument("--pay-new-top", type=float, default=5.0)
     ap.add_argument("--pay-gate", default="", help="--pay-new pays only frames this linear reading calls travelling (scripts/travel_fit.py: fit from the agent's own pads - stick still is not travelling, a long pushed run in which the place changed is)")
+    ap.add_argument("--oracle-place", type=float, default=0.0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the place sense of the rarity memory and of --pay-new is the true position of the ground last stood on, from telemetry, as an embedding whose cosine falls with true distance (width in game units; couch/agent/far.py true_place) - the ceiling of a perfect place sense, which no camera can move (0: off)")
+    ap.add_argument("--pad-off", default="", help="DIAGNOSTIC (per-game knowledge, never the mechanism): these buttons are never pressed and never credited, by index in A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN (3,4,5,6: the camera) - what a pay teaches when the camera is not there to farm")
     ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit); 2: the height of the ground stood on - in the air the reading cannot rise (1 paid a jump's apex and a cannon shot, O106-told)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)

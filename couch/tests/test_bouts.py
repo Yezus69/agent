@@ -607,3 +607,19 @@ def test_fresh_ground_pays_a_place_once_per_life_and_nothing_for_standing():
     assert np.isclose(out[0], 1.0) and np.isclose(out[1], 0.0, atol=1e-6), "new ground is new, old ground is not"
     assert f(a, np.array([True, False]), np.array([False, True]), 4).tolist()[1] == 0.0, "a dark tick reads nothing"
     assert f(b, lit, none, 5)[1] == 1.0, "a new life has been nowhere, whatever the last one saw"
+
+
+def test_a_button_switched_off_is_never_credited_and_the_others_are_credited_as_before():
+    from couch.agent.one import STICK
+    n, out = 4, {}
+    for off in ("", "5"):
+        net, g = small(), torch.Generator().manual_seed(1)
+        w = learner(net, n, pad_off=off)
+        warm(w, net, g, n)
+        go = still(n)
+        go[:, 0], go[:, 1] = 5, 1
+        see(w, net, 1000, torch.randn(n, net.d, generator=g), go, np.ones(n, bool))
+        out[off] = w.buf[-1][2].clone()
+    assert float(out[""][:, STICK + 5].abs().min()) > 0 and float(out["5"][:, STICK + 5].abs().max()) == 0.0
+    keep = [j for j in range(out[""].shape[1]) if j != STICK + 5]
+    assert torch.equal(out[""][:, keep], out["5"][:, keep])

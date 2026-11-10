@@ -64,3 +64,35 @@ def test_pay_rows_put_a_late_pay_on_the_row_it_names():
     r = far.pay_rows(D)
     assert r[2, 1] == 1.0 and r[4, 0] == 0.25 and r.sum() == 1.25, "a pay for a row before the chunk is not this chunk's"
     assert far.pay_rows(D, kinds=(0,)).sum() == 0.25
+
+
+def test_the_true_place_reads_near_ground_alike_far_ground_and_another_level_apart():
+    p = torch.tensor([[0.0, 0, 0, 0], [100, 0, 0, 0], [400, 0, 0, 0], [1200, 0, 0, 0], [0, 0, 0, 9 * 20 * 400.0]])
+    s = far.true_place(p, 400.0) @ far.true_place(p, 400.0).T
+    assert s[0, 1] > 0.9 and 0.4 < s[0, 2] < 0.8 and abs(s[0, 3]) < 0.15 and abs(s[0, 4]) < 0.15
+    assert torch.allclose(far.true_place(p, 400.0), far.true_place(p.clone(), 400.0)), "the same embedding in every process"
+
+
+def test_the_trainer_reads_a_window_across_recorded_chunks_as_the_ticks_were_played(tmp_path):
+    from scripts.far_train import Stream
+    from scripts.one import NB, Dump
+    d = Dump(tmp_path, stride=-1, every=5)
+    rng = np.random.default_rng(0)
+    n, T = 3, 20
+    h = rng.standard_normal((T, n, 6)).astype(np.float32)
+    lid = np.zeros((T, n), np.int64)
+    lid[5:, 1], lid[12:, 2] = 1, 1
+    pad = np.zeros((n, 1 + NB), np.uint8)
+    for t in range(T):
+        if t in (3, 9):
+            d.pay(t, 0, 0.25, 0)
+        d.add(t, None, h[t], pad, lid[t], np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.zeros(n, np.float32), np.full(n, t, np.float32), np.zeros(n, bool), np.full(n, 2.0 * t, np.float32))
+    d.close()
+    s = Stream(tmp_path, torch.device("cpu"), keep=36)
+    assert s.poll() and s.T == 15, "a chunk is used once the chunk after it exists, so late pay can still reach it"
+    x, r, live = s.window(2, 11, 0)
+    assert torch.allclose(x[:, :6], torch.as_tensor(h[2:13, 0]).half().float()) and x[:, 6].tolist() == [2.0 * t for t in range(2, 13)] and x[:, 7].tolist() == list(range(2, 13))
+    assert r.tolist() == [0.25 if t in (3, 9) else 0.0 for t in range(2, 13)]
+    assert s.window(0, 15, 1)[2].tolist() == [0.0 if t == 4 else 1.0 for t in range(15)], "a life's last tick, on a chunk's last row, does not run into the next life"
+    assert s.window(0, 15, 2)[2].tolist() == [0.0 if t == 11 else 1.0 for t in range(15)]
+    assert not torch.allclose(s.window(3, 11, 0)[0], x), "a window one tick late is another window"
