@@ -16,8 +16,8 @@ stop: instrument failures only (first window at 15 live minutes - pool 5, equal 
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 ONE_GAMMA=0.9995
   S=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
-  SP=SPOTPT
-  NV=NOVPT
+  SP=/home/yezus/agent/runs/lab/O105-spot/20261110-054020/fit/spot.pt
+  NV=/home/yezus/agent/runs/lab/O105-spot/20261110-054020/memory/novelty_still_b09a.pt
   for f in $S/net.pt $S/writer.pt $SP $NV; do test -f $f || { echo "missing $f"; exit 1; }; done
   mkdir -p $LAB_RUN/pool
   C="--frozen 1 --envs 24 --minutes 100 --archive 1 --dump -1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.5 --write-cap 3.0 --plan off"
@@ -55,7 +55,16 @@ lit tick, not against its peers; coins pay nothing, a star 50.
 The critic starts blank: until the trainer publishes one (about minute 5) the credit is the pay alone; then the far critic
 fit on this pool's own recorded states, every eighth body held out.
 
-Everything else is O101-far's command with 24 bodies per process. Frozen twin: one process, the same holds and pay
+What the sense is worth as a pay, read offline on O103-dump's nine arms before this launch (scripts/pay_read.py; rarity
+memory, lowest tenth, own records per life, against true positions for evaluation only): a life's pay ranks with its true
+height on the mountain at 0.33 on average (0.13-0.57) against 0.22 for the pooled tokens (0.01-0.43), and with its highest
+point at 0.43 against 0.26; the five lives above 1,600 rank in the top 1, 4, 12, 20 and 56 percent of their arm's lives
+against 0, 3, 33, 53 and 77. It is a weak sight of the climb, better than the one before. Beside place it reads moving
+0.4-1.0 SD rarer than standing (both senses), a camera turn 0.1-0.16 SD (both), and a first-person view 0.2-0.75 SD rarer
+(pooled tokens -0.25 to +0.22): the first-person view is the exploit to watch.
+
+The trace is 0.5 per later decision (O104-far's read: with a critic the short trace is what replicates). Everything else is
+O101-far's command with 24 bodies per process. Frozen twin: one process, the same holds and pay
 bookkeeping, no steps; O103-dump's five b09 arms are the same play.
 
 Honest odds: reach above the frozen arms inside 100 minutes 0.2 - a rarity pay is sparse on the climb where the true
