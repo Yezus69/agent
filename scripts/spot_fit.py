@@ -225,6 +225,9 @@ def main():
     ap.add_argument("--train", nargs="+", required=True)
     ap.add_argument("--test", nargs="+", required=True)
     ap.add_argument("--steps", type=int, default=6000)
+    ap.add_argument("--again", type=int, default=0, help="at this step the fitted sense itself looks for returns to the same place and the frames between them join its pairs")
+    ap.add_argument("--same2", type=float, default=0.98)
+    ap.add_argument("--other2", type=float, default=0.9)
     ap.add_argument("--bs", type=int, default=512)
     ap.add_argument("--negs", type=int, default=8)
     ap.add_argument("--temp", type=float, default=0.1)
@@ -270,6 +273,13 @@ def main():
             net.train()
             log.append(row)
             print(json.dumps(row), flush=True)
+        if a.again and step == a.again:
+            net.eval()
+            more, n2 = enclosed(arms, net, same=a.same2, other=a.other2, most=20000, seed=1)
+            net.train()
+            if more is not None:
+                extra = (torch.cat([extra[0], more[0]]), torch.cat([extra[1], more[1]]))
+            print(json.dumps({"enclosed_again": n2, "pairs_in_fit": len(extra[0])}), flush=True)
         A, P, _ = batch(arms, 256, 1, rng)
         with torch.no_grad():
             pa, pp, pr = pooled(A, *tstat), pooled(P, *tstat), pooled(some(arms, 384, rng), *tstat)

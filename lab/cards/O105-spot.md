@@ -15,7 +15,7 @@ p_success: 0.4
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b33a --test $R/b09d $R/b33b --steps 3000 --lr 1e-3 --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b33a --test $R/b09d $R/b33b --steps 4000 --again 1500 --lr 1e-3 --device cuda:2 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
 
@@ -61,3 +61,8 @@ cosine only from 0.28 to 0.31: a linear whitening cannot fold an arbitrary look-
 same pooled statistics (couch/agent/far.py Place, 512-512-64) is fit to copy the linear sense's cosine between random
 frames - so place across lives is kept by construction - except on still pairs and on the enclosed pairs, where its
 cosine is pulled to one. 3,000 steps; read on the held-out arms beside both linear senses. The conv net is retired.
+
+Fifth amendment (the net reads place across lives at 0.98 and a first-person look at cosine 0.70-0.77 from 0.28, level
+with 300 units of travel, AUC 0.49 - half closed). One more round: at step 1,500 of 4,000 the fitted sense itself looks
+for returns to the same place (cosine 0.98 or more within 15 s, now across camera states) and the frames between that
+still read as elsewhere (0.9 or less) join its pairs.
