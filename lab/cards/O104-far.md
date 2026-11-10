@@ -1,0 +1,28 @@
+---
+id: O104-far
+question: Q4
+kind: instrument
+author: claude-fable-5-2
+charter: 339cbdd1c1be
+diagnostic: oracle
+hypothesis: A critic that is not linear in the frozen trunk state (couch/agent/far.py - three layers of 1,024 on the standardized state and the life's own record so far, two-hot values at 10-, 33- and 200-s horizons, fit by lambda-returns on recorded held-pad play) sees minutes ahead where the best linear critic does not - told the true climb as pay (a life's own record of height on the mountain, a diagnostic that pays nothing live), on held-out arms it explains more of the 200-s return, and its credit per held decision ranks with the height the life truly gains in the next minute
+falsifier: on the held-out arms the deep critic's explained variance of the 200-s return is not above the best linear critic's by 0.05, or its per-decision credit does not rank with the true gain of the next 60 s better than the linear critic's and than credit without a critic (Spearman, course and mountain decisions); or an instrument failure (a non-finite loss, dead last layer above half, values flat with spread under a tenth of the return's)
+primary: held-out explained variance of the return by horizon (10, 33, 200 s), deep vs best linear (ridge on the same inputs); Spearman of per-decision credit (the learner's own trace, 0.8 per decision) with the true height gained in the next 60 s, deep vs linear vs no critic; model surgery (per-layer gradient, update size, dead units)
+base_rate: R529 - the 200-s linear critic's values spread 0.035 across states while one coin pays 0.1; reach did not rise
+base_rate_source: R529
+max_hours: 1
+codex_budget_pct: 0
+p_success: 0.6
+stop: instrument failures only; the planned end
+command: |
+  R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
+  ~/venvs/gpu/bin/python scripts/far_fit.py --train $R/b09a $R/b33a --test $R/b09b --steps 300 --pay oracle --extra peak --device cuda:2 --out $LAB_RUN/fit
+---
+11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex.
+
+Oracle, quarantined (H1, D004): the pay here is true height on the mountain from telemetry. It answers one question - can
+a critic on the agent's own trunk state see the climb minutes ahead when the outcome is told truly - and its weights are
+never a parent, input, baseline or pay of anything else. Nothing here passes a rung.
+
+This first launch is a plumbing pass on the first minutes of the recording (two train arms, one test arm, 300 steps); the
+full fit follows when O103-dump has ended.

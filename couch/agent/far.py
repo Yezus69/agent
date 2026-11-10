@@ -1,0 +1,136 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from couch.agent.one import symexp, symlog
+
+BINS = 255
+HORIZONS = (0.99, 0.997, 0.9995)
+
+
+class Far(nn.Module):
+    def __init__(self, d, k=0, w=1024, layers=3, gammas=HORIZONS):
+        super().__init__()
+        self.d, self.k, self.gammas = d, k, tuple(float(g) for g in gammas)
+        self.register_buffer("mu", torch.zeros(d + k))
+        self.register_buffer("sd", torch.ones(d + k))
+        self.register_buffer("bins", torch.linspace(-6.0, 6.0, BINS))
+        body, n = [], d + k
+        for _ in range(layers):
+            body += [nn.Linear(n, w), nn.LayerNorm(w), nn.SiLU()]
+            n = w
+        self.body, self.out = nn.Sequential(*body), nn.Linear(w, len(self.gammas) * BINS)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def cfg(self):
+        return {"d": self.d, "k": self.k, "w": self.out.in_features, "layers": len(self.body) // 3, "gammas": self.gammas}
+
+    def logits(self, x):
+        return self.out(self.body((x.float() - self.mu) / self.sd)).view(*x.shape[:-1], len(self.gammas), BINS)
+
+    def forward(self, x):
+        return symexp((self.logits(x).softmax(-1) * self.bins).sum(-1))
+
+    def loss(self, x, G):
+        t = symlog(G.float()).clamp(float(self.bins[0]), float(self.bins[-1]))
+        i = torch.bucketize(t, self.bins).clamp(1, BINS - 1)
+        lo, hi = self.bins[i - 1], self.bins[i]
+        w = ((t - lo) / (hi - lo)).clamp(0.0, 1.0)
+        lp = self.logits(x).log_softmax(-1)
+        return -((1 - w) * lp.gather(-1, (i - 1).unsqueeze(-1))[..., 0] + w * lp.gather(-1, i.unsqueeze(-1))[..., 0])
+
+
+def save(net, path, **extra):
+    tmp = Path(str(path) + ".tmp")
+    torch.save({"cfg": net.cfg(), "net": net.state_dict()} | extra, tmp)
+    tmp.replace(path)
+
+
+def load(path, dev):
+    s = torch.load(path, map_location="cpu", weights_only=False)
+    net = Far(**s["cfg"])
+    net.load_state_dict(s["net"])
+    return net.to(dev).eval(), s
+
+
+@torch.no_grad()
+def returns(r, live, v, gammas, lam):
+    T = r.shape[0]
+    g = torch.as_tensor(gammas, device=r.device, dtype=torch.float32)
+    G = torch.empty(T, *v.shape[1:], device=r.device)
+    G[-1] = v[-1]
+    for t in range(T - 2, -1, -1):
+        G[t] = r[t][..., None] + g * live[t][..., None] * ((1 - lam) * v[t + 1] + lam * G[t + 1])
+    return G
+
+
+def mc(r, live, gammas):
+    T = r.shape[0]
+    G = np.zeros((T, r.shape[1], len(gammas)), np.float32)
+    acc = np.zeros((r.shape[1], len(gammas)), np.float32)
+    g = np.asarray(gammas, np.float32)
+    for t in range(T - 1, -1, -1):
+        acc = r[t][:, None] + g * live[t][:, None] * acc
+        G[t] = acc
+    return G
+
+
+def chunks(run):
+    return sorted(Path(run).glob("dump/d*.npz"))
+
+
+def read(run, keys=("h", "pad", "lid", "lit", "first", "phi", "phis", "fresh"), tok=False, since=0, files=None):
+    fs = [f for f in (chunks(run) if files is None else files) if int(f.stem[1:]) >= since]
+    out, pays, toks, t0 = {k: [] for k in keys}, [], [], None
+    nxt = None
+    for f in fs:
+        k0 = int(f.stem[1:])
+        if nxt is not None and k0 != nxt:
+            break
+        with np.load(f) as z:
+            for k in keys:
+                out[k].append(z[k])
+            pays.append(z["pay"])
+            if tok:
+                toks.append(z["tok"])
+            stride = int(z["stride"])
+            nxt = k0 + len(z["lid"])
+        t0 = k0 if t0 is None else t0
+    if t0 is None:
+        return None
+    D = {k: np.concatenate(v) for k, v in out.items()} | {"t0": t0, "stride": stride, "pay": np.concatenate(pays)}
+    if tok:
+        D["tok"] = np.concatenate(toks)
+    return D
+
+
+def pay_rows(D, kinds=(0, 1, 2)):
+    T, n = D["lid"].shape
+    r = np.zeros((T, n), np.float32)
+    p = D["pay"]
+    if len(p):
+        row, i = p[:, 0].astype(np.int64) - D["t0"], p[:, 1].astype(np.int64)
+        ok = (row >= 0) & (row < T) & np.isin(p[:, 3].astype(np.int64), kinds)
+        np.add.at(r, (row[ok], i[ok]), p[ok, 2].astype(np.float32))
+    return r
+
+
+def alive(lid):
+    return np.concatenate([lid[1:] == lid[:-1], np.zeros((1, lid.shape[1]), bool)]).astype(np.float32)
+
+
+def records(phi, lid, lit):
+    T, n = phi.shape
+    m, out, peak = np.full(n, -np.inf), np.zeros((T, n), np.float32), np.zeros((T, n), np.float32)
+    for t in range(T):
+        new = (lid[t] != lid[t - 1]) if t else np.ones(n, bool)
+        m = np.where(new, -np.inf, m)
+        up = lit[t] & (phi[t] > m)
+        out[t] = np.where(up & np.isfinite(m), phi[t] - m, 0.0)
+        m = np.where(up, phi[t], m)
+        peak[t] = np.where(np.isfinite(m), m, 0.0)
+    return out, peak
