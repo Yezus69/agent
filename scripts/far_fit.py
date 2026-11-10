@@ -34,7 +34,7 @@ def truth(run, T):
             landed[t, b] = on
     dh = np.hypot(pos[..., 0] - SUMMIT[0], pos[..., 2] - SUMMIT[2])
     mount = c & landed & (dh < 5000)
-    return {"y": y, "course": c & landed, "mount": mount, "up": np.where(mount, np.clip(y, 0, None) / 1000.0, 0.0).astype(np.float32)}
+    return {"y": y, "pos": pos, "course": c & landed, "mount": mount, "up": np.where(mount, np.clip(y, 0, None) / 1000.0, 0.0).astype(np.float32)}
 
 
 def arm(run, pay, sense=None):
@@ -297,7 +297,7 @@ def main():
         lin.append({"arm": Path(A["run"]).name} | read(A, vl[..., gi], gi, far.HORIZONS[gi], a.trace, "linear") | read(A, zero, gi, far.HORIZONS[gi], a.trace, "no_critic"))
         for name, v, j in (("none", zero, gi), ("linear", vl[..., gi], gi), ("deep", vd[..., gi], gi), ("deep_33s", vd[..., 1], 1), ("linear_33s", vl[..., 1], 1)):
             cred[name].append(credit(A["r"], A["live"], v, A["fresh"], far.HORIZONS[j], a.trace)[0])
-        for lam in (0.95, 0.99):
+        for lam in (0.5, 0.65, 0.95, 0.99):
             for name, v in (("none", zero), ("linear", vl[..., gi]), ("deep", vd[..., gi])):
                 cred.setdefault(f"{name}_trace{lam}", []).append(credit(A["r"], A["live"], v, A["fresh"], far.HORIZONS[gi], lam)[0])
         lin[-1]["credit_sd"] = {k_: round(float(v_[-1][A["fresh"] & A["lit"]].std()), 5) for k_, v_ in cred.items()}

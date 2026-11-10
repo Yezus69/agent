@@ -92,6 +92,14 @@ def read(run, fs, dev, seed=0, keep=""):
             fp = (act[tk] == FIRST_PERSON) & c
             if fp.sum() > 20:
                 row["first_person_bonus_sd"] = round(float((raw[fp].mean() - raw[c & ~fp].mean()) / max(raw[c].std(), 1e-9)), 3)
+                row["first_person_ticks"] = int(fp.sum())
+            pads = D["pad"][tk]
+            for name_, cols in (("camera_turn", (4, 5)), ("c_up", (6,)), ("c_down", (7,))):
+                on = (pads[..., list(cols)] > 0).any(-1) & c
+                if on.sum() > 20:
+                    row[name_ + "_held_bonus_sd"] = round(float((raw[on].mean() - raw[c & ~on].mean()) / max(raw[c].std(), 1e-9)), 3)
+            moving = c & (np.linalg.norm(np.diff(tr["pos"][tk], axis=0, append=tr["pos"][tk][-1:]), axis=-1) > 30)
+            row["moving_bonus_sd"] = round(float((raw[moving].mean() - raw[c & ~moving].mean()) / max(raw[c].std(), 1e-9)), 3)
         out[name] = row
     return out
 
