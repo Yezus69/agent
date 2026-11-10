@@ -1,77 +1,68 @@
-# State (core, 2026-11-10 noon): every pay tried is maximised at its cheapest point, never on the path. True height: a dash up a dead-end face (R548, corrects R538/R544). Pixel new ground: the camera (R543, R549). The learner follows its pay within an hour; no pay yet means the path. NOTHING RUNNING: the owner stopped O114-cells and O115-nocam at 12:25 (D064, R552, R553) and decides what comes next
+# State (2026-11-10, 13:05): the owner handed the codebase over (D065). The learner is rebuilt as ONE world-model agent trained end to end; its world model learns SM64 from recorded own play (W1) and its whole loop runs (W2). RUNNING: W3-scratch (the agent from nothing, 72 bodies) and W1-world (ends about 13:47); next the agent that starts from recorded play
 
-## The owner's direction (his words)
+## The owner's direction (his words, 11-10)
 
-- 11-10, D063: "Build the critic that sees minutes ahead as the next step." and "significantly increase our odds of getting
-  stars ... stay focused on fixing the core system". The D062 line continues: one mechanism, no LLM, judge or teacher (H7),
-  the same code for every star; stars are the measure.
-- Odds given and kept: a learned new star this session a few percent (none so far).
-- 11-10 12:20, mid-run: "are you sure the compute you are spending is worth spending" and the bar as true learning: the
-  next star cheaper than the last, an understanding of the world (gravity, physics), persistence toward a goal, nothing
-  brittle, every part a learning signal. Answered: not sure, and for O114/O115 mostly no. NOTHING NEW IS LAUNCHED until he
-  says what next; the question of the thinker as judge (asked 11:15) is also open.
-- Offline after the launch (runs/lab/O116-reach/20261110-121217/read): the pay O114 and O115 share (rarity capped at 5)
-  puts recorded path lives at a median 83rd percentile of life pay; uncapped rarity or visit counts put them at the 98th.
-  The token-matching comparator missed its bars (R551). Score a pay offline before any round.
+- 12:20: "are you sure the compute you are spending is worth spending" - and the bar: true learning, the next star cheaper
+  than the last, an understanding of the world (gravity, physics), persistence toward a goal, nothing brittle, every part
+  a learning signal, action choices that improve as it plays. He then stopped the two running pay-sense runs (D064).
+- 12:30, D065: "This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
+  ignore all of the questions and lab stuff. we want a real solution, a true general game playing agent. that could learn
+  any hard games. test bed is sm64 for now".
+- Kept: his hard constraints H1-H7 (AGENTS.md). Set aside: the protected question, cards as a gate, verdict classes. Kept as
+  habits: a frozen copy beside every learner, play looked at before a number is believed, nothing deleted, a pay or a
+  sense scored offline before a run. The launcher is still how a script that trains or plays must start:
+  scripts/lab.py launch <card> --override D065 (cards now carry charter c4e53746f436; a run may last up to 240 h).
 
-## The ground, for evaluation only (looked at on 11-10; runs/lab/O113-told3/20261110-093326/read/where_stood.png)
+## Why the rebuild
 
-- The path winds round the mountain: a landing at about 1,640 (x 2,600, z -2,500), then 1,800-2,000 at x 5,300, 2,000-2,400
-  along z -6,300 to -6,900, 2,683 at x 460, z -5,260, where an alcove warps to 3,835 near the top (x 1,680, z -5,520). One
-  body took that warp, in O106-told; frozen play and the 11-09 runs reach 2,334-2,741 on the path.
-- East of the 909 plateau a steep grass face (x above 7,300) rises to a fence at 1,870 and is a dead end.
-- Read reach with scripts/climb_read.py path_held_5s (height held 5 s at x under 7,000, warps). Never the any-tick peak,
-  and not 'within 5,000 of the summit' either: that radius took the east face for the mountain.
+- Until noon the learner was one linear layer on a frozen network inside 3,500 lines of pay rules (scripts/one.py). It
+  maximised any pay within an hour and every pay was cheapest off the path (R538-R553; memory project-told-vs-seen). It
+  could not learn the world, carry a skill to the next star or keep a goal.
+- The record (runs/review_2026-10-25/CATALOGUE.md A02, A05, A44, A48): world-model agents were tried four times and never
+  trained past 17,289 updates; the published method needs millions. This box now plays 1,000-2,600 ticks a second.
 
-## What was found on 11-10 (R530-R549)
+## The agent (couch/agent/world.py, scripts/learn.py, scripts/act.py, scripts/watch.py; couch/tests/test_world.py, 8 tests)
 
-- **The critic (R534).** Far (couch/agent/far.py): three layers of 1,024 on the trunk state, the life's record and the
-  sense now; values at 10, 33, 200 s. Its worth is a short trace: agreement of the credit-weighted gradient across held-out
-  groups, deep / linear / none 0.213 / 0.191 / 0.131 at trace 0.5, 0.128 / 0.090 / 0.087 at 0.8, about 0.01 at 0.99.
-- **Place senses (R533, R542).** Still (closed form) and Place (a small net copying it; runs/lab/O105-spot/20261110-080154/
-  fit/spot.pt key place): place across lives 0.93 / 0.98 against 0.89 for pooled tokens. A first-person look still reads as
-  a new place, and so does turning or zooming the camera while walking.
-- **True height is the wrong pay (R538, R544, R548; oracle, quarantined).** Paid for rises of the life's record of height,
-  the learner left the path within an hour and ran up the east face: 99 percent of its ground ticks above 1,200 are there,
-  151 of 155 such lives fell back within 4 s, none held 1,400 on the path, none stood above 2,000 in 247 lives. Raising the
-  layer's cap from 3.0 to 6.0 changed nothing (28 of 180 lives above 1,600 against 8 of 67). What these runs show is that
-  the pooled learner maximises a pay it can see, fast and in every process; they do not show it climbing the route.
-- **Pixel new-ground pay is farmed through the camera (R539, R543, R549).** Sustained rarity: stands in first person. Ground
-  new to this life, in the still sense and in the place sense: holds C-up and C-right while walking (C-up 0.17 to 0.60 of
-  course decisions, pressed on 57 percent of ticks against the twin's 18), 1.2 percent of course ticks on the mountain
-  against 4.4. Five tries to make a sense blind to the camera failed (R536, R542, R545).
-- **R530:** the 11-09 pay gave climbing lives nothing, so R526-R529 said nothing about the learner.
-- **My faults today:** called an airborne 4,198 the summit; read a dead-end face as the mountain for five hours because I
-  had not looked at one sheet (R548); a scratch script starved two runs for 22 minutes; a name collision killed two
-  launches at tick one (R546, R547); the critic trainers of O112/O113 died of GPU memory at minutes 42 and 50 (fixed: the
-  trainer no longer keeps a second copy of its data).
+- Eyes: frozen DINOv3 tokens (15 x 20 x 64 per frame) and six numbers read off the screen (health, lives, coins, stars).
+- World model (98 M parameters, size M): a recurrent latent state (2,048 deterministic + 32 x 32 categorical) that predicts
+  the next frame's tokens, reward and whether the life goes on, from the pad. A tick whose frame is missing is filled from
+  the prediction, so recorded play with a frame every third tick and late frames in real time both work.
+- Actor and two critics learn in imagination: 15-tick rollouts inside the world model from every remembered moment (the
+  practice the constraints allow in place of restores), lambda returns, gamma 0.997.
+- Reward, only what the agent senses: a new star 1.0, a coin 0.02; a death ends the value horizon. Curiosity: the
+  disagreement of eight predictors of the next frame's embedding, its own critic, weight 0.3. No hand-made pay, no place
+  sense, no telemetry in the loop.
+- Memory (learner GPU): newest play, a fair sample of all play ever, and every segment that led to a star.
+- Actors (act.py) play with the published policy, stamp deaths, coins and stars on the tick they happened (60 s held back)
+  and write 250-tick chunks; the learner (learn.py --online 1) takes them in, updates, republishes every 30 s.
+- With --tapes the world model also learns from recorded own play and the actor copies its pads (own replay, H3): the new
+  actor then starts as the old policy and is improved from there.
 
-## Stopped, and what is open
+## Evidence so far (11-10)
 
-- O114-cells (oracle, quarantined; the new-ground pay on the true position, --oracle-place 400) and O115-nocam (the pixel
-  pay with the four camera buttons off, --pad-off 3,4,5,6, + twin) were stopped at live minute 47 of 100 on his word,
-  cleanly (touch <run>/STOP in every process and pool directory; state kept). Both UP, not verdicts: one life of 147 and
-  none of 105 held 1,400 on the path, as frozen play does. Their shared pay was the wrong one to run (scored after launch).
-- His question stands and is his to answer: what the compute should go to. Launch nothing before he says.
-- Built, not yet run: --pay-nodes (count-based place pay, scripts/one.py Nodes). Nothing more until the owner answers.
-- Beside live runs: twelve processes leave 18 GB of RAM and no swap; a smoke card for any new play-loop wiring.
+- W1-world (runs/lab/W1-world/20261110-124325; four recorded arms, read on a fifth; 30,000 updates, 8 per s): at 6,000
+  updates the frame predicted 3 / 6 / 15 / 30 ticks ahead is off by 0.39 / 0.46 / 0.62 / 0.78 per token dimension against
+  0.43 / 0.61 / 0.86 / 1.05 for 'nothing changes' and 0.42 / 0.54 / 0.75 / 0.90 with another body's pads: it predicts this
+  world and the pads matter. Recorded pads: 1.43 nats per tick against 8.07 for chance.
+- W2-smoke: the whole loop ran 10 minutes without a fault (two actors, 5 updates per s, weights taken up, deaths stamped).
+- The tests caught one real fault before any run: the value read-out drifted off zero in float32; fixed.
+- W3-scratch (runs/lab/W3-scratch/20261110-125759): fresh model, random actor, no recorded play; learner on cuda:0 (3.5
+  updates per s, 23 of 24 GB - watch it), three actors of 24 on cuda:1 (1,090 ticks per s). Its first 20 minutes are its
+  own control. Read: scripts/watch.py <run> [n] [--moved].
 
-## The mechanism (scripts/one.py Bouts, Dump, OwnRecord, Fresh; scripts/far_train.py; 30 plumbing tests)
+## Exactly what to do next
 
-- Held decisions, pooled steps written as far as groups of bodies agree (11-09). Flags: --far (credit r + g V(next) -
-  V(now) from the critic the trainer republishes), --pay-own (rises of the life's record on the pay sense), --pay-new (ground
-  new to this life x rarity), --novelty-space still|place --spot, --dump; diagnostics --oracle-up, --oracle-place, --pad-off.
-- Offline: far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay against truth).
+- When W1 ends: launch the main arm on cuda:2 - learn.py --online 1 --init <W1 fit/world.pt> --tapes b09a b33a
+  --actor-after 2000 --gb 36, three actors on cuda:1 with persistent saves; card W4 to write (template W3-scratch.md).
+- Read both arms every hour or two: net travel, levels and course reached, path height held, deaths, coins, stars
+  (watch.py --moved; telemetry is for reads only), one sheet of frames, and a frozen read (act.py --frozen) against the
+  arm's own start. Judge by play, not losses.
+- Not built yet, in my order: frozen reads on the real-time fleet (H5); a teacher in training (H7 allows it: the thinker's
+  preferences over the agent's clips distilled into a reward head, calls falling) if curiosity alone stalls; goals the
+  agent commits to; saving the learner's memory across restarts; removing scripts/one.py once its senses are moved out.
+- To stop a run cleanly: touch STOP in each actor directory and in the pool directory.
 
-## How to run, weights and data
+## Honest odds
 
-- O114-cells.md / O115-nocam.md are the templates. Twelve processes of 24 bodies fit at 105-118 ms per tick; trainers on
-  cuda:0 / cuda:1 at --rate 2. A script that trains must go through a card.
-
-- Start of every arm: runs/lab/O56-three/20261108-013218/merged (net.pt, writer.pt); the trunk state is 384 wide.
-- O103-dump (runs/lab/O103-dump/20261110-043217, 99 GB): an hour of frozen held-pad play, nine arms, tokens + states + pads
-  + pay + positions.
-
-## Still true
-
-- 1 of 120 stars, never learned; no rung passed. Nothing has stood within 2,480 of the summit; the boss is untouched.
+- A star from the new agent this week: perhaps one in five. That its curve of play rises against its own start: likely.
+  1 of 120 stars so far, never learned.
