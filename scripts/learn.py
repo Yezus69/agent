@@ -196,7 +196,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=0.0)
     ap.add_argument("--B", type=int, default=32)
     ap.add_argument("--T", type=int, default=64)
-    ap.add_argument("--bc", type=float, default=1.0, help="weight of copying the recorded pads into the actor (own replay)")
+    ap.add_argument("--bc", type=float, default=1.0, help="weight of copying the recorded pads into the actor (own replay), on the ticks whose frame was recorded - in play every tick has its frame")
     ap.add_argument("--tape-share", type=float, default=0.25, help="online: share of updates drawn from the tapes at the start")
     ap.add_argument("--tape-until", type=float, default=200000, help="online: the tape share falls to zero by this update")
     ap.add_argument("--rl", type=int, default=0, help="1: the actor and critics also learn in imagination (always on with --online)")
@@ -253,7 +253,7 @@ def main():
             feat = feat.detach()
             la, lc = 0.0, 0.0
             if taped and a.bc > 0:
-                la = -a.bc * world.actor.logp(feat, b["act"]).mean()
+                la = -a.bc * (world.actor.logp(feat, b["act"]) * b["seen"]).sum() / b["seen"].sum().clamp(min=1)
                 m["pad_nll"] = float(la) / a.bc
             if rl and not taped:
                 pick = torch.randperm(a.B * a.T, device=dev)[:a.starts]
