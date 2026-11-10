@@ -1,4 +1,4 @@
-# State (2026-11-10, 13:05): the owner handed the codebase over (D065). The learner is rebuilt as ONE world-model agent trained end to end; its world model learns SM64 from recorded own play (W1) and its whole loop runs (W2). RUNNING: W3-scratch (the agent from nothing, 72 bodies) and W1-world (ends about 13:47); next the agent that starts from recorded play
+# State (2026-11-10, 14:00): the owner handed the codebase over (D065). The learner is rebuilt as ONE world-model agent trained end to end. From nothing it learned to enter the castle in half an hour by curiosity alone (R556); its world model learns SM64 from recorded play (R554). RUNNING: W4-main (from recorded play, cuda:2) and W6-scratch (from nothing, cuda:0), six actors on cuda:1, both until stopped
 
 ## The owner's direction (his words, 11-10)
 
@@ -38,29 +38,38 @@
 - With --tapes the world model also learns from recorded own play and the actor copies its pads (own replay, H3): the new
   actor then starts as the old policy and is improved from there.
 
-## Evidence so far (11-10)
+## Evidence so far (11-10; R554-R556)
 
-- W1-world (runs/lab/W1-world/20261110-124325; four recorded arms, read on a fifth; 30,000 updates, 8 per s): at 6,000
-  updates the frame predicted 3 / 6 / 15 / 30 ticks ahead is off by 0.39 / 0.46 / 0.62 / 0.78 per token dimension against
-  0.43 / 0.61 / 0.86 / 1.05 for 'nothing changes' and 0.42 / 0.54 / 0.75 / 0.90 with another body's pads: it predicts this
-  world and the pads matter. Recorded pads: 1.43 nats per tick against 8.07 for chance.
-- W2-smoke: the whole loop ran 10 minutes without a fault (two actors, 5 updates per s, weights taken up, deaths stamped).
-- The tests caught one real fault before any run: the value read-out drifted off zero in float32; fixed.
-- W3-scratch (runs/lab/W3-scratch/20261110-125759): fresh model, random actor, no recorded play; learner on cuda:0 (3.5
-  updates per s, 23 of 24 GB - watch it), three actors of 24 on cuda:1 (1,090 ticks per s). Its first 20 minutes are its
-  own control. Read: scripts/watch.py <run> [n] [--moved].
+- **The world model learns this world (R554, W1-world).** Fit on four recorded arms, read on a fifth: after eight frames
+  and then only the pads, the frame predicted 3 / 6 / 15 / 30 ticks ahead is off by 0.31 / 0.38 / 0.52 / 0.67 per token
+  dimension against 0.43 / 0.61 / 0.86 / 1.05 for 'nothing changes' and 0.44 / 0.57 / 0.80 / 0.97 with another body's
+  pads. Recorded pads 1.05 nats a tick (chance 8.07). 30,000 updates in 63 minutes.
+- **From nothing, curiosity alone (R556, W3-scratch; training-time play, looked at on a sheet).** Random pad, no recorded
+  play: no body of 72 left the castle grounds in the first 20 game-minutes; by minutes 30-56 they spent 17-29 percent of
+  their time inside the castle, 29 of 72 had been in, and the courtyard appeared from minute 40. Net travel per 30 s
+  median 930 to 1,020-1,180.
+- **The copied actor is a partial copy (R555, W5-start).** Frozen from power-on at 10,000 updates: castle, course and
+  courtyard reached, at about a quarter of the old policy's course rate (0.05-0.09 against 0.27-0.30) and twice its
+  deaths. At 30,000 updates its pad habits match the old policy's (the main arm's start; not yet read frozen).
+- The tests caught one real fault before any run (the value read-out drifted off zero in float32). A resumed learner ran
+  a 4090 out of memory (checkpoint copy left on the GPU); fixed.
 
-## Exactly what to do next
+## Running, and exactly what to do next
 
-- When W1 ends: launch the main arm on cuda:2 - learn.py --online 1 --init <W1 fit/world.pt> --tapes b09a b33a
-  --actor-after 2000 --gb 36, three actors on cuda:1 with persistent saves; card W4 to write (template W3-scratch.md).
-- Read both arms every hour or two: net travel, levels and course reached, path height held, deaths, coins, stars
-  (watch.py --moved; telemetry is for reads only), one sheet of frames, and a frozen read (act.py --frozen) against the
-  arm's own start. Judge by play, not losses.
+- **W4-main** (runs/lab/W4-main/20261110-134729; state in runs/agent/main/pool, saves in runs/agent/main/saves): from
+  W1's weights, a quarter of updates on the recording at first (falling to none by update 200,000), critics 2,000 updates
+  before imagination moves the actor; learner cuda:2 (7 updates per s, 64 of 72 GB), three actors of 24 on cuda:1.
+- **W6-scratch** (runs/lab/W6-scratch/20261110-135125; state in runs/agent/scratch/pool): W3-scratch continued on the
+  same code; learner cuda:0 (5 updates per s, 22 of 24 GB - watch it), three actors on cuda:1 (130 ms per tick with six).
+- Both run until stopped: touch STOP in each actor directory and in the pool; a relaunch of the card resumes the network.
+- Read every hour or two: scripts/watch.py <run> [n] --moved (levels, course share, net travel, path height held,
+  deaths, coins, stars; telemetry is for reads only), one sheet of frames
+  (runs/lab/W3-scratch/20261110-125759/read/new_sheet.py), then a frozen read of the pool's world.pt (card W5-start is the
+  template) against the arm's start. Judge by play, not losses.
 - Not built yet, in my order: frozen reads on the real-time fleet (H5); a teacher in training (H7 allows it: the thinker's
-  preferences over the agent's clips distilled into a reward head, calls falling) if curiosity alone stalls; goals the
-  agent commits to; saving the learner's memory across restarts; removing scripts/one.py once its senses are moved out.
-- To stop a run cleanly: touch STOP in each actor directory and in the pool directory.
+  preferences over the agent's own clips distilled into a reward head, calls falling) if curiosity stalls short of a star;
+  goals the agent commits to; saving the learner's memory across restarts; moving the senses out of scripts/one.py and
+  deleting the old learner.
 
 ## Honest odds
 
