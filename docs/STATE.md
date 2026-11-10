@@ -1,4 +1,4 @@
-# State (core, 2026-11-10 morning): the critic that sees minutes ahead is built and read offline (R534); the pay the pooled learner had never saw the climb (R530); a place sense fit from the agent's own stillness beats the pooled tokens (R533). RUNNING: O106-told (true height as pay, quarantined diagnostic) and O107-seen (the still sense as pay, frozen twin), both end about 07:28
+# State (core, 2026-11-10 morning): the fork is answered for the lower mountain - told the true height as pay the pooled learner stands above 1,200 in 71 percent of course lives against 2 percent frozen (R538, oracle, quarantined), paid by sustained pixel rarity it stands in first-person view (R539). The pay sense is the blocker. The critic that sees minutes ahead is built (R534). RUNNING: O108-new (pixel pay for new ground, frozen twin) and O109-told2 (ground-height diagnostic continued), both end about 09:10
 
 ## The owner's direction (his words)
 
@@ -40,17 +40,36 @@
 - far_train.py follows every pooled body's dump chunks, holds out every eighth body, publishes pool/critic.pt.
 - Offline tools: far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay vs truth).
 
+## The two live runs of the morning (R538, R539; grounded height = telemetry action without the air flag, evaluation only)
+
+- **O106-told (oracle, quarantined; pay = each rise of the life's own record of true height on the mountain).** Minutes
+  40-100: lives standing above 1,200 in 122 of 172 course lives (frozen 9 of 454), above 1,400 in 49 (5), above 1,600 in 6
+  (4; p 0.03), mean grounded life peak 1,219 (331), course time on the mountain 73 percent (3-4), still rising. Agreement
+  0 to 0.45, the stick still on 2 percent of course decisions from 26. Not the ball path. My pay read height at any tick,
+  so the layer learned to jump (A 0.31 to 0.56) and to decide every tick on the mountain (switch x8.9); net travel fell to
+  a quarter. A 4,198 I called the summit mid-run was a body in the air 2,340 from the plateau.
+- **O107-seen (pay = records of the still sense's rarity, lowest tenth of 20 s).** C-up 0.17 to 0.50 of course decisions,
+  first-person view 22-26 percent of course ticks (twin 9), stick still up; left the mountain (mean grounded peak 163).
+  A sustained reading can only be raised by staying put; a first-person look reads as a different place in every place
+  sense (R536: cosine 0.28 against 0.45 for 300 units of travel).
+
 ## Running, and exactly what to do next
 
-- O106-told (runs/lab/O106-told/20261110-054448; 6 x 24 bodies, oracle pay, pretrained critic, trace 0.5) and O107-seen
-  (runs/lab/O107-seen/20261110-054535; 5 x 24 bodies, still-sense pay, blank critic, + hold twin). Trainers were moved off
-  cuda:2 at minute 5 (cards O106-trainer, O107-trainer; four processes had fallen to half speed). Planned end 100 live
-  minutes; read climb.json and move.json, lives above 1,600 / 2,000 per course body-h over minutes 40-100 against the hold
-  twin and O103-dump's five b09 arms (5 of 398 course lives above 1,600 in 55 course body-h).
-- If O106-told climbs: the learner can; the sense is what is missing - O107-seen is the first pixel pay read against it.
-- If O106-told does not climb although told the truth: the learner blocks (a linear layer on a frozen trunk, steps by
-  agreement); next build is a deep actor fit centrally on the recorded states with the far critic's advantages.
-- Nothing from O104-far or O106-told may be loaded outside an oracle card (the launcher refuses).
+- O108-new (runs/lab/O108-new/20261110-072748; 6 x 24 bodies + hold twin): --pay-new 0.005 - each lit tick, how new the
+  place is to this life (Fresh: 600 places, emptied each life) times its rarity over all lives (1 to 5), in the still
+  sense; blank critic, trace 0.5. Offline it pays real travel (0.65-0.68 with distance covered), the mountain above 800
+  at 1.3-2.3 times the field, standing under half of moving, and a first-person look like travel. Falsifiers: C-up or
+  first-person or stick-still above the twin's; no more mountain time or lives above 1,600.
+- O109-told2 (runs/lab/O109-told2/20261110-072747; 5 x 24, oracle): O106-told continued, each process from its own net.pt
+  and writer.pt, pay = height of the GROUND stood on (--oracle-up 2). Asks whether the truth carries the learner up the
+  ball path in another 100 minutes.
+- Read both over minutes 40-100 (20-100 for told2) by grounded height: the scratch ground_read.py logic (lives.jsonl +
+  telem, air flag 0x800) belongs in scripts/climb_read.py - move it there first.
+- Then: if O108-new raises mountain time without the camera, chain it (continue from its layer) and take the frozen read
+  (O98-read's template; weights only, H7) of its lead; if it farms the first-person look, the place sense needs to learn
+  that a look-around is one place (R536) before any rarity pay is tried again. If O109-told2 passes 1,600 on the ground,
+  the learner is not the limit there either; if not, the linear layer on a frozen trunk is the next thing to open (a deep
+  actor fit on the recorded states with the far critic's advantages).
 
 ## How to run
 
