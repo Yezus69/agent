@@ -58,14 +58,12 @@
 
 - Box: two RTX 4090 (cuda:0, cuda:1), an RTX PRO 5000 72 GB (cuda:2), 128 GB RAM, no swap. The DINO encoder caps play at
   about 1,300 frames a second per 4090.
-- A hook lets a script that trains or plays start only through scripts/lab.py launch <card> --override D###, where D###
-  is an owner override with his quote from the last 24 h: log his opening message of the new session with
-  scripts/lab.py decide --override "..." --who owner --quote "..." (a plain command, no semicolons in the text). D065
-  runs out on 11-11 at 12:30. Cards (lab/cards/W4-main.md is a template) carry the charter hash printed by
-  scripts/lab.py status; under an override a run may last 240 h.
-- The hook also blocks shell text that contains training calls: write such files and cards with the Write tool. It lets
-  .claude/settings.json, AGENTS.md and the ledgers change only after an owner decision is logged with his quote.
-- Since 11-10 14:45 (D066) nothing is injected into a new session here: CLAUDE.md is empty, the session-start and
-  per-message hooks are gone, the old memory is set aside. Work in this checkout on branch core; other branches and the
-  old worktrees still carry the old charter.
-- Stop a run by touching STOP in each actor directory and the pool directory. Never pkill -f; never git stash.
+- No hook runs any more (D066, D067, 11-10): nothing is injected into a new session and nothing blocks a tool call.
+  CLAUDE.md is empty and the old memory is set aside. Work in this checkout on branch core; other branches and the old
+  worktrees still carry the old charter. With the guard gone nothing stops a mistake: never delete under runs/ (2.2 TB of
+  data and networks that cannot be remade), never pkill -f, never git stash.
+- One check is left in the code: the game refuses to start outside a launcher snapshot (couch/adapter/sm64_process.py
+  _verify). Either launch through scripts/lab.py launch <card> --override D### (D### an owner override under 24 h old,
+  logged with scripts/lab.py decide --override "..." --who owner --quote "..."; cards like lab/cards/W4-main.md carry the
+  charter hash printed by scripts/lab.py status), which also snapshots the code and logs the run, or take the check out.
+- Stop a run by touching STOP in each actor directory and the pool directory.
