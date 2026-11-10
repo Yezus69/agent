@@ -2598,11 +2598,15 @@ def play(a):
         from couch.agent.one import where
         tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
     still = None
-    if a.novelty_space == "still":
-        from couch.agent.far import Still
-        st = torch.load(a.spot, map_location="cpu", weights_only=False)["still"]
-        still = Still(st["mu"], st["sd"]).to(dev).eval()
+    if a.novelty_space in ("still", "place"):
+        from couch.agent.far import Place, Still, pooled
+        st = torch.load(a.spot, map_location="cpu", weights_only=False)[a.novelty_space]
+        still = (Still if a.novelty_space == "still" else Place)(st["mu"], st["sd"]).to(dev).eval()
         still.load_state_dict(st)
+    gate, pooled_was, going = None, collections.deque(maxlen=3), np.ones(n, bool)
+    if a.pay_gate:
+        assert still is not None, "--pay-gate reads the place sense's pooled statistics: run it with --novelty-space still or place"
+        gate = {k: v.to(dev) if torch.is_tensor(v) else v for k, v in torch.load(a.pay_gate, map_location="cpu", weights_only=False).items()}
     if nov is not None and a.novelty_from:
         nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
@@ -2818,6 +2822,13 @@ def play(a):
                     spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
                 spot_now, nv_now = spot, nv
+                if gate is not None:
+                    with torch.no_grad():
+                        pq = pooled(tok.to(torch.int8), still.mu, still.sd)
+                        was = pooled_was[0] if len(pooled_was) == pooled_was.maxlen else pq
+                        going = (((torch.cat([pq, pq - was], -1) - gate["mu"]) @ gate["w"]) > gate["thr"]).cpu().numpy()
+                    pooled_was.append(pq)
+                    bacc.update(going=int((going & lit_now).sum()))
                 if a.novelty_progress:
                     phi_np = nv
                 if a.novelty_reward > 0:
@@ -2862,7 +2873,7 @@ def play(a):
                 epi = fresh_mem(spot_now, lit_now, born, t)
                 if lit_now.any():
                     nov_med = float(np.median(nv_now[lit_now])) if nov_med is None else 0.999 * nov_med + 0.001 * float(np.median(nv_now[lit_now]))
-                sense_new = (epi * np.clip(nv_now / max(nov_med or 0.0, 1e-6), 1.0, a.pay_new_top)).astype(np.float32) if nov.m >= 4 * nov.k else np.zeros(n, np.float32)
+                sense_new = (epi * going * np.clip(nv_now / max(nov_med or 0.0, 1e-6), 1.0, a.pay_new_top)).astype(np.float32) if nov.m >= 4 * nov.k else np.zeros(n, np.float32)
                 for i in np.flatnonzero(sense_new > 0):
                     v = a.pay_new * float(sense_new[i])
                     lives.paid[i] += v
@@ -3199,7 +3210,7 @@ def play(a):
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_size": round(surprise.size, 6), "press_cost": round(bacc["cost"], 3)}
+                                    "td_size": round(surprise.size, 6), "press_cost": round(bacc["cost"], 3), "going": round(bacc["going"] / fr, 4)}
                     bacc.clear()
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -3304,6 +3315,7 @@ def play_args(argv):
     ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
     ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
     ap.add_argument("--pay-new-top", type=float, default=5.0)
+    ap.add_argument("--pay-gate", default="", help="--pay-new pays only frames this linear reading calls travelling (scripts/travel_fit.py: fit from the agent's own pads - stick still is not travelling, a long pushed run in which the place changed is)")
     ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit); 2: the height of the ground stood on - in the air the reading cannot rise (1 paid a jump's apex and a cannon shot, O106-told)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
@@ -3410,7 +3422,7 @@ def play_args(argv):
     ap.add_argument("--novelty-reward", type=float, default=0.0, help="the learner is paid this times the rarity of where each body is, each lit tick, centred and scaled by its running mean and spread (places habituate as the memory fills; 0: off)")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
     ap.add_argument("--spot", default="", help="the fitted place senses of scripts/spot_fit.py (spot.pt) for --novelty-space still")
-    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where", "still"), help="still: pooled token statistics whitened by what changes on the screen while the agent's own stick is still and kept where far moments of one life differ (couch/agent/far.py Still, fit from the agent's own pads; R532); view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
+    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where", "still", "place"), help="place: a small net on the same pooled statistics taught to copy the still sense except where the agent's own play says two frames are one place (couch/agent/far.py Place; R542); still: pooled token statistics whitened by what changes on the screen while the agent's own stick is still and kept where far moments of one life differ (couch/agent/far.py Still, fit from the agent's own pads; R532); view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
     ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
     ap.add_argument("--novelty-top", type=float, default=1.0, help="rarity is read up to this many times its running 1-99 percent range (1: everything beyond the 99th percentile reads the same, so records stop where the scale ends; large: open-ended)")
     ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
