@@ -1,77 +1,69 @@
-# State (core, 2026-11-09 night, handoff): one mechanism on held decisions (D062). Held pads put the frozen weights on the mountain's route (R517, R525: 2,748, past every record). A new learner (scripts/one.py Bouts), pooled over 160-190 bodies, changes play within an hour on a signal that replicates - and three times learned what pays within seconds (the camera R526, a press cost R527, coins R529) while reach stayed flat or fell. Short-sighted credit is the open problem. RUNNING UNATTENDED: O102-reach, ends by itself about 00:10
+# State (core, 2026-11-10 morning): the critic that sees minutes ahead is built and read offline (R534); the pay the pooled learner had never saw the climb (R530); a place sense fit from the agent's own stillness beats the pooled tokens (R533). RUNNING: O106-told (true height as pay, quarantined diagnostic) and O107-seen (the still sense as pay, frozen twin), both end about 07:28
 
 ## The owner's direction (his words)
 
-- 11-09 evening, D062: "Give your full attention to one architecture and the core learning problem. No more design docs, learn
-  from past sessions mistakes, I want you to solve the damn problem." No LLM, judge or teacher (H7); same code for all stars and
-  for Bloodborne; stars are the measure; results first, failures in one line. He did not reply during the session.
-- Odds given and kept: a learned new star in the session a few percent (none came); a life on the summit plateau 0.07 (none).
+- 11-10, D063: "Build the critic that sees minutes ahead as the next step." and "significantly increase our odds of getting
+  stars ... stay focused on fixing the core system". The D062 line continues: one mechanism, no LLM, judge or teacher (H7),
+  the same code for every star; stars are the measure.
+- Odds given and kept: a learned new star this session a few percent (none so far).
 
-## What was found on 11-09 evening (R516-R529; sheets in runs/lab/bouts-2026-11-09)
+## What was found on 11-10 (R530-R535; all offline reads use true positions for evaluation only)
 
-- **The old play loop dithers.** Whole pad re-drawn every 0.3 s, a camera button 1.5 times a second, Mario still on 47 percent
-  of course ticks; the planner adds nothing measurable to travel and halves the step rate.
-- **Held pads reach the route (R517, R525).** Frozen O56 weights, no planner, no learner: 3.5-s holds put 2 of 70 course lives
-  above 1,600 after landing, one at 2,748 and 2,677 from the summit; 1.5-s holds 5 of 151 (before: 1 in 680, none past about
-  1,760). The sheets show the iron-ball trench and the fenced path; lives end standing still or knocked off. Long holds cost
-  castle time; nothing has been within 2,000 of the summit.
-- **Rarity pay is biased in every embedding (R518, R519).** Beside place it over-pays first-person view and under-pays fast
-  movement; a fitted place net failed (O94). Pooled frame tokens ('where') tell near from far ground at AUC 0.93; a life's
-  smoothed peak in it ranks with true reach at 0.44-0.46.
-- **The learner needs many bodies (R522-R525).** One 32-body learner wrote nothing in 30 minutes. Five or six processes as one
-  (--pool), a 60-minute window and the ridge chosen by replication (plain gradient wins) reach agreement 0.15-0.25 across
-  20-24 groups; the shuffled twin takes no step.
-- **It learns what pays within seconds, three runs in a row.** Mean-smoothed record pay: first-person view doubled (R526).
-  Low-tenth pay plus 0.0005 per press: camera out, jumps cut fivefold, holds doubled, course time halved (R527). Low-tenth pay
-  and a 200-s critic: coins 2.2 times the frozen twin's, course time 47 vs 27 percent, holds cut to 4-8 ticks, camera-left
-  doubled (R529). Each time stick-still fell from about 20 to 3-6 percent of course ticks and idling to 1-2.
-- **Reach never improved.** Pooled lives above 1,600: 2 of 534, 2 of 576, 4 of 904, against 1 of 96, 3 of 131, 4 of 107 for the
-  frozen twins. The credit over minutes and by selection among whole lives stayed within 0.01 of zero in 600 pooled
-  body-hours; no life qualified for imitation. The learner removes the long holds that carry a life up the route.
+- **The pay never saw the climb (R530).** In O101-far the eight lives above 1,600 were paid 0, 0, 0, 0, 0.67, 1.04, 1.05,
+  1.61 for place records against a median life's 0.2-0.9; a life's total pay ranked with its true highest point at
+  0.12-0.35. So R526-R529 could not say whether the learner can climb. The pay rule (records against peers) was half of it.
+- **Reach is decided inside a minute and a half (R530).** O102's two highest lives (2,741 and 2,735): stuck 40-50 s on a
+  wall, then one directed run from the gate up the ball path in 55-90 s, both ended at about 2,740 by a ball or the edge.
+  26 of 879 frozen course lives above 1,600, 8 above 2,000, none above 3,000.
+- **How early a place can be reached is not a progress sense (R530; prior R200/R201).** Even from true positions it puts
+  the climbing lives only in the top 0.2-20 percent: they arrive after 12 or more minutes of wandering.
+- **The critic (R534, oracle read, quarantined).** Far (couch/agent/far.py): three layers of 1,024 on the standardized
+  trunk state, the life's record and the sense now; two-hot values at 10, 33, 200 s; lambda-returns. On four held-out arms,
+  agreement of the credit-weighted policy gradient across 16 groups of 8 bodies, deep / linear / no critic: 0.128 / 0.090 /
+  0.087 at the old trace of 0.8 per decision; 0.213 / 0.191 / 0.131 at 0.5; 0.049 / 0.033 / 0.042 at 0.95; about 0.01 at
+  0.99; bodies-shuffled -0.001. A critic lets the trace be short and the short trace is what replicates - this is why the
+  minutes-long credit paths never agreed. It does not explain more of the 200-s return than the best linear critic
+  (0.16-0.33 against 0.18-0.28). The gap in agreement grew with data.
+- **The place sense (R533).** Still (couch/agent/far.py): eight pooled token statistics whitened by what changes while the
+  agent's own stick is still, kept where far moments of one life differ; closed form. Held-out: near-far place AUC across
+  lives 0.930 (pooled tokens 0.890), camera press against 300 units of travel 0.921 (0.870). As a pay (own records of the
+  low tenth of its rarity): a life's pay ranks with true mountain height at 0.33 on average (pooled tokens 0.22); the five
+  recorded lives above 1,600 rank top 1, 4, 12, 20, 56 percent (0, 3, 33, 53, 77). Weak sight, better than before. A
+  first-person view still reads 0.2-0.75 SD rarer in it: the exploit to watch.
 
-## The mechanism (scripts/one.py: Bouts, Surprise, switch_chance; 19 plumbing tests in couch/tests/test_bouts.py)
+## The mechanism now (scripts/one.py Bouts, Dump, OwnRecord; scripts/far_train.py; 26 plumbing tests)
 
-- A decision is a drawn pad that is held; each hold draws its switch chance (--bout 0.09 --bout-spread 3.3), shifted by a
-  learned tempo (net.fast_h, fast_hb) and by the critic's recent surprise (net.fast_v; nearly inert).
-- Pay: a life's records on 'where' rarity against its own best and its peers' lives (--novelty-progress 1 --novelty-space
-  where --novelty-top 100 --write-progress 1 --pay-quantile 0.1), coins 0.1, a star 50, deaths 0; --press-cost exists.
-- Credit, three paths, each its own step: per held decision through a linear critic on the trunk state (--write-lam 0.8,
-  ONE_GAMMA sets its horizon); over minutes without a critic (--write-long); selection among whole lives (--write-life:
-  Price's equation as a policy gradient). Only the first has ever replicated.
-- A step is written only as far as groups of bodies agree (four per process; mean pairwise agreement less its standard error,
-  averaged 10 minutes; --write-ridges), with a per-action and tempo bias; steps add up (--write-step per --write-window,
-  --write-cap in all). --pool makes processes one learner (write.policy_mark shows they match). --write-elite imitates a life
-  5 peer spreads above 50 peers; it never fired.
-- Not in it: planner, practice engine, frontier memory, thinker. The trunk and pi head are frozen; the learner is the fast
-  layer on top (net.fast_w, fast_w2, fast_b). Nothing deep learns yet.
+- Held decisions and pooled steps by agreement as before (11-09). New: --far (credit r + g V(next) - V(now) from the Far
+  critic, re-read whenever the trainer republishes; pay alone until a critic exists), --pay-own (each rise of the life's own
+  record on the pay sense, first valid reading pays nothing), --novelty-space still --spot, --dump (what the agent had each
+  tick; -1 without tokens), --oracle-up (true height as the pay sense: DIAGNOSTIC, quarantined, H1/D004).
+- far_train.py follows every pooled body's dump chunks, holds out every eighth body, publishes pool/critic.pt.
+- Offline tools: far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay vs truth).
 
 ## Running, and exactly what to do next
 
-- O102-reach (runs/lab/O102-reach/20261109-221241, ends by itself about 00:10, nobody watching): frozen start weights, seven
-  processes, holds of 1.5, 3.5 and 6.7 s. Read climb.json (lives above 1,600 / 2,000 / 3,000 per course body-h by hold
-  length), make scripts/high_sheet.py sheets of the highest lives, record the result for card O102-reach.
-- The next build, in order of what tonight's evidence points to: (1) a critic that can carry minutes - not linear in the
-  frozen trunk state - trained on own held-decision play, feeding the per-decision credit that already replicates; (2) keep
-  the long hold as the default in the course until credit can judge it (the learner cuts it for coins); (3) a sense of where
-  the body is that the camera cannot move, before place pays anything again. lab/ideas.md has deep consolidation and a
-  hold-level world model queued.
-- Any claim about a learned layer still needs a frozen read from weights alone (O98-read is written; point it at the layer)
-  and then the same read on the real-time fleet (H5).
+- O106-told (runs/lab/O106-told/20261110-054448; 6 x 24 bodies, oracle pay, pretrained critic, trace 0.5) and O107-seen
+  (runs/lab/O107-seen/20261110-054535; 5 x 24 bodies, still-sense pay, blank critic, + hold twin). Trainers were moved off
+  cuda:2 at minute 5 (cards O106-trainer, O107-trainer; four processes had fallen to half speed). Planned end 100 live
+  minutes; read climb.json and move.json, lives above 1,600 / 2,000 per course body-h over minutes 40-100 against the hold
+  twin and O103-dump's five b09 arms (5 of 398 course lives above 1,600 in 55 course body-h).
+- If O106-told climbs: the learner can; the sense is what is missing - O107-seen is the first pixel pay read against it.
+- If O106-told does not climb although told the truth: the learner blocks (a linear layer on a frozen trunk, steps by
+  agreement); next build is a deep actor fit centrally on the recorded states with the far critic's advantages.
+- Nothing from O104-far or O106-told may be loaded outside an oracle card (the launcher refuses).
 
 ## How to run
 
-- O101-far.md is the template for a pooled learner; O102-reach.md for frozen holds. Three processes per GPU fit (70-100 ms
-  per tick, 30 of them the learner's statistics). A pool under five processes cannot act (R528).
-- `lab.py stop` waits minutes; an arm that started after it listed the directories needs its own `touch <arm>/STOP`.
-- Reads: climb_read.py, move_read.py, where_read.py (place sense vs true positions, evaluation only). Weights by place: for
-  recorded trunk states of each level, print still, press and tempo probabilities of a net.pt (star_windows hold the states).
+- O106-told.md / O107-seen.md are the templates. Twelve processes of 24 bodies fit at 105-118 ms per tick; keep trainers
+  off cuda:2 or at --rate 2. A script that trains must go through a card (the guard reads the file for .backward / optim).
+- Reads: climb_read.py, move_read.py, pay_read.py, far_fit.py; scratch watch script in the session notes.
 
-## Weights
+## Weights and data
 
-- Start of every arm: runs/lab/O56-three/20261108-013218/merged (net.pt, writer.pt); trunk from O15-on ckpt_u471902.
-- Learned layers, each with its run's state: O97-pool (camera habit), O99-pay (few presses, long holds), O101-far (coins,
-  short holds) under runs/lab/<card>/<stamp>/lead/net.pt. Token statistics for 'where': runs/core/senses/token_stats.pt.
+- Start of every arm: runs/lab/O56-three/20261108-013218/merged (net.pt, writer.pt); the trunk state is 384 wide.
+- O103-dump (runs/lab/O103-dump/20261110-043217, 99 GB): an hour of frozen held-pad play, nine arms, tokens + states + pads
+  + pay + positions. Still sense: runs/lab/O105-spot/20261110-054020/fit/spot.pt, start memories under memory/.
 
 ## Still true
 
-- 1 of 120 stars, never learned; no rung passed. The boss on the summit is untouched.
+- 1 of 120 stars, never learned; no rung passed. Nothing has been within 2,500 of the summit; the boss is untouched.
