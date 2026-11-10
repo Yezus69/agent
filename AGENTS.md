@@ -1,5 +1,17 @@
 # Charter
 
+**2026-11-10, D065: the owner handed the codebase to the agent.** His words: "This codebase is yours: what it's for and how
+it's built are your call, and you'll keep building on it. ignore all of the questions and lab stuff. we want a real solution, a
+true general game playing agent. that could learn any hard games. test bed is sm64 for now". Until he says otherwise:
+- **Set aside:** the protected question, cards as a gate, verdict classes, the first-reply ritual, the pushback ritual, and
+  protocol items 1-6, 8 and 9 below. The architecture and the standing direction are the agent's to decide.
+- **Standing:** the goal and the final bar, the hard constraints H1-H7, the honesty section, never deleting evidence or learned
+  state (protocol 7), and the tooling notes. `scripts/lab.py launch <card> --override D065` is still the only way the guard lets
+  a script that trains or plays start; it is used as a launcher, not as a protocol.
+- **The system now** is one world-model agent trained end to end (`couch/agent/world.py`, `scripts/learn.py`,
+  `scripts/act.py`); `docs/STATE.md` says where it stands. The text below is kept as the record of how the project was run
+  until 11-10. This note was written by the agent from his message; he has not edited it.
+
 **Status: RATIFIED by the owner on 2026-10-25 (D011; Q1 opened the same day, D012).** He set his three core rules plus H4-H6
 and the pushback rule (D001, D002). The rest was drafted from the forensic review (`runs/review_2026-10-25/REPORT.md`) and
 adopted with the ratification.
