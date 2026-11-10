@@ -3122,7 +3122,8 @@ def play(a):
             if a.oracle_up:
                 c9 = (tl["level"] == 9) & (np.abs(tl["x"]) + np.abs(tl["z"]) > 0)
                 landed = c9 & (landed | (tl["y"] <= 50))
-                up_true = np.where(landed & (np.hypot(tl["x"] - SUMMIT[0], tl["z"] - SUMMIT[2]) < 5000), np.clip(tl["y"], 0, None) / 1000.0, 0.0).astype(np.float32)
+                up_at = np.where(landed & (np.hypot(tl["x"] - SUMMIT[0], tl["z"] - SUMMIT[2]) < 5000), np.clip(tl["y"], 0, None) / 1000.0, 0.0).astype(np.float32)
+                up_true = up_at if a.oracle_up == 1 else np.where((tl["action"] & 0x800) == 0, up_at, np.minimum(up_true, up_at))
             if a.oracle_pound > 0 and (learn or writer is not None):
                 gp = tl["action"] == 0x0080023C
                 for i in np.flatnonzero(gp & ~gp_was & (tl["level"] == 9) & (np.hypot(tl["x"] - POST[0], tl["z"] - POST[1]) < 60) & (tl["y"] > 800)):
@@ -3303,7 +3304,7 @@ def play_args(argv):
     ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
     ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
     ap.add_argument("--pay-new-top", type=float, default=5.0)
-    ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit)")
+    ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit); 2: the height of the ground stood on - in the air the reading cannot rise (1 paid a jump's apex and a cannon shot, O106-told)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)
