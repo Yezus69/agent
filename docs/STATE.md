@@ -1,69 +1,73 @@
-# State (2026-11-10, 14:30): NOTHING RUNNING. The owner is starting a fresh session to invent a new solution. Every approach tried here has failed on his measure, sample efficiency; no direction is carried over. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-10 night): a new agent, "touch", is being built and measured. Read this, then H1-H7 in AGENTS.md
 
-## What the owner wants (his words, 11-10)
+## The goal and what is fixed (owner, 11-10)
 
-- The goal: an agent that beats SM64 and, "same code with minimal changes", learns and beats "any other harder games like
-  Bloodborne ... with our HARD constraints. This is why its an open research problem and any traditional will failed very
-  badly. Think about 3d world with extremely sparse reward env and structure ... A new solution is needed".
-- "This codebase is yours: what it's for and how it's built are your call ... ignore all of the questions and lab stuff."
-- True learning: "if it figures out how to get one star, it shouldn't take the same amount of compute and time to get
-  another star"; "an understanding of the world it is in like gravity and physics"; "persistent and keep trying to achieve
-  some goal"; "We can not make the system brittle or fragile in any way. Each part must contribute something in terms of
-  learning signals and optimization pressure."
-- "our agent needs to be extremely sample efficient"; "why are you trying to solve a problem same ways others have tried
-  and failed? there exist no solution to this problem and you need to solve it"; "we did get a star once before with LLM
-  but that shit was expensive"; "dont waste your and my time".
-- He does not want a reply that answers and stops ("you stoped and didnt work"): keep working on the core problem.
+- One agent that learns to beat SM64 (120 stars) from the screen, the pad and a text brief, by its own play; the same code
+  must then learn harder games. Extreme sample efficiency: what a person learns in minutes should cost minutes of play.
+- H1-H7 in AGENTS.md are fixed (pixels in and pad out, telemetry for reads only, no human gameplay data, own experience
+  only, no savestates or placement, real time at 10 Hz, same code for every game, no LLM in the trained agent). The rest
+  of AGENTS.md is history. He wants work that does not stop, blunt reports, play shown with a number, no permission asked.
 
-## What is fixed
+## The idea (where a player's sample efficiency comes from, and how the agent gets it)
 
-- H1-H7 in AGENTS.md: pixels in and pad out (telemetry for reads only), no human gameplay data or models trained on it,
-  own experience only, no savestates or placement, real time at 10 Hz, same code for every game, no LLM in the trained
-  agent (one may teach during training; its calls must fall). The rest of AGENTS.md is history.
+A player does not learn to see, decides in things and not in pad presses ("go touch that"), generalises every outcome by
+looks, never repeats what led nowhere, and learns his hands from every second of movement. So the agent:
+1. **Sees with frozen priors**: DINOv3 patch features (30 x 40 per frame), monocular depth, optical flow. No learning.
+2. **Finds itself in 14 s**: taps each button standing still; the pixels that change under every button are "me"; a
+   closed-form linear readout on the features then finds the avatar in every later frame (98 % within 40 px, also in water
+   it had never seen).
+3. **Learns its controls in about 10 s and keeps learning them**: for each pad, how the scene moves relative to the avatar
+   (a per-pad affine motion, stored in a nearest-neighbour memory keyed by what surrounds the avatar, so land and water
+   are learned apart). Steering = pick the pad whose predicted motion closes the distance to a chosen point.
+4. **Acts by choosing a visible point and going to touch it** (tracked by flow and features), until arrival, loss or block.
+5. **Learns what touching does, in closed form**: every few ticks the features in contact with the avatar are stored with
+   what followed (new scene, coin, star, hurt, death, slow going). Bayesian linear heads on the features give value,
+   mobility, reachability and - the exploration drive - uncertainty (what it has not touched or seen much), in the 64
+   main feature directions; a fast-decaying copy makes what it has just been in contact with boring.
+6. **Chooses the target with the best expected gain per unit time.** Nothing here is a reward handed to a gradient
+   learner, so there is nothing to farm. No LLM anywhere, no per-game code; the HUD counter reader is the old fitted one.
 
-## What failed, with the number that matters (details: docs/FAILED.md, lab/results.jsonl, runs/review_2026-10-25)
+## What is measured (one body, lock-step, each run from power-on with nothing learned before)
 
-- **Model-free RL (Sept-Oct):** learns exactly what is paid, fast, and forgets the rest; curiosity (RND) farmed the camera.
-- **Hand-made pays on a frozen network (to 11-10 noon, scripts/one.py):** every pay was maximised at its cheapest point
-  within an hour - new views through the camera (R543, R549), true height up a dead-end slope (R548). Never the path.
-- **World-model agent with curiosity, the published recipe (11-10 afternoon, couch/agent/world.py):** from nothing, 1.1 M
-  played ticks (32 body-hours) before the first body walked through the castle door (R558); a person needs under a minute.
-  Started from a copy of the old policy, its learner made that policy worse in 20 minutes (R557). Its world model does
-  predict this world from own play and the pads matter (R554) - the one sound piece.
-- **An LLM teaching (to 11-05):** the only stars ever taken (four overnight, R402-R405), at a token cost he rejects; and
-  the trained agent may not use an LLM (H7).
-- Standing: 1 of 120 stars, never learned by the agent's own weights. With what exists there is no route to beating the game.
+- Self known after 136 ticks (13.6 s of play); controls after 232 ticks (23 s). Then it reaches chosen visible points.
+- Old record for the same thing: 1.1 M ticks before a body first walked through the castle door (R558).
+- Castle door: once, at 3.5 minutes of play (runs/touch/b4/s1) - but only after a drowning respawned Mario on the castle
+  porch, so not a clean result. In all other 5-minute runs so far: no door. A 4 x 20-minute read is in runs/touch/b6.
+- It now roams the whole grounds in minutes (120-180 cells of 400 units in 5 min) instead of dithering at the start.
 
-## Facts about the test bed worth having (for reads only, never for the agent)
+## What fails, bluntly
 
-- From power-on: castle grounds (level 16) -> castle (6) -> painting -> Bob-omb Battlefield (9). The first star needs a
-  2-3 minute climb round a mountain (a warp alcove at height 2,683 jumps to 3,835 near the top) and then a boss.
-- The best any policy here has stood on that path is 2,741; a visit above 1,300 happens about once per 6 course body-hours.
-- Read reach with scripts/climb_read.py path_held_5s and a map of where bodies stood; look at a sheet of frames before
-  believing any number (two results were wrong for five hours on 11-10 for want of one look).
+- **It has no idea what matters before anything has paid.** It explores everything, the moat included (35-70 % of a run
+  in water); the door is one unknown thing among many and the bridge is narrow. A person goes there because of what he
+  knows about castles and doors. Candidates for that prior, in order of preference: values learned from the first
+  events (after one door, doors are known), the brief through a text-image model (OWLv2 called the door a "window"),
+  a local VLM as a rare teacher whose picks train the value head (allowed by H7; not built).
+- Raw feature similarity does not tell kinds of things apart on this game (same-kind 0.25 vs other 0.03 median);
+  fitted linear readouts do. Do not go back to similarity kernels on tokens.
+- Monocular depth does not show that the moat is lower than the bank: no visual cliff from it.
+- It learned by itself that jumping gets it over fences - and so into the moat. Buttons are used for locomotion only
+  where the stick alone has no effect, but a blocked fence looks exactly like that.
+- A death respawn looks like a new scene; that credit is now suppressed around a lost life.
+- Text boxes, menus, game over: only a crude "nothing responds, tap buttons" fallback, barely exercised yet.
 
-## What is in the tree
+## Code (new, all on branch core)
 
-- Game: couch/adapter (lock-step and real-time SM64 fleets, ViZDoom), frames in, pad out; 24 bodies per process.
-- Eyes and senses: frozen DINOv3 tokens (15 x 20 x 64), screen-read health, lives, coins, stars, deaths
-  (scripts/one.py Senses, Scalars; couch/agent/hud.py, climb.py). scripts/one.py is the old 3,500-line learner; only its
-  senses are still used.
-- The world-model agent: couch/agent/world.py, scripts/learn.py (offline on recorded play, or online), scripts/act.py
-  (actor; stamps deaths, coins, stars on their tick), scripts/watch.py (reads), couch/tests/test_world.py.
-- Data: runs/lab/O103-dump/20261110-043217 (99 GB: an hour of the old policy's play, 9 arms, tokens every third tick,
-  pads, screen numbers, true positions); networks in runs/agent/main/pool and runs/agent/scratch/pool. runs/ is 2.2 TB,
-  976 GB free; never delete from it.
+- couch/agent/see.py (Sight: features, depth, flow, HUD mask), me.py (Self), hands.py (Controls, Reach),
+  mind.py (Counters, Memory = the linear heads, Mind = the agent loop and chooser).
+- scripts/play.py (one body from power-on, film, choice snapshots, telemetry for reads), batch.py (seeds in parallel),
+  reach.py (reach test scored by true positions), trail.py / choices.py / clip.py / sheet.py (looking at play).
+- The launcher check in couch/adapter/sm64_process.py is removed: the game starts from any script.
+- Old learner code (scripts/one.py, couch/agent/world.py, ...) is unused except couch/agent/hud.py (the counter reader).
 
-## How to run things
+## How to run
 
-- Box: two RTX 4090 (cuda:0, cuda:1), an RTX PRO 5000 72 GB (cuda:2), 128 GB RAM, no swap. The DINO encoder caps play at
-  about 1,300 frames a second per 4090.
-- No hook runs any more (D066, D067, 11-10): nothing is injected into a new session and nothing blocks a tool call.
-  CLAUDE.md is empty and the old memory is set aside. Work in this checkout on branch core; other branches and the old
-  worktrees still carry the old charter. With the guard gone nothing stops a mistake: never delete under runs/ (2.2 TB of
-  data and networks that cannot be remade), never pkill -f, never git stash.
-- One check is left in the code: the game refuses to start outside a launcher snapshot (couch/adapter/sm64_process.py
-  _verify). Either launch through scripts/lab.py launch <card> --override D### (D### an owner override under 24 h old,
-  logged with scripts/lab.py decide --override "..." --who owner --quote "..."; cards like lab/cards/W4-main.md carry the
-  charter hash printed by scripts/lab.py status), which also snapshots the code and logs the run, or take the check out.
-- Stop a run by touching STOP in each actor directory and the pool directory.
+- `~/venvs/gpu/bin/python scripts/play.py --out runs/touch/<name> --minutes 5 --seed 1 --stop-level 6`
+  (film.mp4, choices/*.png, log.jsonl, telem.npy, state.pt). One body runs at about 50 ticks/s (5x real time).
+- `scripts/batch.py --out runs/touch/<name> --seeds 1,2,3,4 --minutes 5 --stop-level 6` prints one line per seed.
+- Box: two RTX 4090 (cuda:0/1), RTX PRO 5000 (cuda:2, the games render there), 128 GB. Never delete under runs/.
+
+## Next
+
+1. Read b6 (time to the door by exploration alone). 2. Path danger from the value head (hurt under water) and the
+   prior for what matters. 3. Inside the castle: doors, text boxes, the painting; then route memory so the second trip
+   is cheap; then Bob-omb Battlefield.
