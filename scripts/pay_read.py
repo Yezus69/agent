@@ -42,10 +42,10 @@ def sense_of(f, D, dev, seed):
         with torch.no_grad():
             e = f(D["tok"][D["at"][t]])
         out[k] = nov(e, D["lit"][t], k)
-    return ticks, out
+    return ticks, out, nov
 
 
-def read(run, fs, dev, seed=0):
+def read(run, fs, dev, seed=0, keep=""):
     D = far.read(run, keys=("pad", "lid", "lit", "phis"), tok=True)
     D["tok"] = torch.as_tensor(D["tok"], device=dev)
     T = len(D["lid"])
@@ -54,7 +54,10 @@ def read(run, fs, dev, seed=0):
     act = telemetry(run).get("action")
     senses = {}
     for name, f in fs.items():
-        ticks, raw = sense_of(f, D, dev, seed)
+        ticks, raw, nov = sense_of(f, D, dev, seed)
+        if keep:
+            Path(keep).mkdir(parents=True, exist_ok=True)
+            nov.save(Path(keep) / f"novelty_{name}_{Path(run).name}.pt")
         ok = ticks < T
         senses[name] = (ticks[ok], raw[ok], low_tenth(raw[ok], D["lit"][ticks[ok]], D["lid"][ticks[ok]], 67))
     tk = next(iter(senses.values()))[0]
@@ -100,6 +103,7 @@ def main():
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--spot", default="")
     ap.add_argument("--conv", type=int, default=0)
+    ap.add_argument("--keep", default="", help="save each sense's rarity memory at the end of each run here (a start memory for --novelty-from)")
     ap.add_argument("--where", default="/home/yezus/agent/runs/core/senses/token_stats.pt")
     ap.add_argument("--device", default="cuda:2")
     a = ap.parse_args()
@@ -115,7 +119,7 @@ def main():
             fs["spot"] = Spot().to(dev).eval()
             fs["spot"].load_state_dict(st["net"])
     for r in a.runs:
-        print(json.dumps(read(r, fs, dev)), flush=True)
+        print(json.dumps(read(r, fs, dev, keep=a.keep)), flush=True)
 
 
 if __name__ == "__main__":
