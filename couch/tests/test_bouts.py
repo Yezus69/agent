@@ -593,3 +593,17 @@ def test_the_far_critic_credits_a_held_decision_with_the_value_it_led_to_less_th
     for wrong in (2.0 * GAMMA ** 29 + GAMMA ** 30 - 0.25, 2.0 * GAMMA ** 29 + GAMMA ** 31 - 1.0, 2.0 * GAMMA ** 29, 2.0 * GAMMA ** 29 + GAMMA ** 31 * 0.25 - 0.25):
         assert not torch.allclose(got, wrong * first, rtol=1e-4, atol=1e-5), "an off-by-one bootstrap, the present value in place of the next, or no critic must not pass"
     assert float(w.T.abs().sum()) == 0.0, "with the far critic the linear critic's term stays out of the credit"
+
+
+def test_fresh_ground_pays_a_place_once_per_life_and_nothing_for_standing():
+    from scripts.one import Fresh
+    f = Fresh(2, cap=8, k=2, every=1)
+    lit, none = np.ones(2, bool), np.zeros(2, bool)
+    a, b = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    assert f(a, lit, np.ones(2, bool), 0).tolist() == [1.0, 1.0], "a life that has been nowhere finds every place new"
+    assert f(a, lit, none, 1).tolist() == [1.0, 1.0], "until it holds as many places as it compares against"
+    assert np.allclose(f(a, lit, none, 2), [0.0, 0.0], atol=1e-6), "standing where it stood pays nothing"
+    out = f(b, lit, none, 3)
+    assert np.isclose(out[0], 1.0) and np.isclose(out[1], 0.0, atol=1e-6), "new ground is new, old ground is not"
+    assert f(a, np.array([True, False]), np.array([False, True]), 4).tolist()[1] == 0.0, "a dark tick reads nothing"
+    assert f(b, lit, none, 5)[1] == 1.0, "a new life has been nowhere, whatever the last one saw"

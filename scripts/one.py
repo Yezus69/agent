@@ -1243,6 +1243,27 @@ class OwnRecord:
         return np.where(np.isfinite(self.peak), self.peak, 0.0).astype(np.float32)
 
 
+class Fresh:
+    def __init__(self, n, cap=600, k=4, every=10):
+        self.mem, self.cnt, self.cap, self.k, self.every = None, np.zeros(n, np.int64), cap, k, every
+
+    @torch.no_grad()
+    def __call__(self, e, lit, born, t):
+        e, lit = e.float(), np.asarray(lit, bool)
+        if self.mem is None:
+            self.mem = torch.zeros(len(e), self.cap, e.shape[1], device=e.device)
+        self.cnt[np.asarray(born, bool)] = 0
+        have = torch.as_tensor(np.minimum(self.cnt, self.cap), device=e.device)
+        sims = torch.einsum("nd,ncd->nc", e, self.mem).masked_fill(torch.arange(self.cap, device=e.device)[None] >= have[:, None], -2.0)
+        near = sims.topk(self.k, -1).values.mean(-1).cpu().numpy()
+        out = np.where(self.cnt >= self.k, np.clip(1.0 - near, 0.0, 2.0), 1.0)
+        if t % self.every == 0 and lit.any():
+            i = np.flatnonzero(lit)
+            self.mem[torch.as_tensor(i, device=e.device), torch.as_tensor(self.cnt[i] % self.cap, device=e.device)] = e[torch.as_tensor(i, device=e.device)]
+            self.cnt[i] += 1
+        return np.where(lit, out, 0.0).astype(np.float32)
+
+
 class StarSense:
     def __init__(self, key, n, dev, q=0.995, hold=20, win=8, need=5, near=2.0):
         self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
@@ -2588,6 +2609,9 @@ def play(a):
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
     own_rec, up_true, landed = OwnRecord(n), np.zeros(n, np.float32), np.zeros(n, bool)
+    fresh_mem, nov_med, sense_new = Fresh(n) if a.pay_new > 0 else None, None, np.zeros(n, np.float32)
+    if a.pay_new > 0 and (nov is None or not a.novelty_progress):
+        raise SystemExit("--pay-new reads the rarity memory: run it with --novelty-progress 1")
     if a.oracle_up:
         from climb_read import SUMMIT
     payw = np.full((max(int(a.pay_window), 1), n), np.nan)
@@ -2793,6 +2817,7 @@ def play(a):
                 with torch.no_grad():
                     spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
+                spot_now, nv_now = spot, nv
                 if a.novelty_progress:
                     phi_np = nv
                 if a.novelty_reward > 0:
@@ -2820,7 +2845,7 @@ def play(a):
                 phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
-                if a.pay_own > 0:
+                if a.pay_own > 0 or a.pay_new > 0:
                     continue
                 lives.paid[i] += v
                 acc["own_up"] += v
@@ -2833,6 +2858,19 @@ def play(a):
                     acc["own_up"] += gain[i]
                     ring.reward(row, int(i), float(gain[i]))
                     pay_now[i] += gain[i] if a.write_progress else 0.0
+            if a.pay_new > 0:
+                epi = fresh_mem(spot_now, lit_now, born, t)
+                if lit_now.any():
+                    nov_med = float(np.median(nv_now[lit_now])) if nov_med is None else 0.999 * nov_med + 0.001 * float(np.median(nv_now[lit_now]))
+                sense_new = (epi * np.clip(nv_now / max(nov_med or 0.0, 1e-6), 1.0, a.pay_new_top)).astype(np.float32) if nov.m >= 4 * nov.k else np.zeros(n, np.float32)
+                for i in np.flatnonzero(sense_new > 0):
+                    v = a.pay_new * float(sense_new[i])
+                    lives.paid[i] += v
+                    acc["own_up"] += v
+                    ring.reward(row, int(i), v)
+                    pay_now[i] += v if a.write_progress else 0.0
+            sense_now = up_true if a.oracle_up else sense_new if a.pay_new > 0 else phis
+            record_now = np.asarray(lives.paid, np.float32) if a.pay_new > 0 else own_rec.state()
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -3051,7 +3089,7 @@ def play(a):
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if dump is not None:
-                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, up_true if a.oracle_up else phis, fresh, own_rec.state())
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, sense_now, fresh, record_now)
             if (stuck | astray).any():
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
@@ -3064,7 +3102,7 @@ def play(a):
             if writer is not None:
                 if a.bout > 0:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw,
-                               far_x=torch.cat([h.float(), torch.as_tensor(np.stack([own_rec.state(), up_true if a.oracle_up else phis], -1), device=dev, dtype=torch.float32)], -1) if a.far else None)
+                               far_x=torch.cat([h.float(), torch.as_tensor(np.stack([record_now, sense_now], -1), device=dev, dtype=torch.float32)], -1) if a.far else None)
                 else:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sense=sense_t)
                 writer.flush()
@@ -3263,6 +3301,8 @@ def play_args(argv):
     ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off; -1: no tokens)")
     ap.add_argument("--far", default="", help="held decisions take their credit from this critic (couch/agent/far.py: not linear in the trunk state, sees minutes ahead; re-read whenever the file changes) instead of the linear one")
     ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
+    ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
+    ap.add_argument("--pay-new-top", type=float, default=5.0)
     ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
