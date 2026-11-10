@@ -1,4 +1,4 @@
-# State (core, 2026-11-10 noon): every pay tried is maximised at its cheapest point, never on the path. True height: a dash up a dead-end face (R548, corrects R538/R544). Pixel new ground: the camera (R543, R549). The learner follows its pay within an hour; no pay yet means the path. RUNNING: O114-cells and O115-nocam, both end about 13:25
+# State (core, 2026-11-10 noon): every pay tried is maximised at its cheapest point, never on the path. True height: a dash up a dead-end face (R548, corrects R538/R544). Pixel new ground: the camera (R543, R549). The learner follows its pay within an hour; no pay yet means the path. NOTHING RUNNING: the owner stopped O114-cells and O115-nocam at 12:25 (D064, R552, R553) and decides what comes next
 
 ## The owner's direction (his words)
 
@@ -46,16 +46,13 @@
   launches at tick one (R546, R547); the critic trainers of O112/O113 died of GPU memory at minutes 42 and 50 (fixed: the
   trainer no longer keeps a second copy of its data).
 
-## Running, and exactly what to do next
+## Stopped, and what is open
 
-- O114-cells (oracle, quarantined; 5 x 24): the same new-ground pay on a perfect place sense - the true position of the
-  ground last stood on (--oracle-place 400, couch/agent/far.py true_place; start memory scripts/true_mem.py). Asks whether
-  a place pay sends this learner up the path at all when no camera can move the sense.
-- O115-nocam (diagnostic, per-game knowledge, never the mechanism; 5 x 24 + twin): O112-plain's pixel pay with the four
-  camera buttons never pressed or credited (--pad-off 3,4,5,6). Asks whether the camera is the only hole.
-- Read both at the end: path_held_5s lives above 1,400 / 1,600 / 2,000 / 2,600 and share of course ticks on the path above
-  1,400 against frozen play (O112-plain's twin, O103-dump b09 arms, O115's own camera-off twin); the map
-  (read/map.py beside O113-told3) and one sheet of the highest life before any number is believed.
+- O114-cells (oracle, quarantined; the new-ground pay on the true position, --oracle-place 400) and O115-nocam (the pixel
+  pay with the four camera buttons off, --pad-off 3,4,5,6, + twin) were stopped at live minute 47 of 100 on his word,
+  cleanly (touch <run>/STOP in every process and pool directory; state kept). Both UP, not verdicts: one life of 147 and
+  none of 105 held 1,400 on the path, as frozen play does. Their shared pay was the wrong one to run (scored after launch).
+- His question stands and is his to answer: what the compute should go to. Launch nothing before he says.
 - Built, not yet run: --pay-nodes (count-based place pay, scripts/one.py Nodes). Nothing more until the owner answers.
 - Beside live runs: twelve processes leave 18 GB of RAM and no swap; a smoke card for any new play-loop wiring.
 
