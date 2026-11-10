@@ -68,6 +68,24 @@ def enclosed(arms, still, same=0.95, other=0.7, ahead=50, most=4000, seed=0):
     return (torch.cat(A), torch.cat(P)) if A else None, {"pairs": n_pairs, "frames_with_a_return": n_spans}
 
 
+@torch.no_grad()
+def anchors(D, sense, same=0.95, other=0.7, ahead=50):
+    ticks = np.flatnonzero(D["at"] >= 0)
+    n, K = D["lid"].shape[1], len(ticks)
+    E = torch.stack([sense(D["tok"][D["at"][t]]).float() for t in ticks])
+    lid, lit = torch.as_tensor(D["lid"][ticks], device=E.device), torch.as_tensor(D["lit"][ticks], device=E.device)
+    back = torch.zeros(K, n, dtype=torch.long, device=E.device)
+    for j in range(2, ahead + 1):
+        ok = ((E[:-j] * E[j:]).sum(-1) >= same) & (lid[:-j] == lid[j:]) & lit[:-j] & lit[j:]
+        back[:-j] = torch.where(ok, torch.full_like(back[:-j], j), back[:-j])
+    own = torch.arange(K, device=E.device)[:, None].expand(K, n).clone()
+    anc = own.clone()
+    for j in range(ahead - 1, 0, -1):
+        far_ = ((E[:-j] * E[j:]).sum(-1) <= other) & lit[j:] & (back[:-j] > j) & (anc[j:] == own[j:])
+        anc[j:] = torch.where(far_, own[:-j], anc[j:])
+    return ticks, anc.cpu().numpy()
+
+
 def some(arms, n, rng):
     D = arms[int(rng.integers(len(arms)))][0]
     ticks = np.flatnonzero(D["at"] >= 0)
@@ -263,6 +281,18 @@ def main():
         net.m.copy_(R.mean(0))
         net.s.copy_(R.std(0).clamp(min=1e-3))
     teach = lambda q: F.normalize((q - still2.m) @ still2.W, dim=-1)
+    spans = []
+    for D, _, _, _, _ in arms:
+        tk, anc = anchors(D, still)
+        spans.append((D, tk, anc, np.nonzero(anc != np.arange(len(tk))[:, None])))
+    cover = []
+    for D, tr in test:
+        tk, anc = anchors(D, still)
+        T = min(len(tr["fp"]), len(D["lid"]))
+        ok = tk < T
+        fp = tr["fp"][tk[ok]] & D["lit"][tk[ok]]
+        cover.append((int((fp & (anc[ok] != np.arange(len(tk))[ok, None])).sum()), int(fp.sum()), int((~fp & (anc[ok] != np.arange(len(tk))[ok, None])).sum()), int((~fp).sum())))
+    print(json.dumps({"looks_tied_to_their_return": {"train_frames": [int(len(sp[3][0])) for sp in spans], "held_out_first_person_frames_tied": [c[0] for c in cover], "of": [c[1] for c in cover], "other_frames_tied": [c[2] for c in cover], "of_other": [c[3] for c in cover]}}), flush=True)
     fs = {"place": net, "still": still, "still2": still2, "where": lambda x: where(x, *tstat)}
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     log, t0 = [], time.time()
@@ -273,22 +303,16 @@ def main():
             net.train()
             log.append(row)
             print(json.dumps(row), flush=True)
-        if a.again and step == a.again:
-            net.eval()
-            more, n2 = enclosed(arms, net, same=a.same2, other=a.other2, most=20000, seed=1)
-            net.train()
-            if more is not None:
-                extra = (torch.cat([extra[0], more[0]]), torch.cat([extra[1], more[1]]))
-            print(json.dumps({"enclosed_again": n2, "pairs_in_fit": len(extra[0])}), flush=True)
-        A, P, _ = batch(arms, 256, 1, rng)
+        D, tk, anc, moved = spans[int(rng.integers(len(spans)))]
+        i = rng.integers(0, len(moved[0]), 384)
+        k = np.concatenate([rng.integers(0, len(tk), 384), moved[0][i]])
+        b = np.concatenate([rng.integers(0, anc.shape[1], 384), moved[1][i]])
         with torch.no_grad():
-            pa, pp, pr = pooled(A, *tstat), pooled(P, *tstat), pooled(some(arms, 384, rng), *tstat)
-            want = teach(pr) @ teach(pr).T
-        i = torch.as_tensor(rng.integers(0, len(extra[0]), 256), device=dev)
-        zr = net.of(pr)
-        keep = ((zr @ zr.T - want) ** 2).mean()
-        same = ((1.0 - (net.of(pa) * net.of(pp)).sum(-1)) ** 2).mean() + ((1.0 - (net.of(extra[0][i]) * net.of(extra[1][i])).sum(-1)) ** 2).mean()
-        loss = keep + same
+            want = teach(pooled(frames(D, tk[anc[k, b]], b), *tstat))
+        keep = (1.0 - (net(frames(D, tk[k], b)) * want).sum(-1))
+        same = keep[384:].mean()
+        loss = keep.mean()
+        keep = keep[:384].mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0))
