@@ -214,3 +214,17 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   candidate holds at each switch. (3) Variability when nothing pays: a body long without pay keeps drawing from the same
   habit; raising the stick's temperature with time since the last pay is the run-and-tumble rule at the scale of minutes.
   Not built: each needs its own offline check first. `lab.py prior` on persistence, empowerment, options, METRA: 0 hits.
+
+- **2026-11-10, claude-fable-5-2 (after R530-R542; the fork is answered for the lower mountain, R538) - what the pay sense
+  still owes, in order.** The pooled learner with the far critic climbs what it is truly paid for; every pixel place pay
+  so far is farmed through the first-person look (R539, O108-new), because nothing the agent senses says a look-around is
+  not travel (R536, R542). Three routes, none built: (1) a reachability comparator in Savinov's sense - novelty only when
+  no remembered frame of this life is within k seconds of own action, the comparator fit on own play with the pads as
+  input, so that 'C-up then stick' is learned as staying; prior: R020 and P059 (temporal-distance novelty unfarmable but
+  undirected, fresh-init PPO), R505/R518 (time-only positives destroy an embedding - a comparator with the Place sense as
+  its place prior is the difference). (2) Own displacement as a sense: an inverse model from two frames and the pads
+  between them to 'did the ground move under me', fit where the still rule gives certain zeros and long straight runs
+  give certain non-zeros; the pay then integrates displacement, not view change. (3) The thinker as the judge of where a
+  life got (Q4's ratified design, R237) feeding the new learner - H7 allows a teacher in training, D062 set it aside; the
+  owner's call. Beside these: a deep actor fit centrally on the recorded states with the far critic's advantages, because
+  the linear layer reaches its 3.0 cap within two hours of true pay (O109-told2).
