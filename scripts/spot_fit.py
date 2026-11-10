@@ -27,14 +27,42 @@ class Spot(nn.Module):
         return F.normalize(self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2)), dim=-1)
 
 
-def fit_still(still, arms, rng, n=40000):
+def fit_still(still, arms, rng, n=40000, extra=None):
     A, P, N = [], [], []
     for _ in range(n // 2000):
         a_, p_, n_ = batch(arms, 2000, 1, rng)
         A.append(pooled(a_, still.mu, still.sd))
         P.append(pooled(p_, still.mu, still.sd))
         N.append(pooled(n_[:, 0], still.mu, still.sd))
-    return still.fit(torch.cat(A), torch.cat(P), torch.cat(N))
+    return still.fit(torch.cat(A), torch.cat(P), torch.cat(N), extra=extra)
+
+
+@torch.no_grad()
+def enclosed(arms, still, thr=0.9, gap=150, ahead=6):
+    A, P, n_pairs = [], [], 0
+    for D, pos, runs, pool, _ in arms:
+        body = {int(q): int(b) for b, q in pos[:, :2]}
+        qs = sorted(body)
+        mid = np.array([runs[q][len(runs[q]) // 2] for q in qs])
+        bs = np.array([body[q] for q in qs])
+        E = embed(still, frames(D, mid, bs)).cpu().numpy()
+        lid = D["lid"][mid, bs]
+        first, last = np.array([runs[q][0] for q in qs]), np.array([runs[q][-1] for q in qs])
+        ia, ip = [], []
+        for i in range(len(qs)):
+            for j in range(i + 2, min(len(qs), i + ahead + 1)):
+                if bs[j] != bs[i] or lid[j] != lid[i] or first[j] - last[i] > gap:
+                    break
+                if float(E[i] @ E[j]) >= thr:
+                    for m in range(i + 1, j):
+                        ia.append(i)
+                        ip.append(m)
+                    break
+        if ia:
+            A.append(pooled(frames(D, mid[ia], bs[ia]), still.mu, still.sd))
+            P.append(pooled(frames(D, mid[ip], bs[ip]), still.mu, still.sd))
+            n_pairs += len(ia)
+    return (torch.cat(A), torch.cat(P)) if A else None, n_pairs
 
 
 def runs_of(ok):
@@ -92,10 +120,11 @@ def batch(arms, B, K_neg, rng, far_s=300, press=0.5):
 
 
 def truth(run, T):
-    D = telemetry(run)
-    lv, pos, act = D["level"][:T], D["pos"][:T], None
+    from arrow import telemetry as full
+    D = full(run)
+    lv, pos = D["level"][:T], D["pos"][:T]
     c = (lv == 9) & (np.abs(pos[..., 0]) + np.abs(pos[..., 2]) > 0)
-    return {"pos": pos, "course": c, "lv": lv}
+    return {"pos": pos, "course": c, "lv": lv, "fp": D["action"][:T] == 0x0C000227}
 
 
 @torch.no_grad()
@@ -130,9 +159,24 @@ def evaluate(fs, test, rng, n=6000):
         z = np.concatenate(Z[k])
         s = (z[i] * z[j]).sum(1)
         out[k] = {"near_far_auc": round(auc(s[near][:n], s[farm][:n]), 4), "pairs": [int(near.sum()), int(farm.sum())]}
-    cam, mov = {k: [] for k in fs}, {k: [] for k in fs}
+    cam, mov, fpv = {k: [] for k in fs}, {k: [] for k in fs}, {k: [] for k in fs}
     for D, tr in test:
         T = min(len(D["at"]), len(tr["pos"])) - 40
+        ok_t = (D["at"][:T] >= 0)[:, None] & D["lit"][:T] & tr["course"][:T]
+        ft, fb = np.nonzero(ok_t & tr["fp"][:T])
+        if len(ft) > 50:
+            sel = rng.choice(len(ft), min(3000, len(ft)), replace=False)
+            ft, fb = ft[sel], fb[sel]
+            ut = np.full(len(ft), -1)
+            for q, (t0, b0) in enumerate(zip(ft, fb)):
+                lo_, hi_ = max(0, t0 - 100), min(T, t0 + 100)
+                cand = np.flatnonzero(ok_t[lo_:hi_, b0] & ~tr["fp"][lo_:hi_, b0] & (D["lid"][lo_:hi_, b0] == D["lid"][t0, b0]) & (np.linalg.norm(tr["pos"][lo_:hi_, b0] - tr["pos"][t0, b0], axis=1) < 50))
+                if len(cand):
+                    ut[q] = lo_ + cand[rng.integers(len(cand))]
+            okf = ut >= 0
+            for k, f in fs.items():
+                if okf.sum() > 10:
+                    fpv[k].append((embed(f, frames(D, ft[okf], fb[okf])) * embed(f, frames(D, ut[okf], fb[okf]))).sum(1).cpu().numpy())
         pos, runs, _, _ = mine(D)
         pick = pos[rng.choice(len(pos), min(6000, len(pos)), replace=False)] if len(pos) else pos
         t = np.array([runs[q][i] for _, q, i, _ in pick], np.int64)
@@ -154,6 +198,9 @@ def evaluate(fs, test, rng, n=6000):
         if cam[k] and mov[k]:
             c_, m_ = np.concatenate(cam[k]), np.concatenate(mov[k])
             out[k] |= {"same_spot_camera_pressed_cos": round(float(np.median(c_)), 4), "moved_300u_in_3s_cos": round(float(np.median(m_)), 4), "camera_vs_move_auc": round(auc(c_, m_), 4), "n": [len(c_), len(m_)]}
+            if fpv[k]:
+                f_ = np.concatenate(fpv[k])
+                out[k] |= {"same_spot_first_person_cos": round(float(np.median(f_)), 4), "first_person_vs_move_auc": round(auc(f_, m_), 4), "n_first_person": len(f_)}
     return out
 
 
@@ -190,7 +237,10 @@ def main():
     blank = Spot().to(dev).eval()
     still = Still(*tstat).to(dev)
     print(json.dumps({"still": fit_still(still, arms, np.random.default_rng(a.seed + 1))}), flush=True)
-    fs = {"spot": net, "still": still, "untrained": blank, "where": lambda x: where(x, *tstat)}
+    extra, n_enc = enclosed(arms, still)
+    still2 = Still(*tstat).to(dev)
+    print(json.dumps({"enclosed_pairs": n_enc, "still2": fit_still(still2, arms, np.random.default_rng(a.seed + 1), extra=extra)}), flush=True)
+    fs = {"spot": net, "still": still, "still2": still2, "untrained": blank, "where": lambda x: where(x, *tstat)}
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     log, t0 = [], time.time()
     for step in range(a.steps + 1):
@@ -210,7 +260,7 @@ def main():
         opt.step()
         if step % 250 == 0:
             print(json.dumps({"step": step, "loss": round(float(loss.detach()), 4), "grad": round(gn, 4), "acc": round(float((lg.argmax(1) == 0).float().mean()), 4)}), flush=True)
-    torch.save({"net": net.state_dict(), "still": still.state_dict(), "log": log, "train": a.train}, out / "spot.pt")
+    torch.save({"net": net.state_dict(), "still": still.state_dict(), "still2": still2.state_dict(), "log": log, "train": a.train}, out / "spot.pt")
     json.dump({"args": vars(a), "log": log}, open(out / "fit.json", "w"), indent=1)
 
 

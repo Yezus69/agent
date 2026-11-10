@@ -15,7 +15,7 @@ p_success: 0.4
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b --steps 1000 --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b33a --test $R/b09d $R/b33b --steps 0 --device cuda:2 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
 
@@ -38,4 +38,13 @@ but loses place across lives, 0.82-0.86 against 0.90 - it solves its task inside
 anchor and positive of still stretches and kept along the 64 directions where still frames of the same life at least 30 s
 apart differ most. Nothing iterated, nothing to overfit. Both are read; the conv net for 1,000 steps only.
 
-Launches: a plumbing pass, two interim fits while O103-dump was recording, the full fit on the whole hour.
+Launches: a plumbing pass, two interim fits while O103-dump was recording, the full fit on the whole hour (R533).
+
+Second amendment, after R533 and O107-seen's minute 60 (the pooled learner paid by this sense learned to press C-up and
+stand; offline a first-person look reads as new ground). The stillness rule covers a camera press but not a look-around,
+where the stick turns the view and the body stays. Added without telemetry: when two still stretches of one life within
+15 s read as the same place (cosine 0.9 or more in the first fit), every still stretch between them is that place too -
+those pairs join the within-place scatter at half its weight (still2). New read on held-out arms: cosine between a
+first-person frame and a third-person frame of the same body within 50 units and 10 s (telemetry names the first-person
+frames for evaluation only), and its AUC against 300 units of travel; near-far place AUC must not fall. Three train arms
+and two held-out arms, so it fits beside the running pools; the conv net is not refit.

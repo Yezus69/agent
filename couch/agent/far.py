@@ -157,10 +157,13 @@ class Still(nn.Module):
         return nn.functional.normalize((pooled(x, self.mu, self.sd) - self.m) @ self.W, dim=-1)
 
     @torch.no_grad()
-    def fit(self, A, P, N, eps=0.05):
+    def fit(self, A, P, N, eps=0.05, extra=None, share=0.5):
         A, P, N = A.double(), P.double(), N.double()
         self.m.copy_(A.mean(0).float())
         Sw, Sb = (A - P).T @ (A - P) / len(A), (A - N).T @ (A - N) / len(A)
+        if extra is not None:
+            d = (extra[0] - extra[1]).double()
+            Sw = (1.0 - share) * Sw + share * (d.T @ d) / len(d)
         lw, Qw = torch.linalg.eigh(Sw + eps * Sw.diagonal().mean() * torch.eye(len(Sw), dtype=Sw.dtype, device=Sw.device))
         Wh = Qw / lw.sqrt()
         lb, Qb = torch.linalg.eigh(Wh.T @ Sb @ Wh)
