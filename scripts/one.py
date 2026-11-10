@@ -492,7 +492,6 @@ class Bouts(Writer):
         self.far, self.far_seen, self.far_acc = None, None, [0.0, 0.0, 0.0, 0]
         if getattr(a, "far", ""):
             self.far_load()
-            assert self.far is not None, f"--far {a.far} holds no critic"
 
     def far_load(self):
         from couch.agent import far
@@ -562,7 +561,7 @@ class Bouts(Writer):
             v = self.far(torch.cat([fx0, fx1]))[:, self.far_gi]
             rc = r + g * v[self.n:] * live[:, 0] - v[:self.n]
             self.far_acc = [self.far_acc[0] + float(v[:self.n].sum()), self.far_acc[1] + float((v[:self.n] ** 2).sum()), self.far_acc[2] + float(rc.abs().sum()), self.far_acc[3] + self.n]
-        else:
+        elif not getattr(self.a, "far", ""):
             self.tq.append((E, g * c1 - c0))
             if len(self.tq) >= 4:
                 self.flush_t()
@@ -672,7 +671,7 @@ class Bouts(Writer):
         ra, rv = math.exp(-a.write_every / a.write_window), math.exp(-a.write_every / a.write_window_v)
         xs = torch.cat([b[1][1][b[3]] for b in self.buf]) if self.buf else torch.zeros(0, self.da, device=self.dev)
         xt = torch.cat([b[1][1][b[5]] for b in list(self.buf)[-32:]]) if self.buf else xs
-        if self.far is not None:
+        if getattr(a, "far", ""):
             self.far_load()
             s0, s1, s2, k = self.far_acc
             if k:
@@ -684,7 +683,7 @@ class Bouts(Writer):
         pool, lead = getattr(a, "pool", ""), not getattr(a, "pool", "") or bool(a.pool_lead)
         own = None
         if pool or (a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32):
-            own = self.pooled({"td": self.Bc if self.far is not None else self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
+            own = self.pooled({"td": self.Bc if getattr(a, "far", "") else self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
                                "ng": self.ng, "ngs": self.ngs, "nl": self.nl, "nls": self.nls})
         if pool and not lead:
             self.follow(xs)
@@ -2577,6 +2576,12 @@ def play(a):
     if a.novelty_space == "where":
         from couch.agent.one import where
         tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
+    still = None
+    if a.novelty_space == "still":
+        from couch.agent.far import Still
+        st = torch.load(a.spot, map_location="cpu", weights_only=False)["still"]
+        still = Still(st["mu"], st["sd"]).to(dev).eval()
+        still.load_state_dict(st)
     if nov is not None and a.novelty_from:
         nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
@@ -2786,7 +2791,7 @@ def play(a):
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
                 with torch.no_grad():
-                    spot = e_now if a.novelty_space == "view" else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
+                    spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
                 if a.novelty_progress:
                     phi_np = nv
@@ -3363,7 +3368,8 @@ def play_args(argv):
     ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
     ap.add_argument("--novelty-reward", type=float, default=0.0, help="the learner is paid this times the rarity of where each body is, each lit tick, centred and scaled by its running mean and spread (places habituate as the memory fills; 0: off)")
     ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
-    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where"), help="view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
+    ap.add_argument("--spot", default="", help="the fitted place senses of scripts/spot_fit.py (spot.pt) for --novelty-space still")
+    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where", "still"), help="still: pooled token statistics whitened by what changes on the screen while the agent's own stick is still and kept where far moments of one life differ (couch/agent/far.py Still, fit from the agent's own pads; R532); view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
     ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
     ap.add_argument("--novelty-top", type=float, default=1.0, help="rarity is read up to this many times its running 1-99 percent range (1: everything beyond the 99th percentile reads the same, so records stop where the scale ends; large: open-ended)")
     ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")

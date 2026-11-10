@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from climb_read import SUMMIT, telemetry
 from couch.agent import far
+from couch.agent.far import Still, pooled
 from couch.agent.one import GRID, K, STILL, tok, where
 
 
@@ -26,40 +27,14 @@ class Spot(nn.Module):
         return F.normalize(self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2)), dim=-1)
 
 
-def pooled(x, mu, sd):
-    v = (tok(x.reshape(-1, *GRID, K)) - mu) / sd
-    p3 = lambda u: torch.sign(u.mean((1, 2))) * u.abs().pow(3.0).mean((1, 2)).pow(1.0 / 3.0)
-    return torch.cat([p3(v), v.mean((1, 2)), v[:, :8].mean((1, 2)), v[:, 7:].mean((1, 2)), v[:, :, :10].mean((1, 2)), v[:, :, 10:].mean((1, 2)), v[:, 4:11, 5:15].mean((1, 2)), v.std((1, 2))], -1)
-
-
-class Still(nn.Module):
-    def __init__(self, mu, sd, d=512, k=64):
-        super().__init__()
-        self.register_buffer("mu", mu)
-        self.register_buffer("sd", sd)
-        self.register_buffer("m", torch.zeros(d))
-        self.register_buffer("W", torch.zeros(d, k))
-
-    def forward(self, x):
-        return F.normalize((pooled(x, self.mu, self.sd) - self.m) @ self.W, dim=-1)
-
-    @torch.no_grad()
-    def fit(self, arms, rng, n=40000, eps=0.05):
-        A, P, N = [], [], []
-        for _ in range(n // 2000):
-            a_, p_, n_ = batch(arms, 2000, 1, rng)
-            A.append(pooled(a_, self.mu, self.sd))
-            P.append(pooled(p_, self.mu, self.sd))
-            N.append(pooled(n_[:, 0], self.mu, self.sd))
-        A, P, N = torch.cat(A).double(), torch.cat(P).double(), torch.cat(N).double()
-        self.m.copy_(A.mean(0).float())
-        Sw, Sb = (A - P).T @ (A - P) / len(A), (A - N).T @ (A - N) / len(A)
-        lw, Qw = torch.linalg.eigh(Sw + eps * Sw.diagonal().mean() * torch.eye(len(Sw), dtype=Sw.dtype, device=Sw.device))
-        Wh = Qw / lw.sqrt()
-        lb, Qb = torch.linalg.eigh(Wh.T @ Sb @ Wh)
-        k = self.W.shape[1]
-        self.W.copy_((Wh @ Qb[:, -k:]).float())
-        return {"between_over_within_top": [round(float(v), 2) for v in lb[-5:].flip(0)], "kept": k, "between_over_within_last_kept": round(float(lb[-k]), 3)}
+def fit_still(still, arms, rng, n=40000):
+    A, P, N = [], [], []
+    for _ in range(n // 2000):
+        a_, p_, n_ = batch(arms, 2000, 1, rng)
+        A.append(pooled(a_, still.mu, still.sd))
+        P.append(pooled(p_, still.mu, still.sd))
+        N.append(pooled(n_[:, 0], still.mu, still.sd))
+    return still.fit(torch.cat(A), torch.cat(P), torch.cat(N))
 
 
 def runs_of(ok):
@@ -214,7 +189,7 @@ def main():
     net = Spot().to(dev)
     blank = Spot().to(dev).eval()
     still = Still(*tstat).to(dev)
-    print(json.dumps({"still": still.fit(arms, np.random.default_rng(a.seed + 1))}), flush=True)
+    print(json.dumps({"still": fit_still(still, arms, np.random.default_rng(a.seed + 1))}), flush=True)
     fs = {"spot": net, "still": still, "untrained": blank, "where": lambda x: where(x, *tstat)}
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     log, t0 = [], time.time()

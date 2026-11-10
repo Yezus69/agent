@@ -94,7 +94,8 @@ def read(run, fs, dev, seed=0):
 
 
 def main():
-    from spot_fit import Spot, Still
+    from spot_fit import Spot
+    from couch.agent.far import Still
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--spot", default="")
