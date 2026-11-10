@@ -22,7 +22,7 @@ command: |
   mkdir -p $A/pool $A/saves
   test -f $A/pool/world.pt || cp $W $A/pool/world.pt
   rm -f $A/pool/STOP
-  $P scripts/learn.py --out $A/pool --online 1 --gb 12 --warm 50000 --minutes 14390 --every 1000 --device cuda:0 > $LAB_RUN/learn.log 2>&1 &
+  $P scripts/learn.py --out $A/pool --online 1 --gb 10 --warm 50000 --minutes 14390 --every 1000 --device cuda:0 > $LAB_RUN/learn.log 2>&1 &
   for k in 0 1 2; do
     $P scripts/act.py --run $LAB_RUN/a$k --pool $A/pool --name a$k --saves $A/saves/a$k --envs 24 --minutes 14400 --device cuda:1 --gpus 1 --seed $((51 + k)) --archive $((k == 0)) > $LAB_RUN/a$k.log 2>&1 &
   done

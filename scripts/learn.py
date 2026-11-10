@@ -226,12 +226,13 @@ def main():
     step, played = 0, 0
     src = Path(a.init) if a.init else out / "world.pt" if (out / "world.pt").exists() else None
     if src is not None:
-        st = torch.load(src, map_location=dev, weights_only=False)
+        st = torch.load(src, map_location="cpu", weights_only=False)
         world.load_state_dict(st["world"])
         step, played = int(st["step"]), int(st.get("played", 0))
         for k, o in opts.items():
             if k in st.get("opts", {}):
                 o.load_state_dict(st["opts"][k])
+        del st
     print(json.dumps({"params_m": {k: round(sum(p.numel() for p in v) / 1e6, 2) for k, v in g.items()}, "from": str(src), "step": step}), flush=True)
     publish = lambda: atomic({"world": {k: v for k, v in world.state_dict().items() if k.startswith(POLICY)}, "size": a.size, "step": step}, out / "policy.pt")
     save = lambda: atomic({"world": world.state_dict(), "opts": {k: o.state_dict() for k, o in opts.items()}, "size": a.size, "step": step, "played": played}, out / "world.pt")
