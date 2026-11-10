@@ -15,7 +15,7 @@ p_success: 0.4
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b33a --test $R/b09d $R/b33b --steps 0 --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b33a --test $R/b09d $R/b33b --steps 3000 --lr 1e-3 --device cuda:2 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
 
@@ -55,3 +55,9 @@ Third amendment, after R536 (enclosing by still stretches found 278 pairs and cl
 between them - whatever it shows - was seen from within a few seconds of that place. Frames in between that read as
 somewhere else (cosine 0.7 or less) join the within-place scatter as pairs with the first frame, at half its weight.
 No telemetry, no rule about which button does what. Same reads as the second amendment.
+
+Fourth amendment (the frame-level rule found 787,020 pairs and lifted place across lives to 0.948, but the first-person
+cosine only from 0.28 to 0.31: a linear whitening cannot fold an arbitrary look-around into one place). A small net on the
+same pooled statistics (couch/agent/far.py Place, 512-512-64) is fit to copy the linear sense's cosine between random
+frames - so place across lives is kept by construction - except on still pairs and on the enclosed pairs, where its
+cosine is pulled to one. 3,000 steps; read on the held-out arms beside both linear senses. The conv net is retired.

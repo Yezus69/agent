@@ -170,3 +170,19 @@ class Still(nn.Module):
         k = self.W.shape[1]
         self.W.copy_((Wh @ Qb[:, -k:]).float())
         return {"between_over_within_top": [round(float(v), 2) for v in lb[-5:].flip(0)], "kept": k, "between_over_within_last_kept": round(float(lb[-k]), 3)}
+
+
+class Place(nn.Module):
+    def __init__(self, mu, sd, k=64, w=512):
+        super().__init__()
+        self.register_buffer("mu", mu.clone())
+        self.register_buffer("sd", sd.clone())
+        self.register_buffer("m", torch.zeros(8 * K))
+        self.register_buffer("s", torch.ones(8 * K))
+        self.f = nn.Sequential(nn.Linear(8 * K, w), nn.GELU(), nn.Linear(w, w), nn.GELU(), nn.Linear(w, k))
+
+    def of(self, q):
+        return nn.functional.normalize(self.f((q - self.m) / self.s), dim=-1)
+
+    def forward(self, x):
+        return self.of(pooled(x, self.mu, self.sd))

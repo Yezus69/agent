@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from climb_read import SUMMIT, telemetry
 from couch.agent import far
-from couch.agent.far import Still, pooled
+from couch.agent.far import Place, Still, pooled
 from couch.agent.one import GRID, K, STILL, tok, where
 
 
@@ -66,6 +66,12 @@ def enclosed(arms, still, same=0.95, other=0.7, ahead=50, most=4000, seed=0):
             P.append(pooled(frames(D, ticks[tp[sel]], ba[sel]), still.mu, still.sd))
             n_pairs += len(ta)
     return (torch.cat(A), torch.cat(P)) if A else None, {"pairs": n_pairs, "frames_with_a_return": n_spans}
+
+
+def some(arms, n, rng):
+    D = arms[int(rng.integers(len(arms)))][0]
+    ticks = np.flatnonzero(D["at"] >= 0)
+    return frames(D, rng.choice(ticks, n), rng.integers(0, D["lid"].shape[1], n))
 
 
 def runs_of(ok):
@@ -243,14 +249,18 @@ def main():
         D = load(r, dev)
         test.append((D, truth(r, len(D["lid"]))))
     tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
-    net = Spot().to(dev)
-    blank = Spot().to(dev).eval()
     still = Still(*tstat).to(dev)
     print(json.dumps({"still": fit_still(still, arms, np.random.default_rng(a.seed + 1))}), flush=True)
-    extra, n_enc = enclosed(arms, still)
+    extra, n_enc = enclosed(arms, still, most=20000)
     still2 = Still(*tstat).to(dev)
     print(json.dumps({"enclosed": n_enc, "still2": fit_still(still2, arms, np.random.default_rng(a.seed + 1), extra=extra)}), flush=True)
-    fs = {"spot": net, "still": still, "still2": still2, "untrained": blank, "where": lambda x: where(x, *tstat)}
+    net = Place(*tstat).to(dev)
+    with torch.no_grad():
+        R = torch.cat([pooled(some(arms, 2000, rng), *tstat) for _ in range(6)])
+        net.m.copy_(R.mean(0))
+        net.s.copy_(R.std(0).clamp(min=1e-3))
+    teach = lambda q: F.normalize((q - still2.m) @ still2.W, dim=-1)
+    fs = {"place": net, "still": still, "still2": still2, "where": lambda x: where(x, *tstat)}
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     log, t0 = [], time.time()
     for step in range(a.steps + 1):
@@ -260,17 +270,22 @@ def main():
             net.train()
             log.append(row)
             print(json.dumps(row), flush=True)
-        A, P, N = batch(arms, a.bs, a.negs, rng)
-        za, zp, zn = net(A), net(P), net(N.flatten(0, 1)).view(a.bs, a.negs, -1)
-        lg = torch.cat([(za * zp).sum(-1, keepdim=True), torch.einsum("bk,bnk->bn", za, zn)], 1) / a.temp
-        loss = F.cross_entropy(lg, torch.zeros(a.bs, dtype=torch.long, device=dev))
+        A, P, _ = batch(arms, 256, 1, rng)
+        with torch.no_grad():
+            pa, pp, pr = pooled(A, *tstat), pooled(P, *tstat), pooled(some(arms, 384, rng), *tstat)
+            want = teach(pr) @ teach(pr).T
+        i = torch.as_tensor(rng.integers(0, len(extra[0]), 256), device=dev)
+        zr = net.of(pr)
+        keep = ((zr @ zr.T - want) ** 2).mean()
+        same = ((1.0 - (net.of(pa) * net.of(pp)).sum(-1)) ** 2).mean() + ((1.0 - (net.of(extra[0][i]) * net.of(extra[1][i])).sum(-1)) ** 2).mean()
+        loss = keep + same
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0))
         opt.step()
         if step % 250 == 0:
-            print(json.dumps({"step": step, "loss": round(float(loss.detach()), 4), "grad": round(gn, 4), "acc": round(float((lg.argmax(1) == 0).float().mean()), 4)}), flush=True)
-    torch.save({"net": net.state_dict(), "still": still.state_dict(), "still2": still2.state_dict(), "log": log, "train": a.train}, out / "spot.pt")
+            print(json.dumps({"step": step, "loss": round(float(loss.detach()), 4), "keep": round(float(keep.detach()), 4), "same": round(float(same.detach()), 4), "grad": round(gn, 4)}), flush=True)
+    torch.save({"place": net.state_dict(), "still": still.state_dict(), "still2": still2.state_dict(), "log": log, "train": a.train}, out / "spot.pt")
     json.dump({"args": vars(a), "log": log}, open(out / "fit.json", "w"), indent=1)
 
 
