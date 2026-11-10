@@ -2603,10 +2603,10 @@ def play(a):
         st = torch.load(a.spot, map_location="cpu", weights_only=False)[a.novelty_space]
         still = (Still if a.novelty_space == "still" else Place)(st["mu"], st["sd"]).to(dev).eval()
         still.load_state_dict(st)
-    gate, pooled_was, going = None, collections.deque(maxlen=3), np.ones(n, bool)
+    travel, pooled_was, going = None, collections.deque(maxlen=3), np.ones(n, bool)
     if a.pay_gate:
         assert still is not None, "--pay-gate reads the place sense's pooled statistics: run it with --novelty-space still or place"
-        gate = {k: v.to(dev) if torch.is_tensor(v) else v for k, v in torch.load(a.pay_gate, map_location="cpu", weights_only=False).items()}
+        travel = {k: v.to(dev) if torch.is_tensor(v) else v for k, v in torch.load(a.pay_gate, map_location="cpu", weights_only=False).items()}
     if nov is not None and a.novelty_from:
         nov.load(a.novelty_from, dev)
     nov_acc = [0.0, 0]
@@ -2822,11 +2822,11 @@ def play(a):
                     spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
                 spot_now, nv_now = spot, nv
-                if gate is not None:
+                if travel is not None:
                     with torch.no_grad():
                         pq = pooled(tok.to(torch.int8), still.mu, still.sd)
                         was = pooled_was[0] if len(pooled_was) == pooled_was.maxlen else pq
-                        going = (((torch.cat([pq, pq - was], -1) - gate["mu"]) @ gate["w"]) > gate["thr"]).cpu().numpy()
+                        going = (((torch.cat([pq, pq - was], -1) - travel["mu"]) @ travel["w"]) > travel["thr"]).cpu().numpy()
                     pooled_was.append(pq)
                     bacc.update(going=int((going & lit_now).sum()))
                 if a.novelty_progress:
