@@ -489,6 +489,26 @@ class Bouts(Writer):
             self.Bc, self.T = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, self.nw, self.da, self.dc, device=dev)
             self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
         self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
+        self.far, self.far_seen, self.far_acc = None, None, [0.0, 0.0, 0.0, 0]
+        if getattr(a, "far", ""):
+            self.far_load()
+            assert self.far is not None, f"--far {a.far} holds no critic"
+
+    def far_load(self):
+        from couch.agent import far
+        f = Path(self.a.far)
+        if not f.exists() or f.stat().st_mtime_ns == self.far_seen:
+            return
+        try:
+            net, meta = far.load(f, self.dev)
+        except Exception:
+            return
+        gi = [j for j, g in enumerate(net.gammas) if abs(g - self.g) < 1e-9]
+        assert gi, f"the critic has no head at the learner's discount {self.g}: {net.gammas}"
+        assert net.d == self.d, "the critic was fit on another trunk"
+        self.far, self.far_gi, self.far_seen = net, gi[0], f.stat().st_mtime_ns
+        self.stats["far_loads"] = self.stats.get("far_loads", 0) + 1
+        self.stats["far_steps"] = int(meta.get("steps", 0))
 
     def keys(self, h, s=None):
         x, xa = super().keys(h)
@@ -504,7 +524,7 @@ class Bouts(Writer):
         self.net.fast_h, self.net.fast_hb = Fh[0, :-1].contiguous(), Fh[0, -1:].contiguous()
 
     @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None):
+    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None, far_x=None):
         if not self.ready:
             return Writer.see(self, row, h, pad, lg, made, drawn, lid)
         from couch.agent.one import pad32, probs
@@ -514,12 +534,12 @@ class Bouts(Writer):
         psi[:, :NA] = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - probs(lg).float()) * m[:, None]
         psi[:, NA] = (torch.as_tensor(np.asarray(sw, np.float32), device=self.dev) - torch.as_tensor(np.asarray(p_sw, np.float32), device=self.dev)) * f
         lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
-        self.buf.append((int(row), self.keys(h), psi, m, lid, f))
+        self.buf.append((int(row), self.keys(h), psi, m, lid, f, None if far_x is None else far_x.half()))
         while len(self.buf) >= 2 and row - self.buf[0][0] >= self.a.write_keep:
             self.step()
 
     def step(self):
-        (r0, (x0, a0), psi, m, lid0, f), (r1, (x1, _), _, _, lid1, _) = self.buf[0], self.buf[1]
+        (r0, (x0, a0), psi, m, lid0, f, fx0), (r1, (x1, _), _, _, lid1, _, fx1) = self.buf[0], self.buf[1]
         self.buf.popleft()
         g, live = self.g, (lid0 == lid1).float()[:, None]
         r = torch.as_tensor(sum((self.rew.pop(k, 0.0) for k in range(r0, r1)), np.zeros(self.n)), device=self.dev, dtype=torch.float32)
@@ -537,12 +557,17 @@ class Bouts(Writer):
         self.Fa[NA] += float((psi[:, NA] ** 2).sum())
         self.nc, self.ns = self.nc + int(m.sum()), self.ns + int(f.sum())
         E, mm, ff = (self.E[self.perm], m[self.perm], f[self.perm]) if self.a.write_shuffle else (self.E, m, f)
-        dv = g * c1 - c0
-        self.tq.append((E, dv))
-        if len(self.tq) >= 4:
-            self.flush_t()
+        rc = r
+        if self.far is not None:
+            v = self.far(torch.cat([fx0, fx1]))[:, self.far_gi]
+            rc = r + g * v[self.n:] * live[:, 0] - v[:self.n]
+            self.far_acc = [self.far_acc[0] + float(v[:self.n].sum()), self.far_acc[1] + float((v[:self.n] ** 2).sum()), self.far_acc[2] + float(rc.abs().sum()), self.far_acc[3] + self.n]
+        else:
+            self.tq.append((E, g * c1 - c0))
+            if len(self.tq) >= 4:
+                self.flush_t()
         for k, i in enumerate(self.groups):
-            self.Bc[k] += torch.einsum("bij,b->ij", E[i], r[i]).double()
+            self.Bc[k] += torch.einsum("bij,b->ij", E[i], rc[i]).double()
             self.ng[k] += int(mm[i].sum())
             self.ngs[k] += int(ff[i].sum())
         self.E = self.E * live[:, :, None]
@@ -647,13 +672,19 @@ class Bouts(Writer):
         ra, rv = math.exp(-a.write_every / a.write_window), math.exp(-a.write_every / a.write_window_v)
         xs = torch.cat([b[1][1][b[3]] for b in self.buf]) if self.buf else torch.zeros(0, self.da, device=self.dev)
         xt = torch.cat([b[1][1][b[5]] for b in list(self.buf)[-32:]]) if self.buf else xs
+        if self.far is not None:
+            self.far_load()
+            s0, s1, s2, k = self.far_acc
+            if k:
+                self.stats |= {"far_v": round(s0 / k, 5), "far_v_sd": round(max(s1 / k - (s0 / k) ** 2, 0.0) ** 0.5, 5), "far_td": round(s2 / k, 6)}
+            self.far_acc = [0.0, 0.0, 0.0, 0]
         if len(xs):
             v = torch.cat([xs[:, :d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
             self.stats["v_sd"] = round(float(v.std()), 5) if len(xs) > 1 else 0.0
         pool, lead = getattr(a, "pool", ""), not getattr(a, "pool", "") or bool(a.pool_lead)
         own = None
         if pool or (a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32):
-            own = self.pooled({"td": self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
+            own = self.pooled({"td": self.Bc if self.far is not None else self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
                                "ng": self.ng, "ngs": self.ngs, "nl": self.nl, "nls": self.nls})
         if pool and not lead:
             self.follow(xs)
@@ -1198,6 +1229,21 @@ class FrontierPay:
         return out
 
 
+class OwnRecord:
+    def __init__(self, n):
+        self.peak = np.full(n, -np.inf)
+
+    def __call__(self, phis, lit, born):
+        self.peak[np.asarray(born, bool)] = -np.inf
+        up = np.asarray(lit, bool) & (phis > self.peak)
+        gain = np.where(up & np.isfinite(self.peak), phis - self.peak, 0.0)
+        self.peak = np.where(up, phis, self.peak)
+        return gain
+
+    def state(self):
+        return np.where(np.isfinite(self.peak), self.peak, 0.0).astype(np.float32)
+
+
 class StarSense:
     def __init__(self, key, n, dev, q=0.995, hold=20, win=8, need=5, near=2.0):
         self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
@@ -1280,13 +1326,13 @@ class Dump:
     def pay(self, row, i, v, kind):
         self.pays.append((int(row), int(i), float(v), int(kind)))
 
-    def add(self, t, tok, h, pad, lid, lit, first, sc, phi, phis, fresh):
+    def add(self, t, tok, h, pad, lid, lit, first, sc, phi, phis, fresh, peak):
         if not self.rows:
             self.t0 = t
-        if (t - self.t0) % self.stride == 0:
+        if self.stride > 0 and (t - self.t0) % self.stride == 0:
             self.toks.append(tok.copy())
         self.rows.append((h.astype(np.float16), pad.astype(np.uint8), np.asarray(lid, np.int32).copy(), np.asarray(lit, bool).copy(), np.asarray(first, bool).copy(), sc.astype(np.float16),
-                          np.asarray(phi, np.float32).copy(), np.asarray(phis, np.float32).copy(), np.asarray(fresh, bool).copy()))
+                          np.asarray(phi, np.float32).copy(), np.asarray(phis, np.float32).copy(), np.asarray(fresh, bool).copy(), np.asarray(peak, np.float32).copy()))
         if len(self.rows) >= self.every:
             self.flush()
 
@@ -1300,8 +1346,10 @@ class Dump:
         self.threads = [x for x in self.threads if x.is_alive()] + [th]
 
     def _write(self, rows, toks, pays, t0):
-        cols = ("h", "pad", "lid", "lit", "first", "sc", "phi", "phis", "fresh")
-        np.savez(self.dir / f"d{t0:08d}.npz", tok=np.stack(toks), stride=self.stride, pay=np.asarray(pays, np.float64).reshape(-1, 4), **{c: np.stack([r[j] for r in rows]) for j, c in enumerate(cols)})
+        cols = ("h", "pad", "lid", "lit", "first", "sc", "phi", "phis", "fresh", "peak")
+        tmp = self.dir / f".d{t0:08d}.tmp.npz"
+        np.savez(tmp, tok=np.stack(toks) if toks else np.zeros(0, np.int8), stride=self.stride, pay=np.asarray(pays, np.float64).reshape(-1, 4), **{c: np.stack([r[j] for r in rows]) for j, c in enumerate(cols)})
+        tmp.replace(self.dir / f"d{t0:08d}.npz")
 
     def close(self):
         self.flush()
@@ -2400,7 +2448,7 @@ def play(a):
             writer.outcome(row, i, v, death, counter)
             return paid_(row, i, v, death=death, counter=counter)
         ring.reward = written
-    dump = Dump(run, a.dump) if a.dump > 0 else None
+    dump = Dump(run, a.dump) if a.dump else None
     if dump is not None:
         paid_d = ring.reward
 
@@ -2534,6 +2582,9 @@ def play(a):
     nov_acc = [0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
+    own_rec, up_true, landed = OwnRecord(n), np.zeros(n, np.float32), np.zeros(n, bool)
+    if a.oracle_up:
+        from climb_read import SUMMIT
     payw = np.full((max(int(a.pay_window), 1), n), np.nan)
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2764,10 +2815,19 @@ def play(a):
                 phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
+                if a.pay_own > 0:
+                    continue
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
                 pay_now[i] += v if a.write_progress else 0.0
+            if a.pay_own > 0:
+                gain = a.pay_own * own_rec(up_true if a.oracle_up else phis, lit_now, born)
+                for i in np.flatnonzero(gain > 0):
+                    lives.paid[i] += gain[i]
+                    acc["own_up"] += gain[i]
+                    ring.reward(row, int(i), float(gain[i]))
+                    pay_now[i] += gain[i] if a.write_progress else 0.0
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -2986,7 +3046,7 @@ def play(a):
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if dump is not None:
-                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh)
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, up_true if a.oracle_up else phis, fresh, own_rec.state())
             if (stuck | astray).any():
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
@@ -2998,7 +3058,8 @@ def play(a):
                 bacc.update(cost=float(a.press_cost * pressed.sum()))
             if writer is not None:
                 if a.bout > 0:
-                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw)
+                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw,
+                               far_x=torch.cat([h.float(), torch.as_tensor(own_rec.state(), device=dev)[:, None]], -1) if a.far else None)
                 else:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sense=sense_t)
                 writer.flush()
@@ -3015,6 +3076,10 @@ def play(a):
                 acc["down"] += int((~env.live()).sum())
             tl = env.telem()
             telem.add(t + off, tl)
+            if a.oracle_up:
+                c9 = (tl["level"] == 9) & (np.abs(tl["x"]) + np.abs(tl["z"]) > 0)
+                landed = c9 & (landed | (tl["y"] <= 50))
+                up_true = np.where(landed & (np.hypot(tl["x"] - SUMMIT[0], tl["z"] - SUMMIT[2]) < 5000), np.clip(tl["y"], 0, None) / 1000.0, 0.0).astype(np.float32)
             if a.oracle_pound > 0 and (learn or writer is not None):
                 gp = tl["action"] == 0x0080023C
                 for i in np.flatnonzero(gp & ~gp_was & (tl["level"] == 9) & (np.hypot(tl["x"] - POST[0], tl["z"] - POST[1]) < 60) & (tl["y"] > 800)):
@@ -3190,7 +3255,10 @@ def play_args(argv):
     ap.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
     ap.add_argument("--archive", type=int, default=0)
     ap.add_argument("--archive-size", type=int, default=96, help="width of the archived frames (0: the full frame, for perception probes)")
-    ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off)")
+    ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off; -1: no tokens)")
+    ap.add_argument("--far", default="", help="held decisions take their credit from this critic (couch/agent/far.py: not linear in the trunk state, sees minutes ahead; re-read whenever the file changes) instead of the linear one")
+    ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
+    ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)

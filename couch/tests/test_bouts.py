@@ -542,7 +542,7 @@ def test_dump_keeps_every_tick_and_every_pay(tmp_path):
             d.pay(t, 2, 0.1, 1)
         hs.append(h)
         toks.append(tok)
-        d.add(t, tok, h, still(n), np.full(n, t // 105), np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.full(n, t, np.float32), np.zeros(n, np.float32), np.arange(n) == t % n)
+        d.add(t, tok, h, still(n), np.full(n, t // 105), np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.full(n, t, np.float32), np.zeros(n, np.float32), np.arange(n) == t % n, np.full(n, 0.5 * t, np.float32))
     d.close()
     files = sorted((tmp_path / "dump").glob("d*.npz"))
     assert [f.name for f in files] == ["d00000100.npz", "d00000107.npz"]
@@ -551,3 +551,45 @@ def test_dump_keeps_every_tick_and_every_pay(tmp_path):
     assert np.allclose(z0["h"], np.stack(hs[:7]).astype(np.float16)) and np.array_equal(z0["tok"], np.stack(toks[0:7:3])) and np.array_equal(z1["tok"], np.stack(toks[7:14:3]))
     assert z0["pay"].tolist() == [[103.0, 2.0, 0.1, 1.0]] and z1["pay"].shape == (0, 4)
     assert z0["phi"][:, 0].tolist() == list(range(100, 107)) and z1["lid"][0, 0] == 1 and z0["fresh"][1].tolist() == [False, True, False, False]
+    assert z1["peak"][:, 3].tolist() == [0.5 * t for t in range(107, 114)]
+    q = Dump(tmp_path / "bare", stride=-1, every=2)
+    for t in range(2):
+        q.add(t, toks[t], hs[t], still(n), np.zeros(n), np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n))
+    q.close()
+    assert np.load(tmp_path / "bare" / "dump" / "d00000000.npz")["tok"].size == 0
+
+
+def test_own_record_pays_each_rise_of_the_lifes_record_and_nothing_for_its_first_reading_or_for_coming_back():
+    from scripts.one import OwnRecord
+    o = OwnRecord(3)
+    lit, none = np.ones(3, bool), np.zeros(3, bool)
+    assert o(np.array([1.0, 5.0, 0.0]), lit, np.ones(3, bool)).tolist() == [0.0, 0.0, 0.0], "a life's first reading sets its record and pays nothing"
+    assert o(np.array([1.5, 4.0, 9.0]), np.array([True, True, False]), none).tolist() == [0.5, 0.0, 0.0], "a dark tick neither pays nor sets a record"
+    assert o(np.array([1.2, 5.5, 0.4]), lit, none).tolist() == [0.0, 0.5, 0.4]
+    assert o.state().tolist() == [1.5, 5.5, 0.4000000059604645]
+    assert o(np.array([9.0, 9.0, 0.5]), lit, np.array([True, False, False])).round(4).tolist() == [0.0, 3.5, 0.1], "a new life starts its own record"
+
+
+def test_the_far_critic_credits_a_held_decision_with_the_value_it_led_to_less_the_value_it_started_from():
+    net, n = small(), 4
+    g = torch.Generator().manual_seed(3)
+    w = learner(net, n)
+    warm(w, net, g, n)
+    w.far, w.far_gi = (lambda x: x[:, -1:].float()), 0
+    go = still(n)
+    go[:, 0], go[:, 1] = 5, 1
+    keys = {r: torch.randn(n, net.d, generator=g) for r in range(200, 232)}
+    val = lambda r: 0.25 if r < 215 else 1.0
+    none = np.zeros(n, bool)
+    for r in range(200, 232):
+        w.see(r, keys[r], go if r == 200 else still(n), net.act(keys[r], None), on(n, 0) if r == 200 else none, None, np.zeros(n, np.int64), sw=none, p_sw=np.full(n, 0.1), free=none,
+              far_x=torch.cat([keys[r], torch.full((n, 1), val(r))], -1))
+    w.outcome(229, 0, 2.0, counter=True)
+    drain(w)
+    first = torch.outer((pad32(torch.as_tensor(go).long()) - probs(net.act(keys[200], None)).float())[0], w.keys(keys[200])[1][0])
+    got = w.Bc[0, :NA].float()
+    want = (2.0 * GAMMA ** 29 + GAMMA ** 31 * 1.0 - 0.25) * first
+    assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), (got - want).abs().max()
+    for wrong in (2.0 * GAMMA ** 29 + GAMMA ** 30 - 0.25, 2.0 * GAMMA ** 29 + GAMMA ** 31 - 1.0, 2.0 * GAMMA ** 29, 2.0 * GAMMA ** 29 + GAMMA ** 31 * 0.25 - 0.25):
+        assert not torch.allclose(got, wrong * first, rtol=1e-4, atol=1e-5), "an off-by-one bootstrap, the present value in place of the next, or no critic must not pass"
+    assert float(w.T.abs().sum()) == 0.0, "with the far critic the linear critic's term stays out of the credit"
