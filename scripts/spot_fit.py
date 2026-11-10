@@ -34,6 +34,7 @@ def runs_of(ok):
 def mine(D, settle=5, lo=1, hi=20):
     T, n = D["lid"].shape
     still = (D["pad"][..., 0] == STILL) & D["lit"]
+    cam = np.cumsum((D["pad"][..., 4:8] > 0).any(-1), 0)
     runs, pos, pool = [], [], {}
     for b in range(n):
         s, e = runs_of(still[:, b])
@@ -43,9 +44,9 @@ def mine(D, settle=5, lo=1, hi=20):
             if len(ts) < lo + 1 or D["lid"][a_, b] != D["lid"][z_ - 1, b]:
                 continue
             pool.setdefault((b, int(D["lid"][a_, b])), []).append(ts)
-            pos += [(b, len(runs), i) for i in range(len(ts) - lo)]
+            pos += [(b, len(runs), i, int(cam[ts[min(len(ts) - 1, i + hi)], b] > cam[ts[i], b])) for i in range(len(ts) - lo)]
             runs.append(ts)
-    return np.asarray(pos, np.int64).reshape(-1, 3), runs, {k: np.concatenate(v) for k, v in pool.items()}, (lo, hi)
+    return np.asarray(pos, np.int64).reshape(-1, 4), runs, {k: np.concatenate(v) for k, v in pool.items()}, (lo, hi)
 
 
 def load(run, dev):
@@ -59,21 +60,24 @@ def frames(D, t, b):
     return D["tok"][torch.as_tensor(D["at"][np.asarray(t)], device=dev), torch.as_tensor(np.asarray(b), device=dev)]
 
 
-def batch(arms, B, K_neg, rng, far_s=300):
-    A, P, N = [], [], []
-    while len(A) < B:
-        D, pos, runs, pool, (lo, hi) = arms[int(rng.integers(len(arms)))]
-        b, q, i = pos[rng.integers(len(pos))]
+def batch(arms, B, K_neg, rng, far_s=300, press=0.5):
+    D, pos, runs, pool, (lo, hi) = arms[int(rng.integers(len(arms)))]
+    cam = np.flatnonzero(pos[:, 3] > 0)
+    T, U, V, Bd = [], [], [], []
+    while len(T) < B:
+        b, q, i, _ = pos[cam[rng.integers(len(cam))] if len(cam) and rng.random() < press else rng.integers(len(pos))]
         ts = runs[q]
-        t, u = ts[i], ts[int(rng.integers(i + lo, min(len(ts), i + hi + 1)))]
+        t = ts[i]
         cand = pool[(int(b), int(D["lid"][t, b]))]
         cand = cand[np.abs(cand - t) >= far_s]
         if len(cand) < 1:
             continue
-        A.append(frames(D, [t], [b])[0])
-        P.append(frames(D, [u], [b])[0])
-        N.append(frames(D, rng.choice(cand, K_neg), np.full(K_neg, b)))
-    return torch.stack(A), torch.stack(P), torch.stack(N)
+        T.append(t)
+        U.append(ts[int(rng.integers(i + lo, min(len(ts), i + hi + 1)))])
+        V.append(rng.choice(cand, K_neg))
+        Bd.append(b)
+    Bd = np.asarray(Bd)
+    return frames(D, T, Bd), frames(D, U, Bd), frames(D, np.concatenate(V), np.repeat(Bd, K_neg)).view(B, K_neg, *GRID, K)
 
 
 def truth(run, T):
@@ -119,9 +123,9 @@ def evaluate(fs, test, rng, n=6000):
     for D, tr in test:
         T = min(len(D["at"]), len(tr["pos"])) - 40
         pos, runs, _, _ = mine(D)
-        pick = pos[rng.choice(len(pos), min(3000, len(pos)), replace=False)] if len(pos) else pos
-        t = np.array([runs[q][i] for _, q, i in pick], np.int64)
-        u = np.array([runs[q][min(len(runs[q]) - 1, i + 10)] for _, q, i in pick], np.int64)
+        pick = pos[rng.choice(len(pos), min(6000, len(pos)), replace=False)] if len(pos) else pos
+        t = np.array([runs[q][i] for _, q, i, _ in pick], np.int64)
+        u = np.array([runs[q][min(len(runs[q]) - 1, i + 10)] for _, q, i, _ in pick], np.int64)
         b = pick[:, 0] if len(pick) else np.zeros(0, np.int64)
         ok = (u < T) & (t < T)
         t, u, b = t[ok], u[ok], b[ok]
@@ -165,7 +169,7 @@ def main():
         D = load(r, dev)
         pos, runs, pool, span = mine(D)
         arms.append((D, pos, runs, pool, span))
-        print(json.dumps({"arm": r, "frames": int(D["tok"].shape[0] * D["tok"].shape[1]), "still_pairs": len(pos), "still_runs": len(runs), "lives_with_still": len(pool)}), flush=True)
+        print(json.dumps({"arm": r, "frames": int(D["tok"].shape[0] * D["tok"].shape[1]), "still_pairs": len(pos), "across_a_camera_press": int(pos[:, 3].sum()), "still_runs": len(runs), "lives_with_still": len(pool)}), flush=True)
     test = []
     for r in a.test:
         D = load(r, dev)

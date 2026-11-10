@@ -126,7 +126,10 @@ def main():
                 Gh = far.returns(rh, lh, tgt(xh), net.gammas, a.lam)[:-1]
                 vh = net(xh[:-1])
                 ev = [round(1.0 - float(((Gh[..., j] - vh[..., j]) ** 2).mean() / Gh[..., j].var().clamp(min=1e-12)), 4) for j in range(len(net.gammas))]
+                act = net.body((xh[:-1].float() - net.mu) / net.sd).flatten(0, 1)
+                layers = {n_: [round(float(p.grad.norm()), 5), round(float(p.norm()), 2)] for n_, p in net.named_parameters() if p.dim() > 1 and p.grad is not None}
                 row = {"minutes": round((time.time() - t0) / 60, 2), "steps": steps, "updates": done, "loss": round(float(np.mean([x[0] for x in acc])), 5), "grad": round(float(np.mean([x[1] for x in acc])), 4),
+                       "layers_grad_w": layers, "dead_last": round(float((act.abs().max(0).values < 1e-6).float().mean()), 4),
                        "ticks": int(w.sum()), "streams": len(live), "held_ev": ev, "held_v_sd": round(float(vh[..., -1].std()), 5), "held_G_sd": round(float(Gh[..., -1].std()), 5),
                        "pay_per_body_h": round(float(sum(float(s.r.sum()) for s in live) / (sum(s.r.numel() for s in live) / 36000)), 4)}
             net.train()
