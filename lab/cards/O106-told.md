@@ -17,11 +17,11 @@ stop: instrument failures only (first window at 15 live minutes - pool 6, equal 
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 ONE_GAMMA=0.9995
   S=/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged
-  F=FARPT
+  F=/home/yezus/agent/runs/lab/O104-far/20261110-054019/fit/far.pt
   for f in $S/net.pt $S/writer.pt $F; do test -f $f || { echo "missing $f"; exit 1; }; done
   mkdir -p $LAB_RUN/pool
   cp $F $LAB_RUN/pool/critic.pt
-  C="--frozen 1 --envs 24 --minutes 100 --archive 1 --dump -1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.8 --write-cap 3.0 --plan off"
+  C="--frozen 1 --envs 24 --minutes 100 --archive 1 --dump -1 --ev-pay 0 --death-cost 0 --lost-s 1000000 --ckpt $S/net.pt --write-from $S/writer.pt --write 1000 --write-lam 0.5 --write-cap 3.0 --plan off"
   M="--bout 0.09 --bout-spread 3.3 --restart-every 30"
   D="--novelty-progress 1 --novelty-space where --novelty-floor 0.25 --novelty-top 100 --write-progress 1 --pay-quantile 0.1 --pay-window 200 --pay-own 1 --oracle-up 1 --coin-pay 0"
   W="--write-life 1 --write-long 1800 --write-elite 5 --write-window 36000 --write-step 1.5 --write-ridges 1,10,100,1000,10000 --far $LAB_RUN/pool/critic.pt"
@@ -65,8 +65,12 @@ What is new in the mechanism (scripts/one.py, couch/agent/far.py, scripts/far_tr
   linear one or none, and longer traces agree less.
 - Pay: each rise of the life's own record on the pay sense, from the life's first lit tick, not against its peers - so a
   life's return is how high it got.
-Everything else is O101-far's command: the same start weights, holds, trace, trust region, windows and pool rule; 24 bodies
-per process in place of 32 so two pools fit.
+- Trace: 0.5 per later decision in place of 0.8 (--write-lam). O104-far's full read on four held-out arms: agreement of the
+  credit-weighted gradient across 16 groups, deep / linear / no critic, 0.128 / 0.090 / 0.087 at 0.8, 0.180 / 0.143 / 0.115
+  at 0.65, 0.213 / 0.191 / 0.131 at 0.5, 0.049 / 0.033 / 0.042 at 0.95; bodies-shuffled -0.001. A critic lets the trace be
+  short, and the short trace is what replicates.
+Everything else is O101-far's command: the same start weights, holds, trust region, windows and pool rule; 24 bodies per
+process in place of 32 so two pools fit.
 
 Frozen reference: O107-seen's twin (one process, the same holds, no steps) and O103-dump's five b09 arms, the same play.
 
