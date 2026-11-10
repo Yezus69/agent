@@ -22,7 +22,7 @@ class Stream:
         for f in fs:
             try:
                 with np.load(f) as z:
-                    c = {k: z[k] for k in ("h", "lid", "peak", "pay")} | {"t0": int(f.stem[1:])}
+                    c = {k: z[k] for k in ("h", "lid", "peak", "phis", "pay")} | {"t0": int(f.stem[1:])}
             except Exception:
                 break
             self.seen.add(f)
@@ -46,7 +46,7 @@ class Stream:
                 row, i = p[:, 0].astype(np.int64) - c["t0"], p[:, 1].astype(np.int64)
                 ok = (row >= 0) & (row < T)
                 np.add.at(r, (row[ok], i[ok]), p[ok, 2].astype(np.float32))
-        x = torch.cat([torch.as_tensor(c["h"], device=self.dev), torch.as_tensor(c["peak"], device=self.dev, dtype=torch.float16)[..., None]], -1)
+        x = torch.cat([torch.as_tensor(c["h"], device=self.dev), torch.as_tensor(np.stack([c["peak"], c["phis"]], -1), device=self.dev, dtype=torch.float16)], -1)
         self.parts.append((x, torch.as_tensor(r, device=self.dev), torch.ones(T, n, device=self.dev), c["lid"]))
 
 
@@ -84,7 +84,7 @@ def main():
             time.sleep(2.0)
             continue
         if net is None:
-            net = far.Far(live[0].x.shape[-1] - 1, 1).to(dev)
+            net = far.Far(live[0].x.shape[-1] - 2, 2).to(dev)
             z = torch.cat([s.x.flatten(0, 1).float() for s in live])
             net.mu.copy_(z.mean(0))
             net.sd.copy_(z.std(0).clamp(min=1e-3))
@@ -133,7 +133,7 @@ def main():
                        "ticks": int(w.sum()), "streams": len(live), "held_ev": ev, "held_v_sd": round(float(vh[..., -1].std()), 5), "held_G_sd": round(float(Gh[..., -1].std()), 5),
                        "pay_per_body_h": round(float(sum(float(s.r.sum()) for s in live) / (sum(s.r.numel() for s in live) / 36000)), 4)}
             net.train()
-            far.save(net, out, steps=steps, extra="peak", minutes=row["minutes"])
+            far.save(net, out, steps=steps, extra="both", minutes=row["minutes"])
             with open(log, "a") as f:
                 f.write(json.dumps(row) + "\n")
             print(json.dumps(row), flush=True)
@@ -142,7 +142,7 @@ def main():
         if lag > 0:
             time.sleep(min(1.0, lag / a.rate))
     if net is not None:
-        far.save(net, out, steps=steps, extra="peak")
+        far.save(net, out, steps=steps, extra="both")
 
 
 if __name__ == "__main__":

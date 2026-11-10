@@ -52,7 +52,7 @@ def arm(run, pay, sense=None):
         phi = sense(run)[:T]
     rec, peak = far.records(phi, D["lid"], D["lit"])
     r = far.pay_rows(D) if pay == "recorded" else rec
-    return {"run": str(run), "h": D["h"], "r": r, "peak": peak, "phi": phi, "live": far.alive(D["lid"]), "lid": D["lid"], "lit": D["lit"], "fresh": D["fresh"], "tr": tr, "T": T}
+    return {"run": str(run), "h": D["h"], "r": r, "peak": peak, "phi": phi, "live": far.alive(D["lid"]), "lid": D["lid"], "lit": D["lit"], "fresh": D["fresh"], "pad": D["pad"], "tr": tr, "T": T}
 
 
 def inputs(A, dev, extra):
@@ -151,6 +151,47 @@ def read(A, v, gi, gamma, lam, name, cut=3000):
     return {name: out}
 
 
+@torch.no_grad()
+def policy_terms(net, A, x, dev):
+    from couch.agent.one import NB, eff_of, pad32, probs
+    T, n = A["lid"].shape
+    prev = np.concatenate([np.tile(np.array([12] + [0] * NB, np.uint8), (1, n, 1)), A["pad"][:-1]])
+    psi, feat = [], []
+    for t in range(0, T, 512):
+        h = x[t:t + 512].float()
+        lo = max(0, t - 7)
+        ef = eff_of(torch.as_tensor(prev[lo:t + 512], device=dev).transpose(0, 1)).transpose(0, 1)[t - lo:]
+        lg = net.act(h.flatten(0, 1), ef.flatten(0, 1))
+        psi.append((pad32(torch.as_tensor(A["pad"][t:t + 512], device=dev).long()) - probs(lg).view(*h.shape[:2], -1)).half())
+    return torch.cat(psi)
+
+
+@torch.no_grad()
+def agreement(net, arms, X, terms, credits, dev, per=4):
+    out = {}
+    names = list(credits)
+    G = {k: [] for k in names}
+    for j, (A, (x, _), psi) in enumerate(zip(arms, X, terms)):
+        dec = torch.as_tensor(A["fresh"] & A["lit"], device=dev)
+        dec[-3000:] = False
+        W = torch.stack([torch.as_tensor(credits[k][j], device=dev) * dec for k in names])
+        acc = torch.zeros(len(names), per, psi.shape[-1], net.d + 1, device=dev)
+        for t in range(0, len(psi), 1024):
+            h = x[t:t + 1024].float()
+            f = torch.cat([(h - net.fast_mu) / net.fast_sd, torch.ones(*h.shape[:2], 1, device=dev)], -1)
+            for g in range(per):
+                acc[:, g] += torch.einsum("tbi,tbj,ktb->kij", psi[t:t + 1024, g::per].float(), f[:, g::per], W[:, t:t + 1024, g::per].float())
+        for q, k in enumerate(names):
+            for g in range(per):
+                G[k].append((acc[q, g] / dec[:, g::per].sum().clamp(min=1)).flatten())
+    for name in names:
+        U = torch.stack(G[name])
+        U = U / U.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        pr = (U @ U.T)[torch.triu(torch.ones(len(U), len(U), dtype=torch.bool, device=dev), 1)]
+        out[name] = {"groups": len(U), "agree": round(float(pr.mean()), 4), "se": round(float(pr.std() / len(pr) ** 0.5), 4)}
+    return out
+
+
 def surgery(net, opt_steps, last):
     rows = {}
     for n_, p in net.named_parameters():
@@ -164,7 +205,11 @@ def main():
     ap.add_argument("--train", nargs="+", required=True)
     ap.add_argument("--test", nargs="+", required=True)
     ap.add_argument("--pay", default="oracle", help="oracle: the life's own record of true height on the mountain, a diagnostic that pays nothing live (H1); recorded: the pays the run itself gave")
-    ap.add_argument("--extra", default="peak", choices=("none", "peak", "both"))
+    ap.add_argument("--extra", default="both", choices=("none", "peak", "both"), help="beside the trunk state the critic reads the life's own record on the pay sense (peak) and the sense now (both)")
+    ap.add_argument("--w", type=int, default=1024)
+    ap.add_argument("--layers", type=int, default=3)
+    ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--ckpt", default="/home/yezus/agent/runs/lab/O56-three/20261108-013218/merged/net.pt", help="the policy whose decisions are credited, for the agreement read")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--L", type=int, default=512)
     ap.add_argument("--B", type=int, default=48)
@@ -187,7 +232,7 @@ def main():
     X = {k: [inputs(A, dev, a.extra) for A in v] for k, v in arms.items()}
     d = X["train"][0][0].shape[-1]
     k = 0 if X["train"][0][1] is None else X["train"][0][1].shape[-1]
-    net = far.Far(d, k).to(dev)
+    net = far.Far(d, k, a.w, a.layers).to(dev)
     s1, s2, n = torch.zeros(d + k, device=dev, dtype=torch.float64), torch.zeros(d + k, device=dev, dtype=torch.float64), 0
     for x, e in X["train"]:
         for t in range(0, len(x), 512):
@@ -195,9 +240,9 @@ def main():
             s1, s2, n = s1 + z.sum(0), s2 + (z ** 2).sum(0), n + len(z)
     net.mu.copy_((s1 / n).float())
     net.sd.copy_((s2 / n - (s1 / n) ** 2).clamp(min=1e-6).sqrt().float())
-    tgt = far.Far(d, k).to(dev)
+    tgt = far.Far(d, k, a.w, a.layers).to(dev)
     tgt.load_state_dict(net.state_dict())
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd)
     R = [(torch.as_tensor(A["r"], device=dev), torch.as_tensor(A["live"], device=dev)) for A in arms["train"]]
     gi = len(far.HORIZONS) - 1
     t0, log = time.time(), []
@@ -244,15 +289,24 @@ def main():
     sur["last_layer_dead"] = round(float((act.abs().flatten(0, 1).max(0).values < 1e-6).float().mean()), 4)
     G_tr = [A["mc"] for A in arms["train"]]
     w = ridge(arms["train"], X["train"], G_tr)
-    lin = []
+    lin, cred = [], {"none": [], "linear": [], "deep": [], "deep_33s": [], "linear_33s": []}
+    net.eval()
     for A, (x, e) in zip(arms["test"], X["test"]):
-        vl = lin_values(w, x, e).cpu().numpy()
+        vl, vd = lin_values(w, x, e).cpu().numpy(), values(net, x, e).cpu().numpy()
         zero = np.zeros_like(vl[..., gi])
         lin.append({"arm": Path(A["run"]).name} | read(A, vl[..., gi], gi, far.HORIZONS[gi], a.trace, "linear") | read(A, zero, gi, far.HORIZONS[gi], a.trace, "no_critic"))
+        for name, v, j in (("none", zero, gi), ("linear", vl[..., gi], gi), ("deep", vd[..., gi], gi), ("deep_33s", vd[..., 1], 1), ("linear_33s", vl[..., 1], 1)):
+            cred[name].append(credit(A["r"], A["live"], v, A["fresh"], far.HORIZONS[j], a.trace)[0])
+        lin[-1]["credit_sd"] = {k_: round(float(v_[-1][A["fresh"] & A["lit"]].std()), 5) for k_, v_ in cred.items()}
+    from one import load_net
+    pol = load_net(a.ckpt, dev)[0]
+    terms = [policy_terms(pol, A, x, dev) for A, (x, _) in zip(arms["test"], X["test"])]
+    cred |= {k_ + "_bodies_shuffled": [np.roll(c, 7, axis=1) for c in cred[k_]] for k_ in ("none", "deep")}
+    agree = agreement(pol, arms["test"], X["test"], terms, cred, dev)
     far.save(net, out / "far.pt", extra=a.extra, pay=a.pay, steps=a.steps, train=a.train)
-    res = {"args": vars(a), "log": log, "linear": lin, "surgery": sur}
+    res = {"args": vars(a), "log": log, "linear": lin, "agreement": agree, "surgery": sur}
     json.dump(res, open(out / "fit.json", "w"), indent=1)
-    print(json.dumps({"linear": lin, "surgery": sur}), flush=True)
+    print(json.dumps({"linear": lin, "agreement": agree, "surgery": sur}), flush=True)
 
 
 if __name__ == "__main__":

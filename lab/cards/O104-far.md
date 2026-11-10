@@ -16,13 +16,21 @@ p_success: 0.6
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/far_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b $R/b67b --steps 4000 --pay oracle --extra peak --device cuda:1 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/far_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b $R/b67b --steps 3000 --pay oracle --extra both --device cuda:1 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex.
 
 Oracle, quarantined (H1, D004): the pay here is true height on the mountain from telemetry. It answers one question - can
 a critic on the agent's own trunk state see the climb minutes ahead when the outcome is told truly - and its weights are
 never a parent, input, baseline or pay of anything else. Nothing here passes a rung.
+
+Amended after the interim fit at 22 minutes of recording (deep 0.05-0.47 of the held-out 200-s return against the best
+linear critic's -0.34-0.26, but its credit no closer to the true next-minute gain than credit without a critic - and that
+measure was mine and wrong: an advantage is the return less what the state already promised, so it must rank with the
+surprise, not the gain). Two changes: the critic also reads the pay sense now, beside the life's record on it, so it can
+see how far below its record the body is; and the read that decides is the one the pooled learner itself uses - does the
+credit-weighted policy gradient of independent groups of held-out bodies agree (mean pairwise cosine over 16 groups),
+deep vs linear vs no critic, with a bodies-shuffled twin of each as the zero.
 
 Launches: a plumbing pass on the first minutes of the recording (two train arms, 300 steps); an interim fit at about 22
 minutes of recording; the full fit on the whole hour when O103-dump has ended. Train arms b09a b09b b09c b33a b67a, held-out

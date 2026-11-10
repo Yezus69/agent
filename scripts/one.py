@@ -3059,7 +3059,7 @@ def play(a):
             if writer is not None:
                 if a.bout > 0:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw,
-                               far_x=torch.cat([h.float(), torch.as_tensor(own_rec.state(), device=dev)[:, None]], -1) if a.far else None)
+                               far_x=torch.cat([h.float(), torch.as_tensor(np.stack([own_rec.state(), up_true if a.oracle_up else phis], -1), device=dev, dtype=torch.float32)], -1) if a.far else None)
                 else:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sense=sense_t)
                 writer.flush()
