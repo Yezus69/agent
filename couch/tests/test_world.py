@@ -120,3 +120,36 @@ def test_one_update_reaches_every_part_and_imagination_reaches_the_actor_and_bot
     assert float(w.actor.o.weight.grad.abs().sum()) > 0 and float(w.v_int.head.out.weight.grad.abs().sum()) > 0 and float(w.rew.out.bias.grad.abs().sum()) > 0
     assert all(np.isfinite(v) for v in (m | mb).values())
     assert mb["bonus"] > 0, "the ensemble members agree exactly, so there is nothing to be curious about"
+
+
+def chunk(C, n, tag, star=None):
+    c = {"tok": np.full((C, n, 15, 20, 64), tag, np.int8), "sc": np.zeros((C, n, NSC), np.float16), "act": np.zeros((C, n, 8), np.uint8), "first": np.zeros((C, n), bool), "cont": np.ones((C, n), bool),
+         "reward": np.zeros((C, n), np.float32)}
+    c["act"][..., 0] = (np.arange(C)[:, None] + np.arange(n)[None]) % STICK
+    if star is not None:
+        c["reward"][star] = 1.0
+    return c
+
+
+def test_memory_keeps_the_newest_play_a_fair_sample_of_all_play_and_what_led_to_a_star():
+    from scripts.learn import Replay
+    rng = np.random.default_rng(0)
+    r = Replay(torch.device("cpu"), gb=0.012, seg=8, kept=0.4, vault=0.2, lead=2)
+    nf = r.slots - r.nv - r.nr
+    assert r.nv >= 6 and r.nr >= 10 and nf >= 10
+    assert r.add("a", 0, chunk(5, 2, 1), rng) == 0, "a short chunk is not a segment"
+    k = 0
+    while r.cf < 3 * nf + 4:
+        r.add("a", 8 * k, chunk(8, 2, k % 100), rng)
+        k += 1
+    newest = {int(v) for v in r.tok[r.nv + r.nr:, 0, 0, 0, 0].unique()}
+    assert newest <= {(k - 1 - j) % 100 for j in range(nf // 2 + 2)}, "the newest part holds only the latest play"
+    old = {int(v) for v in r.tok[r.nv:r.nv + r.nr, 0, 0, 0, 0].unique()}
+    assert len(old - newest) >= 3, "the kept part still holds play that the newest part has dropped"
+    assert not r.filled[:r.nv].any(), "nothing is set aside before a star"
+    r.add("a", 8 * k, chunk(8, 2, 101, star=(3, 1)), rng)
+    kept = sorted(int(v) for v in r.tok[:r.nv][r.filled[:r.nv], 0, 0, 0, 0])
+    assert kept == sorted([(k - 2) % 100, (k - 1) % 100, 101]) and r.stars == 1, "the star's segment and the two before it, of that body, are set aside"
+    b = r.sample(6, 5, rng)
+    assert b["tok"].shape == (6, 5, 15, 20, 64) and b["first"][:, 0].all() and b["seen"].all()
+    assert torch.equal(b["prev"][:, 1:], b["act"][:, :-1]) and float(b["prev"][:, 0].abs().sum()) == 0.0, "the pad before a tick is the pad chosen on the tick before"
