@@ -202,6 +202,7 @@ def main():
     ap.add_argument("--rl", type=int, default=0, help="1: the actor and critics also learn in imagination (always on with --online)")
     ap.add_argument("--starts", type=int, default=1024)
     ap.add_argument("--w-int", type=float, default=0.3)
+    ap.add_argument("--actor-after", type=int, default=0, help="updates the critics learn for before imagination moves the actor (an actor that starts as a copy of recorded play is not shaken by untrained critics)")
     ap.add_argument("--warm", type=int, default=50000, help="online: played ticks in memory before learning from them")
     ap.add_argument("--gb", type=float, default=36.0)
     ap.add_argument("--every", type=int, default=1000)
@@ -257,7 +258,7 @@ def main():
             if rl and not taped:
                 pick = torch.randperm(a.B * a.T, device=dev)[:a.starts]
                 l1, lc, mb = world.behaviour_loss(feat.flatten(0, 1)[pick], b["cont"].flatten()[pick], w_int=a.w_int)
-                la, m = la + l1, m | mb
+                la, m = la + (l1 if step - step0 >= a.actor_after else 0.0), m | mb
         for o in opts.values():
             o.zero_grad(set_to_none=True)
         (loss + la + lc).backward()
