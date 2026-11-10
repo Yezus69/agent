@@ -7,31 +7,23 @@
   the same code for every star; stars are the measure.
 - Odds given and kept: a learned new star this session a few percent (none so far).
 
-## What was found on 11-10 (R530-R535; all offline reads use true positions for evaluation only)
+## What was found offline on 11-10 (R530-R536; true positions for evaluation only)
 
-- **The pay never saw the climb (R530).** In O101-far the eight lives above 1,600 were paid 0, 0, 0, 0, 0.67, 1.04, 1.05,
-  1.61 for place records against a median life's 0.2-0.9; a life's total pay ranked with its true highest point at
-  0.12-0.35. So R526-R529 could not say whether the learner can climb. The pay rule (records against peers) was half of it.
-- **Reach is decided inside a minute and a half (R530).** O102's two highest lives (2,741 and 2,735): stuck 40-50 s on a
-  wall, then one directed run from the gate up the ball path in 55-90 s, both ended at about 2,740 by a ball or the edge.
-  26 of 879 frozen course lives above 1,600, 8 above 2,000, none above 3,000.
-- **How early a place can be reached is not a progress sense (R530; prior R200/R201).** Even from true positions it puts
-  the climbing lives only in the top 0.2-20 percent: they arrive after 12 or more minutes of wandering.
-- **The critic (R534, oracle read, quarantined).** Far (couch/agent/far.py): three layers of 1,024 on the standardized
-  trunk state, the life's record and the sense now; two-hot values at 10, 33, 200 s; lambda-returns. On four held-out arms,
-  agreement of the credit-weighted policy gradient across 16 groups of 8 bodies, deep / linear / no critic: 0.128 / 0.090 /
-  0.087 at the old trace of 0.8 per decision; 0.213 / 0.191 / 0.131 at 0.5; 0.049 / 0.033 / 0.042 at 0.95; about 0.01 at
-  0.99; bodies-shuffled -0.001. A critic lets the trace be short and the short trace is what replicates - this is why the
-  minutes-long credit paths never agreed. It does not explain more of the 200-s return than the best linear critic
-  (0.16-0.33 against 0.18-0.28). The gap in agreement grew with data.
-- **The place sense (R533).** Still (couch/agent/far.py): eight pooled token statistics whitened by what changes while the
-  agent's own stick is still, kept where far moments of one life differ; closed form. Held-out: near-far place AUC across
-  lives 0.930 (pooled tokens 0.890), camera press against 300 units of travel 0.921 (0.870). As a pay (own records of the
-  low tenth of its rarity): a life's pay ranks with true mountain height at 0.33 on average (pooled tokens 0.22); the five
-  recorded lives above 1,600 rank top 1, 4, 12, 20, 56 percent (0, 3, 33, 53, 77). Weak sight, better than before. A
-  first-person view still reads 0.2-0.75 SD rarer in it: the exploit to watch.
+- **The pay never saw the climb (R530).** In O101-far the lives above 1,600 were paid at or below a median life (records
+  against peers on pooled-token rarity); R526-R529 could not say whether the learner can climb. Reach is decided inside a
+  minute and a half: O102's two highest lives are one directed run from the gate up the ball path, both ended at 2,740.
+- **Dropped senses.** How early a place can be reached (R530; prior R200/R201) and time away from common ground: even from
+  true positions the climbing lives rank only in the top 0-24 percent.
+- **The critic (R534, oracle read, quarantined).** Far (couch/agent/far.py): three layers of 1,024 on the trunk state, the
+  life's record and the sense now; two-hot values at 10, 33, 200 s. Agreement of the credit-weighted policy gradient across
+  16 held-out groups, deep / linear / none: 0.128 / 0.090 / 0.087 at trace 0.8; 0.213 / 0.191 / 0.131 at 0.5; about 0.01
+  at 0.99; bodies-shuffled -0.001. A critic lets the trace be short, and the short trace is what replicates - why the
+  minutes-long credit paths never agreed. It does not beat the linear critic on explained variance (0.16-0.33).
+- **The place sense (R533, R536).** Still: pooled token statistics whitened by what changes while the agent's own stick is
+  still; closed form. Held-out near-far place AUC across lives 0.930 (pooled tokens 0.890), camera press against travel
+  0.921 (0.870). Its hole: a first-person look reads as a different place (cosine 0.28; 300 units of travel 0.45).
 
-## The mechanism now (scripts/one.py Bouts, Dump, OwnRecord; scripts/far_train.py; 26 plumbing tests)
+## The mechanism now (scripts/one.py Bouts, Dump, OwnRecord, Fresh; scripts/far_train.py; 27 plumbing tests)
 
 - Held decisions and pooled steps by agreement as before (11-09). New: --far (credit r + g V(next) - V(now) from the Far
   critic, re-read whenever the trainer republishes; pay alone until a critic exists), --pay-own (each rise of the life's own
