@@ -56,8 +56,7 @@
 - Read both at the end: path_held_5s lives above 1,400 / 1,600 / 2,000 / 2,600 and share of course ticks on the path above
   1,400 against frozen play (O112-plain's twin, O103-dump b09 arms, O115's own camera-off twin); the map
   (read/map.py beside O113-told3) and one sheet of the highest life before any number is believed.
-- Built and not yet run: --pay-nodes (count-based place pay: a place new to this life pays one over the root of all
-  lives' body-seconds there; scripts/one.py Nodes). Then nothing, until the owner answers.
+- Built, not yet run: --pay-nodes (count-based place pay, scripts/one.py Nodes). Nothing more until the owner answers.
 - Beside live runs: twelve processes leave 18 GB of RAM and no swap; a smoke card for any new play-loop wiring.
 
 ## The mechanism (scripts/one.py Bouts, Dump, OwnRecord, Fresh; scripts/far_train.py; 30 plumbing tests)
