@@ -15,7 +15,7 @@ p_success: 0.4
 stop: instrument failures only; the planned end
 command: |
   R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
-  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b33a --test $R/b09d --steps 300 --device cuda:2 --out $LAB_RUN/fit
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b09b $R/b09c $R/b33a $R/b67a --test $R/b09d $R/b09e $R/b33b --steps 4000 --device cuda:2 --out $LAB_RUN/fit
 ---
 11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
 
