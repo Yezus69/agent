@@ -1,4 +1,4 @@
-# State (core, 2026-11-10 morning): the fork is answered for the lower mountain - told the true height as pay the pooled learner stands above 1,200 in 71 percent of course lives against 2 percent frozen (R538, oracle, quarantined), paid by sustained pixel rarity it stands in first-person view (R539). The pay sense is the blocker. The critic that sees minutes ahead is built (R534). RUNNING: O108-new (pixel pay for new ground, frozen twin) and O109-told2 (ground-height diagnostic continued), both end about 09:10
+# State (core, 2026-11-10 late morning): the learner climbs what it is truly paid for (R538, R544: told the true ground height, lives stand above 1,400 in 64 percent of course lives against 1 percent frozen; oracle, quarantined) and every pixel place pay is farmed through the camera (R539, R543). The pay sense is the blocker; the first-person look is its hole (R536, R542). RUNNING UNATTENDED: O113-told3 and O112-plain, both end about 11:15
 
 ## The owner's direction (his words)
 
@@ -9,59 +9,59 @@
 
 ## What was found offline on 11-10 (R530-R536; true positions for evaluation only)
 
-- **The pay never saw the climb (R530).** In O101-far the lives above 1,600 were paid at or below a median life (records
-  against peers on pooled-token rarity); R526-R529 could not say whether the learner can climb. Reach is decided inside a
-  minute and a half: O102's two highest lives are one directed run from the gate up the ball path, both ended at 2,740.
-- **Dropped senses.** How early a place can be reached (R530; prior R200/R201) and time away from common ground: even from
-  true positions the climbing lives rank only in the top 0-24 percent.
+- **The pay never saw the climb (R530).** In O101-far the lives above 1,600 were paid at or below a median life; R526-R529
+  could not say whether the learner can climb. Reach is one directed 55-90 s run from the gate; both best lives end at 2,740.
 - **The critic (R534, oracle read, quarantined).** Far (couch/agent/far.py): three layers of 1,024 on the trunk state, the
   life's record and the sense now; two-hot values at 10, 33, 200 s. Agreement of the credit-weighted policy gradient across
   16 held-out groups, deep / linear / none: 0.128 / 0.090 / 0.087 at trace 0.8; 0.213 / 0.191 / 0.131 at 0.5; about 0.01
-  at 0.99; bodies-shuffled -0.001. A critic lets the trace be short, and the short trace is what replicates - why the
-  minutes-long credit paths never agreed. It does not beat the linear critic on explained variance (0.16-0.33).
-- **The place sense (R533, R536).** Still: pooled token statistics whitened by what changes while the agent's own stick is
-  still; closed form. Held-out near-far place AUC across lives 0.930 (pooled tokens 0.890), camera press against travel
-  0.921 (0.870). Its hole: a first-person look reads as a different place (cosine 0.28; 300 units of travel 0.45).
+  at 0.99; bodies-shuffled -0.001. A critic lets the trace be short, and the short trace is what replicates. It does not
+  beat the linear critic on explained variance (0.16-0.33).
+- **The place sense (R533).** Still: pooled token statistics whitened by what changes while the agent's own stick is still;
+  closed form; place across lives 0.930 (pooled tokens 0.890), camera press against travel 0.921 (0.870).
 
 ## The mechanism now (scripts/one.py Bouts, Dump, OwnRecord, Fresh; scripts/far_train.py; 27 plumbing tests)
 
-- Held decisions and pooled steps by agreement as before (11-09). New: --far (credit r + g V(next) - V(now) from the Far
-  critic, re-read whenever the trainer republishes; pay alone until a critic exists), --pay-own (each rise of the life's own
-  record on the pay sense, first valid reading pays nothing), --novelty-space still --spot, --dump (what the agent had each
-  tick; -1 without tokens), --oracle-up (true height as the pay sense: DIAGNOSTIC, quarantined, H1/D004).
-- far_train.py follows every pooled body's dump chunks, holds out every eighth body, publishes pool/critic.pt.
-- Offline tools: far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay vs truth).
+- Held decisions and pooled steps by agreement as before (11-09). New flags: --far (credit r + g V(next) - V(now) from the
+  Far critic, re-read as the trainer republishes), --pay-own (rises of the life's own record on the pay sense), --pay-new
+  (ground new to this life x rarity), --novelty-space still|place --spot, --dump, --oracle-up (DIAGNOSTIC, H1/D004).
+- far_train.py follows every pooled body's dump chunks, holds out every eighth body, publishes pool/critic.pt. Offline:
+  far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay vs truth).
 
-## The two live runs of the morning (R538, R539; grounded height = telemetry action without the air flag, evaluation only)
+## The live runs (R538-R545; height stood at = telemetry action without the air flag 0x800, evaluation only)
 
-- **O106-told (oracle, quarantined; pay = each rise of the life's own record of true height on the mountain).** Minutes
-  40-100: lives standing above 1,200 in 122 of 172 course lives (frozen 9 of 454), above 1,400 in 49 (5), above 1,600 in 6
-  (4; p 0.03), mean grounded life peak 1,219 (331), course time on the mountain 73 percent (3-4), still rising. Agreement
-  0 to 0.45, the stick still on 2 percent of course decisions from 26. Not the ball path. My pay read height at any tick,
-  so the layer learned to jump (A 0.31 to 0.56) and to decide every tick on the mountain (switch x8.9); net travel fell to
-  a quarter. A 4,198 I called the summit mid-run was a body in the air 2,340 from the plateau.
-- **O107-seen (pay = records of the still sense's rarity, lowest tenth of 20 s).** C-up 0.17 to 0.50 of course decisions,
-  first-person view 22-26 percent of course ticks (twin 9), stick still up; left the mountain (mean grounded peak 163).
-  A sustained reading can only be raised by staying put; a first-person look reads as a different place in every place
-  sense (R536: cosine 0.28 against 0.45 for 300 units of travel).
+- **Told the truth (oracle, quarantined).** O106-told, pay = rises of the life's own record of height at any tick: minutes
+  40-100 lives stood above 1,200 in 122 of 172 course lives (frozen 9 of 454), above 1,600 in 6 (4); it also learned to
+  jump for the apex my pay counted (A 0.31 to 0.56). O109-told2, continued on the height of the GROUND (--oracle-up 2):
+  above 1,400 in 43 of 67, above 1,600 in 8, none above 2,000, best ground 1,784; layer at its 3.0 cap from minute 23.
+  The learner works (agreement to 0.45); the ball path is not learned. A 4,198 I once called the summit was a body in the
+  air. Read reach with scripts/climb_read.py stood_on_mountain, never the any-tick peak alone.
+- **Paid by pixels.** O107-seen (records of the still sense's rarity sustained 20 s): C-up 0.17 to 0.50 of course
+  decisions, stands in first person, leaves the mountain. O108-new (--pay-new: ground new to this life x rarity, each
+  tick): stands less (0.26 to 0.06) and holds C-up (0.54; pressed on 59-68 percent of course ticks, twin 22), leaves the
+  mountain (no life above 1,200). Both learners were healthy; the camera buttons make new views, standing or moving.
+- **Tried against the camera and failed:** enclosing looks between two readings of the same view (ties 12-17 percent of
+  first-person frames), a second mining round, anchor fitting (R536, R542), a view-mode detector from own button presses,
+  a linear 'travelling' gate (R545: travel against first-person AUC 0.45).
+- **Kept:** Place (couch/agent/far.py; runs/lab/O105-spot/20261110-080154/fit/spot.pt key place): place across lives 0.98,
+  camera press 0.94, a first-person look reads like 300 units of travel. --novelty-space place.
+- **My faults today:** a scratch script's broadcasting bug starved O108/O109 for 22 minutes (they played 68 of 100
+  game-minutes); a variable-name collision killed the first launch of O112/O113 at tick one (R546, R547).
 
 ## Running, and exactly what to do next
 
-- O108-new (runs/lab/O108-new/20261110-072748; 6 x 24 bodies + hold twin): --pay-new 0.005 - each lit tick, how new the
-  place is to this life (Fresh: 600 places, emptied each life) times its rarity over all lives (1 to 5), in the still
-  sense; blank critic, trace 0.5. Offline it pays real travel (0.65-0.68 with distance covered), the mountain above 800
-  at 1.3-2.3 times the field, standing under half of moving, and a first-person look like travel. Falsifiers: C-up or
-  first-person or stick-still above the twin's; no more mountain time or lives above 1,600.
-- O109-told2 (runs/lab/O109-told2/20261110-072747; 5 x 24, oracle): O106-told continued, each process from its own net.pt
-  and writer.pt, pay = height of the GROUND stood on (--oracle-up 2). Asks whether the truth carries the learner up the
-  ball path in another 100 minutes.
-- Read both over minutes 40-100 (20-100 for told2) by grounded height: the scratch ground_read.py logic (lives.jsonl +
-  telem, air flag 0x800) belongs in scripts/climb_read.py - move it there first.
-- Then: if O108-new raises mountain time without the camera, chain it (continue from its layer) and take the frozen read
-  (O98-read's template; weights only, H7) of its lead; if it farms the first-person look, the place sense needs to learn
-  that a look-around is one place (R536) before any rarity pay is tried again. If O109-told2 passes 1,600 on the ground,
-  the learner is not the limit there either; if not, the linear layer on a frozen trunk is the next thing to open (a deep
-  actor fit on the recorded states with the far critic's advantages).
+- O113-told3 (runs/lab/O113-told3/20261110-093326; oracle; 5 x 24, continued from O109-told2, --write-cap 6.0): is the
+  layer's cap the limit above 1,600? Read lives standing above 1,600 / 2,000 per course life over game minutes 30-100
+  against O109-told2's 8 and 0 of 67, and the layer's RMS; record with lab.py result.
+- O112-plain (runs/lab/O112-plain/20261110-093327; 5 x 24 + hold twin): --pay-new in the Place sense. Expected to be
+  farmed like O108-new; read C-up in the lead's weights at 60 and 100 and C-up presses against the twin, then mountain
+  share and height stood at.
+- Next build, in my order (lab/ideas.md 11-10): (1) a sense that knows a look-around is not travel - a reachability
+  comparator fit on own play with the pads as input, or own displacement from two frames and the pads between; read it
+  offline against first-person frames (scripts/spot_fit.py's first_person reads) before any pay uses it; (2) ask the owner
+  whether the thinker may judge where a life got again (Q4's design, R237) and pay this learner - D062 set it aside; (3)
+  a deep actor once a pay sense exists (the linear layer saturates within two hours of true pay).
+- Beside live runs: twelve processes leave 18 GB of RAM and no swap. No offline job that loads dump tokens; test new
+  play-loop wiring with a two-minute smoke card before a launch.
 
 ## How to run
 
