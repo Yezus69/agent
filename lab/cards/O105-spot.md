@@ -1,0 +1,35 @@
+---
+id: O105-spot
+question: Q4
+kind: instrument
+author: claude-fable-5-2
+charter: 339cbdd1c1be
+hypothesis: A place sense fit from the agent's own pads keeps place and drops the camera - frames of one stretch in which the stick stayed still are one place whatever the camera buttons did, and are told from still frames of the same life at least 30 s away - where senses fit on time alone lost place (R505, R518: a fast mover's frames 3 s apart were matched)
+falsifier: on held-out arms the fitted sense's near-far place AUC across lives (under 300 vs over 1,500 units apart, telemetry for evaluation only) is below the pooled tokens' ('where', R519: 0.91-0.94), or it does not tell a camera press on the spot from 300 units of travel better than the pooled tokens do (AUC of the two cosines); or an instrument failure (a non-finite loss, fewer than 10,000 still pairs)
+primary: held-out near-far place AUC across lives, fitted vs untrained vs pooled tokens; median cosine across a camera press on the spot vs across 300 units of travel in 3 s, and the AUC between the two
+base_rate: R519 - pooled tokens near-far AUC 0.935/0.910, first-person view +0.54 SD of rarity beside place; R518 - a sense fit on time alone fell to 0.74-0.77
+base_rate_source: R519
+max_hours: 1
+codex_budget_pct: 0
+p_success: 0.4
+stop: instrument failures only; the planned end
+command: |
+  R=/home/yezus/agent/runs/lab/O103-dump/20261110-043217
+  ~/venvs/gpu/bin/python scripts/spot_fit.py --train $R/b09a $R/b33a --test $R/b09d --steps 300 --device cuda:2 --out $LAB_RUN/fit
+---
+11-10, owner override D063. Offline on O103-dump's recorded play; no game time, 0 Codex, no telemetry in the fit.
+
+Why. R530: the pay the pooled learner had does not see the climb, so a critic of it sees nothing however far it looks. Every
+rarity sense read so far puts a first-person or turned view beside a new place (R518, R519), and the learner found the
+camera each time (R526, R529). The agent itself knows one thing no encoder does: when its stick stayed still its body
+stayed put, so whatever changed on the screen then is view, not place.
+
+What is fit (scripts/spot_fit.py): a small conv net on the frame tokens to a 128-d unit vector; anchor and positive from one
+still stretch (stick centred, 0.5 s settled, up to 6 s apart), eight negatives from other still stretches of the same life
+at least 30 s away - the same life, so the HUD cannot tell them apart, only the place can.
+
+Prior art: `lab.py prior` on reachability, temporal distance, depth, place - R505 and R518 (time-only positives destroy
+place), R200/R201 (arrival-time depth is a clock; R530's concept read agrees), R020 (temporal-distance novelty unfarmable
+but undirected). What is different: the positives come from the agent's own stillness, not from closeness in time.
+
+This first launch is a plumbing pass on the first minutes of the recording.

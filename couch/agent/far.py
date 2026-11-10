@@ -85,7 +85,7 @@ def chunks(run):
 
 def read(run, keys=("h", "pad", "lid", "lit", "first", "phi", "phis", "fresh"), tok=False, since=0, files=None):
     fs = [f for f in (chunks(run) if files is None else files) if int(f.stem[1:]) >= since]
-    out, pays, toks, t0 = {k: [] for k in keys}, [], [], None
+    out, pays, toks, ticks, t0 = {k: [] for k in keys}, [], [], [], None
     nxt = None
     for f in fs:
         k0 = int(f.stem[1:])
@@ -95,9 +95,10 @@ def read(run, keys=("h", "pad", "lid", "lit", "first", "phi", "phis", "fresh"), 
             for k in keys:
                 out[k].append(z[k])
             pays.append(z["pay"])
+            stride = int(z["stride"])
             if tok:
                 toks.append(z["tok"])
-            stride = int(z["stride"])
+                ticks.append(k0 + stride * np.arange(len(toks[-1])))
             nxt = k0 + len(z["lid"])
         t0 = k0 if t0 is None else t0
     if t0 is None:
@@ -105,6 +106,8 @@ def read(run, keys=("h", "pad", "lid", "lit", "first", "phi", "phis", "fresh"), 
     D = {k: np.concatenate(v) for k, v in out.items()} | {"t0": t0, "stride": stride, "pay": np.concatenate(pays)}
     if tok:
         D["tok"] = np.concatenate(toks)
+        D["at"] = np.full(nxt - t0, -1, np.int64)
+        D["at"][np.concatenate(ticks) - t0] = np.arange(len(D["tok"]))
     return D
 
 
