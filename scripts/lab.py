@@ -360,8 +360,8 @@ def check(path, override=None):
     names = {x.get("name") for x in arms}
     if kind == "instrument":
         try:
-            if not 0 < float(c.get("max_hours")) <= 2:
-                errs.append("an instrument card needs max_hours between 0 and 2")
+            if not 0 < float(c.get("max_hours")) <= (240 if ov else 2):
+                errs.append("an instrument card needs max_hours between 0 and 2 (240 under an owner override)")
         except (TypeError, ValueError):
             errs.append("an instrument card needs max_hours (at most 2)")
     if kind == "learning" and not ov:
