@@ -46,8 +46,8 @@ def sense_of(f, D, dev, seed):
 
 
 def read(run, fs, dev, seed=0, keep=""):
-    D = far.read(run, keys=("pad", "lid", "lit", "phis"), tok=True)
-    D["tok"] = torch.as_tensor(D["tok"], device=dev)
+    import spot_fit
+    D = spot_fit.load(run, dev) | {"phis": far.read(run, keys=("phis",))["phis"]}
     T = len(D["lid"])
     tr = truth(run, T)
     T = min(T, len(tr["y"]))
@@ -107,7 +107,7 @@ def read(run, fs, dev, seed=0, keep=""):
 
 def main():
     from spot_fit import Spot
-    from couch.agent.far import Still
+    from couch.agent.far import Place, Still
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--spot", default="")
@@ -124,6 +124,9 @@ def main():
         if "still" in st:
             fs["still"] = Still(*tstat).to(dev).eval()
             fs["still"].load_state_dict(st["still"])
+        if "place" in st:
+            fs["place"] = Place(*tstat).to(dev).eval()
+            fs["place"].load_state_dict(st["place"])
         if a.conv:
             fs["spot"] = Spot().to(dev).eval()
             fs["spot"].load_state_dict(st["net"])
