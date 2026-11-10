@@ -6,7 +6,13 @@
   stars ... stay focused on fixing the core system". The D062 line continues: one mechanism, no LLM, judge or teacher (H7),
   the same code for every star; stars are the measure.
 - Odds given and kept: a learned new star this session a few percent (none so far).
-- Asked of him at 11:15, unanswered: may the thinker judge where a life got again (Q4's design, R237) to pay this learner?
+- 11-10 12:20, mid-run: "are you sure the compute you are spending is worth spending" and the bar as true learning: the
+  next star cheaper than the last, an understanding of the world (gravity, physics), persistence toward a goal, nothing
+  brittle, every part a learning signal. Answered: not sure, and for O114/O115 mostly no. NOTHING NEW IS LAUNCHED until he
+  says what next; the question of the thinker as judge (asked 11:15) is also open.
+- Offline after the launch (runs/lab/O116-reach/20261110-121217/read): the pay O114 and O115 share (rarity capped at 5)
+  puts recorded path lives at a median 83rd percentile of life pay; uncapped rarity or visit counts put them at the 98th.
+  The token-matching comparator missed its bars (R551). Score a pay offline before any round.
 
 ## The ground, for evaluation only (looked at on 11-10; runs/lab/O113-told3/20261110-093326/read/where_stood.png)
 
@@ -50,11 +56,9 @@
 - Read both at the end: path_held_5s lives above 1,400 / 1,600 / 2,000 / 2,600 and share of course ticks on the path above
   1,400 against frozen play (O112-plain's twin, O103-dump b09 arms, O115's own camera-off twin); the map
   (read/map.py beside O113-told3) and one sheet of the highest life before any number is believed.
-- Then: both climb the path -> build a credit rule or sense that learns which buttons move the view and not the body
-  (lab/ideas.md 11-10); only the true place climbs -> the pixel place sense is the limit, not only the camera; neither ->
-  new-ground pay does not find the path in 100 minutes and the choice is the thinker as judge (his call) or a longer run.
-- Beside live runs: twelve processes leave 18 GB of RAM and no swap. No offline job that loads dump tokens; a smoke card
-  for any new play-loop wiring (O114-smoke is the template).
+- Built and not yet run: --pay-nodes (count-based place pay: a place new to this life pays one over the root of all
+  lives' body-seconds there; scripts/one.py Nodes). Then nothing, until the owner answers.
+- Beside live runs: twelve processes leave 18 GB of RAM and no swap; a smoke card for any new play-loop wiring.
 
 ## The mechanism (scripts/one.py Bouts, Dump, OwnRecord, Fresh; scripts/far_train.py; 30 plumbing tests)
 
@@ -63,12 +67,10 @@
   new to this life x rarity), --novelty-space still|place --spot, --dump; diagnostics --oracle-up, --oracle-place, --pad-off.
 - Offline: far_fit.py (fit + agreement read), spot_fit.py (place senses), pay_read.py (a sense as a pay against truth).
 
-## How to run
+## How to run, weights and data
 
 - O114-cells.md / O115-nocam.md are the templates. Twelve processes of 24 bodies fit at 105-118 ms per tick; trainers on
   cuda:0 / cuda:1 at --rate 2. A script that trains must go through a card.
-
-## Weights and data
 
 - Start of every arm: runs/lab/O56-three/20261108-013218/merged (net.pt, writer.pt); the trunk state is 384 wide.
 - O103-dump (runs/lab/O103-dump/20261110-043217, 99 GB): an hour of frozen held-pad play, nine arms, tokens + states + pads
