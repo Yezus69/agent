@@ -4,8 +4,8 @@ question: Q4
 kind: instrument
 author: claude-fable-5-2
 charter: 339cbdd1c1be
-hypothesis: A place sense fit from the agent's own pads keeps place and drops the camera - frames of one stretch in which the stick stayed still are one place whatever the camera buttons did, and are told from still frames of the same life at least 30 s away - where senses fit on time alone lost place (R505, R518: a fast mover's frames 3 s apart were matched)
-falsifier: on held-out arms the fitted sense's near-far place AUC across lives (under 300 vs over 1,500 units apart, telemetry for evaluation only) is below the pooled tokens' ('where', R519: 0.91-0.94), or it does not tell a camera press on the spot from 300 units of travel better than the pooled tokens do (AUC of the two cosines); or an instrument failure (a non-finite loss, fewer than 10,000 still pairs)
+hypothesis: A place sense fit from the agent's own pads keeps place and drops the camera - frames of one stretch in which the stick stayed still are one place whatever the camera buttons did, and are told from still frames of the same life at least 30 s away - where senses fit on time alone lost place (R505 and R518 - a fast mover's frames 3 s apart were matched)
+falsifier: on held-out arms the fitted sense's near-far place AUC across lives (under 300 vs over 1,500 units apart, telemetry for evaluation only) is below the pooled tokens' ('where', 0.91-0.94 in R519), or it does not tell a camera press on the spot from 300 units of travel better than the pooled tokens do (AUC of the two cosines); or an instrument failure (a non-finite loss, fewer than 10,000 still pairs)
 primary: held-out near-far place AUC across lives, fitted vs untrained vs pooled tokens; median cosine across a camera press on the spot vs across 300 units of travel in 3 s, and the AUC between the two
 base_rate: R519 - pooled tokens near-far AUC 0.935/0.910, first-person view +0.54 SD of rarity beside place; R518 - a sense fit on time alone fell to 0.74-0.77
 base_rate_source: R519
