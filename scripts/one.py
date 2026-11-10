@@ -2489,6 +2489,7 @@ def play(a):
     nov_acc = [0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
+    payw = np.full((max(int(a.pay_window), 1), n), np.nan)
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2709,7 +2710,13 @@ def play(a):
                 np.add.at(lives.new, li[front.born[got] == t], 1)
             born = np.asarray(first, bool) | (lives.lid != lid_seen)
             lid_seen = lives.lid.copy()
-            phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
+            if a.pay_quantile >= 0:
+                payw[:, born] = np.nan
+                payw[t % len(payw)] = np.where(lit_now, phi_np, np.nan)
+                full = np.isfinite(payw).sum(0) >= len(payw) // 4
+                phis = np.where(full, np.nanquantile(np.where(full, payw, 0.0), a.pay_quantile, axis=0), 0.0)
+            else:
+                phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
@@ -2937,6 +2944,11 @@ def play(a):
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
+            if a.press_cost > 0:
+                pressed = ((hp[:, 1:1 + NB] > 0) & (prev_pad[:, 1:1 + NB] == 0)).sum(1)
+                for i in np.flatnonzero(pressed):
+                    ring.reward(row, int(i), -a.press_cost * float(pressed[i]), counter=True)
+                bacc.update(cost=float(a.press_cost * pressed.sum()))
             if writer is not None:
                 if a.bout > 0:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw)
@@ -3031,7 +3043,7 @@ def play(a):
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_size": round(surprise.size, 6)}
+                                    "td_size": round(surprise.size, 6), "press_cost": round(bacc["cost"], 3)}
                     bacc.clear()
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -3239,6 +3251,9 @@ def play_args(argv):
     ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
     ap.add_argument("--novelty-top", type=float, default=1.0, help="rarity is read up to this many times its running 1-99 percent range (1: everything beyond the 99th percentile reads the same, so records stop where the scale ends; large: open-ended)")
     ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
+    ap.add_argument("--pay-quantile", type=float, default=-1.0, help="the sense whose records pay a life is this quantile of its last --pay-window lit ticks instead of a running mean: with a low quantile a place counts as new only while nearly every view of it is, so a turned camera or a first-person look in a known place sets no record (-1: the running mean of --pay-smooth)")
+    ap.add_argument("--pay-window", type=int, default=200)
+    ap.add_argument("--press-cost", type=float, default=0.0, help="every button press costs this much pay when it starts: a press has to earn its keep (0: off)")
     ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
     ap.add_argument("--novelty-floor", type=float, default=0.0, help="a new state replaces a remembered one with at least this chance, so the memory keeps habituating at any age (0: a uniform sample of all history, which habituates ever more slowly)")
     ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
