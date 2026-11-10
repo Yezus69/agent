@@ -623,3 +623,21 @@ def test_a_button_switched_off_is_never_credited_and_the_others_are_credited_as_
     assert float(out[""][:, STICK + 5].abs().min()) > 0 and float(out["5"][:, STICK + 5].abs().max()) == 0.0
     keep = [j for j in range(out[""].shape[1]) if j != STICK + 5]
     assert torch.equal(out[""][:, keep], out["5"][:, keep])
+
+
+def test_a_place_pays_once_per_life_less_the_more_every_life_has_stood_there_and_ground_nobody_reached_pays_in_full():
+    from scripts.one import Nodes
+    nd = Nodes(2, same=0.8, every=10)
+    a, b = torch.tensor([1.0, 0.0, 0.0]), torch.tensor([0.0, 1.0, 0.0])
+    near, off = torch.nn.functional.normalize(torch.tensor([0.9, 0.3, 0.0]), dim=0), torch.nn.functional.normalize(torch.tensor([0.7, 0.0, 0.72]), dim=0)
+    lit, no = np.ones(2, bool), np.zeros(2, bool)
+    out = nd(torch.stack([a, a]), lit, no, 0)
+    assert out[0] == 1.0 and np.isclose(out[1], 2 ** -0.5), "the first body makes the place, the second is its second visit"
+    assert nd(torch.stack([b, b]), lit, no, 5).sum() == 0 and nd.m == 1, "read once a second, not between"
+    out = nd(torch.stack([near, b]), lit, no, 10)
+    assert out[0] == 0.0 and out[1] == 1.0 and nd.m == 2, "a reading near a place is that place and pays nothing twice in a life; a new place pays in full"
+    out = nd(torch.stack([a, b]), lit, np.array([True, False]), 20)
+    assert np.isclose(out[0], 4 ** -0.5) and out[1] == 0.0, "a new life is paid again, by how worn the place is"
+    assert nd.N[:2].tolist() == [4.0, 2.0]
+    out = nd(torch.stack([off, a]), np.array([True, False]), no, 30)
+    assert out[0] == 1.0 and out[1] == 0.0 and nd.m == 3 and nd.N[0] == 4.0, "a reading under the match is a new place; a dark body neither pays nor wears a place"

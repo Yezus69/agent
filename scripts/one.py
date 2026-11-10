@@ -1265,6 +1265,37 @@ class Fresh:
         return np.where(lit, out, 0.0).astype(np.float32)
 
 
+class Nodes:
+    def __init__(self, n, cap=8192, same=0.8, every=10):
+        self.E, self.N, self.m, self.cap, self.same, self.every = None, None, 0, cap, same, every
+        self.seen, self.made, self.paid = np.zeros((n, cap), bool), 0, 0.0
+
+    @torch.no_grad()
+    def __call__(self, e, lit, born, t):
+        out, lit = np.zeros(len(e), np.float32), np.asarray(lit, bool)
+        self.seen[np.asarray(born, bool)] = False
+        if t % self.every or not lit.any():
+            return out
+        e = e.float()
+        if self.E is None:
+            self.E, self.N = torch.zeros(self.cap, e.shape[1], device=e.device), np.zeros(self.cap)
+        for i in np.flatnonzero(lit):
+            s, j = (self.E[:self.m] @ e[i]).max(0) if self.m else (-1.0, 0)
+            j = int(j)
+            if float(s) < self.same and self.m < self.cap:
+                j, self.m, self.made = self.m, self.m + 1, self.made + 1
+                self.E[j] = e[i]
+            self.N[j] += 1
+            if not self.seen[i, j]:
+                self.seen[i, j] = True
+                out[i] = self.N[j] ** -0.5
+        self.paid += float(out.sum())
+        return out
+
+    def save(self, path):
+        torch.save({"E": None if self.E is None else self.E[:self.m].half().cpu(), "N": None if self.N is None else self.N[:self.m].copy()}, path)
+
+
 class StarSense:
     def __init__(self, key, n, dev, q=0.995, hold=20, win=8, need=5, near=2.0):
         self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
@@ -2615,8 +2646,9 @@ def play(a):
     haz = np.full(n, max(a.bout, 1e-6))
     own_rec, up_true, landed = OwnRecord(n), np.zeros(n, np.float32), np.zeros(n, bool)
     fresh_mem, nov_med, sense_new = Fresh(n) if a.pay_new > 0 else None, None, np.zeros(n, np.float32)
-    if a.pay_new > 0 and (nov is None or not a.novelty_progress):
-        raise SystemExit("--pay-new reads the rarity memory: run it with --novelty-progress 1")
+    nodes = Nodes(n, same=a.pay_nodes_same) if a.pay_nodes > 0 else None
+    if (a.pay_new > 0 or a.pay_nodes > 0) and (nov is None or not a.novelty_progress):
+        raise SystemExit("--pay-new and --pay-nodes read the rarity memory's place sense: run them with --novelty-progress 1")
     if a.oracle_up:
         from climb_read import SUMMIT
     pad_off, pos_true = [int(j) for j in a.pad_off.split(",") if j], np.zeros((n, 4), np.float32)
@@ -2683,6 +2715,8 @@ def play(a):
             atomic(lambda p: front.save(p, ring), run / "frontier.npz")
             if nov is not None:
                 atomic(nov.save, run / "novelty.pt")
+            if nodes is not None:
+                atomic(nodes.save, run / "nodes.pt")
         except Exception as e:
             print(json.dumps({"save_failed": "frontier", "error": repr(e)}), flush=True)
         if not learn:
@@ -2860,7 +2894,7 @@ def play(a):
                 phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
-                if a.pay_own > 0 or a.pay_new > 0:
+                if a.pay_own > 0 or a.pay_new > 0 or a.pay_nodes > 0:
                     continue
                 lives.paid[i] += v
                 acc["own_up"] += v
@@ -2873,7 +2907,15 @@ def play(a):
                     acc["own_up"] += gain[i]
                     ring.reward(row, int(i), float(gain[i]))
                     pay_now[i] += gain[i] if a.write_progress else 0.0
-            if a.pay_new > 0:
+            if a.pay_nodes > 0:
+                sense_new = nodes(spot_now, lit_now, born, t)
+                for i in np.flatnonzero(sense_new > 0):
+                    v = a.pay_nodes * float(sense_new[i])
+                    lives.paid[i] += v
+                    acc["own_up"] += v
+                    ring.reward(row, int(i), v)
+                    pay_now[i] += v if a.write_progress else 0.0
+            elif a.pay_new > 0:
                 epi = fresh_mem(spot_now, lit_now, born, t)
                 if lit_now.any():
                     nov_med = float(np.median(nv_now[lit_now])) if nov_med is None else 0.999 * nov_med + 0.001 * float(np.median(nv_now[lit_now]))
@@ -2884,8 +2926,8 @@ def play(a):
                     acc["own_up"] += v
                     ring.reward(row, int(i), v)
                     pay_now[i] += v if a.write_progress else 0.0
-            sense_now = up_true if a.oracle_up else sense_new if a.pay_new > 0 else phis
-            record_now = np.asarray(lives.paid, np.float32) if a.pay_new > 0 else own_rec.state()
+            sense_now = up_true if a.oracle_up else sense_new if a.pay_new > 0 or a.pay_nodes > 0 else phis
+            record_now = np.asarray(lives.paid, np.float32) if a.pay_new > 0 or a.pay_nodes > 0 else own_rec.state()
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -3215,6 +3257,9 @@ def play(a):
                     rowl["novelty"] = {"pay": round(sum(nov_acc[2:]), 3), "mean": round(nov_acc[0] / max(nov_acc[1], 1), 4), "memory": nov.m, "seen": nov.seen, "lo": None if nov.lo is None else round(float(nov.lo), 5),
                                        "hi": None if nov.hi is None else round(float(nov.hi), 5), "yoke": nov.perm is not None}
                     nov_acc[:] = [0.0, 0]
+                if nodes is not None:
+                    rowl["nodes"] = {"places": nodes.m, "made": nodes.made, "paid": round(nodes.paid, 3), "visits_q": [float(v) for v in np.quantile(nodes.N[:max(nodes.m, 1)], [0.1, 0.5, 0.9])] if nodes.N is not None else None}
+                    nodes.made, nodes.paid = 0, 0.0
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
@@ -3323,6 +3368,8 @@ def play_args(argv):
     ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
     ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
     ap.add_argument("--pay-new-top", type=float, default=5.0)
+    ap.add_argument("--pay-nodes", type=float, default=0.0, help="the learner is paid this, once a second, when its body stands at a place new to this life, times one over the root of how many body-seconds all lives of this process have spent at that place (count-based: ground everybody walks pays almost nothing, ground nobody reached pays in full, and what is farmed stops paying); a place is a node - the first reading of the place sense that no earlier node matches at cosine --pay-nodes-same (0: off)")
+    ap.add_argument("--pay-nodes-same", type=float, default=0.8)
     ap.add_argument("--pay-gate", default="", help="--pay-new pays only frames this linear reading calls travelling (scripts/travel_fit.py: fit from the agent's own pads - stick still is not travelling, a long pushed run in which the place changed is)")
     ap.add_argument("--oracle-place", type=float, default=0.0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the place sense of the rarity memory and of --pay-new is the true position of the ground last stood on, from telemetry, as an embedding whose cosine falls with true distance (width in game units; couch/agent/far.py true_place) - the ceiling of a perfect place sense, which no camera can move (0: off)")
     ap.add_argument("--pad-off", default="", help="DIAGNOSTIC (per-game knowledge, never the mechanism): these buttons are never pressed and never credited, by index in A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN (3,4,5,6: the camera) - what a pay teaches when the camera is not there to farm")

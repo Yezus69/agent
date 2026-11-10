@@ -193,3 +193,33 @@ def true_place(pos, sigma, d=256, seed=7):
     g = torch.Generator().manual_seed(seed)
     w, b = torch.randn(4, d, generator=g) / sigma, torch.rand(d, generator=g) * 2 * math.pi
     return torch.nn.functional.normalize(torch.cos(pos.float() @ w.to(pos.device) + b.to(pos.device)), dim=-1)
+
+
+class Reach(nn.Module):
+    def __init__(self, k=32, top=48):
+        super().__init__()
+        self.top = top
+        self.p = nn.Linear(K, k)
+        self.a = nn.Sequential(nn.Linear(K, 64), nn.GELU(), nn.Linear(64, 1))
+        self.o = nn.Sequential(nn.Linear(5, 32), nn.GELU(), nn.Linear(32, 1))
+
+    def enc(self, x):
+        v = tok(x.reshape(-1, GRID[0] * GRID[1], K))
+        a = self.a(v).squeeze(-1)
+        i = a.topk(self.top, -1).indices
+        z = nn.functional.normalize(self.p(v.gather(1, i[..., None].expand(-1, -1, K))), dim=-1)
+        return z, a.gather(1, i).softmax(-1)
+
+    def score(self, S, wa, wb):
+        ab, ba = (S.max(-1).values * wa).sum(-1), (S.max(-2).values * wb).sum(-1)
+        return ab, ba
+
+    def pair(self, za, wa, zb, wb):
+        ab, ba = self.score(torch.einsum("bik,bjk->bij", za, zb), wa, wb)
+        g = ((za * wa[..., None]).sum(1) * (zb * wb[..., None]).sum(1)).sum(-1)
+        return self.o(torch.stack([0.5 * (ab + ba), torch.maximum(ab, ba), torch.minimum(ab, ba), ab * ba, g], -1)).squeeze(-1)
+
+    def many(self, zq, wq, Z, W):
+        ab, ba = self.score(torch.einsum("qik,mjk->qmij", zq, Z), wq[:, None], W[None])
+        g = torch.einsum("qk,mk->qm", (zq * wq[..., None]).sum(1), (Z * W[..., None]).sum(1))
+        return self.o(torch.stack([0.5 * (ab + ba), torch.maximum(ab, ba), torch.minimum(ab, ba), ab * ba, g], -1)).squeeze(-1)
