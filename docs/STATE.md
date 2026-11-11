@@ -1,4 +1,4 @@
-# State (2026-11-10 night): the "touch" agent walks into the castle from power-on in 2-8 minutes on about one seed in five. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-10 night): the "touch" agent walks into the castle from power-on in 2-8 minutes on about one seed in five; a second trip with memory is no cheaper yet. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -45,10 +45,10 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 - What moved it from 1 in 40 to 9 in 48: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
-- **Second trip with the memory of one first trip** (b48, b50; `--load runs/touch/b47/s18/state.pt`): 3 doors in 16, at
-  0.7, 1.1 and 1.9 minutes (b48/s26 is a straight walk from the start to the door in 42 s); time in water 8-20 % of
-  play against 40-45 % on first trips - the bad-ground memory carries over. My prediction was 4 of 8: wrong on the
-  rate, right on the time.
+- **Second trip with the memory of one first trip: no cheaper on average.** 11 doors in 48 (b48, b50, b58, b59, b60,
+  b63; three different memories), at 0.7 to 7.8 minutes: the same rate as first trips (9 in 48). The best one is a
+  straight walk from the start to the door in 42 s (b48/s26); time in water ranges from 8 % to 45 % of play with no
+  steady gain. I predicted 4 of 8 on the first of these batches and 5 of 8 with route memory; both wrong.
 - **Route memory: three versions, none works.** (1) After a first-time scene change the targets of the last eight
   options became landmarks worth 5 x 0.8^k: second trips 0 doors in 16 (b53, b54; I predicted 5 of 8). Several
   landmarks were plain grass, so the whole lawn carried value and the agent walked from one green slope to the next.
@@ -84,6 +84,12 @@ looks, never repeats what led nowhere, and learns his hands from every second of
   on lawn and trees), so a second-trip agent that loses sight of the castle wanders; novelty is spent after one trip.
 - Control tests cost about 7 % of land ticks in the first minutes and make Mario jump where he stands.
 - Half of the "arrived" outcomes in water were false (the camera pan centres the target). Exits are judged by regime.
+- **Inside the castle** (three runs seen, b61, b62): it crosses the lobby, climbs the stairs and walks into the
+  8-star door and the key door again and again for minutes; each touch opens a text box it cannot read ("It takes
+  the power of 8 Stars..."). Doors do carry value after the front door, as intended, but a touch that only brings a
+  text box did not wear that value down (changed on 11-10: such a touch now counts as a touch without pay; not
+  measured yet). One run walked in and out of the front door 14 times for the 0.3 paid for a known scene (pay removed).
+  Rooms behind inner doors have no fade, so the agent does not notice a new place there.
 - Nothing inside the castle is solved. No map. Raw feature similarity does not tell kinds apart; fitted readouts do.
 
 ## Code (all on branch core)
@@ -114,4 +120,6 @@ looks, never repeats what led nowhere, and learns his hands from every second of
    2. Stop the falls: cliff sense from motion parallax, margin
    from bad ground, blame the ground walked on before a fall. 3. Something that knows what the brief wants: a
    training-time teacher that points at the next thing, rarely, with calls counted and falling (H7), or better word
-   grounding. 4. Inside the castle: lobby, the star door, the painting; then the first star. 5. Cheaper control tests.
+   grounding. 4. Inside the castle: notice a new place without a fade (whole-view novelty), give up on doors that only
+   talk, jump at targets above the feet with the button whose learned answer lifts the body (paintings); then the
+   first star. 5. Cheaper control tests.
