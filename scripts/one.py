@@ -264,439 +264,6 @@ class Scalars:
         return sc
 
 
-class Writer:
-    def __init__(self, net, n, dev, a):
-        from couch.agent.one import GAMMA
-        d, nf = net.d, a.write_feats
-        self.net, self.n, self.dev, self.a, self.d, self.nf, self.g = net, n, dev, a, d, nf, GAMMA
-        self.dc, self.da = d + 1, d + nf
-        f64 = dict(device=dev, dtype=torch.float64)
-        self.s1, self.s2, self.nb, self.ready, self.warm = torch.zeros(d, **f64), torch.zeros(d, d, **f64), 0, False, []
-        self.buf, self.rew = collections.deque(), collections.defaultdict(lambda: np.zeros(n))
-        self.Av, self.bv = torch.zeros(self.dc, self.dc, **f64), torch.zeros(self.dc, **f64)
-        self.Ga, self.Fa, self.Bc = torch.zeros(self.da, self.da, **f64), torch.zeros(NA, **f64), torch.zeros(NA, self.da, **f64)
-        self.T = torch.zeros(NA, self.da, self.dc, device=dev)
-        self.z, self.E = torch.zeros(n, self.dc, device=dev), torch.zeros(n, NA, self.da, device=dev)
-        self.w, self.N, self.rows = torch.zeros(self.dc, **f64), 0, 0
-        rng = np.random.default_rng(a.seed + 7)
-        perm = rng.permutation(n)
-        while n > 1 and (perm == np.arange(n)).any():
-            perm = rng.permutation(n)
-        self.perm = torch.as_tensor(perm, device=dev)
-        self.stats = {"rows": 0, "decisions": 0, "pay": 0.0, "solves": 0, "fast_norm": 0.0, "logit_rms": 0.0, "v_sd": 0.0}
-        if getattr(a, "write_from", ""):
-            s = torch.load(a.write_from, map_location="cpu", weights_only=False)
-            for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w"):
-                setattr(self, k, s[k].to(dev, getattr(self, k).dtype))
-            self.N, self.rows, self.ready = int(s["N"]), int(s["rows"]), True
-            assert net.fast_rf.shape == (d, nf), "--write-from needs --ckpt of the net.pt its writer.pt was saved with"
-
-    def keys(self, h):
-        x = (h.float() - self.net.fast_mu) / self.net.fast_sd
-        r = torch.relu(x @ self.net.fast_rf + self.net.fast_rb) - self.net.fast_rmu
-        return x, torch.cat([x, r], -1)
-
-    @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None):
-        from couch.agent.one import pad32, probs
-        m, p = torch.as_tensor(made, device=self.dev), probs(lg).float()
-        if drawn is not None:
-            b = torch.as_tensor(np.asarray(drawn, np.float32), device=self.dev)
-            p = torch.where((b.sum(-1) > 0.5)[:, None], b, p)
-        if not self.ready:
-            if int(m.sum()):
-                km = h.float()[m].double()
-                self.s1 += km.sum(0)
-                self.s2 += km.T @ km
-                self.nb += int(m.sum())
-                self.warm = (self.warm + [km.float()])[-64:]
-            if self.nb >= self.a.write_warm:
-                mu = self.s1 / self.nb
-                self.net.fast_mu.copy_(mu.float())
-                self.net.fast_sd.copy_((self.s2.diagonal() / self.nb - mu ** 2).clamp(min=1e-6).sqrt().float())
-                g = torch.Generator(device="cpu").manual_seed(int(self.a.seed) + 11)
-                self.net.fast_rf = (torch.randn(self.d, self.nf, generator=g) / self.d ** 0.5).to(self.dev)
-                self.net.fast_rb = (0.5 * torch.randn(self.nf, generator=g)).to(self.dev)
-                self.net.fast_rmu = torch.zeros(self.nf, device=self.dev)
-                self.net.fast_rmu = self.keys(torch.cat(self.warm))[1][:, self.d:self.d + self.nf].mean(0)
-                self.net.fast_w2 = torch.zeros(NA, self.nf, device=self.dev)
-                self.ready, self.warm = True, []
-            return
-        x = self.keys(h)
-        psi = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - p) * m[:, None]
-        lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
-        self.buf.append((int(row), x, psi, m, lid))
-        while len(self.buf) >= 2 and row - self.buf[0][0] >= self.a.write_keep:
-            self.step()
-
-    def outcome(self, row, i, v, death=False, counter=False):
-        if not self.ready or v == 0 or not (death or counter or self.a.write_progress):
-            return
-        if self.buf and row < self.buf[0][0]:
-            return
-        self.rew[int(row)][int(i)] += float(v)
-        self.stats["pay"] = round(self.stats["pay"] + float(v), 3)
-
-    def flush(self):
-        pass
-
-    def step(self):
-        (r0, (x0, a0), psi, m, lid0), (r1, (x1, _), _, _, lid1) = self.buf[0], self.buf[1]
-        self.buf.popleft()
-        g, live = self.g, (lid0 == lid1).float()[:, None]
-        r = torch.as_tensor(sum((self.rew.pop(k, 0.0) for k in range(r0, r1)), np.zeros(self.n)), device=self.dev, dtype=torch.float32)
-        one = torch.ones(self.n, 1, device=self.dev)
-        c0, c1 = torch.cat([x0, one], -1), torch.cat([x1, one], -1) * live
-        self.z = g * self.a.write_lam_v * self.z + c0
-        self.Av += (self.z.T @ (c0 - g * c1)).double()
-        self.bv += (self.z.T @ r).double()
-        self.z = self.z * live
-        self.E = g * self.a.write_lam * self.E + psi[:, :, None] * a0[:, None, :]
-        am = a0[m]
-        self.Ga += (am.T @ am).double()
-        self.Fa += (psi[m] ** 2).sum(0).double()
-        E = self.E[self.perm] if self.a.write_shuffle else self.E
-        self.Bc += torch.einsum("bij,b->ij", E, r).double()
-        self.T += torch.einsum("bij,bk->ijk", E, g * c1 - c0)
-        self.E = self.E * live[:, :, None]
-        self.N += int(m.sum())
-        self.rows += self.n
-        self.stats["rows"], self.stats["decisions"] = self.rows, self.N
-
-    @torch.no_grad()
-    def solve(self):
-        if not self.ready or self.N < 100:
-            return
-        eye = lambda k: torch.eye(k, device=self.dev, dtype=torch.float64)
-        self.w = torch.linalg.solve(self.Av + (1e-5 * self.rows + 10.0 * self.dc) * eye(self.dc), self.bv)
-        B = self.Bc + torch.einsum("ijk,k->ij", self.T.double(), self.w)
-        W = torch.linalg.solve(self.Ga + self.a.write_ridge * self.N * eye(self.da), B.T).T
-        F = (self.a.write * W / (self.Fa / self.N + 0.01)[:, None]).float()
-        if self.buf:
-            xs = torch.cat([b[1][1][b[3]] for b in list(self.buf)[-64:]])
-            if len(xs):
-                rms = float((xs @ F.T).pow(2).mean().sqrt())
-                if rms > self.a.write_cap:
-                    F = F * (self.a.write_cap / rms)
-                self.stats["logit_rms"] = round(min(rms, self.a.write_cap), 4)
-                v = torch.cat([xs[:, :self.d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
-                self.stats["v_sd"] = round(float(v.std()), 4)
-        self.net.fast_w.copy_(F[:, :self.d])
-        self.net.fast_w2 = F[:, self.d:self.d + self.nf].contiguous()
-        self.stats["solves"] += 1
-        self.stats["fast_norm"] = round(float(F.norm()), 4)
-
-    def save(self, path):
-        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w")} | {"N": self.N, "rows": self.rows, "stats": self.stats}, path)
-
-
-def merge_into(w, base, parts):
-    s0 = torch.load(base, map_location="cpu", weights_only=False)
-    for path in parts:
-        s = torch.load(path, map_location="cpu", weights_only=False)
-        for k in ("Av", "bv", "Ga", "Fa", "Bc", "T"):
-            setattr(w, k, getattr(w, k) + (s[k] - s0[k]).to(w.dev, getattr(w, k).dtype))
-        w.N, w.rows = w.N + int(s["N"]) - int(s0["N"]), w.rows + int(s["rows"]) - int(s0["rows"])
-
-
-class Surprise:
-    def __init__(self, n, gamma):
-        self.v, self.r, self.lit, self.fast, self.size, self.k, self.g = np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n), 0.0, 0, gamma
-
-    def __call__(self, v, pay, lit, born, warm=300):
-        lit, born = np.asarray(lit, bool), np.asarray(born, bool)
-        ok = lit & self.lit & ~born
-        td = np.where(ok, self.r + self.g * v - self.v, 0.0)
-        self.fast = np.where(born, 0.0, 0.8 * self.fast + 0.2 * td)
-        if ok.any():
-            m = float(np.abs(td[ok]).mean())
-            self.size, self.k = (m if self.k == 0 else 0.999 * self.size + 0.001 * m), self.k + 1
-        self.v, self.r, self.lit = np.asarray(v, np.float64).copy(), np.asarray(pay, np.float64).copy(), lit.copy()
-        return np.clip(self.fast / max(self.size, 1e-12), -3.0, 3.0) if self.k >= warm else np.zeros(len(lit))
-
-
-def switch_chance(base, tempo, gate, k):
-    base = np.asarray(base, np.float64)
-    return np.clip(1.0 / (1.0 + np.exp(-(np.log(base / (1.0 - base)) + np.asarray(tempo, np.float64) - k * np.asarray(gate, np.float64)))), 0.01, 0.99)
-
-
-class Bouts(Writer):
-    def __init__(self, net, n, dev, a):
-        super().__init__(net, n, dev, a)
-        f64 = dict(device=dev, dtype=torch.float64)
-        self.nw, self.da = NA + 1, self.da + 1
-        self.ridges, self.eig = [float(v) for v in str(a.write_ridges).split(",")], None
-        old = torch.load(a.write_from, map_location="cpu", weights_only=False) if getattr(a, "write_from", "") else {}
-        if not self.ready and net.fast_rf.shape == (self.d, self.nf):
-            self.ready = True
-        idx = torch.arange(n, device=dev)
-        self.K = int(old["Bc"].shape[0]) if old.get("bout") else int(a.write_groups)
-        self.groups = [idx[idx % self.K == k] for k in range(self.K)]
-        self.E = torch.zeros(n, self.nw, self.da, device=dev)
-        self.S, self.R, self.cd, self.cf = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev), torch.zeros(n, device=dev)
-        self.Bl, self.nl, self.nls = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, **f64), torch.zeros(self.K, **f64)
-        self.past, self.life_need, self.life_min, self.elite_need = collections.deque(old.get("past", []), maxlen=400), 20, 10, 50
-        self.E2, self.Bm, self.rbar = torch.zeros(n, self.nw, self.da, device=dev), torch.zeros(self.K, self.nw, self.da, **f64), float(old.get("rbar", 0.0))
-        self.cbar, self.tq = dict(old.get("cbar", {})), []
-        self.Be, self.ne = torch.zeros(self.nw, self.da, **f64), 0
-        self.elite_seen, self.elite_todo, self.elite_n = {int(getattr(a, "pool_id", 0)): (self.Be.clone(), self.ne)}, torch.zeros(self.nw, self.da, **f64), 0
-        grow = lambda t, dims: torch.nn.functional.pad(t, [v for q in reversed(range(t.dim())) for v in (0, int(q in dims and t.shape[q] == self.da - 1))])
-        self.Ga = grow(self.Ga, (0, 1))
-        if old.get("bout"):
-            for k, dims in (("Fa", ()), ("Bc", (2,)), ("T", (2,)), ("ng", ()), ("ngs", ()), ("Bl", (2,)), ("nl", ()), ("nls", ()), ("Bm", (2,))):
-                setattr(self, k, grow(old[k], dims).to(dev))
-            self.nc, self.ns, self.rows, self.lived = float(old["nc"]), float(old["ns"]), float(old["rows"]), int(old["lived"])
-        else:
-            s = float(a.write_prior) / self.N if self.N else 0.0
-            sv = min(1.0, float(a.write_prior_v) / max(float(self.rows), 1.0))
-            self.Av, self.bv, self.rows = self.Av * sv, self.bv * sv, float(self.rows) * sv
-            self.Ga, self.nc, self.ns = self.Ga * s, float(a.write_prior) if self.N else 0.0, 0.0
-            self.Ga[-1, -1] = self.nc
-            self.Fa = torch.cat([self.Fa * s, torch.zeros(1, **f64)])
-            self.Bc, self.T = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, self.nw, self.da, self.dc, device=dev)
-            self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
-        self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
-
-    def keys(self, h):
-        x, xa = super().keys(h)
-        return x, torch.cat([xa, torch.ones(len(xa), 1, device=xa.device)], -1)
-
-    def layer(self):
-        hw = self.net.fast_h if self.net.fast_h.numel() else torch.zeros(self.da - 1, device=self.dev)
-        return torch.cat([self.net.fast_w, self.net.fast_w2, self.net.fast_b[:, None]], 1), torch.cat([hw, self.net.fast_hb])[None]
-
-    def put(self, F, Fh):
-        self.net.fast_w.copy_(F[:, :self.d])
-        self.net.fast_w2, self.net.fast_b = F[:, self.d:-1].contiguous(), F[:, -1].contiguous()
-        self.net.fast_h, self.net.fast_hb = Fh[0, :-1].contiguous(), Fh[0, -1:].contiguous()
-
-    @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sw=None, p_sw=None, free=None):
-        if not self.ready:
-            return Writer.see(self, row, h, pad, lg, made, drawn, lid)
-        from couch.agent.one import pad32, probs
-        m = torch.as_tensor(np.asarray(made, bool), device=self.dev)
-        f = torch.as_tensor(np.asarray(free, bool), device=self.dev)
-        psi = torch.zeros(self.n, self.nw, device=self.dev)
-        psi[:, :NA] = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - probs(lg).float()) * m[:, None]
-        psi[:, NA] = (torch.as_tensor(np.asarray(sw, np.float32), device=self.dev) - torch.as_tensor(np.asarray(p_sw, np.float32), device=self.dev)) * f
-        lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
-        self.buf.append((int(row), self.keys(h), psi, m, lid, f))
-        while len(self.buf) >= 2 and row - self.buf[0][0] >= self.a.write_keep:
-            self.step()
-
-    def step(self):
-        (r0, (x0, a0), psi, m, lid0, f), (r1, (x1, _), _, _, lid1, _) = self.buf[0], self.buf[1]
-        self.buf.popleft()
-        g, live = self.g, (lid0 == lid1).float()[:, None]
-        r = torch.as_tensor(sum((self.rew.pop(k, 0.0) for k in range(r0, r1)), np.zeros(self.n)), device=self.dev, dtype=torch.float32)
-        one = torch.ones(self.n, 1, device=self.dev)
-        c0, c1 = torch.cat([x0, one], -1), torch.cat([x1, one], -1) * live
-        self.z = g * self.a.write_lam_v * self.z + c0
-        self.Av += (self.z.T @ (c0 - g * c1)).double()
-        self.bv += (self.z.T @ r).double()
-        self.z = self.z * live
-        lam = torch.where(m, float(self.a.write_lam), 1.0)
-        self.E = g * lam[:, None, None] * self.E + psi[:, :, None] * a0[:, None, :]
-        am = a0[m]
-        self.Ga += (am.T @ am).double()
-        self.Fa[:NA] += (psi[m, :NA] ** 2).sum(0).double()
-        self.Fa[NA] += float((psi[:, NA] ** 2).sum())
-        self.nc, self.ns = self.nc + int(m.sum()), self.ns + int(f.sum())
-        E, mm, ff = (self.E[self.perm], m[self.perm], f[self.perm]) if self.a.write_shuffle else (self.E, m, f)
-        self.tq.append((E, g * c1 - c0))
-        if len(self.tq) >= 4:
-            self.flush_t()
-        for k, i in enumerate(self.groups):
-            self.Bc[k] += torch.einsum("bij,b->ij", E[i], r[i]).double()
-            self.ng[k] += int(mm[i].sum())
-            self.ngs[k] += int(ff[i].sum())
-        self.E = self.E * live[:, :, None]
-        if self.a.write_long > 0:
-            self.E2 = math.exp(-1.0 / self.a.write_long) * self.E2 + psi[:, :, None] * a0[:, None, :]
-            E2 = self.E2[self.perm] if self.a.write_shuffle else self.E2
-            for k, i in enumerate(self.groups):
-                self.Bm[k] += torch.einsum("bij,b->ij", E2[i], r[i] - self.rbar).double()
-            self.E2, self.rbar = self.E2 * live[:, :, None], 0.9999 * self.rbar + 0.0001 * float(r.mean())
-        if self.a.write_life > 0:
-            self.S += psi[:, :, None] * a0[:, None, :]
-            self.R, self.cd, self.cf = self.R + r, self.cd + m.float(), self.cf + f.float()
-            for i in torch.nonzero(lid0 != lid1)[:, 0].tolist():
-                self.life(i)
-        self.N += int(m.sum())
-        self.rows += self.n
-        self.lived += self.n
-        self.stats["rows"], self.stats["decisions"] = self.lived, self.N
-
-    def elite_from(self, pid, Be, ne):
-        seen, n0 = self.elite_seen.get(int(pid), (torch.zeros_like(self.Be), 0))
-        Be = Be.to(self.Be)
-        if int(ne) > n0:
-            self.elite_todo += Be - seen
-            self.elite_n += int(ne) - n0
-        self.elite_seen[int(pid)] = (Be.clone(), int(ne))
-
-    def pooled(self, own, stale=120.0):
-        pool = getattr(self.a, "pool", "")
-        if not pool or self.a.pool_lead:
-            self.elite_from(getattr(self.a, "pool_id", 0), self.Be, self.ne)
-        if not pool:
-            return own
-        d, me = Path(pool), f"part_{int(self.a.pool_id)}.pt"
-        d.mkdir(parents=True, exist_ok=True)
-        tmp = d / f".{me}.tmp"
-        torch.save({k: (v.float() if v.dim() > 1 else v).cpu() for k, v in own.items()} | {"time": time.time(), "elite": self.Be.float().cpu(), "ne": self.ne, "id": int(self.a.pool_id)}, tmp)
-        tmp.replace(d / me)
-        out, n = {k: v.clone() for k, v in own.items()}, 1
-        for f in sorted(d.glob("part_*.pt")) if self.a.pool_lead else []:
-            if f.name == me:
-                continue
-            try:
-                q = torch.load(f, map_location=self.dev, weights_only=False)
-            except Exception:
-                continue
-            if time.time() - float(q["time"]) <= stale:
-                out = {k: torch.cat([out[k], q[k].to(out[k].dtype)]) for k in out}
-                self.elite_from(q["id"], q["elite"], q["ne"])
-                n += 1
-        self.stats["pool"] = n
-        return out
-
-    def follow(self, xs):
-        f = Path(self.a.pool) / "policy.pt"
-        if not f.exists() or f.stat().st_mtime_ns == getattr(self, "policy_seen", None):
-            return
-        try:
-            q = torch.load(f, map_location=self.dev, weights_only=False)
-        except Exception:
-            return
-        self.policy_seen = f.stat().st_mtime_ns
-        F, Fh = q["F"].to(self.dev), q["Fh"].to(self.dev)
-        self.put(F, Fh)
-        if len(xs):
-            self.stats["logit_rms"] = round(float((xs @ F.T).pow(2).mean().sqrt()), 4)
-        self.stats["steps"] += 1
-        self.stats["policy_mark"] = round(float(F.abs().sum() + Fh.abs().sum()), 3)
-
-    def flush_t(self):
-        if self.tq:
-            for k, i in enumerate(self.groups):
-                self.T[k] += torch.einsum("bij,bk->ijk", torch.cat([e[i] for e, _ in self.tq]), torch.cat([v[i] for _, v in self.tq]))
-            self.tq = []
-
-    def life(self, i):
-        ret, j = float(self.R[i]), int(self.perm[i]) if self.a.write_shuffle else i
-        if float(self.cd[i]) >= self.life_min:
-            if len(self.past) >= self.life_need:
-                past = np.asarray(self.past)
-                w = float(np.clip((ret - past.mean()) / max(float(past.std()), 1e-6), -3.0, 10.0))
-                self.Bl[i % self.K] += (w * self.S[j]).double()
-                self.nl[i % self.K] += float(self.cd[j])
-                self.nls[i % self.K] += float(self.cf[j])
-                self.stats["lives"] += 1
-                if getattr(self.a, "write_elite", 0.0) > 0 and len(past) >= self.elite_need and ret - past.mean() >= self.a.write_elite * max(float(past.std()), self.a.write_elite_floor):
-                    self.Be += self.S[j].double()
-                    self.ne += 1
-                    self.stats["elite"] = self.ne
-            self.past.append(ret)
-        self.S[i], self.R[i], self.cd[i], self.cf[i] = 0.0, 0.0, 0.0, 0.0
-
-    @torch.no_grad()
-    def solve(self):
-        if not self.ready or self.rows < 100:
-            return
-        a, d = self.a, self.d
-        self.flush_t()
-        eye = lambda k: torch.eye(k, device=self.dev, dtype=torch.float64)
-        self.w = torch.linalg.solve(self.Av + (1e-5 * self.rows + 10.0 * self.dc) * eye(self.dc), self.bv)
-        self.net.fast_v = self.w.float().contiguous()
-        ra, rv = math.exp(-a.write_every / a.write_window), math.exp(-a.write_every / a.write_window_v)
-        xs = torch.cat([b[1][1][b[3]] for b in self.buf]) if self.buf else torch.zeros(0, self.da, device=self.dev)
-        xt = torch.cat([b[1][1][b[5]] for b in list(self.buf)[-32:]]) if self.buf else xs
-        if len(xs):
-            v = torch.cat([xs[:, :d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
-            self.stats["v_sd"] = round(float(v.std()), 5) if len(xs) > 1 else 0.0
-        pool, lead = getattr(a, "pool", ""), not getattr(a, "pool", "") or bool(a.pool_lead)
-        own = None
-        if pool or (a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32):
-            own = self.pooled({"td": self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
-                               "ng": self.ng, "ngs": self.ngs, "nl": self.nl, "nls": self.nls})
-        if pool and not lead:
-            self.follow(xs)
-        if lead and a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32:
-            if self.eig is None or self.stats["solves"] % int(a.write_eig) == 0:
-                lam, Q = torch.linalg.eigh(self.Ga / max(self.nc, 1.0))
-                self.eig = (lam.clamp(min=0.0), Q)
-            lam, Q = self.eig
-            den = torch.cat([self.Fa[:NA] / max(self.nc, 1.0), self.Fa[NA:] / max(self.ns, 1.0)]) + 0.01
-            lim = a.write_step * (1.0 - ra)
-            rc = math.exp(-a.write_every / a.write_agree) if a.write_agree > 0 else 0.0
-
-            def blend(x, B, n, rows, key):
-                ok = torch.nonzero(n >= a.write_min / len(n))[:, 0]
-                if len(ok) < 2:
-                    return torch.zeros(rows.stop - rows.start, self.da, device=self.dev), 0.0, 0.0
-                P = (B[ok][:, rows] / n[ok][:, None, None].clamp(min=1.0)) @ Q
-                XQ, scale, wk = x.double() @ Q, a.write / den[rows], n[ok] / n[ok].sum()
-                up = torch.triu(torch.ones(len(ok), len(ok), dtype=torch.bool, device=self.dev), 1)
-                best = None
-                for rho in self.ridges:
-                    Gp = P / (lam + rho)
-                    U = (torch.einsum("se,kre->ksr", XQ, Gp) * scale).flatten(1)
-                    Un = U / (U.norm(dim=1, keepdim=True) + 1e-12)
-                    pr = (Un @ Un.T)[up]
-                    now = float(pr.mean()) - (float(pr.std()) / len(pr) ** 0.5 if len(ok) > 2 else 0.0)
-                    c = self.cbar[(key, rho)] = rc * self.cbar.get((key, rho), 0.0) + (1.0 - rc) * now
-                    if best is None or c > best[0]:
-                        best = (c, rho, Gp, U)
-                c, rho, Gp, U = best
-                rms = float(torch.einsum("k,ks->s", wk, U).pow(2).mean().sqrt())
-                cp = max(0.0, c)
-                keep = len(ok) * cp / (len(ok) * cp + 1.0 - cp) * min(1.0, lim / max(rms, 1e-12))
-                self.stats[key + "_ridge"] = rho
-                return ((torch.einsum("k,kre->re", wk, Gp) @ Q.T) * scale[:, None] * keep).float(), round(c, 4), round(rms * keep, 5)
-
-            def capped(x, F):
-                rms = float((x @ F.T).pow(2).mean().sqrt())
-                return (F * (a.write_cap / rms) if rms > a.write_cap else F), round(min(rms, a.write_cap), 4)
-
-            F, Fh = self.layer()
-            for name, src, n, ns, on in (("agree", "td", "ng", "ngs", True), ("agree_long", "long", "ng", "ngs", a.write_long > 0), ("agree_life", "life", "nl", "nls", a.write_life > 0)):
-                if on and float(own[n].sum()) >= a.write_min:
-                    s1, self.stats[name], self.stats[{"agree": "step_rms", "agree_long": "long_rms", "agree_life": "life_rms"}[name]] = blend(xs, own[src], own[n], slice(0, NA), name)
-                    h1, self.stats[name + "_tempo"], _ = blend(xt, own[src], own[ns], slice(NA, NA + 1), name + "_tempo")
-                    F, Fh = F + s1, Fh + h1
-            if self.elite_n:
-                st = ((((self.elite_todo @ Q) / (lam + a.write_elite_ridge)) @ Q.T) * (a.write / den)[:, None]).float()
-                size = a.write_elite_step * min(self.elite_n, 4)
-                rms, hrms = float((xs @ st[:NA].T).pow(2).mean().sqrt()), float((xt @ st[NA:].T).pow(2).mean().sqrt())
-                F, Fh = F + st[:NA] * (size / max(rms, 1e-12)), Fh + st[NA:] * min(size / max(rms, 1e-12), size / max(hrms, 1e-12))
-                self.stats |= {"elite_used": self.stats.get("elite_used", 0) + self.elite_n, "elite_rms": round(size, 4)}
-                self.elite_todo.zero_()
-                self.elite_n = 0
-            F, self.stats["logit_rms"] = capped(xs, F)
-            Fh, self.stats["tempo_rms"] = capped(xt, Fh)
-            self.put(F, Fh)
-            self.stats |= {"fast_norm": round(float(F.norm()), 4), "steps": self.stats["steps"] + 1, "policy_mark": round(float(F.abs().sum() + Fh.abs().sum()), 3),
-                           "bias_rms": round(float(F[:, -1].pow(2).mean().sqrt()), 4), "tempo_bias": round(float(Fh[0, -1]), 4)}
-            if pool:
-                tmp = Path(pool) / ".policy.tmp"
-                torch.save({"F": F.cpu(), "Fh": Fh.cpu()}, tmp)
-                tmp.replace(Path(pool) / "policy.pt")
-        for k in ("Bc", "T", "Fa", "Ga", "ng", "ngs", "Bl", "nl", "nls", "Bm"):
-            getattr(self, k).mul_(ra)
-        self.Av.mul_(rv)
-        self.bv.mul_(rv)
-        self.nc, self.ns, self.rows = self.nc * ra, self.ns * ra, self.rows * rv
-        self.stats["solves"] += 1
-        self.stats["window"], self.stats["groups"] = int(float(self.ng.sum())), self.K
-
-    def save(self, path):
-        self.flush_t()
-        torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w", "ng", "ngs", "Bl", "nl", "nls", "Bm", "Be")}
-                   | {"N": self.N, "rows": self.rows, "lived": self.lived, "nc": self.nc, "ns": self.ns, "past": list(self.past), "rbar": self.rbar, "cbar": self.cbar, "ne": self.ne, "bout": True, "stats": self.stats}, path)
-
-
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -1945,16 +1512,6 @@ def play(a):
     net, s0 = load_net(a.ckpt, dev)
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 512, n)
-    if a.bout > 0 and a.plan != "off":
-        raise SystemExit("--bout holds the policy's own pads: run it with --plan off")
-    writer = (Bouts if a.bout > 0 else Writer)(net, n, dev, a) if a.write > 0 else None
-    if writer is not None:
-        paid_ = ring.reward
-
-        def written(row, i, v, death=False, counter=False):
-            writer.outcome(row, i, v, death, counter)
-            return paid_(row, i, v, death=death, counter=counter)
-        ring.reward = written
     dump = Dump(run, a.dump) if a.dump else None
     if dump is not None:
         paid_d = ring.reward
@@ -2059,11 +1616,8 @@ def play(a):
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
-    from couch.agent.one import GAMMA as GAMMA_
-    surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
-    haz = np.full(n, max(a.bout, 1e-6))
     frames = env.step(pads(prev_pad, n))
-    t_wall = t_log = t_load = t_front = t_save = t_ring = t_wsave = time.time()
+    t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
     m_pub = llm0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
@@ -2185,7 +1739,6 @@ def play(a):
                             lives.mark_star(int(i), int(tick))
                         if thinker is not None:
                             thinker.book(int(counters.star_ref[i]))
-            pay_now = np.zeros(n)
             lost, back = pain.step(sensed, first, dark)
             for i in np.flatnonzero(lost):
                 acc["pain"] += int(lost[i])
@@ -2235,7 +1788,6 @@ def play(a):
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
-                pay_now[i] += v if a.write_progress else 0.0
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -2311,17 +1863,7 @@ def play(a):
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA_), np.float16)
-            if a.bout > 0:
-                with torch.no_grad():
-                    v_now, tempo = net.worth(h).cpu().numpy().astype(np.float64), net.tempo(h).cpu().numpy().astype(np.float64)
-                gate = surprise(v_now, pay_now, lit_now, born)
-                p_sw = switch_chance(haz, tempo, gate, a.bout_gate)
-                free_sw = lit_now & ~born
-                fresh = np.where(free_sw, rng.random(n) < p_sw, born)
-                haz = np.where(fresh, np.clip(a.bout * a.bout_spread ** rng.uniform(-1.0, 1.0, n), 1e-3, 0.9), haz)
-                bacc.update(sw=int((fresh & free_sw).sum()), free=int(free_sw.sum()), p=float(p_sw[free_sw].sum()), gate2=float((gate[free_sw] ** 2).sum()), tempo2=float((tempo[free_sw] ** 2).sum()))
-            else:
-                fresh = ~mode & (rng.random(n) >= a.stick)
+            fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
@@ -2445,14 +1987,6 @@ def play(a):
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
-            if writer is not None:
-                if a.bout > 0:
-                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw)
-                else:
-                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid)
-                writer.flush()
-                if t % a.write_every == 0:
-                    writer.solve()
             c5 = time.perf_counter()
             secs["think"] += c5 - c4
             frames = env.step(pads(hp, n))
@@ -2505,16 +2039,6 @@ def play(a):
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
-                if a.bout > 0:
-                    fr = max(bacc["free"], 1)
-                    rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_size": round(surprise.size, 6)}
-                    bacc.clear()
-                if writer is not None:
-                    rowl["write"] = dict(writer.stats)
-                    if now - t_wsave >= 900:
-                        torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": s0.get("updates", 0)}, run / f"net_w{int((now - t_wall) / 60):03d}.pt")
-                        t_wsave = now
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2555,10 +2079,6 @@ def play(a):
                     print(json.dumps({"close_failed": repr(e)}), flush=True)
         if saver is not None:
             saver.join(1800)
-        if writer is not None:
-            writer.solve()
-            torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": s0.get("updates", 0)}, run / ("net.pt" if not learn else "net_written.pt"))
-            writer.save(run / "writer.pt")
         save_state(final=True)
         try:
             json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
@@ -2648,44 +2168,10 @@ def play_args(argv):
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
-    ap.add_argument("--write", type=float, default=0.0, help="closed-form actor-critic in the policy's fast layer, no gradient step: a least-squares TD critic of every own pay (HUD coins and stars, deaths, own progress records) grades every decision by its advantage, and the solved natural-gradient correction is scaled by this (0: off)")
-    ap.add_argument("--write-progress", type=int, default=1, help="the critic also counts own progress records and other own pays; 0: only HUD counters and deaths")
-    ap.add_argument("--write-shuffle", type=int, default=0, help="control: every body's decisions are credited with another body's pays and TD errors")
-    ap.add_argument("--write-keep", type=int, default=240, help="ticks a decision waits for late pays before it enters the statistics (a sensed death arrives about 6 s after the fade)")
-    ap.add_argument("--write-every", type=int, default=100, help="ticks between closed-form solves")
-    ap.add_argument("--write-warm", type=int, default=20000, help="decisions that set the key statistics before the first write")
-    ap.add_argument("--write-feats", type=int, default=2048, help="random ReLU features of the state beside it in the actor (capacity grows with them)")
-    ap.add_argument("--write-lam", type=float, default=0.9, help="credit window of a decision: GAE lambda per tick")
-    ap.add_argument("--write-lam-v", type=float, default=0.95, help="LSTD lambda of the critic")
-    ap.add_argument("--write-ridge", type=float, default=1.0, help="ridge of the actor solve per decision, in whitened units")
-    ap.add_argument("--write-cap", type=float, default=1.0, help="trust region: RMS logit change on recent decisions at most this")
-    ap.add_argument("--write-from", default="", help="writer.pt of an earlier run: its lifetime statistics continue here (with --ckpt that run's net.pt)")
-    ap.add_argument("--bout", type=float, default=0.0, help="held decisions: the policy's pad is held until a switch, drawn each lit tick with this innate chance, shifted by the learned tempo and by the agent's own surprise; each held decision is credited as one decision and written by steps that independent groups of the bodies agree on (0: off; needs --plan off)")
-    ap.add_argument("--bout-gate", type=float, default=1.0, help="how strongly the recent TD error of the agent's own critic, in units of its usual size, lowers (better than expected) or raises (worse) the chance of a switch")
-    ap.add_argument("--write-step", type=float, default=0.5, help="held decisions: RMS logit change per --write-window at most, when the groups agree fully (0: the actor and the tempo stay frozen, the critic still learns)")
-    ap.add_argument("--write-window", type=float, default=6000.0, help="held decisions: ticks after which a decision's credit has faded to 1/e of the actor's statistics")
-    ap.add_argument("--write-window-v", type=float, default=36000.0, help="the same for the critic's statistics")
-    ap.add_argument("--write-min", type=float, default=500.0, help="held decisions in each half of the bodies before the first step")
-    ap.add_argument("--write-ridges", default="1,3,10,30,100", help="held decisions: ridge strengths of the actor's solve, in whitened units; each solve uses, per credit path, the one whose steps the groups agree on most")
-    ap.add_argument("--write-eig", type=int, default=6, help="solves between eigendecompositions of the key statistics")
-    ap.add_argument("--write-groups", type=int, default=4, help="held decisions: independent groups of bodies whose credit must agree before a step is written; with more than two, the mean agreement between pairs counts less its own standard error")
-    ap.add_argument("--pool", default="", help="held decisions: a directory through which several processes learn as one - each writes the credit its bodies earned, the lead adds the others' to its own, takes the step and writes the policy, the rest play that policy")
-    ap.add_argument("--pool-id", type=int, default=0)
-    ap.add_argument("--pool-lead", type=int, default=0)
-    ap.add_argument("--write-agree", type=float, default=6000.0, help="held decisions: ticks over which the groups' agreement is averaged before it sets how much of a step is written; one solve's agreement is noisy and only its positive side would pass (0: each solve's own agreement)")
-    ap.add_argument("--write-long", type=float, default=0.0, help="held decisions: a second credit trace with this memory in ticks and no critic - each decision is credited with the pay that follows it over minutes, against the usual pay per tick (0: off)")
-    ap.add_argument("--write-life", type=float, default=0.0, help="held decisions: selection among whole lives - when a life ends, everything it chose is credited with how much more it was paid than its peers' recent lives, in units of their spread; written, like the per-decision credit, only as far as the groups agree (0: off)")
-    ap.add_argument("--write-elite", type=float, default=0.0, help="held decisions: a life paid at least this many peer spreads above its peers is also imitated directly - its choices are written by a small fixed step without waiting for other groups to agree, since a rare decisive life cannot replicate at once (0: off)")
-    ap.add_argument("--write-elite-floor", type=float, default=1.0, help="the peers' spread counts as at least this much pay, and 50 peer lives must exist: before pay flows, almost any life is many spreads above peers who earned nothing")
-    ap.add_argument("--write-elite-step", type=float, default=0.15, help="RMS logit change per imitated life (at most four lives' worth per solve)")
-    ap.add_argument("--write-elite-ridge", type=float, default=10.0)
-    ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
-    ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
-    ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
     ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
     ap.add_argument("--min-life", type=float, default=20.0)
     ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move holds the stick still after its last press, to see what it did")
