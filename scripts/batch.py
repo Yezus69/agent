@@ -12,6 +12,7 @@ ap.add_argument("--seeds", default="1,2,3,4")
 ap.add_argument("--minutes", type=float, default=5.0)
 ap.add_argument("--stop-level", type=int, default=-1)
 ap.add_argument("--film", type=int, default=1)
+ap.add_argument("--extra", default="")
 a = ap.parse_args()
 out, here = Path(a.out), Path(__file__).resolve().parent
 seeds = [int(s) for s in a.seeds.split(",")]
@@ -19,7 +20,7 @@ procs = []
 for i, s in enumerate(seeds):
     d = out / f"s{s}"
     d.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, str(here / "play.py"), "--out", str(d), "--minutes", str(a.minutes), "--seed", str(s), "--device", f"cuda:{i % 2}", "--gpu", "2", "--stop-level", str(a.stop_level)] + ([] if a.film else ["--no-film"])
+    cmd = [sys.executable, str(here / "play.py"), "--out", str(d), "--minutes", str(a.minutes), "--seed", str(s), "--device", f"cuda:{i % 2}", "--gpu", "2", "--stop-level", str(a.stop_level)] + ([] if a.film else ["--no-film"]) + a.extra.split()
     procs.append(subprocess.Popen(cmd, stdout=open(d / "out.txt", "w"), stderr=subprocess.STDOUT))
 for p in procs:
     p.wait()

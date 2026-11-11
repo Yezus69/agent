@@ -70,6 +70,7 @@ def main():
     ap.add_argument("--load", default="")
     ap.add_argument("--stop-level", type=int, default=-1)
     ap.add_argument("--no-film", action="store_true")
+    ap.add_argument("--trace", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -83,6 +84,7 @@ def main():
     for old in (out / "choices").glob("*.png"):
         old.unlink()
     telem, levels, t0, n_log = [], {}, time.time(), 0
+    tr_x, tr_f = [], []
     ticks = int(a.minutes * 600)
     last = ""
     for t in range(ticks):
@@ -96,6 +98,11 @@ def main():
         stick, held = mind.act(rgb)
         sim.set_pad(vec(stick, held))
         info = mind.info
+        if a.trace:
+            c = mind.ctl
+            B = c.last[0] if c.last is not None else (np.nan, np.nan)
+            tr_x.append((t, mind.khist[-1], B[0], B[1], float(c.dead), c.reg, float(mind.body.seen) if mind.body is not None else 0.0, float(te["y"]), {"play": 0, "poke": 1, "flee": 2, "turn": 3, "tap": 4}.get(info.get("mode"), 9), float(info.get("moved", 0.0)), *(mind.body.xy if mind.body is not None else (0.0, 0.0)), mind.body.h if mind.body is not None else 0.0, mind.peril))
+            tr_f.append(c.f.cpu().numpy().astype(np.float16) if c.f is not None else np.zeros(1536, np.float16))
         for row in mind.log[n_log:]:
             log.write(json.dumps(row) + "\n")
             if "event" in row:
@@ -116,6 +123,8 @@ def main():
         film.close()
     sim.close()
     np.save(out / "telem.npy", np.array(telem))
+    if a.trace:
+        np.savez(out / "trace.npz", x=np.array(tr_x, np.float32), f=np.stack(tr_f), fast=mind.ctl.fast, G=mind.ctl.G)
     torch.save(mind.state(), out / "state.pt")
     json.dump({"ticks": len(telem), "first_tick_in_level": levels, "seed": a.seed}, open(out / "summary.json", "w"))
     print(json.dumps({"ticks": len(telem), "first_tick_in_level": levels}))
