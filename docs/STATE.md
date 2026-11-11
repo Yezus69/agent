@@ -1,4 +1,4 @@
-# State (2026-11-10 night): the "touch" agent walks into the castle from power-on in 2-8 minutes on about one seed in five; a second trip with memory is no cheaper yet. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-10 night): the "touch" agent walks into the castle from power-on within 8 minutes on 14 of 32 seeds (median 3.3 min); a second trip with memory is no cheaper yet. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -39,17 +39,23 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- **First trip, nothing learned before, current code (14 batches b47-b75, 112 seeds): 22 doors**, at 1.2 to 7.7
-  minutes (median 3.2), none with a death. The 40 seeds before the last changes gave 1.
-- **The door is decided by the water.** First trips that never fall in before the door: 34 of 112, and 21 of them
-  reach it. First trips that fall in: 78 of 112, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet
+- **First trip, nothing learned before, current code (b78-b81, 32 seeds): 14 doors**, at 1.4 to 7.5 minutes (median
+  3.3), none with a death. Before the last change (14 batches b47-b75, 112 seeds): 22 doors. This morning: 1 in 40.
+- **What the last change was.** When its control test fails where things look like home, the agent now leans the
+  stick left, right, right, left (8 ticks each, half tilt) and looks whether the picture swings with it. In water it
+  does (4-19 px a tick), so the verdict "other controls" comes after a median of about 60 ticks instead of 232, and
+  the agent starts swimming out instead of floating in doubt. Dry runs now reach the door 11 times in 13, wet runs 3
+  in 19 (before: 1 in 78). Cost: about two wrong "other controls" verdicts per run on land (a failed jump followed
+  by a stick that does move the picture); each ends with the next jump the agent sees itself make.
+- **The door is decided by the water.** Up to b75: first trips that never fall in before the door: 34 of 112, and
+  21 of them reach it. First trips that fall in: 78 of 112, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet
   runs with 1 door. `scripts/dry.py <batch>` prints the split.
 - **Where the first fall happens: the lake east of the start in 61 of 78, beside the bridge in 13, elsewhere in 4.**
   At the lake the agent walks down the beach into the water (film). Beside the bridge, 4 of 7 falls looked at were
   the agent's own control test: it pressed jump while still moving and went over the fence or off the deck. The test
   now waits for a standstill (b72-b75): bridge falls 2 of 24 first falls, before 11 of 54.
-- It takes a median of 232 ticks (23 s) from the first fall to the verdict "other controls" (seven failed tests);
-  until then the agent floats without swimming.
+- Up to b75 it took a median of 232 ticks (23 s) from the first fall to the verdict "other controls" (seven failed
+  tests); until then the agent floated without swimming. See the last change above.
 - Tried against the falls and without effect on the share of dry runs: a stop-and-step-back reflex before bad ground
   (b68, b69: 6 dry of 16), stopping before ground of a kind never stood on unless it is the target (b70, b71:
   4 of 16, undone), the brief bonus only for things that stand up from the ground (b74, b75: 5 of 16, kept).
@@ -77,8 +83,8 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What fails, bluntly
 
-- **Four of five first trips still fail inside 8 minutes.** About a quarter never reach the bridge, half of the rest
-  do not get from the bridge to the porch, a third of those on the porch leave without touching the door.
+- **More than half of the first trips still fail inside 8 minutes** (18 of 32). A quarter never reach the bridge;
+  16 of 19 runs that fall into water do not recover in time.
 - **It keeps falling into the moat** (5-6 times per 10 min on a first trip): steep grass banks that look like lawn,
   paths that pass the water's edge, jumps made by the control test. Monocular depth shows no cliff. Not built yet: a
   cliff sense from motion parallax (ground ahead that moves less than the plane under the feet predicts).
@@ -126,10 +132,9 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## Next
 
-0. The lake. A first trip that stays dry reaches the door 6 times in 10; three in four first falls are a walk down
-   the east beach into the water, and a wet run never recovers. Wanted: not wading in on the way to something else,
-   a verdict on water in 3 s instead of 23 (in doubt, hold the stick left then right for 8 ticks each: in water the
-   camera swings with it, in a cut-scene nothing answers), and going back to the goal after climbing out.
+0. The lake. Three in four first falls are a walk down the east beach into the water, and 16 of 19 wet runs do
+   not recover. Wanted: not wading in on the way to something else, and going back to the goal after climbing out.
+   Re-measure second trips with the current code (the 15-in-64 figure is from before the swing check).
 1. A route memory that works. Token landmarks and view-keyed steps both failed; what is missing is knowing where
    things are when they are out of view (a map from own motion, or a way to turn toward a remembered thing).
    2. Stop the falls: cliff sense from motion parallax, margin

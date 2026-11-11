@@ -271,6 +271,23 @@ class Tap:
         return float((traj @ top).max() / (top @ top))
 
 
+class Swing:
+    # in doubt: lean the stick left, right, right, left; if the picture swings with it the controls are alive but other
+    def __init__(self, sign):
+        self.sign, self.k, self.fx, self.live, self.d = sign, 0, [], False, None
+
+    def step(self, obs):
+        j, self.k = self.k, self.k + 1
+        if j >= 1:
+            self.fx.append(float(np.median(obs.flow[::8, ::8, 0])) if obs.flow is not None else 0.0)
+        if j >= 32:
+            m = [float(np.mean(self.fx[a + 4:a + 8])) for a in (0, 8, 16, 24)]
+            self.d = (self.sign * (m[0] - m[1]), self.sign * (m[3] - m[2]))
+            self.live = min(self.d) > 1.5
+            return None
+        return 11 if j < 8 or j >= 24 else 13, []
+
+
 class Turn:
     def __init__(self, button, goal, match=None):
         self.b, self.goal, self.k, self.n, self.best, self.match = button, goal, 0, 0, -np.inf, match
@@ -314,7 +331,7 @@ class Mind:
         self.died = -1000
         self.look, self.lookq, self.lk, self.lsum = None, list(self.buttons[3:-1]), 0, np.zeros(2)
         self.turn, self.t_turn, self.goal, self.done, self.retreat = None, -1000, None, collections.deque(maxlen=12), []
-        self.tap, self.ask, self.sig, self.t_ask, self.stall, self.nope = None, None, None, -1000, False, 0
+        self.tap, self.ask, self.sig, self.t_ask, self.stall, self.nope, self.swing = None, None, None, -1000, False, 0, None
         self.hist, self.hq = collections.deque(maxlen=400), collections.deque()
         self.press, self.a_was = None, False
         self.Ha, self.hb, self.hth = torch.zeros(2 * D, 2 * D, device=self.dev), torch.zeros(2 * D, device=self.dev), torch.zeros(2 * D, device=self.dev)
@@ -708,7 +725,7 @@ class Mind:
             self.khist.append(NEUTRAL)
             return 12, []
         c = self.ctl
-        if self.ask is None and self.sig is not None and self.turn is None and self.calm < 10:
+        if self.ask is None and self.swing is None and self.sig is not None and self.turn is None and self.calm < 10:
             since = obs.t - self.t_ask
             if (self.nope and since > 12) or (c.dead and (since > 100 or (c.reg > 0.15 and since > 20))) or (not c.dead and not self.nope and ((c.reg < -0.15 and since > 10) or (c.strange() > 0.6 and since > 30) or (self.stall and since > 10))):
                 self.ask, self.askf = Tap(self.buttons[0], self.sig), c.f
@@ -733,8 +750,20 @@ class Mind:
                     c.evidence(self.askf, -1.0)
                 else:
                     out, self.nope = "doubt", self.nope + 1
+                    self.swing = Swing(float(np.sign(c.fast[12, 0] - c.fast[4, 0])) or 1.0)
             self.log.append({"t": obs.t, "ask": out, "e": None if e is None else round(e, 2), "reg": round(c.reg, 2), "strange": round(c.strange(), 2)})
             self.ask, self.t_ask, self.stall = None, obs.t, False
+        if self.swing is not None:
+            p = self.swing.step(obs)
+            if p is not None:
+                self.info["mode"] = "tap"
+                self.khist.append(-1)
+                return p
+            if self.swing.live and self.calm < 10:
+                c.evidence(self.askf, -1.0)
+                c.dead, self.nope = True, 0
+            self.log.append({"t": obs.t, "swing": [round(x, 1) for x in self.swing.d], "live": bool(self.swing.live)})
+            self.swing, self.t_ask = None, obs.t
         if self.nope:
             if self.opt is not None:
                 self.finish(obs, "cut")
