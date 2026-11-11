@@ -989,11 +989,6 @@ def publish(obj, path):
     tmp.replace(path)
 
 
-def where(x, mu, sd, p=3.0):
-    v = (tok(x.reshape(-1, *GRID, K)) - mu) / sd
-    return F.normalize(torch.sign(v.mean((1, 2))) * v.abs().pow(p).mean((1, 2)).pow(1.0 / p), dim=-1)
-
-
 class Health(nn.Module):
     def __init__(self, units=8):
         super().__init__()

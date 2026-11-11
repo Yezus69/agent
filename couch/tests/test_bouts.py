@@ -241,28 +241,6 @@ def test_a_held_decision_learner_starts_from_a_lifetime_writer_keeping_its_criti
     assert torch.allclose(w2.Av, old.Av * 240.0 / old.rows) and abs(w2.rows - 240.0) < 1e-6, "the old pay's critic is a prior the new pay soon outweighs"
 
 
-def test_where_pools_the_frame_tokens_so_a_shifted_view_of_the_same_scene_reads_as_the_same_place():
-    from couch.agent.one import where
-    g = torch.Generator().manual_seed(0)
-    x = torch.randint(-60, 60, (2, 15, 20, 64), generator=g).to(torch.int8)
-    mu, sd = torch.zeros(64), torch.ones(64)
-    a, b = where(x, mu, sd), where(torch.roll(x, 3, 2), mu, sd)
-    assert a.shape == (2, 64) and torch.allclose(a.norm(dim=-1), torch.ones(2), atol=1e-5)
-    assert torch.allclose(a, b, atol=1e-5) and float((a[0] * a[1]).sum()) < 0.9
-
-
-def test_a_memory_with_a_floor_keeps_taking_new_states_at_any_age():
-    from scripts.one import Novelty
-    took = {}
-    for floor in (0.0, 0.5):
-        nov = Novelty(1, torch.device("cpu"), cap=64, k=4, every=1, floor=floor)
-        nov.R = torch.zeros(64, 8)
-        nov.m, nov.seen = 64, 10 ** 9
-        nov.add(torch.ones(400, 8))
-        took[floor] = int((nov.R.sum(-1) > 0).sum())
-    assert took[0.0] == 0 and took[0.5] > 40, took
-
-
 def test_selection_among_whole_lives_credits_what_a_better_paid_life_chose_long_before_its_pay():
     out = {}
     for life in (1.0, 0.0):
@@ -339,21 +317,6 @@ def test_the_long_trace_credits_a_decision_with_pay_that_follows_minutes_later_p
     assert torch.allclose(got, want, rtol=1e-3, atol=1e-5), (got - want).abs().max()
     assert float(w.Bm[1].abs().sum()) == 0.0 and float(w.Bc[0, :NA].abs().max()) > 0, "the per-decision credit, with no later decision, also holds; the other half was not paid"
     assert not torch.allclose(got, float(np.exp(-300 / 900.0)) * torch.outer(psi, w.keys(k)[1][0]), rtol=1e-3, atol=1e-5), "another memory must not pass"
-
-
-def test_an_open_rarity_scale_keeps_telling_rarer_from_rare_beyond_its_usual_range():
-    from scripts.one import Novelty
-    out = {}
-    for top in (1.0, 100.0):
-        nov = Novelty(3, torch.device("cpu"), cap=256, k=4, every=10 ** 9, top=top)
-        g = torch.Generator().manual_seed(0)
-        base = torch.nn.functional.normalize(torch.randn(1, 16, generator=g), dim=-1)
-        near = lambda s: torch.nn.functional.normalize(base + s * torch.randn(1, 16, generator=g), dim=-1)
-        nov.R, nov.m, nov.seen = torch.cat([near(0.05) for _ in range(256)]), 256, 256
-        nov.raw.extend((1.0 - (torch.cat([near(0.05) for _ in range(500)]) @ nov.R.T).topk(4, -1).values.mean(-1)).tolist())
-        out[top] = nov(torch.cat([near(0.05), near(1.0), near(5.0)]), np.ones(3, bool), 100)
-    assert out[1.0][1] == out[1.0][2] == 10.0 and out[1.0][0] < 10.0, out[1.0]
-    assert out[100.0][2] > out[100.0][1] > 10.0 > out[100.0][0], out[100.0]
 
 
 def test_agreement_is_averaged_over_solves_so_one_lucky_solve_writes_almost_nothing_and_steady_agreement_builds():
@@ -557,46 +520,3 @@ def test_dump_keeps_every_tick_and_every_pay(tmp_path):
         q.add(t, toks[t], hs[t], still(n), np.zeros(n), np.ones(n, bool), np.zeros(n, bool), np.zeros((n, 8), np.float16), np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n))
     q.close()
     assert np.load(tmp_path / "bare" / "dump" / "d00000000.npz")["tok"].size == 0
-
-
-def test_own_record_pays_each_rise_of_the_lifes_record_and_nothing_for_its_first_reading_or_for_coming_back():
-    from scripts.one import OwnRecord
-    o = OwnRecord(3)
-    lit, none = np.ones(3, bool), np.zeros(3, bool)
-    assert o(np.array([1.0, 5.0, 0.0]), lit, np.ones(3, bool)).tolist() == [0.0, 0.0, 0.0], "a life's first reading sets its record and pays nothing"
-    assert o(np.array([1.5, 4.0, 9.0]), np.array([True, True, False]), none).tolist() == [0.5, 0.0, 0.0], "a dark tick neither pays nor sets a record"
-    assert o(np.array([1.2, 5.5, 0.4]), lit, none).tolist() == [0.0, 0.5, 0.4]
-    assert o.state().tolist() == [1.5, 5.5, 0.4000000059604645]
-    assert o(np.array([9.0, 9.0, 0.5]), lit, np.array([True, False, False])).round(4).tolist() == [0.0, 3.5, 0.1], "a new life starts its own record"
-
-
-def test_fresh_ground_pays_a_place_once_per_life_and_nothing_for_standing():
-    from scripts.one import Fresh
-    f = Fresh(2, cap=8, k=2, every=1)
-    lit, none = np.ones(2, bool), np.zeros(2, bool)
-    a, b = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
-    assert f(a, lit, np.ones(2, bool), 0).tolist() == [1.0, 1.0], "a life that has been nowhere finds every place new"
-    assert f(a, lit, none, 1).tolist() == [1.0, 1.0], "until it holds as many places as it compares against"
-    assert np.allclose(f(a, lit, none, 2), [0.0, 0.0], atol=1e-6), "standing where it stood pays nothing"
-    out = f(b, lit, none, 3)
-    assert np.isclose(out[0], 1.0) and np.isclose(out[1], 0.0, atol=1e-6), "new ground is new, old ground is not"
-    assert f(a, np.array([True, False]), np.array([False, True]), 4).tolist()[1] == 0.0, "a dark tick reads nothing"
-    assert f(b, lit, none, 5)[1] == 1.0, "a new life has been nowhere, whatever the last one saw"
-
-
-def test_a_place_pays_once_per_life_less_the_more_every_life_has_stood_there_and_ground_nobody_reached_pays_in_full():
-    from scripts.one import Nodes
-    nd = Nodes(2, same=0.8, every=10)
-    a, b = torch.tensor([1.0, 0.0, 0.0]), torch.tensor([0.0, 1.0, 0.0])
-    near, off = torch.nn.functional.normalize(torch.tensor([0.9, 0.3, 0.0]), dim=0), torch.nn.functional.normalize(torch.tensor([0.7, 0.0, 0.72]), dim=0)
-    lit, no = np.ones(2, bool), np.zeros(2, bool)
-    out = nd(torch.stack([a, a]), lit, no, 0)
-    assert out[0] == 1.0 and np.isclose(out[1], 2 ** -0.5), "the first body makes the place, the second is its second visit"
-    assert nd(torch.stack([b, b]), lit, no, 5).sum() == 0 and nd.m == 1, "read once a second, not between"
-    out = nd(torch.stack([near, b]), lit, no, 10)
-    assert out[0] == 0.0 and out[1] == 1.0 and nd.m == 2, "a reading near a place is that place and pays nothing twice in a life; a new place pays in full"
-    out = nd(torch.stack([a, b]), lit, np.array([True, False]), 20)
-    assert np.isclose(out[0], 4 ** -0.5) and out[1] == 0.0, "a new life is paid again, by how worn the place is"
-    assert nd.N[:2].tolist() == [4.0, 2.0]
-    out = nd(torch.stack([off, a]), np.array([True, False]), no, 30)
-    assert out[0] == 1.0 and out[1] == 0.0 and nd.m == 3 and nd.N[0] == 4.0, "a reading under the match is a new place; a dark body neither pays nor wears a place"

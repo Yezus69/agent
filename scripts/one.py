@@ -1008,67 +1008,6 @@ class Precursor:
         return np.where(m, k * (phi - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
 
 
-class Novelty:
-    def __init__(self, n, dev, cap=65536, k=16, every=10, seed=0, yoke=0, scale=10.0, floor=0.0, top=1.0):
-        self.n, self.dev, self.cap, self.k, self.every, self.scale, self.floor, self.top = n, dev, cap, k, every, scale, floor, top
-        self.R, self.m, self.seen, self.raw = None, 0, 0, collections.deque(maxlen=20000)
-        self.lo, self.hi, self.rng, self.perm = None, None, np.random.default_rng(seed + 505), None
-        if yoke and n > 1:
-            self.perm = self.rng.permutation(n)
-            while (self.perm == np.arange(n)).any():
-                self.perm = self.rng.permutation(n)
-
-    def add(self, x):
-        for v in x:
-            self.seen += 1
-            j = self.m if self.m < self.cap else int(self.rng.integers(self.cap)) if self.rng.random() < max(self.cap / self.seen, self.floor) else self.cap
-            if j < self.cap:
-                self.R[j] = v
-                self.m = max(self.m, j + 1)
-
-    @torch.no_grad()
-    def __call__(self, e, lit, t):
-        lit = np.asarray(lit, bool)
-        e = e.float()
-        if self.R is None:
-            self.R = torch.zeros(self.cap, e.shape[1], device=e.device)
-        out = np.zeros(len(e))
-        if self.m >= 4 * self.k:
-            raw = (1.0 - (e @ self.R[:self.m].T).topk(self.k, -1).values.mean(-1)).cpu().numpy()
-            self.raw.extend(raw[lit].tolist())
-            if self.lo is None or t % 100 == 0:
-                self.lo, self.hi = np.quantile(np.asarray(self.raw), [0.01, 0.99])
-            out = self.scale * np.clip((raw - self.lo) / max(self.hi - self.lo, 1e-6), 0.0, self.top)
-        if t % self.every == 0 and lit.any():
-            self.add(e[torch.as_tensor(np.flatnonzero(lit), device=e.device)])
-        out = np.where(lit, out, 0.0)
-        return out if self.perm is None else out[self.perm]
-
-    def reward(self, v, lit, k, warm=3000):
-        m = np.asarray(lit, bool)
-        if m.any():
-            self.paid_t = getattr(self, "paid_t", 0) + 1
-            x = v[m]
-            self.mu = float(x.mean()) if getattr(self, "mu", None) is None else 0.999 * self.mu + 0.001 * float(x.mean())
-            var = float(((x - self.mu) ** 2).mean())
-            self.var = var if getattr(self, "var", None) is None else 0.999 * self.var + 0.001 * var
-        if getattr(self, "mu", None) is None or self.paid_t < warm:
-            return np.zeros(len(v))
-        return np.where(m, k * (v - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
-
-    def save(self, path):
-        if self.R is not None:
-            torch.save({"R": self.R[:self.m].half().cpu(), "seen": self.seen, "raw": list(self.raw)}, path)
-
-    def load(self, path, dev):
-        st = torch.load(path, map_location="cpu", weights_only=False)
-        R = st["R"].float()
-        self.R = torch.zeros(self.cap, R.shape[1], device=dev)
-        self.m = min(len(R), self.cap)
-        self.R[:self.m] = R[:self.m].to(dev)
-        self.seen, self.raw = max(int(st["seen"]), self.m), collections.deque(st["raw"], maxlen=20000)
-
-
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -1195,73 +1134,6 @@ class FrontierPay:
                 self.claim[i] += g
                 out.append((int(i), g))
         return out
-
-
-class OwnRecord:
-    def __init__(self, n):
-        self.peak = np.full(n, -np.inf)
-
-    def __call__(self, phis, lit, born):
-        self.peak[np.asarray(born, bool)] = -np.inf
-        up = np.asarray(lit, bool) & (phis > self.peak)
-        gain = np.where(up & np.isfinite(self.peak), phis - self.peak, 0.0)
-        self.peak = np.where(up, phis, self.peak)
-        return gain
-
-    def state(self):
-        return np.where(np.isfinite(self.peak), self.peak, 0.0).astype(np.float32)
-
-
-class Fresh:
-    def __init__(self, n, cap=600, k=4, every=10):
-        self.mem, self.cnt, self.cap, self.k, self.every = None, np.zeros(n, np.int64), cap, k, every
-
-    @torch.no_grad()
-    def __call__(self, e, lit, born, t):
-        e, lit = e.float(), np.asarray(lit, bool)
-        if self.mem is None:
-            self.mem = torch.zeros(len(e), self.cap, e.shape[1], device=e.device)
-        self.cnt[np.asarray(born, bool)] = 0
-        have = torch.as_tensor(np.minimum(self.cnt, self.cap), device=e.device)
-        sims = torch.einsum("nd,ncd->nc", e, self.mem).masked_fill(torch.arange(self.cap, device=e.device)[None] >= have[:, None], -2.0)
-        near = sims.topk(self.k, -1).values.mean(-1).cpu().numpy()
-        out = np.where(self.cnt >= self.k, np.clip(1.0 - near, 0.0, 2.0), 1.0)
-        if t % self.every == 0 and lit.any():
-            i = np.flatnonzero(lit)
-            self.mem[torch.as_tensor(i, device=e.device), torch.as_tensor(self.cnt[i] % self.cap, device=e.device)] = e[torch.as_tensor(i, device=e.device)]
-            self.cnt[i] += 1
-        return np.where(lit, out, 0.0).astype(np.float32)
-
-
-class Nodes:
-    def __init__(self, n, cap=8192, same=0.8, every=10):
-        self.E, self.N, self.m, self.cap, self.same, self.every = None, None, 0, cap, same, every
-        self.seen, self.made, self.paid = np.zeros((n, cap), bool), 0, 0.0
-
-    @torch.no_grad()
-    def __call__(self, e, lit, born, t):
-        out, lit = np.zeros(len(e), np.float32), np.asarray(lit, bool)
-        self.seen[np.asarray(born, bool)] = False
-        if t % self.every or not lit.any():
-            return out
-        e = e.float()
-        if self.E is None:
-            self.E, self.N = torch.zeros(self.cap, e.shape[1], device=e.device), np.zeros(self.cap)
-        for i in np.flatnonzero(lit):
-            s, j = (self.E[:self.m] @ e[i]).max(0) if self.m else (-1.0, 0)
-            j = int(j)
-            if float(s) < self.same and self.m < self.cap:
-                j, self.m, self.made = self.m, self.m + 1, self.made + 1
-                self.E[j] = e[i]
-            self.N[j] += 1
-            if not self.seen[i, j]:
-                self.seen[i, j] = True
-                out[i] = self.N[j] ** -0.5
-        self.paid += float(out.sum())
-        return out
-
-    def save(self, path):
-        torch.save({"E": None if self.E is None else self.E[:self.m].half().cpu(), "N": None if self.N is None else self.N[:self.m].copy()}, path)
 
 
 class StarSense:
@@ -2591,32 +2463,8 @@ def play(a):
     prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
     m_prec = None
     prec_acc = [0.0, 0.0, 0]
-    nov = Novelty(n, dev, a.novelty_cap, a.novelty_k, seed=a.seed, yoke=a.novelty_yoke, floor=a.novelty_floor, top=a.novelty_top) if a.novelty_progress or a.novelty_reward > 0 else None
-    tstat = None
-    if a.novelty_space == "where":
-        from couch.agent.one import where
-        tstat = [v.to(dev) for v in torch.load(a.where, map_location="cpu", weights_only=False).values()]
-    still = None
-    if a.novelty_space in ("still", "place"):
-        from couch.agent.far import Place, Still, pooled
-        st = torch.load(a.spot, map_location="cpu", weights_only=False)[a.novelty_space]
-        still = (Still if a.novelty_space == "still" else Place)(st["mu"], st["sd"]).to(dev).eval()
-        still.load_state_dict(st)
-    travel, pooled_was, going = None, collections.deque(maxlen=3), np.ones(n, bool)
-    if a.pay_gate:
-        assert still is not None, "--pay-gate reads the place sense's pooled statistics: run it with --novelty-space still or place"
-        travel = {k: v.to(dev) if torch.is_tensor(v) else v for k, v in torch.load(a.pay_gate, map_location="cpu", weights_only=False).items()}
-    if nov is not None and a.novelty_from:
-        nov.load(a.novelty_from, dev)
-    nov_acc = [0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
-    own_rec = OwnRecord(n)
-    fresh_mem, nov_med, sense_new = Fresh(n) if a.pay_new > 0 else None, None, np.zeros(n, np.float32)
-    nodes = Nodes(n, same=a.pay_nodes_same) if a.pay_nodes > 0 else None
-    if (a.pay_new > 0 or a.pay_nodes > 0) and (nov is None or not a.novelty_progress):
-        raise SystemExit("--pay-new and --pay-nodes read the rarity memory's place sense: run them with --novelty-progress 1")
-    payw = np.full((max(int(a.pay_window), 1), n), np.nan)
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
         kn_now = {k: np.full(n, float(v)) if k != "tail" else np.full(n, int(round(float(v)))) for (k, _, _, _), v in zip(TEMPER, net.fast_gk.tolist())}
@@ -2673,10 +2521,6 @@ def play(a):
         nonlocal saver
         try:
             atomic(lambda p: front.save(p, ring), run / "frontier.npz")
-            if nov is not None:
-                atomic(nov.save, run / "novelty.pt")
-            if nodes is not None:
-                atomic(nodes.save, run / "nodes.pt")
         except Exception as e:
             print(json.dumps({"save_failed": "frontier", "error": repr(e)}), flush=True)
         if not learn:
@@ -2815,28 +2659,6 @@ def play(a):
                 prec_acc[0] += float(pay_p.sum())
                 prec_acc[1] += float(phi_p[lit_now].sum())
                 prec_acc[2] += int(lit_now.sum())
-            if nov is not None:
-                with torch.no_grad():
-                    spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
-                nv = nov(spot, lit_now, t).astype(np.float32)
-                spot_now, nv_now = spot, nv
-                if travel is not None:
-                    with torch.no_grad():
-                        pq = pooled(tok.to(torch.int8), still.mu, still.sd)
-                        was = pooled_was[0] if len(pooled_was) == pooled_was.maxlen else pq
-                        going = (((torch.cat([pq, pq - was], -1) - travel["mu"]) @ travel["w"]) > travel["thr"]).cpu().numpy()
-                    pooled_was.append(pq)
-                    bacc.update(going=int((going & lit_now).sum()))
-                if a.novelty_progress:
-                    phi_np = nv
-                if a.novelty_reward > 0:
-                    pay_n = nov.reward(nv, lit_now, a.novelty_reward)
-                    for i in np.flatnonzero(pay_n != 0):
-                        ring.reward(row, int(i), float(pay_n[i]), counter=True)
-                    pay_now += pay_n
-                    nov_acc.append(float(pay_n.sum()))
-                nov_acc[0] += float(nv[lit_now].sum())
-                nov_acc[1] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
@@ -2845,49 +2667,13 @@ def play(a):
                 np.add.at(lives.new, li[front.born[got] == t], 1)
             born = np.asarray(first, bool) | (lives.lid != lid_seen)
             lid_seen = lives.lid.copy()
-            if a.pay_quantile >= 0:
-                payw[:, born] = np.nan
-                payw[t % len(payw)] = np.where(lit_now, phi_np, np.nan)
-                full = np.isfinite(payw).sum(0) >= len(payw) // 4
-                phis = np.where(full, np.nanquantile(np.where(full, payw, 0.0), a.pay_quantile, axis=0), 0.0)
-            else:
-                phis = np.where(born, phi_np, a.pay_smooth * phis + (1.0 - a.pay_smooth) * phi_np)
+            phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
-                if a.pay_own > 0 or a.pay_new > 0 or a.pay_nodes > 0:
-                    continue
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
                 pay_now[i] += v if a.write_progress else 0.0
-            if a.pay_own > 0:
-                gain = a.pay_own * own_rec(phis, lit_now if a.pay_quantile < 0 else lit_now & full, born)
-                for i in np.flatnonzero(gain > 0):
-                    lives.paid[i] += gain[i]
-                    acc["own_up"] += gain[i]
-                    ring.reward(row, int(i), float(gain[i]))
-                    pay_now[i] += gain[i] if a.write_progress else 0.0
-            if a.pay_nodes > 0:
-                sense_new = nodes(spot_now, lit_now, born, t)
-                for i in np.flatnonzero(sense_new > 0):
-                    v = a.pay_nodes * float(sense_new[i])
-                    lives.paid[i] += v
-                    acc["own_up"] += v
-                    ring.reward(row, int(i), v)
-                    pay_now[i] += v if a.write_progress else 0.0
-            elif a.pay_new > 0:
-                epi = fresh_mem(spot_now, lit_now, born, t)
-                if lit_now.any():
-                    nov_med = float(np.median(nv_now[lit_now])) if nov_med is None else 0.999 * nov_med + 0.001 * float(np.median(nv_now[lit_now]))
-                sense_new = (epi * going * np.clip(nv_now / max(nov_med or 0.0, 1e-6), 1.0, a.pay_new_top)).astype(np.float32) if nov.m >= 4 * nov.k else np.zeros(n, np.float32)
-                for i in np.flatnonzero(sense_new > 0):
-                    v = a.pay_new * float(sense_new[i])
-                    lives.paid[i] += v
-                    acc["own_up"] += v
-                    ring.reward(row, int(i), v)
-                    pay_now[i] += v if a.write_progress else 0.0
-            sense_now = sense_new if a.pay_new > 0 or a.pay_nodes > 0 else phis
-            record_now = np.asarray(lives.paid, np.float32) if a.pay_new > 0 or a.pay_nodes > 0 else own_rec.state()
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
@@ -3106,7 +2892,7 @@ def play(a):
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if dump is not None:
-                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, sense_now, fresh, record_now)
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, np.zeros(n, np.float32))
             if (stuck | astray).any():
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
@@ -3188,17 +2974,10 @@ def play(a):
                 if prec is not None:
                     rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4), "progress": bool(a.precursor_progress), "phis_hi": round(float(np.quantile(phis, 0.9)), 4)}
                     prec_acc[:] = [0.0, 0.0, 0]
-                if nov is not None:
-                    rowl["novelty"] = {"pay": round(sum(nov_acc[2:]), 3), "mean": round(nov_acc[0] / max(nov_acc[1], 1), 4), "memory": nov.m, "seen": nov.seen, "lo": None if nov.lo is None else round(float(nov.lo), 5),
-                                       "hi": None if nov.hi is None else round(float(nov.hi), 5), "yoke": nov.perm is not None}
-                    nov_acc[:] = [0.0, 0]
-                if nodes is not None:
-                    rowl["nodes"] = {"places": nodes.m, "made": nodes.made, "paid": round(nodes.paid, 3), "visits_q": [float(v) for v in np.quantile(nodes.N[:max(nodes.m, 1)], [0.1, 0.5, 0.9])] if nodes.N is not None else None}
-                    nodes.made, nodes.paid = 0, 0.0
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_size": round(surprise.size, 6), "going": round(bacc["going"] / fr, 4)}
+                                    "td_size": round(surprise.size, 6)}
                     bacc.clear()
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -3299,12 +3078,6 @@ def play_args(argv):
     ap.add_argument("--archive", type=int, default=0)
     ap.add_argument("--archive-size", type=int, default=96, help="width of the archived frames (0: the full frame, for perception probes)")
     ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off; -1: no tokens)")
-    ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
-    ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
-    ap.add_argument("--pay-new-top", type=float, default=5.0)
-    ap.add_argument("--pay-nodes", type=float, default=0.0, help="the learner is paid this, once a second, when its body stands at a place new to this life, times one over the root of how many body-seconds all lives of this process have spent at that place (count-based: ground everybody walks pays almost nothing, ground nobody reached pays in full, and what is farmed stops paying); a place is a node - the first reading of the place sense that no earlier node matches at cosine --pay-nodes-same (0: off)")
-    ap.add_argument("--pay-nodes-same", type=float, default=0.8)
-    ap.add_argument("--pay-gate", default="", help="--pay-new pays only frames this linear reading calls travelling (scripts/travel_fit.py: fit from the agent's own pads - stick still is not travelling, a long pushed run in which the place changed is)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)
@@ -3405,22 +3178,8 @@ def play_args(argv):
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
     ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
-    ap.add_argument("--novelty-progress", type=int, default=0, help="rarity of the current view replaces the progress sense wherever the play loop reads it (frontier spots, goals, practice tries, lost bodies): 1 minus the mean cosine to the 16 nearest of a uniform reservoir of every body's past views, scaled 0-10 by its running 1-99 percent range")
-    ap.add_argument("--novelty-reward", type=float, default=0.0, help="the learner is paid this times the rarity of where each body is, each lit tick, centred and scaled by its running mean and spread (places habituate as the memory fills; 0: off)")
-    ap.add_argument("--novelty-yoke", type=int, default=0, help="control: each body steers by another body's rarity (a fixed derangement)")
-    ap.add_argument("--spot", default="", help="the fitted place senses of scripts/spot_fit.py (spot.pt) for --novelty-space still")
-    ap.add_argument("--novelty-space", default="view", choices=("view", "state", "where", "still", "place"), help="place: a small net on the same pooled statistics taught to copy the still sense except where the agent's own play says two frames are one place (couch/agent/far.py Place; R542); still: pooled token statistics whitened by what changes on the screen while the agent's own stick is still and kept where far moments of one life differ (couch/agent/far.py Still, fit from the agent's own pads; R532); view: the whole-frame goal embedding; state: the trunk state standardized by the fast layer's key statistics (R505); where: the frame's own tokens pooled over the screen, each token dimension standardized by --where (nothing fit; tells near from far ground across lives at AUC 0.92-0.94 on held-out play, R519)")
-    ap.add_argument("--where", default=str(CORE / "senses" / "token_stats.pt"), help="mean and spread of each token dimension over the agent's own frames (scripts/where_read.py)")
-    ap.add_argument("--novelty-top", type=float, default=1.0, help="rarity is read up to this many times its running 1-99 percent range (1: everything beyond the 99th percentile reads the same, so records stop where the scale ends; large: open-ended)")
-    ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
-    ap.add_argument("--pay-quantile", type=float, default=-1.0, help="the sense whose records pay a life is this quantile of its last --pay-window lit ticks instead of a running mean: with a low quantile a place counts as new only while nearly every view of it is, so a turned camera or a first-person look in a known place sets no record (-1: the running mean of --pay-smooth)")
-    ap.add_argument("--pay-window", type=int, default=200)
     ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
-    ap.add_argument("--novelty-floor", type=float, default=0.0, help="a new state replaces a remembered one with at least this chance, so the memory keeps habituating at any age (0: a uniform sample of all history, which habituates ever more slowly)")
-    ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
     ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
-    ap.add_argument("--novelty-cap", type=int, default=65536)
-    ap.add_argument("--novelty-k", type=int, default=16)
     ap.add_argument("--precursor-pay", type=float, default=5.0)
     ap.add_argument("--precursor-reward", type=float, default=0.0, help="the learner is paid this times the precursor sense each lit tick, centred and scaled by its running mean and spread over lit bodies (a conditioned reinforcer: being where own stars came from pays; 0: off)")
     ap.add_argument("--precursor-progress", type=int, default=0, help="the precursor sense replaces the progress sense wherever the play loop reads it: frontier spots, goals, practice tries, frontier pay, lost bodies (set --lost-s very large with it; the sense is flat far from stars)")
