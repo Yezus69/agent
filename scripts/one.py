@@ -28,7 +28,7 @@ def jsonl(path, row):
 
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "pi": getattr(a, "pi", 10.0),
-            "keep": getattr(a, "keep", 1.0), "out": 1.0, "unit": a.coin_pay, "worth": a.star_pay / a.coin_pay, "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
+            "hold": getattr(a, "hold", 1.0), "out": 1.0, "unit": a.coin_pay, "worth": a.star_pay / a.coin_pay, "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
             "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05), "cf_hard": getattr(a, "cf_hard", 0.0),
             "ent_floor": getattr(a, "ent_floor", 0.0)}
@@ -1292,6 +1292,12 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
         net.words.copy_(g["words"])
         goals = list(g["goals"])
     net.train()
+    elder = None
+    if getattr(a, "hold", 0.0) > 0:
+        elder = load_net(a.ckpt, dev)[0]
+        elder.words.copy_(net.words)
+        for p_ in elder.parameters():
+            p_.requires_grad_(False)
     th = TwoHot().to(dev)
     if getattr(a, "train_only", ""):
         for name, p_ in net.named_parameters():
@@ -1299,14 +1305,14 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     params = [p_ for p_ in net.parameters() if p_.requires_grad]
     lin = [p_ for name, p_ in net.named_parameters() if p_.requires_grad and name.startswith("fast_")]
     opt = torch.optim.AdamW([{"params": [p_ for p_ in params if all(p_ is not q for q in lin)]}, {"params": lin, "lr": 10 * a.lr}], lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
+    warm = a.lr_warm
     if s.get("opt") and s.get("kind") == "one" and s.get("live") and [len(g["params"]) for g in s["opt"]["param_groups"]] == [len(g["params"]) for g in opt.param_groups]:
         opt.load_state_dict(s["opt"])
-        for g, lr in zip(opt.param_groups, (a.lr, 10 * a.lr)):
-            g["lr"] = lr
+        warm = 0
     updates = int(s.get("updates", 0))
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
-    w = weights_for(a)
+    w = weights_for(a) | {"known": len(s.get("goals", []))}
     save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
@@ -1338,8 +1344,10 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
                 if src is not ring:
                     b2["pp"].zero_()
                 bt = {k: torch.cat([bt[k], b2[k]]) for k in bt}
+        for g, lr in zip(opt.param_groups, (a.lr, 10 * a.lr)):
+            g["lr"] = lr * min(1.0, (updates - u0 + 1) / warm) if warm else lr
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm)
+            loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm, parent=elder)
         gn = finite_step(net, opt, loss)
         if gn is None:
             skips += 1
@@ -1445,8 +1453,8 @@ def play(a):
     from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
-    if ram - need < a.mem_floor or shm - need < 4:
-        raise SystemExit(f"not started: this run's replay needs {need:.0f} GB of shared memory, the box has {ram:.0f} GB available and /dev/shm {shm:.0f} GB free; the floor is {a.mem_floor:.0f} GB left over")
+    if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
+        raise SystemExit(f"not started: this run needs {need:.0f} GB of shared memory for its replay and about {0.17 * a.envs:.0f} GB for its games and senses; the box has {ram:.0f} GB available and /dev/shm {shm:.0f} GB free, and {a.mem_floor:.0f} GB must stay available")
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
@@ -2119,10 +2127,11 @@ def play_args(argv):
     ap.add_argument("--S", type=int, default=16)
     ap.add_argument("--KD", type=int, default=17)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr-warm", type=int, default=2000, help="updates over which the learning rate rises from zero when the optimizer starts without its saved state (any checkpoint that gained or lost a parameter): on 11-11 a cold start moved the policy and the teacher-taught senses 33 units from the start network in 10 updates and 204 in 300, a warm-up 0.04 and 1.0")
     ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--pi", type=float, default=10.0, help="weight of the one rule that moves the policy: imitate the pad it played, in proportion to how much more of the game's own counter events really followed than it forecast before (coins in coin units, discounted 0.97 a tick; a life that took the star, by the star's worth times how little the star was expected); zero when nothing followed, when a death followed within 6 s, and on rows without a play-time forecast")
-    ap.add_argument("--keep", type=float, default=1.0, help="weight of holding the policy at its own play-time first guess on every decision: without a confirming outcome nothing else moves it")
+    ap.add_argument("--hold", type=float, default=1.0, help="weight of holding what was learned before this run: on every row of current play the policy, the progress sense, the event sense, the advice and the place sense are pulled to what the network this run started from reads there (a frozen copy in the learner), on imagined states too; a confirming outcome moves the policy's linear layer against it and a fresh answer of the teacher moves a sense, nothing else does; a sentence the start network does not know is not held (0: off - on 11-11 a run without it lost the route within 64 body-hours)")
     ap.add_argument("--fw", type=float, default=5.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast)")
     ap.add_argument("--ww", type=float, default=1.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")

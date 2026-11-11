@@ -773,7 +773,7 @@ def confirm(bt, P, T, unit=0.1, cmax=5.0):
     return fol, won, near, conf.clamp(max=cmax) * ok
 
 
-def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=None, rho=0.95, NI=32):
+def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=None, rho=0.95, NI=32, parent=None):
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
     h_raw = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
@@ -820,6 +820,14 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     l_pain = ((net.pain(hm).float()[..., 0] - symlog(pain_t[:, P:])).pow(2) * msk).sum() / msk.sum().clamp(min=1.0)
     rt, lid = bt["rt"][:, :T].float(), bt["lid"][:, :T]
     phi = net.prog(h + gs).float()[..., 0]
+    if parent is not None:
+        with torch.no_grad():
+            hp = parent(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
+            hp = with_mem(parent, hp, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else hp
+            gp = parent.told(bt["gid"][:, :T]).to(hp.dtype)
+            old = (bt["gid"][:, :T] < w.get("known", 0)).float() * bt["lit"][:, :T].float()
+            t_pi = probs(parent.act(hp[:, P:] + gp[:, P:], e[:, P:]).float())
+            t_prog, t_ev, t_adv, t_pl = parent.prog(hp + gp).float()[..., 0], parent.ev(hp).float()[..., 0], parent.adv(hp).float(), parent.place(hp).float()
     evl = bt["ev"][:, :T].float() if "ev" in bt else None
     l_prog = l_step = zero
     rated = torch.isfinite(rt) & (pos > 0)
@@ -897,6 +905,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         hx = hh.detach()
         l_ih = l_ih + ((net.pain(hx).float()[:, 0] - symlog(pain_t[bb, tgt])).pow(2) * m).sum() / ms
         l_ih = l_ih + ((net.sense(hh).float() - sc[bb, tgt].float()).pow(2).mean(-1) * m).sum() / ms
+        if parent is not None:
+            ho = m * old[bb, tgt]
+            l_ih = l_ih + w.get("hold", 1.0) * ((net.prog(hx + gs[bb, tgt]).float()[:, 0] - t_prog[bb, tgt]).pow(2) * ho).sum() / ho.sum().clamp(min=1.0)
         jf = jm2 * near[0, tgt - P]
         l_ih = l_ih + (F.huber_loss(net.out(hh + gs[bb, tgt]).float()[:, 0], symlog(fol[bb, tgt - P]), reduction="none") * jf).sum() / jf.sum().clamp(min=1.0)
         rk = rated[bb, tgt].float() * m
@@ -938,8 +949,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         hs = -(ps * ps.clamp(min=1e-9).log()).sum(-1)
         l_ent = (F.relu(w["ent_floor"] - hs) * fresh).sum() / fresh.sum().clamp(min=1.0)
         st["pi_entropy"] = float((hs * fresh).sum() / fresh.sum().clamp(min=1.0))
-    has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * fresh
-    l_keep = (kl_probs(pp[:, P:], lg) * has_pp).sum() / has_pp.sum().clamp(min=1.0)
+    l_hold = zero
+    if parent is not None:
+        lit = bt["lit"][:, :T].float()
+        l_hold = (kl_probs(t_pi, lg) * fresh).sum() / fresh.sum().clamp(min=1.0) + ((phi - t_prog).pow(2) * old).sum() / old.sum().clamp(min=1.0)
+        l_hold = l_hold + (((net.ev(h).float()[..., 0] - t_ev).pow(2) + (net.adv(h).float() - t_adv).pow(2).mean(-1) + (net.place(h).float() - t_pl).pow(2).mean(-1)) * lit).sum() / lit.sum().clamp(min=1.0)
     l_adv = l_ev = zero
     if "adv" in bt:
         adv = bt["adv"][:, :T].long()
@@ -987,15 +1001,15 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             st |= {"goal_rows": float(ok2.mean()), "reach_pos": float(reach(go[..., NA:])[ok2 > 0].mean()) if int(ok2.sum()) else 0.0, "reach_neg": float(reach(ng_).mean())}
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 20.0) * l_cons + w.get("dec", 0.25) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
-            + w.get("inv", 0.5) * l_inv + (w.get("pi", 10.0) * l_pi if pi_on else 0.0) + w.get("keep", 1.0) * l_keep + w.get("out", 1.0) * l_out + w.get("goal", 1.0) * l_goal
+            + w.get("inv", 0.5) * l_inv + (w.get("pi", 10.0) * l_pi if pi_on else 0.0) + w.get("hold", 1.0) * l_hold + w.get("out", 1.0) * l_out + w.get("goal", 1.0) * l_goal
             + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("step", 0.0) * l_step + w.get("q", 1.0) * l_q
             + w.get("cf", 0.0) * l_cf + (l_ent if pi_on else 0.0))
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
-               "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "pi": float(l_pi), "keep": float(l_keep), "out": float(l_out),
+               "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "pi": float(l_pi), "hold": float(l_hold), "out": float(l_out),
                "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "q": float(l_q), "cf": float(l_cf), "ent": float(l_ent),
                "cf_acc": float(torch.stack(cf_acc).mean()) if cf_acc else 0.0, "conf_rows": float((conf > 0).sum()), "conf": float(conf.sum() / fresh.sum().clamp(min=1.0)),
-               "won_rows": float((won * jm).sum()), "keep_rows": float(has_pp.sum()), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean())}
+               "won_rows": float((won * jm).sum()), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean())}
     return loss, st
 
 

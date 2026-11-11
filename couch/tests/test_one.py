@@ -68,7 +68,7 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
     assert torch.allclose(wc, wb, atol=1e-5)
 
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "keep", "out", "place", "inv", "goal", "gpi", "adv", "ev", "step", "cf")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "hold", "out", "place", "inv", "goal", "gpi", "adv", "ev", "step", "cf")
 
 
 def move_of(bits):
@@ -200,14 +200,14 @@ def test_one_update_reaches_every_part_of_the_network():
     ring.ev[12:30, 1] = 0
     ring.ev[20:23, 1] = 1
     bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
-    loss, st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)
+    loss, st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4, parent=Net("S", ctx=16))
     loss.backward()
     for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dyn2", net.dyn2), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew),
                        ("dead", net.dead), ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev),
                        ("place", net.place), ("inv", net.inv), ("eff", net.eff), ("out", net.out)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
-    assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["keep_rows"] > 0 and np.isfinite(float(loss))
+    assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["hold"] > 0 and np.isfinite(float(loss))
 
 
 def test_the_counterfactual_contrast_trains_imagination_and_the_trunk_and_skips_identical_presses():
@@ -548,7 +548,7 @@ def test_terra_advice_labels_teach_the_advice_head_its_moves():
     with torch.no_grad():
         h = net(bt["x"][:, :T - 1], bt["a"][:, :T - 1], bt["sc"][:, :T - 1], bt["f"][:, :T - 1])
     before = net.adv(h).log_softmax(-1)[..., [5, 12]].mean()
-    only = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "keep", "out", "goal", "gpi", "ev")} | {"adv": 1.0}
+    only = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "hold", "out", "goal", "gpi", "ev")} | {"adv": 1.0}
     for _ in range(5):
         loss, st = train_loss(net, th, bt, P=8, w=only, S=4, KD=4)
         sgd.zero_grad()
@@ -2780,3 +2780,36 @@ def test_a_run_that_would_leave_the_box_short_of_memory_does_not_start_and_a_rep
     small_ring = Ring(2 * 128, 2)
     small_ring.load(tmp_path / "ring.npz")
     assert not small_ring.x.any()
+
+
+def test_what_was_learned_before_is_held_at_the_start_networks_reading_and_a_new_sentence_is_not():
+    import copy
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    with torch.no_grad():
+        for m in (net.prog, net.ev, net.adv, net.place, net.pi):
+            torch.nn.init.normal_(m[-1].weight, std=0.3)
+        net.words[:2] = torch.nn.functional.normalize(torch.randn(2, net.words.shape[1]), dim=-1)
+    parent = copy.deepcopy(net)
+    ring = credit_ring()
+    get = lambda: fetch(ring, np.zeros(2, int), np.arange(2), 240, "cpu", rng=np.random.default_rng(0))
+    run = lambda k, **kw: train_loss(net, th, get(), P=8, w=only(k) | kw, S=4, KD=4, gen=torch.Generator().manual_seed(1), parent=parent)
+    assert float(run("hold")[0]) < 1e-9 and float(train_loss(net, th, get(), P=8, w=only("hold"), S=4, KD=4)[0]) == 0.0
+    with torch.no_grad():
+        net.prog[-1].bias += 1.0
+        net.pi[-1].bias[3] += 2.0
+    net.zero_grad()
+    loss = run("hold")[0]
+    loss.backward()
+    assert float(loss) > 0.9 and float(net.prog[-1].bias.grad) > 0 and float(net.pi[-1].bias.grad[3]) > 0 and float(net.fast_b.grad[3]) > 0
+    with torch.no_grad():
+        net.pi[-1].bias[3] -= 2.0
+    base = float(run("hold")[0])
+    net.zero_grad()
+    run("imag", hold=1.0, known=0)[0].backward()
+    g0 = float(net.prog[-1].bias.grad)
+    ring.gid[:, :] = 1
+    assert base > 0.9 and abs(float(run("hold", known=2)[0]) - base) < 1e-6 and float(run("hold", known=1)[0]) < 1e-6
+    net.zero_grad()
+    run("imag", hold=1.0, known=1)[0].backward()
+    assert g0 > 0 and (net.prog[-1].bias.grad is None or abs(float(net.prog[-1].bias.grad)) < 1e-9)

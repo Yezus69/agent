@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, confirm, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, symlog, train_loss
 from one import load_net, npz_memmap
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "keep", "out", "place", "inv", "goal", "gpi", "adv", "ev")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "out", "place", "inv", "goal", "gpi", "adv", "ev")
 
 
 class Saved:
