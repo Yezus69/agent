@@ -2627,8 +2627,11 @@ def test_a_resumed_replay_keeps_no_old_targets_and_knows_its_star_lives_again():
     ring.reward(200, 0, 50.0, counter=True)
     ring.reward(30, 1, 0.1, counter=True)
     ring.pp[:] = 0.5
+    ring.wp[:] = np.nan
     assert own_terms(ring, 50.0) == 1
     assert ring.won[100:201, 0].all() and int(ring.won.sum()) == 101 and np.isnan(ring.vp).all() and np.isnan(ring.wp).all() and not ring.pp.any()
+    ring.wp[:], ring.vp[:], ring.pp[:], ring.won[:] = 0.5, 0.25, 0.5, False
+    assert own_terms(ring, 50.0) == 1 and int(ring.won.sum()) == 101 and (ring.vp[:241] == 0.25).all() and ring.pp[:241].all()
 
 
 def test_search_counts_the_whole_life_forecast_of_each_imagined_future_only_when_the_goal_has_worth():

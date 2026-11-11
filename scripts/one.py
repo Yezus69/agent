@@ -537,7 +537,7 @@ class Thinker:
                        "still": {"type": "boolean"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still"],
                        "additionalProperties": False}
         self.rng = np.random.default_rng([a.seed, 7])
-        self.goal_of, self.gvotes = (lambda i: ""), {}
+        self.goal_of, self.gvotes, self.taught = (lambda i: ""), {}, (lambda i: True)
         self.pool = ThreadPoolExecutor(8)
         self.jpg, self.lid = {}, {}
         self.cur, self.born = np.full(lives.n, -1), np.zeros(lives.n, int)
@@ -760,6 +760,8 @@ class Thinker:
         return cv2.imencode(".jpg", np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1]
 
     def anchor(self, i, t, kind, near=0.0):
+        if not self.taught(int(i)):
+            return
         a, life = self.anchors.get(i), int(self.lives.lid[i])
         if a is not None and (a["life"] != life or t - a["last"] > 20 or t - a["first"] > 40):
             self.clip(i, self.anchors.pop(i))
@@ -969,9 +971,11 @@ class Thinker:
             if conf is not None:
                 self.pcf[t] = np.asarray(conf, np.float32).copy()
         for i in np.flatnonzero(self.lives.lid != self.cur):
-            if self.cur[i] >= 0:
+            if self.cur[i] >= 0 and self.taught(int(i)):
                 why = self.lives.spans.get((int(i), int(self.cur[i])), (0, 0, 0, ""))[3]
                 self.queue.append((int(i), int(self.cur[i]), int(self.born[i]), int(t - 1), max(0, int(self.held(i)) - (why == "star"))))
+            elif self.cur[i] >= 0:
+                self.unpaid((int(i), int(self.cur[i])), self.off)
             self.cur[i], self.born[i] = self.lives.lid[i], t
         old = t - 10 * self.a.judge_keep
         for k in [k for k in self.jpg if k < old]:
@@ -1411,7 +1415,9 @@ def atomic(save, path):
 
 
 def own_terms(ring, star_pay):
-    ring.vp[:], ring.wp[:], ring.pp[:], ring.won[:] = np.nan, np.nan, 0.0, False
+    if not np.isfinite(ring.wp).any():
+        ring.vp[:], ring.pp[:] = np.nan, 0.0
+    ring.won[:] = False
     n = 0
     for s, b in np.argwhere(ring.cnt >= 0.8 * star_pay):
         row = ring.lo() + (int(s) - ring.lo()) % ring.c
@@ -1545,10 +1551,12 @@ def play(a):
         for name in ("milestones.json", "mile_hist.json", "mile_places.json", "star_ids.json", "task_ids.json"):
             if src is not None and (src / name).exists() and not (run / name).exists():
                 (run / name).write_text((src / name).read_text())
-        places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from)
+        places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from, every=max(60.0, a.judge_every))
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0), places)
         thinker.res, thinker.vault = reserve, vault
         thinker.goal_of = lambda i: known[gid[i]] if gid[i] >= 0 else ""
+        teach = {g.strip() for g in a.teach.split("|") if g.strip()}
+        thinker.taught = lambda i: not teach or thinker.goal_of(i) in teach
         thinker.regroup()
     cache = Cache(net, n, dev)
     mem_on = a.mem > 0 or live(net.mem_out)
@@ -2187,6 +2195,7 @@ def play_args(argv):
     ap.add_argument("--judge-cap", type=float, default=98.0)
     ap.add_argument("--judge-tokens", type=float, default=0.0, help="the teacher's token budget for this run, in millions, input and output together; the teacher is asked nothing once it is spent, and nothing at all at 0")
     ap.add_argument("--judge-new", type=int, default=0, help="1: only lives that claim progress beyond their peers or found new places are sent for review, none at random")
+    ap.add_argument("--teach", default="", help="the goal sentences whose lives may be shown to the teacher, joined by | (empty: every life); a star the agent already takes has its own outcomes to learn from")
     ap.add_argument("--goal", default="", help="the goal sentences of this run, joined by |, each the name of a star as the game prints it; body i takes sentence i modulo their number, its policy, progress sense, whole-life forecast and search read it, and a life that takes a star is filed under that sentence (empty: no goal)")
     ap.add_argument("--judge-rubric-dir", default=str(CORE / "terra" / "rubrics"))
     ap.add_argument("--bar-from", default=str(CORE / "terra" / "judge.jsonl"))

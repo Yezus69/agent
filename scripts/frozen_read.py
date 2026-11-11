@@ -50,17 +50,24 @@ def read(run):
     ends = {}
     for L in lives:
         ends.setdefault(L["body"], []).append(L)
-    rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"]) for L in lives]
+    rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"], L.get("plan"), L.get("coins", 0)) for L in lives]
     for b in range(B):
         last = max((L["end"] for L in ends.get(b, [])), default=0)
         if last < T - 1:
-            rows.append((b, last, T, "running"))
+            rows.append((b, last, T, "running", None, 0))
     reach = np.zeros(len(STAGES), int)
     pounds = releases = star_lives = 0
-    for b, s, e, why in rows:
+    modes = {}
+    for b, s, e, why, plan, coins in rows:
         k, f = stage(lv, pos, act, stars, b, s, e)
         reach[:k + 1] += 1
         pounds += f.get("pounds", 0)
+        if plan is not None and e > s:
+            m = modes.setdefault("search" if plan else "policy", {"lives": 0, "ticks": 0, "course_ticks": 0, "coins": 0, "deaths": 0, "pounds": 0, "reach": np.zeros(len(STAGES), int), "secs": []})
+            m["lives"], m["ticks"], m["coins"], m["deaths"], m["pounds"] = m["lives"] + 1, m["ticks"] + e - s, m["coins"] + coins, m["deaths"] + (why == "death"), m["pounds"] + f.get("pounds", 0)
+            m["course_ticks"] += int((lv[s:e, b] == 9).sum())
+            m["reach"][:k + 1] += 1
+            m["secs"].append((e - s) / 10)
     first_reach, firsts = np.zeros(len(STAGES), int), []
     for b in range(B):
         L = sorted(ends.get(b, []), key=lambda x: x["start"])
@@ -74,6 +81,11 @@ def read(run):
            "first_life_from_power_on": dict(zip(STAGES, first_reach.tolist())), "pounds_on_post": int(pounds), "pounds_per_body_hour": round(pounds / bh, 3),
            "star_events": sum(1 for x in open(run / "events.jsonl") if '"kind": "star"' in x), "telemetry_star_increases": int((np.diff(stars.astype(np.int64), axis=0) > 0).sum()),
            "first_lives": firsts}
+    out["by_mode"] = {k: {"lives": m["lives"], "life_hours": round(m["ticks"] / 36000, 2), "course_hours": round(m["course_ticks"] / 36000, 2), "median_life_s": float(np.median(m["secs"])),
+                          "coins": m["coins"], "coins_per_life_hour": round(m["coins"] / max(m["ticks"] / 36000, 1e-9), 2), "coins_per_course_hour": round(m["coins"] / max(m["course_ticks"] / 36000, 1e-9), 2),
+                          "deaths_per_life_hour": round(m["deaths"] / max(m["ticks"] / 36000, 1e-9), 2), "pounds": m["pounds"],
+                          "reach_per_life_hour": {st: round(v / max(m["ticks"] / 36000, 1e-9), 3) for st, v in zip(STAGES, m["reach"].tolist())}, "lives_reaching": dict(zip(STAGES, m["reach"].tolist()))}
+                      for k, m in modes.items()}
     logs = [json.loads(x) for x in open(run / "log.jsonl")] if (run / "log.jsonl").exists() else []
     rt = [r["rt"] for r in logs if r.get("rt") and r["rt"]["frame_to_pad_ms"]]
     if rt:
@@ -104,4 +116,8 @@ if __name__ == "__main__":
     for k in STAGES:
         print(f"{k:<12}" + "".join(f"{r['lives_reaching'][k]:>8} lives {r['per_body_hour'][k]:>6.2f}/bh" for r in res))
     print(f"{'first life':<12}" + "".join(f"{'  '.join(str(r['first_life_from_power_on'][k]) for k in STAGES):>22}" for r in res))
+    for r in res:
+        for k, m in r.get("by_mode", {}).items():
+            print(f"{Path(r['run']).name:>10} {k:<7} lives {m['lives']:>5}  life-h {m['life_hours']:>6}  course-h {m['course_hours']:>6}  coins/life-h {m['coins_per_life_hour']:>6}  coins/course-h {m['coins_per_course_hour']:>6}"
+                  f"  deaths/life-h {m['deaths_per_life_hour']:>5}  course {m['reach_per_life_hour']['course']:>6}  post_300 {m['reach_per_life_hour']['post_300']:>6}  post_top {m['reach_per_life_hour']['post_top']:>6}  pounds {m['pounds']}")
     json.dump(res, open(Path(sys.argv[1]).parent / "frozen_read.json", "w"), indent=1)
