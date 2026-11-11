@@ -51,10 +51,12 @@ class Controls:
         self.M = torch.zeros(cap, 6, device=self.dev)
         self.N, self.cap = 0, cap
         self.g, self.gn = np.zeros((NP, 6)), np.zeros(NP)
+        self.w, self.wn, self.sure = np.zeros((NP, 6)), np.zeros(NP), -1000
         self.fast, self.fn = np.zeros((16, 2)), np.zeros(16)
         self.G = np.eye(2) / 100.0
         self.f = self.fp = self.last = None
         self.B, self.C, self.n, self.local = np.zeros((NP, 2)), np.zeros((NP, 2, 2)), np.zeros(NP), np.zeros(NP)
+        self.dead, self.qm, self.qt, self.qn = False, np.ones(4), np.full(4, -1000), np.zeros(4)
 
     def context(self, obs, body, hud_tok):
         self.fp = self.f
@@ -68,12 +70,15 @@ class Controls:
             return
         a, b = obs.tok[torch.from_numpy(near).to(self.dev)].mean(0), obs.tok[torch.from_numpy(body.mask).to(self.dev)].mean(0)
         self.f = torch.cat([a / a.norm(), b / b.norm()]) / 2 ** 0.5
+        if self.dead:
+            self.B, self.C = self.w[:, :2].copy(), self.w[:, 2:].reshape(NP, 2, 2).copy()
+            return
         n = min(self.N, self.cap)
         prior = (self.gn > 0).astype(np.float64) * 0.5
         loc, sw = np.zeros((NP, 6)), np.zeros(NP)
         if n:
-            w = ((self.F[:n] @ self.f - 0.45) / 0.55).clamp(min=0.0) ** 2
-            W = w[:, None] * self.P[:n]
+            sim = self.F[:n] @ self.f
+            W = torch.exp((sim - sim.max()) / 0.07)[:, None] * self.P[:n]
             sw = W.sum(0).cpu().numpy().astype(np.float64)
             loc = (W.T @ self.M[:n]).cpu().numpy() / np.maximum(sw, 1e-6)[:, None]
         m = (sw[:, None] * loc + prior[:, None] * self.g) / np.maximum(sw + prior, 1e-6)[:, None]
@@ -97,10 +102,27 @@ class Controls:
         self.last = (sol[0], sol[1:].T, float(np.median(e)))
         return self.last
 
-    def update(self, k):
-        if self.last is None or self.last[2] > 6.0 or self.fp is None:
+    def update(self, k, t):
+        if self.last is None or self.fp is None:
             return
         m = np.concatenate([self.last[0], self.last[1].ravel()])
+        speed = self.mobility()
+        if k < NEUTRAL and speed is not None:
+            q = k // 4
+            self.qn[q] = self.qn[q] + 1 if t - self.qt[q] <= 100 else 1
+            self.qm[q] = speed if self.qn[q] == 1 else self.qm[q] + 0.3 * (speed - self.qm[q])
+            self.qt[q] = t
+            fresh = (t - self.qt <= 100) & (self.qn >= 2)
+            if self.dead and speed < 0.35:
+                self.sure = t
+            if not self.dead and fresh.sum() >= 3 and (self.qm[fresh] < 0.35).all():
+                self.dead, self.sure = True, t
+            elif self.dead and self.qn[q] >= 3 and self.qm[q] > 0.6:
+                self.dead, self.qn[:] = False, 0
+        if self.dead:
+            self.wn[k] += 1
+            self.w[k] += (m - self.w[k]) / min(self.wn[k], 30.0)
+            return
         i = self.N % self.cap
         self.F[i], self.M[i] = self.fp, torch.from_numpy(m).to(self.dev).float()
         self.P[i] = 0
@@ -121,28 +143,32 @@ class Controls:
             return None
         return float(min(self.far(self.last[0]), 1.5))
 
+    def alive(self):
+        return not self.dead
+
     def far(self, r):
         return np.sqrt(np.einsum("...i,ij,...j->...", r, self.G, r))
 
-    def toward(self, r):
-        d = self.far(r + self.B + np.clip(self.C @ r, -6.0, 6.0))
-        d[self.n < 0.4] = np.inf
-        k, now = int(d[:NEUTRAL].argmin()), float(self.far(r))
-        if not np.isfinite(d[k]) or now - d[k] < 0.25:
-            k = int(d.argmin())
-        return k, now - float(d[k]) if np.isfinite(d[k]) else -np.inf
-
-    def untried(self, rng, m):
-        return [int(k) for k in np.argsort(self.local + rng.random(NP) * 0.05)[:m]]
+    def toward(self, r, rng):
+        d, now = self.far(r + self.B + np.clip(self.C @ r, -6.0, 6.0)), float(self.far(r))
+        if not self.dead:
+            d[self.n < 0.4] = np.inf
+            k = int(d[:NEUTRAL].argmin())
+            return k, (now - float(d[k]) if np.isfinite(d[k]) else 0.0), False
+        known = self.wn[NEUTRAL + 1:] >= 3
+        if known.all() or (known.any() and now - np.where(known, d[NEUTRAL + 1:], np.inf).min() >= 0.3):
+            k = NEUTRAL + 1 + int(np.where(known, d[NEUTRAL + 1:], np.inf).argmin())
+            return k, now - float(d[k]), False
+        return NEUTRAL + 1 + int(rng.choice(np.flatnonzero(~known))), 0.0, True
 
     def state(self):
         n = min(self.N, self.cap)
-        return {"F": self.F[:n].cpu(), "P": self.P[:n].cpu(), "M": self.M[:n].cpu(), "g": self.g, "gn": self.gn, "G": self.G, "fast": self.fast, "fn": self.fn}
+        return {"F": self.F[:n].cpu(), "P": self.P[:n].cpu(), "M": self.M[:n].cpu(), "g": self.g, "gn": self.gn, "G": self.G, "fast": self.fast, "fn": self.fn, "w": self.w, "wn": self.wn}
 
     def load(self, s):
         n = len(s["F"])
         self.F[:n], self.P[:n], self.M[:n], self.N = s["F"].to(self.dev), s["P"].to(self.dev), s["M"].to(self.dev), n
-        self.g, self.gn, self.G, self.fast, self.fn = s["g"], s["gn"], s["G"], s["fast"], s["fn"]
+        self.g, self.gn, self.G, self.fast, self.fn, self.w, self.wn = s["g"], s["gn"], s["G"], s["fast"], s["fn"], s["w"], s["wn"]
 
 
 class Reach:
@@ -162,7 +188,7 @@ class Reach:
         self.slope = None
         self.dist = np.inf
         self.hid = 0
-        self.own, self.scene, self.gains = [], [], []
+        self.own, self.scene, self.wiggled, self.probe = [], [], False, obs.t
         self.clean = None
         self.d = spot(obs, self.p, None)
 
@@ -247,15 +273,25 @@ class Reach:
                 self.clean = not wet
             if wet and self.clean and mob > 0.7:
                 return NEUTRAL, "hazard"
-        if obs.t - self.t_best > 22:
-            sure = len(self.gains) >= 10 and float(np.mean(self.gains[-15:])) > 0.4
-            if self.tries >= 4 or sure:
+        q = self.k // 4 if self.k < NEUTRAL else 0
+        slow = ctl.alive() and self.k < NEUTRAL and ctl.qn[q] >= 3 and ctl.qm[q] < 0.35 and obs.t - ctl.qt[q] <= 2
+        if obs.t - self.t_best > 22 or (slow and not self.wiggled):
+            if not self.wiggled and ctl.alive() and self.k < NEUTRAL:
+                self.wiggled, self.t_best = True, obs.t - 10
+                self.plan = [(self.k + j) % 16 for j in (4, 8, 12) for _ in range(6)]
+                self.k = self.plan.pop(0)
+                return self.k, None
+            if ctl.alive() or self.tries >= 6:
                 return NEUTRAL, "bump" if dist < 3.5 * R else "blocked"
             self.tries += 1
-            self.t_best = obs.t + 24
-            self.plan = [k for k in ctl.untried(rng, 6) for _ in range(4)]
+            self.t_best = obs.t
+        if ctl.dead and obs.t - self.probe > 30:
+            self.probe = obs.t
+            d = ctl.far(r + ctl.g[:NEUTRAL, :2])
+            self.plan = [int(d.argmin())] * 5
             self.k = self.plan.pop(0)
             return self.k, None
-        self.k, gain = ctl.toward(r)
-        self.gains.append(gain if ctl.local[self.k] >= 2.0 else 0.0)
+        self.k, _, new = ctl.toward(r, rng)
+        if new:
+            self.plan = [self.k] * 3
         return self.k, None

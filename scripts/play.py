@@ -49,12 +49,12 @@ def choice(path, rgb, info, dbg):
     f = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_NEAREST).astype(np.float32)
     mob = cv2.resize(dbg["mob"].astype(np.float32), (640, 480), interpolation=cv2.INTER_NEAREST)
     f[mob < 0.5] = 0.5 * f[mob < 0.5] + 0.5 * np.array([255, 0, 0])
-    heat = cv2.resize(np.clip(dbg["unc"] ** 2 + 0.3 * dbg["fresh"], 0, 1).astype(np.float32), (640, 480), interpolation=cv2.INTER_NEAREST)
+    heat = cv2.resize(np.clip((dbg["unc"] ** 2 + 0.3 * dbg["fresh"] + dbg["rec"] * np.minimum(dbg["unc"], 1.0) + 0.15) / (1.0 + dbg["been"]) / 1.5, 0, 1).astype(np.float32), (640, 480), interpolation=cv2.INTER_NEAREST)
     hm = cv2.applyColorMap((heat * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, :, ::-1].astype(np.float32)
     f = np.concatenate([f, 0.35 * f + 0.65 * hm], 1).astype(np.uint8)
     i, j = dbg["pick"]
     cv2.drawMarker(f, (j * 16 + 8, i * 16 + 8), (255, 255, 0), cv2.MARKER_CROSS, 22, 2)
-    txt = f"t{info['t']} score {info['score']:.2f} p {dbg['parts'][0]:.2f} val {dbg['parts'][1]:.2f} unc {dbg['parts'][2]:.2f} fresh {dbg['parts'][3]:.2f} ticks {dbg['parts'][4]:.0f} rise {dbg['rise']:.1f} mob {info['mob']}"
+    txt = f"t{info['t']} score {info['score']:.2f} p {dbg['parts'][0]:.2f} val {dbg['parts'][1]:.2f} unc {dbg['parts'][2]:.2f} been {dbg['parts'][3]:.2f} harm {dbg['parts'][4]:.2f} rise {dbg['rise']:.1f} mob {info['mob']}"
     cv2.putText(f, txt, (6, 474), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3)
     cv2.putText(f, txt, (6, 474), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
     cv2.imwrite(str(path), cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
@@ -74,7 +74,7 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     sim = Sm64(out / "sim", a.seed, exclusive=False, gpu=a.gpu)
-    mind = Mind(a.device, ["A", "B", "Z", "START"], READER, a.seed)
+    mind = Mind(a.device, ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "R", "START"], READER, a.seed)
     if a.load:
         mind.load(torch.load(a.load, map_location=a.device, weights_only=False))
     film = None if a.no_film else Film(out / "film.mp4")
