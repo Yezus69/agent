@@ -1,4 +1,4 @@
-# State (2026-11-10 night): the "touch" agent walks into the castle from power-on within 8 minutes on 14 of 32 seeds (median 3.3 min); a second trip with the first trip's memory does worse (1 of 16). Read this, then H1-H7 in AGENTS.md
+# State (2026-11-11): nothing tried on 11-11 beat the agent committed on 11-10 (castle door on 14 of 32 first trips, median 3.3 min); the code is that agent. No course entered, no star. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -9,6 +9,10 @@
   only, no savestates or placement, real time at 10 Hz, same code for every game, no LLM in the trained agent). The rest
   of AGENTS.md is history. He wants work that does not stop, blunt reports, play shown with a number, no permission asked.
   The codebase and the problem are ours to shape.
+
+- 11-11, the owner, three times: he is out of patience with walking to the castle. All 120 stars need complex actions
+  (grab and throw, pound, wall kick, cannons, races); "no pointing of LLM or bounding box from LLM will ever achieve
+  a star"; do not repeat what was tried (LLM teachers were); think about Bloodborne; do not waste his time.
 
 ## The idea
 
@@ -84,8 +88,47 @@ looks, never repeats what led nowhere, and learns his hands from every second of
   (before: wrong on land in 13-100 %, once "controls gone" it never came back).
 - Self known after 136 ticks, controls after 232; one body runs at about 45 ticks/s alone, 8 bodies in 7 min per 8-min batch.
 
+## What was tried on 11-11 and failed (all batches are first trips from power-on, 8 minutes, judged like the above)
+
+Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teacher_attempt.patch`,
+`runs/touch/b90/tree_1111.patch`); none of it is in the tree.
+
+- **A training-time teacher that points (H7), dropped.** A local VLM (Qwen3.8-27B at 2 s a call; the 3B-active
+  Qwen3.6 hallucinated the castle while facing a bare hill) was shown the frame with numbered tags and asked for the
+  next thing to go for; its picks became the goal and trained a linear "wanted" head. b84, 8 bodies: door 3
+  (1.7, 2.1, 6.3 min), course 0; I had predicted door 6+ and course 3+. 400 calls per body-hour; the agent's own
+  head named the teacher's pick in 68 of 286 answers. It read Lakitu's text boxes word for word. The owner rules
+  this road out, and he is right that pointing gives no actions.
+- **A held far goal with a bearing, approached over stepping stones.** The goal's place in the picture is carried
+  while it is out of view by adding up the camera's turn (the depth-independent part of the optical flow), put right
+  whenever the goal is seen, and the agent walks over near ground that lies its way. In single runs this took Mario
+  from the start to the bridge in 15 s. Batches: far goals of any look (b86, b87): bridge within 2 min for most,
+  door 2 of 16 and 3 of 24; the goals were mostly trees, hills and fences, each held 90 s. Far goals only for things
+  the brief names (b89): 7 of 12 in the water within 2 min, door 2 of 12. The stones do not see the lake: 8 of 11
+  first falls in b89 were a walk down the east beach into plainly visible water toward something across it.
+- **Button experiments on things** (lean on a thing reached, or press A, B, Z at it; the world "answers" if the thing
+  is gone, the agent is gone, the scene changes, a counter moves or the controls are taken; a ridge head per action on
+  the thing's look). First version (b86): 760 of 880 trials "answered", all artefacts of the camera moving. Second
+  version (b87): 43 of 940 answered; real ones on film: A at a tree puts Mario on the tree, A at a moat fence
+  takes him over it into the water. 16 % of play went into trials, and jumps at edges caused falls. Not kept.
+- **Stepping back when the controls stop answering** (b90, 24 bodies): door 2. It rarely gets a swimmer out (he has
+  to turn round first), and its false alarms on land marked good ground as bad.
+- **Controls where the usual ones are gone start from the home stick map** (instead of a table learned from a
+  motion measure that is wrong in water). On film a body swam from the moat beside the bridge round to the east
+  beach and out in 45 s. Its effect on the door is not isolated (the control batch b88 with it: door 3 of 12).
+- **Worked out offline instead of run** (`runs/touch/b88/s506/motion_check.npy`): the depth-proportional part of
+  the flow (parallax) follows true speed no better in water than the old measure (correlation 0.01-0.07 against
+  0.06; on land 0.42 against 0.57). So a control table measured in water cannot replace the regime flag.
+- **Found on film:** a wrong "other controls" verdict on land (a failed jump on a steep hill, then the stick check
+  says the picture moves) puts the agent into its water behaviour on land, and it hops down the hill into the lake
+  (b86/s448, tick 1148). The stick check needs a second failed jump before the verdict.
+
 ## What fails, bluntly
 
+- **The stack of reflexes is brittle.** Control test, stick check, doubt, poke, hazard stop, flee: each was added for
+  one failure seen on film, they interact, and on 11-11 five different additions each made the door rate worse
+  (2-3 doors in 12-24 bodies against 14 in 32). That is the opposite of "nothing brittle".
+- **Nothing here learns a complex action.** The agent's only act on the world is walking into things.
 - **More than half of the first trips still fail inside 8 minutes** (18 of 32). A quarter never reach the bridge;
   16 of 19 runs that fall into water do not recover in time.
 - **It keeps falling into the moat** (5-6 times per 10 min on a first trip): steep grass banks that look like lawn,
@@ -131,18 +174,20 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 - `~/venvs/gpu/bin/python scripts/batch.py --out runs/touch/<name> --seeds 1,2,3,4,5,6,7,8 --minutes 8 --stop-level 6 --extra="--after 150"`
   then `scripts/funnel.py` and `scripts/water.py` on the batch directory. A second trip adds `--load <state.pt>` to `--extra`.
 - Runs differ between repeats of one seed (GPU arithmetic), so judge on 16+ seeds, not on one batch of 8.
-- Box: two RTX 4090 (cuda:0/1), RTX PRO 5000 (cuda:2, the games render there), 128 GB. Never delete under runs/.
+- Box: two RTX 4090 (cuda:0/1), RTX PRO 5000 (cuda:2, the games render there), 128 GB. `batch.py --gpus 3` (default) puts bodies on all three: 24 bodies at about 12 ticks/s each. Never delete under runs/.
+- A local VLM server, if ever wanted again: `~/venvs/vllm/bin/vllm serve ~/models/Qwen3.8-27B-FP8 ...` needs `VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_USE_DEEP_GEMM=0` on this box.
 
 ## Next
 
-0. The lake. Three in four first falls are a walk down the east beach into the water, and 16 of 19 wet runs do
-   not recover. Wanted: not wading in on the way to something else, and going back to the goal after climbing out.
-   Then find out why a loaded memory makes the trip worse (1 of 16): watch b82 films from tick 60 on.
-1. A route memory that works. Token landmarks and view-keyed steps both failed; what is missing is knowing where
-   things are when they are out of view (a map from own motion, or a way to turn toward a remembered thing).
-   2. Stop the falls: cliff sense from motion parallax, margin
-   from bad ground, blame the ground walked on before a fall. 3. Something that knows what the brief wants: a
-   training-time teacher that points at the next thing, rarely, with calls counted and falling (H7), or better word
-   grounding. 4. Inside the castle: notice a new place without a fade (whole-view novelty), give up on doors that only
-   talk, jump at targets above the feet with the button whose learned answer lifts the body (paintings); then the
-   first star. 5. Cheaper control tests.
+0. See what the committed agent does inside the castle when given time: b91, 24 bodies, 25 minutes, stop 60 s
+   after a course is entered. A body that dies in a course is put back in front of its painting, so long runs are
+   how course play can be studied at all under H4; 8-minute runs only ever measure the walk.
+1. One change at a time on top of the committed agent, 24 bodies each (`batch.py` now spreads bodies over three
+   GPUs): (a) a second failed jump before "other controls" after a live stick check; (b) the home stick map as
+   the first guess where the usual controls are gone; (c) only then held far goals for things the brief names.
+2. Complex actions. What the buttons do to things has to be learned the way the agent learns what they do to its
+   own body: single presses, closed form, by look. The trial code in the 11-11 patch is a start; it needs an
+   answer measure that the camera cannot fake (regime change, counter, scene, the thing gone while the rest of the
+   picture stays), no jumps at edges, and a place to be tested (inside a course: Bob-ombs, signs, the boss).
+   In a control state that is new (carrying, on a pole, in a cannon) the buttons have to be discovered again.
+3. The water: recognise it before the first step into it, and stay out after the first time.
