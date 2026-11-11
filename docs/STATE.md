@@ -40,6 +40,16 @@ looks, never repeats what led nowhere, and learns his hands from every second of
    how often the brief uses them, are looked for on screen by a frozen open-vocabulary detector (OWLv2). A named thing
    keeps a bonus until its kind has been touched. Crude: see failures.
 9. **Carries what it learned across power-ons** (`state.pt`): self, controls, heads, scenes, regime and harm readouts.
+10. **Finds its own moves** (11-11, `TOUCH_MOVES=1`): every short program of its first three buttons, from standing,
+    running and mid-air, with what each does to its own body measured in body heights and ticks off the ground.
+11. **Tries its buttons on things** (11-11, `TOUCH_TRY=1`): at a thing that stops it, hangs above it or stands up
+    where it arrives, it leans on it with or without a button; whether the world answered is learned per action and
+    look in closed form, so one answer speaks for all things of that look.
+Where this is meant to go (not built): the trials offer the found moves instead of single buttons; a target's
+height and distance pick the move whose measured rise and reach cover it; a control state that is new (carrying,
+on a pole, in a cannon) starts the button discovery again; harm is learned per action, so that a button pressed
+when an enemy looks a certain way is known to avoid a hit. That is the route to grab-and-throw, pounds, gaps and
+dodges without anyone pointing, and it is the same for a game with other buttons.
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
