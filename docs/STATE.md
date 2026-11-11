@@ -4,7 +4,7 @@
 
 - One architecture from now on: the network learner (`scripts/one.py`, `couch/agent/one.py`). The touch agent, the
   world-model agent, the experiment-card ceremony and about 40 read and fit scripts left the tree; everything is at the tag
-  `pre-cleanup-2026-11-11`. 658 files and 55,600 lines became 55 files and about 16,500.
+  `pre-cleanup-2026-11-11`. 658 files and 55,600 lines became 52 files and about 15,100.
 - An LLM may teach during training; it costs money, so its calls must fall, and the agent must end up better than its
   teacher. The trained agent plays with no LLM.
 - Keep the repo small, keep the surgery tool, and do not spend a run on what can be worked out from the record.
@@ -23,7 +23,14 @@
 
 ## The one architecture, as it is in the tree
 
-`scripts/one.py` (3,568 lines, 217 switches) has been run in two ways. Which of the two is the learner to keep is not decided.
+`scripts/one.py` (2,754 lines, 164 switches) has been run in two ways. Which of the two is the learner to keep is not decided.
+The switches the record settled were stripped on 11-11 in six commits (bd6424ad to bfb92239; 1,701 lines, 53 switches): the
+press cost and the Far critic, the oracle arms, the rarity pays and place senses, the precursor sense, the star reflex and
+star sense, genomes and temperaments. `--star-pay` stays. A saved network that still holds `fast_star`, `fast_w3` or
+`fast_gv / gu / gq / gk` loads with those fields dropped; neither network named below holds any of them.
+After the strip the tests, both frozen reads (planner; `--plan off` with the writer) and both networks were checked, and the
+planner, `Writer` and `Bouts` give identical numbers to before on fixed seeds. No learning run was started: the learner
+process and the teacher path are covered by the tests only, and `train_loss`, `learner` and `Thinker` are unchanged.
 - **Learning with the planner and the teacher** (11-04/05, the line that took the star): 32 bodies play, the planner searches
   the network's own world model, every part of the network is trained by gradient from its own lives (`train_loss` in
   `couch/agent/one.py`), Terra reviews lives and checks practice tries, and a practice engine returns bodies to frontier
@@ -35,7 +42,8 @@
 
 ## How to run (checked after the cleanup on 11-11)
 
-- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (about 290 tests, 100 s).
+- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (254 tests, 50 s;
+  `test_close_quits_and_releases_lease` fails now and then when the box is busy, a race in its fake game, and passes alone).
 - A frozen read (no learner, no LLM; 8 bodies, 2 minutes, ran clean):
   `~/venvs/gpu/bin/python scripts/one.py --run runs/lab/<name>/a --ckpt runs/lab/O56-three/20261108-013218/merged/net.pt --frozen 1 --envs 8 --minutes 2 --device cuda:2 --gpus 2 --seed 1`
   then `scripts/frozen_read.py <run>` (stages from the castle to the star) and `scripts/post_read.py <run> 30`.
@@ -49,22 +57,8 @@
 
 ## Next, in this order
 
-1. **Strip `scripts/one.py` of the switches the record settled**, one group at a time; after each group run the tests, the
-   frozen read above, and load both networks named above (old weights must still load). Not done on 11-11: every group
-   reaches into the play loop and into fields stored in the network, and the teacher path cannot be exercised without paid calls.
-   - genomes and temperaments: `--genomes --genome-* --breed* --mutate --jitter --pop-* --temper*` (R486, R490); class
-     Population, `knobs`, the network's `fast_gv / fast_gq / fast_gk`, `gene_out`; scripts/tests/test_population.py.
-   - the precursor sense: `--precursor* --star-window` (R495, R497, R499); classes Precursor and History, `plan(prec, pf, pm)`.
-   - rarity pays and place senses: `--novelty-* --spot --where --pay-own --pay-new* --pay-nodes* --pay-gate --pay-smooth
-     --pay-quantile --pay-window` (R508-R513, R519, R526, R530-R549); classes Novelty, OwnRecord, Fresh, Nodes;
-     `couch/agent/far.py` (its fit scripts are already gone); scripts/tests/test_novelty.py.
-   - oracle arms and diagnostics: `--oracle-place --oracle-up --oracle-pound --pad-off` (quarantined by H1).
-   - the star reflex and the star sense: `--star-reflex --star-sense --sense-scale --star-q --star-hold` (R479-R484);
-     class StarSense, the network's `fast_star`.
-   - `--press-cost` (R527), `--far` (R529).
-   - the tests of all of these in couch/tests/test_one.py and test_bouts.py (3,700 lines together).
-2. **Decide which of the two ways of learning stays**, from a surgery read of each on its own replay, not from a new run.
-3. Only then the open problem above, on that one learner.
+1. **Decide which of the two ways of learning stays**, from a surgery read of each on its own replay, not from a new run.
+2. Only then the open problem above, on that one learner.
 
 ## What the record says (details and numbers in docs/FAILED.md; grep it before proposing anything)
 
