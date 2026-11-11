@@ -1,4 +1,4 @@
-# State (2026-11-10 night): the "touch" agent walks into the castle from power-on within 8 minutes on 14 of 32 seeds (median 3.3 min); a second trip with memory is no cheaper yet. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-10 night): the "touch" agent walks into the castle from power-on within 8 minutes on 14 of 32 seeds (median 3.3 min); a second trip with the first trip's memory does worse (1 of 16). Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -62,10 +62,13 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 - What moved it from 1 in 40 to about 1 in 5: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
-- **Second trip with the memory of one first trip: 15 doors in 64 against 13 in 64** (b48, b50, b58, b59, b60, b63,
-  b66, b67; five different memories), at 0.7 to 7.8 minutes. What memory does buy is fewer wet runs (33 of 64
-  against 44 of 64); the best second trip is a straight walk from the start to the door in 42 s (b48/s26). I
-  predicted 4 of 8, 5 of 8 and 4 of 8 on three of these batches and was wrong each time on the rate.
+- **Second trip with the memory of one first trip: worse than a first trip with the current code.** 1 door in 16
+  (b82, b83; memories b80/s302 and b81/s318) against 14 in 32 for first trips; I predicted 5 of 8 and 4 of 8. With
+  the memory that knows water, 6 of 8 run straight to the bridge in 6 s and are in the water within 2 minutes; with
+  the other memory only 2 of 8 reach the bridge at all. Before the swing check the figure was 15 in 64 against
+  13 in 64 (b48-b67), and the best single trip is still the straight 42 s walk of b48/s26. So what is carried over
+  (spent novelty, value spread over the ground of the whole approach, a regime readout taught under other rules)
+  does not make the next trip cheaper, and "every success makes the next one cheaper" is false for this agent today.
 - **Route memory: three versions, none works.** (1) After a first-time scene change the targets of the last eight
   options became landmarks worth 5 x 0.8^k: second trips 0 doors in 16 (b53, b54; I predicted 5 of 8). Several
   landmarks were plain grass, so the whole lawn carried value and the agent walked from one green slope to the next.
@@ -134,7 +137,7 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 0. The lake. Three in four first falls are a walk down the east beach into the water, and 16 of 19 wet runs do
    not recover. Wanted: not wading in on the way to something else, and going back to the goal after climbing out.
-   Re-measure second trips with the current code (the 15-in-64 figure is from before the swing check).
+   Then find out why a loaded memory makes the trip worse (1 of 16): watch b82 films from tick 60 on.
 1. A route memory that works. Token landmarks and view-keyed steps both failed; what is missing is knowing where
    things are when they are out of view (a map from own motion, or a way to turn toward a remembered thing).
    2. Stop the falls: cliff sense from motion parallax, margin
