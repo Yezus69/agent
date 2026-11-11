@@ -276,12 +276,17 @@ class Reach:
         if self.plan:
             self.k = self.plan.pop(0)
             return self.k, None
-        if mobmap is not None and dist > 3 * R:
-            ahead = [cell(body.feet + r / dist * s) for s in (16.0, 32.0, 48.0) if s < dist - R]
-            wet = any(mobmap[a, b] < 0.55 and not body.mask[a, b] for a, b in ahead)
-            if self.clean is None:
-                self.clean = not wet
-            if wet and self.clean and mob > 0.7:
+        if mobmap is not None and ctl.alive() and mob > 0.7:
+            # bad ground right where I am heading: stop before it (the way to the target, and the way I am moving)
+            bad = lambda q: mobmap[cell(np.clip(q, (0, 0), (319, 239)))] < 0.5 and not body.mask[cell(np.clip(q, (0, 0), (319, 239)))]
+            way = sum(bad(body.feet + r / dist * d) for d in (16.0, 32.0, 48.0) if d < dist - R) if dist > 3 * R else 0
+            go = -ctl.B[self.k] if self.k < NEUTRAL else np.zeros(2)
+            fan = 0
+            if np.linalg.norm(go) > 2.0:
+                go = go / np.linalg.norm(go)
+                side = np.array([-go[1], go[0]])
+                fan = sum(bad(body.feet + go * d + side * o) for d in (12.0, 24.0, 36.0) for o in (-8.0, 0.0, 8.0))
+            if way >= 2 or fan >= 4:
                 return NEUTRAL, "hazard"
         if obs.t - self.t_best > 22:
             if not self.wiggled and ctl.alive() and self.k < NEUTRAL:

@@ -39,13 +39,15 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56, b64, b65; 64 seeds): 13 doors**,
-  at 1.8 to 7.7 minutes (median 2.5), none with a death. The 40 seeds before the last three changes gave 1 door.
-- **The door is decided by the water.** Runs that never fall in before the door: 20 of 64, and 12 of them reach it.
-  Runs that fall in: 44 of 64, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet runs with 1 door.
-  So a dry run gets there about half the time (26 of 51) and a wet run almost never (2 of 77). 17 of the 44 first
-  falls come before the agent has even reached the bridge. `scripts/funnel.py` and the tally in the commit history.
-- What moved it from 1 in 40 to 9 in 48: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
+- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56, b64, b65, b68, b69; 80 seeds):
+  17 doors**, at 1.2 to 7.7 minutes (median 2.5), none with a death. The 40 seeds before the last changes gave 1.
+- **The door is decided by the water.** First trips that never fall in before the door: 26 of 80, and 16 of them
+  reach it. First trips that fall in: 54 of 80, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet
+  runs with 1 door. So a dry run gets there more than half the time and a wet run almost never (2 of 87). A third
+  of the first falls come before the agent has even reached the bridge.
+- A stronger stop-before-bad-ground reflex (look along the way to the target and along the way of travel, step back)
+  went in last (b68, b69): it fires about once per run and the share of dry runs did not move (6 of 16).
+- What moved it from 1 in 40 to about 1 in 5: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
 - **Second trip with the memory of one first trip: 15 doors in 64 against 13 in 64** (b48, b50, b58, b59, b60, b63,

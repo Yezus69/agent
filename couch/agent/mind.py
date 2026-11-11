@@ -309,7 +309,7 @@ class Mind:
         self.mob = 1.0
         self.died = -1000
         self.look, self.lookq, self.lk, self.lsum = None, list(self.buttons[3:-1]), 0, np.zeros(2)
-        self.turn, self.t_turn, self.goal, self.done = None, -1000, None, collections.deque(maxlen=12)
+        self.turn, self.t_turn, self.goal, self.done, self.retreat = None, -1000, None, collections.deque(maxlen=12), []
         self.tap, self.ask, self.sig, self.t_ask, self.stall, self.nope = None, None, None, -1000, False, 0
         self.hist, self.hq = collections.deque(maxlen=400), collections.deque()
         self.press, self.a_was = None, False
@@ -369,7 +369,7 @@ class Mind:
             self.trace.append((t, f.sum(0)))
         for te, kind, val in self.events:
             if te == obs.t - 21:
-                rate = 0.992 if val > 0 else 0.97
+                rate = 0.97
                 for t, fs in self.trace:
                     if 20 < te - t <= 400:
                         self.mem.credit(fs, val * rate ** (te - t))
@@ -537,6 +537,8 @@ class Mind:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
                 self.mem.add(far, 0.0, -torch.ones(len(far), device=self.dev))
         self.stuck = self.stuck + 1 if status in ("blocked", "bump", "fixed") else 0
+        if status == "hazard" and 0 <= o.k < NEUTRAL:
+            self.retreat = [(o.k + 8) % 16] * 3
         self.stall = self.stall or status in ("blocked", "bump")
         self.log.append({"t": obs.t, "option": status, "ticks": obs.t - o.t0, "p0": o.p0.tolist(), "score": round(o.score, 3), "rise": round(o.rise0, 2), "mob": round(self.mob, 2), "parts": [round(x, 2) for x in o.parts], "again": bool(o.again)})
         self.opt, self.rest = None, 3
@@ -692,6 +694,10 @@ class Mind:
                 return p
             self.log.append({"t": obs.t, "poke_ticks": obs.t - self.poke.t0, "taps": self.poke.taps})
             self.poke, self.stuck, self.blind, self.calm = None, 0, 0, 0
+        if self.retreat and not self.ctl.dead:
+            k = self.retreat.pop(0)
+            self.khist.append(k)
+            return self.pad(k)
         if self.rest > 0 or not body.seen:
             self.rest -= 1
             self.khist.append(NEUTRAL)
