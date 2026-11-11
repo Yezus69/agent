@@ -1,5 +1,3 @@
-import math
-
 import torch
 import torch.nn as nn
 
@@ -53,9 +51,3 @@ class Place(nn.Module):
 
     def forward(self, x):
         return self.of(pooled(x, self.mu, self.sd))
-
-
-def true_place(pos, sigma, d=256, seed=7):
-    g = torch.Generator().manual_seed(seed)
-    w, b = torch.randn(4, d, generator=g) / sigma, torch.rand(d, generator=g) * 2 * math.pi
-    return torch.nn.functional.normalize(torch.cos(pos.float() @ w.to(pos.device) + b.to(pos.device)), dim=-1)

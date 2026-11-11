@@ -512,7 +512,6 @@ class Bouts(Writer):
         f = torch.as_tensor(np.asarray(free, bool), device=self.dev)
         psi = torch.zeros(self.n, self.nw, device=self.dev)
         psi[:, :NA] = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - probs(lg).float()) * m[:, None]
-        psi[:, [STICK + int(j) for j in getattr(self.a, "pad_off", "").split(",") if j]] = 0.0
         psi[:, NA] = (torch.as_tensor(np.asarray(sw, np.float32), device=self.dev) - torch.as_tensor(np.asarray(p_sw, np.float32), device=self.dev)) * f
         lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
         self.buf.append((int(row), self.keys(h), psi, m, lid, f))
@@ -2573,7 +2572,6 @@ def play(a):
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
-    gp_was = np.zeros(n, bool)
     star = StarSense(net.fast_star, n, dev, a.star_q, a.star_hold) if (a.star_reflex or a.star_sense) and net.fast_star.shape[0] else None
     star_log = np.full(n, -10 ** 9)
     if (a.star_reflex or a.star_sense) and star is None:
@@ -2613,16 +2611,11 @@ def play(a):
     nov_acc = [0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
-    own_rec, up_true, landed = OwnRecord(n), np.zeros(n, np.float32), np.zeros(n, bool)
+    own_rec = OwnRecord(n)
     fresh_mem, nov_med, sense_new = Fresh(n) if a.pay_new > 0 else None, None, np.zeros(n, np.float32)
     nodes = Nodes(n, same=a.pay_nodes_same) if a.pay_nodes > 0 else None
     if (a.pay_new > 0 or a.pay_nodes > 0) and (nov is None or not a.novelty_progress):
         raise SystemExit("--pay-new and --pay-nodes read the rarity memory's place sense: run them with --novelty-progress 1")
-    if a.oracle_up:
-        from climb_read import SUMMIT
-    pad_off, pos_true = [int(j) for j in a.pad_off.split(",") if j], np.zeros((n, 4), np.float32)
-    if a.oracle_place > 0:
-        from couch.agent.far import true_place
     payw = np.full((max(int(a.pay_window), 1), n), np.nan)
     kn_now = None if pop is None else pop.knobs()
     if kn_now is None and net.fast_gk.numel():
@@ -2630,8 +2623,6 @@ def play(a):
     kn = lambda k: getattr(a, k) if kn_now is None else kn_now[k]
     kb = lambda k, i: kn(k)[i] if np.ndim(kn(k)) else kn(k)
     kt = lambda k, ids: torch.as_tensor(np.asarray(kn(k), np.float32)[ids], device=dev) if np.ndim(kn(k)) else kn(k)
-    if a.oracle_pound > 0:
-        from ladder import POST
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = t_wsave = time.time()
     m_pub = llm0 = 0
@@ -2641,7 +2632,7 @@ def play(a):
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
-                        "pad_ms": [], "late_pads": 0, "down": 0, "oracle": 0, "star_seen": 0, "star_go": 0}
+                        "pad_ms": [], "late_pads": 0, "down": 0, "star_seen": 0, "star_go": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -2826,7 +2817,7 @@ def play(a):
                 prec_acc[2] += int(lit_now.sum())
             if nov is not None:
                 with torch.no_grad():
-                    spot = true_place(torch.as_tensor(pos_true, device=dev), a.oracle_place) if a.oracle_place > 0 else e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
+                    spot = e_now if a.novelty_space == "view" else still(tok.to(torch.int8)) if still is not None else where(tok.to(torch.int8), *tstat) if tstat is not None else norm((h.float() - net.fast_mu) / net.fast_sd, dim=-1)
                 nv = nov(spot, lit_now, t).astype(np.float32)
                 spot_now, nv_now = spot, nv
                 if travel is not None:
@@ -2870,7 +2861,7 @@ def play(a):
                 ring.reward(row, i, v)
                 pay_now[i] += v if a.write_progress else 0.0
             if a.pay_own > 0:
-                gain = a.pay_own * own_rec(up_true if a.oracle_up else phis, lit_now if a.oracle_up or a.pay_quantile < 0 else lit_now & full, born)
+                gain = a.pay_own * own_rec(phis, lit_now if a.pay_quantile < 0 else lit_now & full, born)
                 for i in np.flatnonzero(gain > 0):
                     lives.paid[i] += gain[i]
                     acc["own_up"] += gain[i]
@@ -2895,7 +2886,7 @@ def play(a):
                     acc["own_up"] += v
                     ring.reward(row, int(i), v)
                     pay_now[i] += v if a.write_progress else 0.0
-            sense_now = up_true if a.oracle_up else sense_new if a.pay_new > 0 or a.pay_nodes > 0 else phis
+            sense_now = sense_new if a.pay_new > 0 or a.pay_nodes > 0 else phis
             record_now = np.asarray(lives.paid, np.float32) if a.pay_new > 0 or a.pay_nodes > 0 else own_rec.state()
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
@@ -2985,7 +2976,6 @@ def play(a):
                 fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
-                pa[:, [1 + j for j in pad_off]] = 0
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
@@ -3138,25 +3128,7 @@ def play(a):
                 acc["pad_ms"].append(lat[np.isfinite(lat)])
                 acc["late_pads"] += int(env.late_actions().sum())
                 acc["down"] += int((~env.live()).sum())
-            tl = env.telem()
-            telem.add(t + off, tl)
-            if a.oracle_place > 0:
-                pos_at = np.stack([tl["x"], tl["y"], tl["z"], tl["level"] * 20.0 * a.oracle_place], 1).astype(np.float32)
-                pos_true = np.where((((tl["action"] & 0x800) == 0) | (pos_at[:, 3] != pos_true[:, 3]))[:, None], pos_at, pos_true)
-            if a.oracle_up:
-                c9 = (tl["level"] == 9) & (np.abs(tl["x"]) + np.abs(tl["z"]) > 0)
-                landed = c9 & (landed | (tl["y"] <= 50))
-                up_at = np.where(landed & (np.hypot(tl["x"] - SUMMIT[0], tl["z"] - SUMMIT[2]) < 5000), np.clip(tl["y"], 0, None) / 1000.0, 0.0).astype(np.float32)
-                up_true = up_at if a.oracle_up == 1 else np.where((tl["action"] & 0x800) == 0, up_at, np.minimum(up_true, up_at))
-            if a.oracle_pound > 0 and (learn or writer is not None):
-                gp = tl["action"] == 0x0080023C
-                for i in np.flatnonzero(gp & ~gp_was & (tl["level"] == 9) & (np.hypot(tl["x"] - POST[0], tl["z"] - POST[1]) < 60) & (tl["y"] > 800)):
-                    ring.reward(row, int(i), a.oracle_pound, counter=not learn)
-                    ring.ev[row % ring.c, int(i)] = 2
-                    if vault is not None:
-                        keep(vault, ring, row - 300, row, int(i))
-                    acc["oracle"] += 1
-                gp_was = gp
+            telem.add(t + off, env.telem())
             prev_pad, prev_h, prev_kind = hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
             press_body += hp[:, 1:1 + NB] > 0
@@ -3206,7 +3178,7 @@ def play(a):
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
                         "plan_prec": {"spread": round(acc["prec_spread"] / max(acc["plans"], 1), 5), "pick": round(acc["prec_pick"] / max(acc["plans"], 1), 5), "scale": None if m_prec is None else round(m_prec, 6)},
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
-                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"], "oracle": acc["oracle"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
+                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 pb = press_body / max(steps, 1)
                 rowl["press_body_sd"] = dict(zip(BUTTONS[:3], pb[:, :3].std(0).round(4).tolist()))
@@ -3333,9 +3305,6 @@ def play_args(argv):
     ap.add_argument("--pay-nodes", type=float, default=0.0, help="the learner is paid this, once a second, when its body stands at a place new to this life, times one over the root of how many body-seconds all lives of this process have spent at that place (count-based: ground everybody walks pays almost nothing, ground nobody reached pays in full, and what is farmed stops paying); a place is a node - the first reading of the place sense that no earlier node matches at cosine --pay-nodes-same (0: off)")
     ap.add_argument("--pay-nodes-same", type=float, default=0.8)
     ap.add_argument("--pay-gate", default="", help="--pay-new pays only frames this linear reading calls travelling (scripts/travel_fit.py: fit from the agent's own pads - stick still is not travelling, a long pushed run in which the place changed is)")
-    ap.add_argument("--oracle-place", type=float, default=0.0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the place sense of the rarity memory and of --pay-new is the true position of the ground last stood on, from telemetry, as an embedding whose cosine falls with true distance (width in game units; couch/agent/far.py true_place) - the ceiling of a perfect place sense, which no camera can move (0: off)")
-    ap.add_argument("--pad-off", default="", help="DIAGNOSTIC (per-game knowledge, never the mechanism): these buttons are never pressed and never credited, by index in A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN (3,4,5,6: the camera) - what a pay teaches when the camera is not there to farm")
-    ap.add_argument("--oracle-up", type=int, default=0, help="DIAGNOSTIC ORACLE (H1, D004; quarantined, never a parent): the pay sense of --pay-own is the true height on the mountain from telemetry (thousands of units, after landing, within 5,000 of the summit); 2: the height of the ground stood on - in the air the reading cannot rise (1 paid a jump's apex and a cannon shot, O106-told)")
     ap.add_argument("--log-every", type=float, default=60.0)
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--keep-min", type=float, default=30.0)
@@ -3414,7 +3383,6 @@ def play_args(argv):
     ap.add_argument("--write-elite-ridge", type=float, default=10.0)
     ap.add_argument("--write-prior-v", type=float, default=200000.0, help="weight, in body-ticks, of the lifetime critic a held-decision learner starts from: a prior the new pay's values soon outweigh")
     ap.add_argument("--write-prior", type=float, default=20000.0, help="weight, in decisions, of the lifetime key statistics a held-decision learner starts from")
-    ap.add_argument("--oracle-pound", type=float, default=0.0, help="diagnostic oracle arm only (H1, D004; quarantined): telemetry pays each pound landing on the Chain Chomp post this much and labels it a verified step")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--coin-pay", type=float, default=0.1)
