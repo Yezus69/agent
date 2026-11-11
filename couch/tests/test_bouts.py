@@ -570,31 +570,6 @@ def test_own_record_pays_each_rise_of_the_lifes_record_and_nothing_for_its_first
     assert o(np.array([9.0, 9.0, 0.5]), lit, np.array([True, False, False])).round(4).tolist() == [0.0, 3.5, 0.1], "a new life starts its own record"
 
 
-def test_the_far_critic_credits_a_held_decision_with_the_value_it_led_to_less_the_value_it_started_from():
-    net, n = small(), 4
-    g = torch.Generator().manual_seed(3)
-    w = learner(net, n)
-    warm(w, net, g, n)
-    w.far, w.far_gi = (lambda x: x[:, -1:].float()), 0
-    go = still(n)
-    go[:, 0], go[:, 1] = 5, 1
-    keys = {r: torch.randn(n, net.d, generator=g) for r in range(200, 232)}
-    val = lambda r: 0.25 if r < 215 else 1.0
-    none = np.zeros(n, bool)
-    for r in range(200, 232):
-        w.see(r, keys[r], go if r == 200 else still(n), net.act(keys[r], None), on(n, 0) if r == 200 else none, None, np.zeros(n, np.int64), sw=none, p_sw=np.full(n, 0.1), free=none,
-              far_x=torch.cat([keys[r], torch.full((n, 1), val(r))], -1))
-    w.outcome(229, 0, 2.0, counter=True)
-    drain(w)
-    first = torch.outer((pad32(torch.as_tensor(go).long()) - probs(net.act(keys[200], None)).float())[0], w.keys(keys[200])[1][0])
-    got = w.Bc[0, :NA].float()
-    want = (2.0 * GAMMA ** 29 + GAMMA ** 31 * 1.0 - 0.25) * first
-    assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), (got - want).abs().max()
-    for wrong in (2.0 * GAMMA ** 29 + GAMMA ** 30 - 0.25, 2.0 * GAMMA ** 29 + GAMMA ** 31 - 1.0, 2.0 * GAMMA ** 29, 2.0 * GAMMA ** 29 + GAMMA ** 31 * 0.25 - 0.25):
-        assert not torch.allclose(got, wrong * first, rtol=1e-4, atol=1e-5), "an off-by-one bootstrap, the present value in place of the next, or no critic must not pass"
-    assert float(w.T.abs().sum()) == 0.0, "with the far critic the linear critic's term stays out of the credit"
-
-
 def test_fresh_ground_pays_a_place_once_per_life_and_nothing_for_standing():
     from scripts.one import Fresh
     f = Fresh(2, cap=8, k=2, every=1)

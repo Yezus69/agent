@@ -489,25 +489,6 @@ class Bouts(Writer):
             self.Bc, self.T = torch.zeros(self.K, self.nw, self.da, **f64), torch.zeros(self.K, self.nw, self.da, self.dc, device=dev)
             self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
         self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
-        self.far, self.far_seen, self.far_acc = None, None, [0.0, 0.0, 0.0, 0]
-        if getattr(a, "far", ""):
-            self.far_load()
-
-    def far_load(self):
-        from couch.agent import far
-        f = Path(self.a.far)
-        if not f.exists() or f.stat().st_mtime_ns == self.far_seen:
-            return
-        try:
-            net, meta = far.load(f, self.dev)
-        except Exception:
-            return
-        gi = [j for j, g in enumerate(net.gammas) if abs(g - self.g) < 1e-9]
-        assert gi, f"the critic has no head at the learner's discount {self.g}: {net.gammas}"
-        assert net.d == self.d, "the critic was fit on another trunk"
-        self.far, self.far_gi, self.far_seen = net, gi[0], f.stat().st_mtime_ns
-        self.stats["far_loads"] = self.stats.get("far_loads", 0) + 1
-        self.stats["far_steps"] = int(meta.get("steps", 0))
 
     def keys(self, h, s=None):
         x, xa = super().keys(h)
@@ -523,7 +504,7 @@ class Bouts(Writer):
         self.net.fast_h, self.net.fast_hb = Fh[0, :-1].contiguous(), Fh[0, -1:].contiguous()
 
     @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None, far_x=None):
+    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None):
         if not self.ready:
             return Writer.see(self, row, h, pad, lg, made, drawn, lid)
         from couch.agent.one import pad32, probs
@@ -534,12 +515,12 @@ class Bouts(Writer):
         psi[:, [STICK + int(j) for j in getattr(self.a, "pad_off", "").split(",") if j]] = 0.0
         psi[:, NA] = (torch.as_tensor(np.asarray(sw, np.float32), device=self.dev) - torch.as_tensor(np.asarray(p_sw, np.float32), device=self.dev)) * f
         lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
-        self.buf.append((int(row), self.keys(h), psi, m, lid, f, None if far_x is None else far_x.half()))
+        self.buf.append((int(row), self.keys(h), psi, m, lid, f))
         while len(self.buf) >= 2 and row - self.buf[0][0] >= self.a.write_keep:
             self.step()
 
     def step(self):
-        (r0, (x0, a0), psi, m, lid0, f, fx0), (r1, (x1, _), _, _, lid1, _, fx1) = self.buf[0], self.buf[1]
+        (r0, (x0, a0), psi, m, lid0, f), (r1, (x1, _), _, _, lid1, _) = self.buf[0], self.buf[1]
         self.buf.popleft()
         g, live = self.g, (lid0 == lid1).float()[:, None]
         r = torch.as_tensor(sum((self.rew.pop(k, 0.0) for k in range(r0, r1)), np.zeros(self.n)), device=self.dev, dtype=torch.float32)
@@ -557,17 +538,11 @@ class Bouts(Writer):
         self.Fa[NA] += float((psi[:, NA] ** 2).sum())
         self.nc, self.ns = self.nc + int(m.sum()), self.ns + int(f.sum())
         E, mm, ff = (self.E[self.perm], m[self.perm], f[self.perm]) if self.a.write_shuffle else (self.E, m, f)
-        rc = r
-        if self.far is not None:
-            v = self.far(torch.cat([fx0, fx1]))[:, self.far_gi]
-            rc = r + g * v[self.n:] * live[:, 0] - v[:self.n]
-            self.far_acc = [self.far_acc[0] + float(v[:self.n].sum()), self.far_acc[1] + float((v[:self.n] ** 2).sum()), self.far_acc[2] + float(rc.abs().sum()), self.far_acc[3] + self.n]
-        elif not getattr(self.a, "far", ""):
-            self.tq.append((E, g * c1 - c0))
-            if len(self.tq) >= 4:
-                self.flush_t()
+        self.tq.append((E, g * c1 - c0))
+        if len(self.tq) >= 4:
+            self.flush_t()
         for k, i in enumerate(self.groups):
-            self.Bc[k] += torch.einsum("bij,b->ij", E[i], rc[i]).double()
+            self.Bc[k] += torch.einsum("bij,b->ij", E[i], r[i]).double()
             self.ng[k] += int(mm[i].sum())
             self.ngs[k] += int(ff[i].sum())
         self.E = self.E * live[:, :, None]
@@ -672,19 +647,13 @@ class Bouts(Writer):
         ra, rv = math.exp(-a.write_every / a.write_window), math.exp(-a.write_every / a.write_window_v)
         xs = torch.cat([b[1][1][b[3]] for b in self.buf]) if self.buf else torch.zeros(0, self.da, device=self.dev)
         xt = torch.cat([b[1][1][b[5]] for b in list(self.buf)[-32:]]) if self.buf else xs
-        if getattr(a, "far", ""):
-            self.far_load()
-            s0, s1, s2, k = self.far_acc
-            if k:
-                self.stats |= {"far_v": round(s0 / k, 5), "far_v_sd": round(max(s1 / k - (s0 / k) ** 2, 0.0) ** 0.5, 5), "far_td": round(s2 / k, 6)}
-            self.far_acc = [0.0, 0.0, 0.0, 0]
         if len(xs):
             v = torch.cat([xs[:, :d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
             self.stats["v_sd"] = round(float(v.std()), 5) if len(xs) > 1 else 0.0
         pool, lead = getattr(a, "pool", ""), not getattr(a, "pool", "") or bool(a.pool_lead)
         own = None
         if pool or (a.write_step > 0 and len(xs) >= 32 and len(xt) >= 32):
-            own = self.pooled({"td": self.Bc if getattr(a, "far", "") else self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
+            own = self.pooled({"td": self.Bc + torch.einsum("hijk,k->hij", self.T, self.w.float()).double(), "long": self.Bm, "life": self.Bl,
                                "ng": self.ng, "ngs": self.ngs, "nl": self.nl, "nls": self.nls})
         if pool and not lead:
             self.follow(xs)
@@ -3152,15 +3121,9 @@ def play(a):
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
-            if a.press_cost > 0:
-                pressed = ((hp[:, 1:1 + NB] > 0) & (prev_pad[:, 1:1 + NB] == 0)).sum(1)
-                for i in np.flatnonzero(pressed):
-                    ring.reward(row, int(i), -a.press_cost * float(pressed[i]), counter=True)
-                bacc.update(cost=float(a.press_cost * pressed.sum()))
             if writer is not None:
                 if a.bout > 0:
-                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw,
-                               far_x=torch.cat([h.float(), torch.as_tensor(np.stack([record_now, sense_now], -1), device=dev, dtype=torch.float32)], -1) if a.far else None)
+                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw)
                 else:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sense=sense_t)
                 writer.flush()
@@ -3263,7 +3226,7 @@ def play(a):
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
-                                    "td_size": round(surprise.size, 6), "press_cost": round(bacc["cost"], 3), "going": round(bacc["going"] / fr, 4)}
+                                    "td_size": round(surprise.size, 6), "going": round(bacc["going"] / fr, 4)}
                     bacc.clear()
                 if writer is not None:
                     rowl["write"] = dict(writer.stats)
@@ -3364,7 +3327,6 @@ def play_args(argv):
     ap.add_argument("--archive", type=int, default=0)
     ap.add_argument("--archive-size", type=int, default=96, help="width of the archived frames (0: the full frame, for perception probes)")
     ap.add_argument("--dump", type=int, default=0, help="record what the agent itself had each tick under <run>/dump: its trunk state, executed pad, life, senses and every pay it was given, and its frame tokens every this many ticks (0: off; -1: no tokens)")
-    ap.add_argument("--far", default="", help="held decisions take their credit from this critic (couch/agent/far.py: not linear in the trunk state, sees minutes ahead; re-read whenever the file changes) instead of the linear one")
     ap.add_argument("--pay-own", type=float, default=0.0, help="the learner is paid this times each rise of the life's own record on the pay sense, from the life's first lit tick, in place of the record pay against its peers (0: off)")
     ap.add_argument("--pay-new", type=float, default=0.0, help="the learner is paid this, each lit tick, times how new the place is to this life (one minus the mean cosine to the 4 nearest of the places this life has been, in the rarity memory's space) times how rare it is over all lives (rarity over its running median, between 1 and --pay-new-top); standing pays nothing, ground already walked this life pays nothing (0: off)")
     ap.add_argument("--pay-new-top", type=float, default=5.0)
@@ -3485,7 +3447,6 @@ def play_args(argv):
     ap.add_argument("--pay-smooth", type=float, default=0.9, help="per-tick memory of the sense whose records pay a life (0.9: about 1 s; 0.99: about 10 s, so a moment's view or pose sets no record)")
     ap.add_argument("--pay-quantile", type=float, default=-1.0, help="the sense whose records pay a life is this quantile of its last --pay-window lit ticks instead of a running mean: with a low quantile a place counts as new only while nearly every view of it is, so a turned camera or a first-person look in a known place sets no record (-1: the running mean of --pay-smooth)")
     ap.add_argument("--pay-window", type=int, default=200)
-    ap.add_argument("--press-cost", type=float, default=0.0, help="every button press costs this much pay when it starts: a press has to earn its keep (0: off)")
     ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
     ap.add_argument("--novelty-floor", type=float, default=0.0, help="a new state replaces a remembered one with at least this chance, so the memory keeps habituating at any age (0: a uniform sample of all history, which habituates ever more slowly)")
     ap.add_argument("--novelty-from", default="", help="novelty.pt of an earlier run: its memory of past views continues here")
