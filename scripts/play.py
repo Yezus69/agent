@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.adapter.fleet import TELEMS
 from couch.adapter.sm64 import BUTTONS, Sm64
 from couch.agent.mind import Mind
+from couch.agent.choose import Chooser
 
 READER = "/home/yezus/agent/runs/core/senses/reader.pt"
 
@@ -76,14 +77,15 @@ def main():
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--no-brief", action="store_true")
     ap.add_argument("--after", type=int, default=0)
+    ap.add_argument("--chooser", default="")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     sim = Sm64(out / "sim", a.seed, exclusive=False, gpu=a.gpu)
-    mind = Mind(a.device, ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "R", "START"], READER, a.seed, None if a.no_brief else Sm64.brief)
+    mind = Mind(a.device, ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "R", "START"], READER, a.seed, None if a.no_brief else Sm64.brief, a.chooser or None)
     if a.load:
         mind.load(torch.load(a.load, map_location=a.device, weights_only=False))
-    film = None if a.no_film else Film(out / "film.mp4")
+    film, born = None if a.no_film else Film(out / "film.mp4"), Path(a.chooser).stat().st_mtime if a.chooser else 0
     log = open(out / "log.jsonl", "w")
     (out / "choices").mkdir(exist_ok=True)
     for old in (out / "choices").glob("*.png"):
@@ -123,6 +125,10 @@ def main():
             break
         if t % 600 == 599:
             log.flush()
+            keep(mind.decs, out, False)
+            if a.chooser and Path(a.chooser).stat().st_mtime != born:
+                # what all the bodies have learned since I last looked
+                mind.chooser, born = Chooser(a.chooser, a.device), Path(a.chooser).stat().st_mtime
             print(json.dumps({"tick": t + 1, "ticks_per_s": round((t + 1) / (time.time() - t0), 1), "control_rows": int(mind.ctl.N), "contacts": int(mind.mem.nc), "scenes": len(mind.mem.scenes), "level": lv}), flush=True)
     if film is not None:
         film.close()
@@ -131,8 +137,19 @@ def main():
     if a.trace:
         np.savez(out / "trace.npz", x=np.array(tr_x, np.float32), f=np.stack(tr_f), fast=mind.ctl.fast, G=mind.ctl.G)
     torch.save(mind.state(), out / "state.pt")
+    keep(mind.decs, out)
     json.dump({"ticks": len(telem), "first_tick_in_level": levels, "seed": a.seed}, open(out / "summary.json", "w"))
     print(json.dumps({"ticks": len(telem), "first_tick_in_level": levels}))
+
+
+def keep(ds, out, rgb=True):
+    if ds:
+        np.savez(out / "dec_.npz", t=np.array([d["t"] for d in ds]), t1=np.array([d.get("t1", -1) for d in ds]), cell=np.array([d["cell"] for d in ds]), x=np.stack([d["x"] for d in ds]), s=np.stack([d["s"] for d in ds]),
+                 dead=np.array([d["dead"] for d in ds]), forced=np.array([d["forced"] for d in ds]), p=np.array([d["p"] for d in ds]), val=np.array([d["val"] for d in ds]), nm=np.array([d["nm"] for d in ds]),
+                 status=np.array([d.get("status", "open") for d in ds]), know=np.array([d["know"] or [np.nan] * 6 for d in ds]), act=np.array([d["act"] for d in ds]))
+        (out / "dec_.npz").replace(out / "dec.npz")
+        if rgb:
+            np.save(out / "dec_rgb.npy", np.stack([d["rgb"] for d in ds]))
 
 
 if __name__ == "__main__":

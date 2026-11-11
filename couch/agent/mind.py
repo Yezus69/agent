@@ -13,6 +13,7 @@ from couch.agent.hud import Reader
 from couch.agent.me import Self
 from couch.agent.see import CELL, GH, GW, D, Sight
 from couch.agent.words import Words
+from couch.agent.choose import Chooser, describe
 
 WORTH = {"new": 5.0, "moved": 0.0, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
 CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
@@ -20,6 +21,7 @@ RING_UP = {0: pad_of(0)[0], 8: pad_of(8)[0]}
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 ROUTE = os.environ.get("TOUCH_ROUTE", "none")
 MOVES, TRY, BACK = os.environ.get("TOUCH_MOVES", "0") == "1", os.environ.get("TOUCH_TRY", "0") == "1", os.environ.get("TOUCH_BACK", "0") == "1"
+LEARNED = os.environ.get("TOUCH_CHOOSE", "vp")
 NA = 4  # ways to act on a thing that stops me or hangs above me: lean on it, or lean on it and press one of my first three buttons
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
@@ -422,8 +424,9 @@ class Turn:
 
 
 class Mind:
-    def __init__(self, device, buttons, reader, seed=0, brief=None):
+    def __init__(self, device, buttons, reader, seed=0, brief=None, chooser=None):
         self.dev = torch.device(device)
+        self.chooser, self.desc, self.decs = Chooser(chooser, device) if chooser else None, None, []
         self.words = Words(brief, device) if brief else None
         self.buttons = list(buttons)
         self.see, self.me, self.ctl, self.mem = Sight(device), Self(device, self.buttons[:3]), Controls(device), Memory(device)
@@ -476,6 +479,7 @@ class Mind:
                         self.regions[self.region][1] += obs.t - self.t_region
                     sims = [float(r[0] @ d) for r in self.regions]
                     self.region = int(np.argmax(sims)) if sims and max(sims) > 0.8 else len(self.regions)
+                    self.log.append({"t": obs.t, "place": int(self.region), "fresh": self.region == len(self.regions), "died": obs.t - self.died <= 100})
                     if self.region == len(self.regions):
                         self.regions.append([d, 0])
                     self.t_region, self.came = obs.t, self.regions[self.region][1]
@@ -484,6 +488,11 @@ class Mind:
                 self.dark0 = self.post = None
         else:
             self.sc_hist.append(sc)
+            if self.region is None and self.mode == "play" and len(self.sc_hist) == 8:
+                # where I begin is a place too
+                self.regions.append([F.normalize(torch.stack(list(self.sc_hist)).mean(0), dim=0), 0])
+                self.region, self.t_region = 0, obs.t
+                self.log.append({"t": obs.t, "place": 0, "fresh": False, "died": False})
             if obs.t % 50 == 0 and len(self.sc_hist) == 8:
                 self.mem.scene(F.normalize(torch.stack(list(self.sc_hist)).mean(0), dim=0))
         if any(k == "life" and n < 0 for k, n, _ in ev):
@@ -638,6 +647,19 @@ class Mind:
             return None
         rise = (by - py) / body.h
         vopt = vopt - 4.0 * named * (rise < 0.3) / (1.0 + been)
+        desc = describe(obs.raw, body, hud_tok, r, rise, far, obs.dtok, self.ctl.dead, self.mob, been)
+        know, act, rare = self.chooser(*desc) if self.chooser is not None else None, np.zeros((GH, GW), int), None
+        if know is not None:
+            # a button at the thing only where the record says it pays more than walking into it does, beyond what the networks disagree about
+            low = know["ok"][1:] * (know["g1"][1:] - know["sd"][1:])
+            act = np.where(low.max(0) > know["ok"][0] * (know["g1"][0] + know["sd"][0]), 1 + low.argmax(0), 0) * (not self.ctl.dead)
+            # or, now and then, where that button has not been tried on things of this look and is not forecast to cost me my controls
+            rare = 0.5 * know["new"] * (know["ok"] >= know["ok"][:1] - 0.15) * (not self.ctl.dead)
+            know = {k: np.take_along_axis(v, act[None], 0)[0] for k, v in know.items()}
+        if know is not None and "v" in LEARNED:
+            # the pay that followed choices like this one, and how far the networks disagree about it
+            lv = know["g1"] + know["sd"]
+            val, vopt = val + lv, vopt + lv
         slow, drop, harm, gate = np.zeros((GH, GW)), np.zeros((GH, GW), bool), np.zeros((GH, GW)), np.ones((GH, GW))
         for s in np.linspace(0.1, 0.9, 8):
             yy = np.clip(((body.feet[1] + s * r[..., 1]) // CELL).astype(int), 0, GH - 1)
@@ -654,6 +676,8 @@ class Mind:
         fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 0, GW - 1))
         now = min(float(np.median(mob[max(0, fy - 1):fy + 2, max(0, fx - 2):fx + 3])), 0.3) if self.ctl.dead else 1.0
         p = self.mem.reach(tok, m).cpu().numpy().reshape(GH, GW) * geom * dirs * (gate if now >= 0.6 else 1.0)
+        if know is not None and "p" in LEARNED:
+            p = know["ok"]
         score = (p * vopt * (0.1 if now < 0.6 else 1.0) + 1.5 * p * (end - now)) / (150.0 + far * slow) * 150.0
         sm = score + self.rng.normal(0, 0.005, score.shape)
         sm[~ok] = -np.inf
@@ -662,6 +686,10 @@ class Mind:
         i, j = np.unravel_index(int(sm.argmax()), sm.shape) if force is None else force
         if not commit:
             return float(sm[i, j])
+        a = int(act[i, j])
+        if rare is not None and a == 0:
+            a = int(next((b for b in self.rng.permutation(np.arange(1, len(rare))) if self.rng.random() < rare[b, i, j]), 0))
+        self.desc = (desc, know, a)
         self.dbg = {"forced": force is not None, "nm": float(said[i, j]), "want": vopt - val, "named": named, "said": list(self.words.last[:4]) if self.words is not None else [], "score": sm, "mob": mob, "unc": unc, "p": p, "pick": (i, j), "rise": float(rise[i, j]), "fresh": fresh, "rec": rec, "been": been, "parts": [float(p[i, j]), float(val[i, j]), float(unc[i, j]), float(been[i, j]), float(harm[i, j] - bad[i, j])]}
         self.info["score"] = float(sm[i, j])
         way = [((body.feet[1] + s * r[i, j, 1]) // CELL, (body.feet[0] + s * r[i, j, 0]) // CELL) for s in np.linspace(0.15, 0.9, 8)]
@@ -683,6 +711,10 @@ class Mind:
             elif o.conf > 0.5:
                 self.goal["q"] = o.q.clone()
         self.chosen.append((obs.t, o.t0, o.q0))
+        if getattr(o, "dec", None) is not None:
+            o.dec |= {"status": status, "t1": obs.t}
+            if o.act and not self.ctl.dead and status in ("arrived", "under", "bump"):
+                self.todo, self.last_o = [o.act], o
         if not o.dead0 and status in ("arrived", "under", "bump", "scene", "cut"):
             self.done.append((o.q0.clone(), o.q.clone(), float(o.parts[2]), o.sc0, o.p0.copy()))
 
@@ -869,6 +901,8 @@ class Mind:
                     self.mem.did(q, a, -1.0)
                     self.log.append({"t": obs.t, "try": a, "y": -1.0, "blamed": obs.t - t0})
             self.tried.clear()
+        if self.ctl.dead != self.fell:
+            self.log.append({"t": obs.t, "regime": bool(self.ctl.dead)})
         self.fell = self.ctl.dead
         if self.opt is not None and self.opt.dead0 != self.ctl.dead:
             self.finish(obs, "out" if self.opt.dead0 else "sunk")
@@ -1010,6 +1044,12 @@ class Mind:
             fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 1, GW - 2))
             self.opt.under = obs.tok[fy, fx - 1:fx + 2].reshape(-1, D)
             self.info["chose"] = True
+            (T, here, scene, sc_), know, self.opt.act = self.desc
+            n = self.dbg["pick"][0] * GW + self.dbg["pick"][1]
+            self.opt.dec = {"t": obs.t, "cell": [int(x) for x in self.dbg["pick"]], "x": torch.cat([T[n], here[None], scene[None]]).half().cpu().numpy(), "s": sc_[n].cpu().numpy(), "dead": bool(self.ctl.dead),
+                            "forced": bool(self.dbg["forced"]), "act": self.opt.act, "p": float(self.dbg["parts"][0]), "val": float(self.dbg["parts"][1]), "nm": float(self.dbg["nm"]), "rgb": obs.rgb.copy(),
+                            "know": None if know is None else [float(know[k][self.dbg["pick"]]) for k in ("ok", "wet", "hurt", "g0", "g1", "sd")]}
+            self.decs.append(self.opt.dec)
         elif obs.t % 5 == 0:
             self.survey(obs, body, hud_tok)
         fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 0, GW - 1))
