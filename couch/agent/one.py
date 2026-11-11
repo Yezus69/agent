@@ -453,6 +453,31 @@ SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8),
 FIELDS = ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "vp", "mem", "att", "won", "wp", "gid")
 
 
+def npz_memmap(path, key):
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo(key + ".npy")
+        assert info.compress_type == 0, f"{key} is compressed in {path}"
+        with open(path, "rb") as f:
+            f.seek(info.header_offset)
+            h = f.read(30)
+            off = info.header_offset + 30 + int.from_bytes(h[26:28], "little") + int.from_bytes(h[28:30], "little")
+            f.seek(off)
+            version = np.lib.format.read_magic(f)
+            shape, fortran, dtype = getattr(np.lib.format, f"read_array_header_{version[0]}_{version[1]}")(f)
+            data = f.tell()
+    return np.memmap(path, dtype=dtype, mode="r", offset=data, shape=shape, order="F" if fortran else "C")
+
+
+def mem_gb():
+    m = {x.split(":")[0]: int(x.split()[1]) for x in open("/proc/meminfo")}
+    s = os.statvfs("/dev/shm")
+    return m["MemAvailable"] / 2 ** 20, s.f_bavail * s.f_frsize / 2 ** 30
+
+
+def ring_gb(rows):
+    return rows * sum(float(np.prod(s)) * torch.zeros(0, dtype=d).element_size() for s, d in SPEC.values()) / 2 ** 30
+
+
 class Ring:
     def __init__(self, cap, n, arrays=None):
         self.n, self.c = n, cap // n
@@ -565,8 +590,10 @@ class Ring:
     def load(self, path):
         with np.load(path) as z:
             for k in SPEC:
-                if k in z.files and z[k].shape == getattr(self, k).shape:
-                    getattr(self, k)[:] = z[k]
+                if k in z.files:
+                    src, dst = npz_memmap(path, k), getattr(self, k)
+                    for i in range(0, len(src) if src.shape == dst.shape else 0, 4096):
+                        dst[i:i + 4096] = src[i:i + 4096]
             self.t = int(z["t"])
             if "kept" in z.files:
                 self.meta[2] = int(z["kept"])

@@ -2761,3 +2761,22 @@ def test_search_counts_the_forecast_of_counter_events_along_each_imagined_future
     net2.zero_grad()
     train_loss(net2, th, bt, P=8, w=only("imag"), S=8, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
     assert float(net2.out[-1].weight.grad[0].abs().sum()) > 0 and float(net2.dyn.outs[0].weight.grad.abs().sum()) > 0
+
+
+def test_a_run_that_would_leave_the_box_short_of_memory_does_not_start_and_a_replay_loads_without_a_second_copy(tmp_path):
+    from couch.agent.one import mem_gb, npz_memmap, ring_gb
+    one = drv()
+    ram, shm = mem_gb()
+    assert ram > 0 and shm > 0 and 30 < ring_gb(1_800_000) < 45
+    with pytest.raises(SystemExit, match="not started"):
+        one.play(one.play_args(["--run", str(tmp_path / "r"), "--ckpt", "fresh:S", "--mem-floor", "100000", "--envs", "2"]))
+    ring = credit_ring()
+    ring.reward(60, 0, 0.1, counter=True)
+    ring.save(tmp_path / "ring.npz")
+    assert np.array_equal(npz_memmap(tmp_path / "ring.npz", "x"), ring.x) and isinstance(npz_memmap(tmp_path / "ring.npz", "x"), np.memmap)
+    back = Ring(2 * 256, 2)
+    back.load(tmp_path / "ring.npz")
+    assert back.t == ring.t and np.array_equal(back.x, ring.x) and np.array_equal(back.cnt, ring.cnt) and np.array_equal(back.a, ring.a)
+    small_ring = Ring(2 * 128, 2)
+    small_ring.load(tmp_path / "ring.npz")
+    assert not small_ring.x.any()

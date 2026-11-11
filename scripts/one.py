@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, live, mem_tick, move_code, own_pay, publish, spread, train_loss, windows
+from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, live, mem_gb, mem_tick, move_code, npz_memmap, own_pay, publish, ring_gb, spread, train_loss, windows
 
 CORE = Path("/home/yezus/agent/runs/core")
 
@@ -24,21 +24,6 @@ CORE = Path("/home/yezus/agent/runs/core")
 def jsonl(path, row):
     with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
-
-
-def npz_memmap(path, key):
-    with zipfile.ZipFile(path) as zf:
-        info = zf.getinfo(key + ".npy")
-        assert info.compress_type == 0, f"{key} is compressed in {path}"
-        with open(path, "rb") as f:
-            f.seek(info.header_offset)
-            h = f.read(30)
-            off = info.header_offset + 30 + int.from_bytes(h[26:28], "little") + int.from_bytes(h[28:30], "little")
-            f.seek(off)
-            version = np.lib.format.read_magic(f)
-            shape, fortran, dtype = getattr(np.lib.format, f"read_array_header_{version[0]}_{version[1]}")(f)
-            data = f.tell()
-    return np.memmap(path, dtype=dtype, mode="r", offset=data, shape=shape, order="F" if fortran else "C")
 
 
 def weights_for(a):
@@ -1459,6 +1444,9 @@ def seed_pay(fpay, path):
 def play(a):
     from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
+    need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
+    if ram - need < a.mem_floor or shm - need < 4:
+        raise SystemExit(f"not started: this run's replay needs {need:.0f} GB of shared memory, the box has {ram:.0f} GB available and /dev/shm {shm:.0f} GB free; the floor is {a.mem_floor:.0f} GB left over")
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
@@ -2039,8 +2027,12 @@ def play(a):
                                                              "votes": {str(len(k)) + ":" + "|".join(k): int(m) for k, m in thinker.votes.items()}}
                     if places is not None:
                         rowl["places"] = dict(places.stats) | {"canon": len(places.canon), "pending": len(places.pending)}
+                rowl["ram_gb_available"] = round(mem_gb()[0], 1)
                 jsonl(run / "log.jsonl", rowl)
                 print(json.dumps(rowl), flush=True)
+                if rowl["ram_gb_available"] < a.mem_floor / 2:
+                    print(json.dumps({"stopping": "the box is short of memory", "ram_gb_available": rowl["ram_gb_available"]}), flush=True)
+                    (run / "STOP").touch()
                 t_log = now
                 acc = zero_acc()
                 secs = collections.Counter()
@@ -2133,6 +2125,7 @@ def play_args(argv):
     ap.add_argument("--keep", type=float, default=1.0, help="weight of holding the policy at its own play-time first guess on every decision: without a confirming outcome nothing else moves it")
     ap.add_argument("--fw", type=float, default=5.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast)")
     ap.add_argument("--ww", type=float, default=1.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it)")
+    ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--cf", type=float, default=0.0, help="weight of counterfactual contrast: from the same moment, the future imagined under the executed presses must match the real next frames better than futures imagined under other presses (0: off)")
