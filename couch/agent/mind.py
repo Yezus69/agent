@@ -19,7 +19,7 @@ CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
 RING_UP = {0: pad_of(0)[0], 8: pad_of(8)[0]}
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 ROUTE = os.environ.get("TOUCH_ROUTE", "none")
-MOVES, TRY = os.environ.get("TOUCH_MOVES", "0") == "1", os.environ.get("TOUCH_TRY", "0") == "1"
+MOVES, TRY, BACK = os.environ.get("TOUCH_MOVES", "0") == "1", os.environ.get("TOUCH_TRY", "0") == "1", os.environ.get("TOUCH_BACK", "0") == "1"
 NA = 4  # ways to act on a thing that stops me or hangs above me: lean on it, or lean on it and press one of my first three buttons
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
@@ -92,6 +92,7 @@ class Memory:
         self.LQ, self.LV = z(0, D), z(0)
         self.RS, self.RQ, self.RP, self.RV = z(0, D), z(0, D), z(0, 2), z(0)
         self.Ae, self.be, self.te, self.Pe = z(NA, D, D), z(NA, D), z(NA, D), torch.eye(64, device=self.dev).repeat(NA, 1, 1)
+        self.XS, self.XQ, self.XP, self.XV = z(0, D), z(0, D), z(0, 2), z(0)
 
     def look(self, tok):
         self.Af *= 0.995
@@ -194,6 +195,24 @@ class Memory:
         near = np.exp(-((px[..., None] - P[:, 0]) ** 2 + (py[..., None] - P[:, 1]) ** 2) / (2 * 40.0 ** 2))
         return (near * like * wv).max(-1)
 
+    def led_back(self, sc, q, p, v):
+        # from a view like sc, the thing that looked like q at p took me to a place where I had already spent my time
+        row = lambda a, b: torch.cat([a, b[None]])
+        self.XS, self.XQ = row(self.XS, sc), row(self.XQ, q)
+        self.XP, self.XV = row(self.XP, torch.tensor([float(p[0]), float(p[1])], device=self.dev)), row(self.XV, torch.tensor(float(v), device=self.dev))
+
+    def back(self, sc, tok, px, py):
+        if not len(self.XS):
+            return np.zeros(px.shape)
+        w = ((self.XS @ sc - 0.75) / 0.25).clamp(min=0.0)
+        keep = torch.nonzero(w > 0)[:, 0]
+        if not len(keep):
+            return np.zeros(px.shape)
+        like = (tok @ self.XQ[keep].T).clamp(min=0.0).cpu().numpy().reshape(*px.shape, -1)
+        P, wv = self.XP[keep].cpu().numpy(), (w[keep] * self.XV[keep]).cpu().numpy()
+        near = np.exp(-((px[..., None] - P[:, 0]) ** 2 + (py[..., None] - P[:, 1]) ** 2) / (2 * 40.0 ** 2))
+        return np.clip((near * like * wv).sum(-1), -3.0, 0.0)
+
     def reach(self, tok, m=0):
         return (0.7 + tok @ self.tr[m]).clamp(0.05, 1.0)
 
@@ -222,7 +241,7 @@ class Memory:
         return True
 
     def state(self):
-        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "RS", "RQ", "RP", "RV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns", "Ae", "be")}
+        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "RS", "RQ", "RP", "RV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns", "Ae", "be", "XS", "XQ", "XP", "XV")}
 
     def load(self, s):
         for k, v in s.items():
@@ -434,6 +453,7 @@ class Mind:
         self.errs = []
         self.moves, self.move, self.mq = {}, None, None
         self.trial, self.todo, self.last_o, self.waits = None, [], None, None
+        self.regions, self.region, self.t_region, self.came = [], None, 0, 0
         self.tried, self.fell = collections.deque(maxlen=12), False
 
     def pad(self, k):
@@ -450,6 +470,15 @@ class Mind:
             self.post.append(sc)
             if len(self.post) >= 8:
                 if obs.t - 8 - self.dark0 >= 3:
+                    # the places a fade takes me to, and how long I have spent in each
+                    d = F.normalize(torch.stack(self.post[3:]).mean(0), dim=0)
+                    if self.region is not None:
+                        self.regions[self.region][1] += obs.t - self.t_region
+                    sims = [float(r[0] @ d) for r in self.regions]
+                    self.region = int(np.argmax(sims)) if sims and max(sims) > 0.8 else len(self.regions)
+                    if self.region == len(self.regions):
+                        self.regions.append([d, 0])
+                    self.t_region, self.came = obs.t, self.regions[self.region][1]
                     new = self.mem.scene(F.normalize(torch.stack(self.post[3:]).mean(0), dim=0))
                     ev.append(("new" if new else "moved", 1, WORTH["new" if new else "moved"]))
                 self.dark0 = self.post = None
@@ -595,7 +624,7 @@ class Mind:
         named = self.words(obs.rgb, hud_tok, dilate(body.mask, 1)) * cu if self.words is not None and commit else np.zeros_like(unc)
         sc = F.normalize(obs.tok[torch.from_numpy(~hud_tok).to(self.dev)].mean(0), dim=0)
         been = self.mem.been(sc, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
-        val = val + self.mem.route(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
+        val = val + self.mem.route(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2) + self.mem.back(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
         vopt = val + (unc ** 2 + 0.3 * fresh + 1.0 * rec * np.minimum(unc, 1.0) + 4.0 * named + 0.15) / (1.0 + been)
         mob = self.mobmap
         by = body.feet[1] + (obs.dtok - body.disp) / k
@@ -811,6 +840,10 @@ class Mind:
                 self.mem.did(tr.q, tr.a, 1.0)
                 self.log.append({"t": obs.t, "try": tr.a, "y": 1.0, "scene": True})
             self.trial, self.todo, self.waits = None, [], None
+            if BACK and self.opt is not None and self.came > 0 and any(k == "moved" for k, _, _ in ev):
+                # what I touched took me back to a place I know: the longer I have been there, the less it is worth doing again
+                self.mem.led_back(self.opt.sc0, self.opt.q0, self.opt.p0, -min(3.0, self.came / 600.0))
+                self.log.append({"t": obs.t, "led_back": round(min(3.0, self.came / 600.0), 2)})
             self.goal = None
             if self.opt is not None:
                 self.finish(obs, "scene")

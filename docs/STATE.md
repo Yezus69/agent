@@ -222,8 +222,17 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
    of at least one. One body was in the Bob-omb room for 2 minutes and tried buttons three times, never A at the
    painting: nearly all its options there ended "arrived" (a target less than 2.2 body heights up counts as
    arrived), and trials ran only on "bump" and "under"; also an A trial whose judging needed a control test was
-   overwritten by the next trial. Both fixed; b93 (24 bodies, 40 minutes) runs with trials also where the agent
-   arrives at a thing that stands up from the ground. A body that dies in a course is put back in front of its painting, so long runs are
+   overwritten by the next trial. Both fixed, and trials widened to every thing that stands up where the agent
+   arrives. b93 (24 bodies, 40 minutes): door 3 (3.9, 4.4, 11.9 min), nobody in the Bob-omb room, no course;
+   1,846 trials (77 a body), 158 answered, 357 followed by water or harm; 58 % of play in water, 2 deaths. So trials
+   at everything cost the walk more than they could give (without them, b91: 6 doors in 25 minutes). On the 210
+   options of b91's body in the Bob-omb room the wide trigger would have fired 101 times and the narrow one 3, so
+   the trigger has to be wide in that room and silent on the lawn. Not solved; the honest candidates: try buttons
+   only on a thing the agent set out for and that did nothing when touched, or only after walking has stopped
+   paying in the place it is in.
+   Also written and not run (`TOUCH_BACK=1`): a thing whose touch led through a fade to a place where the agent had
+   already spent its time loses value in the view it was touched from. After their first entry the bodies of b91
+   and b92 passed doors 6 to 43 times and spent about a third of the rest back outside or in the courtyard. A body that dies in a course is put back in front of its painting, so long runs are
    how course play can be studied at all under H4; 8-minute runs only ever measure the walk.
 0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
    a gap), and offer the moves, not just the three buttons, to the trials on things.
