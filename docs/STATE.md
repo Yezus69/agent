@@ -39,16 +39,19 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56; 48 seeds): 9 doors**, at 2.2, 2.3,
-  2.5, 2.6, 3.4, 4.2, 5.4, 6.5 and 7.7 minutes, none with a death. The bridge is reached by about three in four, the
-  porch by about one in three. The 40 seeds before the last three changes (b42-b46) gave 1 door.
+- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56, b64, b65; 64 seeds): 13 doors**,
+  at 1.8 to 7.7 minutes (median 2.5), none with a death. The 40 seeds before the last three changes gave 1 door.
+- **The door is decided by the water.** Runs that never fall in before the door: 20 of 64, and 12 of them reach it.
+  Runs that fall in: 44 of 64, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet runs with 1 door.
+  So a dry run gets there about half the time (26 of 51) and a wet run almost never (2 of 77). 17 of the 44 first
+  falls come before the agent has even reached the bridge. `scripts/funnel.py` and the tally in the commit history.
 - What moved it from 1 in 40 to 9 in 48: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
-- **Second trip with the memory of one first trip: no cheaper on average.** 11 doors in 48 (b48, b50, b58, b59, b60,
-  b63; three different memories), at 0.7 to 7.8 minutes: the same rate as first trips (9 in 48). The best one is a
-  straight walk from the start to the door in 42 s (b48/s26); time in water ranges from 8 % to 45 % of play with no
-  steady gain. I predicted 4 of 8 on the first of these batches and 5 of 8 with route memory; both wrong.
+- **Second trip with the memory of one first trip: 15 doors in 64 against 13 in 64** (b48, b50, b58, b59, b60, b63,
+  b66, b67; five different memories), at 0.7 to 7.8 minutes. What memory does buy is fewer wet runs (33 of 64
+  against 44 of 64); the best second trip is a straight walk from the start to the door in 42 s (b48/s26). I
+  predicted 4 of 8, 5 of 8 and 4 of 8 on three of these batches and was wrong each time on the rate.
 - **Route memory: three versions, none works.** (1) After a first-time scene change the targets of the last eight
   options became landmarks worth 5 x 0.8^k: second trips 0 doors in 16 (b53, b54; I predicted 5 of 8). Several
   landmarks were plain grass, so the whole lawn carried value and the agent walked from one green slope to the next.
