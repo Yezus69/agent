@@ -664,8 +664,9 @@ class Mind:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
                 self.mem.add(far, 0.0, -torch.ones(len(far), device=self.dev))
         self.stuck = self.stuck + 1 if status in ("blocked", "bump", "fixed") else 0
-        if TRY and not o.dead0 and not self.ctl.dead and status in ("bump", "under"):
-            # try on it what I have not tried on things of its look, and do again what the world answered (not yet done to death)
+        if TRY and not o.dead0 and not self.ctl.dead and (status in ("bump", "under") or (status == "arrived" and o.rise0 >= 0.3)):
+            # a thing that stops me, hangs above me or stands up from the ground where I arrived: try on it what I have not tried on
+            # things of its look, and do again what the world answered (not yet done to death)
             mean, var = (x[0].cpu().numpy() for x in self.mem.does(o.q[None]))
             acts = [a for a in range(NA) if (a > 0 or status == "bump") and (var[a] > 0.55 or (mean[a] > 0.3 and var[a] > 0.15))]
             self.todo, self.last_o = sorted(acts, key=lambda a: -(mean[a] + var[a] ** 0.5)), o
@@ -871,7 +872,7 @@ class Mind:
             k = self.retreat.pop(0)
             self.khist.append(k)
             return self.pad(k)
-        if self.trial is None and self.todo and body.seen and not self.ctl.dead and not self.nope:
+        if self.trial is None and self.todo and body.seen and not self.ctl.dead and not self.nope and self.ask is None and self.waits is None:
             self.trial, self.waits = Try(obs, body, self.last_o, self.todo.pop(0), self.buttons), None
         if self.trial is not None:
             p = self.trial.step(obs, body, self.ctl)

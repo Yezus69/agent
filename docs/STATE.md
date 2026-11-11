@@ -106,6 +106,11 @@ looks, never repeats what led nowhere, and learns his hands from every second of
   landing, from a run: 3.31 heights and 20 lengths), the high jump on a held A (1.97), the long jump (Z then A from a
   run) and the ground pound. The agent's own numbers follow the game's: correlation 0.86 for rise and 0.91 for
   ground covered over the 68 trials, though its rise saturates for the highest moves (the camera follows).
+  Eight more bodies (m2): 3.0 to 3.2 minutes each, 544 trials, none lost, one body ended in water. In 8 of 8 the
+  backward somersault (3.2 heights; own "longest time off the ground" 10 ticks against 7 for a jump, every time),
+  the long jump (14.0 lengths against 10.5 for running the same time), the high jump (2.0), the ground pound and
+  the jump kick; the triple jump, which needs a press timed on each landing, in 4 of 8 (3.2 to 4.3 heights). Own
+  measure against the game's per body: rise 0.82-0.91, ground covered 0.79-0.93.
   Nothing uses the moves yet. `scripts/moves.py <run>` prints the table against telemetry.
 
 ## What was tried on 11-11 and failed (all batches are first trips from power-on, 8 minutes, judged like the above)
@@ -203,7 +208,12 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
    things that stop it or hang above it: lean, or lean and press A, B or Z; the world "answers" if the scene
    changes, a counter moves, the thing is gone while the rest of the picture stays, or the controls are taken;
    one ridge head per action on the thing's look; harm or water within 12 s counts against the action. b92 (24
-   bodies, 25 minutes) tests it. A body that dies in a course is put back in front of its painting, so long runs are
+   bodies, 25 minutes; 4 lost to GPU memory because a second batch ran beside it): no course, against my prediction
+   of at least one. One body was in the Bob-omb room for 2 minutes and tried buttons three times, never A at the
+   painting: nearly all its options there ended "arrived" (a target less than 2.2 body heights up counts as
+   arrived), and trials ran only on "bump" and "under"; also an A trial whose judging needed a control test was
+   overwritten by the next trial. Both fixed; b93 (24 bodies, 40 minutes) runs with trials also where the agent
+   arrives at a thing that stands up from the ground. A body that dies in a course is put back in front of its painting, so long runs are
    how course play can be studied at all under H4; 8-minute runs only ever measure the walk.
 0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
    a gap), and offer the moves, not just the three buttons, to the trials on things.
