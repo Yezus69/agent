@@ -23,7 +23,7 @@
 
 ## The one architecture, as it is in the tree
 
-`scripts/one.py` (2,754 lines, 164 switches) has been run in two ways. Which of the two is the learner to keep is not decided.
+`scripts/one.py` (2,754 lines, 164 switches) has been run in two ways; the surgery read of both is below.
 The switches the record settled were stripped on 11-11 in six commits (bd6424ad to bfb92239; 1,701 lines, 53 switches): the
 press cost and the Far critic, the oracle arms, the rarity pays and place senses, the precursor sense, the star reflex and
 star sense, genomes and temperaments. `--star-pay` stays. A saved network that still holds `fast_star`, `fast_w3` or
@@ -55,10 +55,33 @@ process and the teacher path are covered by the tests only, and `train_loss`, `l
 - Judge a change on 24 bodies or more against a control run in the same session, from frozen weights, and look at a
   contact sheet (`scripts/film.py`) before believing a number.
 
+## The surgery read of the two ways (11-11, R560; no new play was needed)
+
+- **Gradient way: its own pay does not reach the choices before it.** 43 surgery reads were already on disk
+  (`runs/lab/O1*/*/surgery*.json`, `O2*`; 11-04 to 11-06). Change in log-probability of the pads pressed 3, 10 and 30 ticks
+  before a pay, from the run's start network to its end, less the same on random rows: +0.022, +0.025, +0.012 (spread
+  between reads 0.15 to 0.17; above random in 20, 17 and 15 of 43). The 3 s before a step the teacher verified: +1.45,
+  above random in 26 of 27 reads. So the policy moved where the teacher verified and nowhere else; the real-outcome term
+  was a tenth of the pull on it (copying the planner and imagination were the rest). Its frozen copies never beat their
+  start network (R407, R426), fewer teacher calls made them worse (R424), and on a fresh replay it collapsed by copying
+  its planner (R450). The trunk does learn: value against own returns 0.6 to 0.95, executed against shuffled pads 0.85 to 0.89 at 2 s.
+- **Closed-form way: its own pay does change the frozen player.** Frozen copies against the start network on new seeds,
+  with shuffled controls: coins +26 % (shuffled -6 %, R473), +39 % (shuffled -3 %, R474), +18.5 % in real time (R476).
+  Told the true outcome it learned the pound within the hour (15 against 2; R468, oracle, quarantined). It follows any pay
+  within an hour, the farmable ones too. From own HUD pays it learned coins and no pound or star, and it flattened after
+  about 380 body-hours. The surgery tool cannot read it as it is: these runs kept no replay and its credit read skips counter pays.
+- **The tool after the strip:** on `runs/lab/O13-train/20261105-122530/learn` the commit before the strip and the tree
+  now give identical credit, policy pull, weight change, dead units and steps reads; the reads that sample imagination
+  differ by sampling (reports in `runs/lab/strip-check/`).
+
 ## Next, in this order
 
-1. **Decide which of the two ways of learning stays**, from a surgery read of each on its own replay, not from a new run.
-2. Only then the open problem above, on that one learner.
+1. **The owner's call, recommended:** the closed-form held-decision learner is the way the policy learns, on the trunk the
+   gradient training made; gradient training stays for the trunk (world model, values, senses). Not shown by anything yet:
+   that way has never taken a star and has never been run with the teacher.
+2. Then the open problem above, on that one learner. The record points at where it is stuck: its learner works when the
+   outcome is sensed (R468), so the missing piece is sensing the outcomes that matter, where a teacher may tell them
+   during training and its calls must fall as the agent's own sense takes over.
 
 ## What the record says (details and numbers in docs/FAILED.md; grep it before proposing anything)
 
