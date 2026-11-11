@@ -621,7 +621,8 @@ class Mind:
         hurt = np.zeros_like(unc)
         unc, fresh = median_filter(unc, 3), median_filter(fresh, 3)
         rec = recess(obs.dtok)
-        named = self.words(obs.rgb, hud_tok, dilate(body.mask, 1)) * cu if self.words is not None and commit else np.zeros_like(unc)
+        said = self.words(obs.rgb, hud_tok, dilate(body.mask, 1)) if self.words is not None and commit else np.zeros_like(unc)
+        named = said * cu
         sc = F.normalize(obs.tok[torch.from_numpy(~hud_tok).to(self.dev)].mean(0), dim=0)
         been = self.mem.been(sc, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
         val = val + self.mem.route(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2) + self.mem.back(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
@@ -661,7 +662,7 @@ class Mind:
         i, j = np.unravel_index(int(sm.argmax()), sm.shape) if force is None else force
         if not commit:
             return float(sm[i, j])
-        self.dbg = {"forced": force is not None, "want": vopt - val, "named": named, "said": list(self.words.last[:4]) if self.words is not None else [], "score": sm, "mob": mob, "unc": unc, "p": p, "pick": (i, j), "rise": float(rise[i, j]), "fresh": fresh, "rec": rec, "been": been, "parts": [float(p[i, j]), float(val[i, j]), float(unc[i, j]), float(been[i, j]), float(harm[i, j] - bad[i, j])]}
+        self.dbg = {"forced": force is not None, "nm": float(said[i, j]), "want": vopt - val, "named": named, "said": list(self.words.last[:4]) if self.words is not None else [], "score": sm, "mob": mob, "unc": unc, "p": p, "pick": (i, j), "rise": float(rise[i, j]), "fresh": fresh, "rec": rec, "been": been, "parts": [float(p[i, j]), float(val[i, j]), float(unc[i, j]), float(been[i, j]), float(harm[i, j] - bad[i, j])]}
         self.info["score"] = float(sm[i, j])
         way = [((body.feet[1] + s * r[i, j, 1]) // CELL, (body.feet[0] + s * r[i, j, 0]) // CELL) for s in np.linspace(0.15, 0.9, 8)]
         seg = torch.stack([obs.tok[int(np.clip(a, 0, GH - 1)), int(np.clip(b, 0, GW - 1))] for a, b in way if not body.mask[int(np.clip(a, 0, GH - 1)), int(np.clip(b, 0, GW - 1))]] or [obs.tok[i, j]])
@@ -693,9 +694,9 @@ class Mind:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
                 self.mem.add(far, 0.0, -torch.ones(len(far), device=self.dev))
         self.stuck = self.stuck + 1 if status in ("blocked", "bump", "fixed") else 0
-        if TRY and not o.dead0 and not self.ctl.dead and (status in ("bump", "under") or (status == "arrived" and o.rise0 >= 0.3)):
-            # a thing that stops me, hangs above me or stands up from the ground where I arrived: try on it what I have not tried on
-            # things of its look, and do again what the world answered (not yet done to death)
+        if TRY and not o.dead0 and not self.ctl.dead and status in ("bump", "under", "arrived") and o.nm >= 0.2:
+            # a thing the brief speaks of, reached, and walking into it was all I did: try on it what I have not tried on things of
+            # its look, and do again what the world answered (not yet done to death)
             mean, var = (x[0].cpu().numpy() for x in self.mem.does(o.q[None]))
             acts = [a for a in range(NA) if (a > 0 or status == "bump") and (var[a] > 0.55 or (mean[a] > 0.3 and var[a] > 0.15))]
             self.todo, self.last_o = sorted(acts, key=lambda a: -(mean[a] + var[a] ** 0.5)), o
@@ -1000,6 +1001,7 @@ class Mind:
             self.opt.mine = self.opt.again
             if not self.opt.dead0 and self.goal is None:
                 self.goal, self.opt.mine = {"q": self.opt.q0.clone(), "t": obs.t, "tries": 0, "miss": None}, True
+            self.opt.nm = self.dbg["nm"]
             self.opt.p0, self.opt.r0, self.opt.rise0, self.opt.seg, self.opt.mobs, self.opt.score, self.opt.parts = c[0].copy(), c[1].copy(), c[2], c[3], [], self.info["score"], self.dbg["parts"]
             self.recent.append((obs.cls, self.opt.q0))
             fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 1, GW - 2))

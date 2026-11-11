@@ -1,4 +1,4 @@
-# State (2026-11-11): the committed agent reaches the castle door within 8 minutes on about one first trip in three (22 of 68), stood in front of the Bob-omb painting for minutes without the jump that enters it, and can now find and measure its own move set in 3 minutes. No course entered, no star. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-11): the committed agent reaches the castle door within 8 minutes on about one first trip in three (22 of 68), stood in front of the Bob-omb painting for minutes without the jump that enters it, and can now find and measure its own move set in 3 minutes. No course entered, no star; three long batches with button trials on things did not get a body to try them at the painting. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -230,10 +230,13 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
    the trigger has to be wide in that room and silent on the lawn. Not solved; the honest candidates: try buttons
    only on a thing the agent set out for and that did nothing when touched, or only after walking has stopped
    paying in the place it is in.
-   Also written and not run (`TOUCH_BACK=1`): a thing whose touch led through a fade to a place where the agent had
-   already spent its time loses value in the view it was touched from. After their first entry the bodies of b91
-   and b92 passed doors 6 to 43 times and spent about a third of the rest back outside or in the courtyard. A body that dies in a course is put back in front of its painting, so long runs are
-   how course play can be studied at all under H4; 8-minute runs only ever measure the walk.
+   b94 (24 bodies, 40 minutes; trials only on things the brief names, 37 a body; plus `TOUCH_BACK=1`: a thing whose
+   touch led through a fade to a place where the agent had already spent time loses value in the view it was
+   touched from): 8 enter the castle (2.5 to 33.6 min, one within 8), no course, nobody in the Bob-omb room. The
+   lead-back memory did the opposite of what it was for: after first entry the bodies spent 19,347 ticks inside
+   and 87,997 back outside (before, about a third outside); once a body has gone out and come back in, the front
+   door seen from outside carries the penalty and it stays out. So the trials have still not been tested at the
+   painting, and three predictions of a course entry in a row were wrong (b92, b93, b94).
 0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
    a gap), and offer the moves, not just the three buttons, to the trials on things.
 1. One change at a time on top of the committed agent, 24 bodies each (`batch.py` now spreads bodies over three
