@@ -21,7 +21,7 @@ RING_UP = {0: pad_of(0)[0], 8: pad_of(8)[0]}
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 ROUTE = os.environ.get("TOUCH_ROUTE", "none")
 MOVES, TRY, BACK = os.environ.get("TOUCH_MOVES", "0") == "1", os.environ.get("TOUCH_TRY", "0") == "1", os.environ.get("TOUCH_BACK", "0") == "1"
-LEARNED = os.environ.get("TOUCH_CHOOSE", "vp")
+LEARNED, PRESS = os.environ.get("TOUCH_CHOOSE", "vp"), os.environ.get("TOUCH_PRESS", "0") == "1"
 NA = 4  # ways to act on a thing that stops me or hangs above me: lean on it, or lean on it and press one of my first three buttons
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
@@ -426,7 +426,7 @@ class Turn:
 class Mind:
     def __init__(self, device, buttons, reader, seed=0, brief=None, chooser=None):
         self.dev = torch.device(device)
-        self.chooser, self.desc, self.decs = Chooser(chooser, device) if chooser else None, None, []
+        self.chooser, self.desc, self.decs, self.life, self.arrivals = Chooser(chooser, device) if chooser else None, None, [], [0, 1], collections.Counter()
         self.words = Words(brief, device) if brief else None
         self.buttons = list(buttons)
         self.see, self.me, self.ctl, self.mem = Sight(device), Self(device, self.buttons[:3]), Controls(device), Memory(device)
@@ -480,6 +480,8 @@ class Mind:
                     sims = [float(r[0] @ d) for r in self.regions]
                     self.region = int(np.argmax(sims)) if sims and max(sims) > 0.8 else len(self.regions)
                     self.log.append({"t": obs.t, "place": int(self.region), "fresh": self.region == len(self.regions), "died": obs.t - self.died <= 100})
+                    self.arrivals[self.region] += 1
+                    self.life[1] = self.arrivals[self.region]
                     if self.region == len(self.regions):
                         self.regions.append([d, 0])
                     self.t_region, self.came = obs.t, self.regions[self.region][1]
@@ -493,6 +495,7 @@ class Mind:
                 self.regions.append([F.normalize(torch.stack(list(self.sc_hist)).mean(0), dim=0), 0])
                 self.region, self.t_region = 0, obs.t
                 self.log.append({"t": obs.t, "place": 0, "fresh": False, "died": False})
+                self.arrivals[0] = 1
             if obs.t % 50 == 0 and len(self.sc_hist) == 8:
                 self.mem.scene(F.normalize(torch.stack(list(self.sc_hist)).mean(0), dim=0))
         if any(k == "life" and n < 0 for k, n, _ in ev):
@@ -500,6 +503,7 @@ class Mind:
             self.events = [e for e in self.events if e[1] not in ("new", "moved") or obs.t - e[0] > 100]
         ev = [e for e in ev if e[0] not in ("new", "moved") or obs.t - self.died > 100]
         for k, n, v in ev:
+            self.life[0] += k == "new"
             self.events.append((obs.t, k, v))
             self.log.append({"t": obs.t, "event": k, "n": int(n), "worth": v})
         return ev
@@ -647,19 +651,21 @@ class Mind:
             return None
         rise = (by - py) / body.h
         vopt = vopt - 4.0 * named * (rise < 0.3) / (1.0 + been)
-        desc = describe(obs.raw, body, hud_tok, r, rise, far, obs.dtok, self.ctl.dead, self.mob, been)
+        desc = describe(obs.raw, body, hud_tok, r, rise, far, obs.dtok, self.ctl.dead, self.mob, been, self.life)
         know, act, rare = self.chooser(*desc) if self.chooser is not None else None, np.zeros((GH, GW), int), None
         if know is not None:
             # a button at the thing only where the record says it pays more than walking into it does, beyond what the networks disagree about
             low = know["ok"][1:] * (know["g1"][1:] - know["sd"][1:])
             act = np.where(low.max(0) > know["ok"][0] * (know["g1"][0] + know["sd"][0]), 1 + low.argmax(0), 0) * (not self.ctl.dead)
-            # or, now and then, where that button has not been tried on things of this look and is not forecast to cost me my controls
-            rare = 0.5 * know["new"] * (know["ok"] >= know["ok"][:1] - 0.15) * (not self.ctl.dead)
+            # or, now and then, where that button has not been tried on things of this look, and only where walking is not forecast
+            # to cost me my controls anyway (a jump beside water ends in it)
+            rare = 0.5 * know["new"] * (know["ok"] >= know["ok"][:1] - 0.15) * np.clip(1.0 - know["wet"][:1] / 0.1, 0.0, 1.0) * (not self.ctl.dead) * PRESS
+            act = act * PRESS
             know = {k: np.take_along_axis(v, act[None], 0)[0] for k, v in know.items()}
         if know is not None and "v" in LEARNED:
             # the pay that followed choices like this one, and how far the networks disagree about it
             lv = know["g1"] + know["sd"]
-            val, vopt = val + lv, vopt + lv
+            val, vopt = lv, vopt - val + lv
         slow, drop, harm, gate = np.zeros((GH, GW)), np.zeros((GH, GW), bool), np.zeros((GH, GW)), np.ones((GH, GW))
         for s in np.linspace(0.1, 0.9, 8):
             yy = np.clip(((body.feet[1] + s * r[..., 1]) // CELL).astype(int), 0, GH - 1)

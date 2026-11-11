@@ -6,15 +6,16 @@ import torch.nn.functional as F
 from couch.agent.see import CELL, GH, GW, D
 
 WAY = np.linspace(0.15, 0.9, 8)
-NS, NA = 13, 4  # NA: walk into the thing, or walk into it and press one of my first three buttons there
+NS, NA = 15, 4  # NA: walk into the thing, or walk into it and press one of my first three buttons there
 HEADS = ("ok", "wet", "hurt", "g0", "g1")
 GAMMA = (0.99, 0.998)
 
 
-def describe(raw, body, hud_tok, r, rise, far, dtok, dead, mob, been):
+def describe(raw, body, hud_tok, r, rise, far, dtok, dead, mob, been, life):
     # every place in the picture as a thing to go and touch: how it looks, how the way to it looks (near half, far half),
-    # how the ground under my feet looks, how the whole scene looks, where it lies from me, and how often since power-on I have
-    # already chosen it from a view like this (what pays the first time does not pay again)
+    # how the ground under my feet looks, how the whole scene looks, where it lies from me, and what I have done since power-on
+    # (how often I chose it from a view like this, how many new scenes I have found, how often I have come to the place I am in):
+    # what pays the first time does not pay again
     dev = raw.device
     flat = raw.view(-1, D)
     fx, fy = body.feet
@@ -33,7 +34,7 @@ def describe(raw, body, hud_tok, r, rise, far, dtok, dead, mob, been):
     px, py = np.meshgrid(np.arange(GW) * CELL + CELL / 2, np.arange(GH) * CELL + CELL / 2)
     one = np.ones((GH, GW))
     s = np.stack([r[..., 0] / 160.0, r[..., 1] / 120.0, np.minimum(far, 400.0) / 100.0, np.clip(rise, -5.0, 5.0), np.clip(np.log(np.maximum(dtok, 1e-4) / max(body.disp, 1e-4)), -3.0, 3.0),
-                  px / 320.0, py / 240.0, one * fx / 320.0, one * fy / 240.0, one * body.h / 40.0, one * float(dead), one * float(mob), np.minimum(been, 5.0)], -1)
+                  px / 320.0, py / 240.0, one * fx / 320.0, one * fy / 240.0, one * body.h / 40.0, one * float(dead), one * float(mob), np.minimum(been, 5.0), one * min(life[0], 5), one * min(life[1], 5)], -1)
     return T, here, scene, torch.from_numpy(s.reshape(-1, NS)).to(dev).float()
 
 

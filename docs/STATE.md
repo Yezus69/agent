@@ -1,4 +1,4 @@
-# State (2026-11-11): the committed agent reaches the castle door within 8 minutes on about one first trip in three (22 of 68), stood in front of the Bob-omb painting for minutes without the jump that enters it, and can now find and measure its own move set in 3 minutes. No course entered, no star; three long batches with button trials on things did not get a body to try them at the painting. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-11, night): a network trained only on the bodies' own choices now picks what to go for, and later bodies do better for it: the castle door within 8 minutes in 11, 11 and 12 of 24 against 5 of 24 for the hand-set formula in the same session. Past the door nothing changed: no Bob-omb room, no course, no star. The owner asked whether this code can get all stars; the answer given was no (see 'Why a star is not near'). Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -50,6 +50,53 @@ height and distance pick the move whose measured rise and reach cover it; a cont
 on a pole, in a cannon) starts the button discovery again; harm is learned per action, so that a button pressed
 when an enemy looks a certain way is known to avoid a hit. That is the route to grab-and-throw, pounds, gaps and
 dodges without anyone pointing, and it is the same for a game with other buttons.
+
+## The learned chooser (11-11 night; couch/agent/choose.py, scripts/choose_fit.py, scripts/deep.py)
+
+- **What it is.** Every "go touch that" choice of every body is kept with what followed, sensed by the agent itself: did it get
+  there with its controls still its own, was it hurt, and how much pay followed (a scene its own scene memory calls new since
+  power-on 10, a coin 1, a star 100, discounted at 0.998 a tick). One small network (five copies on resampled bodies) is fit on
+  all of it and replaces the hand-set chance of arriving and the hand-set value in `Mind.choose`. Its inputs: how the target,
+  the way to it, the ground under the feet and the scene look (frozen DINOv3 patches), where the target lies, and what the body
+  has done since power-on (how often it chose this from here, new scenes found, times it has come to the place it is in).
+  `play.py --chooser <file>` uses it and reloads it every minute of play; `choose_fit.py <batches> --out <file> [--watch 45]` fits it.
+- **Measured, 24 fresh bodies each, power-on to the door, 8 minutes** (b97 is the hand-set formula, same session):
+
+  | batch | network trained on | door | dry runs | share of play in water |
+  |---|---|---|---|---|
+  | b97 | none | 5 | 6 | 0.31 |
+  | b98 | 24 bodies, chance of arriving only | 6 | 10 | 0.19 |
+  | b99 | 48 bodies, with learned pay | 11 | 18 | 0.09 |
+  | b100 | 72 bodies | 11 | 15 | 0.12 |
+  | b105 | 192 bodies (b97-b104) | 12 | 16 | 0.11 |
+
+  Doors come at 1.5 to 3 minutes for the first seven. Forecasts made before a choice held on bodies the network never saw
+  (forecast 0.85+: got there 0.90; 0.5-0.7: 0.54; under 0.3: 0.30). The hand-set value has no information on what leads to pay
+  (AUC 0.50 on held-out bodies; learned 0.75-0.78). It rises from 5 to about 12 of 24 and stops there: the misses are bodies
+  wandering the west lawn out of sight of the castle (about half) and bodies that fall off the bridge (the other half; the
+  network chooses targets, the walk to them is still the hand-written one).
+- **What went wrong on the way, each seen in one batch and fixed:** (1) a button pressed at the thing on arrival, chosen by the
+  networks' disagreement, was pressed on a third of all choices and followed by loss of controls 45 % of the time (b101): now off
+  by default (`TOUCH_PRESS=1`), and when on only where no body has tried that button on that look and walking is not forecast to
+  lose the controls; not run in that form. (2) Bodies inside walked in and out of the front door dozens of times, driven by the old
+  hand-set value, and their unpaid crossings taught the pooled network that the door pays nothing, so nobody else got in after
+  minute 6 (b102, b103): the learned pay now replaces the hand-set value and the network is told what the body has done since
+  power-on (same choices just before a first door: forecast 0.81; told the body has been in already: 0.19). (3) Halving the pay
+  for a new scene against the hand-set exploration terms halved the pull to the door (b104: first entries at 5-9 minutes, 9 of
+  24 inside in 25 minutes, 42 % of play in water with button trials on); restored. Between b100 and b104 I changed five things
+  without a door batch in between; the fall was found only at the end.
+- **Not shown:** anything past the door. No 25-minute batch has run with all three fixes. `scripts/deep.py <batch>` reads
+  inside / Bob-omb room / course / star.
+
+## Why a star is not near (told to the owner on 11-11)
+
+- Per body the chain is: door (about 1 in 2 within 8 minutes), the Bob-omb room (4 of 33 bodies that got inside, b91-b96),
+  the jump into the painting (never done by this agent), then the task in the course (the old network lineage took the
+  easiest star about once per learner-hour after about 700 body-hours and with an LLM teacher). No link past the door is learned.
+- This agent's only acts are walking to a point and one button on arrival, over hand-written walking; a star needs timed
+  actions of several steps. Its pay inside a course is coins and the star itself; nothing tells it what a course asks for.
+- Every measurement past the door costs 24 bodies for 25-40 minutes, mostly spent walking there (H4: no return to a reached
+  state, even for a diagnostic). That is why work keeps landing on the walk: it is the only stage with enough events to read.
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
