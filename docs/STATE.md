@@ -74,14 +74,24 @@ process and the teacher path are covered by the tests only, and `train_loss`, `l
   now give identical credit, policy pull, weight change, dead units and steps reads; the reads that sample imagination
   differ by sampling (reports in `runs/lab/strip-check/`).
 
-## Next, in this order
+## Next: complete the recipe (the owner's direction of 11-11, D071)
 
-1. **The owner's call, recommended:** the closed-form held-decision learner is the way the policy learns, on the trunk the
-   gradient training made; gradient training stays for the trunk (world model, values, senses). Not shown by anything yet:
-   that way has never taken a star and has never been run with the teacher.
-2. Then the open problem above, on that one learner. The record points at where it is stuck: its learner works when the
-   outcome is sensed (R468), so the missing piece is sensing the outcomes that matter, where a teacher may tell them
-   during training and its calls must fall as the agent's own sense takes over.
+- **He rejected both ways as the way the policy learns.** The closed-form way has a fixed ceiling (a frozen trunk; it
+  flattened at about 380 body-hours). Learning what the teacher verifies has the teacher as its ceiling and a token cost
+  that grows with every hour played.
+- **His test for every part:** the same code must get stronger with more compute, with nothing hand-written, frozen or
+  teacher-bound capping it. SM64 on this box is the proof of the recipe; a Fortnite champion is the same recipe with more
+  cards. Other games may be trained on. Paid teacher calls are allowed only in a form that scales.
+- **The recipe to complete in this one network:** (1) trained end to end to predict what its presses do, to value where that
+  leads in the game's own terms, and to act; (2) search makes each choice better than the first guess, and the policy learns
+  the better choice only when the real outcome confirms it; (3) goals are sentences from the game's own screens and brief,
+  and the same network is conditioned on them, so a new star is a new sentence; (4) the teacher is asked once per new
+  thing, never per try or per life, and the agent's own senses learn its answers; (5) the final signal is the game's own
+  outcomes, which is how the agent passes its teacher; (6) more games and play against its own copies are later knobs.
+- **Where the loop is open today (R560):** the policy copies the planner whether or not real outcomes agree, the value has
+  almost nothing real to learn from because pay is rare, and own pay does not reach the choices before it.
+- **The open problem is sparse goals in a 3D world from pixels:** the first success at each new goal, then credit from the
+  real outcome. Measure: a second distinct star by frozen weights with no LLM, then a third for less play than the second.
 
 ## What the record says (details and numbers in docs/FAILED.md; grep it before proposing anything)
 
