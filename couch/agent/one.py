@@ -234,8 +234,6 @@ class Net(nn.Module):
         self.register_buffer("fast_rb", torch.zeros(0))
         self.register_buffer("fast_rmu", torch.zeros(0))
         self.register_buffer("fast_w2", torch.zeros(NA, 0))
-        self.register_buffer("fast_star", torch.zeros(0, 768))
-        self.register_buffer("fast_w3", torch.zeros(NA, 0))
         self.register_buffer("fast_gv", torch.zeros(0, 0))
         self.register_buffer("fast_gu", torch.zeros(NA, 0))
         self.register_buffer("fast_gq", torch.zeros(NQ + 1, 0))
@@ -291,15 +289,13 @@ class Net(nn.Module):
     def own_gene(self):
         return (self.fast_gv[None], self.fast_gu[None], self.fast_gq[None]) if self.fast_gv.numel() else None
 
-    def act(self, h, e, s=None, g=None):
+    def act(self, h, e, g=None):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
         z = (h.float() - self.fast_mu) / self.fast_sd
         r = torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu
         f = z @ self.fast_w.T + r @ self.fast_w2.T + self.fast_b
-        if s is not None and self.fast_w3.shape[1]:
-            f = f + s.float() @ self.fast_w3.T
         g = self.own_gene() if g is None else g
         if g is not None:
             f = f + gene_out(torch.cat([z, r], -1), g[0], g[1])
@@ -376,7 +372,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None, g=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, g=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -390,7 +386,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     pw_on = bool((pw > 0).any()) if torch.is_tensor(pw) else bool(pw)
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
     p0 = net.prog(hh).float()[:, 0] if pw_on and not by_goal else None
-    lg0 = (net.act(h, eff) if sense is None and g is None else net.act(h, eff, sense, g=g)).float()
+    lg0 = (net.act(h, eff) if g is None else net.act(h, eff, g=g)).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)

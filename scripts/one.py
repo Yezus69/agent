@@ -231,8 +231,7 @@ class Senses:
 
     @torch.no_grad()
     def __call__(self, t, frames, first):
-        self.patches = self.eyes(frames)[0]
-        tok = self.tokens.encode(self.patches)
+        tok = self.tokens.encode(self.eyes(frames)[0])
         lum = frames[:, ::4, ::4].reshape(self.n, -1).mean(1)
         dark = (lum < 24) | (lum > 250)
         lives = np.where(dark, -1, self.lives(frames)["lives"])
@@ -265,38 +264,12 @@ class Scalars:
         return sc
 
 
-KSENSE = 13
-
-
-def pad_stats(s, d, nf, k):
-    k0 = s["Av"].shape[0] - d - 1
-    if k0 == k:
-        return s
-    assert k0 == 0, "statistics with another sense width"
-    ic = torch.as_tensor(list(range(d)) + [d + k])
-    dc, da = d + k + 1, d + nf + k
-    out = dict(s)
-    out["Av"] = torch.zeros(dc, dc, dtype=s["Av"].dtype)
-    out["Av"][ic[:, None], ic[None, :]] = s["Av"].cpu()
-    for key in ("bv", "w"):
-        out[key] = torch.zeros(dc, dtype=s[key].dtype)
-        out[key][ic] = s[key].cpu()
-    out["Ga"] = torch.zeros(da, da, dtype=s["Ga"].dtype)
-    out["Ga"][:d + nf, :d + nf] = s["Ga"].cpu()
-    out["Bc"] = torch.zeros(s["Bc"].shape[0], da, dtype=s["Bc"].dtype)
-    out["Bc"][:, :d + nf] = s["Bc"].cpu()
-    out["T"] = torch.zeros(s["T"].shape[0], da, dc, dtype=s["T"].dtype)
-    out["T"][:, :d + nf][:, :, ic] = s["T"].cpu()
-    return out
-
-
 class Writer:
     def __init__(self, net, n, dev, a):
         from couch.agent.one import GAMMA
         d, nf = net.d, a.write_feats
         self.net, self.n, self.dev, self.a, self.d, self.nf, self.g = net, n, dev, a, d, nf, GAMMA
-        self.k = KSENSE if getattr(a, "star_sense", 0) else 0
-        self.dc, self.da = d + self.k + 1, d + nf + self.k
+        self.dc, self.da = d + 1, d + nf
         f64 = dict(device=dev, dtype=torch.float64)
         self.s1, self.s2, self.nb, self.ready, self.warm = torch.zeros(d, **f64), torch.zeros(d, d, **f64), 0, False, []
         self.buf, self.rew = collections.deque(), collections.defaultdict(lambda: np.zeros(n))
@@ -312,22 +285,19 @@ class Writer:
         self.perm = torch.as_tensor(perm, device=dev)
         self.stats = {"rows": 0, "decisions": 0, "pay": 0.0, "solves": 0, "fast_norm": 0.0, "logit_rms": 0.0, "v_sd": 0.0}
         if getattr(a, "write_from", ""):
-            s = pad_stats(torch.load(a.write_from, map_location="cpu", weights_only=False), d, nf, self.k)
+            s = torch.load(a.write_from, map_location="cpu", weights_only=False)
             for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w"):
                 setattr(self, k, s[k].to(dev, getattr(self, k).dtype))
             self.N, self.rows, self.ready = int(s["N"]), int(s["rows"]), True
             assert net.fast_rf.shape == (d, nf), "--write-from needs --ckpt of the net.pt its writer.pt was saved with"
 
-    def keys(self, h, s=None):
+    def keys(self, h):
         x = (h.float() - self.net.fast_mu) / self.net.fast_sd
         r = torch.relu(x @ self.net.fast_rf + self.net.fast_rb) - self.net.fast_rmu
-        if not self.k:
-            return x, torch.cat([x, r], -1)
-        s = torch.zeros(len(x), self.k, device=x.device) if s is None else s.float()
-        return torch.cat([x, s], -1), torch.cat([x, r, s], -1)
+        return x, torch.cat([x, r], -1)
 
     @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None):
+    def see(self, row, h, pad, lg, made, drawn=None, lid=None):
         from couch.agent.one import pad32, probs
         m, p = torch.as_tensor(made, device=self.dev), probs(lg).float()
         if drawn is not None:
@@ -352,7 +322,7 @@ class Writer:
                 self.net.fast_w2 = torch.zeros(NA, self.nf, device=self.dev)
                 self.ready, self.warm = True, []
             return
-        x = self.keys(h, sense)
+        x = self.keys(h)
         psi = (pad32(torch.as_tensor(pad, device=self.dev).long()[:, :1 + NB]) - p) * m[:, None]
         lid = torch.as_tensor(np.zeros(self.n, np.int64) if lid is None else np.asarray(lid, np.int64), device=self.dev)
         self.buf.append((int(row), x, psi, m, lid))
@@ -409,23 +379,21 @@ class Writer:
                 if rms > self.a.write_cap:
                     F = F * (self.a.write_cap / rms)
                 self.stats["logit_rms"] = round(min(rms, self.a.write_cap), 4)
-                v = torch.cat([xs[:, :self.d], xs[:, self.d + self.nf:], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
+                v = torch.cat([xs[:, :self.d], torch.ones(len(xs), 1, device=self.dev)], -1).double() @ self.w
                 self.stats["v_sd"] = round(float(v.std()), 4)
         self.net.fast_w.copy_(F[:, :self.d])
         self.net.fast_w2 = F[:, self.d:self.d + self.nf].contiguous()
-        self.net.fast_w3 = F[:, self.d + self.nf:].contiguous()
         self.stats["solves"] += 1
         self.stats["fast_norm"] = round(float(F.norm()), 4)
-        self.stats["sense_norm"] = round(float(F[:, self.d + self.nf:].norm()), 4)
 
     def save(self, path):
         torch.save({k: getattr(self, k).cpu() for k in ("Av", "bv", "Ga", "Fa", "Bc", "T", "w")} | {"N": self.N, "rows": self.rows, "stats": self.stats}, path)
 
 
 def merge_into(w, base, parts):
-    s0 = pad_stats(torch.load(base, map_location="cpu", weights_only=False), w.d, w.nf, w.k)
+    s0 = torch.load(base, map_location="cpu", weights_only=False)
     for path in parts:
-        s = pad_stats(torch.load(path, map_location="cpu", weights_only=False), w.d, w.nf, w.k)
+        s = torch.load(path, map_location="cpu", weights_only=False)
         for k in ("Av", "bv", "Ga", "Fa", "Bc", "T"):
             setattr(w, k, getattr(w, k) + (s[k] - s0[k]).to(w.dev, getattr(w, k).dtype))
         w.N, w.rows = w.N + int(s["N"]) - int(s0["N"]), w.rows + int(s["rows"]) - int(s0["rows"])
@@ -455,7 +423,6 @@ def switch_chance(base, tempo, gate, k):
 class Bouts(Writer):
     def __init__(self, net, n, dev, a):
         super().__init__(net, n, dev, a)
-        assert not self.k, "held decisions do not take the star sense"
         f64 = dict(device=dev, dtype=torch.float64)
         self.nw, self.da = NA + 1, self.da + 1
         self.ridges, self.eig = [float(v) for v in str(a.write_ridges).split(",")], None
@@ -490,7 +457,7 @@ class Bouts(Writer):
             self.ng, self.ngs, self.rows, self.lived = torch.zeros(self.K, **f64), torch.zeros(self.K, **f64), float(self.rows), 0
         self.stats |= {"agree": 0.0, "agree_tempo": 0.0, "agree_life": 0.0, "agree_life_tempo": 0.0, "agree_long": 0.0, "agree_long_tempo": 0.0, "step_rms": 0.0, "life_rms": 0.0, "long_rms": 0.0, "tempo_rms": 0.0, "steps": 0, "lives": 0}
 
-    def keys(self, h, s=None):
+    def keys(self, h):
         x, xa = super().keys(h)
         return x, torch.cat([xa, torch.ones(len(xa), 1, device=xa.device)], -1)
 
@@ -504,7 +471,7 @@ class Bouts(Writer):
         self.net.fast_h, self.net.fast_hb = Fh[0, :-1].contiguous(), Fh[0, -1:].contiguous()
 
     @torch.no_grad()
-    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sense=None, sw=None, p_sw=None, free=None):
+    def see(self, row, h, pad, lg, made, drawn=None, lid=None, sw=None, p_sw=None, free=None):
         if not self.ready:
             return Writer.see(self, row, h, pad, lg, made, drawn, lid)
         from couch.agent.one import pad32, probs
@@ -1062,80 +1029,6 @@ class FrontierPay:
                 self.claim[i] += g
                 out.append((int(i), g))
         return out
-
-
-class StarSense:
-    def __init__(self, key, n, dev, q=0.995, hold=20, win=8, need=5, near=2.0):
-        self.key, self.n, self.q, self.hold = torch.nn.functional.normalize(key.float().to(dev), dim=-1), n, q, hold
-        self.ema, self.seen, self.thr = None, collections.deque(maxlen=20000), float("inf")
-        self.last, self.rc = np.full(n, -10 ** 9), np.zeros((n, 2))
-        self.need, self.near = need, near
-        self.hits, self.where = np.zeros((win, n), bool), np.zeros((win, n, 2))
-        self.bank, self.bank_tb = torch.zeros(0, self.key.shape[1], device=dev), np.zeros((0, 2), np.int64)
-        self.f, self.chasing = torch.zeros(n, self.key.shape[1], device=dev), np.zeros(n, bool)
-
-    def habituated(self, x):
-        if len(self.bank) < 5:
-            return torch.zeros(x.shape[:-1], device=x.device)
-        return torch.cat([(x[i:i + 4] @ self.bank.T).topk(5, -1).values.mean(-1) for i in range(0, len(x), 4)])
-
-    def rewarded(self, i, since):
-        keep = ~((self.bank_tb[:, 1] == i) & (self.bank_tb[:, 0] >= since))
-        self.bank, self.bank_tb = self.bank[torch.as_tensor(keep, device=self.bank.device)], self.bank_tb[keep]
-
-    @torch.no_grad()
-    def __call__(self, patches, t, lit):
-        x = torch.nn.functional.normalize(patches.float(), dim=-1)
-        s = (x @ self.key.T).max(-1).values
-        dull = self.habituated(x) > s
-        for i in np.flatnonzero(self.chasing & (t - self.last > self.hold)):
-            self.chasing[i] = False
-            self.bank = torch.cat([self.bank, self.f[i:i + 1]])[-2048:]
-            self.bank_tb = np.concatenate([self.bank_tb, [[t, i]]])[-2048:]
-        on = torch.as_tensor(np.asarray(lit, bool), device=s.device)
-        if on.any():
-            m = s[on].mean(0)
-            self.ema = m if self.ema is None else 0.998 * self.ema + 0.002 * m
-        if self.ema is None:
-            return np.zeros(self.n, bool)
-        v, j = (s - self.ema).masked_fill(dull, -1.0).max(-1)
-        v, j = v.cpu().numpy(), j.cpu().numpy()
-        self.v = v
-        self.seen.extend(v[np.asarray(lit, bool)].tolist())
-        if t % 100 == 0 and len(self.seen) >= 2000:
-            self.thr = float(np.quantile(np.asarray(self.seen), self.q))
-        hit = np.asarray(lit, bool) & (v > self.thr)
-        rc = np.stack(divmod(j, 20), -1).astype(float)
-        self.hits, self.where = np.roll(self.hits, 1, 0), np.roll(self.where, 1, 0)
-        self.hits[0], self.where[0] = hit, rc
-        same = self.hits & (np.abs(self.where - rc[None]).max(-1) <= self.near)
-        fire = hit & (same.sum(0) >= self.need)
-        self.last[fire] = t
-        self.rc[fire] = rc[fire]
-        if fire.any():
-            idx = torch.as_tensor(np.flatnonzero(fire), device=x.device)
-            self.f[idx] = x[idx, torch.as_tensor(j[fire], device=x.device)]
-            self.chasing[fire] = True
-        return fire
-
-    def active(self, t):
-        return t - self.last <= self.hold
-
-    def features(self, t, scale=20.0):
-        on = np.flatnonzero(self.active(t))
-        f = np.zeros((self.n, KSENSE), np.float32)
-        cell = (np.clip(self.rc[:, 0], 0, 14) // 5 * 4 + np.clip(self.rc[:, 1], 0, 19) // 5).astype(int)
-        f[on, cell[on]] = scale
-        f[on, KSENSE - 1] = scale
-        return f
-
-    def cells(self, centre=(7.5, 9.5)):
-        dx, dy = self.rc[:, 1] - centre[1], centre[0] - self.rc[:, 0]
-        r = np.hypot(dx, dy) + 1e-9
-        i = np.where(np.abs(dx / r) > 0.38, 2 * np.sign(dx), 0)
-        j = np.where(np.abs(dy / r) > 0.38, 2 * np.sign(dy), 0)
-        j = np.where((i == 0) & (j == 0), 2, j)
-        return (12 + i + 5 * j).astype(np.uint8)
 
 
 class Dump:
@@ -2372,13 +2265,6 @@ def play(a):
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
-    star = StarSense(net.fast_star, n, dev, a.star_q, a.star_hold) if (a.star_reflex or a.star_sense) and net.fast_star.shape[0] else None
-    star_log = np.full(n, -10 ** 9)
-    if (a.star_reflex or a.star_sense) and star is None:
-        raise SystemExit("--star-reflex / --star-sense need a net whose fast_star holds a remembered star (scripts/star_key.py)")
-    if net.fast_w3.shape[1] and not a.star_sense:
-        raise SystemExit("this net learned from its star sense (fast_w3): play it with --star-sense 1")
-    sense_t = None
     pop = None
     if a.genomes > 0:
         assert net.fast_rf.shape[1] > 0, "--genomes needs a net with fast features (a written net.pt)"
@@ -2403,7 +2289,7 @@ def play(a):
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
-                        "pad_ms": [], "late_pads": 0, "down": 0, "star_seen": 0, "star_go": 0}
+                        "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -2470,14 +2356,6 @@ def play(a):
             c0 = time.perf_counter()
             first = env.dones()
             tok, lives_seen, dark, events = senses(t, frames, first)
-            if star is not None:
-                fired = star(senses.patches, t, ~np.asarray(dark, bool))
-                acc["star_seen"] += int(fired.sum())
-                for i in np.flatnonzero(fired & (t - star_log >= 50)):
-                    star_log[i] = t
-                    jsonl(run / "events.jsonl", {"kind": "star_seen", "tick": int(t), "body": int(i), "rc": [int(v) for v in star.rc[i]], "dev": round(float(star.v[i]), 4), "thr": round(star.thr, 4), "life": int(lives.lid[i])})
-                if a.star_sense:
-                    sense_t = torch.as_tensor(star.features(t, a.sense_scale), device=dev)
             tok_np = tok.cpu().numpy()
             c1 = time.perf_counter()
             secs["sense"] += c1 - c0
@@ -2514,8 +2392,6 @@ def play(a):
                             ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
                         if thinker is not None:
                             thinker.took(int(i))
-                        if star is not None:
-                            star.rewarded(int(i), int(tick) - 600)
                         if pop is not None:
                             pop.on_star(int(i), t, run)
                             kn_now = pop.knobs() or kn_now
@@ -2541,7 +2417,7 @@ def play(a):
                 if mem_on:
                     ring.mem[row % ring.c] = mem_now.cpu().numpy()
                     h, mem_now = mem_tick(net, h, mem_now)
-                lg = net.act(h, ef, sense_t, g=None if pop is None else pop.g()).float()
+                lg = net.act(h, ef, g=None if pop is None else pop.g()).float()
                 vv = net.values(h, th).float()
                 vt = vv.min(-1).values
                 if learn:
@@ -2735,7 +2611,7 @@ def play(a):
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else kt("pw", ids),
                                                still=kt("still", ids) if how in ("start", "cont") else a.still_travel, cdmg=kt("cdmg", ids), death=dvec,
                                                free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=kt("opt", ids),
-                                               sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx))
+                                               g=None if pop is None else pop.g(idx))
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -2787,13 +2663,6 @@ def play(a):
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[r_ % ring.c, i]]
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
-            if star is not None and a.star_reflex:
-                go = star.active(t) & lit_now
-                acc["star_go"] += int(go.sum())
-                if go.any():
-                    hp[go, 0] = star.cells()[go]
-                    pp[go] = probs(lg).cpu().numpy()[go].astype(np.float16)
-                    held[go], kind[go] = False, 6
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if dump is not None:
@@ -2806,7 +2675,7 @@ def play(a):
                 if a.bout > 0:
                     writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sw=fresh, p_sw=p_sw, free=free_sw)
                 else:
-                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid, sense=sense_t)
+                    writer.see(row, h, hp, lg, ~held & lit_now, pp, lives.lid)
                 writer.flush()
                 if t % a.write_every == 0:
                     writer.solve()
@@ -2868,7 +2737,7 @@ def play(a):
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
-                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
+                        "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 pb = press_body / max(steps, 1)
                 rowl["press_body_sd"] = dict(zip(BUTTONS[:3], pb[:, :3].std(0).round(4).tolist()))
@@ -3058,11 +2927,6 @@ def play_args(argv):
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
     ap.add_argument("--coin-pay", type=float, default=0.1)
-    ap.add_argument("--star-reflex", type=int, default=0, help="1: when the eyes see what vanished at a remembered star (net.fast_star), push the stick toward it; buttons stay the policy's")
-    ap.add_argument("--star-sense", type=int, default=0, help="1: the star sense's view (where a steady, unhabituated sighting is, 3x4 cells, and whether one is) is an input of the learned layer and its critic; the reflex is separate")
-    ap.add_argument("--sense-scale", type=float, default=20.0, help="value of an active sense input, so the actor's ridge does not erase an input active on about 1 percent of decisions")
-    ap.add_argument("--star-q", type=float, default=0.98, help="the star sense fires above this quantile of its own recent per-frame scores")
-    ap.add_argument("--star-hold", type=int, default=20, help="ticks the reflex keeps going after the star was last seen")
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--genomes", type=int, default=0, help="rank of each body's own genome: rules 'in situations like this, prefer these presses and practice moves', kept across its lives (0: off, all bodies alike)")
     ap.add_argument("--genome-scale", type=float, default=0.6, help="RMS change of a policy logit by a genome")
