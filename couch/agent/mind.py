@@ -1,5 +1,4 @@
 import collections
-import os
 
 import cv2
 import numpy as np
@@ -8,14 +7,14 @@ import torch.nn.functional as F
 from scipy.ndimage import median_filter
 
 from couch.adapter.base import stick_dir
-from couch.agent.hands import GX, GY, NEUTRAL, RING, SV, Controls, Reach, dilate, ground, pad_of
+from couch.agent.hands import GX, GY, NEUTRAL, SV, Controls, Reach, dilate, ground, pad_of
 from couch.agent.hud import Reader
 from couch.agent.me import Self
 from couch.agent.see import CELL, GH, GW, D, Sight
+from couch.agent.words import Words
 
 WORTH = {"new": 5.0, "moved": 0.3, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
 CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
-TURN = os.environ.get("TOUCH_TURN", "poke")
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
@@ -75,7 +74,7 @@ class Memory:
         self.dev, self.lam, self.w = torch.device(device), lam, seen
         z = lambda *s: torch.zeros(*s, device=self.dev)
         self.As, self.Ac, self.Ar, self.Af, self.Am = z(D, D), z(D, D), z(2, D, D), z(D, D), z(D, D)
-        self.Pf = torch.eye(64, device=self.dev)
+        self.Pf, self.Pc = torch.eye(64, device=self.dev), torch.eye(64, device=self.dev)
         self.bv, self.bn, self.bs, self.br, self.bq, self.bh = z(D), z(D), z(D), z(2, D), z(D), z(D)
         self.E, self.P, self.ts, self.tr = torch.eye(D, device=self.dev)[:, :64], torch.eye(64, device=self.dev) / lam, z(D), z(2, D)
         self.tv, self.tn, self.tq, self.th = z(D), z(D), z(D), z(D)
@@ -85,6 +84,7 @@ class Memory:
         self.scenes = z(0, D)
         self.dirty, self.nc = False, 0
         self.VS, self.VP = z(0, D), z(0, 2)
+        self.LQ, self.LV = z(0, D), z(0)
 
     def look(self, tok):
         self.Af *= 0.995
@@ -132,7 +132,7 @@ class Memory:
         E, eye = self.E, torch.eye(64, device=self.dev)
         Ac = E.T @ self.Ac @ E
         self.P = torch.linalg.inv(self.lam * eye + self.w * (E.T @ self.As @ E) + Ac)
-        Pc = torch.linalg.inv(self.lam * eye + Ac)
+        Pc = self.Pc = torch.linalg.inv(self.lam * eye + Ac)
         self.Pf = torch.linalg.inv(self.lam * eye + E.T @ self.Af @ E)
         self.tv, self.tn = E @ (Pc @ (E.T @ self.bv)), E @ (Pc @ (E.T @ self.bn))
         self.ts = E @ torch.linalg.solve(self.lam * eye + E.T @ self.Am @ E, E.T @ self.bs)
@@ -147,8 +147,13 @@ class Memory:
         z = z / inside.sqrt().clamp(min=1e-6)[:, None]
         unc = (((z @ self.P) * z).sum(-1).clamp(min=0.0) + ((0.85 - inside) / 0.5).clamp(0.0, 1.0)).sqrt()
         good = (tok @ self.tv).clamp(min=0.0) + (tok @ self.tq).clamp(min=0.0)
+        if len(self.LQ):
+            good = good + (((tok @ self.LQ.T - 0.55) / 0.45).clamp(min=0.0) * self.LV).amax(1)
         bad, harm = (tok @ self.th).clamp(min=0.0), (tok @ self.tn).clamp(min=0.0)
-        return good, unc, (1.0 + tok @ self.ts).clamp(0.05, 1.0), ((z @ self.Pf) * z).sum(-1).clamp(min=0.0), bad + harm, harm
+        return good, unc, (1.0 + tok @ self.ts).clamp(0.05, 1.0), ((z @ self.Pf) * z).sum(-1).clamp(min=0.0), bad + harm, ((z @ self.Pc) * z).sum(-1).clamp(0.0, 1.0).sqrt()
+
+    def landmark(self, q, v):
+        self.LQ, self.LV = torch.cat([self.LQ, q[None]]), torch.cat([self.LV, torch.tensor([float(v)], device=self.dev)])
 
     def reach(self, tok, m=0):
         return (0.7 + tok @ self.tr[m]).clamp(0.05, 1.0)
@@ -178,7 +183,7 @@ class Memory:
         return True
 
     def state(self):
-        return {k: getattr(self, k) for k in ("VS", "VP", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns")}
+        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns")}
 
     def load(self, s):
         for k, v in s.items():
@@ -233,7 +238,7 @@ class Tap:
         if not self.ok or len(self.traj) < self.n:
             return None
         traj = np.array(self.traj[:self.n])
-        if np.abs(np.diff(np.concatenate([np.zeros((1, 2)), traj]), axis=0)).max() > 0.75:
+        if np.abs(np.diff(np.concatenate([np.zeros((1, 2)), traj]), axis=0)).max() > 1.2:
             return None
         if self.sig is None:
             return traj
@@ -262,8 +267,9 @@ class Turn:
 
 
 class Mind:
-    def __init__(self, device, buttons, reader, seed=0):
+    def __init__(self, device, buttons, reader, seed=0, brief=None):
         self.dev = torch.device(device)
+        self.words = Words(brief, device) if brief else None
         self.buttons = list(buttons)
         self.see, self.me, self.ctl, self.mem = Sight(device), Self(device, self.buttons[:3]), Controls(device), Memory(device)
         self.counters = Counters(reader, device)
@@ -282,9 +288,8 @@ class Mind:
         self.mob = 1.0
         self.died = -1000
         self.look, self.lookq, self.lk, self.lsum = None, list(self.buttons[3:-1]), 0, np.zeros(2)
-        self.turn, self.t_turn, self.ema, self.held = None, -1000, 0.0, None
-        self.trail = collections.deque(maxlen=40)
-        self.tap, self.sig, self.t_tap, self.stall = None, None, -1000, False
+        self.turn, self.t_turn, self.goal, self.done = None, -1000, None, collections.deque(maxlen=8)
+        self.tap, self.ask, self.sig, self.t_ask, self.stall, self.nope = None, None, None, -1000, False, 0
         self.hist, self.hq = collections.deque(maxlen=400), collections.deque()
         self.press, self.a_was = None, False
         self.Ha, self.hb, self.hth = torch.zeros(2 * D, 2 * D, device=self.dev), torch.zeros(2 * D, device=self.dev), torch.zeros(2 * D, device=self.dev)
@@ -385,8 +390,8 @@ class Mind:
     def ground(self, t, low):
         pushing = len(set(list(self.khist)[-6:])) == 1 and 0 <= self.khist[-1] < NEUTRAL
         if self.ctl.dead:
-            return -torch.ones(len(low), device=self.dev) if self.ctl.reg < -0.25 else None
-        return torch.zeros(len(low), device=self.dev) if pushing and self.mob > 0.6 and self.ctl.reg > 0.25 else None
+            return -torch.ones(len(low), device=self.dev) if self.ctl.reg < 0.0 else None
+        return torch.zeros(len(low), device=self.dev) if pushing and self.mob > 0.6 and self.ctl.reg > 0.0 else None
 
     def survey(self, obs, body, hud_tok):
         k = ground(obs, body, hud_tok)
@@ -398,6 +403,35 @@ class Mind:
         self.mobmap = out[2]
         return k, tok, out[0], out[1], out[3], out[4], out[5]
 
+    def marks(self, obs, hud_tok):
+        m = self.mem
+        v = (((obs.tok.view(-1, D) @ m.LQ.T - 0.55) / 0.45).clamp(min=0.0) * m.LV).amax(1).view(GH, GW).cpu().numpy()
+        v[hud_tok] = 0.0
+        return float(v.max())
+
+    def sight(self, obs, body, hud_tok):
+        sim = (obs.tok @ self.goal["q"]).cpu().numpy()
+        sim[hud_tok | dilate(body.mask, 2)] = -1.0
+        sim[:2], sim[:, 0], sim[:, -1] = -1.0, -1.0, -1.0
+        i, j = np.unravel_index(int(sim.argmax()), sim.shape)
+        return float(sim[i, j]), (int(i), int(j))
+
+    def resume(self, obs, body, hud_tok):
+        g = self.goal
+        if g is None or self.ctl.dead:
+            return None
+        if obs.t - g["t"] > 900 or g["tries"] >= 3:
+            self.goal = None
+            return None
+        s, at = self.sight(obs, body, hud_tok)
+        if s >= 0.6:
+            g["tries"], g["miss"] = g["tries"] + 1, None
+            return at
+        g["miss"] = obs.t if g["miss"] is None else g["miss"]
+        if obs.t - g["miss"] > 150:
+            self.goal = None
+        return None
+
     def view(self, obs, hud_tok):
         return F.normalize(obs.tok[torch.from_numpy(~hud_tok).to(self.dev)].mean(0), dim=0)
 
@@ -405,12 +439,14 @@ class Mind:
         sv = self.survey(obs, body, hud_tok)
         if sv is None:
             return None
-        k, tok, val, unc, fresh, bad, hurt = sv
+        k, tok, val, unc, fresh, bad, cu = sv
+        hurt = np.zeros_like(unc)
         unc, fresh = median_filter(unc, 3), median_filter(fresh, 3)
         rec = recess(obs.dtok)
+        named = self.words(obs.rgb, hud_tok, dilate(body.mask, 1)) * cu if self.words is not None and commit else np.zeros_like(unc)
         sc = F.normalize(obs.tok[torch.from_numpy(~hud_tok).to(self.dev)].mean(0), dim=0)
         been = self.mem.been(sc, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
-        vopt = val + (unc ** 2 + 0.3 * fresh + 1.0 * rec * np.minimum(unc, 1.0) + 0.15) / (1.0 + been)
+        vopt = val + (unc ** 2 + 0.3 * fresh + 1.0 * rec * np.minimum(unc, 1.0) + 4.0 * named + 0.15) / (1.0 + been)
         mob = self.mobmap
         by = body.feet[1] + (obs.dtok - body.disp) / k
         px, py = GX * CELL + CELL / 2, GY * CELL + CELL / 2
@@ -440,10 +476,12 @@ class Mind:
         score = (p * vopt * (0.1 if now < 0.6 else 1.0) + 1.5 * p * (end - now)) / (150.0 + far * slow) * 150.0
         sm = score + self.rng.normal(0, 0.005, score.shape)
         sm[~ok] = -np.inf
+        if force is not None and (not ok[force] or p[force] < 0.08):
+            force = None
         i, j = np.unravel_index(int(sm.argmax()), sm.shape) if force is None else force
         if not commit:
             return float(sm[i, j])
-        self.dbg = {"score": sm, "mob": mob, "unc": unc, "p": p, "pick": (i, j), "rise": float(rise[i, j]), "fresh": fresh, "rec": rec, "been": been, "parts": [float(p[i, j]), float(val[i, j]), float(unc[i, j]), float(been[i, j]), float(harm[i, j] - bad[i, j])]}
+        self.dbg = {"forced": force is not None, "want": vopt - val, "named": named, "said": list(self.words.last[:4]) if self.words is not None else [], "score": sm, "mob": mob, "unc": unc, "p": p, "pick": (i, j), "rise": float(rise[i, j]), "fresh": fresh, "rec": rec, "been": been, "parts": [float(p[i, j]), float(val[i, j]), float(unc[i, j]), float(been[i, j]), float(harm[i, j] - bad[i, j])]}
         self.info["score"] = float(sm[i, j])
         way = [((body.feet[1] + s * r[i, j, 1]) // CELL, (body.feet[0] + s * r[i, j, 0]) // CELL) for s in np.linspace(0.15, 0.9, 8)]
         seg = torch.stack([obs.tok[int(np.clip(a, 0, GH - 1)), int(np.clip(b, 0, GW - 1))] for a, b in way if not body.mask[int(np.clip(a, 0, GH - 1)), int(np.clip(b, 0, GW - 1))]] or [obs.tok[i, j]])
@@ -452,21 +490,30 @@ class Mind:
 
     def finish(self, obs, status):
         o = self.opt
-        if o.dead0 and status not in ("cut", "hurt"):
+        if self.nope and status != "scene":
+            status = "cut"
+        if o.dead0 and status not in ("cut", "hurt", "scene"):
             self.mem.tried(o.q0, 0.0 if self.ctl.dead else 1.0, o.r0, o.rise0, 1)
-        elif status not in ("cut", "hurt", "blocked", "hazard", "sunk"):
+        elif status not in ("cut", "hurt", "blocked", "hazard", "sunk", "scene", "out"):
             self.mem.tried(o.q0, OUTCOME[status], o.r0, o.rise0)
+        if not o.dead0 and self.goal is not None and o.mine:
+            if status in ("arrived", "under", "bump"):
+                self.goal = None
+            elif o.conf > 0.5:
+                self.goal["q"] = o.q.clone()
         self.chosen.append((obs.t, o.t0, o.q0))
+        if not o.dead0 and status in ("arrived", "under", "bump", "scene", "cut"):
+            self.done.append((o.q0.clone(), o.q.clone(), float(o.parts[2])))
 
         if status in ("arrived", "under", "bump"):
             self.pending.append((obs.t, torch.stack([o.q, o.q0]), None))
             self.mem.add(o.seg, 0.0, None)
-            if self.ctl.dead and self.ctl.reg < -0.25:
+            if self.ctl.dead and self.ctl.reg < 0.0:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
                 self.mem.add(far, 0.0, -torch.ones(len(far), device=self.dev))
         self.stuck = self.stuck + 1 if status in ("blocked", "bump", "fixed") else 0
         self.stall = self.stall or status in ("blocked", "bump")
-        self.log.append({"t": obs.t, "option": status, "ticks": obs.t - o.t0, "p0": o.p0.tolist(), "score": round(o.score, 3), "rise": round(o.rise0, 2), "mob": round(self.mob, 2), "parts": [round(x, 2) for x in o.parts]})
+        self.log.append({"t": obs.t, "option": status, "ticks": obs.t - o.t0, "p0": o.p0.tolist(), "score": round(o.score, 3), "rise": round(o.rise0, 2), "mob": round(self.mob, 2), "parts": [round(x, 2) for x in o.parts], "again": bool(o.again)})
         self.opt, self.rest = None, 3
 
     def act(self, rgb):
@@ -482,9 +529,9 @@ class Mind:
                     self.ctl.reg, self.ctl.dead = max(self.ctl.reg, 0.3), False
                     self.log.append({"t": t, "leapt": True})
                     self.press = None
-            if self.ctl.dead and self.tap is None and self.poke is None and a in held and t % 12 == 0:
+            if self.ctl.dead and self.ask is None and self.poke is None and a in held and t % 12 == 0:
                 held = [h for h in held if h != a]
-            if a in held and not self.a_was and b.seen and self.tap is None and self.poke is None and self.ctl.f is not None:
+            if a in held and not self.a_was and b.seen and self.ask is None and self.poke is None and self.ctl.f is not None:
                 self.press = (t, b.xy.copy(), b.h, self.ctl.f)
         self.a_was = a in held
         return stick, held
@@ -561,17 +608,27 @@ class Mind:
             if self.sig is not None and self.ctl.f is not None:
                 self.ctl.evidence(self.ctl.f, 1.0)
             self.log.append({"t": obs.t, "sign": None if sig is None else np.round(sig, 2).tolist()})
-            self.tap, self.t_tap, self.mode = None, obs.t, "play"
+            self.tap, self.t_ask, self.mode = None, obs.t, "play"
 
         self.contact(obs, body, hud_tok)
         self.danger(obs)
         self.blind = 0 if (body.seen or obs.dark) else self.blind + 1
-        self.calm = self.calm + 1 if obs.moved < 0.5 and not obs.dark and self.khist[-1] != NEUTRAL else (self.calm if self.khist[-1] == NEUTRAL else 0)
+        self.calm = self.calm + 1 if obs.moved < 0.5 and not obs.dark and (self.khist[-1] != NEUTRAL or self.nope) else (self.calm if self.khist[-1] == NEUTRAL else 0)
         if obs.dark:
             self.khist.append(NEUTRAL)
             return 12, []
-        if any(k in ("new", "moved", "life") for k, _, _ in ev) and self.opt is not None:
-            self.finish(obs, "cut")
+        if any(k in ("new", "moved", "life") for k, _, _ in ev):
+            self.goal = None
+            if self.opt is not None:
+                self.finish(obs, "scene")
+            pay = sum(v for k, _, v in ev if k in ("new", "star") and v > 0)
+            if pay >= 5.0:
+                marks = [(i, q0, q1, u) for i, (q0, q1, u) in enumerate(reversed(self.done)) if u >= 0.5]
+                for i, q0, q1, u in marks:
+                    self.mem.landmark(q0, pay * 0.8 ** i * min(u, 1.0))
+                    self.mem.landmark(q1, pay * 0.8 ** i * min(u, 1.0))
+                self.log.append({"t": obs.t, "route": len(marks), "of": len(self.done), "pay": pay})
+            self.done.clear()
         if any(k == "hurt" for k, _, _ in ev) and self.opt is not None:
             self.finish(obs, "hurt")
         if self.opt is not None and self.opt.dead0 != self.ctl.dead:
@@ -598,9 +655,6 @@ class Mind:
                 return self.pad(self.flee[0])
         if self.poke is None and (self.calm >= 45 or self.blind >= 30):
             self.poke = Poke(obs, self.buttons[:3] + self.buttons[-1:])
-            e = [x for x in self.trail if obs.t - x[0] <= 400]
-            jump = [i for i in range(1, len(e)) if float(e[i][1] @ e[i - 1][1]) < 0.7]
-            self.held = e[jump[0] - 1] if jump and jump[0] >= 1 else None
             if self.opt is not None:
                 self.finish(obs, "cut")
         if self.poke is not None:
@@ -610,67 +664,69 @@ class Mind:
                 self.khist.append(-1)
                 return p
             self.log.append({"t": obs.t, "poke_ticks": obs.t - self.poke.t0, "taps": self.poke.taps})
-            if self.look and self.poke.taps and self.held is not None:
-                self.turn, self.t_turn = Turn(self.look, 0.85, self.held[1]), obs.t
-            elif self.look and self.poke.taps and TURN != "none":
-                self.turn, self.t_turn = Turn(self.look, np.inf), obs.t
             self.poke, self.stuck, self.blind, self.calm = None, 0, 0, 0
         if self.rest > 0 or not body.seen:
             self.rest -= 1
             self.khist.append(NEUTRAL)
             return 12, []
-        if self.tap is None and self.sig is not None and self.turn is None and self.calm < 10:
-            since = obs.t - self.t_tap
-            if (self.ctl.dead and since > (40 if self.ctl.reg > -0.4 else 100)) or (not self.ctl.dead and ((self.ctl.strange() > 0.6 and since > 30) or (self.stall and since > 60))):
-                self.tap, self.tapf = Tap(self.buttons[0], self.sig), self.ctl.f
-        if self.tap is not None:
-            p = self.tap.step(body)
+        c = self.ctl
+        if self.ask is None and self.sig is not None and self.turn is None and self.calm < 10:
+            since = obs.t - self.t_ask
+            if (self.nope and since > 12) or (c.dead and (since > 100 or (c.reg > 0.15 and since > 20))) or (not c.dead and not self.nope and ((c.reg < -0.15 and since > 10) or (c.strange() > 0.6 and since > 30) or (self.stall and since > 10))):
+                self.ask, self.askf = Tap(self.buttons[0], self.sig), c.f
+        if self.ask is not None:
+            p = self.ask.step(body)
             if p is not None:
                 if self.opt is not None:
-                    self.opt.track(obs, body, self.ctl)
+                    self.opt.track(obs, body, c)
                     self.opt.t_best += 1
                     self.opt.t0 += 1
                 self.info["mode"] = "tap"
-                self.khist.append(NEUTRAL)
+                self.khist.append(-1)
                 return p
-            e = self.tap.answer()
-            if e is not None and (e > 0.4 or e < 0.25) and self.tapf is not None:
-                self.ctl.evidence(self.tapf, 1.0 if e > 0.4 else -1.0)
-            self.log.append({"t": obs.t, "tap": None if e is None else round(e, 2), "reg": round(self.ctl.reg, 2), "dead": bool(self.ctl.dead), "strange": round(self.ctl.strange(), 2)})
-            self.tap, self.t_tap, self.stall = None, obs.t, False
-        force = None
+            e, out = self.ask.answer(), None
+            if e is not None and e > 0.4:
+                out, c.dead, self.nope = "home", False, 0
+                c.evidence(self.askf, 1.0)
+            elif e is not None and e < 0.25:
+                if c.dead or self.nope >= 7 or c.reg < 0.0:
+                    out, c.dead, self.nope = "other", True, 0
+                    c.evidence(self.askf, -1.0)
+                else:
+                    out, self.nope = "doubt", self.nope + 1
+            self.log.append({"t": obs.t, "ask": out, "e": None if e is None else round(e, 2), "reg": round(c.reg, 2), "strange": round(c.strange(), 2)})
+            self.ask, self.t_ask, self.stall = None, obs.t, False
+        if self.nope:
+            if self.opt is not None:
+                self.finish(obs, "cut")
+            self.khist.append(NEUTRAL)
+            return 12, []
         if self.turn is not None and self.opt is None:
-            q = self.turn.match
-            score = None if self.turn.k else (self.choose(obs, body, hud_tok, commit=False) if q is None else float(self.view(obs, hud_tok) @ q))
-            p = self.turn.step(score)
+            p = self.turn.step(None if self.turn.k else self.marks(obs, hud_tok))
             if p is not None:
                 self.info["mode"] = "turn"
                 self.khist.append(NEUTRAL)
                 return p
-            if q is not None:
-                at = self.held[2]
-                if float(self.view(obs, hud_tok) @ q) >= 0.75 and 8 <= at[0] < 312 and 16 <= at[1] < 232:
-                    force = (int(at[1] // CELL), int(at[0] // CELL))
-                self.held = None
-            self.log.append({"t": obs.t, "turned": self.turn.n, "resumed": force is not None, "best": round(float(self.turn.best), 3)})
+            self.log.append({"t": obs.t, "turned": self.turn.n, "best": round(float(self.turn.best), 2)})
             self.turn, self.t_turn = None, obs.t
         if self.opt is None:
-            if self.look and obs.t - self.t_turn > 900 and TURN == "all":
-                now = self.choose(obs, body, hud_tok, commit=False)
-                if now is not None and now < 0.5 * self.ema:
-                    self.turn = Turn(self.look, 0.8 * self.ema)
-                    self.khist.append(NEUTRAL)
-                    return 12, []
+            if self.look and len(self.mem.LV) and not c.dead and obs.t - self.t_turn > 200 and self.marks(obs, hud_tok) < 0.4 * float(self.mem.LV.max()):
+                self.turn = Turn(self.look, 0.6 * float(self.mem.LV.max()), True)
+                self.khist.append(NEUTRAL)
+                return 12, []
+            force = self.resume(obs, body, hud_tok)
             c = self.choose(obs, body, hud_tok, force=force)
             if c is None:
                 k = int(self.rng.integers(16))
                 self.khist.append(k)
                 return self.pad(k)
             self.opt = Reach(obs, c[0])
-            self.opt.dead0 = self.ctl.dead
+            self.opt.dead0, self.opt.again = self.ctl.dead, self.dbg["forced"]
+            self.opt.mine = self.opt.again
+            if not self.opt.dead0 and self.goal is None:
+                self.goal, self.opt.mine = {"q": self.opt.q0.clone(), "t": obs.t, "tries": 0, "miss": None}, True
             self.opt.p0, self.opt.r0, self.opt.rise0, self.opt.seg, self.opt.mobs, self.opt.score, self.opt.parts = c[0].copy(), c[1].copy(), c[2], c[3], [], self.info["score"], self.dbg["parts"]
             self.recent.append((obs.cls, self.opt.q0))
-            self.ema += 0.1 * (self.opt.score - self.ema)
             fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 1, GW - 2))
             self.opt.under = obs.tok[fy, fx - 1:fx + 2].reshape(-1, D)
             self.info["chose"] = True
@@ -679,8 +735,6 @@ class Mind:
         fy, fx = int(np.clip((body.feet[1] + 4) // CELL, 0, GH - 1)), int(np.clip(body.feet[0] // CELL, 0, GW - 1))
         k, status = self.opt.step(obs, body, self.ctl, hud_tok, self.rng, self.mobmap, float(self.mobmap[fy, fx]) if self.mobmap is not None else 1.0)
         self.info |= {"p": self.opt.p.copy(), "base": self.opt.base.copy(), "pad": k, "tries": self.opt.tries, "conf": self.opt.conf}
-        if obs.t % 5 == 0:
-            self.trail.append((obs.t, self.view(obs, hud_tok), self.opt.p.copy()))
         if status is not None:
             self.info["status"] = status
             self.finish(obs, status)
@@ -689,11 +743,17 @@ class Mind:
         return self.pad(k)
 
     def state(self):
-        return {"me": {"w": self.me.w, "mu": self.me.mu, "b": self.me.b, "known": self.me.known}, "ctl": self.ctl.state(), "mem": self.mem.state(), "m0": self.see.m0}
+        return {"me": {"w": self.me.w, "mu": self.me.mu, "b": self.me.b, "known": self.me.known}, "ctl": self.ctl.state(), "mem": self.mem.state(), "m0": self.see.m0,
+                "own": {"sig": self.sig, "look": self.look, "fled": self.fled, "hstick": self.hstick, "hsA": self.hsA, "hsb": self.hsb, "Ha": self.Ha.cpu(), "hb": self.hb.cpu()}}
 
     def load(self, s):
         self.me.w, self.me.mu, self.me.b, self.me.known = s["me"]["w"], s["me"]["mu"], s["me"]["b"], s["me"]["known"]
         self.ctl.load(s["ctl"])
         self.mem.load(s["mem"])
         self.see.m0 = s["m0"]
+        o = s.get("own", {})
+        self.sig, self.look, self.fled, self.hstick, self.hsA, self.hsb = o.get("sig"), o.get("look"), o.get("fled", self.fled), o.get("hstick", self.hstick), o.get("hsA", self.hsA), o.get("hsb", self.hsb)
+        if "Ha" in o:
+            self.Ha, self.hb = o["Ha"].to(self.dev), o["hb"].to(self.dev)
+            self.hth = torch.linalg.solve(self.Ha + torch.eye(2 * D, device=self.dev), self.hb)
         self.mode = "play" if self.me.known else "discover"

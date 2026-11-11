@@ -1,4 +1,4 @@
-# State (2026-11-10 late): the "touch" agent walks into the castle in minutes on some seeds; water is the main time sink. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-10 night): the "touch" agent walks into the castle from power-on in 2-8 minutes on about one seed in five. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -18,73 +18,97 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 2. **Finds itself in 14 s**: taps each button standing still; the pixels that change under every button are "me"; a
    closed-form linear readout on the features then finds the avatar in every later frame.
 3. **Learns its controls in about 10 s and keeps learning them** (per-pad motion of the scene relative to the avatar).
-4. **Acts by choosing a visible point and going to touch it**, until arrival, loss or block.
+4. **Acts by choosing a visible point and going to touch it**, until arrival, loss or block. It keeps one goal: a target
+   that was interrupted or lost is picked again by its features when it is back in view (three tries, 15 s out of sight).
 5. **Learns what touching does, in closed form**: Bayesian linear heads on the features give value, reachability,
    bad ground and the exploration drive (uncertainty). No reward goes to a gradient learner; no LLM; no per-game code.
-6. **Knows which control regime it is in from the picture** (new, 11-10 late). At power-on it records what its first
-   button does to its own body (in SM64: a jump arc of 1.4 body heights). Later, where things look unfamiliar, when it
-   stalls, and now and then where the controls are believed gone, it presses that button and looks whether its body
-   answers the same way. The answer (yes / no) is the label for a linear readout on what surrounds the avatar and how
-   the avatar looks, so the regime is afterwards read from a single frame. Where the home controls do not answer
-   (water), it explores stick + button pads, fits one stick-linear motion model for them, marks the ground there as bad
-   and makes getting to good ground the first priority.
-7. **Learns which states lead to harm** (new): a linear readout on the same context predicts harm in the next 6 s from
-   the agent's own hurt events; in the regime without home controls, pads are charged for raising it (dives).
+6. **Knows which control regime it is in from the picture.** At power-on it records what its first button does to its
+   own body (in SM64 a jump arc of 1.4 body heights). Where things look unfamiliar, when it stalls, and now and then
+   where the controls are believed gone, it presses that button and looks whether its body answers the same way. Yes
+   and no are the labels of a linear readout on what surrounds the avatar and how it looks, so the regime is then read
+   from a frame; the readout only schedules tests, tests decide. One "no" where things look like home is a doubt: the
+   agent stands still and keeps testing (the presses also page through text boxes); seven in a row mean "other
+   controls" (water). There it uses stick + button pads with one stick-linear motion model, marks the ground as bad and
+   makes reaching good ground the first priority.
+7. **Learns which states lead to harm**: a linear readout on the same context predicts harm in the next 6 s from the
+   agent's own hurt events; where home controls are gone, pads are charged for raising it (dives).
+8. **Reads the brief without a language model**: the words of the brief that name physical things (WordNet), weighted by
+   how often the brief uses them, are looked for on screen by a frozen open-vocabulary detector (OWLv2). A named thing
+   keeps a bonus until its kind has been touched. Crude: see failures.
+9. **Carries what it learned across power-ons** (`state.pt`): self, controls, heads, scenes, regime and harm readouts.
 
-## What is measured (one body, lock-step, each run from power-on with nothing learned before)
+## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- Self known after 136 ticks (13.6 s of play); controls after 232 ticks.
-- **Castle door from power-on** (old record R558: 1.1 M ticks). Clean entries (no water, no death): 1:47 (b25/s6),
-  1:43 (b39/s6), 1:53 (b21/s6), 2:20 (b9/s1), 3:20 (b16/s3), 4:25 (b14/s4), 6:01, 6:03, 6:10, 6:26, 6.7 min. That is
-  about one seed in six to eight within 8-10 minutes. Not reliable. Entries after a drowning are not counted (death
-  puts Mario back near the castle).
-- Funnel, 8-10 minute runs: the bridge is reached by most seeds, usually inside 1-2 minutes (b41: 6 of 6); the porch by
-  0-3 per batch; from the porch the door follows in seconds. `scripts/funnel.py <batch>`.
-- **Water** (`scripts/water.py <batch>`; out = 20 dry ticks in a row):
-  before (b35, b37): 67-70 % of play in water, a stay lasts 343-394 ticks at the median and 2,500-3,300 at the 90th
-  percentile. Now (b40, b41): 43 % of play, stays 142-234 ticks median, 718-922 at the 90th percentile; but it falls in
-  7-8 times per 10 minutes (before 4-5).
-- Regime flag against telemetry: wrong on land in 13-100 % of ticks before (once "dead" it never came back), now 2-17 %;
-  right at the water surface in 61-99 % of ticks (b41), first entry recognised after 2-16 s, later entries at once.
+- **First trip, nothing learned before, current code (b47, b49, b51, b52; 32 seeds): 7 doors**, at 2.2, 2.5, 2.6, 3.4,
+  5.4, 6.5 and 7.7 minutes, none with a death and six of the seven with no water at all. The bridge is reached by 24 of
+  32, the porch by 11. The 40 seeds before the last three changes (b42-b46) gave 1 door.
+- What moved it from 1 in 40 to 7 in 32: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
+  agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
+  being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
+- **Second trip with the memory of one first trip** (b48, b50; `--load runs/touch/b47/s18/state.pt`): 3 doors in 16, at
+  0.7, 1.1 and 1.9 minutes (b48/s26 is a straight walk from the start to the door in 42 s); time in water 8-20 % of
+  play against 40-45 % on first trips - the bad-ground memory carries over. My prediction was 4 of 8: wrong on the
+  rate, right on the time.
+- **Route memory, first version: failed.** After a first-time scene change the targets of the last eight options
+  were stored as landmarks with value 5 x 0.8^k. Second trips with it (b53, b54; memories of b52/s62 and b52/s65):
+  0 doors in 16 (prediction was 5 of 8). Cause seen in the choice pictures: several landmarks were plain grass, so the
+  whole lawn carried value 1-1.3 and the agent walked from one green slope to the next. A second version keeps only
+  landmarks that were unfamiliar when chosen and looks around with the camera when none is in view; first trips for
+  it are in runs/touch/b55 and b56, second trips not read yet.
+- Water (`scripts/water.py`; out = 20 dry ticks in a row): first trips spend 25-45 % of play in water (67-70 % at the
+  start of the day); a stay lasts 230-360 ticks at the median, about 1,000 at the 90th percentile; 5-6 falls per
+  10 minutes.
+- Regime flag against telemetry (b39-b41): right at the water surface in 61-99 % of ticks, wrong on land in 2-17 %
+  (before: wrong on land in 13-100 %, once "controls gone" it never came back).
+- Self known after 136 ticks, controls after 232; one body runs at about 45 ticks/s alone, 8 bodies in 7 min per 8-min batch.
 
 ## What fails, bluntly
 
-- **The door is found by luck of the walk.** Nothing tells the agent the door matters before it has paid. Exploration
-  covers the grounds (150-280 cells of 400 units in 8 min) and the door is one unknown thing among many.
-- **It keeps falling into the moat** (7-8 times per 10 min). Seen in film: it walks onto the steep grass banks and
-  slides in; it picks points whose straight path passes the water's edge; after an exit it sometimes jumps back in.
-  Appearance cannot tell a steep bank from the lawn, and monocular depth shows no cliff.
-- **The motion measure is wrong in water.** With the stick only, Mario turns in place and the camera swings; the
-  measured "speed" has correlation 0.05-0.35 with true speed. Speed-based tests of "does the stick work" therefore
-  fail (three versions tried and dropped: b36-b38). The button-answer test replaced them.
-- Half of the "arrived" outcomes in water were false (the camera pan centres the target). Outcome learning there is
-  noisy. Exits from water are now judged by the regime flag, not by "arrived".
-- Cut-scenes with a moving camera (Lakitu at the bridge) read as "controls gone" until the next test says otherwise.
-- The control test costs play: about 7 % of land ticks in the first minutes (one 8-tick test per ~110 ticks).
-- Raw feature similarity does not tell kinds apart on this game; fitted linear readouts do.
-- No route memory yet, nothing carried between power-ons has been measured, nothing inside the castle is solved.
+- **Four of five first trips still fail inside 8 minutes.** Losses per stage: 8 of 32 never reach the bridge, 13 of 24
+  do not get from the bridge to the porch, 4 of 11 leave the porch without touching the door.
+- **It keeps falling into the moat** (5-6 times per 10 min on a first trip): steep grass banks that look like lawn,
+  paths that pass the water's edge, jumps made by the control test. Monocular depth shows no cliff. Not built yet: a
+  cliff sense from motion parallax (ground ahead that moves less than the plane under the feet predicts).
+- **The motion measure is wrong in water**: with the stick only Mario turns in place and the camera swings; measured
+  "speed" correlates 0.05-0.35 with true speed. Three speed-based tests of "does the stick work" were built and
+  dropped (b36-b38) before the button-answer test.
+- **First time in water costs about 10-18 s before the agent accepts it** (seven failed tests), because a cut-scene with
+  a moving camera looks the same to the test as water does. Text boxes are told apart only by the still image.
+- **The brief prior is weak.** WordNet keeps 63 words, some useless (place, end, spot), some missing (coin, sign);
+  the detector gives "door" 0.3 at 5 m and 0.12 from the lawn; trees score like the castle. It cannot tell what the
+  brief wants from what it merely mentions. A training-time teacher that reads (allowed by H7) is not built; the
+  local models are in ~/models (Qwen3.6-35B-A3B-FP8, Qwen3.8-27B-FP8, Gemma-4) with a vLLM venv.
+- **Value does not point the way.** After a first trip the ground tokens of the whole approach carry value (0.6-0.9
+  on lawn and trees), so a second-trip agent that loses sight of the castle wanders; novelty is spent after one trip.
+- Control tests cost about 7 % of land ticks in the first minutes and make Mario jump where he stands.
+- Half of the "arrived" outcomes in water were false (the camera pan centres the target). Exits are judged by regime.
+- Nothing inside the castle is solved. No map. Raw feature similarity does not tell kinds apart; fitted readouts do.
 
 ## Code (all on branch core)
 
 - couch/agent/see.py (Sight: features, depth, flow, HUD mask), me.py (Self), hands.py (Controls: control tables,
-  regime readout, stick-linear model; Reach), mind.py (Counters, Memory = the linear heads, Poke = text boxes,
-  Tap = the control test, Turn = looking around, Mind = the loop, chooser, harm readout).
-- scripts/play.py (one body from power-on; `--trace` writes per-tick trace.npz for reads), batch.py (seeds in
-  parallel, `--extra=--trace`), funnel.py, water.py, trail.py / choices.py / clip.py / sheet.py (looking at play).
-  scripts/reach.py and probe.py are stale.
+  regime readout, stick-linear model; Reach), mind.py (Counters, Memory = the linear heads and landmarks, Poke = text
+  boxes, Tap = the control test, Turn = looking around, Mind = the loop, chooser, goal, harm readout),
+  words.py (thing-words of the brief by WordNet, found on screen by OWLv2).
+- scripts/play.py (one body from power-on; `--trace` per-tick trace.npz, `--load state.pt`, `--after N` ticks past the
+  stop level, `--no-brief`), batch.py (seeds in parallel, `--extra="..."`), funnel.py (bridge / porch / door), water.py,
+  trail.py / choices.py / clip.py / sheet.py (looking at play).
+- New dependency in ~/venvs/gpu: nltk 3.9.1 with the WordNet corpus (~/nltk_data).
 - Old learner code (scripts/one.py, couch/agent/world.py, ...) is unused except couch/agent/hud.py (the counter reader).
 
 ## How to run
 
 - `~/venvs/gpu/bin/python scripts/play.py --out runs/touch/<name> --minutes 5 --seed 1 --stop-level 6`
-  (film.mp4, choices/*.png, log.jsonl, telem.npy, state.pt). One body runs at about 50 ticks/s alone.
-- `~/venvs/gpu/bin/python scripts/batch.py --out runs/touch/<name> --seeds 1,2,3,4,5,6 --minutes 8 --stop-level 6`
-  then `scripts/funnel.py` and `scripts/water.py` on the batch directory.
+  (film.mp4, choices/*.png, log.jsonl, telem.npy, state.pt).
+- `~/venvs/gpu/bin/python scripts/batch.py --out runs/touch/<name> --seeds 1,2,3,4,5,6,7,8 --minutes 8 --stop-level 6 --extra="--after 150"`
+  then `scripts/funnel.py` and `scripts/water.py` on the batch directory. A second trip adds `--load <state.pt>` to `--extra`.
+- Runs differ between repeats of one seed (GPU arithmetic), so judge on 16+ seeds, not on one batch of 8.
 - Box: two RTX 4090 (cuda:0/1), RTX PRO 5000 (cuda:2, the games render there), 128 GB. Never delete under runs/.
 
 ## Next
 
-1. Stop the falls: keep a margin from bad ground when choosing and walking, blame the ground walked on before a fall,
-   end the jump back in after an exit. 2. Bridge to porch. 3. Carry memory across power-ons and measure the second,
-   third, ... trip to the door (the test of "every success makes the next cheaper"); route memory as needed.
-   4. Inside the castle: lobby, door, painting. 5. Cheaper control tests (watch presses the agent makes anyway).
+1. A route memory that works: read b55/b56 second trips; if landmarks by token still fail, key the memory by the
+   whole view plus the place in the picture (the start view repeats at every power-on). 2. Stop the falls: cliff sense from motion parallax, margin
+   from bad ground, blame the ground walked on before a fall. 3. Something that knows what the brief wants: a
+   training-time teacher that points at the next thing, rarely, with calls counted and falling (H7), or better word
+   grounding. 4. Inside the castle: lobby, the star door, the painting; then the first star. 5. Cheaper control tests.

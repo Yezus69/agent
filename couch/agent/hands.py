@@ -77,7 +77,6 @@ class Controls:
         a, b = obs.tok[torch.from_numpy(near).to(self.dev)].mean(0), obs.tok[torch.from_numpy(body.mask).to(self.dev)].mean(0)
         self.f = torch.cat([a / a.norm(), b / b.norm()]) / 2 ** 0.5
         self.reg += 0.5 * (float(self.f @ self.rth) - self.reg)
-        self.dead = self.reg < (0.1 if self.dead else -0.1)
         if self.dead:
             self.B, self.C = SV @ np.linalg.solve(self.Ms + 0.1 * np.eye(3), self.Mb), np.zeros((NP, 2, 2))
             return
