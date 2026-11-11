@@ -14,7 +14,7 @@ from couch.agent.me import Self
 from couch.agent.see import CELL, GH, GW, D, Sight
 from couch.agent.words import Words
 
-WORTH = {"new": 5.0, "moved": 0.3, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
+WORTH = {"new": 5.0, "moved": 0.0, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
 CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 ROUTE = os.environ.get("TOUCH_ROUTE", "none")
@@ -529,8 +529,9 @@ class Mind:
         if not o.dead0 and status in ("arrived", "under", "bump", "scene", "cut"):
             self.done.append((o.q0.clone(), o.q.clone(), float(o.parts[2]), o.sc0, o.p0.copy()))
 
-        if status in ("arrived", "under", "bump"):
+        if status in ("arrived", "under", "bump") or (status == "cut" and not o.dead0 and o.dist < 8.0):
             self.pending.append((obs.t, torch.stack([o.q, o.q0]), None))
+        if status in ("arrived", "under", "bump"):
             self.mem.add(o.seg, 0.0, None)
             if self.ctl.dead and self.ctl.reg < 0.0:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
