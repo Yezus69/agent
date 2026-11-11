@@ -1,4 +1,4 @@
-# State (2026-11-11): nothing tried on 11-11 beat the agent committed on 11-10 (castle door on 14 of 32 first trips, median 3.3 min); the code is that agent. No course entered, no star. Read this, then H1-H7 in AGENTS.md
+# State (2026-11-11): the committed agent reaches the castle door within 8 minutes on about one first trip in three (22 of 68), stood in front of the Bob-omb painting for minutes without the jump that enters it, and can now find and measure its own move set in 3 minutes. No course entered, no star. Read this, then H1-H7 in AGENTS.md
 
 ## The goal and what is fixed (owner, 11-10)
 
@@ -87,6 +87,26 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 - Regime flag against telemetry (b39-b41): right at the water surface in 61-99 % of ticks, wrong on land in 2-17 %
   (before: wrong on land in 13-100 %, once "controls gone" it never came back).
 - Self known after 136 ticks, controls after 232; one body runs at about 45 ticks/s alone, 8 bodies in 7 min per 8-min batch.
+
+## What 11-11 found with the committed agent
+
+- **The door rate is lower than the 14 of 32 measured on 11-10**: the same code gave 3 of 12 (b88, with two small
+  changes) and 5 of 24 within 8 minutes (b91). Pooled: 22 of 68, about one in three. Comparisons against "14 of 32"
+  below are therefore harsher than they should be.
+- **Given 25 minutes (b91, 24 bodies): 6 enter the castle** (at 2.0, 3.0, 3.1, 4.1, 5.3 and 15.5 min), none enters a
+  course. Two of the six find the Bob-omb Battlefield room by themselves; one (s608) spends about ten minutes in it
+  and stands right in front of the painting (film, tick 8660). It never goes in: entering takes a jump, and the
+  agent's only act on a thing is to walk into it. One body went out through the back door into the courtyard.
+- **Move discovery (new, `TOUCH_MOVES=1`, off by default).** After it knows its body, the agent tries every short
+  program of its first three buttons (a tap, a hold, one then another, one held with another, again on landing: 22
+  programs) from standing, from a run and in the air, and measures what each does to its own body the way it measured
+  the first button (rise in body heights, longest time off the ground, ground covered). First body (m1): 68 trials in
+  3.2 minutes, none lost, still on dry land. By the game's telemetry (evaluation only) the trials included the backward
+  somersault (Z then A standing: 3.19 Mario heights against 1.50 for a jump), the triple jump (A, again on each
+  landing, from a run: 3.31 heights and 20 lengths), the high jump on a held A (1.97), the long jump (Z then A from a
+  run) and the ground pound. The agent's own numbers follow the game's: correlation 0.86 for rise and 0.91 for
+  ground covered over the 68 trials, though its rise saturates for the highest moves (the camera follows).
+  Nothing uses the moves yet. `scripts/moves.py <run>` prints the table against telemetry.
 
 ## What was tried on 11-11 and failed (all batches are first trips from power-on, 8 minutes, judged like the above)
 
@@ -179,9 +199,14 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
 
 ## Next
 
-0. See what the committed agent does inside the castle when given time: b91, 24 bodies, 25 minutes, stop 60 s
-   after a course is entered. A body that dies in a course is put back in front of its painting, so long runs are
+0. Enter a course. The agent gets to the painting and lacks the jump. `TOUCH_TRY=1` (off by default) adds trials at
+   things that stop it or hang above it: lean, or lean and press A, B or Z; the world "answers" if the scene
+   changes, a counter moves, the thing is gone while the rest of the picture stays, or the controls are taken;
+   one ridge head per action on the thing's look; harm or water within 12 s counts against the action. b92 (24
+   bodies, 25 minutes) tests it. A body that dies in a course is put back in front of its painting, so long runs are
    how course play can be studied at all under H4; 8-minute runs only ever measure the walk.
+0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
+   a gap), and offer the moves, not just the three buttons, to the trials on things.
 1. One change at a time on top of the committed agent, 24 bodies each (`batch.py` now spreads bodies over three
    GPUs): (a) a second failed jump before "other controls" after a live stick check; (b) the home stick map as
    the first guess where the usual controls are gone; (c) only then held far goals for things the brief names.

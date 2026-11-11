@@ -16,8 +16,11 @@ from couch.agent.words import Words
 
 WORTH = {"new": 5.0, "moved": 0.0, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
 CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+RING_UP = {0: pad_of(0)[0], 8: pad_of(8)[0]}
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
 ROUTE = os.environ.get("TOUCH_ROUTE", "none")
+MOVES, TRY = os.environ.get("TOUCH_MOVES", "0") == "1", os.environ.get("TOUCH_TRY", "0") == "1"
+NA = 4  # ways to act on a thing that stops me or hangs above me: lean on it, or lean on it and press one of my first three buttons
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
 
@@ -88,6 +91,7 @@ class Memory:
         self.VS, self.VP = z(0, D), z(0, 2)
         self.LQ, self.LV = z(0, D), z(0)
         self.RS, self.RQ, self.RP, self.RV = z(0, D), z(0, D), z(0, 2), z(0)
+        self.Ae, self.be, self.te, self.Pe = z(NA, D, D), z(NA, D), z(NA, D), torch.eye(64, device=self.dev).repeat(NA, 1, 1)
 
     def look(self, tok):
         self.Af *= 0.995
@@ -126,6 +130,18 @@ class Memory:
         self.rise[m][int(np.searchsorted(RISE, rise))] += (outcome, 1.0 - outcome)
         self.dirty = True
 
+    def did(self, q, a, y):
+        # at a thing that looks like q I did a, and the world answered (1), did not (0), or I came to harm soon after (-1)
+        self.Ae[a] += 4.0 * torch.outer(q, q)
+        self.be[a] += 4.0 * q * float(y)
+        self.dirty = True
+
+    def does(self, tok):
+        # what I expect each of my actions to do at things that look like this, and how little I know about it
+        z = tok @ self.E
+        z = z / z.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        return torch.stack([tok @ self.te[a] for a in range(NA)], -1), torch.stack([((z @ self.Pe[a]) * z).sum(-1) for a in range(NA)], -1).clamp(0.0, 1.0)
+
     def refresh(self):
         if not self.dirty:
             return
@@ -142,6 +158,8 @@ class Memory:
         self.tr = torch.stack([E @ torch.linalg.solve(eye + E.T @ self.Ar[m] @ E, E.T @ self.br[m]) for m in (0, 1)])
         Pr = torch.linalg.inv(eye + E.T @ self.Ar.sum(0) @ E)
         self.tq, self.th = E @ (Pr @ (E.T @ self.bq)), E @ (Pr @ (E.T @ self.bh))
+        self.Pe = torch.stack([torch.linalg.inv(eye + E.T @ self.Ae[a] @ E) for a in range(NA)])
+        self.te = torch.stack([E @ (self.Pe[a] @ (E.T @ self.be[a])) for a in range(NA)])
         self.dirty = False
 
     def value(self, tok):
@@ -204,7 +222,7 @@ class Memory:
         return True
 
     def state(self):
-        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "RS", "RQ", "RP", "RV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns")}
+        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "RS", "RQ", "RP", "RV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns", "Ae", "be")}
 
     def load(self, s):
         for k, v in s.items():
@@ -288,6 +306,82 @@ class Swing:
         return 11 if j < 8 or j >= 24 else 13, []
 
 
+class Try:
+    # at a thing that stops me or hangs above me: lean on it, with or without a button, and see whether the world answers
+    def __init__(self, obs, body, o, a, buttons):
+        self.o, self.q, self.k, self.a = o, o.q.clone(), o.k if 0 <= o.k < NEUTRAL else NEUTRAL, a
+        self.held, self.n, self.t0 = [] if a == 0 else [buttons[a - 1]], 0, obs.t
+        self.tok0, self.mask0, self.gone, self.conf0 = obs.tok.clone(), dilate(body.mask, 1), 0, o.conf
+
+    def step(self, obs, body, ctl):
+        n, self.n = self.n, self.n + 1
+        self.gone = 0 if body.seen else self.gone + 1
+        self.o.track(obs, body, ctl)
+        if n >= 16:
+            return None
+        return pad_of(self.k)[0] if n < 6 else 12, self.held if n < 3 else []
+
+    def effect(self, obs, body, hud_tok):
+        # the picture slides as I lean: compare at the slide that explains most, then ask how much still differs
+        t0, t1, best = self.tok0, obs.tok, -1.0
+        free = torch.from_numpy(~(self.mask0 | dilate(body.mask, 1) | hud_tok)).to(t0.device)
+        for dy in range(-2, 3):
+            for dx in range(-3, 4):
+                i0, i1, j0, j1 = max(0, -dy), GH - max(0, dy), max(0, -dx), GW - max(0, dx)
+                keep = free[i0:i1, j0:j1] & free[i0 + dy:i1 + dy, j0 + dx:j1 + dx]
+                if keep.any():
+                    c = (t0[i0:i1, j0:j1] * t1[i0 + dy:i1 + dy, j0 + dx:j1 + dx]).sum(-1)[keep]
+                    best = max(best, 1.0 - float((c < 0.5).float().mean()))
+        o, pic = self.o, 1.0 - best
+        i, j = int(np.clip(o.p[1] // CELL, 0, GH - 1)), int(np.clip(o.p[0] // CELL, 0, GW - 1))
+        there = 0 <= o.p[0] < 320 and 0 <= o.p[1] < 240 and not (body.seen and dilate(body.mask, 1)[i, j])
+        seen = float((obs.tok @ self.q).max())
+        # the thing is gone only if nothing in view looks like it any more while the rest of the picture stayed
+        return {"pic": pic, "conf": o.conf, "thing": bool(there and self.conf0 >= 0.6 and seen < 0.45 and pic < 0.5), "gone": bool(self.gone >= 4 and pic < 0.5)}
+
+
+class Move:
+    # one short button program, tried from standing, from a run or in the air: what it does to my own body is a move I then own
+    def __init__(self, name, frames, posture, k, lift, again=0):
+        self.name, self.frames, self.posture, self.k, self.lift, self.again = name, [list(f) for f in frames], posture, k, lift, again
+        self.pre = {"stand": 4, "run": 8, "air": 4}[posture]
+        self.n, self.ref, self.traj, self.travel, self.seen, self.up, self.t0 = 0, None, [], np.zeros(2), 0, False, None
+
+    def step(self, obs, body, ctl):
+        n, self.n = self.n, self.n + 1
+        if n == 0:
+            self.ref, self.t0 = (body.xy.copy(), max(body.h, 1.0)), obs.t
+        elif body.seen:
+            self.traj.append((body.xy - self.ref[0]) / self.ref[1])
+            self.seen += 1
+            if ctl.last is not None:
+                self.travel += ctl.last[0] / self.ref[1]
+        stick = RING_UP[self.k] if self.posture == "run" else 12
+        if n < self.pre:
+            return stick, [self.lift] if self.posture == "air" and n < 2 else []
+        j = n - self.pre
+        if self.again and j >= len(self.frames) and self.traj:
+            # "again on landing": press once more when I am back down after having been up
+            rise = -self.traj[-1][1]
+            self.up = self.up or rise > 0.3
+            if self.up and rise < 0.12:
+                self.frames, self.up, self.again = self.frames + [[]] * (j - len(self.frames)) + [self.frames[0]] * 2, False, self.again - 1
+        if j >= len(self.frames) + 14:
+            return None
+        return stick, self.frames[j] if j < len(self.frames) else []
+
+    def answer(self):
+        if self.seen < 0.7 * (self.n - 1) or not self.traj:
+            return None
+        tr = np.array(self.traj)
+        up, arc, run = -tr[:, 1] > 0.15, 0, 0
+        for u in up:
+            run = run + 1 if u else 0
+            arc = max(arc, run)
+        # rise: how far my body went up the picture; arc: the longest stretch off the ground (a camera that follows hides height, time in the air does not)
+        return {"rise": float((-tr[:, 1]).max()), "air": int(up.sum()), "arc": arc, "travel": float(np.linalg.norm(self.travel)), "end": float(np.linalg.norm(tr[-1])), "ticks": self.n}
+
+
 class Turn:
     def __init__(self, button, goal, match=None):
         self.b, self.goal, self.k, self.n, self.best, self.match = button, goal, 0, 0, -np.inf, match
@@ -338,6 +432,9 @@ class Mind:
         self.hnew, self.hsA, self.hsb, self.hstick, self.peril = False, np.zeros((2, 2)), np.zeros(2), np.zeros(2), 0.0
         self.flee, self.fled, self.pads = None, np.ones((34, 2)), collections.deque([NEUTRAL] * 20, maxlen=20)
         self.errs = []
+        self.moves, self.move, self.mq = {}, None, None
+        self.trial, self.todo, self.last_o, self.waits = None, [], None, None
+        self.tried, self.fell = collections.deque(maxlen=12), False
 
     def pad(self, k):
         stick, a = pad_of(k)
@@ -453,6 +550,14 @@ class Mind:
         v[hud_tok] = 0.0
         return float(v.max())
 
+    def judge(self, obs, tr, y, e):
+        # what the world answered to what I did at a thing of this look
+        self.mem.did(tr.q, tr.a, y)
+        self.tried.append((obs.t, tr.q, tr.a))
+        self.log.append({"t": obs.t, "try": tr.a, "y": y, "pic": round(e["pic"], 2), "conf": round(e["conf"], 2), "thing": e["thing"], "gone": e["gone"]})
+        if y:
+            self.todo = []
+
     def sight(self, obs, body, hud_tok):
         sim = (obs.tok @ self.goal["q"]).cpu().numpy()
         sim[hud_tok | dilate(body.mask, 2)] = -1.0
@@ -559,6 +664,11 @@ class Mind:
                 far = torch.cat([o.seg[-3:], o.q0[None]])
                 self.mem.add(far, 0.0, -torch.ones(len(far), device=self.dev))
         self.stuck = self.stuck + 1 if status in ("blocked", "bump", "fixed") else 0
+        if TRY and not o.dead0 and not self.ctl.dead and status in ("bump", "under"):
+            # try on it what I have not tried on things of its look, and do again what the world answered (not yet done to death)
+            mean, var = (x[0].cpu().numpy() for x in self.mem.does(o.q[None]))
+            acts = [a for a in range(NA) if (a > 0 or status == "bump") and (var[a] > 0.55 or (mean[a] > 0.3 and var[a] > 0.15))]
+            self.todo, self.last_o = sorted(acts, key=lambda a: -(mean[a] + var[a] ** 0.5)), o
         if status == "hazard" and 0 <= o.k < NEUTRAL:
             self.retreat = [(o.k + 8) % 16] * 3
         self.stall = self.stall or status in ("blocked", "bump")
@@ -657,7 +767,35 @@ class Mind:
             if self.sig is not None and self.ctl.f is not None:
                 self.ctl.evidence(self.ctl.f, 1.0)
             self.log.append({"t": obs.t, "sign": None if sig is None else np.round(sig, 2).tolist()})
-            self.tap, self.t_ask, self.mode = None, obs.t, "play"
+            self.tap, self.t_ask, self.mode = None, obs.t, "moves" if MOVES and self.sig is not None else "play"
+        if self.mode == "moves":
+            b = self.buttons[:3]
+            if self.mq is None:
+                # every short program of my first three buttons: a tap, a hold, one then another, one held with another, again on landing
+                progs = [("none", [], 0)] + [(x, [[x]] * 2, 0) for x in b] + [(x + "_", [[x]] * 6, 0) for x in b]
+                progs += [(x + ">" + y, [[x]] * 2 + [[]] + [[y]] * 2, 0) for x in b for y in b]
+                progs += [(x + "+" + y, [[x]] * 2 + [[x, y]] * 2 + [[x]] * 2, 0) for x in b for y in b if x != y]
+                progs += [(b[0] + "~" * n, [[b[0]]] * 2, n) for n in (1, 2)]
+                self.mq = [(name, fr, again, pos) for pos in ("stand", "run", "air") for name, fr, again in progs if pos == "run" or not again]
+            if self.move is None and self.mq and body.seen and (self.ctl.mobility() or 0.0) < 0.2:
+                name, fr, again, pos = self.mq.pop(0)
+                # runs go out and back, so that I stay about where I am
+                self.move = Move(name, fr, pos, 0 if len(self.mq) % 2 else 8, b[0], again)
+            if self.move is not None:
+                p = self.move.step(obs, body, self.ctl)
+                if p is not None:
+                    self.info["mode"] = "move"
+                    self.khist.append(-1)
+                    return p
+                a, m = self.move.answer(), self.move
+                if a is not None:
+                    self.moves[(m.name, m.posture)] = a
+                self.log.append({"t": obs.t, "move": m.name, "posture": m.posture, "t0": m.t0} | ({k: round(v, 2) for k, v in a.items()} if a else {"lost": True}))
+                self.move = None
+            if self.mq or self.move is not None:
+                self.khist.append(NEUTRAL)
+                return 12, []
+            self.t_ask, self.mode = obs.t, "play"
 
         self.contact(obs, body, hud_tok)
         self.danger(obs)
@@ -667,6 +805,11 @@ class Mind:
             self.khist.append(NEUTRAL)
             return 12, []
         if any(k in ("new", "moved", "life") for k, _, _ in ev):
+            tr = self.trial or (self.waits[0] if self.waits is not None else None)
+            if tr is not None and not any(k == "life" for k, _, _ in ev):
+                self.mem.did(tr.q, tr.a, 1.0)
+                self.log.append({"t": obs.t, "try": tr.a, "y": 1.0, "scene": True})
+            self.trial, self.todo, self.waits = None, [], None
             self.goal = None
             if self.opt is not None:
                 self.finish(obs, "scene")
@@ -682,6 +825,14 @@ class Mind:
             self.done.clear()
         if any(k == "hurt" for k, _, _ in ev) and self.opt is not None:
             self.finish(obs, "hurt")
+        if (self.ctl.dead and not self.fell) or any(k == "hurt" or (k == "life" and n < 0) for k, n, _ in ev):
+            # harm, or the loss of my usual controls, soon after a trial counts against it
+            for t0, q, a in self.tried:
+                if obs.t - t0 <= 120:
+                    self.mem.did(q, a, -1.0)
+                    self.log.append({"t": obs.t, "try": a, "y": -1.0, "blamed": obs.t - t0})
+            self.tried.clear()
+        self.fell = self.ctl.dead
         if self.opt is not None and self.opt.dead0 != self.ctl.dead:
             self.finish(obs, "out" if self.opt.dead0 else "sunk")
         if self.flee is not None and any(k == "heal" for k, _, _ in ev):
@@ -720,6 +871,24 @@ class Mind:
             k = self.retreat.pop(0)
             self.khist.append(k)
             return self.pad(k)
+        if self.trial is None and self.todo and body.seen and not self.ctl.dead and not self.nope:
+            self.trial, self.waits = Try(obs, body, self.last_o, self.todo.pop(0), self.buttons), None
+        if self.trial is not None:
+            p = self.trial.step(obs, body, self.ctl)
+            if p is not None:
+                self.info["mode"] = f"try{self.trial.a}"
+                self.khist.append(-1)
+                return p
+            e, tr = self.trial.effect(obs, body, hud_tok), self.trial
+            took = any(k in ("coin", "star") and te >= tr.t0 for te, k, _ in self.events)
+            if e["thing"] or e["gone"] or took:
+                self.judge(obs, tr, 1.0, e)
+            elif e["pic"] > 0.15 and self.sig is not None:
+                # the picture changed some: is it still me at the controls? (a message or a scene takes them away)
+                self.ask, self.askf, self.waits = Tap(self.buttons[0], self.sig), self.ctl.f, (tr, e)
+            else:
+                self.judge(obs, tr, 0.0, e)
+            self.trial, self.t_ask = None, obs.t
         if self.rest > 0 or not body.seen:
             self.rest -= 1
             self.khist.append(NEUTRAL)
@@ -752,6 +921,9 @@ class Mind:
                     out, self.nope = "doubt", self.nope + 1
                     self.swing = Swing(float(np.sign(c.fast[12, 0] - c.fast[4, 0])) or 1.0)
             self.log.append({"t": obs.t, "ask": out, "e": None if e is None else round(e, 2), "reg": round(c.reg, 2), "strange": round(c.strange(), 2)})
+            if self.waits is not None:
+                self.judge(obs, self.waits[0], 1.0 if e is not None and e < 0.25 else 0.0, self.waits[1])
+                self.waits = None
             self.ask, self.t_ask, self.stall = None, obs.t, False
         if self.swing is not None:
             p = self.swing.step(obs)
