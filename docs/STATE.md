@@ -112,7 +112,9 @@ dodges without anyone pointing, and it is the same for a game with other buttons
   (b95/s809) a body stands 23 minutes at the key door under "You need a key to open this door": the bad-ground guard
   cancelled every option on its first tick (3,546 times, the dark message box reads as bad ground), so no pad was
   pushed, and the still-picture counter only ran while a pad was pushed. Fixed in the tree: a picture that has not
-  changed for 10 s starts the button poke whatever the agent thought it was doing. b96 measures it.
+  changed for 10 s starts the button poke whatever the agent thought it was doing. Measured in b96: 116 of 18,133
+  in-castle ticks standing 30 s or more (0.6 %, before 24-25 %); button pokes outdoors unchanged (1.2 a body
+  against 0.8).
 - **Move discovery (new, `TOUCH_MOVES=1`, off by default).** After it knows its body, the agent tries every short
   program of its first three buttons (a tap, a hold, one then another, one held with another, again on landing: 22
   programs) from standing, from a run and in the air, and measures what each does to its own body the way it measured
@@ -246,6 +248,12 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
    b95 (24 bodies, 40 minutes; trials on brief-named things, no lead-back memory): 8 enter the castle (2.4, 4.4,
    8.5, 11.7, 14.6, 33.1, 34.1, 36.0 min), no course (a fourth wrong prediction; I had said one chance in three),
    6 deaths; one body reached the Bob-omb room 25 s before its run ended.
+   b96 (the same with the frozen-picture fix): only 3 of 24 enter the castle (5.8, 31.5, 38.5 min; 60 % of play
+   in water), no course; the one body with time inside (27 min) passed doors 31 times, spent 7 min back outside
+   and touched the Bob-omb room for 3 s. Over b91-b96, 33 bodies got inside in 25-40 minutes and 4 found the
+   Bob-omb room. What stands between the agent and a course, in the order met: the walk (about one body in three
+   gets in, and the water decides it), finding the room (about one in eight of those inside), and the jump at the
+   painting, which no body has yet tried there.
 0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
    a gap), and offer the moves, not just the three buttons, to the trials on things.
 1. One change at a time on top of the committed agent, 24 bodies each (`batch.py` now spreads bodies over three
