@@ -435,7 +435,7 @@ class Mind:
         self.pending, self.events, self.dark0, self.post = collections.deque(), [], None, None
         self.trace = collections.deque(maxlen=160)
         self.chosen = collections.deque()
-        self.stuck = self.blind = self.rest = self.calm = 0
+        self.stuck = self.blind = self.rest = self.calm = self.idle = 0
         self.grays = collections.deque(maxlen=5)
         self.log, self.info = [], {}
         self.recent = collections.deque(maxlen=12)
@@ -832,6 +832,8 @@ class Mind:
         self.danger(obs)
         self.blind = 0 if (body.seen or obs.dark) else self.blind + 1
         self.calm = self.calm + 1 if obs.moved < 0.5 and not obs.dark and (self.khist[-1] != NEUTRAL or self.nope) else (self.calm if self.khist[-1] == NEUTRAL else 0)
+        # a picture that has not changed for ten seconds, whatever I thought I was doing: something waits for a button
+        self.idle = self.idle + 1 if obs.moved < 0.5 and not obs.dark else 0
         if obs.dark:
             self.khist.append(NEUTRAL)
             return 12, []
@@ -890,7 +892,8 @@ class Mind:
                 self.khist.append(self.flee[0])
                 self.pads.append(self.flee[0])
                 return self.pad(self.flee[0])
-        if self.poke is None and (self.calm >= 45 or self.blind >= 30):
+        if self.poke is None and (self.calm >= 45 or self.blind >= 30 or self.idle >= 100):
+            self.idle = 0
             self.poke = Poke(obs, self.buttons[:3] + self.buttons[-1:])
             if self.opt is not None:
                 self.finish(obs, "cut")

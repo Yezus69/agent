@@ -107,6 +107,12 @@ dodges without anyone pointing, and it is the same for a game with other buttons
   course. Two of the six find the Bob-omb Battlefield room by themselves; one (s608) spends about ten minutes in it
   and stands right in front of the painting (film, tick 8660). It never goes in: entering takes a jump, and the
   agent's only act on a thing is to walk into it. One body went out through the back door into the courtyard.
+- **A quarter of the time inside the castle was lost frozen in front of a message** (found 11-11 evening). Standing
+  in one place for 30 s or more took 9,491 of 37,543 in-castle ticks in b91 and 14,902 of 61,379 in b95. On film
+  (b95/s809) a body stands 23 minutes at the key door under "You need a key to open this door": the bad-ground guard
+  cancelled every option on its first tick (3,546 times, the dark message box reads as bad ground), so no pad was
+  pushed, and the still-picture counter only ran while a pad was pushed. Fixed in the tree: a picture that has not
+  changed for 10 s starts the button poke whatever the agent thought it was doing. b96 measures it.
 - **Move discovery (new, `TOUCH_MOVES=1`, off by default).** After it knows its body, the agent tries every short
   program of its first three buttons (a tap, a hold, one then another, one held with another, again on landing: 22
   programs) from standing, from a run and in the air, and measures what each does to its own body the way it measured
@@ -237,6 +243,9 @@ Code of every attempt is kept as a patch beside its runs (`runs/touch/b84/teache
    and 87,997 back outside (before, about a third outside); once a body has gone out and come back in, the front
    door seen from outside carries the penalty and it stays out. So the trials have still not been tested at the
    painting, and three predictions of a course entry in a row were wrong (b92, b93, b94).
+   b95 (24 bodies, 40 minutes; trials on brief-named things, no lead-back memory): 8 enter the castle (2.4, 4.4,
+   8.5, 11.7, 14.6, 33.1, 34.1, 36.0 min), no course (a fourth wrong prediction; I had said one chance in three),
+   6 deaths; one body reached the Bob-omb room 25 s before its run ended.
 0b. Use the moves: choose the move whose measured rise and reach cover what a target needs (a ledge above a jump,
    a gap), and offer the moves, not just the three buttons, to the trials on things.
 1. One change at a time on top of the committed agent, 24 bodies each (`batch.py` now spreads bodies over three
