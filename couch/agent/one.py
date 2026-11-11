@@ -234,10 +234,6 @@ class Net(nn.Module):
         self.register_buffer("fast_rb", torch.zeros(0))
         self.register_buffer("fast_rmu", torch.zeros(0))
         self.register_buffer("fast_w2", torch.zeros(NA, 0))
-        self.register_buffer("fast_gv", torch.zeros(0, 0))
-        self.register_buffer("fast_gu", torch.zeros(NA, 0))
-        self.register_buffer("fast_gq", torch.zeros(NQ + 1, 0))
-        self.register_buffer("fast_gk", torch.zeros(0))
         self.register_buffer("fast_h", torch.zeros(0))
         self.register_buffer("fast_v", torch.zeros(0))
         self.register_buffer("fast_b", torch.zeros(NA))
@@ -286,27 +282,14 @@ class Net(nn.Module):
         z = (h.float() - self.fast_mu) / self.fast_sd
         return torch.cat([z, torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu], -1)
 
-    def own_gene(self):
-        return (self.fast_gv[None], self.fast_gu[None], self.fast_gq[None]) if self.fast_gv.numel() else None
-
-    def act(self, h, e, g=None):
+    def act(self, h, e):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
         z = (h.float() - self.fast_mu) / self.fast_sd
         r = torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu
         f = z @ self.fast_w.T + r @ self.fast_w2.T + self.fast_b
-        g = self.own_gene() if g is None else g
-        if g is not None:
-            f = f + gene_out(torch.cat([z, r], -1), g[0], g[1])
         return self.pi[2](self.pi[1](x)).float() + FASTCAP * torch.tanh(f / FASTCAP)
-
-
-def gene_out(x, v, u):
-    b = v.shape[0]
-    x = x.float().view(b, -1, x.shape[-1])
-    p = torch.einsum("bnd,bdk->bnk", x, v.float()) / x.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-    return torch.einsum("bnk,bok->bno", p, u.float()).reshape(-1, u.shape[1])
 
 
 def fit_state(net, sd):
@@ -372,7 +355,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, g=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -380,19 +363,16 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     gg = None if goal is None else goal.repeat_interleave(n, 0)
     idx = torch.arange(B * n, device=dev) % n
     half = (idx < n // 2)[:, None]
-    rows = lambda v: v.to(dev).float().repeat_interleave(n) if torch.is_tensor(v) else v
-    calm = idx >= ((n - torch.round(still.to(dev).float() * n)).long().repeat_interleave(n) if torch.is_tensor(still) else n - int(round(still * n)))
-    cdmg, opt = rows(cdmg), rows(opt)
-    pw_on = bool((pw > 0).any()) if torch.is_tensor(pw) else bool(pw)
+    calm = idx >= n - int(round(still * n))
     s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
-    p0 = net.prog(hh).float()[:, 0] if pw_on and not by_goal else None
-    lg0 = (net.act(h, eff) if g is None else net.act(h, eff, g=g)).float()
+    p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
+    lg0 = net.act(h, eff).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
     death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
-        lp = (net.act(hh, None if ee is None else ee.flatten(1)) if g is None else net.act(hh, None if ee is None else ee.flatten(1), g=g)).float()
+        lp = net.act(hh, None if ee is None else ee.flatten(1)).float()
         lg = lp if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), lp)
         pad = sample(lg, gen)
         pad[calm, 0] = STILL
@@ -427,13 +407,12 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         disc *= GAMMA ** CHUNK
     if not by_goal:
         rise = 0.5 * gain + 0.5 * last
-        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + rows(pw) * rise
-        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + rows(pw) * rise
+        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
+        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
-    kap = kappa.to(dev).float().view(B, 1) if torch.is_tensor(kappa) else kappa
-    f = (score - score.max(-1, keepdim=True).values) / (kap * m.clamp(min=1e-8))
+    f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
     w = f.softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
