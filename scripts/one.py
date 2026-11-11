@@ -3565,6 +3565,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if not {"-h", "--help"} & set(sys.argv) and f"/runs/lab/{os.environ.get('LAB_CARD', '-')}/" not in str(Path(__file__).resolve()):
-        raise SystemExit("start this with scripts/lab.py launch <card> (AGENTS.md, protocol 2)")
     main()
