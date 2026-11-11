@@ -18,7 +18,6 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, live, mem_tick, move_code, own_pay, publish, spread, train_loss, windows
 
-SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
 
 
@@ -42,96 +41,12 @@ def npz_memmap(path, key):
     return np.memmap(path, dtype=dtype, mode="r", offset=data, shape=shape, order="F" if fortran else "C")
 
 
-def sensed_pain(sc, lid, order, need=3):
-    hp = np.where(sc[..., 1].astype(np.float32) > 0.5, np.rint(sc[..., 0].astype(np.float32) * 8), -1).astype(np.int16)
-    out = np.zeros(hp.shape, np.float32)
-    for b in range(hp.shape[1]):
-        ref, ref_lid, run_v, run_n = -1, None, -1, 0
-        for k in order:
-            v, l = int(hp[k, b]), int(lid[k, b])
-            if l != ref_lid:
-                ref, ref_lid, run_v, run_n = -1, l, -1, 0
-            if v < 0:
-                run_n = 0
-                continue
-            run_n = run_n + 1 if v == run_v else 1
-            run_v = v
-            if run_n >= need:
-                if 0 <= v < ref:
-                    out[k, b] = ref - v
-                ref = v
-    return out
-
-
-class Frozen:
-    def __init__(self, path, pp=None, final=1500, pl=None):
-        z = np.load(path)
-        self.x = npz_memmap(path, "x")
-        self.c, self.n = self.x.shape[:2]
-        self.meta = np.array([int(z["t"]), 0, 0, 0])
-        for k in ("a", "r", "G", "f", "dead", "h"):
-            setattr(self, k, np.ascontiguousarray(z[k]))
-        live = "jd" in z.files
-        sc = np.asarray(z["sc"]) if "sc" in z.files else np.zeros((self.c, self.n, NSC), np.float16)
-        self.sc = (sc if live or sc.shape[-1] == NSC else sc[..., SC_KEEP]).astype(np.float16)
-        self.lit = np.asarray(z["lit"]) if live else np.ones((self.c, self.n), bool)
-        self.lid = np.asarray(z["lid"]) if live else np.zeros((self.c, self.n), np.int32)
-        self.rt = np.asarray(z["rt"]) if live else np.full((self.c, self.n), np.nan, np.float16)
-        self.pp = np.asarray(z["pp"]) if live else np.load(pp) if pp and pp != "-" else np.zeros((self.c, self.n, NA), np.float16)
-        self.tg = np.asarray(z["tg"]) if live else np.tile(np.arange(self.n, dtype=np.int16), (self.c, 1))
-        self.adv = np.asarray(z["adv"]) if "adv" in z.files else np.full((self.c, self.n, 4), -1, np.int16)
-        self.ev = np.asarray(z["ev"]) if "ev" in z.files else np.full((self.c, self.n), -1, np.int8)
-        self.mem = np.asarray(z["mem"]) if "mem" in z.files else np.zeros((self.c, self.n, NMEM), np.float16)
-        self.att = np.asarray(z["att"]) if "att" in z.files else np.full((self.c, self.n), -1, np.int16)
-        self.pl = np.load(pl).astype(np.int16) if pl and pl != "-" else np.asarray(z["pl"]) if "pl" in z.files else np.full((self.c, self.n), -1, np.int16)
-        mode = np.asarray(z["mode"]) if "mode" in z.files else None
-        self.kw = np.where(mode == 3, 0.0, 1.0).astype(np.float16) if mode is not None and "kw" not in z.files else np.asarray(z["kw"]) if "kw" in z.files else np.ones((self.c, self.n), np.float16)
-        self.vp = np.full((self.c, self.n), np.nan, np.float16)
-        order = (self.t + np.arange(self.c)) % self.c if self.t >= self.c else np.arange(self.t)
-        if not live:
-            o2 = (self.t + np.arange(self.c)) % self.c
-            self.lid[o2] = np.cumsum(self.f[o2], 0).astype(np.int32)
-        pain = np.asarray(z["pain"], np.float32) if "pain" in z.files else np.zeros((self.c, self.n), np.float32)
-        self.pain = np.abs(pain) if np.abs(pain).sum() > 0 else sensed_pain(self.sc, self.lid, order)
-        if live:
-            self.jd = np.asarray(z["jd"])
-        else:
-            o2 = (self.t + np.arange(self.c)) % self.c
-            self.jd = np.zeros((self.c, self.n), bool)
-            self.jd[o2[: self.c - final]] = True
-
-    @property
-    def t(self):
-        return int(self.meta[0])
-
-    def lo(self):
-        return max(0, self.t - self.c)
-
-
-def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
-    q = queue.Queue(depth)
-
-    def work(k):
-        rng = np.random.default_rng([seed, k])
-        while True:
-            i = rng.choice(len(rings), p=weights)
-            s, b = windows(rings[i], rng, B, T, bodies=bodies[bodies < rings[i].n])
-            q.put(fetch(rings[i], s, b, T, "cpu", rng=rng))
-
-    for k in range(2):
-        threading.Thread(target=work, args=(k,), daemon=True).start()
-    while True:
-        bt = q.get()
-        yield {k: v.to(dev, non_blocking=True) for k, v in bt.items()}
-
-
 def weights_for(a):
-    return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
-            "kl": a.kl, "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
-            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
+    return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "pi": getattr(a, "pi", 10.0),
+            "keep": getattr(a, "keep", 1.0), "out": 1.0, "unit": a.coin_pay, "worth": a.star_pay / a.coin_pay, "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
+            "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
             "mem": getattr(a, "mem", 0.0), "cf": getattr(a, "cf", 0.0), "cf_neg": getattr(a, "cf_neg", 4), "cf_tau": getattr(a, "cf_tau", 0.05), "cf_hard": getattr(a, "cf_hard", 0.0),
-            "re": getattr(a, "re", 0.0), "re_n": getattr(a, "re_n", 16), "re_k": getattr(a, "re_k", 10), "pw": getattr(a, "pw", 1.0), "cdmg": getattr(a, "cdmg", 0.1),
-            "plan_death": getattr(a, "plan_death_cost", 1.0), "awr_pos": float(getattr(a, "awr_pos", 0)), "ent_floor": getattr(a, "ent_floor", 0.0)}
+            "ent_floor": getattr(a, "ent_floor", 0.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -160,6 +75,29 @@ def load_net(path, dev):
     if missing:
         s = dict(s, opt=None)
     return net.eval(), s
+
+
+def words_of(sentences, brief):
+    from transformers import AutoModel, AutoTokenizer
+    p = Path.home() / "models" / "embeddinggemma-2"
+    tok, m = AutoTokenizer.from_pretrained(p), AutoModel.from_pretrained(p).eval()
+    ref = [x.strip(" -") for x in brief.splitlines() if len(x.strip(" -")) > 20]
+    with torch.no_grad():
+        b = tok(list(sentences) + ref, return_tensors="pt", padding=True, truncation=True, max_length=128)
+        h, k = m(**b).last_hidden_state.float(), b["attention_mask"][..., None].float()
+    e = torch.nn.functional.normalize((h * k).sum(1) / k.sum(1), dim=-1)
+    return torch.nn.functional.normalize(e[:len(sentences)] - e[len(sentences):].mean(0), dim=-1)
+
+
+def tell(net, known, sentences, brief, words=words_of):
+    new = [g for g in dict.fromkeys(sentences) if g not in known]
+    if len(known) + len(new) > net.words.shape[0]:
+        raise SystemExit(f"the goal table holds {net.words.shape[0]} sentences")
+    if new:
+        with torch.no_grad():
+            net.words[len(known):len(known) + len(new)] = words(new, brief).to(net.words)
+    known = list(known) + new
+    return known, np.array([known.index(g) for g in sentences])
 
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -319,14 +257,14 @@ class Archive:
             th.join()
 
 
-def pick_reviews(cand, spans, k, rng):
+def pick_reviews(cand, spans, k, rng, new_only=False):
     sp = [spans.get((q[0], q[1]), (0, 0, -1e9, "", -1e9, 0)) for q in cand]
     claim = np.array([x[4] if len(x) > 4 else x[2] for x in sp])
     new = np.array([x[5] if len(x) > 5 else 0 for x in sp])
     order = np.argsort(-claim, kind="stable")
-    hot = [cand[j] for j in order[:k // 2]]
+    hot = [cand[j] for j in order[:k // 2] if not new_only or claim[j] > 0 or new[j] > 0]
     nov = [cand[j] for j in sorted(order[k // 2:], key=lambda j: -new[j])[:k // 4] if new[j] > 0]
-    rest = [q for q in cand if q not in hot and q not in nov]
+    rest = [] if new_only else [q for q in cand if q not in hot and q not in nov]
     return hot, nov, hot + nov + [rest[j] for j in rng.permutation(len(rest))[:k - len(hot) - len(nov)]]
 
 
@@ -438,8 +376,8 @@ class Lives:
         self.claim, self.new, self.fires, self.peak = np.zeros(n), np.zeros(n, int), np.zeros(n, int), np.full(n, -1.0)
         self.spans, self.star_at, self.coins = {}, {}, np.zeros(n, int)
 
-    def end(self, i, t, why, lay=0):
-        jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4), "coins": int(self.coins[i]),
+    def end(self, i, t, why, lay=0, plan=1):
+        jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "plan": int(plan), "paid": round(float(self.paid[i]), 4), "coins": int(self.coins[i]),
                           "vpeak": round(float(self.vpeak[i]), 4), "claim": round(float(self.claim[i]), 4), "new_places": int(self.new[i]), "fires": int(self.fires[i]),
                           "peak": round(float(self.peak[i]), 4), "lay": int(lay)})
         star = 1e6 if why == "star" else 0.0
@@ -599,6 +537,7 @@ class Thinker:
                        "still": {"type": "boolean"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still"],
                        "additionalProperties": False}
         self.rng = np.random.default_rng([a.seed, 7])
+        self.goal_of, self.gvotes = (lambda i: ""), {}
         self.pool = ThreadPoolExecutor(8)
         self.jpg, self.lid = {}, {}
         self.cur, self.born = np.full(lives.n, -1), np.zeros(lives.n, int)
@@ -684,7 +623,7 @@ class Thinker:
         return [q for q in (self.mile_id(k[0], n, held) for n, _ in self.ladder(m, held, most + 1)[1:]) if q >= 0]
 
     def vote_miles(self):
-        return np.array([self.votes.get(tuple(sorted(self.held_names.get(i, []))), self.cur_mile) for i in range(self.lives.n)])
+        return np.array([self.gvotes[self.goal_of(i)] if self.goal_of(i) in self.gvotes else self.votes.get(tuple(sorted(self.held_names.get(i, []))), self.cur_mile) for i in range(self.lives.n)])
 
     def current(self):
         return list(dict.fromkeys(m for m in [self.cur_mile] + sorted(self.votes.values()) if m >= 0))
@@ -712,7 +651,8 @@ class Thinker:
         rub = self.book(h, mine)
         if rub is None:
             return None
-        return [x for x in rub if not any(same_star(x.get("star"), q) for q in mine)] or rub
+        rub = [x for x in rub if not any(same_star(x.get("star"), q) for q in mine)] or rub
+        return [x for x in rub if same_star(x.get("star"), self.goal_of(int(i)))] or rub
 
     def took(self, i):
         name = self.canon(self.mile_text.get(int(self.body_miles()[i]), ("",))[0])
@@ -782,9 +722,9 @@ class Thinker:
                 return key, next((q for q, x in enumerate(st.get("milestones", [])) if key_of(x.get("name")) == key_of(key[1])), -1)
         return key, -1
 
-    def vote(self, held=(), need=3):
+    def vote(self, held=(), need=3, goal=""):
         star_of = lambda m: (self.rank(m)[0] or ("?",))[0]
-        hist = [(m, q) for m, q, h in self.mile_hist if h in (-1, len(held)) and not any(same_star(star_of(m), s) for s in held)][-24:]
+        hist = [(m, q) for m, q, h in self.mile_hist if (same_star(star_of(m), goal) if goal else h in (-1, len(held)) and not any(same_star(star_of(m), s) for s in held))][-24:]
         if not hist:
             return -1
         star = collections.Counter()
@@ -803,6 +743,7 @@ class Thinker:
         keys = {()} | {tuple(sorted(v)) for i, v in self.held_names.items() if 0 <= int(i) < self.lives.n}
         self.votes = {k: self.vote(k) for k in keys}
         self.cur_mile = self.votes[()]
+        self.gvotes = {g: self.vote(goal=g) for g in {self.goal_of(i) for i in range(self.lives.n)} if g}
 
     @staticmethod
     def enc(f):
@@ -1057,7 +998,7 @@ class Thinker:
         if getattr(self.s2, "capped", False) and time.time() >= self.t_meter:
             self.t_meter = time.time() + 1800.0
             w = self.s2.meter()
-            if w is not None and w < self.s2.max_weekly:
+            if w is not None and w < self.s2.max_weekly and not self.s2.spent():
                 self.s2.capped = False
         self.stats["capped"] = bool(getattr(self.s2, "capped", False))
         if self.pending and all(p["fut"].done() for p in self.pending):
@@ -1083,7 +1024,7 @@ class Thinker:
         cand = [q for q in self.queue if q[3] - q[2] >= 10 * self.a.min_life]
         if not cand:
             return
-        hot, nov, pick = pick_reviews(cand, self.lives.spans, self.a.judge_review, self.rng)
+        hot, nov, pick = pick_reviews(cand, self.lives.spans, self.a.judge_review, self.rng, bool(getattr(self.a, "judge_new", 0)))
         self.stats["picked_claim"] = self.stats.get("picked_claim", 0) + len(hot)
         self.stats["picked_new"] = self.stats.get("picked_new", 0) + len(nov)
         sent = 0
@@ -1356,22 +1297,28 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     res = Ring(a.reserve, 1, rarrays) if rarrays is not None else None
     vault = Ring(a.vault, 1, varrays) if varrays is not None else None
     net, s = load_net(a.ckpt, dev)
+    goals = list(s.get("goals", []))
+    if (run / "goals.pt").exists():
+        g = torch.load(run / "goals.pt", map_location=dev, weights_only=False)
+        net.words.copy_(g["words"])
+        goals = list(g["goals"])
     net.train()
     th = TwoHot().to(dev)
     if getattr(a, "train_only", ""):
         for name, p_ in net.named_parameters():
             p_.requires_grad_(name.startswith(tuple(a.train_only.split(","))))
     params = [p_ for p_ in net.parameters() if p_.requires_grad]
-    opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
-    if s.get("opt") and s.get("kind") == "one" and s.get("live") and len(s["opt"]["param_groups"][0]["params"]) == len(params):
+    lin = [p_ for name, p_ in net.named_parameters() if p_.requires_grad and name.startswith("fast_")]
+    opt = torch.optim.AdamW([{"params": [p_ for p_ in params if all(p_ is not q for q in lin)]}, {"params": lin, "lr": 10 * a.lr}], lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
+    if s.get("opt") and s.get("kind") == "one" and s.get("live") and [len(g["params"]) for g in s["opt"]["param_groups"]] == [len(g["params"]) for g in opt.param_groups]:
         opt.load_state_dict(s["opt"])
-        for g in opt.param_groups:
-            g["lr"] = a.lr
+        for g, lr in zip(opt.param_groups, (a.lr, 10 * a.lr)):
+            g["lr"] = lr
     updates = int(s.get("updates", 0))
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
     w = weights_for(a)
-    save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates} | ({"opt": opt.state_dict()} if full else {}), path)
+    save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
     t0 = t_pub = t_log = t_keep = time.time()
@@ -1463,6 +1410,15 @@ def atomic(save, path):
     os.replace(tmp, path)
 
 
+def own_terms(ring, star_pay):
+    ring.vp[:], ring.wp[:], ring.pp[:], ring.won[:] = np.nan, np.nan, 0.0, False
+    n = 0
+    for s, b in np.argwhere(ring.cnt >= 0.8 * star_pay):
+        row = ring.lo() + (int(s) - ring.lo()) % ring.c
+        n += ring.win(row, int(b)) > 0
+    return n
+
+
 def relabel_steps(ring, check_pay, near=5):
     n = 0
     for b in range(ring.n):
@@ -1495,7 +1451,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step
+    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1510,6 +1466,13 @@ def play(a):
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
+    known, gid = list(s0.get("goals", [])), np.full(n, -1)
+    if a.goal:
+        from couch.configs import load as game_config
+        known, ids = tell(net, known, [g.strip() for g in a.goal.split("|") if g.strip()], game_config("sm64")["brief"])
+        gid = ids[np.arange(n) % len(ids)]
+    torch.save({"words": net.words.cpu(), "goals": known}, run / "goals.pt")
+    gid_t = torch.as_tensor(gid, device=dev)
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 512, n)
     dump = Dump(run, a.dump) if a.dump else None
@@ -1536,7 +1499,8 @@ def play(a):
         filled = {name: densify(r_, by_seg=r_ is not ring) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}
         print(json.dumps({"densified": filled}), flush=True)
     if learn and src is not None:
-        print(json.dumps({"star_steps_relabelled": {name: relabel_steps(r_, a.check_pay) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}), flush=True)
+        print(json.dumps({"star_steps_relabelled": {name: relabel_steps(r_, a.check_pay) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None},
+                          "star_lives": {name: own_terms(r_, a.star_pay) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}), flush=True)
     if learn and a.death_cost > 0:
         print(json.dumps({"repriced_deaths": {name: reprice(r_, a.death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}),
               flush=True)
@@ -1568,11 +1532,11 @@ def play(a):
     lid0 = int(ring.lid[: min(ring.t, ring.c)].max()) + 1 if ring.t else 0
     lives, scal = Lives(run, n, lid0), Scalars(n)
     s2 = thinker = places = None
-    if learn and a.judge_every > 0:
+    if learn and a.judge_every > 0 and a.judge_tokens > 0:
         from couch.agent.s2 import S2
         from couch.agent.judge import BASE, DEV
         from couch.configs import load as game_config
-        s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap, base=BASE, instructions=DEV, timeout=900.0, workers=a.judge_workers)
+        s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap, base=BASE, instructions=DEV, timeout=900.0, workers=a.judge_workers, budget=int(a.judge_tokens * 1e6))
         (run / "rubrics").mkdir(parents=True, exist_ok=True)
         rub_dir = src / "rubrics" if src is not None and (src / "rubrics").exists() else Path(a.judge_rubric_dir) if a.judge_rubric_dir else None
         for q in sorted(rub_dir.glob("stars*.json")) if rub_dir else []:
@@ -1584,6 +1548,8 @@ def play(a):
         places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from)
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0), places)
         thinker.res, thinker.vault = reserve, vault
+        thinker.goal_of = lambda i: known[gid[i]] if gid[i] >= 0 else ""
+        thinker.regroup()
     cache = Cache(net, n, dev)
     mem_on = a.mem > 0 or live(net.mem_out)
     mem_now = torch.zeros(n, NMEM, device=dev)
@@ -1618,7 +1584,7 @@ def play(a):
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
-    m_pub = llm0 = 0
+    m_pub = llm0 = tok0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0,
@@ -1630,7 +1596,7 @@ def play(a):
     secs = collections.Counter()
 
     def layer(i):
-        return int(counters.held(i)) if counters is not None else 0
+        return int(gid[i]) if gid[i] >= 0 else int(counters.held(i)) if counters is not None else 0
 
     def finish(i, r1, why):
         r0, j = int(a_row[i]), int(a_spot[i])
@@ -1659,7 +1625,7 @@ def play(a):
             if len(claims) >= 20 and claims[-1] > 0 and claims[-1] >= np.percentile(claims[-200:], 80):
                 keep(reserve, ring, lives.start[i] + off, t + off - 1, int(i))
         lives.peak[i] = fpay.peak[i] if np.isfinite(fpay.peak[i]) else -1.0
-        lives.end(int(i), t, why, int(fpay.lay[i]))
+        lives.end(int(i), t, why, int(fpay.lay[i]), int(mode[i]))
         fpay.reset(int(i))
 
     def save_state(final=False):
@@ -1700,6 +1666,7 @@ def play(a):
             sensed = health.read(tok).cpu().numpy()
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
             row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, prev_kind, lives.lid.astype(np.int32), sc)
+            ring.gid[row % ring.c] = gid
             hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + NB] > 0).astype(np.float32)], 1)
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             blind, stuck = unstick(blind, lives_seen, first, a.stuck)
@@ -1724,6 +1691,7 @@ def play(a):
                     lives.coins[i] += c_ if kind == "coin" else 0
                     if kind == "star":
                         if learn:
+                            ring.win(tick + off, int(i), int(gid[i]) if gid[i] >= 0 else None)
                             hit = np.arange(tick + off - 2, tick + off + 4)
                             ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
                         if thinker is not None:
@@ -1749,13 +1717,16 @@ def play(a):
                 if mem_on:
                     ring.mem[row % ring.c] = mem_now.cpu().numpy()
                     h, mem_now = mem_tick(net, h, mem_now)
-                lg = net.act(h, ef).float()
+                gs = net.told(gid_t).to(h.dtype)
+                lg = net.act(h + gs, ef).float()
                 vv = net.values(h, th).float()
                 vt = vv.min(-1).values
                 if learn:
-                    ring.vp[row % ring.c] = vv.mean(-1).cpu().numpy().astype(np.float16)
+                    fo = net.out(h + gs).float()
+                    ring.vp[row % ring.c] = symexp(fo[:, 0].clamp(0.0, 8.0)).cpu().numpy().astype(np.float16)
+                    ring.wp[row % ring.c] = torch.sigmoid(fo[:, 1]).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
-                phi = net.prog(h).float()[:, 0]
+                phi = net.prog(h + gs).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
@@ -1781,6 +1752,8 @@ def play(a):
                 got = front.see(e_now[li], tok_np[li], phi_np[li], stars_now[li], t, layer=lay_now[li], place=place_now[li])
                 np.add.at(lives.new, li[front.born[got] == t], 1)
             born = np.asarray(first, bool) | (lives.lid != lid_seen)
+            if a.plan == "all" and a.plan_share < 1:
+                mode = np.where(born, rng.random(n) < a.plan_share, mode)
             lid_seen = lives.lid.copy()
             phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
             fpay.lay = lay_now
@@ -1923,11 +1896,11 @@ def play(a):
                     by_goal = how == "back"
                     dvec = torch.full((len(ids),), float(a.plan_death_cost), device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
-                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun, eff=ef[idx],
+                        pad_p, _, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun, eff=ef[idx],
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
                                                still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec,
-                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt)
+                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt, worth=0.0 if by_goal else a.ww * a.star_pay, say=gs[idx], fw=0.0 if by_goal else a.fw * a.coin_pay)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -1936,10 +1909,7 @@ def play(a):
                         continue
                     acc["far_plans"] += len(ids) if how == "far" else 0
                     mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
-                    tg = tgt.float().cpu().numpy()
-                    if F is not None:
-                        tg[~own, STICK:STICK + MOVE] = 0.05 + 0.9 * hp[grp][~own, 1:1 + MOVE]
-                    pp[grp] = tg.astype(np.float16)
+                    pp[grp] = probs(lg[idx]).cpu().numpy().astype(np.float16)
                     acc["plans"] += len(ids)
                     for key in ("spread", "best_gap", "w_max", "gain", "unc"):
                         acc[key] += pst[key] * len(ids)
@@ -2053,7 +2023,8 @@ def play(a):
                                   "dropped_frames": int(env.stats()["dropped_frames"].sum()), "deadlines": env.deadline_stats()}
                 if s2 is not None:
                     rowl["llm_calls_per_body_hour"] = round((s2.count - llm0) / max(acc["ticks"] / 36000, 1e-9), 1)
-                    llm0 = s2.count
+                    rowl["llm_tokens_per_body_hour"], rowl["llm_tokens"] = round((s2.tokens - tok0) / max(acc["ticks"] / 36000, 1e-9)), s2.tokens
+                    llm0, tok0 = s2.count, s2.tokens
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile,
                                                              "check_queue": len(thinker.cq), "checking": len(thinker.checking), "miles": len(thinker.miles),
@@ -2139,8 +2110,6 @@ def play_args(argv):
     ap.add_argument("--front-share", type=float, default=0.25, help="share of each training batch drawn from windows around moments Terra rated in the top of its progress scale")
     ap.add_argument("--front-q", type=float, default=0.9)
     ap.add_argument("--front-tau", type=float, default=5.0, help="those windows favour the highest ratings: a moment rated this many points higher on Terra's 0-100 scale is drawn e times as often, so a new best-rated situation is learned within minutes")
-    ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
-    ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
     ap.add_argument("--mem", type=float, default=0.0, help="give each body a recurrent memory the network reads every tick, beyond its 25.6-s attention window: a gated state updated from the network's own state, stored in the replay so the learner unrolls it through each window; its read-out starts at zero (0: off)")
     ap.add_argument("--step-w", type=float, default=1.0, help="weight of ranking the progress sense by verified steps: within a life, moments after a step rank above those before it, and the last seconds before a step rise")
     ap.add_argument("--event-starts", type=int, default=1, help="half of the imagined roll-outs in a window with an event start in the 3 s before it")
@@ -2152,21 +2121,18 @@ def play_args(argv):
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
-    ap.add_argument("--awr", type=float, default=1.0)
-    ap.add_argument("--kl", type=float, default=0.0, help="weight of copying the planner's choice distribution on decisions whose real outcome was at least as good as expected; off: on far travel its targets held still 0.345 against the policy's 0.254 while real outcomes did not favour still, and the policy matched them in 15 minutes (O23-trace)")
+    ap.add_argument("--pi", type=float, default=10.0, help="weight of the one rule that moves the policy: imitate the pad it played, in proportion to how much more of the game's own counter events really followed than it forecast before (coins in coin units, discounted 0.97 a tick; a life that took the star, by the star's worth times how little the star was expected); zero when nothing followed, when a death followed within 6 s, and on rows without a play-time forecast")
+    ap.add_argument("--keep", type=float, default=1.0, help="weight of holding the policy at its own play-time first guess on every decision: without a confirming outcome nothing else moves it")
+    ap.add_argument("--fw", type=float, default=5.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast)")
+    ap.add_argument("--ww", type=float, default=1.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it)")
+    ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
     ap.add_argument("--cf", type=float, default=0.0, help="weight of counterfactual contrast: from the same moment, the future imagined under the executed presses must match the real next frames better than futures imagined under other presses (0: off)")
     ap.add_argument("--cf-neg", type=int, default=4, help="other press sequences per moment in the counterfactual contrast")
     ap.add_argument("--cf-tau", type=float, default=0.05)
     ap.add_argument("--cf-hard", type=float, default=0.0, help="share of the other press sequences that keep the executed stick and press other A/B/Z, so the contrast is won only by modelling what the buttons do")
-    ap.add_argument("--awr-pos", type=int, default=0, help="1: the policy is moved only toward decisions that did better than expected; worse outcomes still train the value and danger senses the planner uses, but no longer push the policy's proposals away (R450: those pushes, mostly before deaths, collapsed it)")
     ap.add_argument("--ent-floor", type=float, default=0.0, help="the policy's stick choice keeps at least this entropy in nats on its own decisions (0: off)")
-    ap.add_argument("--re", type=float, default=0.0, help="weight of practice in imagination: at remembered moments the learner re-runs the planner's search with the current model and pulls the policy toward the presses whose imagined futures score better (0: off)")
-    ap.add_argument("--re-n", type=int, default=16)
-    ap.add_argument("--re-k", type=int, default=10)
     ap.add_argument("--train-only", default="", help="comma-separated parameter-name prefixes the learner updates; the rest stay frozen (empty: all)")
-    ap.add_argument("--sig", type=float, default=0.5)
-    ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
     ap.add_argument("--plan-death-cost", type=float, default=1.0, help="price of an imagined death in search and dreams everywhere: the pay of a real death stays low near the frontier (R385), the actions that lead to one are still avoided")
@@ -2219,6 +2185,9 @@ def play_args(argv):
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="high")
     ap.add_argument("--judge-cap", type=float, default=98.0)
+    ap.add_argument("--judge-tokens", type=float, default=0.0, help="the teacher's token budget for this run, in millions, input and output together; the teacher is asked nothing once it is spent, and nothing at all at 0")
+    ap.add_argument("--judge-new", type=int, default=0, help="1: only lives that claim progress beyond their peers or found new places are sent for review, none at random")
+    ap.add_argument("--goal", default="", help="the goal sentences of this run, joined by |, each the name of a star as the game prints it; body i takes sentence i modulo their number, its policy, progress sense, whole-life forecast and search read it, and a life that takes a star is filed under that sentence (empty: no goal)")
     ap.add_argument("--judge-rubric-dir", default=str(CORE / "terra" / "rubrics"))
     ap.add_argument("--bar-from", default=str(CORE / "terra" / "judge.jsonl"))
     ap.add_argument("--bar-need", type=int, default=24)

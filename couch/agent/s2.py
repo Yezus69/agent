@@ -38,12 +38,13 @@ def parse(text):
 
 
 class S2:
-    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0):
+    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0, budget=0):
         self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout, self.base, self.tier = model, effort, log, max_weekly, instructions, timeout, base, tier
         self.limit, self.sems, self.cool, self.until, self.recent = limit, {}, cool, {}, {}
         self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False
         self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
         self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly, self.capped = 0, 0, 0, 0, [], None, False
+        self.budget, self.tokens, self.flying = int(budget), 0, 0
         self.pool = ThreadPoolExecutor(workers)
         self.start()
         self.meter()
@@ -117,6 +118,9 @@ class S2:
             if not f.done():
                 f.set_exception(RuntimeError("s2 server exited"))
 
+    def spent(self):
+        return bool(self.budget) and self.tokens + 25000 * self.flying >= self.budget
+
     def meter(self):
         try:
             r = self.rpc("account/rateLimits/read", {}).result(30)["result"]["rateLimits"]
@@ -147,7 +151,7 @@ class S2:
         return time.time() < self.until.get(model or self.model, 0.0)
 
     def call(self, text, paths, thread, schema, effort, key, model=None, cap=None, timeout=None):
-        t0, tid, turn, ans, status, lane, used, tools = time.time(), None, None, None, "error", model or self.model, None, []
+        t0, tid, turn, ans, status, lane, used, tools, fly = time.time(), None, None, None, "error", model or self.model, None, [], 0
         sem = self.sems.setdefault(lane, threading.Semaphore(self.limit)) if self.limit else None
         if sem is not None:
             sem.acquire()
@@ -157,6 +161,10 @@ class S2:
             if (self.weekly or 0) >= (self.max_weekly if cap is None else cap):
                 self.capped = True
                 raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly if cap is None else cap}%")
+            if self.spent():
+                self.capped = True
+                raise RuntimeError(f"codex weekly: this run's budget of {self.budget} tokens is spent")
+            self.flying, fly = self.flying + 1, 1
             tid = thread or self.thread(model=model)
             f = Future()
             self.turns[tid] = (f, [])
@@ -172,6 +180,7 @@ class S2:
         except Exception as e:
             status = f"error: {type(e).__name__} {str(e)[:120]}"
         finally:
+            self.flying -= fly
             if sem is not None:
                 sem.release()
             for p in paths:
@@ -180,6 +189,7 @@ class S2:
             if tid is not None:
                 self.turns.pop(tid, None)
                 used = self.usage.pop(tid, None)
+                self.tokens += int((used or {}).get("totalTokens") or 0)
                 tools = self.tools.pop(tid, [])
                 if turn is not None and status != "completed":
                     try:
@@ -212,7 +222,7 @@ class S2:
     def stats(self):
         s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
         return {"s2_calls": self.count, "s2_fails": self.fails, "s2_restarts": self.restarts, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.weekly,
-                "s2_capped": self.capped}
+                "s2_capped": self.capped, "s2_tokens": self.tokens}
 
     def close(self, final=True):
         self.closed = final

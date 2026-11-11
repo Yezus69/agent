@@ -9,10 +9,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, train_loss
+from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, confirm, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, symlog, train_loss
 from one import load_net, npz_memmap
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "keep", "out", "place", "inv", "goal", "gpi", "adv", "ev")
 
 
 class Saved:
@@ -22,7 +22,9 @@ class Saved:
         self.c, self.n = self.x.shape[:2]
         for k in SPEC:
             if k != "x":
-                setattr(self, k, np.asarray(z[k]) if k in z.files else np.zeros((self.c, self.n, *SPEC[k][0]), np.float16) if k == "mem" else np.full((self.c, self.n, *SPEC[k][0]), np.nan, np.float16) if k in ("vp", "rt") else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
+                kind = torch.zeros(0, dtype=SPEC[k][1]).numpy().dtype
+                fill = False if kind == bool else {"mem": 0.0, "kw": 1.0}.get(k, np.nan) if kind.kind == "f" else -1
+                setattr(self, k, np.asarray(z[k]) if k in z.files else np.full((self.c, self.n, *SPEC[k][0]), fill, kind))
         self.meta = np.array([int(z["t"]), 0, 0, 0])
 
     @property
@@ -91,7 +93,7 @@ def dead_units(net, ring, rng, dev, P, T):
 
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
-    out = {"v": [], "g": [], "gl": [], "vlong": [], "glong": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
+    out = {"v": [], "g": [], "gl": [], "vlong": [], "glong": [], "fo": [], "fol": [], "wl": [], "won": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
            "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": [], "phi": []}
     w_long = GAMMA ** np.arange(2000)
     for _ in range(batches):
@@ -102,6 +104,12 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             h = state(net, bt, T1).float()
         B = h.shape[0]
         jm = bt["jd"][:, P:T1].bool()
+        fol, won, near, _ = confirm(bt, P, T1)
+        fo = net.out(h[:, P:]).float()
+        out["fo"].append(fo[..., 0][jm & (near > 0)].cpu())
+        out["fol"].append(symlog(fol)[jm & (near > 0)].cpu())
+        out["wl"].append(fo[..., 1][jm].cpu())
+        out["won"].append(won[jm].cpu())
         vv = net.values(h[:, P:], th).float()
         v = vv[..., 0]
         out["v"].append(v[jm].cpu())
@@ -185,6 +193,12 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
          "progress_rank_corr_within_life": round(float(np.nanmean(out["prog"])), 4) if out["prog"] else None, "progress_lives": len(out["prog"]),
          "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4),
          "progress_pct_1_50_99": [round(float(q), 3) for q in np.percentile(torch.cat(out["phi"]).numpy(), [1, 50, 99])]}
+    fo, fol, wl, won = (torch.cat(out[k]) for k in ("fo", "fol", "wl", "won"))
+    r["forecast_corr"] = round(float(torch.corrcoef(torch.stack([fo, fol]))[0, 1]), 4) if len(fo) > 10 and float(fol.std()) > 0 else None
+    r["star_life_rows"] = int(won.sum())
+    if 0 < int(won.sum()) < len(won):
+        pos, neg = wl[won > 0], wl[won == 0][:20000]
+        r["star_life_auc"] = round(float((pos[:, None] > neg[None]).float().mean()), 4)
     r["advice_top1_in_terra"] = round(float(np.mean(out["adv_hit"])), 4) if out["adv_hit"] else None
     if out["ev_s"]:
         es, ey = torch.cat(out["ev_s"]), torch.cat(out["ev_y"])
@@ -203,15 +217,16 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
 def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
     rng = np.random.default_rng(seed)
     lo, hi = ring.lo() + 400, ring.t - 2
-    paid = np.argwhere((ring.r - ring.cnt) > 0.05)
+    cnt = ring.cnt.astype(np.float32)
     groups = {}
-    for k in ahead:
-        sel = []
-        for s, b in paid:
-            row = ring.lo() + (s - ring.lo()) % ring.c - k
-            if lo <= row < hi and not ring.h[(row + 1) % ring.c, b]:
-                sel.append((int(row), int(b)))
-        groups[f"before_{k}"] = sel[:samples // len(ahead)]
+    for name, ev in (("coin", np.argwhere((cnt > 0.05) & (cnt < 5))), ("star", np.argwhere(cnt >= 40)), ("death", np.argwhere(ring.dead))):
+        for k in ahead:
+            sel = []
+            for s, b in ev[rng.permutation(len(ev))]:
+                row = ring.lo() + (s - ring.lo()) % ring.c - k
+                if lo <= row < hi and not ring.h[(row + 1) % ring.c, b] and ring.lid[row % ring.c, b] == ring.lid[s, b]:
+                    sel.append((int(row), int(b)))
+            groups[f"{name}_before_{k}"] = sel[:samples // len(ahead)]
     for g, lab in (("before_verified", 2), ("before_other_step", 1)):
         sel = []
         for s, b in np.argwhere(ring.ev == lab):
@@ -241,7 +256,9 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
                 lps.append(logp(net.act(h[:, -1], eff_of(bt["a"][:, :301])[:, -1]).float(), act))
             dl.append((lps[1] - lps[0]).cpu())
         d = torch.cat(dl)
-        res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4)}
+        res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4), "se": round(float(d.std() / max(len(d), 1) ** 0.5), 4)}
+    for g in res:
+        res[g]["over_random"] = round(res[g]["dlogp"] - res["random"]["dlogp"], 4)
     return res
 
 
