@@ -39,22 +39,24 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- **First trip, nothing learned before, current code (b47, b49, b51, b52; 32 seeds): 7 doors**, at 2.2, 2.5, 2.6, 3.4,
-  5.4, 6.5 and 7.7 minutes, none with a death and six of the seven with no water at all. The bridge is reached by 24 of
-  32, the porch by 11. The 40 seeds before the last three changes (b42-b46) gave 1 door.
-- What moved it from 1 in 40 to 7 in 32: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
+- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56; 48 seeds): 9 doors**, at 2.2, 2.3,
+  2.5, 2.6, 3.4, 4.2, 5.4, 6.5 and 7.7 minutes, none with a death. The bridge is reached by about three in four, the
+  porch by about one in three. The 40 seeds before the last three changes (b42-b46) gave 1 door.
+- What moved it from 1 in 40 to 9 in 48: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
 - **Second trip with the memory of one first trip** (b48, b50; `--load runs/touch/b47/s18/state.pt`): 3 doors in 16, at
   0.7, 1.1 and 1.9 minutes (b48/s26 is a straight walk from the start to the door in 42 s); time in water 8-20 % of
   play against 40-45 % on first trips - the bad-ground memory carries over. My prediction was 4 of 8: wrong on the
   rate, right on the time.
-- **Route memory, first version: failed.** After a first-time scene change the targets of the last eight options
-  were stored as landmarks with value 5 x 0.8^k. Second trips with it (b53, b54; memories of b52/s62 and b52/s65):
-  0 doors in 16 (prediction was 5 of 8). Cause seen in the choice pictures: several landmarks were plain grass, so the
-  whole lawn carried value 1-1.3 and the agent walked from one green slope to the next. A second version keeps only
-  landmarks that were unfamiliar when chosen and looks around with the camera when none is in view; first trips for
-  it are in runs/touch/b55 and b56, second trips not read yet.
+- **Route memory: three versions, none works.** (1) After a first-time scene change the targets of the last eight
+  options became landmarks worth 5 x 0.8^k: second trips 0 doors in 16 (b53, b54; I predicted 5 of 8). Several
+  landmarks were plain grass, so the whole lawn carried value and the agent walked from one green slope to the next.
+  (2) Only landmarks that were unfamiliar when chosen, plus a camera look-around when none is in view: 2 of 8 (b58)
+  and 2 of 8 (b60). (3) Steps keyed by the whole view and the place in the picture: 0 of 8 (b57). The control without
+  any route memory, same memory and seeds: 3 of 8 (b59). So a second trip is at 2-3 in 8 against 9 in 48 for first
+  trips, in 2.7-7.8 minutes, and nothing I built for routes adds to that. The code stays behind `TOUCH_ROUTE`
+  (none | marks | views | both, default none).
 - Water (`scripts/water.py`; out = 20 dry ticks in a row): first trips spend 25-45 % of play in water (67-70 % at the
   start of the day); a stay lasts 230-360 ticks at the median, about 1,000 at the 90th percentile; 5-6 falls per
   10 minutes.
@@ -64,8 +66,8 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What fails, bluntly
 
-- **Four of five first trips still fail inside 8 minutes.** Losses per stage: 8 of 32 never reach the bridge, 13 of 24
-  do not get from the bridge to the porch, 4 of 11 leave the porch without touching the door.
+- **Four of five first trips still fail inside 8 minutes.** About a quarter never reach the bridge, half of the rest
+  do not get from the bridge to the porch, a third of those on the porch leave without touching the door.
 - **It keeps falling into the moat** (5-6 times per 10 min on a first trip): steep grass banks that look like lawn,
   paths that pass the water's edge, jumps made by the control test. Monocular depth shows no cliff. Not built yet: a
   cliff sense from motion parallax (ground ahead that moves less than the plane under the feet predicts).
@@ -107,8 +109,9 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## Next
 
-1. A route memory that works: read b55/b56 second trips; if landmarks by token still fail, key the memory by the
-   whole view plus the place in the picture (the start view repeats at every power-on). 2. Stop the falls: cliff sense from motion parallax, margin
+1. A route memory that works. Token landmarks and view-keyed steps both failed; what is missing is knowing where
+   things are when they are out of view (a map from own motion, or a way to turn toward a remembered thing).
+   2. Stop the falls: cliff sense from motion parallax, margin
    from bad ground, blame the ground walked on before a fall. 3. Something that knows what the brief wants: a
    training-time teacher that points at the next thing, rarely, with calls counted and falling (H7), or better word
    grounding. 4. Inside the castle: lobby, the star door, the painting; then the first star. 5. Cheaper control tests.

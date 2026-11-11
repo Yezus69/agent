@@ -1,4 +1,5 @@
 import collections
+import os
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from couch.agent.words import Words
 WORTH = {"new": 5.0, "moved": 0.3, "coin": 1.0, "star": 100.0, "hurt": -3.0, "heal": 0.0, "life": -30.0}
 CALIB = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
 RISE = np.array([-0.5, 0.5, 1.2, 2.5])
+ROUTE = os.environ.get("TOUCH_ROUTE", "none")
 OUTCOME = {"arrived": 1.0, "under": 0.6, "bump": 0.6, "lost": 0.3, "blocked": 0.0, "timeout": 0.0, "hazard": 0.2, "fixed": 0.0}
 
 
@@ -85,6 +87,7 @@ class Memory:
         self.dirty, self.nc = False, 0
         self.VS, self.VP = z(0, D), z(0, 2)
         self.LQ, self.LV = z(0, D), z(0)
+        self.RS, self.RQ, self.RP, self.RV = z(0, D), z(0, D), z(0, 2), z(0)
 
     def look(self, tok):
         self.Af *= 0.995
@@ -147,13 +150,31 @@ class Memory:
         z = z / inside.sqrt().clamp(min=1e-6)[:, None]
         unc = (((z @ self.P) * z).sum(-1).clamp(min=0.0) + ((0.85 - inside) / 0.5).clamp(0.0, 1.0)).sqrt()
         good = (tok @ self.tv).clamp(min=0.0) + (tok @ self.tq).clamp(min=0.0)
-        if len(self.LQ):
+        if len(self.LQ) and ROUTE in ("marks", "both"):
             good = good + (((tok @ self.LQ.T - 0.55) / 0.45).clamp(min=0.0) * self.LV).amax(1)
         bad, harm = (tok @ self.th).clamp(min=0.0), (tok @ self.tn).clamp(min=0.0)
         return good, unc, (1.0 + tok @ self.ts).clamp(0.05, 1.0), ((z @ self.Pf) * z).sum(-1).clamp(min=0.0), bad + harm, ((z @ self.Pc) * z).sum(-1).clamp(0.0, 1.0).sqrt()
 
     def landmark(self, q, v):
         self.LQ, self.LV = torch.cat([self.LQ, q[None]]), torch.cat([self.LV, torch.tensor([float(v)], device=self.dev)])
+
+    def step_of_route(self, sc, q, p, v):
+        row = lambda a, b: torch.cat([a, b[None]])
+        self.RS, self.RQ = row(self.RS, sc), row(self.RQ, q)
+        self.RP, self.RV = row(self.RP, torch.tensor([float(p[0]), float(p[1])], device=self.dev)), row(self.RV, torch.tensor(float(v), device=self.dev))
+
+    def route(self, sc, tok, px, py):
+        # what I chose from views like this one on a trip that paid, at the place in the picture where I chose it
+        if not len(self.RS) or ROUTE not in ("views", "both"):
+            return np.zeros(px.shape)
+        w = ((self.RS @ sc - 0.75) / 0.25).clamp(min=0.0)
+        keep = torch.nonzero(w > 0)[:, 0]
+        if not len(keep):
+            return np.zeros(px.shape)
+        like = (tok @ self.RQ[keep].T).clamp(min=0.0).cpu().numpy().reshape(*px.shape, -1)
+        P, wv = self.RP[keep].cpu().numpy(), (w[keep] * self.RV[keep]).cpu().numpy()
+        near = np.exp(-((px[..., None] - P[:, 0]) ** 2 + (py[..., None] - P[:, 1]) ** 2) / (2 * 40.0 ** 2))
+        return (near * like * wv).max(-1)
 
     def reach(self, tok, m=0):
         return (0.7 + tok @ self.tr[m]).clamp(0.05, 1.0)
@@ -183,7 +204,7 @@ class Memory:
         return True
 
     def state(self):
-        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns")}
+        return {k: getattr(self, k) for k in ("VS", "VP", "LQ", "LV", "RS", "RQ", "RP", "RV", "As", "Ac", "Ar", "Af", "Am", "bv", "bn", "bs", "br", "bq", "bh", "dirs", "rise", "scenes", "nc", "ns")}
 
     def load(self, s):
         for k, v in s.items():
@@ -288,7 +309,7 @@ class Mind:
         self.mob = 1.0
         self.died = -1000
         self.look, self.lookq, self.lk, self.lsum = None, list(self.buttons[3:-1]), 0, np.zeros(2)
-        self.turn, self.t_turn, self.goal, self.done = None, -1000, None, collections.deque(maxlen=8)
+        self.turn, self.t_turn, self.goal, self.done = None, -1000, None, collections.deque(maxlen=12)
         self.tap, self.ask, self.sig, self.t_ask, self.stall, self.nope = None, None, None, -1000, False, 0
         self.hist, self.hq = collections.deque(maxlen=400), collections.deque()
         self.press, self.a_was = None, False
@@ -404,8 +425,10 @@ class Mind:
         return k, tok, out[0], out[1], out[3], out[4], out[5]
 
     def marks(self, obs, hud_tok):
-        m = self.mem
-        v = (((obs.tok.view(-1, D) @ m.LQ.T - 0.55) / 0.45).clamp(min=0.0) * m.LV).amax(1).view(GH, GW).cpu().numpy()
+        m, v = self.mem, np.zeros((GH, GW))
+        if len(m.LQ) and ROUTE in ("marks", "both"):
+            v = (((obs.tok.view(-1, D) @ m.LQ.T - 0.55) / 0.45).clamp(min=0.0) * m.LV).amax(1).view(GH, GW).cpu().numpy()
+        v = np.maximum(v, m.route(self.view(obs, hud_tok), obs.tok.view(-1, D), GX * CELL + CELL / 2, GY * CELL + CELL / 2))
         v[hud_tok] = 0.0
         return float(v.max())
 
@@ -446,6 +469,7 @@ class Mind:
         named = self.words(obs.rgb, hud_tok, dilate(body.mask, 1)) * cu if self.words is not None and commit else np.zeros_like(unc)
         sc = F.normalize(obs.tok[torch.from_numpy(~hud_tok).to(self.dev)].mean(0), dim=0)
         been = self.mem.been(sc, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
+        val = val + self.mem.route(sc, tok, GX * CELL + CELL / 2, GY * CELL + CELL / 2)
         vopt = val + (unc ** 2 + 0.3 * fresh + 1.0 * rec * np.minimum(unc, 1.0) + 4.0 * named + 0.15) / (1.0 + been)
         mob = self.mobmap
         by = body.feet[1] + (obs.dtok - body.disp) / k
@@ -503,7 +527,7 @@ class Mind:
                 self.goal["q"] = o.q.clone()
         self.chosen.append((obs.t, o.t0, o.q0))
         if not o.dead0 and status in ("arrived", "under", "bump", "scene", "cut"):
-            self.done.append((o.q0.clone(), o.q.clone(), float(o.parts[2])))
+            self.done.append((o.q0.clone(), o.q.clone(), float(o.parts[2]), o.sc0, o.p0.copy()))
 
         if status in ("arrived", "under", "bump"):
             self.pending.append((obs.t, torch.stack([o.q, o.q0]), None))
@@ -623,10 +647,12 @@ class Mind:
                 self.finish(obs, "scene")
             pay = sum(v for k, _, v in ev if k in ("new", "star") and v > 0)
             if pay >= 5.0:
-                marks = [(i, q0, q1, u) for i, (q0, q1, u) in enumerate(reversed(self.done)) if u >= 0.5]
+                marks = [(i, q0, q1, u) for i, (q0, q1, u, _, _) in enumerate(reversed(self.done)) if u >= 0.5]
                 for i, q0, q1, u in marks:
                     self.mem.landmark(q0, pay * 0.8 ** i * min(u, 1.0))
                     self.mem.landmark(q1, pay * 0.8 ** i * min(u, 1.0))
+                for i, (q0, _, _, sc0, p0) in enumerate(reversed(self.done)):
+                    self.mem.step_of_route(sc0, q0, p0, pay * 0.85 ** i)
                 self.log.append({"t": obs.t, "route": len(marks), "of": len(self.done), "pay": pay})
             self.done.clear()
         if any(k == "hurt" for k, _, _ in ev) and self.opt is not None:
@@ -710,8 +736,9 @@ class Mind:
             self.log.append({"t": obs.t, "turned": self.turn.n, "best": round(float(self.turn.best), 2)})
             self.turn, self.t_turn = None, obs.t
         if self.opt is None:
-            if self.look and len(self.mem.LV) and not c.dead and obs.t - self.t_turn > 200 and self.marks(obs, hud_tok) < 0.4 * float(self.mem.LV.max()):
-                self.turn = Turn(self.look, 0.6 * float(self.mem.LV.max()), True)
+            top = max([float(x.max()) for x in (self.mem.LV, self.mem.RV) if len(x)] or [0.0]) if ROUTE != "none" else 0.0
+            if self.look and top > 0 and not c.dead and obs.t - self.t_turn > 200 and self.marks(obs, hud_tok) < 0.3 * top:
+                self.turn = Turn(self.look, 0.5 * top, True)
                 self.khist.append(NEUTRAL)
                 return 12, []
             force = self.resume(obs, body, hud_tok)
@@ -721,7 +748,7 @@ class Mind:
                 self.khist.append(k)
                 return self.pad(k)
             self.opt = Reach(obs, c[0])
-            self.opt.dead0, self.opt.again = self.ctl.dead, self.dbg["forced"]
+            self.opt.dead0, self.opt.again, self.opt.sc0 = self.ctl.dead, self.dbg["forced"], self.view(obs, hud_tok)
             self.opt.mine = self.opt.again
             if not self.opt.dead0 and self.goal is None:
                 self.goal, self.opt.mine = {"q": self.opt.q0.clone(), "t": obs.t, "tries": 0, "miss": None}, True
