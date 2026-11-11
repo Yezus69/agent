@@ -39,14 +39,20 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## What is measured (one body, lock-step, power-on to the castle door, 8-minute limit; old record R558: 1.1 M ticks)
 
-- **First trip, nothing learned before, current code (b47, b49, b51, b52, b55, b56, b64, b65, b68, b69; 80 seeds):
-  17 doors**, at 1.2 to 7.7 minutes (median 2.5), none with a death. The 40 seeds before the last changes gave 1.
-- **The door is decided by the water.** First trips that never fall in before the door: 26 of 80, and 16 of them
-  reach it. First trips that fall in: 54 of 80, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet
-  runs with 1 door. So a dry run gets there more than half the time and a wet run almost never (2 of 87). A third
-  of the first falls come before the agent has even reached the bridge.
-- A stronger stop-before-bad-ground reflex (look along the way to the target and along the way of travel, step back)
-  went in last (b68, b69): it fires about once per run and the share of dry runs did not move (6 of 16).
+- **First trip, nothing learned before, current code (14 batches b47-b75, 112 seeds): 22 doors**, at 1.2 to 7.7
+  minutes (median 3.2), none with a death. The 40 seeds before the last changes gave 1.
+- **The door is decided by the water.** First trips that never fall in before the door: 34 of 112, and 21 of them
+  reach it. First trips that fall in: 78 of 112, and 1 reaches it. Second trips: 31 dry runs with 14 doors, 33 wet
+  runs with 1 door. `scripts/dry.py <batch>` prints the split.
+- **Where the first fall happens: the lake east of the start in 61 of 78, beside the bridge in 13, elsewhere in 4.**
+  At the lake the agent walks down the beach into the water (film). Beside the bridge, 4 of 7 falls looked at were
+  the agent's own control test: it pressed jump while still moving and went over the fence or off the deck. The test
+  now waits for a standstill (b72-b75): bridge falls 2 of 24 first falls, before 11 of 54.
+- It takes a median of 232 ticks (23 s) from the first fall to the verdict "other controls" (seven failed tests);
+  until then the agent floats without swimming.
+- Tried against the falls and without effect on the share of dry runs: a stop-and-step-back reflex before bad ground
+  (b68, b69: 6 dry of 16), stopping before ground of a kind never stood on unless it is the target (b70, b71:
+  4 of 16, undone), the brief bonus only for things that stand up from the ground (b74, b75: 5 of 16, kept).
 - What moved it from 1 in 40 to about 1 in 5: (a) while in doubt about its controls (the Lakitu cut-scene at the bridge) the
   agent stands still and tests instead of choosing new targets, (b) a goal out of sight is kept for 15 s instead of
   being replaced, (c) no camera survey after a text box (it took 15-30 s and ended facing away from the castle).
@@ -120,6 +126,10 @@ looks, never repeats what led nowhere, and learns his hands from every second of
 
 ## Next
 
+0. The lake. A first trip that stays dry reaches the door 6 times in 10; three in four first falls are a walk down
+   the east beach into the water, and a wet run never recovers. Wanted: not wading in on the way to something else,
+   a verdict on water in 3 s instead of 23 (in doubt, hold the stick left then right for 8 ticks each: in water the
+   camera swings with it, in a cut-scene nothing answers), and going back to the goal after climbing out.
 1. A route memory that works. Token landmarks and view-keyed steps both failed; what is missing is knowing where
    things are when they are out of view (a map from own motion, or a way to turn toward a remembered thing).
    2. Stop the falls: cliff sense from motion parallax, margin

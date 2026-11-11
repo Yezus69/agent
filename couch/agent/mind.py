@@ -242,9 +242,13 @@ class Poke:
 
 class Tap:
     def __init__(self, button, sig=None, settle=2, n=6):
-        self.b, self.sig, self.settle, self.n, self.k, self.ref, self.traj, self.ok = button, sig, settle, n, 0, None, [], True
+        self.b, self.sig, self.settle, self.n, self.k, self.ref, self.traj, self.ok, self.wait = button, sig, settle, n, 0, None, [], True, 0
 
-    def step(self, body):
+    def step(self, body, still=True):
+        # press only from a standstill: a press while still moving carries the body over edges
+        if self.k == self.settle and not still and self.wait < 10:
+            self.wait += 1
+            return 12, []
         k, self.k = self.k, self.k + 1
         self.ok &= body.seen or k < self.settle
         if k == self.settle:
@@ -481,6 +485,7 @@ class Mind:
         if not ok.any():
             return None
         rise = (by - py) / body.h
+        vopt = vopt - 4.0 * named * (rise < 0.3) / (1.0 + been)
         slow, drop, harm, gate = np.zeros((GH, GW)), np.zeros((GH, GW), bool), np.zeros((GH, GW)), np.ones((GH, GW))
         for s in np.linspace(0.1, 0.9, 8):
             yy = np.clip(((body.feet[1] + s * r[..., 1]) // CELL).astype(int), 0, GH - 1)
@@ -708,7 +713,8 @@ class Mind:
             if (self.nope and since > 12) or (c.dead and (since > 100 or (c.reg > 0.15 and since > 20))) or (not c.dead and not self.nope and ((c.reg < -0.15 and since > 10) or (c.strange() > 0.6 and since > 30) or (self.stall and since > 10))):
                 self.ask, self.askf = Tap(self.buttons[0], self.sig), c.f
         if self.ask is not None:
-            p = self.ask.step(body)
+            m = c.mobility()
+            p = self.ask.step(body, m is not None and m < 0.2 and float(np.linalg.norm(body.v)) < 1.5)
             if p is not None:
                 if self.opt is not None:
                     self.opt.track(obs, body, c)
