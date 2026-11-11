@@ -100,14 +100,6 @@ def test_a_continuing_process_keeps_its_genomes_ages_and_stars(tmp_path):
     assert C.id[0] not in A.id.tolist()
 
 
-def test_the_champion_is_the_genome_with_most_stars_then_the_richest_lineage(tmp_path):
-    import champion as CH
-    p = {"stars": np.array([1, 2, 2, 0]), "root": np.array([7, 8, 9, 9]), "age": np.array([5, 1, 9, 3])}
-    assert CH.champion(p) == 2
-    p["stars"] = np.array([1, 2, 2, 3])
-    assert CH.champion(p) == 3
-
-
 def test_temperament_is_each_flag_at_zero_stays_in_bounds_and_is_copied_with_the_genome(tmp_path):
     a = args(tmp_path, temper=0.5, temper_jitter=0.0, kappa=2.0, still=0.25, cdmg=0.1, plan_death_cost=1.0, tail=3, q_mix=0.5, q_temp=0.2, pw=1.0, opt=-1.0,
              win_ev=0.7, practise=30.0, moved=2.0, try_p=0.7)

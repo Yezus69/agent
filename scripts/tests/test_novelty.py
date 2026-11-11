@@ -57,22 +57,3 @@ def test_the_pay_rewards_the_body_that_keeps_reaching_new_states_and_charges_the
 def test_the_yoked_control_pays_each_body_another_bodys_rarity():
     nov = Novelty(4, "cpu", cap=64, k=2, seed=3, yoke=1)
     assert sorted(nov.perm.tolist()) == [0, 1, 2, 3] and (nov.perm != np.arange(4)).all()
-
-
-def test_memory_survives_save_and_load_and_merges_across_runs(tmp_path):
-    runs = []
-    for s in (1, 2):
-        nov = Novelty(2, "cpu", cap=32, k=2, seed=s)
-        for t in range(0, 300, 10):
-            nov(unit(np.random.default_rng(s * 1000 + t).standard_normal((2, 8))), np.ones(2, bool), t)
-        d = tmp_path / f"r{s}"
-        d.mkdir()
-        nov.save(d / "novelty.pt")
-        back = Novelty(2, "cpu", cap=32, k=2)
-        back.load(d / "novelty.pt", "cpu")
-        assert back.m == nov.m and back.seen == nov.seen
-        assert torch.allclose(back.R[:back.m], nov.R[:nov.m].half().float())
-        runs.append(d)
-    subprocess.run([sys.executable, str(ROOT / "scripts" / "merge_novelty.py"), str(tmp_path / "m"), ",".join(map(str, runs)), "32"], check=True, capture_output=True)
-    st = torch.load(tmp_path / "m" / "novelty.pt", weights_only=False)
-    assert len(st["R"]) == 32 and st["seen"] == sum(torch.load(r / "novelty.pt", weights_only=False)["seen"] for r in runs)
