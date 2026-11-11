@@ -936,78 +936,6 @@ class Population:
                 "age_h_min": round(float(age.min()), 3), "with_star": int((self.stars > 0).sum())}
 
 
-class History:
-    def __init__(self, run, n, d, ticks, seed, extra=2):
-        self.dir, self.W, self.n, self.extra = Path(run) / "star_windows", int(ticks), n, extra
-        self.h, self.a = np.zeros((self.W, n, d), np.float16), np.zeros((self.W, n, 1 + NB), np.uint8)
-        self.lid, self.lit = np.zeros((self.W, n), np.int32), np.zeros((self.W, n), bool)
-        self.t, self.rng, self.threads, self.dumps = 0, np.random.default_rng(seed + 202), [], 0
-
-    def add(self, h, pad, lid, lit):
-        k = self.t % self.W
-        self.h[k], self.a[k], self.lid[k], self.lit[k] = h, pad, lid, lit
-        self.t += 1
-
-    def window(self, body):
-        m = min(self.t, self.W)
-        idx = np.arange(self.t - m, self.t) % self.W
-        others = self.rng.choice(np.delete(np.arange(self.n), body), size=min(self.extra, self.n - 1), replace=False)
-        bodies = np.r_[int(body), others].astype(np.int64)
-        sel = np.ix_(idx, bodies)
-        return {"h": self.h[sel], "a": self.a[sel], "lid": self.lid[sel], "lit": self.lit[sel], "ticks": np.arange(self.t - m, self.t), "bodies": bodies}
-
-    def dump(self, body, t, at):
-        try:
-            data = self.window(body) | {"t": int(t), "at": int(at)}
-            self.dir.mkdir(parents=True, exist_ok=True)
-            th = threading.Thread(target=np.savez, args=(self.dir / f"w{int(t):08d}_b{int(body)}.npz",), kwargs=data, daemon=True)
-            th.start()
-            self.threads, self.dumps = [x for x in self.threads if x.is_alive()] + [th], self.dumps + 1
-        except Exception as e:
-            print(json.dumps({"star_window_failed": repr(e)}), flush=True)
-
-    def close(self):
-        for th in self.threads:
-            th.join(120)
-
-
-class Precursor:
-    def __init__(self, path, n, dev, beta, gamma, yoke=0, seed=0, rand=0):
-        st = torch.load(path, map_location=dev, weights_only=False)
-        self.w, self.b, self.beta, self.g = st["w"].to(dev).float(), float(st["b"]), float(beta), float(gamma)
-        if rand:
-            self.w = self.w[torch.randperm(len(self.w), generator=torch.Generator().manual_seed(seed + 404)).to(dev)]
-        self.prev, self.lid = np.full(n, np.nan), np.full(n, -1, np.int64)
-        self.mu = self.var = None
-        self.seen = 0
-        rng, self.perm = np.random.default_rng(seed + 303), None
-        if yoke and n > 1:
-            self.perm = rng.permutation(n)
-            while (self.perm == np.arange(n)).any():
-                self.perm = rng.permutation(n)
-
-    def __call__(self, net, h, lid, lit):
-        with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
-            phi = (net.fast_x(h.float()).float() @ self.w + self.b).clamp(0.0, 1.0).cpu().numpy().astype(np.float64)
-        lid, lit = np.asarray(lid, np.int64), np.asarray(lit, bool)
-        same = (lid == self.lid) & lit & np.isfinite(self.prev)
-        pay = np.where(same, self.beta * (self.g * phi - np.nan_to_num(self.prev)), 0.0)
-        self.prev, self.lid = np.where(lit, phi, np.nan), lid.copy()
-        return phi, (pay if self.perm is None else pay[self.perm])
-
-    def reward(self, phi, lit, k, warm=3000):
-        m = np.asarray(lit, bool)
-        if m.any():
-            self.seen += 1
-            x = phi[m]
-            self.mu = float(x.mean()) if self.mu is None else 0.999 * self.mu + 0.001 * float(x.mean())
-            v = float(((x - self.mu) ** 2).mean())
-            self.var = v if self.var is None else 0.999 * self.var + 0.001 * v
-        if self.mu is None or self.seen < warm:
-            return np.zeros(len(phi))
-        return np.where(m, k * (phi - self.mu) / np.sqrt(max(self.var, 1e-8)), 0.0)
-
-
 class Telem:
     COLS = ("level", "pos", "health", "action", "stars")
 
@@ -2457,12 +2385,7 @@ def play(a):
         pop = Population(a, n, net.fast_rf.shape[0] + net.fast_rf.shape[1], dev)
         print(json.dumps({"population": pop.stats() | {"rank": pop.r, "D": pop.D, "proc": pop.k, "dir": str(pop.dir), "from": a.pop_from}}), flush=True)
     press_body = np.zeros((n, NB))
-    hist_w = History(run, n, net.d, a.star_window, a.seed) if a.star_window > 0 else None
     from couch.agent.one import GAMMA as GAMMA_
-    prec = Precursor(a.precursor, n, dev, a.precursor_pay, GAMMA_, a.precursor_yoke, a.seed, a.precursor_rand) if a.precursor else None
-    prec_plan = (prec.w, prec.b) if prec is not None and a.precursor_plan > 0 else None
-    m_prec = None
-    prec_acc = [0.0, 0.0, 0]
     surprise, p_sw, free_sw, bacc = Surprise(n, GAMMA_), np.zeros(n), np.zeros(n, bool), collections.Counter()
     haz = np.full(n, max(a.bout, 1e-6))
     kn_now = None if pop is None else pop.knobs()
@@ -2476,7 +2399,7 @@ def play(a):
     m_pub = llm0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
-                        "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "prec_spread": 0.0, "prec_pick": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0,
+                        "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
@@ -2596,8 +2519,6 @@ def play(a):
                         if pop is not None:
                             pop.on_star(int(i), t, run)
                             kn_now = pop.knobs() or kn_now
-                        if hist_w is not None:
-                            hist_w.dump(int(i), t, int(tick))
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         if learn and vault is not None:
@@ -2645,20 +2566,6 @@ def play(a):
             pconf = plq.cpu().numpy()
             place_now = np.where(pconf >= 0.5, pli.cpu().numpy(), -1)
             lit_now = ~np.asarray(dark, bool)
-            if hist_w is not None:
-                hist_w.add(h.float().cpu().numpy(), prev_pad, lives.lid, lit_now)
-            if prec is not None:
-                phi_p, pay_p = prec(net, h, lives.lid, lit_now)
-                if a.precursor_progress:
-                    phi_np = phi_p.astype(np.float32)
-                if a.precursor_reward > 0:
-                    pay_p = pay_p + prec.reward(phi_p, lit_now, a.precursor_reward)
-                for i in np.flatnonzero(pay_p != 0):
-                    ring.reward(row, int(i), float(pay_p[i]), counter=True)
-                pay_now += pay_p
-                prec_acc[0] += float(pay_p.sum())
-                prec_acc[1] += float(phi_p[lit_now].sum())
-                prec_acc[2] += int(lit_now.sum())
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
@@ -2828,7 +2735,7 @@ def play(a):
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else kt("pw", ids),
                                                still=kt("still", ids) if how in ("start", "cont") else a.still_travel, cdmg=kt("cdmg", ids), death=dvec,
                                                free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=kt("opt", ids),
-                                               sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx), prec=prec_plan, pf=a.precursor_plan, pm=m_prec)
+                                               sense=None if sense_t is None else sense_t[idx], g=None if pop is None else pop.g(idx))
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -2837,14 +2744,12 @@ def play(a):
                         continue
                     acc["far_plans"] += len(ids) if how == "far" else 0
                     mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
-                    if prec_plan is not None and pst["prec_raw"] > 0:
-                        m_prec = pst["prec_raw"] if m_prec is None else 0.99 * m_prec + 0.01 * pst["prec_raw"]
                     tg = tgt.float().cpu().numpy()
                     if F is not None:
                         tg[~own, STICK:STICK + MOVE] = 0.05 + 0.9 * hp[grp][~own, 1:1 + MOVE]
                     pp[grp] = tg.astype(np.float16)
                     acc["plans"] += len(ids)
-                    for key in ("spread", "best_gap", "w_max", "gain", "unc", "prec_spread", "prec_pick"):
+                    for key in ("spread", "best_gap", "w_max", "gain", "unc"):
                         acc[key] += pst[key] * len(ids)
                     if how == "start":
                         pick = pst["pick"].cpu().numpy()
@@ -2962,7 +2867,6 @@ def play(a):
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "still_share": round(float(pr[12]), 4), "v": round(acc["v"] / steps, 4),
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
-                        "plan_prec": {"spread": round(acc["prec_spread"] / max(acc["plans"], 1), 5), "pick": round(acc["prec_pick"] / max(acc["plans"], 1), 5), "scale": None if m_prec is None else round(m_prec, 6)},
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "star_sense": None if star is None else {"seen": acc["star_seen"], "go": acc["star_go"], "thr": round(star.thr, 4)},"plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
@@ -2971,9 +2875,6 @@ def play(a):
                 press_body[:] = 0
                 if pop is not None:
                     rowl["pop"] = pop.stats()
-                if prec is not None:
-                    rowl["precursor"] = {"pay": round(prec_acc[0], 3), "phi_mean": round(prec_acc[1] / max(prec_acc[2], 1), 4), "progress": bool(a.precursor_progress), "phis_hi": round(float(np.quantile(phis, 0.9)), 4)}
-                    prec_acc[:] = [0.0, 0.0, 0]
                 if a.bout > 0:
                     fr = max(bacc["free"], 1)
                     rowl["bout"] = {"switch": round(bacc["sw"] / fr, 4), "p": round(bacc["p"] / fr, 4), "gate_sd": round((bacc["gate2"] / fr) ** 0.5, 3), "tempo_rms": round((bacc["tempo2"] / fr) ** 0.5, 4),
@@ -3033,8 +2934,6 @@ def play(a):
             pop.t = t
             pop.dump()
             pop.save(run / "population.pt")
-        if hist_w is not None:
-            hist_w.close()
         try:
             json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
         except Exception:
@@ -3177,16 +3076,8 @@ def play_args(argv):
     ap.add_argument("--pop-proc", type=int, default=0)
     ap.add_argument("--pop-from", default="", help="population.pt or a population directory to play (frozen reads); body i plays genome (offset + i)")
     ap.add_argument("--pop-offset", type=int, default=0)
-    ap.add_argument("--precursor", default="", help="precursor.pt from scripts/precursor.py: a linear sense, learned from the agent's own star windows, of how soon a star follows the current state; its rise pays the learner as potential shaping (gamma * phi' - phi)")
     ap.add_argument("--bout-spread", type=float, default=1.0, help="each held decision draws its own switch chance between --bout divided and multiplied by this, log-uniform: short holds to steer, long holds to carry (1: every hold alike)")
     ap.add_argument("--front-from", default="", help="frontier.npz of an earlier run: its remembered spots continue here")
-    ap.add_argument("--precursor-pay", type=float, default=5.0)
-    ap.add_argument("--precursor-reward", type=float, default=0.0, help="the learner is paid this times the precursor sense each lit tick, centred and scaled by its running mean and spread over lit bodies (a conditioned reinforcer: being where own stars came from pays; 0: off)")
-    ap.add_argument("--precursor-progress", type=int, default=0, help="the precursor sense replaces the progress sense wherever the play loop reads it: frontier spots, goals, practice tries, frontier pay, lost bodies (set --lost-s very large with it; the sense is flat far from stars)")
-    ap.add_argument("--precursor-plan", type=float, default=0.0, help="weight of the imagined rise of the precursor sense over each plan in the planner's score (0: off)")
-    ap.add_argument("--precursor-rand", type=int, default=0, help="control: the precursor's coefficients shuffled (same size, no learned direction), for both its pay and its plan term")
-    ap.add_argument("--precursor-yoke", type=int, default=0, help="control: each body is paid the precursor rise of another body (a fixed derangement), so the pay has the same size but does not follow its own acts")
-    ap.add_argument("--star-window", type=int, default=0, help="ticks of each body's own trunk states and pads kept in memory; each own star saves the star-taker's window and two random other bodies' (0: off)")
     ap.add_argument("--temper", type=float, default=0.0, help="spread of each body's temperament genes (log or logit units per standard deviation) over its planning and practice settings: search sharpness, still share, damage and death prices, tail, move choice mix and temperature, progress weight, optimism, win-stay threshold, practice length, move-on rise, try chance (0: every body uses the flags)")
     ap.add_argument("--temper-jitter", type=float, default=0.3, help="noise on each copied temperament gene, in standard deviations")
     ap.add_argument("--min-life", type=float, default=20.0)

@@ -3065,39 +3065,3 @@ def test_each_body_plans_with_its_own_still_share_and_shared_settings_match_the_
         b = plan(net, th, h, n=16, k=3, kappa=torch.tensor([2.0, 2.0]), pw=torch.tensor([1.0, 1.0]), cdmg=torch.tensor([0.1, 0.1]), opt=torch.tensor([-1.0, -1.0]),
                  still=torch.tensor([0.25, 0.25]), gen=torch.Generator().manual_seed(7))
         assert torch.equal(a[0], b[0]) and torch.allclose(a[1], b[1], atol=1e-6)
-
-
-def test_the_planner_picks_the_candidate_whose_imagined_future_raises_the_precursor_most_when_its_weight_dominates():
-    net, D = fast_net(2)
-    for o in list(net.dyn.outs) + list(net.dyn2.outs):
-        torch.nn.init.normal_(o.weight, std=0.05)
-    th = TwoHot()
-    g = torch.Generator().manual_seed(7)
-    prec = (0.1 * torch.randn(D, generator=g) / D ** 0.5, 0.5)
-    with torch.no_grad():
-        h = net(*seq(4, n=3, seed=5))[:, -1]
-        _, _, off = plan(net, th, h, n=64, k=3, kappa=1e-3, gen=torch.Generator().manual_seed(0))
-        assert off["prec_spread"] == 0.0 and off["prec_pick"] == 0.0
-        phi = lambda x: (net.fast_x(x).float() @ prec[0] + prec[1]).clamp(0, 1)
-        lift, spread = [], []
-        for s in range(20):
-            _, _, lo = plan(net, th, h, n=64, k=3, kappa=1e-3, gen=torch.Generator().manual_seed(s), prec=prec, pf=1e-6, path=True)
-            _, _, hi = plan(net, th, h, n=64, k=3, kappa=1e-3, gen=torch.Generator().manual_seed(s), prec=prec, pf=1e4, path=True)
-            assert abs(lo["prec_spread"] / 1e-6 - hi["prec_spread"] / 1e4) < 1e-3 * max(hi["prec_spread"] / 1e4, 1e-9) + 1e-7
-            lift.append(float((phi(hi["path"][:, -1]) - phi(lo["path"][:, -1])).mean()))
-            spread.append(hi["prec_spread"] / 1e4)
-        assert np.mean(spread) > 0 and np.mean(lift) > 1.5 * np.mean(spread), (np.mean(lift), np.mean(spread))
-
-
-def test_the_planners_precursor_term_is_read_in_units_of_its_own_typical_spread():
-    net, D = fast_net(2)
-    for o in list(net.dyn.outs) + list(net.dyn2.outs):
-        torch.nn.init.normal_(o.weight, std=0.05)
-    th = TwoHot()
-    prec = (0.1 * torch.randn(D, generator=torch.Generator().manual_seed(7)) / D ** 0.5, 0.5)
-    with torch.no_grad():
-        h = net(*seq(4, n=3, seed=5))[:, -1]
-        _, _, a = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(1), prec=prec, pf=1.0)
-        _, _, b = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(1), prec=prec, pf=1.0, pm=a["prec_raw"] / 2)
-    assert a["prec_raw"] > 0 and abs(b["prec_raw"] - a["prec_raw"]) < 1e-9
-    assert abs(b["prec_spread"] - 2 * a["prec_spread"] / a["prec_raw"]) < 1e-3 * b["prec_spread"] and 1.5 < b["prec_spread"] < 2.0

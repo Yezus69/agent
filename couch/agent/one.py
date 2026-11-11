@@ -376,7 +376,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None, g=None, prec=None, pf=0.0, pm=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, sense=None, g=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -429,21 +429,10 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         if path:
             keep.append(hh.float())
         disc *= GAMMA ** CHUNK
-    q1 = q2 = torch.zeros(B * n, device=dev)
-    praw = 0.0
     if not by_goal:
         rise = 0.5 * gain + 0.5 * last
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + rows(pw) * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + rows(pw) * rise
-        if prec is not None and pf:
-            with torch.autocast(dev.type, enabled=False):
-                phi = lambda x: (net.fast_x(x.float()).float() @ prec[0].float() + prec[1]).clamp(0.0, 1.0).view(B, n)
-                c1, c2 = phi(hh), phi(h2)
-                c1, c2 = (c1 - c1.mean(-1, keepdim=True)).flatten(), (c2 - c2.mean(-1, keepdim=True)).flatten()
-                praw = float((0.5 * (c1 + c2)).view(B, n).std(-1).mean())
-                sc = 1.0 / max(float(pm), 1e-6) if pm is not None else 1.0
-                q1, q2 = rows(pf) * sc * (1 - d1.float()) * c1, rows(pf) * sc * (1 - d2.float()) * c2
-            s1, s2 = s1 + q1, s2 + q2
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
@@ -457,8 +446,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     own = (~calm).float().view(B, n)
     target = improved(lg0, first, torch.where(own.sum(1, keepdim=True) > 0, own, torch.ones_like(own)), f.exp())
     st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean()),
-          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean()),
-          "prec_spread": float((0.5 * (q1 + q2)).view(B, n).std(-1).mean()), "prec_pick": float((0.5 * (q1 + q2)).view(B, n)[rows, pick].mean()), "prec_raw": praw}
+          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean())}
     if path:
         st["path"] = torch.stack(keep, 1).view(B, n, k, -1)[rows, pick]
     return pad, target, st
