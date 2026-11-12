@@ -2814,7 +2814,7 @@ def test_what_was_learned_before_is_held_at_the_start_networks_reading_and_a_new
     net.zero_grad()
     loss = run("hold")[0]
     loss.backward()
-    assert float(loss) > 0.9 and float(net.prog[-1].bias.grad) > 0 and float(net.pi[-1].bias.grad[3]) > 0 and float(net.fast_b.grad[3]) > 0
+    assert float(loss) > 0.9 and float(net.prog[-1].bias.grad) > 0 and float(net.pi[-1].bias.grad[3]) > 0 and (net.fast_b.grad is None or float(net.fast_b.grad.abs().sum()) == 0)
     with torch.no_grad():
         net.pi[-1].bias[3] -= 2.0
     base = float(run("hold")[0])

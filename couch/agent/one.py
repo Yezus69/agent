@@ -270,13 +270,14 @@ class Net(nn.Module):
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
 
-    def act(self, h, e, lin=False):
+    def act(self, h, e, lin=False, held=False):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
         f = h.float() @ self.fast_w.T + self.fast_b
         deep = self.pi[2](self.pi[1](x)).float()
-        return (deep.detach() if lin else deep) + FASTCAP * torch.tanh(f / FASTCAP)
+        fast = FASTCAP * torch.tanh(f / FASTCAP)
+        return (deep.detach() if lin else deep) + (fast.detach() if held else fast)
 
 
 def fit_state(net, sd):
@@ -915,7 +916,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     be = F.binary_cross_entropy_with_logits(lo_[..., STICK:], (pads[..., 1:1 + NB] > 0).float(), reduction="none").sum(-1).mean(-1)
     l_inv = ((ce + be) * ok).sum() / ok.sum().clamp(min=1.0)
     hd = hm.detach()
-    lg = net.act(hd + gs[:, P:], e[:, P:]).float()
+    lg = net.act(hd + gs[:, P:], e[:, P:], held=True).float()
     fresh = (~held[:, P:]).float() * bt["lit"][:, P:T].float()
     l_pi = -(conf * logp(net.act(hd + gs[:, P:], e[:, P:], True).float(), act[:, P:])).sum() / fresh.sum().clamp(min=1.0)
     l_ent = zero
