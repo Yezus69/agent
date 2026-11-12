@@ -2829,3 +2829,12 @@ def test_what_was_learned_before_is_held_at_the_start_networks_reading_and_a_new
     net.zero_grad()
     run("imag", hold=1.0, taught=[0, 1], hold_taught=0.0)[0].backward()
     assert g0 > 0 and (net.prog[-1].bias.grad is None or abs(float(net.prog[-1].bias.grad)) < 1e-9)
+    with torch.no_grad():
+        net.prog[-1].bias -= 1.0
+        net.pi[-1].bias[3] += 2.0
+    whole = float(run("hold")[0])
+    ring.lid[100:, 0] = 1
+    ring.reward(200, 0, 50.0, counter=True)
+    ring.win(200, 0)
+    ring.wp[:, 0] = np.nan
+    assert 0.2 * whole < float(run("hold")[0]) < whole - 0.01
