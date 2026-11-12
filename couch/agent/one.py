@@ -733,7 +733,7 @@ def event_starts(evl, P, hi, S, k, gen=None):
 
 
 @torch.no_grad()
-def confirm(bt, P, T, unit=0.1, cmax=5.0):
+def confirm(bt, P, T, unit=0.1, cmax=5.0, star=0.5):
     cnt, life = bt["cnt"][:, :T + 1].float(), bt["lid"][:, :T + 1]
     fol = torch.zeros_like(cnt)
     for t in range(T - 1, -1, -1):
@@ -742,7 +742,7 @@ def confirm(bt, P, T, unit=0.1, cmax=5.0):
     near = (torch.arange(P, T, device=cnt.device) < T - NEAR).float()[None]
     won = bt["won"][:, P:T].float()
     vp, wp = bt["vp"][:, P:T].float(), bt["wp"][:, P:T].float()
-    conf = torch.relu(fol - torch.nan_to_num(vp, nan=1e9)).clamp(max=cmax) + cmax * won * torch.relu(1.0 - torch.nan_to_num(wp, nan=0.0))
+    conf = torch.relu(fol - torch.nan_to_num(vp, nan=1e9)).clamp(max=cmax) + star * won * torch.relu(1.0 - torch.nan_to_num(wp, nan=0.0))
     ok = (~bt["h"][:, P + 1:T + 1]).float() * bt["lit"][:, P:T].float() * bt["jd"][:, P:T].float() * (ahead(bt["dead"].float(), HAZ)[:, P:T] == 0).float() * near
     return fol, won, near, conf.clamp(max=cmax) * ok
 
@@ -783,7 +783,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         v_oth = th.mean(vl.detach()[torch.arange(B, device=dev), :, 1 - par]).float()
         G = torch.zeros(B, T, device=dev)
         G[:, P:] = lam_returns(rP, v_oth)
-        fol, won, near, conf = confirm(bt, P, T, w.get("unit", 0.1), w.get("cmax", 5.0))
+        fol, won, near, conf = confirm(bt, P, T, w.get("unit", 0.1), w.get("cmax", 5.0), w.get("star", 0.5))
     gs = net.told(bt["gid"][:, :T]).to(h.dtype)
     fo = net.out(hm + gs[:, P:]).float()
     l_out = ((F.huber_loss(fo[..., 0], symlog(fol), reduction="none") * near + F.binary_cross_entropy_with_logits(net.win(hm + gs[:, P:]).float()[..., 0], won, reduction="none")) * jm).sum() / jm.sum().clamp(min=1.0)

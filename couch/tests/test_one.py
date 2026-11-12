@@ -2561,12 +2561,12 @@ def test_a_life_that_took_the_star_is_imitated_most_where_the_star_was_least_exp
     ring.wp[100:120, 0], ring.wp[120:, 0] = 0.02, 0.9
     conf = conf_of(ring)[0][3]
     assert float(conf[0, :100 - P].sum()) == 0 and float(conf[1].sum()) == 0
-    assert abs(float(conf[0, 110 - P]) - 4.9) < 0.02 and abs(float(conf[0, 130 - P]) - 0.5) < 0.02 and float(conf[0, 141 - P:].sum()) == 0
+    assert abs(float(conf[0, 110 - P]) - 0.49) < 0.002 and abs(float(conf[0, 130 - P]) - 0.05) < 0.002 and float(conf[0, 141 - P:].sum()) == 0
     ring.vp[:, 0] = 0.0
     assert float(conf_of(ring)[0][3][0, 110 - P]) == 5.0
     ring.vp[:, 0], ring.wp[:, 0] = 1e4, np.nan
     conf = conf_of(ring)[0][3]
-    assert float(conf[0, 110 - P]) == 5.0 and float(conf[0, :100 - P].sum()) == 0 and float(conf[1].sum()) == 0
+    assert float(conf[0, 110 - P]) == 0.5 and float(conf[0, :100 - P].sum()) == 0 and float(conf[1].sum()) == 0
 
 
 def test_the_policy_moves_only_on_decisions_a_real_event_confirmed_and_the_forecasts_learn_what_followed():
