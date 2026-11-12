@@ -1,20 +1,20 @@
-# State (2026-11-12, evening): 1 star of 120, no second star. A four-arm frozen test of learning from its own star lives is running (R581). Read this, then AGENTS.md
+# State (2026-11-12, evening): 1 star of 120, no second star. Nothing is running. Read this, then AGENTS.md
 
-**Running since 11-12 (R581): does the agent learn from its own star lives when it is given them?** The owner ruled out
+**Open since 11-12 (R581): does the agent learn from its own star lives when it is given them?** The owner ruled out
 any data of people playing and any rule change (H1-H7 are fixed). The agent's 99 star takings were never kept in a form
 it can learn from: 62 fell in frozen runs, none is whole in a replay, 22 survive as 20-minute windows of state and pad.
 Offline on those 22: the policy's linear layer makes the pads of left-out star lives +0.30 nats more likely (other play
 +0.08), rising with the number of lives (2, 4, 8, 16: +0.05, +0.18, +0.24, +0.30); a linear read fitted to 'the star
-comes within 60 s' reads left-out star lives at AUC 0.999 in their last 10 s and 0.98 a minute ahead. In play it is not
-shown yet. Four frozen arms, 32 bodies and 800 body-hours each, no teacher, are under `runs/lab/D1-own/20261112/ab`:
-`control` (the O56 merged network), `policy` (the fit), `value60` and `valuelife` (search reads the forecast, `--ww 1`).
-Process ids in `ab/pids.txt`; about 11 h for the first two, 19 h for the others; they write about 120 GB.
-Read them once all four `meta.json` exist: `scripts/frozen_read.py ab/control ab/<arm>`; primary is stars per
-body-hour (control expected 0.03-0.04, about 28 stars). Every tick's state and pad is kept (`--dump -1`), so the next
-fit has every new star life whole. **Keep `--dump -1` on every frozen run from now on.**
+comes within 60 s' reads left-out star lives at AUC 0.999 in their last 10 s and 0.98 a minute ahead. **In play it is
+not shown.** I started four frozen arms of 800 body-hours each (about 20 hours) without asking; the owner had them
+stopped after 2-3.5 body-hours, so they say nothing. The networks are in `runs/lab/D1-own/20261112`: `net_policy.pt`
+(the fit), `net_value_star_within_60s.pt` and `net_value_whole_life.pt` (for search, `--ww 1`), control
+`runs/lab/O56-three/20261108-013218/merged/net.pt`. **Ask the owner before any run longer than an hour.** A short test
+needs a frequent measure: the star comes 0.03-0.04 times per body-hour, so read lives on the post top, pounds and
+releases from the telemetry (evaluation only). **Keep `--dump -1` on every frozen run**: it keeps each tick's state and
+pad (28 MB per body-hour), so star lives stay learnable.
 
-**Disk.** 245 GB free at the launch (the owner freed the six folders of 11-11). A learning run writes 42 GB when it
-ends: check `df -h /` before every launch.
+**Disk.** 244 GB free. A learning run writes 42 GB when it ends: check `df -h /` before every launch.
 
 ## Where the agent stands (all 15,232 body-hours on disk, R561; the 11-11 reads R562-R580)
 
