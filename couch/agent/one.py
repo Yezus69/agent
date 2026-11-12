@@ -954,7 +954,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         lit = bt["lit"][:, :T].float()
         l_hold = (kl_probs(t_pi, lg) * fresh).sum() / fresh.sum().clamp(min=1.0) + ((phi - t_prog).pow(2) * old).sum() / old.sum().clamp(min=1.0)
         same = lambda t, lg_: (t * (t.clamp(min=1e-8).log() - lg_.log_softmax(-1))).sum(-1)
-        ev_ = F.binary_cross_entropy_with_logits(net.ev(h).float()[..., 0], t_ev, reduction="none") - F.binary_cross_entropy(t_ev, t_ev, reduction="none")
+        ev_ = F.binary_cross_entropy_with_logits(net.ev(h).float()[..., 0], t_ev, reduction="none") + t_ev * t_ev.clamp(min=1e-8).log() + (1 - t_ev) * (1 - t_ev).clamp(min=1e-8).log()
         l_hold = l_hold + ((ev_ + same(t_adv, net.adv(h).float()) + same(t_pl, net.place(h).float())) * lit).sum() / lit.sum().clamp(min=1.0)
     l_adv = l_ev = zero
     if "adv" in bt:
