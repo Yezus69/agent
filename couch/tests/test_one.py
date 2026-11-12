@@ -195,6 +195,8 @@ def test_one_update_reaches_every_part_of_the_network():
             ring.reward(row, 1, -0.5, death=True)
         if t % 11 == 3:
             ring.hurt(row, 1, 2)
+        if t == 15:
+            ring.reward(row, 0, 0.1, counter=True)
     ring.jd[:] = True
     ring.adv[10:20, 0, :2] = [5, 1 | 512]
     ring.ev[12:30, 1] = 0
@@ -204,7 +206,7 @@ def test_one_update_reaches_every_part_of_the_network():
     loss.backward()
     for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dyn2", net.dyn2), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew),
                        ("dead", net.dead), ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev),
-                       ("place", net.place), ("inv", net.inv), ("eff", net.eff), ("out", net.out)]:
+                       ("place", net.place), ("inv", net.inv), ("eff", net.eff), ("out", net.out), ("win", net.win)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["hold"] > 0 and np.isfinite(float(loss))
@@ -2563,7 +2565,8 @@ def test_a_life_that_took_the_star_is_imitated_most_where_the_star_was_least_exp
     ring.vp[:, 0] = 0.0
     assert float(conf_of(ring)[0][3][0, 110 - P]) == 5.0
     ring.vp[:, 0], ring.wp[:, 0] = 1e4, np.nan
-    assert float(conf_of(ring)[0][3].sum()) == 0
+    conf = conf_of(ring)[0][3]
+    assert float(conf[0, 110 - P]) == 5.0 and float(conf[0, :100 - P].sum()) == 0 and float(conf[1].sum()) == 0
 
 
 def test_the_policy_moves_only_on_decisions_a_real_event_confirmed_and_the_forecasts_learn_what_followed():
@@ -2601,8 +2604,8 @@ def test_the_policy_moves_only_on_decisions_a_real_event_confirmed_and_the_forec
         torch.nn.init.normal_(net.out[-1].weight, std=0.1)
     run("out")[0].backward()
     moved = {n_.split(".")[0] for n_, p in net.named_parameters() if p.grad is not None and float(p.grad.abs().sum()) > 0}
-    assert "out" in moved and "blocks" in moved and "pi" not in moved and "fast_w" not in moved
-    opt = torch.optim.Adam(net.out.parameters(), lr=1e-2)
+    assert "out" in moved and "win" in moved and "blocks" in moved and "pi" not in moved and "fast_w" not in moved
+    opt = torch.optim.Adam(list(net.out.parameters()) + list(net.win.parameters()), lr=1e-2)
     ring.lid[100:, 1] = 1
     ring.reward(230, 1, 50.0, counter=True)
     ring.win(230, 1)
@@ -2612,12 +2615,13 @@ def test_the_policy_moves_only_on_decisions_a_real_event_confirmed_and_the_forec
         opt.step()
     bt = get()
     with torch.no_grad():
-        fo = net.out(net(bt["x"][:, :240], bt["a"][:, :240], bt["sc"][:, :240], bt["f"][:, :240])).float()
+        hh = net(bt["x"][:, :240], bt["a"][:, :240], bt["sc"][:, :240], bt["f"][:, :240])
+        fo, wl = net.out(hh).float(), net.win(hh).float()[..., 0]
     from couch.agent.one import confirm, symlog
     fol, won, near, _ = confirm(bt, 8, 240)
     on = near.expand_as(fol) > 0
     assert float(torch.corrcoef(torch.stack([fo[:, 8:, 0][on], symlog(fol)[on]]))[0, 1]) > 0.6
-    assert float(fo[:, 8:, 1][won > 0].mean()) > float(fo[:, 8:, 1][won == 0].mean()) + 1.0
+    assert float(wl[:, 8:][won > 0].mean()) > float(wl[:, 8:][won == 0].mean()) + 1.0
 
 
 def test_a_resumed_replay_keeps_no_old_targets_and_knows_its_star_lives_again():
@@ -2638,7 +2642,7 @@ def test_search_counts_the_whole_life_forecast_of_each_imagined_future_only_when
     net, th = small(), TwoHot()
     torch.manual_seed(0)
     with torch.no_grad():
-        torch.nn.init.normal_(net.out[-1].weight, std=2.0)
+        torch.nn.init.normal_(net.win.weight, std=2.0)
         for o in list(net.dyn.outs) + list(net.dyn2.outs):
             torch.nn.init.normal_(o.weight, std=0.3)
         h = net(*seq(4))[:, -1]

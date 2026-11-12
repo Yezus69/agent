@@ -110,7 +110,7 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         fo = net.out(hg[:, P:]).float()
         out["fo"].append(fo[..., 0][jm & (near > 0)].cpu())
         out["fol"].append(symlog(fol)[jm & (near > 0)].cpu())
-        out["wl"].append(fo[..., 1][jm].cpu())
+        out["wl"].append(net.win(hg[:, P:]).float()[..., 0][jm].cpu())
         out["won"].append(won[jm].cpu())
         vv = net.values(h[:, P:], th).float()
         v = vv[..., 0]

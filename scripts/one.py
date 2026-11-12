@@ -1306,7 +1306,7 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
         for name, p_ in net.named_parameters():
             p_.requires_grad_(name.startswith(tuple(a.train_only.split(","))))
     params = [p_ for p_ in net.parameters() if p_.requires_grad]
-    lin = [p_ for name, p_ in net.named_parameters() if p_.requires_grad and name.startswith("fast_")]
+    lin = [p_ for name, p_ in net.named_parameters() if p_.requires_grad and name.startswith(("fast_", "win."))]
     opt = torch.optim.AdamW([{"params": [p_ for p_ in params if all(p_ is not q for q in lin)]}, {"params": lin, "lr": 10 * a.lr}], lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
     warm = a.lr_warm
     if s.get("opt") and s.get("kind") == "one" and s.get("live") and [len(g["params"]) for g in s["opt"]["param_groups"]] == [len(g["params"]) for g in opt.param_groups]:
@@ -1742,7 +1742,7 @@ def play(a):
                 if learn:
                     fo = net.out(h + gs).float()
                     ring.vp[row % ring.c] = symexp(fo[:, 0].clamp(0.0, 8.0)).cpu().numpy().astype(np.float16)
-                    ring.wp[row % ring.c] = torch.sigmoid(fo[:, 1]).cpu().numpy().astype(np.float16)
+                    ring.wp[row % ring.c] = torch.sigmoid(net.win(h + gs).float()[:, 0]).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
                 phi = net.prog(h + gs).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
@@ -2147,8 +2147,8 @@ def play_args(argv):
     ap.add_argument("--pi", type=float, default=10.0, help="weight of the one rule that moves the policy: imitate the pad it played, in proportion to how much more of the game's own counter events really followed than it forecast before (coins in coin units, discounted 0.97 a tick; a life that took the star, by the star's worth times how little the star was expected); zero when nothing followed, when a death followed within 6 s, and on rows without a play-time forecast")
     ap.add_argument("--hold", type=float, default=1.0, help="weight of holding what was learned before this run: on every row of current play the policy, the progress sense, the event sense, the advice and the place sense are pulled to what the network this run started from reads there (a frozen copy in the learner), on imagined states too; a confirming outcome moves the policy's linear layer against it and a fresh answer of the teacher moves a sense, nothing else does; the progress sense of a sentence the teacher is asked about in this run is held at a quarter of the weight, so it starts from what is known and moves where it is told (0: off - on 11-11 a run without it lost the route within 64 body-hours)")
     ap.add_argument("--hold-taught", type=float, default=0.0, help="share of the hold that applies to the progress sense under a sentence the teacher is being asked about: at 0.25 (C5-summit, 11-11) the sense under the new sentence moved a tenth of the way to the teacher's ratings in 75 minutes and search kept walking to the old star's spot; a new sentence has no earlier answers to hold")
-    ap.add_argument("--fw", type=float, default=5.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast)")
-    ap.add_argument("--ww", type=float, default=1.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it)")
+    ap.add_argument("--fw", type=float, default=0.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast; at 5 it changed nothing in frozen play, R564)")
+    ap.add_argument("--ww", type=float, default=0.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it; not yet measured with a forecast that is alive, R573)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")

@@ -36,7 +36,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "say.", "words", "fast_")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_")
 CGAMMA = 0.97
 NEAR = 100
 FSTEPS = 3
@@ -220,7 +220,7 @@ class Net(nn.Module):
         self.eff = nn.Linear(EFF * NB, 512)
         nn.init.zeros_(self.eff.weight)
         nn.init.zeros_(self.eff.bias)
-        self.adv, self.ev, self.place, self.q, self.cf, self.out = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ + 1), mlp(d), mlp(2)
+        self.adv, self.ev, self.place, self.q, self.cf, self.out = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NQ + 1), mlp(d), mlp(1)
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
@@ -230,7 +230,9 @@ class Net(nn.Module):
         for m in (self.v, self.rew, self.q, self.out):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
-        nn.init.constant_(self.out[-1].bias[1:], -4.0)
+        self.win = nn.Linear(d, 1)
+        nn.init.zeros_(self.win.weight)
+        nn.init.constant_(self.win.bias, -7.0)
         self.say = nn.Linear(WORDS, d, bias=False)
         nn.init.zeros_(self.say.weight)
         self.register_buffer("words", torch.zeros(NSAY, WORDS))
@@ -279,6 +281,7 @@ class Net(nn.Module):
 
 def fit_state(net, sd):
     own = net.state_dict()
+    sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
@@ -395,8 +398,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
         if worth:
-            s1 = s1 + worth * (1 - d1) * torch.sigmoid(net.out(hh + ss).float()[:, 1])
-            s2 = s2 + worth * (1 - d2) * torch.sigmoid(net.out(h2 + ss).float()[:, 1])
+            s1 = s1 + worth * (1 - d1) * torch.sigmoid(net.win(hh + ss).float()[:, 0])
+            s2 = s2 + worth * (1 - d2) * torch.sigmoid(net.win(h2 + ss).float()[:, 0])
         s1, s2 = s1 + fw * f1, s2 + fw * f1
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
@@ -739,7 +742,7 @@ def confirm(bt, P, T, unit=0.1, cmax=5.0):
     near = (torch.arange(P, T, device=cnt.device) < T - NEAR).float()[None]
     won = bt["won"][:, P:T].float()
     vp, wp = bt["vp"][:, P:T].float(), bt["wp"][:, P:T].float()
-    conf = torch.relu(fol - torch.nan_to_num(vp, nan=1e9)).clamp(max=cmax) + cmax * won * torch.relu(1.0 - torch.nan_to_num(wp, nan=1.0))
+    conf = torch.relu(fol - torch.nan_to_num(vp, nan=1e9)).clamp(max=cmax) + cmax * won * torch.relu(1.0 - torch.nan_to_num(wp, nan=0.0))
     ok = (~bt["h"][:, P + 1:T + 1]).float() * bt["lit"][:, P:T].float() * bt["jd"][:, P:T].float() * (ahead(bt["dead"].float(), HAZ)[:, P:T] == 0).float() * near
     return fol, won, near, conf.clamp(max=cmax) * ok
 
@@ -783,7 +786,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         fol, won, near, conf = confirm(bt, P, T, w.get("unit", 0.1), w.get("cmax", 5.0))
     gs = net.told(bt["gid"][:, :T]).to(h.dtype)
     fo = net.out(hm + gs[:, P:]).float()
-    l_out = ((F.huber_loss(fo[..., 0], symlog(fol), reduction="none") * near + F.binary_cross_entropy_with_logits(fo[..., 1], won, reduction="none")) * jm).sum() / jm.sum().clamp(min=1.0)
+    l_out = ((F.huber_loss(fo[..., 0], symlog(fol), reduction="none") * near + F.binary_cross_entropy_with_logits(net.win(hm + gs[:, P:]).float()[..., 0], won, reduction="none")) * jm).sum() / jm.sum().clamp(min=1.0)
     l_v = (th.loss(own, G[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
     l_rew = (th.loss(net.rew(hm), rew_t[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
     hk = msk * full[:, P:]
