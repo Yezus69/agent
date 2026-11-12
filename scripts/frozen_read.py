@@ -41,7 +41,7 @@ def stage(lv, pos, act, stars, b, s, e):
     return max([k for k, h in enumerate(hit) if h], default=-1), first | {"pounds": int(land.sum())}
 
 
-def read(run):
+def read(run, lo=0):
     run = Path(run)
     D = load(run)
     lv, pos, act, stars = D["level"], D["pos"], D["action"], D["stars"]
@@ -62,7 +62,7 @@ def read(run):
         k, f = stage(lv, pos, act, stars, b, s, e)
         reach[:k + 1] += 1
         pounds += f.get("pounds", 0)
-        if plan is not None and e > s:
+        if plan is not None and e > s >= lo:
             m = modes.setdefault("search" if plan else "policy", {"lives": 0, "ticks": 0, "course_ticks": 0, "coins": 0, "deaths": 0, "pounds": 0, "reach": np.zeros(len(STAGES), int), "secs": []})
             m["lives"], m["ticks"], m["coins"], m["deaths"], m["pounds"] = m["lives"] + 1, m["ticks"] + e - s, m["coins"] + coins, m["deaths"] + (why == "death"), m["pounds"] + f.get("pounds", 0)
             m["course_ticks"] += int((lv[s:e, b] == 9).sum())
@@ -105,7 +105,8 @@ def above(k1, h1, k2, h2):
 
 
 if __name__ == "__main__":
-    res = [read(r) for r in sys.argv[1:]]
+    lo = int(sys.argv[sys.argv.index("--from") + 1]) if "--from" in sys.argv else 0
+    res = [read(r, lo) for r in sys.argv[1:] if r != "--from" and not r.isdigit()]
     if len(res) > 1:
         a, b = res[0], res[-1]
         res[0]["vs_last"] = {k: {"rate_ratio": round(a["per_body_hour"][k] / b["per_body_hour"][k], 3) if b["per_body_hour"][k] else None,
@@ -120,4 +121,4 @@ if __name__ == "__main__":
         for k, m in r.get("by_mode", {}).items():
             print(f"{Path(r['run']).name:>10} {k:<7} lives {m['lives']:>5}  life-h {m['life_hours']:>6}  course-h {m['course_hours']:>6}  coins/life-h {m['coins_per_life_hour']:>6}  coins/course-h {m['coins_per_course_hour']:>6}"
                   f"  deaths/life-h {m['deaths_per_life_hour']:>5}  course {m['reach_per_life_hour']['course']:>6}  post_300 {m['reach_per_life_hour']['post_300']:>6}  post_top {m['reach_per_life_hour']['post_top']:>6}  pounds {m['pounds']}")
-    json.dump(res, open(Path(sys.argv[1]).parent / "frozen_read.json", "w"), indent=1)
+    json.dump(res, open(Path(res[0]["run"]).parent / (f"frozen_read_from{lo}.json" if lo else "frozen_read.json"), "w"), indent=1)

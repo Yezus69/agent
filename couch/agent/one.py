@@ -236,26 +236,6 @@ class Net(nn.Module):
         self.register_buffer("words", torch.zeros(NSAY, WORDS))
         nn.init.constant_(self.dead[-1].bias, -4.0)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
-        self.register_buffer("fast_mu", torch.zeros(d))
-        self.register_buffer("fast_sd", torch.ones(d))
-        self.register_buffer("fast_rf", torch.zeros(d, 0))
-        self.register_buffer("fast_rb", torch.zeros(0))
-        self.register_buffer("fast_rmu", torch.zeros(0))
-        self.register_buffer("fast_w2", torch.zeros(NA, 0))
-        self.register_buffer("fast_h", torch.zeros(0))
-        self.register_buffer("fast_v", torch.zeros(0))
-        self.register_buffer("fast_hb", torch.zeros(1))
-
-    def tempo(self, h):
-        if not self.fast_h.numel():
-            return torch.zeros(h.shape[:-1], device=h.device)
-        return FASTCAP * torch.tanh((self.fast_x(h) @ self.fast_h + self.fast_hb) / FASTCAP)
-
-    def worth(self, h):
-        if not self.fast_v.numel():
-            return torch.zeros(h.shape[:-1], device=h.device)
-        z = (h.float() - self.fast_mu) / self.fast_sd
-        return z @ self.fast_v[:-1] + self.fast_v[-1]
 
     def told(self, gid):
         return self.say(self.words[gid.long().clamp(min=0)]) * (gid >= 0).unsqueeze(-1)
@@ -288,25 +268,16 @@ class Net(nn.Module):
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
 
-    def fast_x(self, h):
-        z = (h.float() - self.fast_mu) / self.fast_sd
-        return torch.cat([z, torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu], -1)
-
     def act(self, h, e, lin=False):
         x = self.pi[0](h)
         if e is not None:
             x = x + self.eff(e.to(x.dtype))
-        z = (h.float() - self.fast_mu) / self.fast_sd
-        r = torch.relu(z @ self.fast_rf + self.fast_rb) - self.fast_rmu
-        f = z @ self.fast_w.T + r @ self.fast_w2.T + self.fast_b
+        f = h.float() @ self.fast_w.T + self.fast_b
         deep = self.pi[2](self.pi[1](x)).float()
         return (deep.detach() if lin else deep) + FASTCAP * torch.tanh(f / FASTCAP)
 
 
 def fit_state(net, sd):
-    for k, v in sd.items():
-        if k.startswith("fast_") and k in net._buffers and net._buffers[k].shape != v.shape:
-            net._buffers[k] = torch.zeros_like(v, device=net._buffers[k].device)
     own = net.state_dict()
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
@@ -826,7 +797,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             hp = with_mem(parent, hp, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else hp
             gp = parent.told(bt["gid"][:, :T]).to(hp.dtype)
             taught = torch.isin(bt["gid"][:, :T].long(), torch.as_tensor(list(w.get("taught", ())), dtype=torch.long, device=dev))
-            old = torch.where(taught, w.get("hold_taught", 0.25), 1.0) * bt["lit"][:, :T].float()
+            old = torch.where(taught, w.get("hold_taught", 0.0), 1.0) * bt["lit"][:, :T].float()
             t_pi = probs(parent.act(hp[:, P:] + gp[:, P:], e[:, P:]).float())
             t_prog, t_ev, t_adv, t_pl = parent.prog(hp + gp).float()[..., 0], torch.sigmoid(parent.ev(hp).float()[..., 0]), parent.adv(hp).float().softmax(-1), parent.place(hp).float().softmax(-1)
     evl = bt["ev"][:, :T].float() if "ev" in bt else None

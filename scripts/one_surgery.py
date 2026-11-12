@@ -102,10 +102,12 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         T1 = bt["x"].shape[1] - 1
         with torch.autocast("cuda", torch.bfloat16):
             h = state(net, bt, T1).float()
+        say = net.told(bt["gid"][:, :T1]).float()
+        hg = h + say
         B = h.shape[0]
         jm = bt["jd"][:, P:T1].bool()
         fol, won, near, _ = confirm(bt, P, T1)
-        fo = net.out(h[:, P:]).float()
+        fo = net.out(hg[:, P:]).float()
         out["fo"].append(fo[..., 0][jm & (near > 0)].cpu())
         out["fol"].append(symlog(fol)[jm & (near > 0)].cpu())
         out["wl"].append(fo[..., 1][jm].cpu())
@@ -123,12 +125,12 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
-            p1, b1 = policy(net.act(h[:, P:], eff_of(bt["a"][:, :T1])[:, P:]).float())
+            p1, b1 = policy(net.act(hg[:, P:], eff_of(bt["a"][:, :T1])[:, P:]).float())
             p0, b0 = pp[..., :STICK].clamp(min=1e-6), pp[..., STICK:].clamp(1e-6, 1 - 1e-6)
             k_ = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
             out["kl_played"].append(float(k_[has].mean()))
         rt, lid = bt["rt"][:, P:T1].float(), bt["lid"][:, P:T1]
-        phi = net.prog(h[:, P:]).float()[..., 0]
+        phi = net.prog(hg[:, P:]).float()[..., 0]
         out["phi"].append(phi.reshape(-1).cpu())
         for b in range(B):
             ok = torch.isfinite(rt[b])
@@ -179,8 +181,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         hs = h[bi, t0].reshape(N, -1)
         es = eff_of(bt["a"][:, :h.shape[1]])[bi, t0].reshape(N, -1)
         with torch.autocast("cuda", torch.bfloat16):
-            _, tgt, _ = plan(net, th, hs, n=32, k=10, eff=es)
-        pnow, _ = policy(net.act(hs, es).float())
+            _, tgt, _ = plan(net, th, hs, n=32, k=10, eff=es, say=say[bi, t0].reshape(N, -1))
+        pnow, _ = policy(net.act(hg[bi, t0].reshape(N, -1), es).float())
         out["plan_agree"].append(float((tgt[:, :STICK].argmax(-1) == pnow.argmax(-1)).float().mean()))
     vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"]), torch.cat(out["gl"])])
     r = {"value_corr": round(float(torch.corrcoef(vg[:2])[0, 1]), 4) if vg.shape[1] > 10 else None,
@@ -253,7 +255,7 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
             for net in (start, end):
                 with torch.autocast("cuda", torch.bfloat16):
                     h = state(net, bt, 301)
-                lps.append(logp(net.act(h[:, -1], eff_of(bt["a"][:, :301])[:, -1]).float(), act))
+                lps.append(logp(net.act(h[:, -1] + net.told(bt["gid"][:, 300]).to(h.dtype), eff_of(bt["a"][:, :301])[:, -1]).float(), act))
             dl.append((lps[1] - lps[0]).cpu())
         d = torch.cat(dl)
         res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4), "se": round(float(d.std() / max(len(d), 1) ** 0.5), 4)}
@@ -275,9 +277,10 @@ def steps(net, th, ring, dev, P, before=15, after=30, K=10, most=256):
         bt = fetch(ring, r_ - before - P, b_, P + before + after, dev)
         with torch.autocast("cuda", torch.bfloat16):
             h = state(net, bt, bt["x"].shape[1])
-            phi = net.prog(h).float()[..., 0]
+            say = net.told(bt["gid"]).to(h.dtype)
+            phi = net.prog(h + say).float()[..., 0]
             rise.append((phi[:, P + before + after] - phi[:, P]).cpu())
-            h0 = h[:, P]
+            h0, s0 = h[:, P], say[:, P]
             out = {}
             for nm in ("executed", "stand"):
                 acts = bt["a"][:, P + 1:P + 1 + K * CHUNK].clone()
@@ -287,8 +290,8 @@ def steps(net, th, ring, dev, P, before=15, after=30, K=10, most=256):
                 for k in range(K):
                     hh = net.dyn(hh, torch.stack([pad32(acts[:, CHUNK * k + j]) for j in range(CHUNK)], 1).to(hh.dtype))
                     s = s + th.mean(net.rew(hh)).float()
-                ph = net.prog(hh).float()[:, 0]
-                out[nm] = (ph, s + net.values(hh, th).mean(-1).float() + ph - net.prog(h0).float()[:, 0])
+                ph = net.prog(hh + s0).float()[:, 0]
+                out[nm] = (ph, s + net.values(hh, th).mean(-1).float() + ph - net.prog(h0 + s0).float()[:, 0])
             gap_phi.append((out["executed"][0] - out["stand"][0]).cpu())
             gap_score.append((out["executed"][1] - out["stand"][1]).cpu())
     rise, gap_phi, gap_score = (torch.cat(x).numpy() for x in (rise, gap_phi, gap_score))
