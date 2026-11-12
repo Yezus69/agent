@@ -119,7 +119,7 @@ class S2:
                 f.set_exception(RuntimeError("s2 server exited"))
 
     def spent(self):
-        return bool(self.budget) and self.tokens + 25000 * self.flying >= self.budget
+        return bool(self.budget) and self.tokens + 25000 * (self.flying + 1) > self.budget
 
     def meter(self):
         try:

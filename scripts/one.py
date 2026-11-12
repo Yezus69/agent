@@ -522,7 +522,7 @@ class Thinker:
                        "still": {"type": "boolean"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still"],
                        "additionalProperties": False}
         self.rng = np.random.default_rng([a.seed, 7])
-        self.goal_of, self.gvotes, self.taught = (lambda i: ""), {}, (lambda i: True)
+        self.goal_of, self.gvotes, self.taught, self.filed = (lambda i: ""), {}, (lambda i: True), (lambda i, lo, hi, name: None)
         self.pool = ThreadPoolExecutor(8)
         self.jpg, self.lid = {}, {}
         self.cur, self.born = np.full(lives.n, -1), np.zeros(lives.n, int)
@@ -1146,7 +1146,9 @@ class Thinker:
             if p["kind"] == "zoom":
                 self.stats["zoomed"] += bool(got)
                 if p.get("star") and ans.get("took"):
-                    self.named(i, self.star_of(ans.get("took"), self.plan_for(i, p["held"]) or []), int(p["held"]))
+                    took = self.star_of(ans.get("took"), p.get("plan") or [])
+                    self.named(i, took, int(p["held"]))
+                    self.filed(i, p["jlo"], p["jhi"], took)
                 self.rate(i, [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["lo"], p["hi"])
                 paid, named = self.events(i, p, ans, 2, dense=True) if got else ([], [])
                 row["events_paid"], row["events_named"] = paid, named
@@ -1219,7 +1221,8 @@ class Thinker:
         near = lambda k0: min(ks, key=lambda kv: abs(kv[0] - k0))[1]
         imgs = life_sheets([self.frame(k, i) for k in zk], [f"#{n + 1}  t={(k - born) / 10:.1f}s" for n, k in enumerate(zk)])
         key = f"z{self.stats['rounds']:03d}_{self.stats['zoom_asked']:04d}_b{i}"
-        text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.plan_for(i, p["held"]) or [], near(zk[0]), near(zk[-1]))
+        plan = (self.book(p["held"]) if p.get("star") else self.plan_for(i, p["held"])) or []
+        text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, plan, near(zk[0]), near(zk[-1]))
         schema = ZOOM_EVENTS
         if p.get("star"):
             text = text.rsplit(" Answer with JSON:", 1)[0] + (" Mario touches a star in these frames. Say which star it is, as \"took\": its letter in the list of stars above. Answer with JSON: "
@@ -1227,7 +1230,7 @@ class Thinker:
                                                               "\"what\": \"<a few words>\"}, ...], \"took\": \"<letter>\"}, one frames entry per frame, in order.")
             schema = {"type": "object", "properties": dict(ZOOM_EVENTS["properties"], took={"type": "string"}), "required": ZOOM_EVENTS["required"] + ["took"], "additionalProperties": False}
         self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
-                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"], "mile": p.get("mile", -1),
+                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"], "mile": p.get("mile", -1), "plan": plan,
                              "fut": self.s2.ask(text, imgs, schema=schema, key=key, scale=1)})
         self.stats["zoom_asked"] += 1
 
@@ -1312,7 +1315,7 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     updates = int(s.get("updates", 0))
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
-    w = weights_for(a) | {"known": len(s.get("goals", []))}
+    w = weights_for(a) | {"taught": [k for k, g in enumerate(goals) if a.judge_every > 0 and a.judge_tokens > 0 and (not a.teach.strip() or g in [x.strip() for x in a.teach.split("|")])]}
     save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
@@ -1405,6 +1408,16 @@ def atomic(save, path):
     tmp = path.with_name(path.stem + ".tmp.npz")
     save(tmp)
     os.replace(tmp, path)
+
+
+def file_star(ring, known, i, lo, hi, name):
+    k = next((j for j, g in enumerate(known) if same_star(g, name)), None)
+    rows = np.arange(max(int(lo), ring.lo()), min(int(hi), ring.t - 1) + 1)
+    if k is None or not len(rows):
+        return 0
+    rows = rows[ring.won[rows % ring.c, i]]
+    ring.gid[rows % ring.c, i] = k
+    return len(rows)
 
 
 def own_terms(ring, star_pay):
@@ -1553,6 +1566,7 @@ def play(a):
         thinker.goal_of = lambda i: known[gid[i]] if gid[i] >= 0 else ""
         teach = {g.strip() for g in a.teach.split("|") if g.strip()}
         thinker.taught = lambda i: not teach or thinker.goal_of(i) in teach
+        thinker.filed = lambda i, lo, hi, name: file_star(ring, known, i, lo, hi, name)
         thinker.regroup()
     cache = Cache(net, n, dev)
     mem_on = a.mem > 0 or live(net.mem_out)
@@ -2131,7 +2145,7 @@ def play_args(argv):
     ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--pi", type=float, default=10.0, help="weight of the one rule that moves the policy: imitate the pad it played, in proportion to how much more of the game's own counter events really followed than it forecast before (coins in coin units, discounted 0.97 a tick; a life that took the star, by the star's worth times how little the star was expected); zero when nothing followed, when a death followed within 6 s, and on rows without a play-time forecast")
-    ap.add_argument("--hold", type=float, default=1.0, help="weight of holding what was learned before this run: on every row of current play the policy, the progress sense, the event sense, the advice and the place sense are pulled to what the network this run started from reads there (a frozen copy in the learner), on imagined states too; a confirming outcome moves the policy's linear layer against it and a fresh answer of the teacher moves a sense, nothing else does; a sentence the start network does not know is not held (0: off - on 11-11 a run without it lost the route within 64 body-hours)")
+    ap.add_argument("--hold", type=float, default=1.0, help="weight of holding what was learned before this run: on every row of current play the policy, the progress sense, the event sense, the advice and the place sense are pulled to what the network this run started from reads there (a frozen copy in the learner), on imagined states too; a confirming outcome moves the policy's linear layer against it and a fresh answer of the teacher moves a sense, nothing else does; the progress sense of a sentence the teacher is asked about in this run is held at a quarter of the weight, so it starts from what is known and moves where it is told (0: off - on 11-11 a run without it lost the route within 64 body-hours)")
     ap.add_argument("--fw", type=float, default=5.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast)")
     ap.add_argument("--ww", type=float, default=1.0, help="what search gives for the whole-life forecast of the goal's event at the end of an imagined future, in units of the star's pay (0: search does not read it)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")

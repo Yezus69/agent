@@ -1,108 +1,101 @@
-# State (2026-11-11, night): the repo is cut to one architecture, the network learner. 1 star of 120, no second star. Nothing is running. Read this, then AGENTS.md
+# State (2026-11-11, evening): the recipe is built in the one network and measured link by link. 1 star of 120, no second star. Read this, then AGENTS.md
 
-## What the owner decided on 11-11 (his words are in AGENTS.md)
+## Where the agent stands (read from all 15,232 body-hours on disk, R561)
 
-- One architecture from now on: the network learner (`scripts/one.py`, `couch/agent/one.py`). The touch agent, the
-  world-model agent, the experiment-card ceremony and about 40 read and fit scripts left the tree; everything is at the tag
-  `pre-cleanup-2026-11-11`. 658 files and 55,600 lines became 52 files and about 15,100.
-- An LLM may teach during training; it costs money, so its calls must fall, and the agent must end up better than its
-  teacher. The trained agent plays with no LLM.
-- Keep the repo small, keep the surgery tool, and do not spend a run on what can be worked out from the record.
+- **One star, 'Behind Chain Chomp's Gate'**: 99 real takings (62 by frozen weights with the planner, 25 in closed-form runs,
+  12 in training), no body ever held two. 6 of the 105 logged star events are false HUD reads.
+- **What play in the course looks like**: the median visit lasts 63 s, 76 percent of visits end in a death, 94 percent of
+  those by the Chain Chomp within 1,000 units of the post. 124,213 visits came within 300 units of the post, 4,995 stood
+  on it, 2,438 landed a pound, 227 released the Chomp, 99 took the star.
+- **Toward a second star nothing has happened yet**: no visit ever stood within 1,500 units of the summit (highest stand
+  without a warp 2,742 of 4,293), Whomp's Fortress was entered 88 times (highest 1,398 of 3,584), the slide never; never a
+  cannon, a shell or a heavy lift (the summit star needs one); pick-ups 0.13 per course body-hour.
+- **The teacher cost 300,000 tokens per body-hour** (745.7 M over 2,482 body-hours); the star run O13-train spent 36 M.
 
-## Where the agent stands
+## The recipe as built (scripts/one.py 2,2xx lines, couch/agent/one.py; commits 73478517 to today's last)
 
-- **One star: 'Behind Chain Chomp's Gate'.** Taken 9 times in training with the teacher (Terra) in the loop (R402-R405,
-  R411, R419-R421, R425) and 4 times by frozen weights with no LLM, in real time, from power-on on new saves (R407 twice,
-  R410, R424). About one star per learner-hour at best; no second star; a Terra-sparse chain made the frozen player worse
-  (R424: 2 pounds on the post against 16).
-- **What the network learns is what it is paid for and what happens often**: the walk to the castle and the course, coins
-  (+26 to +39 percent by frozen copies, R473/R474), leaving water. Paid for anything it can produce cheaply, it farms it
-  within an hour (rarity through the camera R543/R549, true height up a dead-end face R548, a learned predictor of stars R497).
-- **The open problem** is the first success at each new thing and then learning from it faster than a teacher can teach:
-  the next star cheaper than the last. Nothing in the tree does that yet.
+One network, three jobs, read under a goal sentence. For each part: its learning signal, why compute makes it stronger,
+and what 11-11 measured.
+1. **Predict what its presses do** (trunk, two latent models, decoders). Signal: its own next frames and senses. More
+   bodies give more transitions. Measured: executed against shuffled presses 0.83-0.89 at 1-5 s (old); against other
+   presses from the same moment the signal is small (see 3).
+2. **Value in the game's own terms** (head `out`). Two forecasts fitted to what really followed, on real and imagined
+   states, never to their own output: the counter events of the next seconds, and whether this life ends with the goal's
+   event. Every row of every life is a label. Measured: a coin within 3 s at AUC 0.92 on held-out bodies, 0.83 on another
+   day's run (R563). The whole-life forecast has had no star to learn from yet (no saved replay holds a star life).
+3. **Search** (64 imagined 3-s futures per choice, scored by the progress sense, pay, death and the forecasts).
+   Measured, frozen, same weights (R564): search lives enter the course 1.6 times as often as lives played by the policy
+   alone, collect 1.7 times the coins and stand on the post top 2.5 times as often. So search does beat the first guess.
+   The forecast in its score changed nothing (22.96 against 22.90 coins per hour of life); its edge offline is 0.60
+   against 0.53. What search follows is the teacher-taught progress sense.
+4. **Act** (policy). One rule moves it (`confirm`): imitate the pad played by how much more counter events really
+   followed than the play-time forecast said, plus, in a life that took the star, by how little the star was expected;
+   positive part only, zero when a death follows within 6 s. The credited pad goes through the policy's linear layer.
+   Measured offline (R562, R563): through the deep head it memorises (+0.17 nats on credited bodies, +0.01 on held-out
+   ones), through the linear layer it carries a little (+0.09, z 3.4). The old learner: +0.03, and +0.14 before deaths.
+5. **Goals are sentences** (`--goal "a|b"`): a frozen local text encoder gives each a vector once, kept in the checkpoint;
+   a linear map of it shifts the state read by the policy, the progress sense, the forecasts and search; a life that
+   takes a star is filed under that star's sentence; frontier and pay reference are kept per sentence. Not yet measured live.
+6. **The teacher, once per new thing** (`--judge-tokens`, `--teach`, `--judge-new`): a hard token budget, only lives of
+   the named sentences, only lives that claim progress or found new places. Not yet measured live.
+7. **What was learned before is held** (`--hold`, `--lr-warm`): the policy and the teacher-taught senses are pulled to the
+   start network's reading on current play and on imagined states; only a confirming outcome or a fresh answer moves
+   them. A cold optimizer warms up over 2,000 updates. A passed frozen read makes a checkpoint the next start network.
 
-## The one architecture, as it is in the tree
+## What 11-11 measured live (every card has a prediction.json written before launch)
 
-`scripts/one.py` (2,754 lines, 164 switches) has been run in two ways; the surgery read of both is below.
-The switches the record settled were stripped on 11-11 in six commits (bd6424ad to bfb92239; 1,701 lines, 53 switches): the
-press cost and the Far critic, the oracle arms, the rarity pays and place senses, the precursor sense, the star reflex and
-star sense, genomes and temperaments. `--star-pay` stays. A saved network that still holds `fast_star`, `fast_w3` or
-`fast_gv / gu / gq / gk` loads with those fields dropped; neither network named below holds any of them.
-After the strip the tests, both frozen reads (planner; `--plan off` with the writer) and both networks were checked, and the
-planner, `Writer` and `Bouts` give identical numbers to before on fixed seeds. No learning run was started: the learner
-process and the teacher path are covered by the tests only, and `train_loss`, `learner` and `Thinker` are unchanged.
-- **Learning with the planner and the teacher** (11-04/05, the line that took the star): 32 bodies play, the planner searches
-  the network's own world model, every part of the network is trained by gradient from its own lives (`train_loss` in
-  `couch/agent/one.py`), Terra reviews lives and checks practice tries, and a practice engine returns bodies to frontier
-  spots. Command of record: card O15-on at the tag. Networks: `runs/lab/O13-train/20261105-122530/learn/net.pt`, baselines
-  in `runs/core/baselines` (o8_start.pt), saves in `runs/core/saves/o8`.
-- **Held decisions written in closed form, no LLM** (11-07 to 11-10): the trunk is frozen (`--frozen 1 --plan off`), the
-  policy's fast layer is solved from every own pay (`--write`, `--bout`, `--pool`), several processes learn as one. Latest
-  network: `runs/lab/O56-three/20261108-013218/merged/net.pt` with `writer.pt`. It learns coins, not stars.
+- **C3-search (R564)**: search against policy alone, and the forecast in search, above.
+- **C4-learn (R565)**: 100 body-hours of the confirmed-choice rule, teacher off, without a hold: the route was lost. Its
+  64-hour checkpoint, frozen beside its start network, entered the course 2.7 times per body-hour against 16.7.
+  Causes found afterwards on stored play: the learner started with a cold optimizer (event sense moved 30 logit units
+  squared in 10 updates, the trunk state 6 percent), and nothing held the teacher's senses once its rated rows had left
+  the replay (imagined progress rise 0.29 to 1.45). Every checkpoint that gained a head since 11-05 started cold, so the
+  11-06 verdicts 'the learner loses the route in 10-20 minutes' (R450, R453-R455) are confounded.
+- **C7-hold**: the same run with warm-up and hold. RESULT PENDING.
+- **C5-summit**: two sentences in one network, teacher budget 4.0 M tokens. NOT YET RUN.
 
-## How to run (checked after the cleanup on 11-11)
+## Which link fails, sized
 
-- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (254 tests, 50 s;
-  `test_close_quits_and_releases_lease` fails now and then when the box is busy, a race in its fake game, and passes alone).
-- A frozen read (no learner, no LLM; 8 bodies, 2 minutes, ran clean):
-  `~/venvs/gpu/bin/python scripts/one.py --run runs/lab/<name>/a --ckpt runs/lab/O56-three/20261108-013218/merged/net.pt --frozen 1 --envs 8 --minutes 2 --device cuda:2 --gpus 2 --seed 1`
-  then `scripts/frozen_read.py <run>` (stages from the castle to the star) and `scripts/post_read.py <run> 30`.
-- Model surgery on any run that kept its replay: `scripts/one_surgery.py <run> --device cuda:1 --out <file>.json` (what each
-  part learned, what moves it, how the heads read the agent's own frames, whether credit reaches the choices that caused pay).
-- The lab launcher is gone; scripts start directly. A learning run with Terra spends Codex money: say the calls per
-  body-hour before starting one.
-- Box: two RTX 4090 (cuda:0/1), RTX PRO 5000 72 GB (cuda:2, the games render there), 128 GB. Never delete under `runs/`.
-- Judge a change on 24 bodies or more against a control run in the same session, from frozen weights, and look at a
-  contact sheet (`scripts/film.py`) before believing a number.
+- **Supply at the decisive spot.** A body is on the post top 3 s per body-hour and pounds there 12 percent of the time
+  (R432). For the summit star the first link has never happened once in 6,931 course body-hours.
+- **Credit is thin and partly miscast.** 86 coin events in 50 body-hours of replay; many credited pads are a still stick.
+- **Search's own guide is the teacher's.** In the game's own terms search has no slope before the first success.
+- **Learning online needs the hold.** Without it the player is gone within 64 body-hours.
 
-## The surgery read of the two ways (11-11, R560; no new play was needed)
+## How to run
 
-- **Gradient way: its own pay does not reach the choices before it.** 43 surgery reads were already on disk
-  (`runs/lab/O1*/*/surgery*.json`, `O2*`; 11-04 to 11-06). Change in log-probability of the pads pressed 3, 10 and 30 ticks
-  before a pay, from the run's start network to its end, less the same on random rows: +0.022, +0.025, +0.012 (spread
-  between reads 0.15 to 0.17; above random in 20, 17 and 15 of 43). The 3 s before a step the teacher verified: +1.45,
-  above random in 26 of 27 reads. So the policy moved where the teacher verified and nowhere else; the real-outcome term
-  was a tenth of the pull on it (copying the planner and imagination were the rest). Its frozen copies never beat their
-  start network (R407, R426), fewer teacher calls made them worse (R424), and on a fresh replay it collapsed by copying
-  its planner (R450). The trunk does learn: value against own returns 0.6 to 0.95, executed against shuffled pads 0.85 to 0.89 at 2 s.
-- **Closed-form way: its own pay does change the frozen player.** Frozen copies against the start network on new seeds,
-  with shuffled controls: coins +26 % (shuffled -6 %, R473), +39 % (shuffled -3 %, R474), +18.5 % in real time (R476).
-  Told the true outcome it learned the pound within the hour (15 against 2; R468, oracle, quarantined). It follows any pay
-  within an hour, the farmable ones too. From own HUD pays it learned coins and no pound or star, and it flattened after
-  about 380 body-hours. The surgery tool cannot read it as it is: these runs kept no replay and its credit read skips counter pays.
-- **The tool after the strip:** on `runs/lab/O13-train/20261105-122530/learn` the commit before the strip and the tree
-  now give identical credit, policy pull, weight change, dead units and steps reads; the reads that sample imagination
-  differ by sampling (reports in `runs/lab/strip-check/`).
+- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (236 tests). After any change to the loss, a
+  two-minute learning smoke on 8 bodies before a launch: the unit tests do not run mixed precision or the learner process.
+- **Memory first.** One learning run holds 39 GB of shared memory and about 6 GB more; `/dev/shm` is 63 GB, the box has
+  125 GB and no swap. One learning run at a time; frozen reads (5 GB each) fit beside it. Check `free -g` before a
+  launch. The code refuses to start under `--mem-floor` (16 GB) and stops itself at half of it.
+- **Nothing heavy beside a real-time read** (a CPU test run took late pads from 1 to 20 percent).
+- A frozen A/B (two 4090s, real time): `scripts/one.py --run <dir>/a --ckpt <net> --frozen 1 --rt 1 --envs 32
+  --minutes 80 --device cuda:0 --gpus 0 --seed <s> --archive 1 --plan-share 0.5 --judge-every 0`, the other arm on
+  cuda:1, then `scripts/frozen_read.py <dir>/a <dir>/b` (stages, and lives split by search and policy alone).
+- A learning run: `--envs 32 --hours 100 --ckpt <net> --resume-from <run>/learn --device cuda:2 --gpus 2
+  --learn-device cuda:0 --mem 1 --ev-pay 0 --judge-every 0 --hold 1`; with the teacher add `--goal`, `--teach`,
+  `--judge-tokens <millions>` and say the budget first.
+- Networks: start network of record `runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt`; the same with the fitted
+  forecast head `runs/lab/C2-forecast/20261111-135210/fit/net.pt`; replay to resume `runs/lab/O13-train/20261105-122530/learn`.
+- Surgery: `scripts/one_surgery.py <run> --device cuda:1 --out <file>.json` (credit on coin, star and death rows
+  against random rows, the forecasts' fit, policy pull by term). This session's reads: `runs/lab/C0-reads/20261111`.
 
-## Next: complete the recipe (the owner's direction of 11-11, D071)
+## Next, in order
 
-- **He rejected both ways as the way the policy learns.** The closed-form way has a fixed ceiling (a frozen trunk; it
-  flattened at about 380 body-hours). Learning what the teacher verifies has the teacher as its ceiling and a token cost
-  that grows with every hour played.
-- **His test for every part:** the same code must get stronger with more compute, with nothing hand-written, frozen or
-  teacher-bound capping it. SM64 on this box is the proof of the recipe; a Fortnite champion is the same recipe with more
-  cards. Other games may be trained on. Paid teacher calls are allowed only in a form that scales.
-- **The recipe to complete in this one network:** (1) trained end to end to predict what its presses do, to value where that
-  leads in the game's own terms, and to act; (2) search makes each choice better than the first guess, and the policy learns
-  the better choice only when the real outcome confirms it; (3) goals are sentences from the game's own screens and brief,
-  and the same network is conditioned on them, so a new star is a new sentence; (4) the teacher is asked once per new
-  thing, never per try or per life, and the agent's own senses learn its answers; (5) the final signal is the game's own
-  outcomes, which is how the agent passes its teacher; (6) more games and play against its own copies are later knobs.
-- **Where the loop is open today (R560):** the policy copies the planner whether or not real outcomes agree, the value has
-  almost nothing real to learn from because pay is rare, and own pay does not reach the choices before it.
-- **The open problem is sparse goals in a 3D world from pixels:** the first success at each new goal, then credit from the
-  real outcome. Measure: a second distinct star by frozen weights with no LLM, then a third for less play than the second.
+1. Read C7-hold: is the route kept with warm-up and hold. If yes, C5-summit (4.0 M tokens).
+2. A new sentence should first re-read stored play: let the teacher review the 50 farthest-ranging stored lives under the
+   summit sentence (about 1.2 M tokens once) before any body plays toward it.
+3. Search by whole decisions: commit to the picked plan for about a second (held pads reached 2,742 on the mountain
+   and died a tenth as often; the planner replans every 0.3 s).
+4. Credit the cause, not the last second: confirm a choice by the forecast's rise across it, not by the coin alone.
 
-## What the record says (details and numbers in docs/FAILED.md; grep it before proposing anything)
+## What the record says (details in docs/FAILED.md; grep it before proposing anything)
 
-- A drive the agent can satisfy cheaply is farmed: novelty, rarity, learning progress, contingency, a learned predictor of
-  reward paid as reward. Use such senses to choose what to practise; let the game's own pays check them.
+- A drive the agent can satisfy cheaply is farmed: novelty, rarity, learning progress, a learned predictor of reward.
 - One tick of one pad carries almost no information about any return; held decisions and chunks do.
-- The teacher rated places, about one frame in 1 to 4 s, so the weights learned the commute it graded and nothing past it.
-- Views are not places, and the agent moves the camera: every appearance-based place or progress sense was moved by it.
-- Hand-written behaviour buys a number and leaves nothing learned (the star reflex R479-R482; the touch agent).
-- **The touch agent (11-10/11, at the tag)** finds its own body in 14 s, its controls in 10 s and its moves in 3 minutes,
-  reaches the castle door within 8 minutes on about 1 trip in 3, and never entered a course. A small network trained on
-  every body's own choices (will I get there with my controls, what pay follows) raised the door to 11, 11 and 12 of 24
-  against 5 of 24 in the same session and cut water from 31 to about 10 percent of play (R559); nothing past the door moved.
+- The teacher rated places, so the weights learned the commute it graded and nothing past it.
+- Views are not places, and the agent moves the camera.
+- Hand-written behaviour buys a number and leaves nothing learned.
+- A deep head given a few thousand credited decisions memorises them; a forecast given every row generalises (R562, R563).
 - Runs do not repeat per seed on this box. Batches of 8 have misled many times.

@@ -2728,7 +2728,16 @@ def test_the_teacher_works_on_each_bodys_own_goal_sentence_and_stops_at_its_toke
     v = me.vote_miles()
     assert v[0] == 0 and v[1] == 1 and me.cur_mile == 1
     assert not S2.spent(SimpleNamespace(budget=0, tokens=10 ** 9, flying=5))
-    assert not S2.spent(SimpleNamespace(budget=100000, tokens=40000, flying=2)) and S2.spent(SimpleNamespace(budget=100000, tokens=40000, flying=3)) and S2.spent(SimpleNamespace(budget=100000, tokens=100000, flying=0))
+    assert not S2.spent(SimpleNamespace(budget=100000, tokens=40000, flying=1)) and S2.spent(SimpleNamespace(budget=100000, tokens=40000, flying=2)) and S2.spent(SimpleNamespace(budget=100000, tokens=80000, flying=0))
+    from scripts.one import file_star
+    ring = credit_ring()
+    ring.gid[:] = 1
+    ring.lid[100:, 0] = 1
+    ring.reward(200, 0, 50.0, counter=True)
+    ring.win(200, 0, 1)
+    known = ["Behind Chain Chomp's Gate", "Big Bob-omb on the Summit"]
+    assert file_star(ring, known, 0, 0, 240, "behind chain chomps gate") == 101 and (ring.gid[100:201, 0] == 0).all() and (ring.gid[:100, 0] == 1).all() and (ring.gid[201:241, 0] == 1).all()
+    assert file_star(ring, known, 0, 0, 240, "a star not in the table") == 0 and (ring.gid[100:201, 0] == 0).all() and (ring.gid[:241, 1] == 1).all()
     cand = [(0, 1, 0, 900, 0), (1, 1, 0, 900, 0), (2, 1, 0, 900, 0), (3, 1, 0, 900, 0)]
     spans = {(0, 1): (0, 900, 0.0, "death", 2.0, 0), (1, 1): (0, 900, 0.0, "death", 0.0, 3), (2, 1): (0, 900, 0.0, "death", 0.0, 0), (3, 1): (0, 900, 0.0, "death", 0.0, 0)}
     rng = np.random.default_rng(0)
@@ -2806,10 +2815,13 @@ def test_what_was_learned_before_is_held_at_the_start_networks_reading_and_a_new
         net.pi[-1].bias[3] -= 2.0
     base = float(run("hold")[0])
     net.zero_grad()
-    run("imag", hold=1.0, known=0)[0].backward()
+    run("imag", hold=1.0)[0].backward()
     g0 = float(net.prog[-1].bias.grad)
     ring.gid[:, :] = 1
-    assert base > 0.9 and abs(float(run("hold", known=2)[0]) - base) < 1e-6 and float(run("hold", known=1)[0]) < 1e-6
+    assert base > 0.9 and abs(float(run("hold", taught=[0])[0]) - base) < 1e-6 and abs(float(run("hold", taught=[1], hold_taught=0.0)[0])) < 1e-6
+    ring.gid[:, 0] = 0
+    part = float(run("hold", taught=[1], hold_taught=0.25)[0])
+    assert abs(part - 0.625 * base) < 1e-4
     net.zero_grad()
-    run("imag", hold=1.0, known=1)[0].backward()
+    run("imag", hold=1.0, taught=[0, 1], hold_taught=0.0)[0].backward()
     assert g0 > 0 and (net.prog[-1].bias.grad is None or abs(float(net.prog[-1].bias.grad)) < 1e-9)

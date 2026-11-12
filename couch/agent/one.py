@@ -825,7 +825,8 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
             hp = parent(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
             hp = with_mem(parent, hp, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else hp
             gp = parent.told(bt["gid"][:, :T]).to(hp.dtype)
-            old = (bt["gid"][:, :T] < w.get("known", 0)).float() * bt["lit"][:, :T].float()
+            taught = torch.isin(bt["gid"][:, :T].long(), torch.as_tensor(list(w.get("taught", ())), dtype=torch.long, device=dev))
+            old = torch.where(taught, w.get("hold_taught", 0.25), 1.0) * bt["lit"][:, :T].float()
             t_pi = probs(parent.act(hp[:, P:] + gp[:, P:], e[:, P:]).float())
             t_prog, t_ev, t_adv, t_pl = parent.prog(hp + gp).float()[..., 0], torch.sigmoid(parent.ev(hp).float()[..., 0]), parent.adv(hp).float().softmax(-1), parent.place(hp).float().softmax(-1)
     evl = bt["ev"][:, :T].float() if "ev" in bt else None
@@ -907,7 +908,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         l_ih = l_ih + ((net.sense(hh).float() - sc[bb, tgt].float()).pow(2).mean(-1) * m).sum() / ms
         if parent is not None:
             ho = m * old[bb, tgt]
-            l_ih = l_ih + w.get("hold", 1.0) * ((net.prog(hx + gs[bb, tgt]).float()[:, 0] - t_prog[bb, tgt]).pow(2) * ho).sum() / ho.sum().clamp(min=1.0)
+            l_ih = l_ih + w.get("hold", 1.0) * ((net.prog(hx + gs[bb, tgt]).float()[:, 0] - t_prog[bb, tgt]).pow(2) * ho).sum() / ms
         jf = jm2 * near[0, tgt - P]
         l_ih = l_ih + (F.huber_loss(net.out(hh + gs[bb, tgt]).float()[:, 0], symlog(fol[bb, tgt - P]), reduction="none") * jf).sum() / jf.sum().clamp(min=1.0)
         rk = rated[bb, tgt].float() * m
@@ -952,7 +953,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     l_hold = zero
     if parent is not None:
         lit = bt["lit"][:, :T].float()
-        l_hold = (kl_probs(t_pi, lg) * fresh).sum() / fresh.sum().clamp(min=1.0) + ((phi - t_prog).pow(2) * old).sum() / old.sum().clamp(min=1.0)
+        l_hold = (kl_probs(t_pi, lg) * fresh).sum() / fresh.sum().clamp(min=1.0) + ((phi - t_prog).pow(2) * old).sum() / lit.sum().clamp(min=1.0)
         same = lambda t, lg_: (t * (t.clamp(min=1e-8).log() - lg_.log_softmax(-1))).sum(-1)
         ev_ = F.binary_cross_entropy_with_logits(net.ev(h).float()[..., 0], t_ev, reduction="none") + t_ev * t_ev.clamp(min=1e-8).log() + (1 - t_ev) * (1 - t_ev).clamp(min=1e-8).log()
         l_hold = l_hold + ((ev_ + same(t_adv, net.adv(h).float()) + same(t_pl, net.place(h).float())) * lit).sum() / lit.sum().clamp(min=1.0)
