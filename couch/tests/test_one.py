@@ -2794,7 +2794,7 @@ def test_what_was_learned_before_is_held_at_the_start_networks_reading_and_a_new
     ring = credit_ring()
     get = lambda: fetch(ring, np.zeros(2, int), np.arange(2), 240, "cpu", rng=np.random.default_rng(0))
     run = lambda k, **kw: train_loss(net, th, get(), P=8, w=only(k) | kw, S=4, KD=4, gen=torch.Generator().manual_seed(1), parent=parent)
-    assert float(run("hold")[0]) < 1e-9 and float(train_loss(net, th, get(), P=8, w=only("hold"), S=4, KD=4)[0]) == 0.0
+    assert float(run("hold")[0]) < 1e-6 and float(train_loss(net, th, get(), P=8, w=only("hold"), S=4, KD=4)[0]) == 0.0
     with torch.no_grad():
         net.prog[-1].bias += 1.0
         net.pi[-1].bias[3] += 2.0
