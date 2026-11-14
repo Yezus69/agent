@@ -343,21 +343,8 @@ def improved(lg, first, r, e):
     return torch.cat([ts / ts.sum(-1, keepdim=True), b * g1 / (b * g1 + (1 - b) * g0)], -1)
 
 
-class Drive(nn.Module):
-    def __init__(self, d=384, w=512):
-        super().__init__()
-        self.net = nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, w), nn.GELU(), nn.Linear(w, 1))
-        self.register_buffer("mu", torch.zeros(d))
-        self.register_buffer("sd", torch.ones(d))
-        self.register_buffer("scale", torch.ones(()))
-
-    def forward(self, h):
-        return self.net(((h.float() - self.mu) / self.sd))[..., 0] * self.scale
-
-
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, say=None, fw=0.0, mem=None, mw=0.0,
-         drive=None, dw=0.0, runs=0):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, say=None, fw=0.0):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -372,17 +359,6 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     lg0 = net.act(h if say is None else h + say.to(h.dtype), eff).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
-    M = mem["seq"].shape[1] if mem is not None and mw else 0
-    use = torch.zeros(B, n, dtype=torch.bool, device=dev)
-    if M:
-        use[:, n - M:] = mem["use"]
-        mput = use.reshape(-1)
-        mseq = torch.zeros(B, n, mem["seq"].shape[2], mem["seq"].shape[3], dtype=torch.uint8, device=dev)
-        mseq[:, n - M:] = mem["seq"]
-        mseq = mseq.reshape(B * n, mem["seq"].shape[2], -1)
-    if runs:
-        held_run = (idx >= n - M - runs) & (idx < n - M)
-        run_dir = torch.as_tensor(EDGE, device=dev, dtype=torch.uint8)[(idx[held_run] - (n - M - runs)) % len(EDGE)]
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
     death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
@@ -399,11 +375,6 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
             if fj.shape[-1] > MOVE + 1:
                 sk = fj[:, MOVE + 1].long()
                 pad[sk > 0, 0] = (sk[sk > 0] - 1).to(pad.dtype)
-        if M:
-            pad[mput] = mseq[mput, min(j, mseq.shape[1] - 1)].to(pad.dtype)
-        if runs:
-            pad[held_run] = 0
-            pad[held_run, 0] = run_dir
         if j == 0:
             first = pad
         if ee is not None:
@@ -431,13 +402,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
         s1, s2 = s1 + fw * f1, s2 + fw * f1
-        if drive is not None and dw:
-            s1 = s1 + dw * disc * (1 - d1) * drive(hh)
-            s2 = s2 + dw * disc * (1 - d2) * drive(h2)
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
-    q = mem_edge(mem, first.view(B, n, -1)) if mem is not None and mw else torch.zeros(B, n, device=dev)
-    score = score + mw * q
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
     f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
     w = f.softmax(-1)
@@ -448,9 +414,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     own = (~calm).float().view(B, n)
     target = improved(lg0, first, torch.where(own.sum(1, keepdim=True) > 0, own, torch.ones_like(own)), f.exp())
     st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean()),
-          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean()),
-          "mem_pick": float(use[rows, pick].float().mean()), "mem_q": float(q[rows, pick].mean()),
-          "run_pick": float(((pick >= n - M - runs) & (pick < n - M)).float().mean()) if runs else 0.0}
+          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean())}
     if path:
         st["path"] = torch.stack(keep, 1).view(B, n, k, -1)[rows, pick]
     return pad, target, st
@@ -1623,7 +1587,7 @@ class Way:
             cur = torch.where(go, nx[cur].clamp(min=0), cur)
             disc = torch.where(go, disc * g3, disc)
         G = G + disc * V[cur]
-        mem = {"Z": Z, "mu": mu, "sd": sd, "V": V, "G": G, "A": G - V, "P0": torch.as_tensor(P[:, 0], device=dev), "nx": nx, "dead": dd, "life": torch.as_tensor(orig, device=dev), "xs": xs, "ys": ys, "k": k, "cut": float(xs[alike])}
+        mem = {"Z": Z, "mu": mu, "sd": sd, "V": V, "G": G, "life": torch.as_tensor(orig, device=dev), "xs": xs, "ys": ys, "k": k, "cut": float(xs[alike])}
         return mem, {"rows": N, "lives_with_the_event": int((end >= 0).sum()), "deaths": int(dead.sum()), "pay": round(float(r.sum()), 2), "sim_at_3s": round(float(xs[1]), 3), "sim_at_10s": round(float(xs[0]), 3),
                      "linked_by_likeness": round(float((kern > 0).any(-1).float().mean()), 3), "valued": round(float((V > 1e-3).float().mean()), 3), "v_max": round(float(V.max()), 3),
                      "sweeps": it, "seconds": round(time.time() - t0, 1)}
@@ -1691,34 +1655,3 @@ class Way:
             arr["dead"] = z["dead"] if "dead" in z.files else np.zeros(len(arr["h"]), bool)
             self.past += [{k: v[a:b] for k, v in arr.items()} | {"end": int(e)} for a, b, e in zip(off[:-1], off[1:], z["end"])]
             self.played += int(z["played"])
-
-
-def first_key(p):
-    return p[..., 0].long() * 8 + (p[..., 1] > 0).long() + 2 * (p[..., 2] > 0).long() + 4 * (p[..., 3] > 0).long()
-
-
-@torch.no_grad()
-def recall(mem, h, life, K=32, M=8):
-    z = F.normalize((h.float() - mem["mu"]) / mem["sd"], dim=-1).half()
-    s = z @ mem["Z"].T
-    s.masked_fill_(mem["life"][None] == torch.as_tensor(life, device=h.device)[:, None], -2.0)
-    ns, nb = s.topk(min(K, s.shape[1]), dim=-1)
-    nsn = ns.float().cpu().numpy()
-    kern = torch.as_tensor(np.where(nsn >= mem["cut"], GAMMA ** np.interp(nsn, mem["xs"], mem["ys"]), 0.0), device=h.device, dtype=torch.float32)
-    ok, adv = kern > 0, mem["A"][nb]
-    top = torch.where(ok, adv, torch.full_like(adv, -1e9)).topk(min(M, adv.shape[1]), dim=-1).indices
-    cur = nb.gather(1, top)
-    seq = [mem["P0"][cur]]
-    for _ in range(mem["k"] - 1):
-        cur = torch.where((mem["nx"][cur] >= 0) & ~mem["dead"][cur], mem["nx"][cur].clamp(min=0), cur)
-        seq.append(mem["P0"][cur])
-    return {"seq": torch.stack(seq, 2), "use": ok.gather(1, top), "first": mem["P0"][nb], "kern": kern, "adv": adv, "ok": ok, "v": (kern * mem["V"][nb]).max(-1).values, "near": ok.sum(-1)}
-
-
-def mem_edge(mem, first, n0=1.0):
-    match = (first_key(first)[:, :, None] == first_key(mem["first"])[:, None, :]) & mem["ok"][:, None, :]
-    w = mem["kern"] * mem["ok"]
-    base = (w * mem["adv"]).sum(-1, keepdim=True) / w.sum(-1, keepdim=True).clamp(min=1e-9)
-    wm = match * mem["kern"][:, None, :]
-    est = ((wm * mem["adv"][:, None, :]).sum(-1) + n0 * base) / (wm.sum(-1) + n0)
-    return torch.where(mem["ok"].any(-1, keepdim=True), est - base, torch.zeros_like(est))

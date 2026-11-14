@@ -1463,7 +1463,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, recall, sample, schedules, step, symexp
+    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1569,13 +1569,6 @@ def play(a):
         thinker.filed = lambda i, lo, hi, name: file_star(ring, known, i, lo, hi, name)
         thinker.regroup()
     cache = Cache(net, n, dev)
-    drive = None
-    if a.drive:
-        from couch.agent.one import Drive
-        dsd = torch.load(a.drive, map_location=dev, weights_only=False)
-        drive = Drive().to(dev).eval()
-        drive.net.load_state_dict(dsd["head"])
-        drive.mu.copy_(dsd["mu"]), drive.sd.copy_(dsd["sd"]), drive.scale.fill_(float(dsd["scale"]))
     way, way_h, way_l, way_p, mems, t_fit = Way(n, net.d, a.way_cap) if a.way else None, None, None, np.zeros((n, CHUNK, 1 + NB), np.uint8), {}, -1e9
     if way is not None and a.way_from:
         for f_ in a.way_from.split(","):
@@ -1621,7 +1614,7 @@ def play(a):
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
-                        "pad_ms": [], "late_pads": 0, "down": 0, "mem_plans": 0, "mem_near": 0.0, "mem_v": 0.0, "mem_pick": 0.0, "mem_q": 0.0, "run_pick": 0.0}
+                        "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -1951,19 +1944,12 @@ def play(a):
                             F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
                     by_goal = how == "back"
                     dvec = torch.full((len(ids),), float(a.plan_death_cost), device=dev)
-                    rec = None
-                    if a.mw and how in ("far", "free") and len(np.unique(lay_now[ids])) == 1 and int(lay_now[ids[0]]) in mems:
-                        rec = recall(mems[int(lay_now[ids[0]])], h[idx], lives.lid[ids] * n + ids, a.mem_k, a.mem_m)
-                        acc["mem_near"] += float(rec["near"].float().sum())
-                        acc["mem_v"] += float(rec["v"].sum())
-                        acc["mem_plans"] += len(ids)
                     with torch.autocast("cuda", torch.bfloat16):
                         pad_p, _, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun, eff=ef[idx],
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
                                                still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec,
-                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt, say=gs[idx], fw=0.0 if by_goal else a.fw * a.coin_pay,
-                                               mem=rec, mw=a.mw, drive=drive if how in ("far", "free") else None, dw=a.dw, runs=a.runs if how in ("far", "free") else 0)
+                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt, say=gs[idx], fw=0.0 if by_goal else a.fw * a.coin_pay)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -1976,10 +1962,6 @@ def play(a):
                     acc["plans"] += len(ids)
                     for key in ("spread", "best_gap", "w_max", "gain", "unc"):
                         acc[key] += pst[key] * len(ids)
-                    acc["run_pick"] += pst["run_pick"] * len(ids)
-                    if rec is not None:
-                        acc["mem_pick"] += pst["mem_pick"] * len(ids)
-                        acc["mem_q"] += pst["mem_q"] * len(ids)
                     if how == "start":
                         pick = pst["pick"].cpu().numpy()
                         for r_, i in enumerate(ids):
@@ -2077,13 +2059,11 @@ def play(a):
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "still_share": round(float(pr[12]), 4), "v": round(acc["v"] / steps, 4),
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
-                        "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4), "plan_run_pick": round(acc["run_pick"] / max(acc["plans"], 1), 4),
+                        "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 if way is not None:
-                    mp = max(acc["mem_plans"], 1)
-                    rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fitted_rows": {int(L): int(m_["V"].shape[0]) for L, m_ in mems.items()}, "plans": acc["mem_plans"],
-                                      "near": round(acc["mem_near"] / mp, 2), "value_here": round(acc["mem_v"] / mp, 4), "picked": round(acc["mem_pick"] / mp, 4), "q_picked": round(acc["mem_q"] / mp, 4)}
+                    rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fitted_rows": {int(L): int(m_["V"].shape[0]) for L, m_ in mems.items()}}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2211,12 +2191,6 @@ def play_args(argv):
     ap.add_argument("--way-cap", type=int, default=400_000, help="remembered decisions of lives without the star (0.3 s each, 0.8 KB); lives with the star are always kept")
     ap.add_argument("--way-every", type=float, default=120.0, help="seconds between revaluations of the memory, so the next try sees the last ones")
     ap.add_argument("--wm-steps", type=int, default=0, help="steps of the world model's own learning at each revaluation of the memory: both dynamics are fitted again to the trunk's remembered states 3 s on and the pads played between, and replace the ones search imagines with (0: off; the world model then never learns during a frozen read)")
-    ap.add_argument("--drive", default="", help="a head fitted offline to the memory's remembered value (the agent's own stars and deaths, stitched over lives by likeness), read by search at the end of each imagined future (no teacher's label)")
-    ap.add_argument("--dw", type=float, default=0.0, help="weight of --drive in search's score, in units of the game's own pay (1: a star's pay of drive counts as a star)")
-    ap.add_argument("--runs", type=int, default=0, help="search candidates that hold one full-tilt stick direction for the whole imagined future, no buttons (16 directions round-robin); 0: off")
-    ap.add_argument("--mw", type=float, default=0.0, help="1: search hears the memory: up to --mem-m of its candidates are what the agent did after its most alike remembered moments of other lives, and each candidate whose first chunk matches a remembered one is worth that moment's remembered return on top of what it imagines (0: off)")
-    ap.add_argument("--mem-k", type=int, default=32, help="remembered moments of other lives read for each decision")
-    ap.add_argument("--mem-m", type=int, default=8, help="search candidates replaced by remembered continuations")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")

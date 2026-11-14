@@ -2733,22 +2733,6 @@ def test_the_world_model_learns_from_the_remembered_states_and_pads_and_predicts
     assert st["world_model_rows"] > 1000 and err(net.dyn.float()) < 0.5 * before and set(out) == {"dyn", "dyn2"}
 
 
-def test_search_offers_held_full_tilt_runs_and_a_drive_read_at_the_end_of_each_future_chooses_among_them():
-    from couch.agent.one import EDGE, Drive
-    net, th = small(), TwoHot()
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for o in list(net.dyn.outs) + list(net.dyn2.outs):
-            torch.nn.init.normal_(o.weight, std=0.3)
-        h = net(*seq(4))[:, -1]
-        drive = Drive(net.d)
-        drive.scale.fill_(1000.0)
-        run = lambda **kw: plan(net, th, h[:2], n=32, k=3, kappa=0.25, gen=torch.Generator().manual_seed(0), **kw)
-        pad0, _, st0 = run(runs=16)
-        pad1, _, st1 = run(runs=16, drive=drive, dw=1.0)
-    assert st0["run_pick"] < 1.0 and st1["run_pick"] == 1.0 and all(int(p) in EDGE for p in pad1[:, 0]) and int(pad1[:, 1:].sum()) == 0
-
-
 def test_the_way_keeps_pays_that_arrive_before_their_moment_and_moves_a_dark_moment_s_death_to_the_last_lit_one():
     from couch.agent.one import Way
     way = Way(2, 8, cap=200)
@@ -2756,45 +2740,6 @@ def test_the_way_keeps_pays_that_arrive_before_their_moment_and_moves_a_dark_mom
     way_rows(way, 2, range(3), dark={(1, 1)})
     way.pay(4, 1, -1.0, death=True)
     assert abs(way.r[1, 0] - 0.1) < 1e-6 and way.dead[0, 1] and not way.dead[1, 1] and not way.owed
-
-
-def test_recall_finds_the_alike_moments_of_other_lives_and_search_plays_their_best_remembered_continuation():
-    from couch.agent.one import Way, mem_edge, recall
-    net, th = small(), TwoHot()
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for o in list(net.dyn.outs) + list(net.dyn2.outs):
-            torch.nn.init.normal_(o.weight, std=0.3)
-        h = net(*seq(4))[:, -1]
-    g = np.random.default_rng(0)
-    way = Way(2, net.d, cap=4000)
-    base = g.normal(size=(40, net.d)).astype(np.float32)
-    for t in range(40):
-        pad = np.zeros((2, CHUNK, 1 + NB), np.uint8)
-        pad[:, :, 0] = np.array([3, 21])[:, None]
-        way.add(np.stack([base[t], base[t] + 0.01 * g.normal(size=net.d)]).astype(np.float16), pad, np.array([0, 1]), np.zeros(2), np.ones(2, bool), t * CHUNK)
-    way.success(1, 39 * CHUNK)
-    way.start(torch.device("cpu"), 0, k=3, kn=4)
-    way.job.join(120)
-    mem, st, _ = way.reads[0]
-    q = torch.as_tensor(np.stack([base[5], base[5]]), dtype=torch.float32)
-    rec = recall(mem, q, np.array([0, 7]), K=8, M=2)
-    assert rec["near"][0] >= 1 and rec["use"][0].any() and (rec["seq"][0][rec["use"][0]][..., 0] == 21).all()
-    assert float(rec["v"][0]) > 1.0 and float(rec["v"][1]) > 1.0
-    first = torch.zeros(2, 4, 1 + NB, dtype=torch.uint8)
-    first[:, :2, 0], first[:, 2:, 0] = 21, 3
-    syn = {"first": first, "kern": torch.ones(2, 4), "adv": torch.tensor([[0.0, 0.0, -5.0, -5.0]] * 2), "ok": torch.ones(2, 4, dtype=torch.bool),
-           "seq": torch.full((2, 2, 3, 1 + NB), 0, dtype=torch.uint8), "use": torch.ones(2, 2, dtype=torch.bool)}
-    syn["seq"][..., 0] = 21
-    cand = torch.zeros(2, 3, 1 + NB, dtype=torch.uint8)
-    cand[:, :, 0] = torch.tensor([21, 3, 7])
-    e = mem_edge(syn, cand)
-    assert (e[:, 0] > 0).all() and (e[:, 1] < 0).all() and (e[:, 2] == 0).all()
-    with torch.no_grad():
-        run = lambda mw: plan(net, th, h[:2], n=16, k=3, gen=torch.Generator().manual_seed(0), mem=syn, mw=mw)
-        pad0, _, st0 = run(0.0)
-        pad1, _, st1 = run(1.0)
-    assert st0["mem_pick"] == 0.0 and st0["mem_q"] == 0.0 and (pad1[:, 0] == 21).all() and st1["mem_q"] > 0.0
 
 
 def test_a_goal_sentence_changes_nothing_until_its_vector_learns_and_then_only_what_reads_it():
