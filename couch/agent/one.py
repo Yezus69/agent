@@ -1,6 +1,8 @@
 import io
 import os
 import json
+import threading
+import time
 import zipfile
 
 import numpy as np
@@ -36,7 +38,8 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.")
+NLAY = 8
 CGAMMA = 0.97
 NEAR = 100
 FSTEPS = 3
@@ -230,9 +233,10 @@ class Net(nn.Module):
         for m in (self.v, self.rew, self.q, self.out):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
-        self.win = nn.Linear(d, 1)
-        nn.init.zeros_(self.win.weight)
-        nn.init.constant_(self.win.bias, -7.0)
+        self.win, self.way = nn.Linear(d, 1), nn.Linear(d, NLAY)
+        for m, b in ((self.win, -7.0), (self.way, -20.0)):
+            nn.init.zeros_(m.weight)
+            nn.init.constant_(m.bias, b)
         self.say = nn.Linear(WORDS, d, bias=False)
         nn.init.zeros_(self.say.weight)
         self.register_buffer("words", torch.zeros(NSAY, WORDS))
@@ -341,7 +345,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, worth=0.0, say=None, fw=0.0):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, worth=0.0, say=None, fw=0.0, lay=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -399,8 +403,9 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
         if worth:
-            s1 = s1 + worth * (1 - d1) * torch.sigmoid(net.win(hh + ss).float()[:, 0])
-            s2 = s2 + worth * (1 - d2) * torch.sigmoid(net.win(h2 + ss).float()[:, 0])
+            col = (torch.zeros(B, dtype=torch.long, device=dev) if lay is None else lay.long().clamp(0, NLAY - 1)).repeat_interleave(n)[:, None]
+            s1 = s1 + worth * (1 - d1) * torch.sigmoid(net.way(hh + ss).float().gather(1, col)[:, 0])
+            s2 = s2 + worth * (1 - d2) * torch.sigmoid(net.way(h2 + ss).float().gather(1, col)[:, 0])
         s1, s2 = s1 + fw * f1, s2 + fw * f1
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
@@ -1472,3 +1477,158 @@ def move_prior(terra, floor=0.02, trust=0.9):
         add(c | STILLBIT, floor / 2)
     s = sum(pr.values())
     return {c: v / s for c, v in pr.items()}
+
+
+class Way:
+    def __init__(self, n, d, cap=400_000):
+        self.n, self.c, self.cap = n, max(cap // n, 64), cap
+        self.h, self.pad = np.zeros((self.c, n, d), np.float16), np.zeros((self.c, n, CHUNK, 1 + NB), np.uint8)
+        self.life, self.at, self.lay = np.full((self.c, n), -1, np.int64), np.zeros((self.c, n), np.int64), np.zeros((self.c, n), np.int16)
+        self.lit, self.won = np.zeros((self.c, n), bool), np.zeros((self.c, n), bool)
+        self.t, self.played, self.past, self.reads, self.job, self.due = 0, 0, [], {}, None, set()
+
+    def add(self, h, pad, life, lay, lit, tick):
+        k = self.t % self.c
+        self.h[k], self.pad[k], self.life[k], self.lay[k], self.lit[k], self.at[k], self.won[k] = h, pad, life, lay, lit, tick, False
+        self.t += 1
+        self.played += int(np.sum(lit))
+
+    def ring(self, i):
+        m = min(self.t, self.c)
+        ks = (self.t - m + np.arange(m)) % self.c
+        return ks[self.lit[ks, i] & ~self.won[ks, i]], ks
+
+    def chain(self, ks, i, end=-1):
+        pos = (ks - self.t) % self.c
+        return {"h": self.h[ks, i].copy(), "pad": self.pad[ks, i].copy(), "life": self.life[ks, i].copy(), "lay": self.lay[ks, i].copy(),
+                "link": np.r_[(np.diff(pos) == 1) & (np.diff(self.life[ks, i]) == 0), False], "end": int(end)}
+
+    def success(self, i, tick):
+        ks = self.ring(i)[0]
+        ks = ks[self.at[ks, i] <= tick]
+        if not len(ks):
+            return 0
+        ks = ks[self.life[ks, i] == self.life[ks[-1], i]]
+        self.past.append(self.chain(ks, i, tick - self.at[ks[-1], i]))
+        self.won[ks, i] = True
+        return len(ks)
+
+    def chains(self):
+        return [self.chain(self.ring(i)[0], i) for i in range(self.n)] + self.past
+
+    def rows(self, lay):
+        parts, base = [], 0
+        for c in self.chains():
+            m = c["lay"] == lay
+            if not m.any():
+                continue
+            pos = np.flatnonzero(m)
+            link = c["link"][pos] & np.r_[np.diff(pos) == 1, False]
+            end = np.full(len(pos), -1, np.int64)
+            if c["end"] >= 0:
+                end[-1] = c["end"]
+            life = c["life"][pos] - c["life"][pos].min()
+            parts.append((c["h"][pos], c["pad"][pos], base + life, link, np.full(len(pos), c["end"] >= 0), end))
+            base += int(life.max()) + 1
+        return [np.concatenate([p[j] for p in parts]) for j in range(6)] if parts else None
+
+    @torch.no_grad()
+    def fit(self, net, dev, data, k=10, kn=16, lam=100.0):
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import dijkstra
+        t0 = time.time()
+        H, P, key, link, won, end = data
+        N = len(H)
+        Hd = torch.as_tensor(H).float().to(dev)
+        mu, sd = Hd.mean(0), Hd.std(0).clamp(min=1e-3)
+        Z = F.normalize((Hd - mu) / sd, dim=-1).half()
+        kd = torch.as_tensor(key, device=dev)
+        nb, ns = torch.empty(N, kn, dtype=torch.long, device=dev), torch.empty(N, kn, device=dev)
+        for i in range(0, N, 512):
+            s = (Z[i:i + 512] @ Z.T).float()
+            s[kd[i:i + 512, None] == kd[None]] = -2.0
+            ns[i:i + 512], nb[i:i + 512] = s.topk(kn, dim=-1)
+        nxt = np.where(link, np.arange(N) + 1, -1)
+        adv, steps, sim = np.arange(N), [], {}
+        for g in range(1, 34):
+            steps.append(adv)
+            adv = np.where((adv >= 0) & (nxt[np.maximum(adv, 0)] >= 0), nxt[np.maximum(adv, 0)], -1)
+            if g in (1, 3, 10, 33):
+                a = np.flatnonzero(adv >= 0)
+                a = a[np.random.default_rng(g).permutation(len(a))[:50000]]
+                sim[g] = float((Z[torch.as_tensor(a, device=dev)].float() * Z[torch.as_tensor(adv[a], device=dev)].float()).sum(-1).median()) if len(a) else 0.0
+            if g == k:
+                ahead = adv
+        xs = np.maximum.accumulate(np.array([sim[33], sim[10], sim[3], sim[1], 1.0]) + np.arange(5) * 1e-6)
+        nbn, nsn = nb.cpu().numpy(), ns.cpu().numpy()
+        cost = np.interp(nsn, xs, np.array([33.0, 10.0, 3.0, 1.0, 0.0]) * CHUNK)
+        src, dst = np.repeat(np.arange(N), kn), nbn.reshape(-1)
+        ok = nsn.reshape(-1) >= xs[1]
+        cs, goal = np.flatnonzero(nxt >= 0), np.flatnonzero(end >= 0)
+        A = csr_matrix((np.r_[cost.reshape(-1)[ok] + 1e-3, np.full(len(cs), float(CHUNK)), end[goal] + 1e-3], (np.r_[dst[ok], nxt[cs], np.full(len(goal), N)], np.r_[src[ok], cs, goal])), shape=(N + 1, N + 1))
+        d = dijkstra(A, directed=True, indices=N)[:N]
+        y = np.clip(np.where(np.isfinite(d) & won, GAMMA ** d, 0.0), 1e-4, 1 - 1e-4)
+
+        def logit(X, yt, sw):
+            sw = sw / sw.sum()
+            with torch.enable_grad():
+                wv = torch.zeros(X.shape[1], device=dev, dtype=torch.double)
+                wv[-1] = torch.logit((sw * yt).sum())
+                wv.requires_grad_(True)
+                opt = torch.optim.LBFGS([wv], lr=1.0, max_iter=60, history_size=20, line_search_fn="strong_wolfe")
+
+                def closure():
+                    opt.zero_grad()
+                    loss = (sw * F.binary_cross_entropy_with_logits(X @ wv, yt, reduction="none")).sum() + lam / len(X) * (wv[:-1] ** 2).sum()
+                    loss.backward()
+                    return loss
+                opt.step(closure)
+            return wv.detach()
+        raw = lambda wv: ((wv[:-1] / sd.double()).float(), float(wv[-1] - (mu.double() * wv[:-1] / sd.double()).sum()))
+        other = max(1.0, (self.played - int(won.sum())) / max(int((~won).sum()), 1))
+        q = np.flatnonzero(ahead >= 0)
+        Pd, HI = torch.as_tensor(P).to(dev), torch.empty(len(q), Hd.shape[1], device=dev)
+        for i in range(0, len(q), 8192):
+            hh = Hd[torch.as_tensor(q[i:i + 8192], device=dev)]
+            with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+                for s_ in range(k):
+                    hh = net.dyn(hh, pad32(Pd[torch.as_tensor(steps[s_][q[i:i + 8192]], device=dev)]).to(hh.dtype))
+            HI[i:i + 8192] = hh.float()
+        feat = lambda x: torch.cat([(x - mu) / sd, torch.ones(len(x), 1, device=dev)], 1).double()
+        wgt = lambda m: torch.as_tensor(np.where(m, 1.0, other), device=dev)
+        way = raw(logit(feat(HI), torch.as_tensor(y[ahead[q]], device=dev), wgt(won[q])))
+        win = raw(logit(feat(Hd), torch.as_tensor(np.clip(won.astype(np.float64), 1e-4, 1 - 1e-4), device=dev), wgt(won)))
+        here = raw(logit(feat(Hd), torch.as_tensor(y, device=dev), wgt(won)))
+        return way, win, here, {"rows": N, "lives_with_the_event": int(len(goal)), "other_weight": round(other, 2), "sim_at_3s": round(float(xs[1]), 3), "reached": round(float(np.isfinite(d).mean()), 3),
+                          "seconds": round(time.time() - t0, 1)}
+
+    def start(self, net, dev, lay, **kw):
+        if self.job is not None and self.job.is_alive():
+            self.due.add(int(lay))
+            return False
+        data = self.rows(lay)
+        if data is None or not (data[5] >= 0).any() or len(data[0]) < 64:
+            return False
+
+        def run():
+            try:
+                self.reads[int(lay)] = self.fit(net, dev, data, **kw)
+            except Exception as e:
+                self.reads[int(lay)] = e
+        self.job = threading.Thread(target=run, daemon=True)
+        self.job.start()
+        return True
+
+    def save(self, path):
+        other = [c for c in [c for c in self.past if c["end"] < 0] + [self.chain(self.ring(i)[0], i) for i in range(self.n)] if len(c["h"])]
+        while len(other) > 1 and sum(len(c["h"]) for c in other) > self.cap:
+            other.pop(0)
+        cs = other + [c for c in self.past if c["end"] >= 0]
+        np.savez(path, **{k: np.concatenate([c[k] for c in cs]) for k in ("h", "pad", "life", "lay", "link")}, n=np.array([len(c["h"]) for c in cs]), end=np.array([c["end"] for c in cs]), played=self.played)
+
+    def load(self, path):
+        with np.load(path) as z:
+            off = np.r_[0, np.cumsum(z["n"])]
+            arr = {k: z[k] for k in ("h", "pad", "life", "lay", "link")}
+            self.past += [{k: v[a:b] for k, v in arr.items()} | {"end": int(e)} for a, b, e in zip(off[:-1], off[1:], z["end"])]
+            self.played += int(z["played"])

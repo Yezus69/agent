@@ -2638,18 +2638,74 @@ def test_a_resumed_replay_keeps_no_old_targets_and_knows_its_star_lives_again():
     assert own_terms(ring, 50.0) == 1 and int(ring.won.sum()) == 101 and (ring.vp[:241] == 0.25).all() and ring.pp[:241].all()
 
 
-def test_search_counts_the_whole_life_forecast_of_each_imagined_future_only_when_the_goal_has_worth():
+def test_search_counts_the_remembered_way_of_each_body_s_own_layer_only_when_the_goal_has_worth():
     net, th = small(), TwoHot()
     torch.manual_seed(0)
     with torch.no_grad():
-        torch.nn.init.normal_(net.win.weight, std=2.0)
         for o in list(net.dyn.outs) + list(net.dyn2.outs):
             torch.nn.init.normal_(o.weight, std=0.3)
         h = net(*seq(4))[:, -1]
-        _, _, s0 = plan(net, th, h, n=16, k=3, gen=torch.Generator().manual_seed(0))
-        _, _, s1 = plan(net, th, h, n=16, k=3, gen=torch.Generator().manual_seed(0), worth=50.0)
-        _, _, s2 = plan(net, th, h, n=16, k=3, gen=torch.Generator().manual_seed(0), worth=0.0)
-    assert abs(s1["spread"] - s0["spread"]) > 1e-3 and s2["spread"] == s0["spread"]
+        run = lambda **kw: plan(net, th, h, n=16, k=3, gen=torch.Generator().manual_seed(0), **kw)[2]["spread"]
+        s0 = run()
+        assert abs(run(worth=50.0) - s0) < 1e-6
+        torch.nn.init.normal_(net.way.weight[1], std=0.05)
+        net.way.bias[1] = 0.0
+        assert abs(run(worth=50.0) - s0) < 1e-6 and run(worth=0.0, lay=torch.ones(2, dtype=torch.long)) == s0
+        assert abs(run(worth=50.0, lay=torch.ones(2, dtype=torch.long)) - s0) > 1e-4
+
+
+def way_rows(way, n, ticks, dark=(), lives=None, lay=0, seed=0):
+    g = np.random.default_rng(seed)
+    for t in ticks:
+        lit = np.array([(t, i) not in dark for i in range(n)])
+        way.add(g.normal(size=(n, way.h.shape[-1])).astype(np.float16), g.integers(0, 2, (n, CHUNK, 1 + NB)).astype(np.uint8),
+                np.array([(lives(t, i) if lives else 0) * n + i for i in range(n)]), np.full(n, lay), lit, t * CHUNK)
+
+
+def test_the_way_keeps_the_life_that_took_the_star_whole_and_links_no_two_lives_or_dark_gaps():
+    from couch.agent.one import Way
+    way = Way(2, 384, cap=200)
+    way_rows(way, 2, range(40), dark={(25, 0)}, lives=lambda t, i: int(t >= 10))
+    assert way.played == 79 and way.success(0, 30 * CHUNK + 1) == 20 and way.success(1, -1) == 0
+    c = way.past[0]
+    assert c["end"] == 1 and len(c["h"]) == 20 and c["link"].sum() == 18 and not c["link"][14] and not c["link"][-1] and (c["life"] == 2).all()
+    H, P, key, link, won, end = way.rows(0)
+    assert len(H) == 79 and won.sum() == 20 and (end >= 0).sum() == 1 and end[won][-1] == 1 and len(np.unique(key)) == 5
+    same = key[:-1] == key[1:]
+    assert not link[:-1][~same].any() and way.rows(1) is None
+    assert way.ring(0)[0].size == 19 and way.ring(1)[0].size == 40
+
+
+def test_the_way_survives_a_save_and_a_load_into_a_run_with_other_bodies(tmp_path):
+    from couch.agent.one import Way
+    way = Way(2, 384, cap=200)
+    way_rows(way, 2, range(40), lives=lambda t, i: int(t >= 10))
+    way.success(0, 35 * CHUNK)
+    way.save(tmp_path / "way.npz")
+    other = Way(5, 384, cap=200)
+    other.load(tmp_path / "way.npz")
+    a, b = way.rows(0), other.rows(0)
+    assert other.played == way.played and len(other.past) == 3 and sum(c["end"] >= 0 for c in other.past) == 1
+    assert len(a[0]) == len(b[0]) and a[4].sum() == b[4].sum() and a[3].sum() == b[3].sum() and sorted(a[5].tolist()) == sorted(b[5].tolist())
+    small_cap = Way(2, 384, cap=64)
+    way_rows(small_cap, 2, range(200))
+    small_cap.past += other.past
+    small_cap.save(tmp_path / "cut.npz")
+    with np.load(tmp_path / "cut.npz") as z:
+        assert (z["end"] >= 0).sum() == 1 and z["n"][z["end"] < 0].sum() <= 64
+
+
+def test_the_way_fit_runs_on_remembered_rows_and_writes_one_finite_read_for_its_layer():
+    from couch.agent.one import Way
+    net = small()
+    way = Way(4, net.d, cap=2000)
+    way_rows(way, 4, range(120), lives=lambda t, i: t // 60)
+    way.success(2, 119 * CHUNK)
+    assert not way.start(net, torch.device("cpu"), 3) and way.start(net, torch.device("cpu"), 0, k=3, kn=4)
+    way.job.join(120)
+    (w, b), (wf, bf), (wh, bh), st = way.reads[0]
+    assert w.shape == wf.shape == wh.shape == (net.d,) and torch.isfinite(w).all() and torch.isfinite(wf).all() and torch.isfinite(wh).all() and np.isfinite([b, bf, bh]).all() and not torch.equal(w, wf)
+    assert st["rows"] == 480 and st["lives_with_the_event"] == 1 and st["other_weight"] >= 1.0
 
 
 def test_a_goal_sentence_changes_nothing_until_its_vector_learns_and_then_only_what_reads_it():
