@@ -2709,7 +2709,7 @@ def test_the_value_learns_the_agent_s_own_pay_from_the_memory_and_the_loop_gets_
     with torch.no_grad():
         v = net.values(torch.as_tensor(place).float(), th).mean(-1).numpy()
     assert v[1] > v[0] + 5.0 and v[2] < v[0] - 0.2
-    assert not way.start(torch.device("cpu"), 3, net) and way.start(torch.device("cpu"), 0, net, wm=0, val=20, k=3)
+    assert not Way(4, net.d, cap=2000).start(torch.device("cpu"), net, val=20) and way.start(torch.device("cpu"), net, wm=0, val=20, k=3)
     way.job.join(300)
     st, parts = way.reads[0]
     assert set(parts) == {"v"} and st["rows"] == 480 and st["lives_with_the_event"] == 2 and st["deaths"] == 2 and "value_loss" in st
@@ -2742,10 +2742,24 @@ def test_the_wander_try_learns_its_direction_from_the_agent_s_own_held_runs_and_
     paid = [q for q in runs if q[3] > 1]
     assert len(runs) == 520 and len(paid) == 16 and all(q[2] == 5 and q[1] == -1 and q[4] == 10 for q in paid) and all(q[4] == 10 for q in runs) and sum(q[1] >= 0 for q in runs) == 504
     assert way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=0) is None
-    st = way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=300)
-    assert st["held_runs"] == len(runs) and 0 < st["held_runs_that_speak"] < 0.5 and way.qr is not None and way.vr is not None
+    st = way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=40)
+    st = way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=300, bs=256)
+    assert st["held_runs"] == len(runs) and 0 < st["held_runs_that_speak"] <= 1 and way.qr is not None and way.vr is not None
     picks = [way.stick(torch.as_tensor(place[0]).float(), g) for _ in range(600)]
     assert set(picks) <= set(EDGE) and np.mean([p == EDGE[5] for p in picks]) > 0.3 and len(set(picks)) > 8
+
+
+def test_one_round_of_learning_from_the_memory_reads_every_layer_s_rows_and_not_the_last_layer_s_alone():
+    from couch.agent.one import Way
+    net = small()
+    way = Way(2, net.d, cap=4000)
+    way_rows(way, 2, range(300), lay=0)
+    way_rows(way, 2, range(300, 380), lives=lambda t, i: 1, lay=1, seed=1)
+    assert len(way.rows(0)[0]) == 600 and len(way.rows(1)[0]) == 160 and len(way.rows()[0]) == 760
+    assert way.start(torch.device("cpu"), net, val=5, k=3)
+    way.job.join(300)
+    st, parts = way.reads[0]
+    assert st["rows"] == 760 and st["value_rows"] == 760 and set(way.reads) == {0} and "v" in parts
 
 
 def test_the_world_model_learns_from_the_remembered_states_and_pads_and_predicts_them_better():

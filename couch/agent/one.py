@@ -1482,7 +1482,7 @@ class Way:
         self.h, self.pad = np.zeros((self.c, n, d), np.float16), np.zeros((self.c, n, CHUNK, 1 + NB), np.uint8)
         self.life, self.at, self.lay = np.full((self.c, n), -1, np.int64), np.zeros((self.c, n), np.int64), np.zeros((self.c, n), np.int16)
         self.lit, self.won, self.dead, self.r = np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), np.float32)
-        self.t, self.played, self.past, self.reads, self.job, self.due, self.owed, self.loads, self.vr, self.qr = 0, 0, [], {}, None, set(), [], 0, None, None
+        self.t, self.played, self.past, self.reads, self.job, self.due, self.owed, self.loads, self.vr, self.qr, self.rst = 0, 0, [], {}, None, set(), [], 0, None, None, {}
 
     def add(self, h, pad, life, lay, lit, tick):
         k = self.t % self.c
@@ -1528,10 +1528,10 @@ class Way:
     def chains(self):
         return [self.chain(self.ring(i)[0], i) for i in range(self.n)] + self.past
 
-    def rows(self, lay):
+    def rows(self, lay=None):
         parts, base = [], 0
         for c in self.chains():
-            m = c["lay"] == lay
+            m = np.ones(len(c["lay"]), bool) if lay is None else c["lay"] == lay
             if not m.any():
                 continue
             pos = np.flatnonzero(m)
@@ -1616,9 +1616,10 @@ class Way:
         runs = self.held(data, k)
         if len(runs) < bs or not steps:
             return None
-        if self.vr is None:
+        first = self.vr is None
+        if first:
             self.vr = copy.deepcopy(net.v).float()
-        v = self.val_fit(types.SimpleNamespace(v=self.vr), dev, data, dyns, k=k, steps=steps, star=star, tau=tau)
+        v = self.val_fit(types.SimpleNamespace(v=self.vr), dev, data, dyns, k=k, steps=steps * (10 if first else 1), star=star, tau=tau)
         self.vr.load_state_dict(v[0])
         th, Hd = TwoHot().to(dev), torch.as_tensor(data[0]).to(dev)
         val = lambda x: th.mean(self.vr(x.float()).view(len(x), 2, BINS)).mean(-1)
@@ -1679,11 +1680,10 @@ class Way:
             out[name], loss[name] = {kk: v.detach() for kk, v in m.state_dict().items()}, round(float(l_), 5)
         return out, {"world_model_rows": int(len(ok)), "world_model_loss": loss}
 
-    def start(self, dev, lay, net, wm=0, val=0, runs=0, k=10, star=50.0):
+    def start(self, dev, net, wm=0, val=0, runs=0, k=10, star=50.0):
         if self.job is not None and self.job.is_alive():
-            self.due.add(int(lay))
             return False
-        data = self.rows(lay)
+        data = self.rows()
         if data is None or len(data[0]) < 64:
             return False
 
@@ -1703,10 +1703,11 @@ class Way:
                     v = self.val_fit(net, dev, data, dyns, k=k, steps=val, star=star)
                     if v is not None:
                         parts["v"], st = v[0], st | v[1]
-                    st = st | ((self.run_fit(net, dev, data, dyns, k=k, steps=runs, star=star) or {}) if runs else {})
-                self.reads[int(lay)] = (st, parts)
+                self.reads[0] = (st | self.rst, parts)
+                if val and runs:
+                    self.rst = self.run_fit(net, dev, data, dyns, k=k, steps=runs, star=star) or {}
             except Exception as e:
-                self.reads[int(lay)] = e
+                self.reads[0] = e
         self.job = threading.Thread(target=run, daemon=True)
         self.job.start()
         return True
