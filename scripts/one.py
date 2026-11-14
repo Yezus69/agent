@@ -1463,7 +1463,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EFF, MOVE, NA as NA_, OWN, Cache, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1613,7 +1613,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
-                        "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
+                        "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wander": 0, "att_wins": 0, "att_stay": 0,
                         "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
@@ -1925,12 +1925,17 @@ def play(a):
                                 acc["att_stay"] += 1
                             else:
                                 streak[i] = 0
-                                c = pick_move(move_prior(tm), qv[r_], rng, a.q_mix, a.q_temp)
-                                F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
+                                c = pick_move(move_prior(tm, wander=bool(a.wander)), qv[r_], rng, a.q_mix, a.q_temp)
+                                if c == WANDER:
+                                    c = WANDER + 1 + int(rng.choice(EDGE))
+                                    F[r_ * a.cands:(r_ + 1) * a.cands, :, MOVE + 1] = c - WANDER
+                                else:
+                                    F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
                             codes.append(c)
-                            own[r_] = c == OWN
+                            own[r_] = c >= OWN
                             acc["att"] += 1
-                            acc["att_own"] += int(own[r_])
+                            acc["att_own"] += int(c == OWN)
+                            acc["att_wander"] += int(c > WANDER)
                             acc["att_still"] += int(move_still(c))
                             acc["att_quick"] += int(move_quick(c))
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
@@ -1938,7 +1943,7 @@ def play(a):
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
                     elif how == "cont":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 2), np.uint8)
-                        own = a_code[ids] == OWN
+                        own = a_code[ids] >= OWN
                         for r_, i in enumerate(ids):
                             seg = a_s[i, a_j[i]:]
                             F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
@@ -2070,7 +2075,7 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds),
                                  "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "moved": acc["moved"], "jammed": acc["jammed"], "att_front": acc["att_front"], "q_go": acc["q_go"], "lost": acc["lost"],
-                                 "att_own": acc["att_own"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
+                                 "att_own": acc["att_own"], "att_wander": acc["att_wander"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if a.rt:
                     ms = np.concatenate([np.zeros(0)] + acc["pad_ms"])
                     rowl["rt"] = {"frame_to_pad_ms": {q: round(float(np.percentile(ms, p)), 1) for q, p in (("p50", 50), ("p95", 95), ("max", 100))} if ms.size else None,
@@ -2225,6 +2230,7 @@ def play_args(argv):
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
     ap.add_argument("--ev-cap", type=int, default=3, help="event-head pays per life at most")
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
+    ap.add_argument("--wander", type=int, default=0, help="1: a practice try may also hold one full stick direction, drawn at random, for the whole imagined horizon with the buttons left to the policy (a wander try); practice picks it as often as the eight one-press moves together, so the agent's own play at its frontier holds walks as well as presses (0: every try is a button schedule; the stick is the policy's or still)")
     ap.add_argument("--practise", type=float, default=30.0, help="seconds of practice after reaching a frontier moment, then the next goal; a moment Terra picked for a step on the way is a waypoint, left on arrival")
     ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense has risen this far since it arrived there (the milestone moved on)")
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")

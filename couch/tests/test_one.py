@@ -710,7 +710,7 @@ def test_a_wander_try_holds_its_stick_direction_on_every_candidate_and_leaves_th
             pad, _, _ = plan(net, th, h, n=16, k=10, force=F, pw=1.0, still=0.25, free=free, gen=torch.Generator().manual_seed(s))
         sticks.add(int(pad[0, 0]))
         presses.add(tuple(pad[0, 1:1 + MOVE].tolist()))
-    assert sticks == {EDGE[3]} and len(presses) > 1 and len(EDGE) == 16 and 12 not in EDGE and move_name(WANDER) == "wander"
+    assert sticks == {EDGE[3]} and len(presses) > 1 and len(EDGE) == 16 and 12 not in EDGE and move_name(WANDER) == "wander" and move_name(WANDER + 1 + EDGE[3]) == f"wander, stick {EDGE[3]}"
 
 
 def test_the_policys_own_move_presses_what_the_policy_presses_while_other_moves_stay_forced():
@@ -829,6 +829,13 @@ def test_the_move_prior_keeps_every_one_press_move_possible_with_the_stick_still
     assert sum(pr[v] for v in (az, az | STILLBIT, az | TEMPO, az | STILLBIT | TEMPO)) > 0.4 and pr[az | STILLBIT | TEMPO] > 0.08
     told = move_prior([move_code([1, 4], True)])
     assert told[az | STILLBIT] + told[az | STILLBIT | TEMPO] > 0.4 and told.get(az, 0) < 0.05 and told.get(az | TEMPO, 0) < 0.05
+    from couch.agent.one import NQ, WANDER, pick_move, q_index
+    walk = move_prior([az], wander=True)
+    assert WANDER not in pr and abs(walk[WANDER] - sum(walk[c] for c in BASIC)) < 1e-9 and abs(sum(walk.values()) - 1) < 1e-9 and all(walk[c] < pr[c] for c in pr)
+    assert q_index(WANDER) == q_index(WANDER + 7) == q_index(OWN) == NQ - 1 and q_index(5) == 5
+    rng, q = np.random.default_rng(0), np.zeros(NQ + 1)
+    picks = [pick_move(walk, q, rng) for _ in range(4000)]
+    assert 0.05 < np.mean([c == WANDER for c in picks]) < 0.2 and not any(pick_move(pr, q, rng) == WANDER for _ in range(500))
 
 
 def test_a_quick_move_presses_each_step_one_chunk_after_the_last_and_only_moves_of_several_steps_have_a_tempo():

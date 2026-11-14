@@ -1,7 +1,26 @@
-# State (2026-11-14 afternoon): 1 star of 120. The value learns the agent's own outcomes during play; nothing learned can yet walk from the post to the star. Read this, then AGENTS.md
+# State (2026-11-14, 15:00): 1 star of 120. With movement in its own play at the post a released body takes the star (5 of 8 against 1 of 14); the network has not learned that walk. Read this, then AGENTS.md
 
-**New on 11-14 afternoon (R592-R595, card G1-policy, scripts and outputs in `runs/lab/G1-policy/20261114`). No gameplay rate rose
-today and there is no second star.**
+**The last test of 11-14 (R596, R597; the owner said yes to it, then objected to what it is: D074).**
+
+- **A practice try that holds one full stick direction, drawn at random, for its 3 s** (`--wander 1`, 8.1 percent of tries,
+  about 1,400 units a try; the buttons stay the policy's) against the same run without it, 66.9 and 68.2 body-hours, same
+  session: **stars 5 against 1; of released bodies 5 of 8 against 1 of 14 took the star (Fisher p 0.011), 24.6-349 s after
+  the release (median 86.6) against 510 s.** In four of the five a held 3-s run carried the body from 1,214-1,650 units to
+  129-562 and the star followed 1.4-32 s later. No released body of the control held a full stick for 2.7 s even once.
+- **Its price on the way there**: course entries 30.4 against 34.7 per body-hour, post tops 5.32 against 7.88, pound landings
+  1.69 against 2.05 per body-hour, releases 8 against 14, coins 33.1 against 39.1 per hour of life.
+- **It is the practice routine's draw, not a learned choice, and the network has not learned the walk from it** (R597): refit
+  on the memories those runs ended with, the value and world model make an imagined run from the post worth +0.32 to +0.37
+  over standing (+0.06 before), but the stick really used on 23 real runs ranks 9th of 16 whether the run went toward the
+  star or away. So "wander off, memory carried" was not played.
+- **The lost-restart ended five control bodies 19-56 s after they had come within 600 units of the star**, two while the
+  agent's own value read 11 and 25.
+- **The owner's direction (D074)**: a random action that deep into the game is not intelligence; running, jumping, pounding,
+  the camera and walking to what it sees should be skills learned into the network. `--wander` stays a switch (default 0)
+  for finding first successes; the work is the learned skill (Next, 1).
+
+**Earlier on 11-14 afternoon (R592-R595, card G1-policy, scripts and outputs in `runs/lab/G1-policy/20261114`). No second
+star; the star taken in R596 is the same one as always.**
 
 - **After a release every sense the network acts on points back to the post or is flat** (26 recorded releases, 181,047
   body-ticks, R592). The teacher-taught progress sense reads 9.4-9.6 around the post and falls to 8.0 beside the star; the
@@ -37,10 +56,10 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
-- **Movement at the frontier.** The practice routine explores with button schedules and a still stick. It found the pounds; it
-  cannot find anything that needs a walk, and it stamped standing into the policy, the goal head and the world model's
-  coverage. From the post an imagined 3-s run in the best direction beats standing by only 0.06 with the new value, and the
-  direction it prefers is not the one that really led to the star (within 45 degrees 0.34 of the time, chance 0.375).
+- **Movement at the frontier, and no learned way to make it.** The practice routine explores with button schedules and a
+  still stick; it stamped standing into the policy, the goal head and the world model's coverage. Given held runs by a
+  random draw, released bodies take the star (R596), so the walk was the missing play; but nothing the network learned
+  chooses that walk (R597), and a draw is not a skill (D074).
 - **The value's reach.** It is right within about 1,000 units of the star and 0 beyond; it grows outward only when a life that
   takes the star gets there faster than the last ones.
 - **The lost-restart** reads the teacher's sense and ends released bodies in 91-355 s.
@@ -79,6 +98,8 @@ star after 767 s and lost bodies are no longer recycled (R591).
   search and saves it to `<run>/world_model.pt`; a round of both takes about a minute beside play). With learning at play a
   4090 plays 36-43 body-hours per hour with 32 bodies and half of the PRO 5000 12-14: two processes per arm give about 50
   body-hours and 4-6 releases in 55 minutes.
+- The wander try: add `--wander 1` (default 0). With a learning round every 300 s (`--way-every 300`) a 4090 plays about
+  49 body-hours per hour and half of the PRO 5000 about 23: 67 body-hours and 8-14 releases an arm in 55 minutes.
 - Before a new learner runs at play: run its rounds offline for more rounds than the run will make, on a memory a run ended
   with (`runs/lab/G1-policy/20261114/stability.py`), and watch its largest read against the largest return really seen.
 - A learning run: as on 11-11 (`--mem 1 --ev-pay 0 --judge-every 0 --hold 1`, replay from
@@ -89,18 +110,21 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **Tries that cover the whole pad** (the owner's call, asked 11-14: it changes what the hand-written practice routine may
-   try, it does not write an action). Today a try is a button schedule with the stick left to a policy that stands; let a try
-   also hold a stick direction drawn at random for its 3 s, chosen at the same rate as the other basic moves, in both arms'
-   code path, and let the value and the world model learn from what follows (`--val-steps`, `--wm-steps`). One hour, two arms.
-   Odds: a larger share of released bodies within 600 units of the star than control's 0 of 8: 60 percent; more stars than
-   control: 35 percent; fewer pounds on the post: likely (my guess 20-30 percent).
-2. **Size the value's test to its event.** It acts only near the star after a release, 4 per arm-hour today. Read it on runs
-   where released bodies live on (R591's `--lost-s 1e9` in both arms), three hours or more, with the memory carried between
-   runs (`--way-from`): does the time from release to star fall with the agent's own stars? Needs the owner's yes (over an
-   hour). Odds of a visible fall: 25 percent without step 1.
-3. **The lost-restart** should read something the agent learned from its own outcomes; the new value is 0 at the post, so it
-   is not the candidate yet.
+1. **A learned skill for 'go and take the thing that pays'** (the owner's direction, D074), inside the one network, from the
+   agent's own outcomes. Two parts the record already holds in pieces: (a) what pays: the patch that vanished from the screen
+   when the agent's own counter rose (R477-R478 found the star that way from one own star, on the full DINOv3 patch; the
+   64-number tokens do not tell a star from a coin; stripped with the hand-written reflex on 11-11); (b) how to get it,
+   learned and not written: every coin the agent picks up (about 2,500 per arm-hour) is an example of approaching a thing in
+   view that then paid, and the star behind the gate is one more such thing. First an offline gate on recorded play with
+   full tokens (a frozen hour with `--dump 3`, about 10 GB a process): from the seconds before its own pickups, can a head
+   on the frame say where the paying thing is on the screen, and do the agent's own pads there depend on it; then whether
+   that carries to the recorded walks to the star. My odds that the gate passes: 60 percent; that a skill learned from coins
+   takes the star after a release as often as the draw does (5 of 8): 35 percent, over two or three sessions.
+2. **The lost-restart** should read the agent's own value before it ends a life: it ended five bodies beside the star (R596).
+   The value is now large there (11-14 on unseen bodies, R597).
+3. **More star lives with a direct approach** make the value and the world model reach the post (R597: the size came in one
+   hour, the direction did not). `--wander 1` finds them at 7.5 stars per 100 body-hours; collect them with `--dump 3` so
+   the same runs feed step 1.
 4. **The policy**: revisit fitting it to search only with targets averaged over many searches of the same moment or whole
    chosen futures, and after the score stops preferring standing after a release (R595).
 5. From 11-13, unchanged: credit where the forecast jumps (R585); what the life has done so far; a slope for a new goal;

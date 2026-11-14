@@ -948,7 +948,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         onq = att >= 0
         if int(onq.sum()):
             ai = att[onq]
-            qi = torch.where(ai == OWN, torch.full_like(ai, NQ - 1), ai & (2 * NMOVE - 1))
+            qi = torch.where(ai >= OWN, torch.full_like(ai, NQ - 1), ai & (2 * NMOVE - 1))
             qo = net.q(hd[onq]).float()
             qv = qo.gather(-1, qi[:, None])[:, 0] + qo[:, NQ]
             l_q = F.huber_loss(qv, symlog(G[:, P:][onq]), delta=1.0)
@@ -1400,8 +1400,8 @@ def move_quick(c):
 def move_name(c):
     if int(c) == OWN:
         return "own"
-    if int(c) == WANDER:
-        return "wander"
+    if int(c) >= WANDER:
+        return "wander" if int(c) == WANDER else f"wander, stick {int(c) - WANDER - 1}"
     s = " then ".join("+".join(b for j, b in enumerate("ABZ") if s >> j & 1) for s in move_steps(c)) or "no press"
     return s + (", stick still" if move_still(c) else "") + (", quick" if move_quick(c) else "")
 
@@ -1429,7 +1429,7 @@ def schedules(c, n, k, rng, tail=3):
 
 
 def q_index(c):
-    return NQ - 1 if int(c) == OWN else int(c) & (2 * NMOVE - 1)
+    return NQ - 1 if int(c) >= OWN else int(c) & (2 * NMOVE - 1)
 
 
 def micro_codes(p0, p1, has1):
@@ -1457,7 +1457,7 @@ def pick_move(prior, qrow, rng, mix=0.5, temp=0.2):
     return ks[int(rng.choice(len(ks), p=p / p.sum()))]
 
 
-def move_prior(terra, floor=0.02, trust=0.9):
+def move_prior(terra, floor=0.02, trust=0.9, wander=False):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
     rk = [1.0 / (1 + r) for r in range(len(terra))]
@@ -1470,6 +1470,8 @@ def move_prior(terra, floor=0.02, trust=0.9):
     for c in BASIC:
         add(c, floor)
         add(c | STILLBIT, floor / 2)
+    if wander:
+        add(WANDER, floor * len(BASIC))
     s = sum(pr.values())
     return {c: v / s for c, v in pr.items()}
 
