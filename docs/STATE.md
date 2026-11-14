@@ -1,18 +1,23 @@
-# State (2026-11-13, night): 1 star of 120, no second star. Nothing is running. Read this, then AGENTS.md
+# State (2026-11-14): 1 star of 120, no second star. Nothing is running. Read this, then AGENTS.md
 
-**New on 11-13 (R582-R585): the agent has a memory of its own star lives and reads it at play (`Way`, `--way 1`).**
-It keeps its own states and pads as it plays; each time it takes a star it refits three linear reads in closed form,
-in 4-6 s on a 4090, with no gradient step and nothing else in the network touched. Given the 22 kept star lives:
-- **The reads are right on fresh play** (13 releases today, every arm): the forecast 'this life ends with the star' is
-  0.002 before the pounds and 0.67 at the median 10-40 s after the release (above one half in 9 of 13); the way read
+**New on 11-13 (R582-R585): the agent has a memory of its own star lives (`Way`, `--way 1`). Nothing learned acts
+on it yet, and no star has come from it.** It keeps its own states and pads as it plays; each time it takes a star it
+refits one linear read in closed form, in 4-6 s on a 4090, with no gradient step and nothing else in the network
+touched. Given the 22 kept star lives:
+- **The reads are right on fresh play** (13 releases on 11-13, every arm): the forecast 'this life ends with the star'
+  is 0.002 before the pounds and 0.67 at the median 10-40 s after the release (above one half in 9 of 13); the way read
   orders true distance to the star at rank correlation 0.82 (0.84 within 300 units, 0.56 at 600-1,200, 0.13 at
   2,000-3,000, 0.002 beyond).
-- **It learns at play**: a body took the star, the loop added that life and refitted in 5.6 s while playing (R584).
-- **Acting on it is the open part, and no star has come from it.** Through search it does nothing (the policy stands
-  still after the release and the world model loses the freed world when it imagines walking). Acting on the real
-  state, one released body stood under the star 27 s after freeing the Chomp and could not take it without a jump;
-  the form that jumps ran 161 body-hours in which no body freed the Chomp. Day total: 14 releases in 561 body-hours.
-- **Ask the owner before any run longer than an hour.** Today's six runs were 12 to 55 minutes each.
+- **It refits at play**: a body took the star, the loop added that life and refitted in 5.6 s while playing (R584).
+- **The agent's learned parts cannot act on it.** After a release the policy holds the stick still on 91-95 percent of
+  ticks and the world model loses the freed world when it imagines walking, so search with the read does nothing.
+- **A rule I wrote by hand to act on it is out of the code (D072, 11-14).** On 11-13 I made a released body stop
+  practising and hold a stick direction while the read rose. That is not the agent's learning; the owner called it and
+  it was removed. What it showed stays as a fact about the read, not about the agent: one body stood under the star
+  27 s after the release. **Do not write the action by hand again.**
+- Memory arms together: 3 stars in 472 body-hours; the control 2 in 89. Every memory arm was on the post top less
+  often than the control (2.6-3.1 episodes per body-hour against 3.7); I found no mechanism and have one control arm.
+- **Ask the owner before any run longer than an hour.**
 
 ## Where the one star's time goes (R582, R584; telemetry, evaluation only)
 
@@ -39,13 +44,12 @@ in 4-6 s on a 4090, with no gradient step and nothing else in the network touche
    16 most alike moments of other lives, at the price of the time the agent's own state takes to change that much
    (measured from its own lives each fit; nothing less alike than its state after 3 s); shortest paths to the takings.
    The kept lives' own time to the star is 318 s at the median, the shortest remembered 28 s.
-3. **Three reads, one closed-form fit each**, lives without the star counted at their true share of play:
-   the way = (this life ended with the star) x 0.997^(that time), on the state the world model imagines one search
-   horizon ahead (`net.way`, read by search at `--ww`) and on the state itself (read by the climb); the forecast that
-   this life ends with the star, on the state itself.
-4. **Acting on it**: once the forecast's one-second average has passed even odds, the body holds that for the rest of
-   the life, stops practising, is not restarted as lost, and climbs the way on the real state: one full-tilt stick
-   direction for 0.9 s, kept only while the read averaged over the run has risen, A, B and Z the policy's own.
+3. **One read, one closed-form fit**, lives without the star counted at their true share of play: the way = (this
+   life ended with the star) x 0.997^(that time), on the state the world model imagines one search horizon ahead
+   (`net.way`, read by search at `--ww`, off by default). The same fit on the state itself, and the forecast that the
+   life ends with the star, were measured with `runs/lab/E1-memory/20261113/way_check.py` (as of commit 5ab5816d); the
+   loop no longer computes them because nothing learned reads them.
+4. **Nothing else acts on it.** The memory is a correct sense with no learned hands.
 
 What the offline reads on left-out lives say is in R582; what failed offline (a read by nearest moments on imagined
 states, recall of pads, a read of the forecast's coming rise, the time-to-star as a value for every state, straight
@@ -53,18 +57,20 @@ runs among search's candidates) is in docs/FAILED.md.
 
 ## In play on 11-13 (frozen weights, no LLM, lock-step, power-on, `--kappa 0.25`; one control arm, same hour)
 
+Tests 3 to 6 played the hand-written rule that is no longer in the code (commit 5ab5816d has it).
+
 - **Control** (88.7 body-hours): 5 releases; stars after 613 and 1,305 s; two ended by the lost-restart (192 and
   1,956 s); one cut by the end. After the release still 0.87-0.93 of the time, 1,770-2,519 units from the star.
 - **Test 1, the way read in search** (`--ww 1`, 88.2): 2 releases; one star after 167 s, faster than each of the 17
   kept lives; one body 23 minutes without coming within 600 units. Before the release the arms are the same (R583).
 - **Test 2, plus practising less by a draw against the forecast** (73.9): 4 releases; stars after 453 and 1,882 s; one
   924 s without it; one cut. Still 0.69-0.89: the standing is the policy's habit, not the practice routine (R584).
-- **Tests 3 and 4, the climb with the forecast read each tick** (67.5 and 47.3): no release in test 3; in test 4 both
+- **Tests 3 and 4, the hand-written climb with the forecast read each tick** (67.5 and 47.3): no release in test 3; in test 4 both
   releases ran off, forgot the release within 20 s and were restarted as lost at 100 s (R585).
 - **Test 5, the forecast held for the life, the climb on run averages, no buttons** (34.2): 1 release; within 600
   units of the taking spot after 27 s (control 376 and 854 s, or never), under the star for 100 s, never jumped, then
   drifted away for good. Film: `runs/lab/E1-memory/20261113/films/test5_climb1_b4_release_then_climb.mp4`.
-- **Test 6, the same with A, B and Z the policy's own** (160.9; the code's state): **no release, so no answer.** 24
+- **Test 6, the same with A, B and Z the policy's own** (160.9): **no release, so no answer.** 24
   lives landed two pounds and none a third; earlier frozen runs of this network spread the same way (0 of 18 in three
   of them, 25 of 53 in three others), and I do not know what separates the processes.
 
@@ -73,16 +79,18 @@ runs among search's candidates) is in docs/FAILED.md.
 - **The three pounds** are as rare as before: nothing here touches play before a release (course entries, deaths and
   coins are the control's in every arm). No read from 22 lives resolves the post top (AUC 0.54-0.75 against ground
   within 300 units of it).
-- **Search cannot act on the memory after the release**: the policy proposes standing, and the world model loses the
-  freed world when it imagines walking (straight runs were picked in 12 percent of decisions). The search read also
-  seems to cost before the release (2.99 post-top episodes per body-hour against 3.73, 1.4 standard errors on pound
-  lives): leave `--ww 0`.
-- **The agent does not remember what it did this life** beyond 25.6 s. The held forecast is one bit of that.
+- **The policy and the world model have not learned the freed world**: the policy proposes standing there, and the
+  world model loses it when it imagines walking (straight runs were picked in 12 percent of decisions). They have seen
+  it 14 times in 561 body-hours and no credit ever reached it. This is the part of the agent's own learning that
+  fails after a release, and only learning from its own play can fix it. The search read also seems to cost before
+  the release (2.99 post-top episodes per body-hour against 3.73, 1.4 standard errors on pound lives): leave `--ww 0`.
+- **The agent does not remember what it did this life** beyond 25.6 s: 20 s out of sight of the freed Chomp its
+  forecast is back at 0.02.
 - A new goal still has no slope past ground already stood on, and teacher tokens do not fall by themselves (11-11).
 
 ## How to run
 
-- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (240 pass). After any change to the loss, a
+- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (239 pass). After any change to the loss, a
   three-minute learning smoke first.
 - **Memory and disk first.** A learning run takes about 50 GB of memory and writes 42 GB; a frozen arm of 32 bodies
   takes 6 GB and writes 4-7 GB (plus 0.2 GB for `way.npz`). `free -g` and `df -h /` before every launch. Disk: 164 GB free, each one-hour test of three processes writes about 23 GB.
@@ -92,7 +100,8 @@ runs among search's candidates) is in docs/FAILED.md.
   `scripts/one.py --run <dir> --ckpt runs/lab/O56-three/20261108-013218/merged/net.pt --frozen 1 --envs 32 --minutes 55
   --archive 1 --dump -1 --plan-share 1.0 --judge-every 0 --kappa 0.25 --way 1 --way-from
   runs/lab/E1-memory/20261113/way.npz --device cuda:0 --gpus 0 --seed <s>`; the control drops `--way 1 --way-from`.
-  Read with `runs/lab/E1-memory/20261113/final_read.py` and `releases.py` once every `meta.json` exists.
+  With the rule gone this arm differs from the control only if `--ww 1` is added. Read with
+  `runs/lab/E1-memory/20261113/final_read.py` and `releases.py` once every `meta.json` exists.
 - A learning run: as on 11-11 (`--mem 1 --ev-pay 0 --judge-every 0 --hold 1`, replay from
   `runs/lab/C7-hold/20261111-181147/learn`); `--way 1` works there too and survives the learner's publishes.
 - Networks: start `runs/lab/O15-on/20261105-193730/learn/ckpt_u471902.pt`; the network of the kept star lives and of
@@ -101,11 +110,13 @@ runs among search's candidates) is in docs/FAILED.md.
 
 ## Next, in order
 
-1. **Judge the climb on releases**: the test-6 arm for about 350 body-hours (two hours on three cards, about 10
-   releases; ask the owner first). It decides whether a body that frees the Chomp now takes the star (control 2 of 4,
-   after 10 and 22 minutes). My odds that half of them take it within three minutes: 35 percent. Known weak point: a
-   body that drifts far has a flat read and keeps running; if that shows, give the climb a way back before anything
-   else.
+1. **The policy learns the freed world from its own play, with the memory as its critic.** Offline first, no box
+   time: fit the policy's linear layer to the agent's own pads after a release, each weighted by how much the way read
+   rose in the second that followed (what moved it along the shortest remembered way, not the 80 percent of
+   standing), other play held; score left-out lives: does the stick leave neutral there, and do their moves toward
+   the star become more likely than their moves away. My odds that it shows offline: 50 percent. Only then a frozen
+   read of that network (about 10 releases, two hours on three cards; ask the owner first): odds that released bodies
+   reach the star sooner than the control's 10 and 22 minutes, 25 percent.
 2. **The three pounds are the binding link**: 2.5 releases per 100 body-hours today; a burst of two landed pounds gets
    its third in 50 of 179 over 17 earlier runs and the Chomp hits within 1.4 s in the rest. First read, offline: what
    differs between processes that convert (25 of 53) and processes that do not (0 of 18) under the same code.
@@ -113,7 +124,7 @@ runs among search's candidates) is in docs/FAILED.md.
    expected (500 s of walking); fitted instead to the 10 s before the forecast's jump, the policy's linear layer
    carries to left-out lives (+0.17 nats, +0.26 on the post top, A where pressed 0.33 to 0.40, Z 0.34 to 0.38,
    R585). Put that window into the learner, smoke it, then a frozen read of lives with a landed pound.
-4. **What the life has done so far** (the held forecast is one bit of it): the `mem` state exists and is not trained
+4. **What the life has done so far**: the `mem` state exists and is not trained
    to carry it. Needed before any goal that takes more than 25 s out of sight of its cause.
 5. From 11-11, unchanged: a slope for a new goal (the teacher orders places, once per new place); `--kappa 0.25` as
    the default after an 80-minute real-time read; coin credit without the commute tax.
@@ -136,6 +147,8 @@ once per new thing on a hard token budget; what was learned before is held (`--h
 - Few positives are memorised by a deep head and carried by a linear read of the state.
 - A hold on every row silences any signal that speaks on few rows; hold only what nothing is teaching.
 - Runs do not repeat per seed here; batches of 8 have misled many times. Read an arm only after its `meta.json`.
+- When a learned part cannot act on a correct signal, that is the finding. The next step changes that part by
+  learning from the agent's own play; never a rule that decides a pad (11-13, D072).
 - A forecast is conditional on the play that made its data: check what the agent does where the forecast is high
   before acting on it (11-13: 'sure of the star' meant standing and pounding).
 - Run a new read through `plan` on recorded moments before any run: its spread against everything else search knows,

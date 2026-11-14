@@ -1276,16 +1276,6 @@ def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, h
     return arrive, near
 
 
-def climb(dirs, left, ref, acc, on, rng, run=3):
-    from couch.agent.one import EDGE
-    over = on & (left <= 0)
-    mean = acc[0] / np.maximum(acc[1], 1)
-    new = over & ((dirs < 0) | (mean <= ref))
-    dirs = np.where(new, rng.choice(EDGE, len(dirs)), np.where(on, dirs, -1))
-    acc[:, over | ~on] = 0.0
-    return dirs, np.where(on, np.where(over, run, left) - 1, 0), np.where(over, mean, np.where(on, ref, 0.0))
-
-
 def learner(cfg, arrays, rarrays=None, varrays=None):
     from couch.agent.one import Ring, front_rows, front_windows, res_windows, step_rows, step_windows
     a = argparse.Namespace(**cfg)
@@ -1580,7 +1570,6 @@ def play(a):
         thinker.regroup()
     cache = Cache(net, n, dev)
     way, way_h, way_l, way_p, ways = Way(n, net.d, a.way_cap) if a.way else None, None, None, np.zeros((n, CHUNK, 1 + NB), np.uint8), {}
-    f_ema, f_life, c_dir, c_left, c_ref, c_acc = np.zeros(n), np.zeros(n, bool), np.full(n, -1), np.zeros(n, int), np.zeros(n), np.zeros((2, n))
     if way is not None and a.way_from:
         way.load(a.way_from)
         for L in sorted({int(x) for c in way.past if c["end"] >= 0 for x in np.unique(c["lay"])}):
@@ -1625,7 +1614,7 @@ def play(a):
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "moved": 0,
                         "att_quick": 0, "jammed": 0, "att_front": 0, "q_go": 0, "lost": 0, "att_own": 0, "att_wins": 0, "att_stay": 0,
-                        "pad_ms": [], "late_pads": 0, "down": 0, "sure": 0}
+                        "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -1783,7 +1772,6 @@ def play(a):
             lit_now = ~np.asarray(dark, bool)
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
-            f_now = np.zeros(n)
             if way is not None:
                 if t % CHUNK == 0:
                     way_h, way_l = h.float().cpu().numpy(), (lives.lid.copy(), lay_now.copy(), lit_now.copy(), t)
@@ -1792,22 +1780,13 @@ def play(a):
                     if isinstance(r_, Exception):
                         print(json.dumps({"way_failed": repr(r_)}), flush=True)
                     elif 0 <= L < NLAY:
-                        ways[L] = (r_[0][0].to(dev), r_[0][1], r_[1][0].to(dev), r_[1][1], r_[2][0].to(dev), r_[2][1])
-                        jsonl(run / "events.jsonl", {"kind": "way", "tick": int(t), "lay": L} | r_[3])
-                for L, (w_, b_, wf, bf, wh, bh) in ways.items():
+                        ways[L] = (r_[0].to(dev), r_[1])
+                        jsonl(run / "events.jsonl", {"kind": "way", "tick": int(t), "lay": L} | r_[2])
+                for L, (w_, b_) in ways.items():
                     with torch.no_grad():
                         net.way.weight[L], net.way.bias[L] = w_.to(net.way.weight.dtype), b_
-                        f_now = np.where(lay_now == L, torch.sigmoid(h.float() @ wf + bf).cpu().numpy(), f_now)
-                        c_acc += (lit_now & (lay_now == L)) * np.stack([torch.sigmoid(h.float() @ wh + bh).cpu().numpy(), np.ones(n)])
                 if way.due and (way.job is None or not way.job.is_alive()):
                     way.start(net, dev, way.due.pop(), k=a.horizon)
-            new_life = np.asarray(first, bool) | (lives.lid != lid_seen)
-            f_ema = np.where(new_life, 0.0, np.where(lit_now, 0.9 * f_ema + 0.1 * f_now, f_ema))
-            f_life = (f_life & ~new_life) | (f_ema > 0.5)
-            sure = f_life
-            c_acc[:, ~sure] = 0.0
-            c_dir[~sure] = -1
-            acc["sure"] += int(sure.sum())
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
                 got = front.see(e_now[li], tok_np[li], phi_np[li], stars_now[li], t, layer=lay_now[li], place=place_now[li])
@@ -1824,7 +1803,7 @@ def play(a):
                 ring.reward(row, i, v)
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
-            astray &= (t - t_dark > 100) & ~sure
+            astray &= t - t_dark > 100
             for i in np.flatnonzero(astray):
                 acc["lost"] += 1
                 ring.reward(row, int(i), -a.death_cost)
@@ -1909,14 +1888,6 @@ def play(a):
                 for i in np.flatnonzero(due & (a_code >= 0) & (a_j >= a_len)):
                     finish(i, row, "end")
                 trying = a_code >= 0
-                up = due & sure & ~trying
-                if up.any():
-                    c_dir, c_left, c_ref = climb(c_dir, c_left, c_ref, c_acc, up, rng)
-                    hp[up], held[up], kind[up] = 0, False, 4
-                    hp[up, 0] = c_dir[up]
-                    hp[up, 1:1 + MOVE] = sample(lg, gen).cpu().numpy()[up, 1:1 + MOVE]
-                    due = due & ~up
-                    since[up] = 0
                 start, cont = due & at & ~trying, due & trying
                 far = close3 < a.far_close
                 groups = ((start, "start"), (cont, "cont"), (due & toward & ~trying & ~far, "back"), (due & toward & ~trying & far, "far"), (due & (goal < 0) & ~trying & ~at, "free"))
@@ -2082,7 +2053,7 @@ def play(a):
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
-                        "sure": round(acc["sure"] / max(acc["ticks"], 1), 4), "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
+                        "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2206,7 +2177,7 @@ def play_args(argv):
     ap.add_argument("--hold-taught", type=float, default=0.0, help="share of the hold that applies to the progress sense under a sentence the teacher is being asked about: at 0.25 (C5-summit, 11-11) the sense under the new sentence moved a tenth of the way to the teacher's ratings in 75 minutes and search kept walking to the old star's spot; a new sentence has no earlier answers to hold")
     ap.add_argument("--fw", type=float, default=0.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast; at 5 it changed nothing in frozen play, R564)")
     ap.add_argument("--ww", type=float, default=0.0, help="what search gives, in units of the star's pay, for the remembered way to the goal's event read at the end of an imagined future (0: search does not read it; at 1 it did not finish the star and the arms that had it showed fewer post-top episodes before a release, R583-R584)")
-    ap.add_argument("--way", type=int, default=0, help="1: keep the agent's own states and pads as it plays, and each time it takes a star refit three linear reads in closed form, with no gradient step. The way: (this life ended with the star) times the discount of the shortest remembered time to the star, lives linked where their moments are alike; fitted on the state the world model imagines one search horizon ahead (search reads it at --ww) and on the state itself. The forecast that this life ends with the star, on the state itself: once its one-second average has passed even odds the body holds that for the rest of the life (the state forgets the freed Chomp within 20 s of leaving its sight, R585), stops practising, is not restarted as lost, and climbs the way on the real state: it holds one full-tilt direction for 0.9 s and keeps it only while the read, averaged over the run, has risen, else takes another; A, B and Z stay the policy's own (the star is taken in a jump) (after the Chomp is freed the policy holds the stick still on 91-95 percent of ticks and the world model loses the freed world when it imagines walking, R584)")
+    ap.add_argument("--way", type=int, default=0, help="1: keep the agent's own states and pads as it plays, and each time it takes a star refit one linear read in closed form, with no gradient step: (this life ended with the star) times the discount of the shortest remembered time to the star, lives linked where their moments are alike, fitted on the state the world model imagines one search horizon ahead; search reads it at --ww. Nothing else acts on it: on 11-13 a rule written by hand did (hold a stick direction while the read rises) and it was taken out, because it is not the agent's learning (D072)")
     ap.add_argument("--way-from", default="", help="a way.npz of an earlier run: its remembered lives continue here (the agent's own states and pads, no teacher's label)")
     ap.add_argument("--way-cap", type=int, default=400_000, help="remembered decisions of lives without the star (0.3 s each, 0.8 KB); lives with the star are always kept")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")

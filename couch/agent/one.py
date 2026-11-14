@@ -1596,10 +1596,8 @@ class Way:
             HI[i:i + 8192] = hh.float()
         feat = lambda x: torch.cat([(x - mu) / sd, torch.ones(len(x), 1, device=dev)], 1).double()
         wgt = lambda m: torch.as_tensor(np.where(m, 1.0, other), device=dev)
-        way = raw(logit(feat(HI), torch.as_tensor(y[ahead[q]], device=dev), wgt(won[q])))
-        win = raw(logit(feat(Hd), torch.as_tensor(np.clip(won.astype(np.float64), 1e-4, 1 - 1e-4), device=dev), wgt(won)))
-        here = raw(logit(feat(Hd), torch.as_tensor(y, device=dev), wgt(won)))
-        return way, win, here, {"rows": N, "lives_with_the_event": int(len(goal)), "other_weight": round(other, 2), "sim_at_3s": round(float(xs[1]), 3), "reached": round(float(np.isfinite(d).mean()), 3),
+        w, b = raw(logit(feat(HI), torch.as_tensor(y[ahead[q]], device=dev), wgt(won[q])))
+        return w, b, {"rows": N, "lives_with_the_event": int(len(goal)), "other_weight": round(other, 2), "sim_at_3s": round(float(xs[1]), 3), "reached": round(float(np.isfinite(d).mean()), 3),
                           "seconds": round(time.time() - t0, 1)}
 
     def start(self, net, dev, lay, **kw):

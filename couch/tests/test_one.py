@@ -2703,8 +2703,8 @@ def test_the_way_fit_runs_on_remembered_rows_and_writes_one_finite_read_for_its_
     way.success(2, 119 * CHUNK)
     assert not way.start(net, torch.device("cpu"), 3) and way.start(net, torch.device("cpu"), 0, k=3, kn=4)
     way.job.join(120)
-    (w, b), (wf, bf), (wh, bh), st = way.reads[0]
-    assert w.shape == wf.shape == wh.shape == (net.d,) and torch.isfinite(w).all() and torch.isfinite(wf).all() and torch.isfinite(wh).all() and np.isfinite([b, bf, bh]).all() and not torch.equal(w, wf)
+    w, b, st = way.reads[0]
+    assert w.shape == (net.d,) and torch.isfinite(w).all() and np.isfinite(b)
     assert st["rows"] == 480 and st["lives_with_the_event"] == 1 and st["other_weight"] >= 1.0
 
 
