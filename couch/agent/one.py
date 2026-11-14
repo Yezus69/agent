@@ -1543,54 +1543,45 @@ class Way:
         return [np.concatenate([p[j] for p in parts]) for j in range(9)] if parts else None
 
     @torch.no_grad()
-    def fit(self, dev, data, kn=16, k=10, star=50.0, blk=256, alike=0):
-        t0 = time.time()
-        H, P, key, link, won, end, r, dead, orig = data
+    def val_fit(self, net, dev, data, dyns, k=10, steps=0, bs=4096, lr=3e-4, star=50.0, tau=0.9):
+        import copy
+        H, P, link, end, r, dead = data[0], data[1], data[3], data[5], data[6], data[7]
         N = len(H)
-        Hd = torch.as_tensor(H).to(dev).float()
-        mu, sd = Hd.mean(0), Hd.std(0).clamp(min=1e-3)
-        Z = F.normalize((Hd - mu) / sd, dim=-1).half()
-        del Hd
-        kd = torch.as_tensor(key, device=dev)
-        kn = min(kn, N - 1)
-        nb, ns = torch.empty(N, kn, dtype=torch.long, device=dev), torch.empty(N, kn, device=dev)
-        for i in range(0, N, blk):
-            s = Z[i:i + blk] @ Z.T
-            s.masked_fill_(kd[i:i + blk, None] == kd[None], -2.0)
-            v, j = s.topk(kn, dim=-1)
-            ns[i:i + blk], nb[i:i + blk] = v.float(), j
-        nxt = np.where(link, np.arange(N) + 1, -1)
-        adv, sim = np.arange(N), {}
-        for g in range(1, 34):
-            adv = np.where((adv >= 0) & (nxt[np.maximum(adv, 0)] >= 0), nxt[np.maximum(adv, 0)], -1)
-            if g in (1, 3, 10, 33):
-                a = np.flatnonzero(adv >= 0)
-                a = a[np.random.default_rng(g).permutation(len(a))[:50000]]
-                sim[g] = float((Z[torch.as_tensor(a, device=dev)].float() * Z[torch.as_tensor(adv[a], device=dev)].float()).sum(-1).median()) if len(a) else 1.0
-        xs = np.maximum.accumulate(np.array([sim[33], sim[10], sim[3], sim[1], 1.0]) + np.arange(5) * 1e-6)
-        ys = np.array([33.0, 10.0, 3.0, 1.0, 0.0]) * CHUNK
-        kern = torch.as_tensor(np.where(ns.cpu().numpy() >= xs[alike], GAMMA ** np.interp(ns.cpu().numpy(), xs, ys), 0.0), device=dev, dtype=torch.float32)
-        nx, dd = torch.as_tensor(nxt, device=dev), torch.as_tensor(dead, device=dev)
-        rr = torch.as_tensor(r, device=dev, dtype=torch.float32) + torch.as_tensor(np.where(end >= 0, star * GAMMA ** np.maximum(end, 0), 0.0), device=dev, dtype=torch.float32)
-        g3, V, it = GAMMA ** CHUNK, torch.zeros(N, device=dev), 0
-        on = nx >= 0
-        for it in range(1, 20001):
-            Vn = torch.where(dd, rr, torch.maximum(rr + torch.where(on, g3 * V[nx.clamp(min=0)], torch.zeros_like(V)), (kern * V[nb]).max(-1).values))
-            if it % 50 == 0 and float((Vn - V).abs().max()) < 1e-6:
-                V = Vn
-                break
-            V = Vn
-        G, disc, cur, go = torch.zeros(N, device=dev), torch.ones(N, device=dev), torch.arange(N, device=dev), torch.ones(N, dtype=torch.bool, device=dev)
-        for _ in range(k):
-            go = go & on[cur] & ~dd[cur]
-            G = G + torch.where(go, disc * rr[cur], torch.zeros_like(G))
-            cur = torch.where(go, nx[cur].clamp(min=0), cur)
-            disc = torch.where(go, disc * g3, disc)
-        G = G + disc * V[cur]
-        mem = {"Z": Z, "mu": mu, "sd": sd, "V": V, "G": G, "life": torch.as_tensor(orig, device=dev), "xs": xs, "ys": ys, "k": k, "cut": float(xs[alike])}
-        return mem, {"rows": N, "lives_with_the_event": int((end >= 0).sum()), "deaths": int(dead.sum()), "pay": round(float(r.sum()), 2), "sim_at_3s": round(float(xs[1]), 3), "sim_at_10s": round(float(xs[0]), 3),
-                     "linked_by_likeness": round(float((kern > 0).any(-1).float().mean()), 3), "valued": round(float((V > 1e-3).float().mean()), 3), "v_max": round(float(V.max()), 3),
-                     "sweeps": it, "seconds": round(time.time() - t0, 1)}
+        if N < 64 or not steps:
+            return None
+        rr, G, g3 = r + np.where(end >= 0, star * GAMMA ** np.maximum(end, 0), 0.0), np.zeros(N, np.float32), GAMMA ** CHUNK
+        on = link & ~dead & (end < 0)
+        for i in range(N - 1, -1, -1):
+            G[i] = rr[i] + (g3 * G[i + 1] if on[i] else 0.0)
+        run = np.r_[0, np.cumsum(link)]
+        ok = torch.as_tensor(np.flatnonzero(run[np.minimum(np.arange(N) + k, N)] - run[np.arange(N)] == k), device=dev)
+        Hd, Pd, y, th = torch.as_tensor(H).to(dev), torch.as_tensor(P[:, 0]).to(dev), torch.as_tensor(G, device=dev), TwoHot().to(dev)
+        lg = lambda m, x: m(x).view(*x.shape[:-1], 2, BINS)
+        vh = copy.deepcopy(net.v).float().train()
+        opt = torch.optim.AdamW(vh.parameters(), lr=lr, weight_decay=0.01)
+        g = torch.Generator(device=dev).manual_seed(N)
+        with torch.enable_grad():
+            for _ in range(steps):
+                i = torch.randint(0, N, (bs,), device=dev, generator=g)
+                o = lg(vh, Hd[i].float())
+                w = torch.where(y[i][:, None] > th.mean(o).detach(), tau, 1 - tau)
+                loss = l_v = (w * th.loss(o, y[i][:, None].expand(-1, 2))).mean()
+                if len(ok):
+                    j = ok[torch.randint(0, len(ok), (bs // 4,), device=dev, generator=g)]
+                    n = int(torch.randint(1, k + 1, (1,), device=dev, generator=g))
+                    with torch.no_grad():
+                        h1 = h2 = Hd[j].float()
+                        for s in range(n):
+                            ach = pad32(Pd[j + s]).float().unsqueeze(1).expand(-1, CHUNK, -1)
+                            h1, h2 = dyns[0](h1, ach), dyns[1](h2, ach)
+                        pt = lg(vh, Hd[j + n].float()).softmax(-1)
+                    loss = loss + 0.5 * sum(-(pt * lg(vh, x).log_softmax(-1)).sum(-1).mean() for x in (h1, h2))
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+        vm = torch.cat([th.mean(lg(vh, Hd[i:i + 65536].float())).mean(-1) for i in range(0, N, 65536)])
+        return {kk: v.detach() for kk, v in vh.state_dict().items()}, {"value_rows": N, "value_loss": round(float(l_v), 5), "value_median": round(float(vm.median()), 4), "value_p99": round(float(vm.quantile(0.99)), 3),
+                                                                      "value_max": round(float(vm.max()), 3), "return_max": round(float(G.max()), 3)}
 
     @torch.no_grad()
     def dyn_fit(self, net, dev, data, k=10, steps=0, bs=1024, lr=1e-4):
@@ -1619,7 +1610,7 @@ class Way:
             out[name], loss[name] = {kk: v.detach() for kk, v in m.state_dict().items()}, round(float(l_), 5)
         return out, {"world_model_rows": int(len(ok)), "world_model_loss": loss}
 
-    def start(self, dev, lay, net=None, wm=0, **kw):
+    def start(self, dev, lay, net, wm=0, val=0, k=10, star=50.0):
         if self.job is not None and self.job.is_alive():
             self.due.add(int(lay))
             return False
@@ -1628,10 +1619,22 @@ class Way:
             return False
 
         def run():
+            import copy
             try:
-                mem, st = self.fit(dev, data, **kw)
-                w = self.dyn_fit(net, dev, data, k=kw.get("k", 10), steps=wm) if net is not None and wm else None
-                self.reads[int(lay)] = (mem, st | (w[1] if w else {}), w[0] if w else None)
+                st = {"rows": len(data[0]), "lives_with_the_event": int((data[5] >= 0).sum()), "deaths": int(data[7].sum()), "pay": round(float(data[6].sum()), 2)}
+                parts = {}
+                w = self.dyn_fit(net, dev, data, k=k, steps=wm) if wm else None
+                if w is not None:
+                    parts, st = dict(w[0]), st | w[1]
+                if val:
+                    dyns = [copy.deepcopy(getattr(net, nm)).float().eval() for nm in ("dyn", "dyn2")]
+                    for m, nm in zip(dyns, ("dyn", "dyn2")):
+                        if nm in parts:
+                            m.load_state_dict(parts[nm])
+                    v = self.val_fit(net, dev, data, dyns, k=k, steps=val, star=star)
+                    if v is not None:
+                        parts["v"], st = v[0], st | v[1]
+                self.reads[int(lay)] = (st, parts)
             except Exception as e:
                 self.reads[int(lay)] = e
         self.job = threading.Thread(target=run, daemon=True)

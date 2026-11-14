@@ -1569,7 +1569,7 @@ def play(a):
         thinker.filed = lambda i, lo, hi, name: file_star(ring, known, i, lo, hi, name)
         thinker.regroup()
     cache = Cache(net, n, dev)
-    way, way_h, way_l, way_p, mems, t_fit = Way(n, net.d, a.way_cap) if a.way else None, None, None, np.zeros((n, CHUNK, 1 + NB), np.uint8), {}, -1e9
+    way, way_h, way_l, way_p, fits, t_fit = Way(n, net.d, a.way_cap) if a.way else None, None, None, np.zeros((n, CHUNK, 1 + NB), np.uint8), 0, -1e9
     if way is not None and a.way_from:
         for f_ in a.way_from.split(","):
             way.load(f_)
@@ -1784,17 +1784,17 @@ def play(a):
                     if isinstance(r_, Exception):
                         print(json.dumps({"way_failed": repr(r_)}), flush=True)
                     else:
-                        mems[L] = r_[0]
-                        if r_[2] is not None:
+                        if r_[1]:
                             with torch.no_grad():
-                                for name, sd_ in r_[2].items():
+                                for name, sd_ in r_[1].items():
                                     getattr(net, name).load_state_dict({k_: v_.to(getattr(net, name).state_dict()[k_].dtype) for k_, v_ in sd_.items()})
-                            torch.save({k_: {n_: v_.cpu() for n_, v_ in sd_.items()} for k_, sd_ in r_[2].items()} | {"tick": int(t)}, run / "world_model.pt")
-                        jsonl(run / "events.jsonl", {"kind": "way", "tick": int(t), "lay": L} | r_[1])
+                            torch.save({k_: {n_: v_.cpu() for n_, v_ in sd_.items()} for k_, sd_ in r_[1].items()} | {"tick": int(t)}, run / "world_model.pt")
+                        fits += 1
+                        jsonl(run / "events.jsonl", {"kind": "way", "tick": int(t), "lay": L} | r_[0])
                 if time.time() - t_fit >= a.way_every:
                     way.due |= {int(x) for x in np.unique(lay_now)}
                 if way.due and (way.job is None or not way.job.is_alive()):
-                    way.start(dev, way.due.pop(), net=net, wm=a.wm_steps, k=a.horizon, star=a.star_pay)
+                    way.start(dev, way.due.pop(), net, wm=a.wm_steps, val=a.val_steps, k=a.horizon, star=a.star_pay)
                     t_fit = time.time()
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
@@ -2063,7 +2063,7 @@ def play(a):
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 if way is not None:
-                    rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fitted_rows": {int(L): int(m_["V"].shape[0]) for L, m_ in mems.items()}}
+                    rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fits": fits}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2101,6 +2101,8 @@ def play(a):
     finally:
         if procs:
             (run / "STOP_LEARN").touch()
+        if way is not None and way.job is not None:
+            way.job.join(600)
         for fn in (telem.flush, (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None),
                    ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None)):
             if fn is not None:
@@ -2186,11 +2188,12 @@ def play_args(argv):
     ap.add_argument("--hold", type=float, default=1.0, help="weight of holding what was learned before this run: on every row of current play the policy, the progress sense, the event sense, the advice and the place sense are pulled to what the network this run started from reads there (a frozen copy in the learner), on imagined states too; a confirming outcome moves the policy's linear layer against it and a fresh answer of the teacher moves a sense, nothing else does; the progress sense of a sentence the teacher is asked about in this run is held at a quarter of the weight, so it starts from what is known and moves where it is told (0: off - on 11-11 a run without it lost the route within 64 body-hours)")
     ap.add_argument("--hold-taught", type=float, default=0.0, help="share of the hold that applies to the progress sense under a sentence the teacher is being asked about: at 0.25 (C5-summit, 11-11) the sense under the new sentence moved a tenth of the way to the teacher's ratings in 75 minutes and search kept walking to the old star's spot; a new sentence has no earlier answers to hold")
     ap.add_argument("--fw", type=float, default=0.0, help="what search gives for one counter event its forecast sees along an imagined future, in units of the event's pay (0: search does not read the forecast; at 5 it changed nothing in frozen play, R564)")
-    ap.add_argument("--way", type=int, default=0, help="1: keep the agent's own states, pads, coins and deaths as it plays (every third tick, lives with a star kept for good) and every --way-every seconds value every remembered moment by the best remembered way on from it: its own life's next 3 s, or a jump to the most alike moment of another life at the price of the time the agent's own state takes to change that much; stars, coins and deaths are the pay (no teacher's label)")
+    ap.add_argument("--way", type=int, default=0, help="1: keep the agent's own states, pads, coins and deaths as it plays (every third tick, lives with a star kept for good); every --way-every seconds the world model (--wm-steps) and the value (--val-steps) learn from them; stars, coins and deaths are the pay (no teacher's label)")
     ap.add_argument("--way-from", default="", help="way.npz files of earlier runs, comma-separated: their remembered lives continue here (the agent's own states and pads, no teacher's label)")
     ap.add_argument("--way-cap", type=int, default=400_000, help="remembered decisions of lives without the star (0.3 s each, 0.8 KB); lives with the star are always kept")
-    ap.add_argument("--way-every", type=float, default=120.0, help="seconds between revaluations of the memory, so the next try sees the last ones")
-    ap.add_argument("--wm-steps", type=int, default=0, help="steps of the world model's own learning at each revaluation of the memory: both dynamics are fitted again to the trunk's remembered states 3 s on and the pads played between, and replace the ones search imagines with (0: off; the world model then never learns during a frozen read)")
+    ap.add_argument("--way-every", type=float, default=120.0, help="seconds between two rounds of learning from the memory, so the next try sees the last ones")
+    ap.add_argument("--wm-steps", type=int, default=0, help="steps of the world model's own learning at each round of learning from the memory: both dynamics are fitted again to the trunk's remembered states 3 s on and the pads played between, and replace the ones search imagines with (0: off; the world model then never learns during a frozen read)")
+    ap.add_argument("--val-steps", type=int, default=0, help="steps of the value's own learning at each round of learning from the memory: the value head search reads at the end of every imagined future is fitted to the discounted pay that really followed each remembered moment in its own life, as a distribution over its two-hot bins tilted to the upper expectile over alike moments (what the better of them got: bounded by the best return really seen, with no bootstrap to drift), on real states and on the states the world model imagines from them (0: off)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")

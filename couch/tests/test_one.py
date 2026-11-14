@@ -2679,29 +2679,33 @@ def test_the_way_survives_a_save_and_a_load_into_a_run_with_other_bodies(tmp_pat
         assert (z["end"] >= 0).sum() == 1 and z["n"][z["end"] < 0].sum() <= 64
 
 
-def test_the_way_fit_values_every_remembered_moment_by_its_best_remembered_way_on():
+def test_the_value_learns_the_agent_s_own_pay_from_the_memory_and_the_loop_gets_its_weights():
     from couch.agent.one import GAMMA, Way
-    way = Way(4, 384, cap=2000)
+    torch.manual_seed(0)
+    net, th = small(), TwoHot()
+    way = Way(4, net.d, cap=2000)
     g = np.random.default_rng(0)
-    hs = np.cumsum(g.normal(size=(120, 4, 384)), 0) + 30.0 * g.normal(size=(2, 4, 384)).repeat(60, 0)
+    place = g.normal(size=(3, net.d))
     for t in range(120):
-        way.add(hs[t].astype(np.float16), np.zeros((4, CHUNK, 1 + NB), np.uint8), np.array([(t // 60) * 4 + i for i in range(4)]), np.zeros(4), np.ones(4, bool), t * CHUNK)
-    way.pay(119 * CHUNK + 1, 3, -1.0, death=True)
-    way.pay(30 * CHUNK, 1, 0.1)
-    way.success(2, 119 * CHUNK)
-    assert way.dead[119 % way.c, 3] and abs(way.r[30 % way.c, 1] - 0.1) < 1e-6
-    assert not way.start(torch.device("cpu"), 3) and way.start(torch.device("cpu"), 0, k=3, kn=4)
-    way.job.join(120)
-    mem, st, _ = way.reads[0]
-    assert st["rows"] == 480 and st["lives_with_the_event"] == 1 and st["deaths"] == 1 and abs(st["pay"] + 0.9) < 1e-5
+        life, at = t // 60, np.zeros(4, int)
+        if t % 60 == 59:
+            at[(2 - life) % 4], at[(3 - life) % 4] = 1, 2
+        way.add((place[at] + 0.05 * g.normal(size=(4, net.d))).astype(np.float16), np.zeros((4, CHUNK, 1 + NB), np.uint8), np.array([life * 4 + i for i in range(4)]), np.zeros(4), np.ones(4, bool), t * CHUNK)
+        if t % 60 == 59:
+            way.pay(t * CHUNK + 1, (3 - life) % 4, -1.0, death=True)
+            way.success((2 - life) % 4, t * CHUNK)
     data = way.rows(0)
-    life, star, dead = data[8], data[5] >= 0, data[7]
-    V = mem["V"].numpy()
-    assert abs(V[star][0] - 50.0) < 1e-3 and (V <= 50.0 + 1e-3).all() and (V[dead] == -1.0).all()
-    won = np.flatnonzero(data[4])
-    assert np.all(np.diff(V[won]) > 0) and abs(V[won[-2]] - 50.0 * GAMMA ** CHUNK) < 1e-3 and st["sim_at_3s"] > 0.5
-    G = mem["G"].numpy()
-    assert abs(G[won[-4]] - 50.0 * GAMMA ** (3 * CHUNK)) < 1e-3 and abs(G[np.flatnonzero(dead)[0]] + 1.0) < 1e-6
+    assert way.val_fit(net, torch.device("cpu"), data, [net.dyn, net.dyn2], k=3, steps=0) is None
+    out, st = way.val_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=3, steps=400, bs=256, lr=1e-3)
+    assert st["value_rows"] == 480 and abs(st["return_max"] - 50.0) < 1e-3
+    net.v.load_state_dict(out)
+    with torch.no_grad():
+        v = net.values(torch.as_tensor(place).float(), th).mean(-1).numpy()
+    assert v[1] > v[0] + 5.0 and v[2] < v[0] - 0.2
+    assert not way.start(torch.device("cpu"), 3, net) and way.start(torch.device("cpu"), 0, net, wm=0, val=20, k=3)
+    way.job.join(300)
+    st, parts = way.reads[0]
+    assert set(parts) == {"v"} and st["rows"] == 480 and st["lives_with_the_event"] == 2 and st["deaths"] == 2 and "value_loss" in st
 
 
 def test_the_world_model_learns_from_the_remembered_states_and_pads_and_predicts_them_better():

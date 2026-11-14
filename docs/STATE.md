@@ -1,82 +1,86 @@
-# State (2026-11-14 morning): 1 star of 120. The world model now fits the agent's own play: releases 4.4 times as often. Read this, then AGENTS.md
+# State (2026-11-14 afternoon): 1 star of 120. The value learns the agent's own outcomes during play; nothing learned can yet walk from the post to the star. Read this, then AGENTS.md
 
-**New on 11-14 (R586-R591, card F1-hands, scripts in `runs/lab/F1-hands/20261114`).**
+**New on 11-14 afternoon (R592-R595, card G1-policy, scripts and outputs in `runs/lab/G1-policy/20261114`). No gameplay rate rose
+today and there is no second star.**
 
-- **The world model the network was trained with did not fit the play it serves.** Over 3 s it captured about a third of
-  the change the agent's own trunk makes (course: cosine 0.819/0.846 against 0.730 for "nothing changes"), and after a
-  release it was worse than no model (0.841/0.862 against 0.877). Its errors inflated the teacher's progress sense in
-  imagination by +0.14 on average (R587).
-- **Refit offline on the agent's own frozen play** (338,000 samples, only the two dynamics trained, no teacher), it captures
-  57 percent (course 0.882, castle 0.900, after releases 0.913, on play it never saw). **In play, same session, 83-85
-  body-hours per arm (R588): post-top episodes 7.03 against 2.88 per body-hour, pound landings 129 against 55, releases
-  13 against 3 (15.7 against 3.6 per 100 body-hours), course entries 36.0 against 25.4, coins 39.5 against 29.3 per hour
-  of life; deaths 28.6 against 20.7; stars 0 against 1.** Both processes of each arm agree. The network:
-  `runs/lab/F1-hands/20261114/net_refit.pt`.
-- **The world model learning during play** (`--wm-steps 2000`, fed by the memory's remembered states and pads): every
-  120 s both dynamics are fitted again and swapped into search. Against the same network with a fixed world model, 55.8
-  and 72.8 body-hours (R590): post tops 6.36 against 3.50 per body-hour (last third 9.30 against 3.91), pound landings
-  1.51 against 0.96 per body-hour, course entries 33.8 against 24.7, coins 40.8 against 30.2; releases 3 against 5 (few,
-  noisy). The world models it ended with score 85-90 percent of the offline refit's gain on play they never saw. The
-  first fit, at minute 2 on the kept star lives alone, already moved play. This is the first part of the network that
-  learns at play from the agent's own experience and changes the next minutes of play.
-- **After the release nothing changed:** released bodies stand 77-97 percent of the time, and the lost-restart (which reads
-  the teacher's progress sense, low in the freed world) ended 19 of 20 releases in the refit network's default arms. Without
-  it (R591) one of 4 released bodies took the star after 767 s, but lost bodies are not recycled: course entries 26.3
-  against 36.1 per body-hour, releases 4 against 7. Pooled, the refit network freed the Chomp 20 times in 168 body-hours,
-  the old one 8 times in 157.
+- **After a release every sense the network acts on points back to the post or is flat** (26 recorded releases, 181,047
+  body-ticks, R592). The teacher-taught progress sense reads 9.4-9.6 around the post and falls to 8.0 beside the star; the
+  network's own value reads 0.155 at the post and -0.005 beside the star; its star forecast reads 0.001 everywhere. The value
+  was the value of the habit (the star came 200-1,122 s after the release in the kept star lives), so it had no slope.
+- **The play at the post is the practice routine's.** After a release the stick is still on 0.939 of ticks, A is down on 0.235
+  and Z on 0.233; the progress read is above the practice routine's try line 0.606 of the time. Every learned proposer stands
+  there: the policy 0.77-0.88, the goal head's own pads 0.88 (its reach from the post to frames near the star 0.0007), search
+  0.85-0.91. The only play the agent ever had at the post is still-stick button tries, so nothing learned from that play can
+  propose, value or imagine a walk there.
+- **The memory's likeness value (R587) was not calibrated and is out of the code**: on a whole run's memory it marked 0.809 of
+  all moments above 1 (median 14.2; a star pays 50). That is why the drive distilled from it took bodies off the route (R589).
+- **The value head now learns the agent's own outcomes during play** (`--val-steps 2000`, in the memory's learning rounds beside
+  `--wm-steps`): it is fitted to the discounted pay that really followed each remembered moment in its own life (stars 50, coins
+  0.1, deaths -1) as a two-hot distribution tilted to the 0.9 expectile, on real and imagined states. No bootstrap, so it is
+  bounded by the best return really seen (largest read 49.84-49.97 against 49.85 over 40 offline rounds and two live runs).
+  On five star lives left out of its memory it reads 17.9 within 300 units of the star, 9.2 at 300-600, 1.8 at 600-1,000, 0.19
+  at 1,000-1,500 and 0.01 beyond; in the castle 0.0000. Search already reads this head at the end of every imagined future.
+- **In play it keeps the route and has changed no rate yet** (R594, 47.6 against 50.9 body-hours, same session): course entries
+  34.85 against 34.76 per body-hour, post tops 6.87 against 6.23, coins 40.99 against 41.14 per hour of life, deaths 27.61
+  against 27.50, releases 4 against 4, stars 0 against 0. No released body of either arm came within 1,480 units of the star,
+  and the value is 0 beyond 1,500: it had nothing to act on. Seven of the eight released bodies were ended by the lost-restart
+  after 91-355 s.
+- **My first value learner failed in play** (R593): fitted by bootstrapping, it crept from a median of 0.03 to 45-48 in 16
+  rounds and cost the route (course entries 18.8 against 36.4, coins 19.3 against 40.4). Five offline rounds had not shown it.
+- **Search no longer leans to standing on the route** (R595: still share policy 0.10, search 0.10 on the castle grounds; 0.155
+  and 0.157 on the course), but fitting the policy head to search's implied choices changed nothing on the route in a 25-round
+  offline loop and cemented standing after a release (0.76 to 0.97). Written, simulated, stripped, never played.
 
-## Why the agent stands in new places (surgery, R587)
-
-- After a release the **deep policy head alone proposes standing 88 percent of the time**; the fast linear layer, the only
-  part that learns from outcomes, has a logit spread of 0.15 against the deep head's 3.7-3.9. The policy cannot learn new
-  behaviour at a useful rate: what learns is 25 times weaker than the held habit.
-- Search puts 89 percent of its pick on standing there, and **the whole score gap is the teacher-taught progress sense**
-  (+0.033 to +0.048 of +0.036 to +0.048); coins, value, death, pain and pessimism are within 0.004.
-- **The teacher's sense is also the only engine to the post**: without it in search, post tops fall 55 percent and lives
-  with a landed pound from 12 to 3 (R586). There is no own-outcome drive yet that can replace it.
-
-## The agent's own progress sense (the memory, `Way`; `--way 1`)
-
-- Every third tick of every body: trunk state, pads, coins, deaths; lives with a star kept for good; `way.npz` saved at
-  the end and resumed with `--way-from` (comma-separated). Every `--way-every` (120) s every remembered moment is valued
-  by the best remembered way on to the agent's own outcomes (star 50, coin 0.1, death -1): its own life's next 3 s, or a
-  jump to the most alike moment of another life at the 10-s likeness bar, priced at the time the agent's own state takes to
-  change that much. 625,000 moments refit in 9 s on a 4090.
-- **Right on real states, no teacher**: median value 41, 38, 31, 17, 13, 8.7 from within 300 units of the star to beyond
-  3,000; distilled into a smooth head it orders left-out star lives by closeness to the star at Spearman 0.85 after the
-  release (R587).
-- **It cannot act**: followed step by step it never reaches the star even inside the memory (0 of 15); its likeness links
-  join moments that are not on one route. Acting through search (remembered continuations, R586) cost 89 percent of the
-  post tops; the distilled value at full weight with held runs (R589) took every body off the route in the castle. Both
-  are stripped (code at commit b857430c).
-- What it feeds: the world model's learning during play (the remembered states and pads).
+From the morning (R586-R591, card F1-hands), still standing: the world model refit on the agent's own play quadruples releases
+(R588, `net_refit.pt`); it learns during play (`--wm-steps 2000`, R590); without the lost-restart one released body took the
+star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
-- **After the release**: standing (the deep policy's habit, and the teacher's sense in search) and the lost-restart.
-  With 15.7 releases per 100 body-hours this is now the binding link and it can be measured in one hour.
-- **The policy does not learn**: credit moves a layer 25 times weaker than the held habit.
-- **No own-outcome drive that search can use without losing the route**: the memory's value is right where it has data
-  and points nowhere where it has none.
+- **Movement at the frontier.** The practice routine explores with button schedules and a still stick. It found the pounds; it
+  cannot find anything that needs a walk, and it stamped standing into the policy, the goal head and the world model's
+  coverage. From the post an imagined 3-s run in the best direction beats standing by only 0.06 with the new value, and the
+  direction it prefers is not the one that really led to the star (within 45 degrees 0.34 of the time, chance 0.375).
+- **The value's reach.** It is right within about 1,000 units of the star and 0 beyond; it grows outward only when a life that
+  takes the star gets there faster than the last ones.
+- **The lost-restart** reads the teacher's sense and ends released bodies in 91-355 s.
+- **The teacher's sense is still the only engine to the post** (R586: without it in search post tops fall 55 percent) and the
+  only thing search prefers after a release, where it prefers standing (+0.03 of a +0.03 score gap, R587).
+- **The policy still does not learn.** Search's first-pad choices are too noisy per decision to copy (R595); own-outcome credit
+  through the linear layer is 25 times weaker than the habit (R587).
 
 ## How to run
 
-- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (240 pass). After any change to the loss, a
+- Tests: `~/venvs/gpu/bin/python -m pytest couch/tests scripts/tests -q` (240 pass; one adapter test, closing a game, failed once in a full run and passes alone). After any change to the loss, a
   three-minute learning smoke first; after any change to the loop, a three-minute smoke on the exact command.
-- **Memory and disk first.** `free -g` and `df -h /` before every launch. A frozen arm of 32 bodies takes 6 GB of memory
-  and writes 4-7 GB; with `--way 1` it holds up to 20 GB on its card (the memory's snapshot and the allocator's cache;
-  set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). 241 GB free on 11-14 after clearing the bulk of eight old touch
-  batches (`runs/CLEANUP_LOG.md`).
-- **Start fleets one after the other** (wait for "Loading weights"). The PID to wait on is the python process
-  (`pgrep -f "run <dir> " | tail -1`), not the launcher. Never kill by pattern (on 11-14 a `pkill -f` matched its own
-  shell); stop a run with `touch <run>/STOP`.
+- **Launch through `capped`** (the machine rule from 11-14: every heavy job shares one 96 GiB pool, `runs.slice`, so a
+  run that outgrows it is killed alone and ssh stays up): `nohup capped --name <label> ~/venvs/gpu/bin/python
+  scripts/one.py ... > <log> 2>&1 &`, as one plain command (after `cd x && ... &` the `$!` is a wrapper shell, not
+  `capped`). The log's first line names the unit; its last lines give the result and the memory peak. Checked on 11-14
+  with two frozen smokes of 8 bodies (`runs/lab/F1-hands/20261114/capped_smoke_a`, `_b`): 4.7 GB peak each.
+- **Memory and disk first.** `free -g`, `systemctl --user show runs.slice -p MemoryCurrent` and `df -h /` before every
+  launch; the run's own `--mem-floor` guard reads the whole box, not the pool. A frozen arm of 32 bodies takes 6 GB of
+  memory and writes 4-7 GB; with the memory and learning at play (`--way 1 --wm-steps --val-steps`) a process peaked at
+  9-15 GB of memory on 11-14 afternoon (set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). 170 GB free on 11-14 at
+  13:40.
+- **Start fleets one after the other** (wait for "Loading weights"). The PID to wait on is the run's own:
+  `systemctl --user show -p MainPID --value <unit>`. Stop a run with `touch <run>/STOP`. Killing `capped` or
+  `systemctl --user stop <unit>` is the hard stop: every process gets the signal at once, the games die under the
+  loop, and the run exits with an error after writing a `meta.json` of what it had (smoke_b: gone in 1 s; not tried
+  on a learning run). So a `meta.json` alone does not show a full arm: check its `body_hours`. Never kill by pattern
+  (on 11-14 a `pkill -f` matched its own shell).
 - Lock-step, 32 bodies: a 4090 plays about 58 body-hours per hour, a process on half of the PRO 5000 about 33.
 - **The frozen read of record from 11-14 on**: `scripts/one.py --run <dir> --ckpt runs/lab/F1-hands/20261114/net_refit.pt
   --frozen 1 --envs 32 --minutes 55 --archive 1 --dump -1 --plan-share 1.0 --judge-every 0 --kappa 0.25 --device cuda:0
   --gpus 0 --seed <s>`. Read with `runs/lab/F1-hands/20261114/wm/read_wm.py` (copy, set the arms) once every
   `meta.json` exists.
 - The memory: add `--way 1 --way-from runs/lab/E1-memory/20261113/way.npz`; the world model learning from it during
-  play: add `--wm-steps 2000` (each refit swaps both dynamics into search and saves them to `<run>/world_model.pt`).
+  play: add `--wm-steps 2000`; the value learning from it: add `--val-steps 2000` (each round swaps what it fitted into
+  search and saves it to `<run>/world_model.pt`; a round of both takes about a minute beside play). With learning at play a
+  4090 plays 36-43 body-hours per hour with 32 bodies and half of the PRO 5000 12-14: two processes per arm give about 50
+  body-hours and 4-6 releases in 55 minutes.
+- Before a new learner runs at play: run its rounds offline for more rounds than the run will make, on a memory a run ended
+  with (`runs/lab/G1-policy/20261114/stability.py`), and watch its largest read against the largest return really seen.
 - A learning run: as on 11-11 (`--mem 1 --ev-pay 0 --judge-every 0 --hold 1`, replay from
   `runs/lab/C7-hold/20261111-181147/learn`).
 - Surgery: `scripts/one_surgery.py <run> --device cuda:2 --out <file>.json`; tonight's targeted reads are in
@@ -85,25 +89,22 @@
 
 ## Next, in order
 
-1. **Make the world model's learning on the play it serves the default** in every frozen read and learning run
-   (`--wm-steps`), and find why the learner's own world model fits its training windows (34-45 percent of the change)
-   but not the 3 s search reads on the play search acts in (57 percent after a focused refit): train the dynamics on the
-   endpoint search reads, on recent play, with their own step. Odds that the learner, so changed, keeps R588's gain
-   through a learning run: 60 percent.
-2. **After the release, with releases now 15.7 per 100 body-hours**: an own-outcome drive fitted on the run's own memory
-   (castle and course, coins and deaths as well as the star) and weighted by how much the memory holds near the state,
-   checked offline first on castle moments (does it keep the route: the best candidate's course entry rate) and against the
-   teacher's sense at releases, before any live arm. Odds that a released body reaches the star sooner than the
-   control's within two one-hour tests: 35 percent.
-3. **The lost-restart ends 19 of 20 releases** because it reads the teacher's sense; without it (R591) one released body
-   took the star, but lost bodies elsewhere are no longer recycled (course entries -27 percent). It is hand-written and
-   should go when something the agent learned decides when a life is lost (the own-outcome drive of step 2 is the
-   candidate: low remembered value and no rise, not the teacher's sense).
-4. **The policy must be able to learn**: what learns is 25 times weaker than the held habit. With an accurate world model,
-   re-measure offline whether search's picks still lean to standing (R432/R450 collapsed copying them) before any
-   distillation of search into the deep head.
-5. From 11-13, unchanged: credit where the forecast jumps (R585); what the life has done so far (the `mem` state is not
-   trained to carry it); a slope for a new goal; `--kappa 0.25` as the default after a real-time read.
+1. **Tries that cover the whole pad** (the owner's call, asked 11-14: it changes what the hand-written practice routine may
+   try, it does not write an action). Today a try is a button schedule with the stick left to a policy that stands; let a try
+   also hold a stick direction drawn at random for its 3 s, chosen at the same rate as the other basic moves, in both arms'
+   code path, and let the value and the world model learn from what follows (`--val-steps`, `--wm-steps`). One hour, two arms.
+   Odds: a larger share of released bodies within 600 units of the star than control's 0 of 8: 60 percent; more stars than
+   control: 35 percent; fewer pounds on the post: likely (my guess 20-30 percent).
+2. **Size the value's test to its event.** It acts only near the star after a release, 4 per arm-hour today. Read it on runs
+   where released bodies live on (R591's `--lost-s 1e9` in both arms), three hours or more, with the memory carried between
+   runs (`--way-from`): does the time from release to star fall with the agent's own stars? Needs the owner's yes (over an
+   hour). Odds of a visible fall: 25 percent without step 1.
+3. **The lost-restart** should read something the agent learned from its own outcomes; the new value is 0 at the post, so it
+   is not the candidate yet.
+4. **The policy**: revisit fitting it to search only with targets averaged over many searches of the same moment or whole
+   chosen futures, and after the score stops preferring standing after a release (R595).
+5. From 11-13, unchanged: credit where the forecast jumps (R585); what the life has done so far; a slope for a new goal;
+   `--kappa 0.25` as the default after a real-time read.
 
 ## The recipe as built (11-11, unchanged; details in R561-R581)
 
@@ -112,7 +113,8 @@ presses do (two latent models); values in the game's own terms (`out`, `win`); s
 (a sharper pick, `--kappa 0.25`, is worth more of everything search values: R574, R576, R579); the policy learns a
 choice only when the real outcome confirms it (`confirm`, through its linear layer); goals are sentences; the teacher
 once per new thing on a hard token budget; what was learned before is held (`--hold`). Since 11-13: the memory; since
-11-14: its own-outcome value and the world model refit on the agent's own play (and learning from it during play).
+11-14: the world model refit on the agent's own play, and the world model and the value head learning from the memory during
+play.
 
 ## What the record says (details in docs/FAILED.md; grep it before proposing anything)
 
@@ -138,3 +140,9 @@ once per new thing on a hard token budget; what was learned before is held (`--h
   acting, took bodies off the route (11-14).
 - A term that dominates search must have been fitted where search will use it (11-14: a drive fitted on the course took
   every body off the route in the castle).
+- A value that bootstraps on its own reads can creep for an hour before it shows; fit it to returns really seen, or run it
+  offline for more rounds than the run will make (11-14: median 0.03 to 45 in 16 rounds, the route lost).
+- What the agent has never done at a place, nothing learned from its play can propose, value or imagine there (11-14: the
+  policy, the goal head, search and the world model all stand at the post, where its only play was still-stick tries).
+- Read a value on ordinary play before using it: the share of ordinary moments it marks is the first number (11-14: the
+  memory's likeness value marked 81 percent).
