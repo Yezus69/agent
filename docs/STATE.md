@@ -1,6 +1,6 @@
 # State (2026-11-14 morning): 1 star of 120. The world model now fits the agent's own play: releases 4.4 times as often. Read this, then AGENTS.md
 
-**New on 11-14 (R586-R590, card F1-hands, scripts in `runs/lab/F1-hands/20261114`).**
+**New on 11-14 (R586-R591, card F1-hands, scripts in `runs/lab/F1-hands/20261114`).**
 
 - **The world model the network was trained with did not fit the play it serves.** Over 3 s it captured about a third of
   the change the agent's own trunk makes (course: cosine 0.819/0.846 against 0.730 for "nothing changes"), and after a
@@ -19,8 +19,11 @@
   noisy). The world models it ended with score 85-90 percent of the offline refit's gain on play they never saw. The
   first fit, at minute 2 on the kept star lives alone, already moved play. This is the first part of the network that
   learns at play from the agent's own experience and changes the next minutes of play.
-- **After the release nothing changed:** the 13 released bodies stood 86-97 percent of the time and 12 were ended by the
-  lost-restart, which reads the teacher's progress sense (it reads the freed world low).
+- **After the release nothing changed:** released bodies stand 77-97 percent of the time, and the lost-restart (which reads
+  the teacher's progress sense, low in the freed world) ended 19 of 20 releases in the refit network's default arms. Without
+  it (R591) one of 4 released bodies took the star after 767 s, but lost bodies are not recycled: course entries 26.3
+  against 36.1 per body-hour, releases 4 against 7. Pooled, the refit network freed the Chomp 20 times in 168 body-hours,
+  the old one 8 times in 157.
 
 ## Why the agent stands in new places (surgery, R587)
 
@@ -92,8 +95,10 @@
    checked offline first on castle moments (does it keep the route: the best candidate's course entry rate) and against the
    teacher's sense at releases, before any live arm. Odds that a released body reaches the star sooner than the
    control's within two one-hour tests: 35 percent.
-3. **The lost-restart ends 12 of 13 releases** because it reads the teacher's sense. It is hand-written; measure the arm
-   without it (`--lost-s 1e9`) on the refit network before anything replaces it.
+3. **The lost-restart ends 19 of 20 releases** because it reads the teacher's sense; without it (R591) one released body
+   took the star, but lost bodies elsewhere are no longer recycled (course entries -27 percent). It is hand-written and
+   should go when something the agent learned decides when a life is lost (the own-outcome drive of step 2 is the
+   candidate: low remembered value and no rise, not the teacher's sense).
 4. **The policy must be able to learn**: what learns is 25 times weaker than the held habit. With an accurate world model,
    re-measure offline whether search's picks still lean to standing (R432/R450 collapsed copying them) before any
    distillation of search into the deep head.
