@@ -233,10 +233,9 @@ class Net(nn.Module):
         for m in (self.v, self.rew, self.q, self.out):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
-        self.win, self.way = nn.Linear(d, 1), nn.Linear(d, NLAY)
-        for m, b in ((self.win, -7.0), (self.way, -20.0)):
-            nn.init.zeros_(m.weight)
-            nn.init.constant_(m.bias, b)
+        self.win = nn.Linear(d, 1)
+        nn.init.zeros_(self.win.weight)
+        nn.init.constant_(self.win.bias, -7.0)
         self.say = nn.Linear(WORDS, d, bias=False)
         nn.init.zeros_(self.say.weight)
         self.register_buffer("words", torch.zeros(NSAY, WORDS))
@@ -344,8 +343,21 @@ def improved(lg, first, r, e):
     return torch.cat([ts / ts.sum(-1, keepdim=True), b * g1 / (b * g1 + (1 - b) * g0)], -1)
 
 
+class Drive(nn.Module):
+    def __init__(self, d=384, w=512):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, w), nn.GELU(), nn.Linear(w, 1))
+        self.register_buffer("mu", torch.zeros(d))
+        self.register_buffer("sd", torch.ones(d))
+        self.register_buffer("scale", torch.ones(()))
+
+    def forward(self, h):
+        return self.net(((h.float() - self.mu) / self.sd))[..., 0] * self.scale
+
+
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, worth=0.0, say=None, fw=0.0, lay=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, say=None, fw=0.0, mem=None, mw=0.0,
+         drive=None, dw=0.0, runs=0):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -360,6 +372,17 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     lg0 = net.act(h if say is None else h + say.to(h.dtype), eff).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
+    M = mem["seq"].shape[1] if mem is not None and mw else 0
+    use = torch.zeros(B, n, dtype=torch.bool, device=dev)
+    if M:
+        use[:, n - M:] = mem["use"]
+        mput = use.reshape(-1)
+        mseq = torch.zeros(B, n, mem["seq"].shape[2], mem["seq"].shape[3], dtype=torch.uint8, device=dev)
+        mseq[:, n - M:] = mem["seq"]
+        mseq = mseq.reshape(B * n, mem["seq"].shape[2], -1)
+    if runs:
+        held_run = (idx >= n - M - runs) & (idx < n - M)
+        run_dir = torch.as_tensor(EDGE, device=dev, dtype=torch.uint8)[(idx[held_run] - (n - M - runs)) % len(EDGE)]
     death = torch.as_tensor(death, device=dev, dtype=torch.float32)
     death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
@@ -376,6 +399,11 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
             if fj.shape[-1] > MOVE + 1:
                 sk = fj[:, MOVE + 1].long()
                 pad[sk > 0, 0] = (sk[sk > 0] - 1).to(pad.dtype)
+        if M:
+            pad[mput] = mseq[mput, min(j, mseq.shape[1] - 1)].to(pad.dtype)
+        if runs:
+            pad[held_run] = 0
+            pad[held_run, 0] = run_dir
         if j == 0:
             first = pad
         if ee is not None:
@@ -402,13 +430,14 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         rise = 0.5 * gain + 0.5 * last
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).mean(-1) - d1 * death) + pw * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).mean(-1) - d2 * death) + pw * rise
-        if worth:
-            col = (torch.zeros(B, dtype=torch.long, device=dev) if lay is None else lay.long().clamp(0, NLAY - 1)).repeat_interleave(n)[:, None]
-            s1 = s1 + worth * (1 - d1) * torch.sigmoid(net.way(hh + ss).float().gather(1, col)[:, 0])
-            s2 = s2 + worth * (1 - d2) * torch.sigmoid(net.way(h2 + ss).float().gather(1, col)[:, 0])
         s1, s2 = s1 + fw * f1, s2 + fw * f1
+        if drive is not None and dw:
+            s1 = s1 + dw * disc * (1 - d1) * drive(hh)
+            s2 = s2 + dw * disc * (1 - d2) * drive(h2)
     score = (0.5 * (s1 + s2) + 0.5 * opt * (s1 - s2).abs()).view(B, n)
     raw = score.std(-1)
+    q = mem_edge(mem, first.view(B, n, -1)) if mem is not None and mw else torch.zeros(B, n, device=dev)
+    score = score + mw * q
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
     f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
     w = f.softmax(-1)
@@ -419,7 +448,9 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     own = (~calm).float().view(B, n)
     target = improved(lg0, first, torch.where(own.sum(1, keepdim=True) > 0, own, torch.ones_like(own)), f.exp())
     st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean()),
-          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean())}
+          "pick": pick, "gain": float(gain.view(B, n)[rows, pick].mean()), "unc": float((s1 - s2).abs().mean()), "still": float((first[rows, pick][:, 0] == STILL).float().mean()),
+          "mem_pick": float(use[rows, pick].float().mean()), "mem_q": float(q[rows, pick].mean()),
+          "run_pick": float(((pick >= n - M - runs) & (pick < n - M)).float().mean()) if runs else 0.0}
     if path:
         st["path"] = torch.stack(keep, 1).view(B, n, k, -1)[rows, pick]
     return pad, target, st
@@ -1484,14 +1515,29 @@ class Way:
         self.n, self.c, self.cap = n, max(cap // n, 64), cap
         self.h, self.pad = np.zeros((self.c, n, d), np.float16), np.zeros((self.c, n, CHUNK, 1 + NB), np.uint8)
         self.life, self.at, self.lay = np.full((self.c, n), -1, np.int64), np.zeros((self.c, n), np.int64), np.zeros((self.c, n), np.int16)
-        self.lit, self.won = np.zeros((self.c, n), bool), np.zeros((self.c, n), bool)
-        self.t, self.played, self.past, self.reads, self.job, self.due = 0, 0, [], {}, None, set()
+        self.lit, self.won, self.dead, self.r = np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), np.float32)
+        self.t, self.played, self.past, self.reads, self.job, self.due, self.owed, self.loads = 0, 0, [], {}, None, set(), [], 0
 
     def add(self, h, pad, life, lay, lit, tick):
         k = self.t % self.c
-        self.h[k], self.pad[k], self.life[k], self.lay[k], self.lit[k], self.at[k], self.won[k] = h, pad, life, lay, lit, tick, False
+        self.h[k], self.pad[k], self.life[k], self.lay[k], self.lit[k], self.at[k], self.won[k], self.dead[k], self.r[k] = h, pad, life, lay, lit, tick, False, False, 0.0
         self.t += 1
         self.played += int(np.sum(lit))
+        owed, self.owed = self.owed, []
+        for p in owed:
+            self.pay(*p)
+
+    def pay(self, tick, i, v, death=False):
+        m = min(self.t, 200)
+        ks = (self.t - 1 - np.arange(m)) % self.c
+        if not m or tick >= self.at[ks[0], i] + CHUNK:
+            self.owed.append((tick, i, v, death))
+            return
+        ks = ks[self.at[ks, i] <= tick]
+        ks = ks[self.lit[ks, i] & (self.life[ks, i] == self.life[ks[0], i])] if len(ks) else ks
+        if len(ks):
+            self.r[ks[0], i] += v
+            self.dead[ks[0], i] |= bool(death)
 
     def ring(self, i):
         m = min(self.t, self.c)
@@ -1500,7 +1546,7 @@ class Way:
 
     def chain(self, ks, i, end=-1):
         pos = (ks - self.t) % self.c
-        return {"h": self.h[ks, i].copy(), "pad": self.pad[ks, i].copy(), "life": self.life[ks, i].copy(), "lay": self.lay[ks, i].copy(),
+        return {"h": self.h[ks, i].copy(), "pad": self.pad[ks, i].copy(), "life": self.life[ks, i].copy(), "lay": self.lay[ks, i].copy(), "r": self.r[ks, i].copy(), "dead": self.dead[ks, i].copy(),
                 "link": np.r_[(np.diff(pos) == 1) & (np.diff(self.life[ks, i]) == 0), False], "end": int(end)}
 
     def success(self, i, tick):
@@ -1528,89 +1574,100 @@ class Way:
             if c["end"] >= 0:
                 end[-1] = c["end"]
             life = c["life"][pos] - c["life"][pos].min()
-            parts.append((c["h"][pos], c["pad"][pos], base + life, link, np.full(len(pos), c["end"] >= 0), end))
+            parts.append((c["h"][pos], c["pad"][pos], base + life, link, np.full(len(pos), c["end"] >= 0), end, c["r"][pos], c["dead"][pos], c["life"][pos]))
             base += int(life.max()) + 1
-        return [np.concatenate([p[j] for p in parts]) for j in range(6)] if parts else None
+        return [np.concatenate([p[j] for p in parts]) for j in range(9)] if parts else None
 
     @torch.no_grad()
-    def fit(self, net, dev, data, k=10, kn=16, lam=100.0):
-        from scipy.sparse import csr_matrix
-        from scipy.sparse.csgraph import dijkstra
+    def fit(self, dev, data, kn=16, k=10, star=50.0, blk=256, alike=0):
         t0 = time.time()
-        H, P, key, link, won, end = data
+        H, P, key, link, won, end, r, dead, orig = data
         N = len(H)
-        Hd = torch.as_tensor(H).float().to(dev)
+        Hd = torch.as_tensor(H).to(dev).float()
         mu, sd = Hd.mean(0), Hd.std(0).clamp(min=1e-3)
         Z = F.normalize((Hd - mu) / sd, dim=-1).half()
+        del Hd
         kd = torch.as_tensor(key, device=dev)
+        kn = min(kn, N - 1)
         nb, ns = torch.empty(N, kn, dtype=torch.long, device=dev), torch.empty(N, kn, device=dev)
-        for i in range(0, N, 512):
-            s = (Z[i:i + 512] @ Z.T).float()
-            s[kd[i:i + 512, None] == kd[None]] = -2.0
-            ns[i:i + 512], nb[i:i + 512] = s.topk(kn, dim=-1)
+        for i in range(0, N, blk):
+            s = Z[i:i + blk] @ Z.T
+            s.masked_fill_(kd[i:i + blk, None] == kd[None], -2.0)
+            v, j = s.topk(kn, dim=-1)
+            ns[i:i + blk], nb[i:i + blk] = v.float(), j
         nxt = np.where(link, np.arange(N) + 1, -1)
-        adv, steps, sim = np.arange(N), [], {}
+        adv, sim = np.arange(N), {}
         for g in range(1, 34):
-            steps.append(adv)
             adv = np.where((adv >= 0) & (nxt[np.maximum(adv, 0)] >= 0), nxt[np.maximum(adv, 0)], -1)
             if g in (1, 3, 10, 33):
                 a = np.flatnonzero(adv >= 0)
                 a = a[np.random.default_rng(g).permutation(len(a))[:50000]]
-                sim[g] = float((Z[torch.as_tensor(a, device=dev)].float() * Z[torch.as_tensor(adv[a], device=dev)].float()).sum(-1).median()) if len(a) else 0.0
-            if g == k:
-                ahead = adv
+                sim[g] = float((Z[torch.as_tensor(a, device=dev)].float() * Z[torch.as_tensor(adv[a], device=dev)].float()).sum(-1).median()) if len(a) else 1.0
         xs = np.maximum.accumulate(np.array([sim[33], sim[10], sim[3], sim[1], 1.0]) + np.arange(5) * 1e-6)
-        nbn, nsn = nb.cpu().numpy(), ns.cpu().numpy()
-        cost = np.interp(nsn, xs, np.array([33.0, 10.0, 3.0, 1.0, 0.0]) * CHUNK)
-        src, dst = np.repeat(np.arange(N), kn), nbn.reshape(-1)
-        ok = nsn.reshape(-1) >= xs[1]
-        cs, goal = np.flatnonzero(nxt >= 0), np.flatnonzero(end >= 0)
-        A = csr_matrix((np.r_[cost.reshape(-1)[ok] + 1e-3, np.full(len(cs), float(CHUNK)), end[goal] + 1e-3], (np.r_[dst[ok], nxt[cs], np.full(len(goal), N)], np.r_[src[ok], cs, goal])), shape=(N + 1, N + 1))
-        d = dijkstra(A, directed=True, indices=N)[:N]
-        y = np.clip(np.where(np.isfinite(d) & won, GAMMA ** d, 0.0), 1e-4, 1 - 1e-4)
+        ys = np.array([33.0, 10.0, 3.0, 1.0, 0.0]) * CHUNK
+        kern = torch.as_tensor(np.where(ns.cpu().numpy() >= xs[alike], GAMMA ** np.interp(ns.cpu().numpy(), xs, ys), 0.0), device=dev, dtype=torch.float32)
+        nx, dd = torch.as_tensor(nxt, device=dev), torch.as_tensor(dead, device=dev)
+        rr = torch.as_tensor(r, device=dev, dtype=torch.float32) + torch.as_tensor(np.where(end >= 0, star * GAMMA ** np.maximum(end, 0), 0.0), device=dev, dtype=torch.float32)
+        g3, V, it = GAMMA ** CHUNK, torch.zeros(N, device=dev), 0
+        on = nx >= 0
+        for it in range(1, 20001):
+            Vn = torch.where(dd, rr, torch.maximum(rr + torch.where(on, g3 * V[nx.clamp(min=0)], torch.zeros_like(V)), (kern * V[nb]).max(-1).values))
+            if it % 50 == 0 and float((Vn - V).abs().max()) < 1e-6:
+                V = Vn
+                break
+            V = Vn
+        G, disc, cur, go = torch.zeros(N, device=dev), torch.ones(N, device=dev), torch.arange(N, device=dev), torch.ones(N, dtype=torch.bool, device=dev)
+        for _ in range(k):
+            go = go & on[cur] & ~dd[cur]
+            G = G + torch.where(go, disc * rr[cur], torch.zeros_like(G))
+            cur = torch.where(go, nx[cur].clamp(min=0), cur)
+            disc = torch.where(go, disc * g3, disc)
+        G = G + disc * V[cur]
+        mem = {"Z": Z, "mu": mu, "sd": sd, "V": V, "G": G, "A": G - V, "P0": torch.as_tensor(P[:, 0], device=dev), "nx": nx, "dead": dd, "life": torch.as_tensor(orig, device=dev), "xs": xs, "ys": ys, "k": k, "cut": float(xs[alike])}
+        return mem, {"rows": N, "lives_with_the_event": int((end >= 0).sum()), "deaths": int(dead.sum()), "pay": round(float(r.sum()), 2), "sim_at_3s": round(float(xs[1]), 3), "sim_at_10s": round(float(xs[0]), 3),
+                     "linked_by_likeness": round(float((kern > 0).any(-1).float().mean()), 3), "valued": round(float((V > 1e-3).float().mean()), 3), "v_max": round(float(V.max()), 3),
+                     "sweeps": it, "seconds": round(time.time() - t0, 1)}
 
-        def logit(X, yt, sw):
-            sw = sw / sw.sum()
+    @torch.no_grad()
+    def dyn_fit(self, net, dev, data, k=10, steps=0, bs=1024, lr=1e-4):
+        import copy
+        H, P, link = data[0], data[1], data[3]
+        run = np.r_[0, np.cumsum(link)]
+        ok = np.flatnonzero(run[np.minimum(np.arange(len(H)) + k, len(H))] - run[np.arange(len(H))] == k)
+        if len(ok) < bs or not steps:
+            return None
+        Hd, Pd = torch.as_tensor(H).to(dev), torch.as_tensor(P).to(dev)
+        out, loss = {}, {}
+        for name in ("dyn", "dyn2"):
+            m = copy.deepcopy(getattr(net, name)).float().train()
+            opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=0.01)
+            g = np.random.default_rng(len(H) + (name == "dyn2"))
             with torch.enable_grad():
-                wv = torch.zeros(X.shape[1], device=dev, dtype=torch.double)
-                wv[-1] = torch.logit((sw * yt).sum())
-                wv.requires_grad_(True)
-                opt = torch.optim.LBFGS([wv], lr=1.0, max_iter=60, history_size=20, line_search_fn="strong_wolfe")
-
-                def closure():
+                for _ in range(steps):
+                    q = torch.as_tensor(ok[g.integers(0, len(ok), bs)], device=dev)
+                    hh = Hd[q].float()
+                    for j in range(k):
+                        hh = m(hh, pad32(Pd[q + j]).float())
+                    l_ = ((hh - Hd[q + k].float()) ** 2).mean()
                     opt.zero_grad()
-                    loss = (sw * F.binary_cross_entropy_with_logits(X @ wv, yt, reduction="none")).sum() + lam / len(X) * (wv[:-1] ** 2).sum()
-                    loss.backward()
-                    return loss
-                opt.step(closure)
-            return wv.detach()
-        raw = lambda wv: ((wv[:-1] / sd.double()).float(), float(wv[-1] - (mu.double() * wv[:-1] / sd.double()).sum()))
-        other = max(1.0, (self.played - int(won.sum())) / max(int((~won).sum()), 1))
-        q = np.flatnonzero(ahead >= 0)
-        Pd, HI = torch.as_tensor(P).to(dev), torch.empty(len(q), Hd.shape[1], device=dev)
-        for i in range(0, len(q), 8192):
-            hh = Hd[torch.as_tensor(q[i:i + 8192], device=dev)]
-            with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-                for s_ in range(k):
-                    hh = net.dyn(hh, pad32(Pd[torch.as_tensor(steps[s_][q[i:i + 8192]], device=dev)]).to(hh.dtype))
-            HI[i:i + 8192] = hh.float()
-        feat = lambda x: torch.cat([(x - mu) / sd, torch.ones(len(x), 1, device=dev)], 1).double()
-        wgt = lambda m: torch.as_tensor(np.where(m, 1.0, other), device=dev)
-        w, b = raw(logit(feat(HI), torch.as_tensor(y[ahead[q]], device=dev), wgt(won[q])))
-        return w, b, {"rows": N, "lives_with_the_event": int(len(goal)), "other_weight": round(other, 2), "sim_at_3s": round(float(xs[1]), 3), "reached": round(float(np.isfinite(d).mean()), 3),
-                          "seconds": round(time.time() - t0, 1)}
+                    l_.backward()
+                    opt.step()
+            out[name], loss[name] = {kk: v.detach() for kk, v in m.state_dict().items()}, round(float(l_), 5)
+        return out, {"world_model_rows": int(len(ok)), "world_model_loss": loss}
 
-    def start(self, net, dev, lay, **kw):
+    def start(self, dev, lay, net=None, wm=0, **kw):
         if self.job is not None and self.job.is_alive():
             self.due.add(int(lay))
             return False
         data = self.rows(lay)
-        if data is None or not (data[5] >= 0).any() or len(data[0]) < 64:
+        if data is None or len(data[0]) < 64:
             return False
 
         def run():
             try:
-                self.reads[int(lay)] = self.fit(net, dev, data, **kw)
+                mem, st = self.fit(dev, data, **kw)
+                w = self.dyn_fit(net, dev, data, k=kw.get("k", 10), steps=wm) if net is not None and wm else None
+                self.reads[int(lay)] = (mem, st | (w[1] if w else {}), w[0] if w else None)
             except Exception as e:
                 self.reads[int(lay)] = e
         self.job = threading.Thread(target=run, daemon=True)
@@ -1622,11 +1679,46 @@ class Way:
         while len(other) > 1 and sum(len(c["h"]) for c in other) > self.cap:
             other.pop(0)
         cs = other + [c for c in self.past if c["end"] >= 0]
-        np.savez(path, **{k: np.concatenate([c[k] for c in cs]) for k in ("h", "pad", "life", "lay", "link")}, n=np.array([len(c["h"]) for c in cs]), end=np.array([c["end"] for c in cs]), played=self.played)
+        np.savez(path, **{k: np.concatenate([c[k] for c in cs]) for k in ("h", "pad", "life", "lay", "link", "r", "dead")}, n=np.array([len(c["h"]) for c in cs]), end=np.array([c["end"] for c in cs]), played=self.played)
 
     def load(self, path):
+        self.loads += 1
         with np.load(path) as z:
             off = np.r_[0, np.cumsum(z["n"])]
             arr = {k: z[k] for k in ("h", "pad", "life", "lay", "link")}
+            arr["life"] = arr["life"] + (self.loads << 40)
+            arr["r"] = z["r"] if "r" in z.files else np.zeros(len(arr["h"]), np.float32)
+            arr["dead"] = z["dead"] if "dead" in z.files else np.zeros(len(arr["h"]), bool)
             self.past += [{k: v[a:b] for k, v in arr.items()} | {"end": int(e)} for a, b, e in zip(off[:-1], off[1:], z["end"])]
             self.played += int(z["played"])
+
+
+def first_key(p):
+    return p[..., 0].long() * 8 + (p[..., 1] > 0).long() + 2 * (p[..., 2] > 0).long() + 4 * (p[..., 3] > 0).long()
+
+
+@torch.no_grad()
+def recall(mem, h, life, K=32, M=8):
+    z = F.normalize((h.float() - mem["mu"]) / mem["sd"], dim=-1).half()
+    s = z @ mem["Z"].T
+    s.masked_fill_(mem["life"][None] == torch.as_tensor(life, device=h.device)[:, None], -2.0)
+    ns, nb = s.topk(min(K, s.shape[1]), dim=-1)
+    nsn = ns.float().cpu().numpy()
+    kern = torch.as_tensor(np.where(nsn >= mem["cut"], GAMMA ** np.interp(nsn, mem["xs"], mem["ys"]), 0.0), device=h.device, dtype=torch.float32)
+    ok, adv = kern > 0, mem["A"][nb]
+    top = torch.where(ok, adv, torch.full_like(adv, -1e9)).topk(min(M, adv.shape[1]), dim=-1).indices
+    cur = nb.gather(1, top)
+    seq = [mem["P0"][cur]]
+    for _ in range(mem["k"] - 1):
+        cur = torch.where((mem["nx"][cur] >= 0) & ~mem["dead"][cur], mem["nx"][cur].clamp(min=0), cur)
+        seq.append(mem["P0"][cur])
+    return {"seq": torch.stack(seq, 2), "use": ok.gather(1, top), "first": mem["P0"][nb], "kern": kern, "adv": adv, "ok": ok, "v": (kern * mem["V"][nb]).max(-1).values, "near": ok.sum(-1)}
+
+
+def mem_edge(mem, first, n0=1.0):
+    match = (first_key(first)[:, :, None] == first_key(mem["first"])[:, None, :]) & mem["ok"][:, None, :]
+    w = mem["kern"] * mem["ok"]
+    base = (w * mem["adv"]).sum(-1, keepdim=True) / w.sum(-1, keepdim=True).clamp(min=1e-9)
+    wm = match * mem["kern"][:, None, :]
+    est = ((wm * mem["adv"][:, None, :]).sum(-1) + n0 * base) / (wm.sum(-1) + n0)
+    return torch.where(mem["ok"].any(-1, keepdim=True), est - base, torch.zeros_like(est))
