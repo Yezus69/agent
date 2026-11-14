@@ -1482,7 +1482,7 @@ class Way:
         self.h, self.pad = np.zeros((self.c, n, d), np.float16), np.zeros((self.c, n, CHUNK, 1 + NB), np.uint8)
         self.life, self.at, self.lay = np.full((self.c, n), -1, np.int64), np.zeros((self.c, n), np.int64), np.zeros((self.c, n), np.int16)
         self.lit, self.won, self.dead, self.r = np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), bool), np.zeros((self.c, n), np.float32)
-        self.t, self.played, self.past, self.reads, self.job, self.due, self.owed, self.loads = 0, 0, [], {}, None, set(), [], 0
+        self.t, self.played, self.past, self.reads, self.job, self.due, self.owed, self.loads, self.vr, self.qr = 0, 0, [], {}, None, set(), [], 0, None, None
 
     def add(self, h, pad, life, lay, lit, tick):
         k = self.t % self.c
@@ -1585,6 +1585,73 @@ class Way:
         return {kk: v.detach() for kk, v in vh.state_dict().items()}, {"value_rows": N, "value_loss": round(float(l_v), 5), "value_median": round(float(vm.median()), 4), "value_p99": round(float(vm.quantile(0.99)), 3),
                                                                       "value_max": round(float(vm.max()), 3), "return_max": round(float(G.max()), 3)}
 
+    def held(self, data, k=10):
+        P, link, end, r, dead = data[1], data[3], data[5], data[6], data[7]
+        s, N = P[:, 0, 0].astype(np.int64), len(P)
+        ok = np.isin(s, EDGE) & (P[:, :, 0] == P[:, :1, 0]).all(1)
+        i, out = 0, []
+        while i < N:
+            if not ok[i]:
+                i += 1
+                continue
+            pay, j, done = 0.0, 0, False
+            while j < k and i + j < N and ok[i + j] and s[i + j] == s[i]:
+                pay += GAMMA ** (CHUNK * j) * (r[i + j] + (50.0 * GAMMA ** max(end[i + j], 0) if end[i + j] >= 0 else 0.0))
+                j += 1
+                if dead[i + j - 1] or end[i + j - 1] >= 0:
+                    done = True
+                    break
+                if not link[i + j - 1]:
+                    j = -j
+                    break
+            if done or j == k:
+                out.append((i, -1 if done else i + j, EDGE.index(int(s[i])), pay, abs(j)))
+            i += max(abs(j), 1)
+        return out
+
+    @torch.no_grad()
+    def run_fit(self, net, dev, data, dyns, k=10, steps=0, star=50.0, tau=0.99, bs=256, lr=1e-3):
+        import copy
+        import types
+        runs = self.held(data, k)
+        if len(runs) < bs or not steps:
+            return None
+        if self.vr is None:
+            self.vr = copy.deepcopy(net.v).float()
+        v = self.val_fit(types.SimpleNamespace(v=self.vr), dev, data, dyns, k=k, steps=steps, star=star, tau=tau)
+        self.vr.load_state_dict(v[0])
+        th, Hd = TwoHot().to(dev), torch.as_tensor(data[0]).to(dev)
+        val = lambda x: th.mean(self.vr(x.float()).view(len(x), 2, BINS)).mean(-1)
+        i0, i1 = torch.as_tensor([q[0] for q in runs], device=dev), torch.as_tensor([q[1] for q in runs], device=dev)
+        stick = torch.as_tensor([q[2] for q in runs], device=dev)
+        pay, n = torch.as_tensor([q[3] for q in runs], device=dev, dtype=torch.float32), torch.as_tensor([q[4] for q in runs], device=dev, dtype=torch.float32)
+        y = symlog(pay + torch.where(i1 >= 0, GAMMA ** (CHUNK * n) * val(Hd[i1.clamp(min=0)]), torch.zeros_like(pay)) - val(Hd[i0]))
+        mu, sd = Hd.float().mean(0), Hd.float().std(0) + 1e-4
+        q = nn.ModuleDict({"hx": nn.Sequential(nn.Linear(Hd.shape[1], 128), nn.GELU(), nn.Dropout(0.3)), "out": nn.Bilinear(128, len(EDGE), 1), "base": nn.Linear(128, 1)}).to(dev)
+        opt = torch.optim.AdamW(q.parameters(), lr=lr, weight_decay=0.1)
+        g = torch.Generator(device=dev).manual_seed(len(runs))
+        with torch.enable_grad():
+            for _ in range(steps):
+                b = torch.randint(0, len(runs), (bs,), device=dev, generator=g)
+                z = q["hx"]((Hd[i0[b]].float() - mu) / sd)
+                loss = F.huber_loss((q["out"](z, F.one_hot(stick[b], len(EDGE)).float()) + q["base"](z))[:, 0], y[b])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+        self.qr = (q.eval(), mu, sd)
+        return {"held_runs": len(runs), "held_run_loss": round(float(loss), 4), "held_runs_that_speak": round(float((y.abs() > 0.4).float().mean()), 4)} | {"run_" + kk: vv for kk, vv in v[1].items() if kk != "value_rows"}
+
+    @torch.no_grad()
+    def stick(self, h, rng, mix=0.5, temp=0.2):
+        if self.qr is None:
+            return int(rng.choice(EDGE))
+        q, mu, sd = self.qr
+        z = q["hx"]((h.float()[None] - mu) / sd).expand(len(EDGE), -1)
+        v = (q["out"](z, torch.eye(len(EDGE), device=h.device)) + q["base"](z))[:, 0].double().cpu().numpy()
+        p = np.exp((v - v.max()) / temp)
+        p = (1.0 - mix) * p / p.sum() + mix / len(EDGE)
+        return int(EDGE[int(rng.choice(len(EDGE), p=p / p.sum()))])
+
     @torch.no_grad()
     def dyn_fit(self, net, dev, data, k=10, steps=0, bs=1024, lr=1e-4):
         import copy
@@ -1612,7 +1679,7 @@ class Way:
             out[name], loss[name] = {kk: v.detach() for kk, v in m.state_dict().items()}, round(float(l_), 5)
         return out, {"world_model_rows": int(len(ok)), "world_model_loss": loss}
 
-    def start(self, dev, lay, net, wm=0, val=0, k=10, star=50.0):
+    def start(self, dev, lay, net, wm=0, val=0, runs=0, k=10, star=50.0):
         if self.job is not None and self.job.is_alive():
             self.due.add(int(lay))
             return False
@@ -1636,6 +1703,7 @@ class Way:
                     v = self.val_fit(net, dev, data, dyns, k=k, steps=val, star=star)
                     if v is not None:
                         parts["v"], st = v[0], st | v[1]
+                    st = st | ((self.run_fit(net, dev, data, dyns, k=k, steps=runs, star=star) or {}) if runs else {})
                 self.reads[int(lay)] = (st, parts)
             except Exception as e:
                 self.reads[int(lay)] = e

@@ -1794,7 +1794,7 @@ def play(a):
                 if time.time() - t_fit >= a.way_every:
                     way.due |= {int(x) for x in np.unique(lay_now)}
                 if way.due and (way.job is None or not way.job.is_alive()):
-                    way.start(dev, way.due.pop(), net, wm=a.wm_steps, val=a.val_steps, k=a.horizon, star=a.star_pay)
+                    way.start(dev, way.due.pop(), net, wm=a.wm_steps, val=a.val_steps, runs=a.val_steps if a.wander > 1 else 0, k=a.horizon, star=a.star_pay)
                     t_fit = time.time()
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
@@ -1927,7 +1927,7 @@ def play(a):
                                 streak[i] = 0
                                 c = pick_move(move_prior(tm, wander=bool(a.wander)), qv[r_], rng, a.q_mix, a.q_temp)
                                 if c == WANDER:
-                                    c = WANDER + 1 + int(rng.choice(EDGE))
+                                    c = WANDER + 1 + (way.stick(h[int(i)], rng, a.q_mix, a.q_temp) if way is not None and a.wander > 1 else int(rng.choice(EDGE)))
                                     F[r_ * a.cands:(r_ + 1) * a.cands, :, MOVE + 1] = c - WANDER
                                 else:
                                     F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
@@ -2230,7 +2230,7 @@ def play_args(argv):
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
     ap.add_argument("--ev-cap", type=int, default=3, help="event-head pays per life at most")
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
-    ap.add_argument("--wander", type=int, default=0, help="1: a practice try may also hold one full stick direction, drawn at random, for the whole imagined horizon with the buttons left to the policy (a wander try); practice picks it as often as the eight one-press moves together, so the agent's own play at its frontier holds walks as well as presses (0: every try is a button schedule; the stick is the policy's or still)")
+    ap.add_argument("--wander", type=int, default=0, help="1: a practice try may also hold one full stick direction, drawn at random, for the whole imagined horizon with the buttons left to the policy (a wander try); practice picks it as often as the eight one-press moves together, so the agent's own play at its frontier holds walks as well as presses; 2: its direction is no longer only drawn: each round of learning from the memory fits a value of held sticks to the agent's own held runs (the pay during the run plus the change across it of a value tilted to its best lives, the 0.99 expectile; --val-steps steps each) and the try takes its direction from that value mixed with the uniform draw as practice mixes its other moves (--q-mix, --q-temp); uniform until the first fit (0: every try is a button schedule; the stick is the policy's or still)")
     ap.add_argument("--practise", type=float, default=30.0, help="seconds of practice after reaching a frontier moment, then the next goal; a moment Terra picked for a step on the way is a waypoint, left on arrival")
     ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense has risen this far since it arrived there (the milestone moved on)")
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")

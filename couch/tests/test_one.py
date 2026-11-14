@@ -2715,6 +2715,39 @@ def test_the_value_learns_the_agent_s_own_pay_from_the_memory_and_the_loop_gets_
     assert set(parts) == {"v"} and st["rows"] == 480 and st["lives_with_the_event"] == 2 and st["deaths"] == 2 and "value_loss" in st
 
 
+def test_the_wander_try_learns_its_direction_from_the_agent_s_own_held_runs_and_draws_evenly_before_that():
+    from couch.agent.one import EDGE, Way
+    torch.manual_seed(0)
+    net = small()
+    way = Way(2, net.d, cap=20000)
+    g = np.random.default_rng(0)
+    assert sorted({way.stick(torch.zeros(net.d), g) for _ in range(400)}) == sorted(EDGE)
+    place = g.normal(size=(2, net.d))
+    t, life = 0, 0
+    for ep in range(260):
+        s = EDGE[ep % 16]
+        pad = np.zeros((2, CHUNK, 1 + NB), np.uint8)
+        pad[..., 0] = s
+        for j in range(10):
+            way.add((place[0] + 0.05 * g.normal(size=(2, net.d))).astype(np.float16), pad, np.array([life * 2, life * 2 + 1]), np.zeros(2), np.ones(2, bool), t * CHUNK)
+            t += 1
+        if s == EDGE[5]:
+            way.success(0, (t - 1) * CHUNK)
+        rest = np.zeros((2, CHUNK, 1 + NB), np.uint8)
+        rest[..., 0] = 12
+        way.add(place[[1, 1]].astype(np.float16), rest, np.array([life * 2, life * 2 + 1]), np.zeros(2), np.ones(2, bool), t * CHUNK)
+        t, life = t + 1, life + 1
+    data = way.rows(0)
+    runs = way.held(data, k=10)
+    paid = [q for q in runs if q[3] > 1]
+    assert len(runs) == 520 and len(paid) == 16 and all(q[2] == 5 and q[1] == -1 and q[4] == 10 for q in paid) and all(q[4] == 10 for q in runs) and sum(q[1] >= 0 for q in runs) == 504
+    assert way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=0) is None
+    st = way.run_fit(net, torch.device("cpu"), data, [net.dyn.float(), net.dyn2.float()], k=10, steps=300)
+    assert st["held_runs"] == len(runs) and 0 < st["held_runs_that_speak"] < 0.5 and way.qr is not None and way.vr is not None
+    picks = [way.stick(torch.as_tensor(place[0]).float(), g) for _ in range(600)]
+    assert set(picks) <= set(EDGE) and np.mean([p == EDGE[5] for p in picks]) > 0.3 and len(set(picks)) > 8
+
+
 def test_the_world_model_learns_from_the_remembered_states_and_pads_and_predicts_them_better():
     from couch.agent.one import Way, pad32
     torch.manual_seed(0)

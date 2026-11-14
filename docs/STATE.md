@@ -23,9 +23,10 @@
   - **the state holds which way the star is**: from (trunk state, held stick) a small net predicts where a 3-s run ends
     relative to the star on a process it never saw at 0.919 (0.84 without the stick; near the post 0.57 against 0.21);
   - **the state knows it has freed the Chomp**: by the post, AUC 1.000 at any time since the release;
-  - in the agent's own terms the choice is not learnable yet: only 0.22 percent of 13,281 held runs carry any own-outcome
-    signal, because the value reads 0.01-0.03 at the post (slow star lives and failed bodies outnumber the fast lives about
-    70 to 1 there and it is tilted only to the 0.9 expectile).
+  - in the agent's own terms the choice was not learnable with the 0.9 value (0.22 percent of 13,281 held runs carry any
+    own-outcome signal: the value reads 0.01-0.03 at the post), **and is with a value tilted to its best lives** (R600: the
+    0.99 expectile reads 0.3-1.4 by the post after a release against 0.1 before; the sticks a net ranks high from the agent's
+    own held runs end 436-577 units nearer the star on processes it never saw, the ones it ranks low 14 and -35; 39 runs).
 - **With the value learning at play, 11 of 20 released bodies in the two control arms came within 600 units of the star**
   (4 of 26 last night without it; different sessions, not a controlled comparison), and **the lost-restart ended 8 of those
   11**, two while the value read 11 and 25.
@@ -113,7 +114,8 @@ star after 767 s and lost bodies are no longer recycled (R591).
   of the PRO 5000. Full frames (`--archive-size 0`) cost 26 GB for 43 body-hours; the 11-08 recording
   `runs/lab/O60-trace/20261108-105013/merged` has them, with the agent's own pickups in
   `runs/lab/G1-policy/20261114/skill/pickups_O60-trace.json`.
-- The wander try: add `--wander 1` (default 0). With a learning round every 300 s (`--way-every 300`) a 4090 plays about
+- The wander try: add `--wander 1` (default 0); `--wander 2` takes its direction from a value of held sticks learned at
+  play (R600, not yet played). With a learning round every 300 s (`--way-every 300`) a 4090 plays about
   49 body-hours per hour and half of the PRO 5000 about 23: 67 body-hours and 8-14 releases an arm in 55 minutes.
 - Before a new learner runs at play: run its rounds offline for more rounds than the run will make, on a memory a run ended
   with (`runs/lab/G1-policy/20261114/stability.py`), and watch its largest read against the largest return really seen.
@@ -125,14 +127,15 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **The agent's own signal at the post** (offline first, on today's memories; no run until the disk is freed). The state
-   knows 'freed' and holds the direction; the value says nothing there. Make the value believe its best lives where the
-   state is the same (a higher expectile for the star's pay, read on unseen bodies by the post: it should rise from 0.02 to
-   whole units without rising before a release, AUC of freed against chained 1.0 says it can); then redo R599's own-outcome
-   test of held runs with that value: do the sticks it ranks high end nearer the star on a held-out process. If yes, build
-   **the wander try's direction chosen by that learned value of held sticks** (the draw becomes the agent's choice), one
-   hour against the uniform draw. Odds: the offline test passes 50 percent; then the learned choice takes the star at least
-   as fast as the draw 40 percent.
+1. **Play the learned direction of the wander try** (`--wander 2`; built, tested, validated offline in R600, never played:
+   the disk is at the line). Offline, on processes it never saw, the value of held sticks fitted to the agent's own held
+   runs ranks the sticks after a release in the right order (0.43 and 0.45 on 39 runs; top quarter 436-577 units nearer the
+   star, bottom quarter 14 and -35). It needs the optimistic value (0.99 expectile, kept beside the 0.9 value search reads)
+   to have had about ten rounds of 2,000 steps; at five it says nothing (0.08-0.10). One hour, same session, `--wander 2`
+   against `--wander 1`, both with `--way-every 120 --val-steps 2000` and the memory carried from today's wander runs
+   (`--way-from` their `way.npz`, so the fits start from 30 star lives): released bodies' time to the star, and the share
+   of wander tries after a release that end nearer it. Odds that the learned choice takes the star at least as fast as the
+   draw: 40 percent; that its tries after a release end nearer the star than the draw's: 60 percent.
 2. **Is the value what brings released bodies to the star?** 11 of 20 with it against 4 of 26 without, different sessions.
    Same session, `--wander 0`, value on against off, two hours for about 12 releases an arm: needs the owner's yes and disk.
 3. **The lost-restart** should read the agent's own value: it ended 8 of the 11 bodies that had reached the star's
