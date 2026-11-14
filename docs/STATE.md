@@ -11,6 +11,10 @@
   (R596, R598): stars 8 against 3 (5 against 1, then 3 against 2; as counts p 0.11), 8 of 16 releases against 3 of 20 became
   stars (p 0.028), and every wander star came 25-349 s after its release (median 87) against 489-922 s. Its price: course
   entries 31.0 against 34.5 per body-hour, post tops 5.5 against 7.2, coins 34.9 against 39.1 per hour of life.
+- **A fault since R590, fixed 11-14 (R601)**: the memory's rounds were fitted one layer at a time, so after a process's
+  first star some rounds replaced the shared world model and value with a fit on star-holding lives alone (8 of 29 rounds
+  in R596's wander arm, none in its control). The wander try's price above is an upper bound until repeated: in R596's
+  first half-hour its coins were 37.4 against 36.4.
 - **The network did not learn the walk from those hours** (R597): refit on their memories, value and world model make an
   imagined run from the post worth +0.32 to +0.37 over standing (+0.06 before), but the stick really used ranks 9th of 16
   whether a run went toward the star or away.
