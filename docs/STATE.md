@@ -1,4 +1,4 @@
-# State (2026-11-14, 21:50): 1 star of 120. A released body now takes the star within a minute or two, and the direction of that walk is a choice the network learns from its own held runs. The same kind of value does not tell a landed pound on the post top from a missed one, read at the try's start (R603) or at the Z press (R604), and the world model imagines a few percent of what Z does (R606); all offline, nothing built, no run. Read this, then AGENTS.md
+# State (2026-11-14, 22:40): 1 star of 120, and the network alone has never taken it (0 stars in 411 body-hours of policy-alone lives, 24 in 2,490 with search and practice; R607). The owner's direction (D075): the network's own learner only, judged by what the network alone does. Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -6,6 +6,37 @@ touch agent's films and choice images (146 GB). Kept: every checkpoint, replay, 
 and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; the full-frame recordings (O22-eyes, O59-trace,
 O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
 can no longer be made. **The owner said on 11-14 evening: do not start a new run for now.**
+
+**The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
+drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
+R602 tuned sub-steps of the one star the agent already has, inside the practice routine. They stop. The next work is the
+network's own learner, judged by what the network alone does: `--plan off`, the policy's own samples, no search, no
+practice routine, no draws.
+
+- **What every star needs and the architecture lacks, in the order it blocks** (my reading of the record, given to the
+  owner on 11-14):
+  1. *The network does not get better from its own play.* The policy's deep head is held to the 11-11 start network,
+     the trunk is cut off from the policy's loss, and the one layer outcomes can move has 4 percent of the deep head's
+     range (R587); in the runs of 11-12 to 11-14 even that was frozen. What learned at play (the value head, the world
+     model, a side net for one stick choice) reaches play only through search or the practice routine.
+  2. *Search cannot stand in for it*: 64 random 3-s pad sequences through a world model that carries 1-6 percent of what
+     a button does (R606).
+  3. *Nothing takes it somewhere new*: 6,931 course body-hours, never within 1,500 units of the summit; 76 percent of
+     visits end in a death, 94 percent of those at the Chomp (R561). The teacher graded the commute to the post.
+  4. *It has no outcome of its own between stars*: stars, coins, deaths, health. The state holds the events between
+     (a pound under way 0.93, the pounds counted 0.93-0.99, the Chomp free 1.00) and nothing uses them.
+  The practice routine stands in for all four: it picks where to try, what to try and when to restart.
+- **Where the network alone stands (R607).** No star in 411 body-hours. In six frozen runs of the 11-11 start network
+  (141 body-hours alone, 105 with search): lives entering the course 13.55 per body-hour alone against 20.47, lives
+  within 300 units of the post 6.86 against 13.78, lives standing on its top 0.311 against 0.651, pound landings 0.071
+  against 0.239, no life with three. The commute is in the policy; what happens on the post is not.
+- **What has been tried for this and why it fell short** (grep before proposing): the policy's linear layer fitted to
+  the star lives' pads carries to a left-out star life (+0.12 nats with 4 lives, +0.30 with 16, not flattened: R573,
+  R581) and does not land on the act (P(Z in the air above the post) 0.232 to 0.240; no pound in play, R572): what
+  star lives share on rows they share with other play is the still stick and the camera, not the press. Weighted
+  cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
+  search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
+  counters reaches the bodies it was given and not others (R562).
 
 **The last work of 11-14 (R603-R606; offline on the recordings of R596 and R598, no run; scripts and outputs in
 `runs/lab/G1-policy/20261114/every`, the corrected reads in `every/aligned`).** The question: should every practice try,
@@ -212,38 +243,33 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **Repeat R602 at a size that can decide it** (`--wander 2` against `--wander 1`, the memory carried from every wander
-   run so far): two or three hours, about 20 releases an arm; needs the owner's yes (he said no new run for now; the disk is free). Record pads (`--dump -1`) so the
-   tries after a release can be read directly. Odds that the learned choice keeps a lead in stars per body-hour: 55 percent.
-   The same learner for every held choice was read offline (R603) and does not rank pound landings: do not build it
-   before it passes that gate (`every/top_value.py`, `gate_read.py`; 0.65 on processes the fit never saw).
-   Give `q` a use or take it out: its last layer is zero in `net_refit.pt`, so `pick_move`, `q_ready` and `--q-go`
-   read nothing (the owner's call: it is trained in a learning run).
-2. **The pound** (R603-R606). A learner of 'which pad' spread over all of memory does not find it; the world model has
-   its direction over the top and not its size. In order, offline or riding on a run made for another reason:
-   - The world model's fit trains only the state after ten chunks (`Way.dyn_fit`), and what a pad does shows in the
-     first one or two. Refit it offline on a run's memory with every imagined chunk in the loss and re-read
-     `every/aligned/wm_read.py`: the bar is 0.70 on in-air Z presses anywhere in the course (0.58-0.61 now) with the
-     error at 3 s no worse. My odds: even. A change to the loss: a three-minute learning smoke before it plays.
-   - Then the record's rule for a new read: through `plan` on recorded moments. With the 0.9997 value at the end of its
-     futures and a decision at every chunk of a try, how often does search put Z in the air over the top and not on the
-     ground (telemetry scores)? Only if that passes: practice re-plans each chunk of a try.
-   - Record with every run the pads (`--dump -1`) and which try practice chose and where it began (the dump's `peak`
-     column is zeros and could carry it).
-   - A learner of a pad's worth has to be local: the ridge read confined to the post top gets 0.80 with the true label
-     where the same label over all of memory gets 0.51-0.56. Whatever picks 'where' must be the agent's own (its
-     frontier spots, its place read), never telemetry.
-3. **Is the value what brings released bodies to the star?** 11 of 20 with it against 4 of 26 without, different sessions.
-   Same session, `--wander 0`, value on against off, two hours for about 12 releases an arm: needs the owner's yes.
-4. **The lost-restart** should read the agent's own value: it ended 8 of the 11 bodies that had reached the star's
-   neighbourhood while the value there is 11-14. Offline first: how many of today's lost-restarts fell where the value was
-   above 1, and how many ordinary lost bodies would be spared by the same read.
-5. **What the eyes hold and the network does not get** (R599): which extra components of the full patch, chosen by what
-   predicts the agent's own pay instead of by variance, recover the small things; they change the trunk's input, so this is
-   a learning-run change, to be sized offline first.
-6. **The policy**: revisit fitting it to search only with targets averaged over many searches of the same moment (R595).
-7. From 11-13, unchanged: credit where the forecast jumps (R585); a slope for a new goal; `--kappa 0.25` as the default after
-   a real-time read.
+1. **The network's own learner (D075), step 0: can the network alone do what the whole system does?** The network
+   alone produces no success of its own to learn from, so the first question is whether what search and practice
+   really did can be put into the policy. Offline first, on the eight recorded processes of 11-14 (`wander`, `rec`:
+   state and pads for every tick; telemetry aligned as `every/aligned/tops.py`, scoring only):
+   - Fit the policy's deep head and fast layer (trunk frozen; the stored state is the head's input, the button history
+     comes from the pads) on seven processes to the pads really pressed. Draw ticks by the policy's own surprise at
+     them, so the fit goes where the system's play differs from the policy's and is not spread over the commute (the
+     lesson of R605). In place of the hold to the 11-11 start: a bound on how far each round moves from the round
+     before.
+   - Read on the eighth process, bars written first: P(Z) at chunks in the air over the post top with no pound under
+     way (measure the start network there first; R573 read 0.23), P(A) standing on the top, the still stick there, a
+     full stick held after a release, and the likelihood of the route's pads, which must not fall.
+   - If it passes: one same-session test under an hour, two arms of two processes, `--plan off` in both, the start
+     network alone against the fitted network alone. Primary: pound landings on the post per body-hour (0.07 alone on
+     11-11). Also course entries, post tops, lives with three landings, stars, coins, deaths. No change to the loop is
+     needed for this test: the fit writes a checkpoint.
+   - Only if the network alone gains: make it the learner's rule at play and delete what it replaces (the hold to the
+     start network; the head `q`, all zeros). Then the step that is the learner proper: the same fit weighted by the
+     agent's own outcome, so the network alone does better than the system it copied.
+   My odds: the offline read passes 0.7; alone it lands at least four times the start network's pounds 0.55; a life
+   with three landings alone in one arm-hour 0.3; a star alone 0.12.
+2. **Set aside by D075** (do not pick up without the owner): the repeat of R602 at size; the pound's timing (the world
+   model's fit with every imagined chunk in the loss, the read through `plan` at the press); whether the value brings
+   released bodies to the star; the lost-restart reading the agent's own value.
+3. Kept for when the learner needs them: a world model that carries what a pad does (R606: 0.58 on a two-way test in
+   the course, bar 0.70); what the eyes hold and the network does not get (R599); a way into places never visited
+   (R561). Record with every run the pads (`--dump -1`).
 
 ## The recipe as built (11-11, unchanged; details in R561-R581)
 
