@@ -1,4 +1,4 @@
-# State (2026-11-15, 12:15): 1 star of 120, no second star. Today the policy learned from what followed its own pads for the first time since 11-11: one closed-form step from 485 body-hours of the network alone takes it to the post area in 58 s instead of 84 and 1.7 times as often (R613, p under 0.00001), and its own new play holds a second step as strong (offline). Nothing changed at the post: 3.3 percent of arrivals stand on the top either way, pounds 6 against 8, no star. The learner is in the loop (`--credit`), smoked, not yet measured at play. Read this, then AGENTS.md
+# State (2026-11-15, 14:30): 1 star of 120, no second star. The network alone now gets better from its own play: with the policy's own learner in the loop it reaches the post area 1.67 times as often as its frozen twin in its second hour (65.6 percent of lives arrive against 46.8), lands 3.3 times the pounds and took the star twice alone, the twin never (R614, two hours, p 1.6e-30 on the primary). These are rates while learning; the frozen read of its end weights (`learner/net_learn_2h.pt`) is not made. The system with search and practice is still ahead on the post (pound landings 2.0-2.4 per body-hour against 0.41). Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -7,7 +7,8 @@ and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; 
 O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
 can no longer be made. **The owner said on 11-14 evening: do not start a new run for now**; his yeses since were for
 the hour of R609 and the three hours of R610, and on 11-15 he asked for the blockers to be solved: one test of 55 minutes was
-played under that (R613; its cap was one test). 155 GB written in `runs/lab/G1-policy/20261115`; 1.7 TB free. Ask before the next run.
+played under that (R613; its cap was one test), and his 'Yes, run it' was for the two hours of R614. 234 GB written in
+`runs/lab/G1-policy/20261115`; 1.6 TB free. Ask before the next run.
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -30,8 +31,9 @@ practice routine, no draws.
   The practice routine stands in for all four: it picks where to try, what to try and when to restart.
   **Status 11-15** (the owner's list of that day has seven: 1 outcomes do not change the policy, 2 the purpose lives in
   Python, 3 no signal of its own toward what it has not done, 4 it does not know what its buttons do, 5 eyes, 6 hands,
-  7 other players): 1 is answered for one step on the commute (R613) and open as a learner at play; 2 was tried as a
-  copied intent and failed its gate (R611); 3 is what binds now; 4 to 7 untouched.
+  7 other players): 1 is answered for the network alone through its fast layer (R613, R614; the deep head, the trunk and
+  the learning process are untouched); 2 was tried as a copied intent and failed its gate (R611); 3 is what binds now;
+  4 to 7 untouched.
 - **Where the network alone stands (R607).** No star in 411 body-hours. In six frozen runs of the 11-11 start network
   (141 body-hours alone, 105 with search): lives entering the course 13.55 per body-hour alone against 20.47, lives
   within 300 units of the post 6.86 against 13.78, lives standing on its top 0.311 against 0.651, pound landings 0.071
@@ -58,7 +60,21 @@ does the network alone then go further?
   within 300 units of the post **13.86 per body-hour against 8.19** for the first copy alone (1.69 times, 1.54-1.86;
   over bodies p under 0.00001; my odds for a gain were 0.5); course entries 24.97 against 14.78; lives standing on the
   top 0.448 against 0.296 (40 against 27; p 0.06 by counts, 0.037 over bodies).
-- **Per life, which the per-hour counts hide:** 46 percent of its lives arrive at the post area against 43, in 57.7 s
+- **The learner at play, two hours, against its frozen twin** (R614: three processes learning as one, 286.6 and 290.4
+  body-hours, same session; the pool seeded with the stepped policy's own 89 body-hours of R613). Every prediction held:
+  in the second hour **23.62 lives per body-hour come within 300 units of the post against 14.16** (p 1.6e-30 over 96
+  bodies an arm), and this time per life: **65.6 percent of lives arrive against 46.8**, in 41 s against 56. The ratio
+  grows by half hour (1.67, 1.71, 1.78, 1.89). **On the post too**: 4.5 percent of arrivals stand on the top against 3.0
+  (p 0.0001), lives on the top 0.998 a body-hour against 0.417, **pound landings 118 against 36**, lives with three 3
+  against 0, and **two stars by the network alone, the twin none** (both checked against telemetry; 180 s and 1,167 s
+  after the third pound, by hopping under the star). Coins 29.3 per hour of life against 18.2, deaths 24.4 against 19.5.
+  Button and still-stick rates stay the twin's: the change is by place.
+- **What that test is and is not.** Most of the lead was there in the first half hour, when the layer was mostly the
+  seed: that is the second step, the round the copy never had. The two hours of play added to it steadily (the share of
+  lives arriving 61.3 to 65.6 percent, landings 54 to 64 an hour, the layer's RMS 0.3 to 0.63). The rates are the
+  learners' while they learn; by the charter a point of a learning curve is a frozen checkpoint, and the frozen read of
+  `learner/net_learn_2h.pt` (the checkpoint plus the layer they ended with) is not made.
+- **Per life, after the first step alone, which the per-hour counts hide:** 46 percent of its lives arrive at the post area against 43, in 57.7 s
   from the life's start at the median against 84.1 s, and it spends 113 s per body-hour within 300 units of the post
   against 42. **After arriving nothing differs**: 24 s more of life against 26, a death in 83 percent against 83, the
   top in 3.3 percent against 3.4, pound landings 6 against 8, no life with three, no star. It dies 1.7 times as often
@@ -79,9 +95,9 @@ does the network alone then go further?
 - **In the loop** (`couch/agent/one.py` `Credit`, `scripts/one.py --credit`): statistics are kept as the bodies play,
   pooled across processes through a shared folder, and the fast layer is written every two minutes. From the same
   statistics it reproduces the tested step to 4 parts in a million; its pairing test fails under an injected
-  off-by-one; a 3-minute smoke credited 12,800 decisions a minute at unchanged speed. **It has not been measured at
-  play as a learner; if its test fails it leaves the code.** The old rule (`confirm`, `--pi`) is still in the learning
-  process and is what to delete when this one is measured there.
+  off-by-one; a 3-minute smoke credited 12,800 decisions a minute at unchanged speed. **Measured at play in R614 and
+  kept.** It runs only with `--frozen 1`. The old rule (`confirm`, `--pi`) is still in the learning process and writes
+  the same layer: it is what to delete before the learner runs there, and that surgery is not done.
 - **An intent that lasts 3 s, learned as a copy, failed its gate and was not built** (R611): 64 codes chosen by a head
   and read by the policy, fitted by exact marginal likelihood to the system's pads, explain a held-out process 0.092
   and 0.096 nats a decision better than one code (bar 0.10). The trunk state already holds the multi-second structure
@@ -244,8 +260,9 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
-- **First now: no outcome signal at the frontier** (number 3 of the list of 11-15). The learner moves the policy wherever
-  3 s of its own senses speak (R612, R613); at the post and past it they do not.
+- **First now: no outcome signal past what the teacher graded** (number 3 of the list of 11-15). The learner moves the
+  policy wherever 3 s of its own senses speak (R612-R614): that is the commute and, from the second step on, the post.
+  After a release and for every other star the progress sense says nothing or points back, and stars are too rare to credit.
 - **The pound on the post top is decided by when Z is pressed, and nothing learned times it** (R603-R606). A Z pressed
   in the air over the top lands 85 percent, on the ground 22. The state tells which it is (0.94) and the recorded play
   shows the contrast (61 against 12 percent), but practice fixes Z's timing up to 3 s ahead; two values of held choices
@@ -260,9 +277,9 @@ star after 767 s and lost bodies are no longer recycled (R591).
 - **The lost-restart** reads the teacher's sense and ends released bodies in 91-355 s.
 - **The teacher's sense is still the only engine to the post** (R586: without it in search post tops fall 55 percent) and the
   only thing search prefers after a release, where it prefers standing (+0.03 of a +0.03 score gap, R587).
-- **The policy now learns the commute from its own play, and nothing at the post** (R613). Its outcome signal there is
-  the progress sense, which is flat or peaked at the post; stars are too rare to credit; and the policy alone draws too few
-  pads on the top to learn from (40 lives in 89 body-hours). What the agent has no signal for, the learner cannot learn.
+- **The policy now learns from its own play, and the system is still ahead on the post** (R614): alone with the learner
+  1.0 lives on the top and 0.41 pound landings a body-hour and 2 stars in 287, against the system's 2.2-2.5, 2.0-2.4 and
+  about 0.04 stars a body-hour. Whether more of its own play closes that is not known; the curve was still rising at two hours.
 
 ## How to run
 
@@ -296,7 +313,7 @@ star after 767 s and lost bodies are no longer recycled (R591).
   body-hour rise when lives get shorter, so read per life too.
 - Three arms alone at once (R613): six processes of 32 bodies, two on each card, play 44-46 body-hours each in 55 minutes
   (about 90 an arm), 8 GB of memory and 7 GB of disk a process.
-- **The policy's learner at play** (smoked, not yet measured): add `--credit 4e-4 --credit-from learner/whiten.pt
+- **The policy's learner at play** (R614): add `--credit 4e-4 --credit-from learner/whiten.pt
   --credit-pool <a folder the arm's processes share>` to the command of the network alone; the layer is the checkpoint's
   plus the rate times the pooled credit. 1.45e-4 gives RMS 0.5 from 4.26 million decisions; 4e-4 about RMS 0.5 per 155
   body-hours of new play. A seed file copied into the pool (`learner/credit0_s05.pt`) starts it from earlier play of the
@@ -328,17 +345,19 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **The learner at play against its frozen twin, two hours** (needs the owner's yes; nothing else is started). Three
-   processes that learn as one (`--ckpt learner/net_step_e0.5.pt --credit 4e-4`, the pool seeded with `credit0_s05.pt`)
-   against three frozen at `net_step_e0.5.pt`, same session, rates per half hour. It decides D075's second question:
-   does the network alone keep rising with its own play. My odds: near-post lives above the twin's by the second hour
-   0.6; a larger share of arrivals standing on the top 0.3; more pound landings 0.2; a star alone 0.1. If it does not
-   rise, `Credit` and `--credit` leave the code. Cost: two hours of the three cards, about 100 GB, no teacher tokens.
-2. **Then the signal, not the learner.** The step learned exactly what the progress sense pays. For the post, and for
-   every other star, the learner needs an outcome of the agent's own that speaks there within seconds. What is already
-   in the network and unused by it: the event sense (a pound under way 0.93), the long-horizon value (0.43, 1.31, 3.01
-   after no, one and two pounds). One at a time, offline first on the recorded decisions (`learner/adv.py`: the
-   outcome is one line of `load`), judged on every place and not on the pound.
+1. **Let the learner go on, and read its weights frozen** (needs the owner's yes; not started). Eight hours: four
+   processes that go on learning from where R614 ended (the same pool), one frozen at `learner/net_learn_2h.pt` (the
+   point of the curve the charter asks for) and one frozen twin at `net_step_e0.5.pt`. It decides whether the network
+   alone, with nothing but its own play, reaches what search and the practice routine do on the post (2 pound landings
+   and 0.04 stars a body-hour); if it does, they can be deleted for this star and the same learner pointed at a second
+   star's sense. My odds: the frozen copy of the two-hour weights above the twin on arrivals 0.85; more than 75 percent
+   of lives arriving in the last two hours 0.5; pound landings above 1 a body-hour by then 0.4; stars alone at 0.02 a
+   body-hour or more over the last four hours 0.3; the learner falls under its twin 0.15. Cost: eight hours of the three
+   cards, about 320 GB of 1.6 TB, no teacher tokens; the stop rule of R614.
+2. **Then a second star's signal.** The learner climbs what the network's own senses rate, alone, in hours. For a second
+   star it needs a sense that speaks there: the progress sense taught under that star's sentence on a hard token cap
+   (C5-summit moved it a tenth of the way in 75 minutes with the hold on), or an outcome of the agent's own. Offline
+   first on recorded decisions (`learner/adv.py`: the outcome is one line of `load`).
 3. **Set aside by D075** (do not pick up without the owner): the repeat of R602 at size; the pound's timing (the world
    model's fit with every imagined chunk in the loss, the read through `plan` at the press); whether the value brings
    released bodies to the star; the lost-restart reading the agent's own value.
@@ -354,7 +373,8 @@ presses do (two latent models); values in the game's own terms (`out`, `win`); s
 choice only when the real outcome confirms it (`confirm`, through its linear layer); goals are sentences; the teacher
 once per new thing on a hard token budget; what was learned before is held (`--hold`). Since 11-13: the memory; since
 11-14: the world model refit on the agent's own play, and the world model and the value head learning from the memory during
-play. Since 11-15: the policy's own learner for lives played by the policy alone (`--credit`, built, its test at play pending).
+play. Since 11-15: the policy's own learner for lives played by the policy alone (`--credit`, R612-R614): every pad the policy
+draws is credited with what followed in 3 s in its own terms, and the pooled credit is written into its fast layer as it plays.
 
 ## What the record says (details in docs/FAILED.md; grep it before proposing anything)
 
@@ -413,3 +433,7 @@ play. Since 11-15: the policy's own learner for lives played by the policy alone
 - Check a step's size at play: the one that was right at RMS 0.5 was worse at 1.0 past the first link (11-15).
 - Before giving the network a new latent, measure what the trunk state already holds of it (11-15: an intent over 3 s
   added 0.09 nats a decision to a copy whose state already predicted a 3-s hold at 0.32).
+- A second step has to come from the stepped policy's own play (11-15): there the first direction is used up and a
+  new one is found, and that one moved the post, which twice the first step had made worse.
+- A learner's rates while it learns are not its weights' rates. Write the end weights as a checkpoint and read them
+  frozen before calling a learning curve (11-15: R614's two hours are the learners' own play).
