@@ -1,4 +1,4 @@
-# State (2026-11-15, 14:30): 1 star of 120, no second star. The network alone now gets better from its own play: with the policy's own learner in the loop it reaches the post area 1.67 times as often as its frozen twin in its second hour (65.6 percent of lives arrive against 46.8), lands 3.3 times the pounds and took the star twice alone, the twin never (R614, two hours, p 1.6e-30 on the primary). These are rates while learning; the frozen read of its end weights (`learner/net_learn_2h.pt`) is not made. The system with search and practice is still ahead on the post (pound landings 2.0-2.4 per body-hour against 0.41). **Nothing points at a second star**: in those two hours no body stood above 1,600 on the mountain, the teacher's summit ratings of 11-11 are flat, and a free pretrained image-and-text signal failed its gate (R615). Read this, then AGENTS.md
+# State (2026-11-15, 17:00): 1 star of 120, no second star, and no body on ground new to the lineage. The agent now has a drive of its own that the camera does not farm: the learner's own uncertainty about a state, paid as its change over 3 s. As one frozen step it puts the network alone on ground rare for it in 22.4 percent of lives against its frozen twin's 7.1 (R618, 55 minutes, 96 bodies an arm), and what it finds there first is the moat's water, wall corners and grass slopes: no body above 1,600 on the mountain, no new level, no new game event, and 39 percent of the course entries lost. In equal parts with today's outcome it keeps the commute and misses its bar (1.27 times per body-hour, 1.40 per life). The policy's own learner of the morning stands (R614: 65.6 percent of lives reach the post area against 46.8, two stars alone), and read for new ground it narrows play (6.3 percent of lives on rare ground against 9.8). **What binds: the drive is 3 s deep, so it takes the nearest unworn ground, which is beside the start; nothing tells unworn ground that leads on from a dead end; a frozen step uses nothing up.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -7,8 +7,10 @@ and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; 
 O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
 can no longer be made. **The owner said on 11-14 evening: do not start a new run for now**; his yeses since were for
 the hour of R609 and the three hours of R610, and on 11-15 he asked for the blockers to be solved: one test of 55 minutes was
-played under that (R613; its cap was one test), and his 'Yes, run it' was for the two hours of R614. 234 GB written in
-`runs/lab/G1-policy/20261115`; 1.6 TB free. Ask before the next run.
+played under that (R613; its cap was one test), and his 'Yes, run it' was for the two hours of R614. The afternoon's brief
+(`runs/lab/G1-policy/20261115/next_session_brief.md`) allowed two tests of 55 minutes; one was played (R618) and the session
+stopped there as the brief orders. 282 GB written in `runs/lab/G1-policy/20261115` (48 GB of it `drive`); 1.6 TB free. Ask
+before the next run.
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -32,8 +34,9 @@ practice routine, no draws.
   **Status 11-15** (the owner's list of that day has seven: 1 outcomes do not change the policy, 2 the purpose lives in
   Python, 3 no signal of its own toward what it has not done, 4 it does not know what its buttons do, 5 eyes, 6 hands,
   7 other players): 1 is answered for the network alone through its fast layer (R613, R614; the deep head, the trunk and
-  the learning process are untouched); 2 was tried as a copied intent and failed its gate (R611); 3 is what binds now;
-  4 to 7 untouched.
+  the learning process are untouched); 2 was tried as a copied intent and failed its gate (R611); 3 has a first drive that
+  moves the body and finds nothing new for the lineage (R617, R618) and is still what binds; 4 was read as a closed-form
+  button model and missed its gate by a hair, a weak model (R616); 5 to 7 untouched.
 - **Where the network alone stands (R607).** No star in 411 body-hours. In six frozen runs of the 11-11 start network
   (141 body-hours alone, 105 with search): lives entering the course 13.55 per body-hour alone against 20.47, lives
   within 300 units of the post 6.86 against 13.78, lives standing on its top 0.311 against 0.651, pound landings 0.071
@@ -45,6 +48,44 @@ practice routine, no draws.
   cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
   search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
   counters reaches the bodies it was given and not others (R562).
+
+**A drive of its own (R616-R618, 11-15 afternoon; `runs/lab/G1-policy/20261115/drive`; every bar, prediction and odds
+written before its read; the brief's rule: judge by ground and game events new to the lineage, the network alone).**
+
+- **The drive.** U(x) = log of x'(S/n + 0.3 I)^-1 x: x the standardised trunk state, S the state sums `Credit` already
+  keeps and inverts. It says how little the lineage's own play has seen of states like this one. A decision's outcome is
+  U 3 s later less U now (0 when the window holds a sensed death or a star), and the step is `Credit`'s closed form.
+  No new network, no gradient descent, no teacher, nothing that names a level, a star or a game. (The lead was the
+  disagreement of a button model fitted on independent halves; in expectation that is this form weighted by how
+  undecided the policy is, and it ranks with U at 0.77.)
+- **Offline it passed** (R617; 379 body-hours of the stepped policy's own play, five folds): U ranks decisions on the
+  rarest 1 percent of ground above the commonest half at 0.80-0.86; the camera carries 14-16 percent of its step (a
+  camera button with a still stick is paid a tenth of a moving stick); the pads it raises end 3 s and 10 s later in
+  rarer cells, also where they part from the walk to the post, with height ignored and on the ground; its top quarter
+  dies less within 10 s than its bottom quarter (0.86). A leak found and left in: windows that end in a death
+  animation are paid (5 percent of all positive pay).
+- **At play, one frozen step** (R618; twin, drive alone, drive mixed half and half with today's outcome; RMS 0.5; one
+  process of each arm on each card): lives standing on rare or new ground **467 against 200** (22.4 percent of lives
+  against 7.1; by card 159, 148, 160 against 76, 66, 58; p 8e-24), lives on ground with no reference tick 56 against 12.
+  **Where that is**: water 311 lives against 106 (bodies swim under the moat until they drown), the castle grounds dry
+  137 against 61 (wall corners), the course 87 against 37 (grass slopes, highest 1,474), inside the castle 24 against
+  16. **Nothing new for the lineage**: above 1,200 on the mountain 11 course lives against 5, above 1,600 none in any
+  arm, no new level, no new action, no star (the twin took one). **Its price**: course entries 15.1 per body-hour
+  against 24.6, lives within 300 units of the post 41.6 percent against 46.0, the stick still on 0.395 of ticks against
+  0.307, less net travel. Not the camera: C-up 0.096 against 0.081.
+- **The mix** keeps the commute (51.5 percent of lives within 300 units of the post against 46.0) and misses the bar:
+  rare or new ground 1.27 times the twin per body-hour (bar 1.3; p 0.29), 1.40 per life (p 0.0002), above the twin on
+  each card.
+- **What a frozen step cannot show** (offline on the drive arm's own recording): adding its first 47 body-hours to the
+  sums removes 29 percent of U's lead over common ground for the water, 25 for the grounds' corners and 6 for the
+  course's rare ground, whose lead is 2.4 times larger. Pooled play would use up the near ground first. Not played.
+- **A button model in closed form missed its gate by a hair and is weak** (R616): R606's two-way test on in-air Z
+  presses 0.6999 against 0.70 (the deep world model 0.58); the stick 0.56-0.57, A 0.59; 6-13 percent of the change's
+  size. Its read through a linear head is `Credit`'s step for that head. Not built.
+- **Today's learner narrows play** (R614 read with `drive/read_play.py`): rare or new ground in 6.3 percent of lives
+  against its twin's 9.8.
+- Nothing was added to the loop. Checkpoints: `drive/net_drive.pt`, `net_mix.pt`, `net_own.pt` (a second step of
+  today's outcome, not played), `drive_M.pt` (the inverse the drive reads).
 
 **The policy's own learner (R611-R613, 11-15 morning; `runs/lab/G1-policy/20261115/learner` and `intent`; every bar and
 odds written before its read).** The question: can what followed the policy's own pads change the policy, both ways, and
@@ -265,6 +306,11 @@ star after 767 s and lost bodies are no longer recycled (R591).
   After a release and for every other star the progress sense says nothing or points back, and stars are too rare to credit.
   Checked on 11-15 (R615): no body went toward the summit in R614, the teacher's summit ratings of 11-11 are flat (26-32 at
   every distance), and a pretrained image-and-text model's similarity to the star's sentence rises toward the Chomp, not the summit.
+- **The drive it now has is 3 s deep and cannot tell a dead end** (R618). Paid its own uncertainty, the network alone
+  leaves the worn ground three times as often per life and goes to the nearest unworn ground: the moat's water, wall
+  corners, grass slopes. The far unworn ground (the mountain: U's lead there is 2.4 times the water's) is a minute past
+  the Chomp, beyond a 3-s outcome. Pooled play would use up the near ground (29 percent of the water's lead per 47
+  body-hours, offline); whether the frontier then moves outward is not measured.
 - **The pound on the post top is decided by when Z is pressed, and nothing learned times it** (R603-R606). A Z pressed
   in the air over the top lands 85 percent, on the ground 22. The state tells which it is (0.94) and the recorded play
   shows the contrast (61 against 12 percent), but practice fixes Z's timing up to 3 s ahead; two values of held choices
@@ -315,6 +361,13 @@ star after 767 s and lost bodies are no longer recycled (R591).
   body-hour rise when lives get shorter, so read per life too.
 - Three arms alone at once (R613): six processes of 32 bodies, two on each card, play 44-46 body-hours each in 55 minutes
   (about 90 an arm), 8 GB of memory and 7 GB of disk a process.
+- **The drive, offline and its reads** (R616-R618; `runs/lab/G1-policy/20261115/drive`): `cache.py <name>=<run> ...`
+  (decisions with the state now, 1.5 s and 3 s on), `drive.py drive` (the three bars by fold), `drive.py model` (the
+  button model), `look.py` (the second look), `look.py step 0.5 0.5` (the checkpoints and what each step changes by
+  place), `launch.sh <folder> <minutes>` (nine processes, one of each arm on each card: about 31 body-hours each in 55
+  minutes, 66 GB of the pool, 5 GB of disk a process). Read with `read_play.py ref=<runs> <control>=<runs> <arm>=<runs>`
+  (new and rare ground and new actions per life and per body-hour), then `where.py` (water, dry, by level) and a sheet
+  (`alone/sheet.py`): the count alone called water and wall corners new ground.
 - **The policy's learner at play** (R614): add `--credit 4e-4 --credit-from learner/whiten.pt
   --credit-pool <a folder the arm's processes share>` to the command of the network alone; the layer is the checkpoint's
   plus the rate times the pooled credit. 1.45e-4 gives RMS 0.5 from 4.26 million decisions; 4e-4 about RMS 0.5 per 155
@@ -347,6 +400,14 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
+0. **Where the drive stands (11-15 evening), before item 1.** Not asked for and not started; the owner decides. The one
+   thing R618 left unmeasured is whether pooled play moves the drive outward: `Credit` with U's change in its outcome
+   (from its own S, pooled as it already pools), against the learner without it and a frozen twin, one process of each
+   on each card, two hours, read with `drive/read_play.py` and `where.py` by half hour. It needs the owner's yes (longer
+   than an hour) and a small change in `Credit`; close the death-animation leak in the same change. My odds, worked
+   from R618 and `used_up.json`: bodies of the drive arm standing above 1,600 in the course measurably more than both
+   controls 0.15; a level or game event new to the lineage 0.05; a second star under 0.03. What would raise them is a
+   credit longer than 3 s, so that ground a minute away can pay at the start; that is not designed.
 1. **A second star: something must take bodies past the Chomp and rate what they find there** (the owner, 11-15: "didnt
    you know the goal was to beat sm64?"; the eight-hour run I had proposed here was drift on the star it has, under 1
    percent for a second star, and is withdrawn). What is known: the learner climbs any sense with a slope, alone, in
@@ -443,3 +504,16 @@ draws is credited with what followed in 3 s in its own terms, and the pooled cre
   on the star it takes; the owner: "will the 8 hr run achieve second star?").
 - Read a would-be signal where the goal's direction parts from the way the agent already walks (11-15: similarity to
   the summit's sentence rose with closeness to the summit at 0.07 and fell wherever a body left the Chomp for it).
+- A novelty the camera cannot farm is still short-sighted (11-15): paid the learner's own uncertainty over 3 s, bodies
+  went to the nearest unworn ground, the moat's water and wall corners beside the start, not past the Chomp.
+- Count where a rise in new ground is before calling it exploration: in water or dry, by level, and on a sheet (11-15:
+  3.1 times the lives on rare ground was more than half water, and the sheet showed a body drowning).
+- Two processes of one frozen checkpoint in one session differ by card (11-15: 1.27 times on a rare-ground count, p
+  0.004 over bodies). Give every arm one process on each card and compare card by card.
+- A linear read of how little the lineage has seen of a state (the leverage of the learner's own sums) tells rare
+  ground from common at 0.80-0.86 and ignores camera turns; a new combination of a known place and a known view is
+  not new to it (11-15).
+- A learner paid only what it already senses narrows where it goes (11-15: rare ground in 6.3 percent of lives against
+  its frozen twin's 9.8).
+- A frozen step of a drive shows where the drive points today, not where it goes once pooled play has used that up
+  (11-15: the near ground loses 25-29 percent of its lead in 47 body-hours, the far ground 6).
