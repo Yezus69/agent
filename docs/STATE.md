@@ -1,4 +1,4 @@
-# State (2026-11-14, 22:40): 1 star of 120, and the network alone has never taken it (0 stars in 411 body-hours of policy-alone lives, 24 in 2,490 with search and practice; R607). The owner's direction (D075): the network's own learner only, judged by what the network alone does. Read this, then AGENTS.md
+# State (2026-11-14, 23:15): 1 star of 120, and the network alone has never taken it (0 stars in 411 body-hours of policy-alone lives, 24 in 2,490 with search and practice; R607). The owner's direction (D075): the network's own learner only, judged by what the network alone does. Its step 0, offline (R608): the fit as I wrote it failed its gate, a plain copy of the system's pads passes it; no run made, the test alone waits for the owner's yes. Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -37,6 +37,34 @@ practice routine, no draws.
   cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
   search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
   counters reaches the bodies it was given and not others (R562).
+
+**Step 0 of the learner, offline (R608, 11-14 night; scripts and outputs in `runs/lab/G1-policy/20261115/alone`; no run).**
+The question: fitted to the pads the system (search and practice) really pressed, does the policy hold what the system
+did, and does the network alone then climb further? The offline half is answered; the half at play is not.
+
+- **The fit as written first failed its gate: P(Z) in the air over the post top 0.346 to 0.369** (0.357-0.382; the
+  system's pads 0.465; the bar, half way, 0.406). P(A) standing on the top 0.315 to 0.326 (0.369); the still stick
+  there 0.852 to 0.867 (0.952); the route's likelihood +0.30 nats (the one bar met). The fit: the deep head and the
+  fast layer on every decision of seven processes, rows drawn by the start network's surprise, the mean KL from the
+  start network held at 0.10; read on the eighth process, eight folds, bars and odds first (`prediction.json`; my
+  odds for a pass 0.55).
+- **Why: the policy's surprise does not mark the post top.** The start network is less surprised by the system's pads
+  over the top (-3.34 nats) than on the route (-3.88), where practice holds a still stick on 0.33 of decisions and the
+  policy gives it 0.20. The top got 0.07 percent of the surprise draws (0.17 percent of decisions are there) and the
+  bound's whole budget went to the route.
+- **The plain copy passes** (a second look declared after the failure, `second_look_prediction.json`; not a gate):
+  every decision drawn alike and no bound gives 0.468 in the air over the top (the system 0.465), P(A) 0.366 (0.369),
+  still 0.940 (0.952), the route +0.37 nats, on processes it never saw; KL from the start network 0.25. P(Z) tells in
+  the air from standing on the top at 0.64 (start 0.46; the system's own pads: Z down 0.465 in the air, 0.347
+  standing). With the bound of 0.10 kept and the uniform draw: 0.412, 0.345, 0.909, every bar met narrowly. Drawn by
+  surprise with no bound it flattens the route (entropy 3.29 to 3.76 nats).
+- **What the copy also holds, because the system did it**: standing. Still stick on the route 0.20 to 0.33, near the
+  post 0.66 to 0.82, after a release 0.69 to 0.89 (full-stick mass 0.29 to 0.10: the wander tries are 2 percent of
+  decisions after a release). And the system's pads on the top are not far from the start network's: a life of the
+  policy alone that stands on the top already lands 0.23 pounds (R607), the system's 0.37. The system's lead is getting
+  onto the top (6-8 post-top episodes per body-hour against 0.31 lives alone).
+- **Ready, not run**: `runs/lab/G1-policy/20261115/alone/net_fit_free.pt`, the plain copy on all eight processes
+  (differs from `net_refit.pt` in `pi.0`, `pi.2`, `fast_w`, `fast_b` only).
 
 **The last work of 11-14 (R603-R606; offline on the recordings of R596 and R598, no run; scripts and outputs in
 `runs/lab/G1-policy/20261114/every`, the corrected reads in `every/aligned`).** The question: should every practice try,
@@ -243,27 +271,22 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **The network's own learner (D075), step 0: can the network alone do what the whole system does?** The network
-   alone produces no success of its own to learn from, so the first question is whether what search and practice
-   really did can be put into the policy. Offline first, on the eight recorded processes of 11-14 (`wander`, `rec`:
-   state and pads for every tick; telemetry aligned as `every/aligned/tops.py`, scoring only):
-   - Fit the policy's deep head and fast layer (trunk frozen; the stored state is the head's input, the button history
-     comes from the pads) on seven processes to the pads really pressed. Draw ticks by the policy's own surprise at
-     them, so the fit goes where the system's play differs from the policy's and is not spread over the commute (the
-     lesson of R605). In place of the hold to the 11-11 start: a bound on how far each round moves from the round
-     before.
-   - Read on the eighth process, bars written first: P(Z) at chunks in the air over the post top with no pound under
-     way (measure the start network there first; R573 read 0.23), P(A) standing on the top, the still stick there, a
-     full stick held after a release, and the likelihood of the route's pads, which must not fall.
-   - If it passes: one same-session test under an hour, two arms of two processes, `--plan off` in both, the start
-     network alone against the fitted network alone. Primary: pound landings on the post per body-hour (0.07 alone on
-     11-11). Also course entries, post tops, lives with three landings, stars, coins, deaths. No change to the loop is
-     needed for this test: the fit writes a checkpoint.
-   - Only if the network alone gains: make it the learner's rule at play and delete what it replaces (the hold to the
-     start network; the head `q`, all zeros). Then the step that is the learner proper: the same fit weighted by the
-     agent's own outcome, so the network alone does better than the system it copied.
-   My odds: the offline read passes 0.7; alone it lands at least four times the start network's pounds 0.55; a life
-   with three landings alone in one arm-hour 0.3; a star alone 0.12.
+1. **The owner's yes or no: the plain copy alone against the start network alone, one hour** (R608 leaves this open; the
+   gate's rule and 'no new run for now' stopped it). Two arms of two processes, 32 bodies each, same session, `--plan off`
+   in both, a 3-minute smoke of the exact command first:
+   `scripts/one.py --run <dir> --ckpt <net_refit.pt | runs/lab/G1-policy/20261115/alone/net_fit_free.pt> --frozen 1
+   --envs 32 --minutes 55 --archive 0 --dump -1 --plan off --judge-every 0 --device cuda:<g> --gpus <g> --seed <s>`
+   (about 6 GB of memory and under 2 GB of disk a process). Primary: pound landings on the post per body-hour (0.071
+   alone on 11-11); also lives entering the course, lives standing on the top, lives with three landings, stars, coins,
+   deaths; read with `runs/lab/G1-policy/20261114/every/alone_ladder.py` after every `meta.json`. My odds: at least
+   four times the start network's pounds 0.35; a life with three landings 0.2; a star 0.03. What it can cost: the
+   copy's standing on the route may lower course entries alone.
+   - Only if the network alone gains: make the copy the learner's rule at play, delete what it replaces (the hold to
+     the start network; the head `q`, all zeros), then the learner proper: the same fit weighted by the agent's own
+     outcome, so the network alone does better than the system it copied. Draw rows alike; a draw by surprise goes to
+     the route (R608).
+   - If it does not gain: the pads on states the system chose are not what the network alone lacks; what it lacks is
+     getting onto the top, which is search under the teacher's sense and practice's returns.
 2. **Set aside by D075** (do not pick up without the owner): the repeat of R602 at size; the pound's timing (the world
    model's fit with every imagined chunk in the loss, the read through `plan` at the press); whether the value brings
    released bodies to the star; the lost-restart reading the agent's own value.
