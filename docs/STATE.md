@@ -1,4 +1,4 @@
-# State (2026-11-14, 18:45): 1 star of 120. A released body now takes the star within a minute or two, and the direction of that walk is a choice the network learns from its own held runs. Read this, then AGENTS.md
+# State (2026-11-14, 20:45): 1 star of 120. A released body now takes the star within a minute or two, and the direction of that walk is a choice the network learns from its own held runs. The same value does not yet tell a landed pound on the post top from a missed one (R603, offline, no run). Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -6,6 +6,43 @@ touch agent's films and choice images (146 GB). Kept: every checkpoint, replay, 
 and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; the full-frame recordings (O22-eyes, O59-trace,
 O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
 can no longer be made. **The owner said on 11-14 evening: do not start a new run for now.**
+
+**The last work of 11-14 (R603; offline on the recordings of R596 and R598, no run; scripts and outputs in
+`runs/lab/G1-policy/20261114/every`).** The question: should every practice try, button moves as well as sticks, be chosen
+by the learned value of held choices? The gate's bars and my odds were written before any fit (`gate_prediction.json`).
+
+- **Not at today's memory: fitted as specified, the value ranks the post-top tries that landed a pound at 0.50** (interval
+  0.44-0.56; the bar was 0.65). The value: a net on (trunk state, the pads of the next 3 s), fitted on every remembered
+  3-s window (1.24 million) to the pay during it plus the change across it of the 0.99-expectile value, the target of
+  R600. A try: a chunk start at which the body stands on the post top before a release (1,268 in four wander processes,
+  288 with a pound landing in the next 3 s), each read by a fit on the other three processes. It is not built, and the
+  three-arm test was not asked for.
+- **The chooser it would replace holds nothing.** The head `q` has an all-zero last layer in `net_refit.pt`, so it reads
+  the same for every move and practice draws its move from the teacher-distilled prior and the floors alone. At the
+  post top that draw already picks A then Z for 32 percent of tries.
+- **Which move is not what limits pounds; when and where is.** 608 of the 1,268 windows already hold A then Z and 33
+  percent of those land. Z comes on the ground in 326 of them (17 percent land) and in the air in 282 (51 percent); in
+  171 the body is no longer over the top when Z comes (none land); 157 pounds come down beside the post. A in the
+  window's first chunk lands 16 percent, a chunk or two later 47 and 41. A perfect pick of the move would buy at most
+  1.4 times the landings.
+- **Why the value is blind there.** At 0.997 a tick (33 s) the optimistic value reads 0.08-0.11 on the post top (a star
+  is 50) and its change across the 3 s separates landed from not at 0.55. The state holds the count of pounds (a linear
+  read tells one or more from none at 0.86-0.97 on held-out processes, two from one at 0.82-0.85).
+- **A longer horizon sees the pound, and more memory helps, slowly.** The same value at 0.9997 a tick (5.5 minutes) reads
+  0.37, 1.28 and 3.01 after no, one and two pounds; its change separates landed from not at 0.62 and the fitted value at
+  0.52 (eight ways of running the fit: 0.46-0.54). With the memory of seven processes instead of three: 0.67 and 0.58.
+- **Nothing the agent has ranks a landed pound well**: the pad pattern A then Z 0.635; search's own score of the pads
+  really pressed 0.62; the teacher-taught progress sense on the real states 3 s later 0.71 (imagined 0.57); and the true
+  label itself, read linearly from state and pads on three processes' 870 windows, 0.64 on the fourth.
+- **The pound is decidable at the chunk of the press.** A new Z press within 1.5 s of standing on the top lands a pound
+  84 percent of the time in the air over the top (125 presses), 11 percent on the ground (208), never off the top
+  (260), and the trunk state tells in the air from standing there at 0.90-0.94 (linear read, held-out processes).
+  Practice fixes Z's timing 0.3-1.2 s earlier. The 3-s value read at the press: Z now against not 0.60 at 0.9997, 0.48
+  at 0.997.
+- **The longer horizon loses the walk.** The wander try's direction, the same code and the same 39 held runs after a
+  release: 0.33 at 0.997 (sticks it ranks in its top quarter end 510 units nearer the star, bottom quarter 21) and
+  -0.05 at 0.9997 (7 and 78). One optimistic value at one horizon cannot serve the pound and the walk: leave
+  `--wander 2` at 0.997.
 
 **The last test of 11-14 (R600-R602).**
 
@@ -88,6 +125,9 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
+- **The pound on the post top is decided by when and where Z is pressed, and nothing learned chooses that** (R603). The
+  practice routine's 3-s button schedules land a third of their A-then-Z tries; search ranks the landed ones at 0.62;
+  the agent's own value does not see a pound at its horizon, and the head `q` that should rank moves is all zeros.
 - **Movement at the frontier, and no learned way to make it.** The practice routine explores with button schedules and a
   still stick; it stamped standing into the policy, the goal head and the world model's coverage. Given held runs by a
   random draw, released bodies take the star (R596), so the walk was the missing play; but nothing the network learned
@@ -151,18 +191,31 @@ star after 767 s and lost bodies are no longer recycled (R591).
 1. **Repeat R602 at a size that can decide it** (`--wander 2` against `--wander 1`, the memory carried from every wander
    run so far): two or three hours, about 20 releases an arm; needs the owner's yes (he said no new run for now; the disk is free). Record pads (`--dump -1`) so the
    tries after a release can be read directly. Odds that the learned choice keeps a lead in stars per body-hour: 55 percent.
-   Then the same learner for every held choice, not only the wander try's stick: the practice routine's button moves are
-   picked by a head (`q`) that never learns at play; the value of held sticks is the first held-choice value that does.
-2. **Is the value what brings released bodies to the star?** 11 of 20 with it against 4 of 26 without, different sessions.
+   The same learner for every held choice was read offline (R603) and does not rank pound landings: do not build it
+   before it passes that gate (`every/top_value.py`, `gate_read.py`; 0.65 on processes the fit never saw).
+   Give `q` a use or take it out: its last layer is zero in `net_refit.pt`, so `pick_move`, `q_ready` and `--q-go`
+   read nothing (the owner's call: it is trained in a learning run).
+2. **The pound, chunk by chunk** (R603). A new Z press within 1.5 s of standing on the post top lands a pound 84 percent
+   of the time when the body is in the air over the top (125 presses), 11 percent on the ground (208) and never off the
+   top (260); the trunk state tells in the air from standing there at 0.90-0.94 (linear read, held-out processes). So
+   the act is decidable at the chunk of the press from what the network sees, and a practice try fixes Z's timing 0.3
+   to 1.2 s earlier. Offline first, on the same recordings: a value of one chunk's pad (not of 3 s of pads), fitted to
+   the agent's own outcome at the longer horizon, read on the Z presses of a held-out process; the bar is 0.65 on
+   'a landing follows' (the 3-s value reads 0.60 there at 0.9997 and 0.48 at 0.997, three processes' memory). The
+   horizon has to be the choice's own: the walk needs 0.997 and loses its direction at 0.9997, the pound the reverse,
+   so the value of a choice is to be fitted at more than one horizon and each gated on its own act. Record
+   pads with every run until then (`--dump -1`), and record which try practice chose and where it began (the dump's
+   `peak` column is zeros and could carry it): the reads of R603 had to take every chunk start as a try.
+3. **Is the value what brings released bodies to the star?** 11 of 20 with it against 4 of 26 without, different sessions.
    Same session, `--wander 0`, value on against off, two hours for about 12 releases an arm: needs the owner's yes.
-3. **The lost-restart** should read the agent's own value: it ended 8 of the 11 bodies that had reached the star's
+4. **The lost-restart** should read the agent's own value: it ended 8 of the 11 bodies that had reached the star's
    neighbourhood while the value there is 11-14. Offline first: how many of today's lost-restarts fell where the value was
    above 1, and how many ordinary lost bodies would be spared by the same read.
-4. **What the eyes hold and the network does not get** (R599): which extra components of the full patch, chosen by what
+5. **What the eyes hold and the network does not get** (R599): which extra components of the full patch, chosen by what
    predicts the agent's own pay instead of by variance, recover the small things; they change the trunk's input, so this is
    a learning-run change, to be sized offline first.
-5. **The policy**: revisit fitting it to search only with targets averaged over many searches of the same moment (R595).
-6. From 11-13, unchanged: credit where the forecast jumps (R585); a slope for a new goal; `--kappa 0.25` as the default after
+6. **The policy**: revisit fitting it to search only with targets averaged over many searches of the same moment (R595).
+7. From 11-13, unchanged: credit where the forecast jumps (R585); a slope for a new goal; `--kappa 0.25` as the default after
    a real-time read.
 
 ## The recipe as built (11-11, unchanged; details in R561-R581)
@@ -207,6 +260,11 @@ play.
   memory's likeness value marked 81 percent).
 - 'Some patch on the screen before a reward' labels the scene, not the object (11-14: a detector learned from the agent's own
   pickups learned where coins are, on the tokens and on the eyes' full patches).
+- Before learning which move to pick: measure what a perfect pick would buy, whether the true label can be read from
+  what the chooser is given, and what the part to be replaced holds (11-14: half the post-top tries already held the
+  right move, the true label read 0.64 from state and 3 s of pads, and the head `q` was all zeros).
+- A value's change says nothing about an act whose reward lies beyond the value's horizon (11-14: at 33 s the value
+  reads 0.1 on the post top and its change misses a pound; at 5.5 minutes it rises with each pound).
 - The state can hold a thing no learner uses: probe it with the densest true label first (11-14: which way the star is,
   0.919 on a held-out process; that the Chomp is free, 1.000), then count how often the agent's own signal speaks about it
   (0.22 percent of held runs).
