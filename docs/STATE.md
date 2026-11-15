@@ -1,8 +1,11 @@
 # State (2026-11-14, 18:45): 1 star of 120. A released body now takes the star within a minute or two, and the direction of that walk is a choice the network learns from its own held runs. Read this, then AGENTS.md
 
-**Disk: 100 GB free, at the line: nothing more is launched until the owner frees space** (today's card
-`runs/lab/G1-policy/20261114` holds about 100 GB: `rec` 48 with the frame tokens, `wander` 20, `val` 15 (the failed
-bootstrapped value, R593), `val2` 15; `runs/lab/F1-hands` 89; `runs/lab/E1-memory` 81).
+**Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
+`runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
+touch agent's films and choice images (146 GB). Kept: every checkpoint, replay, reserve, vault, memory file, telemetry, log
+and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; the full-frame recordings (O22-eyes, O59-trace,
+O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
+can no longer be made. **The owner said on 11-14 evening: do not start a new run for now.**
 
 **The last test of 11-14 (R600-R602).**
 
@@ -109,8 +112,8 @@ star after 767 s and lost bodies are no longer recycled (R591).
 - **Memory and disk first.** `free -g`, `systemctl --user show runs.slice -p MemoryCurrent` and `df -h /` before every
   launch; the run's own `--mem-floor` guard reads the whole box, not the pool. A frozen arm of 32 bodies takes 6 GB of
   memory and writes 4-7 GB; with the memory and learning at play (`--way 1 --wm-steps --val-steps`) a process peaked at
-  9-15 GB of memory on 11-14 afternoon (set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). 170 GB free on 11-14 at
-  13:40.
+  9-15 GB of memory on 11-14 afternoon (set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). 1.9 TB free on 11-14 at
+  19:15, after the cleanup.
 - **Start fleets one after the other** (wait for "Loading weights"). The PID to wait on is the run's own:
   `systemctl --user show -p MainPID --value <unit>`. Stop a run with `touch <run>/STOP`. Killing `capped` or
   `systemctl --user stop <unit>` is the hard stop: every process gets the signal at once, the games die under the
@@ -146,12 +149,12 @@ star after 767 s and lost bodies are no longer recycled (R591).
 ## Next, in order
 
 1. **Repeat R602 at a size that can decide it** (`--wander 2` against `--wander 1`, the memory carried from every wander
-   run so far): two or three hours, about 20 releases an arm; needs the owner's yes and disk. Record pads (`--dump -1`) so the
+   run so far): two or three hours, about 20 releases an arm; needs the owner's yes (he said no new run for now; the disk is free). Record pads (`--dump -1`) so the
    tries after a release can be read directly. Odds that the learned choice keeps a lead in stars per body-hour: 55 percent.
    Then the same learner for every held choice, not only the wander try's stick: the practice routine's button moves are
    picked by a head (`q`) that never learns at play; the value of held sticks is the first held-choice value that does.
 2. **Is the value what brings released bodies to the star?** 11 of 20 with it against 4 of 26 without, different sessions.
-   Same session, `--wander 0`, value on against off, two hours for about 12 releases an arm: needs the owner's yes and disk.
+   Same session, `--wander 0`, value on against off, two hours for about 12 releases an arm: needs the owner's yes.
 3. **The lost-restart** should read the agent's own value: it ended 8 of the 11 bodies that had reached the star's
    neighbourhood while the value there is 11-14. Offline first: how many of today's lost-restarts fell where the value was
    above 1, and how many ordinary lost bodies would be spared by the same read.
