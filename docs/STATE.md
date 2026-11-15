@@ -1,4 +1,4 @@
-# State (2026-11-15, 14:30): 1 star of 120, no second star. The network alone now gets better from its own play: with the policy's own learner in the loop it reaches the post area 1.67 times as often as its frozen twin in its second hour (65.6 percent of lives arrive against 46.8), lands 3.3 times the pounds and took the star twice alone, the twin never (R614, two hours, p 1.6e-30 on the primary). These are rates while learning; the frozen read of its end weights (`learner/net_learn_2h.pt`) is not made. The system with search and practice is still ahead on the post (pound landings 2.0-2.4 per body-hour against 0.41). Read this, then AGENTS.md
+# State (2026-11-15, 14:30): 1 star of 120, no second star. The network alone now gets better from its own play: with the policy's own learner in the loop it reaches the post area 1.67 times as often as its frozen twin in its second hour (65.6 percent of lives arrive against 46.8), lands 3.3 times the pounds and took the star twice alone, the twin never (R614, two hours, p 1.6e-30 on the primary). These are rates while learning; the frozen read of its end weights (`learner/net_learn_2h.pt`) is not made. The system with search and practice is still ahead on the post (pound landings 2.0-2.4 per body-hour against 0.41). **Nothing points at a second star**: in those two hours no body stood above 1,600 on the mountain, the teacher's summit ratings of 11-11 are flat, and a free pretrained image-and-text signal failed its gate (R615). Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -263,6 +263,8 @@ star after 767 s and lost bodies are no longer recycled (R591).
 - **First now: no outcome signal past what the teacher graded** (number 3 of the list of 11-15). The learner moves the
   policy wherever 3 s of its own senses speak (R612-R614): that is the commute and, from the second step on, the post.
   After a release and for every other star the progress sense says nothing or points back, and stars are too rare to credit.
+  Checked on 11-15 (R615): no body went toward the summit in R614, the teacher's summit ratings of 11-11 are flat (26-32 at
+  every distance), and a pretrained image-and-text model's similarity to the star's sentence rises toward the Chomp, not the summit.
 - **The pound on the post top is decided by when Z is pressed, and nothing learned times it** (R603-R606). A Z pressed
   in the air over the top lands 85 percent, on the ground 22. The state tells which it is (0.94) and the recorded play
   shows the contrast (61 against 12 percent), but practice fixes Z's timing up to 3 s ahead; two values of held choices
@@ -345,19 +347,19 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **Let the learner go on, and read its weights frozen** (needs the owner's yes; not started). Eight hours: four
-   processes that go on learning from where R614 ended (the same pool), one frozen at `learner/net_learn_2h.pt` (the
-   point of the curve the charter asks for) and one frozen twin at `net_step_e0.5.pt`. It decides whether the network
-   alone, with nothing but its own play, reaches what search and the practice routine do on the post (2 pound landings
-   and 0.04 stars a body-hour); if it does, they can be deleted for this star and the same learner pointed at a second
-   star's sense. My odds: the frozen copy of the two-hour weights above the twin on arrivals 0.85; more than 75 percent
-   of lives arriving in the last two hours 0.5; pound landings above 1 a body-hour by then 0.4; stars alone at 0.02 a
-   body-hour or more over the last four hours 0.3; the learner falls under its twin 0.15. Cost: eight hours of the three
-   cards, about 320 GB of 1.6 TB, no teacher tokens; the stop rule of R614.
-2. **Then a second star's signal.** The learner climbs what the network's own senses rate, alone, in hours. For a second
-   star it needs a sense that speaks there: the progress sense taught under that star's sentence on a hard token cap
-   (C5-summit moved it a tenth of the way in 75 minutes with the hold on), or an outcome of the agent's own. Offline
-   first on recorded decisions (`learner/adv.py`: the outcome is one line of `load`).
+1. **A second star: something must take bodies past the Chomp and rate what they find there** (the owner, 11-15: "didnt
+   you know the goal was to beat sm64?"; the eight-hour run I had proposed here was drift on the star it has, under 1
+   percent for a second star, and is withdrawn). What is known: the learner climbs any sense with a slope, alone, in
+   hours; no sense the agent has, taught or free, rises past the Chomp (R615); held pads put 3 percent of course lives
+   above 1,600 on 11-10 (R530). The route with a precedent is the first star's: frames from new ground, the teacher
+   rating only those on a hard token cap, the progress sense under the second star's sentence, and now the learner to
+   make each gain stay in the policy. It needs two free steps first: (a) a one-hour read of whether held pads take
+   today's policy onto the mountain path at all (`--stick` nearer 0.97; a draw, to be replaced by the learner), recorded
+   with full frames (`--archive-size 0`); (b) the learner inside the learning process (delete `confirm` and `--pi`, hold
+   the deep head against the deep head alone, let `Credit` own the fast layer there), since the sense is taught in a
+   learning run. Then the paid run, asked for with its price. My odds, said to the owner: a second star in the next
+   session under 5 percent; bodies on ground no body of this lineage has stood on within the first paid run 0.35.
+   Housekeeping only, when the cards are idle: the frozen read of `learner/net_learn_2h.pt` (one hour).
 3. **Set aside by D075** (do not pick up without the owner): the repeat of R602 at size; the pound's timing (the world
    model's fit with every imagined chunk in the loss, the read through `plan` at the press); whether the value brings
    released bodies to the star; the lost-restart reading the agent's own value.
@@ -437,3 +439,7 @@ draws is credited with what followed in 3 s in its own terms, and the pooled cre
   new one is found, and that one moved the post, which twice the first step had made worse.
 - A learner's rates while it learns are not its weights' rates. Write the end weights as a checkpoint and read them
   frozen before calling a learning curve (11-15: R614's two hours are the learners' own play).
+- After a success, the next ask is the step toward a star the agent does not have (11-15: I offered eight more hours
+  on the star it takes; the owner: "will the 8 hr run achieve second star?").
+- Read a would-be signal where the goal's direction parts from the way the agent already walks (11-15: similarity to
+  the summit's sentence rose with closeness to the summit at 0.07 and fell wherever a body left the Chomp for it).
