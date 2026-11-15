@@ -1,12 +1,12 @@
-# State (2026-11-15, 00:40): 1 star of 120, and the network alone has never taken it. The owner's direction (D075): the network's own learner only, judged by what the network alone does. Its step 0 is answered (R608, R609): a plain copy of the system's pads into the policy raises the network alone on the commute (course entries 15.2 against 12.7 per body-hour) and not on the post (14 pound landings against 8 in 122 body-hours each, p 0.15; no life with three, no star). Read this, then AGENTS.md
+# State (2026-11-15, 06:00): 1 star of 120, and today the network alone took it for the first time (one star in each arm of R610's test; none before in 532 body-hours of the start network alone). The owner's direction (D075): the network's own learner only, judged by what the network alone does. A plain copy of the system's pads into the policy raises the network alone once (R609) and does not rise again in a second round (R610: course entries 14.58 against 14.02 per body-hour, p 0.059; fewer lives on the post top; more standing). Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
 touch agent's films and choice images (146 GB). Kept: every checkpoint, replay, reserve, vault, memory file, telemetry, log
 and result; `runs/core`; all of F1-hands and G1-policy except `val` and `val2`; the full-frame recordings (O22-eyes, O59-trace,
 O60-trace); the archives of the nine runs that hold the 22 kept star lives. Films and contact sheets of the other old runs
-can no longer be made. **The owner said on 11-14 evening: do not start a new run for now**; his one yes since was for
-the hour of R609 (36 GB written; 1.8 TB free now). Ask before the next run.
+can no longer be made. **The owner said on 11-14 evening: do not start a new run for now**; his two yeses since were for
+the hour of R609 and the three hours of R610 (112 GB written in `runs/lab/G1-policy/20261115`; 1.8 TB free). Ask before the next run.
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -38,6 +38,34 @@ practice routine, no draws.
   cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
   search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
   counters reaches the bodies it was given and not others (R562).
+
+**Round two of the copy (R610, 11-15 night; `runs/lab/G1-policy/20261115/alone`: `round2_prediction.json`, `sys/`, `run2/`).**
+The question: does the network alone rise again when the copy is made from the play of the system built on the first copy?
+
+- **No rise by the rule written first: lives entering the course 14.58 per body-hour for the second copy alone against
+  14.02 for the first copy alone** (1.04 times, 0.97-1.11; over the 64 bodies of each arm p 0.059, the rule was under
+  0.05; my odds for a rise were 0.30). Lives standing on the top 39 against 57 (lower, p 0.04), pound landings 21
+  against 25, still stick 0.46 of ticks against 0.41 (the start network 0.27). One hour, two processes an arm,
+  `--plan off`, same session.
+- **The first stars the network alone has ever taken, one in each arm** (no search, no practice try, no draw in either
+  process): the first copy's 340 s after its third pound, the second copy's 718 s after. Looked at
+  (`sheet_first2_b5_star_alone_last_30s.png`): hopping and pounding beside the star until it touches it, not a walk to
+  it. As counts, 2 stars in 365 body-hours of the copies alone against 0 in 532 of the start network alone is p 0.17:
+  a first, not a rate.
+- **The first copy alone at twice the size** (R609 and R610, 243.5 body-hours): pound landings 0.160 per body-hour
+  against the start network's 0.066 (39 against 8; p 0.011, half of it same-session), lives standing on the top 0.41,
+  course entries 14.6. Its two sessions differ as much as the arms do (landings 14 and 25).
+- **The system with the first copy as its policy** (`sys/A_*`, `sys/C_*`, 277.9 body-hours, against the 268.3 of the
+  11-14 recordings; another day and across the fix of R601, so not controlled): course entries 36.0 per body-hour
+  against 33.4, lives standing on the top 2.51 against 2.17, pound landings 2.36 against 2.00, releases 38 against 36;
+  still stick on the route 0.354 of decisions against 0.328 (the stop rule did not fire). **Stars 3 of 38 releases
+  against 11 of 36** (p 0.017): it reaches the post more and takes the star after a release less often. Do not make
+  `net_fit_free.pt` the system's policy without settling this.
+- **The second copy moved a tenth as far as the first** (KL 0.038 from the first copy against 0.25; the route's
+  likelihood +0.038 nats against +0.37) and what it added is mostly standing. A plain copy in rounds is not a learner
+  that compounds. No third round was run.
+- `sys/B_*` is two runs mixed (the parent session launched the same processes into the same folders; `sys/B_COLLISION.txt`)
+  and is read by nothing. Checkpoints: `net_fit_free.pt` (first copy), `net_fit_r2.pt` (second copy).
 
 **Step 0 of the learner (R608 offline, R609 at play, 11-14 night; scripts and outputs in `runs/lab/G1-policy/20261115/alone`).**
 The question: fitted to the pads the system (search and practice) really pressed, does the policy hold what the system
@@ -292,16 +320,19 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-1. **The learner's rule at play, in rounds, judged alone** (the owner's call; not started). R609 says one copy of the
-   system's pads moves the network alone where the system's play is dense, and D075 asks whether the network alone
-   rises with play. The question for one session: with the plain copy made each round from the play of the system
-   built on the last copy (the system samples its candidate futures from the policy), do the network-alone rates rise
-   from round to round? Offline first, as R595's rule: the copy's still-stick share by region must not climb from round
-   to round (it went 0.27 to 0.40 of ticks alone in one copy; the system's standing is in what is copied). Delete what
-   it replaces (the hold to the start network; the head `q`, all zeros). Draw rows alike, no draw by surprise (R608).
-   My odds: course entries alone rise again in a second round 0.45; a life with three landings alone within three
-   rounds 0.1; a star alone 0.03. What it will not bring by itself: the post. The copy cannot press what the system
-   does not press, and the system's lead on the top is not in its pads.
+1. **The copy weighted by the agent's own outcome** (the owner's call; not started; my odds below are low). R610 says
+   what the plain copy lacks: it takes everything the system does at the rate the system does it, standing included,
+   and in a second round adds little else. The learner proper is the same fit with each decision weighted by what
+   followed in the agent's own terms (stars, coins, deaths), so that what pays is copied more than what the system
+   merely does. The one question for a session: fitted that way, does the network alone do more after a release than
+   the plain copy alone, and does the system built on it take the star after a release as often as the 11-14 system?
+   Offline first on the 546 body-hours now recorded with state and pads (`20261114/wander`, `rec`; `20261115/alone/sys/A_*`,
+   `C_*`): the read is the full stick after a release on left-out processes, which the plain copy lowered (0.177 to
+   0.084). My odds: the offline read passes 0.4; alone it beats the plain copy on pound landings or lives with three
+   in one hour 0.25; a rise in stars alone cannot be read in an hour (2 in 365 body-hours). Why low: every earlier
+   outcome weight on the policy moved likelihoods and not the act (R562, R572, R573, R581), and the walk after a
+   release that star lives hold is a wander try's draw. What binds if it fails: the post and the walk are found by
+   scoring futures, and nothing yet turns a found future into a policy that does it alone.
 2. **Set aside by D075** (do not pick up without the owner): the repeat of R602 at size; the pound's timing (the world
    model's fit with every imagined chunk in the loss, the read through `plan` at the press); whether the value brings
    released bodies to the star; the lost-restart reading the agent's own value.
