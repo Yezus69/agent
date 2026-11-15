@@ -1,3 +1,4 @@
+import collections
 import io
 import os
 import json
@@ -1729,3 +1730,75 @@ class Way:
             arr["dead"] = z["dead"] if "dead" in z.files else np.zeros(len(arr["h"]), bool)
             self.past += [{k: v[a:b] for k, v in arr.items()} | {"end": int(e)} for a, b, e in zip(off[:-1], off[1:], z["end"])]
             self.played += int(z["played"])
+
+
+class Credit:
+    def __init__(self, d, n, dev, path="", horizon=30, late=20, rho=0.3, pw=1.0):
+        self.n, self.dev, self.H, self.L, self.rho, self.pw, self.d = n, dev, horizon, late, rho, pw, d
+        self.mu, self.sd = torch.zeros(d, device=dev), torch.ones(d, device=dev)
+        self.s, self.base = self.zero(), None
+        if path:
+            z = torch.load(path, map_location=dev, weights_only=False)
+            self.mu, self.sd = z["mu"].to(dev).float(), z["sd"].to(dev).float()
+            self.base = {k: z[k].double() if torch.is_tensor(z[k]) else z[k] for k in self.s} if "S" in z else None
+        self.buf, self.pays, self.last = collections.deque(), {}, None
+
+    def zero(self):
+        f = dict(device=self.dev, dtype=torch.float64)
+        return {"S": torch.zeros(self.d + 1, self.d + 1, **f), "xy": torch.zeros(self.d + 1, **f), "G": torch.zeros(NA, self.d + 1, **f), "T": torch.zeros(NA, self.d + 1, self.d + 1, **f), "n": 0}
+
+    def pay(self, t, i, v, death=False, star=False):
+        if self.buf and t < self.buf[0][0]:
+            return
+        p = self.pays.setdefault(int(t), [np.zeros(self.n, np.float32), np.zeros(self.n, bool)])
+        p[0][i] += v
+        p[1][i] |= bool(death or star)
+
+    @torch.no_grad()
+    def see(self, t, h, pad, p, made, lid, phis):
+        m = torch.as_tensor(np.asarray(made, bool), device=self.dev)
+        x = torch.cat([(h.float() - self.mu) / self.sd, torch.ones(len(h), 1, device=self.dev)], -1)[m]
+        c = (pad32(torch.as_tensor(np.asarray(pad), device=self.dev).long()) - p.float())[m]
+        self.buf.append((int(t), x, c, np.flatnonzero(made), np.asarray(lid).copy(), np.asarray(phis, np.float32).copy()))
+        while len(self.buf) > self.H + self.L:
+            self.step()
+
+    def step(self):
+        t0, x, c, ids, lid0, p0 = self.buf.popleft()
+        lid1, p1 = self.buf[self.H - 1][4], self.buf[self.H - 1][5]
+        got = [self.pays[k] for k in range(t0, t0 + self.H) if k in self.pays]
+        self.pays.pop(t0, None)
+        if not len(ids):
+            return
+        pay = sum((g[0] for g in got), np.zeros(self.n, np.float32))
+        over = sum((g[1] for g in got), np.zeros(self.n, bool)) > 0
+        ok = ((lid1 == lid0) | over)[ids]
+        y = torch.as_tensor((pay + np.where(over, 0.0, self.pw * (p1 - p0)))[ids][ok], device=self.dev, dtype=torch.float64)
+        x, c = x[torch.as_tensor(ok, device=self.dev)].double(), c[torch.as_tensor(ok, device=self.dev)].double()
+        s = self.s
+        s["S"] += x.T @ x
+        s["xy"] += x.T @ y
+        s["G"] += (c * y[:, None]).T @ x
+        s["T"] += torch.einsum("bi,bj,bk->ijk", c, x, x)
+        s["n"] += len(y)
+        if len(x):
+            self.last = x.float()
+
+    @torch.no_grad()
+    def solve(self, lr, others=()):
+        parts = [self.s] + ([self.base] if self.base is not None else []) + list(others)
+        S, xy, G, T = (sum(q[k].to(self.dev).double() for q in parts) for k in ("S", "xy", "G", "T"))
+        n = sum(int(q["n"]) for q in parts)
+        if n < 1000:
+            return None
+        eye = torch.eye(self.d + 1, device=self.dev, dtype=torch.float64)
+        w = torch.linalg.solve(S + 1e-3 * n * eye, xy)
+        F_ = lr * n * torch.linalg.solve(S / n + self.rho * eye, ((G - torch.einsum("ijk,k->ij", T, w)) / n).T).T
+        rms = float((self.last.double() @ F_.T).pow(2).mean().sqrt()) if self.last is not None else 0.0
+        W = F_[:, :self.d] / self.sd[None].double()
+        return W.float(), (F_[:, self.d] - (W * self.mu[None].double()).sum(-1)).float(), {"decisions": int(self.s["n"]), "pooled": n, "layer_rms": round(rms, 4)}
+
+    def save(self, path):
+        tmp = str(path) + ".tmp"
+        torch.save({k: (v.float().cpu() if k == "T" else v.cpu()) if torch.is_tensor(v) else v for k, v in self.s.items()} | {"mu": self.mu.cpu(), "sd": self.sd.cpu()}, tmp)
+        os.replace(tmp, path)

@@ -1463,7 +1463,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1498,6 +1498,17 @@ def play(a):
             dump.pay(row, i, v, 2 if death else 1 if counter else 0)
             return paid_d(row, i, v, death=death, counter=counter)
         ring.reward = dumped
+    credit, cstat = Credit(net.d, n, dev, a.credit_from, pw=a.pw) if a.credit > 0 else None, {}
+    if credit is not None:
+        if not a.frozen:
+            raise SystemExit("--credit writes the policy's fast layer during play; the learning process publishes its own: use it with --frozen 1")
+        paid_c, fast0, t_credit, pool = ring.reward, (net.fast_w.detach().clone(), net.fast_b.detach().clone()), time.time(), Path(a.credit_pool) if a.credit_pool else None
+
+        def credited(row, i, v, death=False, counter=False):
+            if death or counter:
+                credit.pay(row - off, i, v, death, counter and v >= 0.5 * a.star_pay)
+            return paid_c(row, i, v, death=death, counter=counter)
+        ring.reward = credited
     reserve = Ring(a.reserve, 1) if learn and a.reserve else None
     vault = Ring(a.vault, 1) if learn and a.vault else None
     src = Path(a.resume_from) if a.resume_from else None
@@ -2004,6 +2015,20 @@ def play(a):
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[r_ % ring.c, i]]
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
+            if credit is not None:
+                credit.see(t, h + gs, hp, probs(lg), fresh & lit_now, lives.lid, phis)
+                if time.time() - t_credit >= a.credit_every:
+                    t_credit, others = time.time(), []
+                    if pool is not None:
+                        pool.mkdir(parents=True, exist_ok=True)
+                        credit.save(pool / f"{run.name}.pt")
+                        others = [torch.load(f, map_location=dev, weights_only=False) for f in sorted(pool.glob("*.pt")) if f.stem != run.name]
+                    got = credit.solve(a.credit, others)
+                    if got is not None:
+                        with torch.no_grad():
+                            net.fast_w.copy_(fast0[0] + got[0])
+                            net.fast_b.copy_(fast0[1] + got[1])
+                        cstat = got[2]
             if way is not None and way_h is not None:
                 way_p[:, t % CHUNK] = hp
                 if t % CHUNK == CHUNK - 1:
@@ -2070,6 +2095,8 @@ def play(a):
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 if way is not None:
                     rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fits": fits}
+                if credit is not None:
+                    rowl["credit"] = cstat | {"decisions": int(credit.s["n"])}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2110,7 +2137,7 @@ def play(a):
         if way is not None and way.job is not None:
             way.job.join(600)
         for fn in (telem.flush, (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None),
-                   ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None)):
+                   ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None), ((lambda: credit.save(run / "credit.pt")) if credit is not None else None)):
             if fn is not None:
                 try:
                     fn()
@@ -2200,6 +2227,10 @@ def play_args(argv):
     ap.add_argument("--way-every", type=float, default=120.0, help="seconds between two rounds of learning from the memory, so the next try sees the last ones")
     ap.add_argument("--wm-steps", type=int, default=0, help="steps of the world model's own learning at each round of learning from the memory: both dynamics are fitted again to the trunk's remembered states 3 s on and the pads played between, and replace the ones search imagines with (0: off; the world model then never learns during a frozen read)")
     ap.add_argument("--val-steps", type=int, default=0, help="steps of the value's own learning at each round of learning from the memory: the value head search reads at the end of every imagined future is fitted to the discounted pay that really followed each remembered moment in its own life, as a distribution over its two-hot bins tilted to the upper expectile over alike moments (what the better of them got: bounded by the best return really seen, with no bootstrap to drift), on real states and on the states the world model imagines from them (0: off)")
+    ap.add_argument("--credit", type=float, default=0.0, help="the policy's own learner, for lives played by the policy alone: every pad the policy draws is credited with what followed in the next 3 s in the agent's own terms (coins, a star, a sensed death, and --pw times the change of its own progress sense), less what its state foretold; the credit of all decisions, raising and lowering, is solved in closed form and written into the policy's fast layer every --credit-every seconds. The value is the rate per decision: 1.4e-4 wrote a layer of RMS 0.5 from the 4.3 million decisions of 485 body-hours (R611). 0: off")
+    ap.add_argument("--credit-from", default="", help="a statistics file of earlier play to start from (it also fixes the scaling of the state, which pooled processes must share)")
+    ap.add_argument("--credit-pool", default="", help="a folder shared by processes that learn as one: each writes its own statistics there and solves on the sum of all")
+    ap.add_argument("--credit-every", type=float, default=120.0)
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
