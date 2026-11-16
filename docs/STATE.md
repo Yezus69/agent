@@ -1,4 +1,4 @@
-# State (2026-11-15, 19:15): 1 star of 120, no second star. Every run before tonight booted all bodies into a blank game save, so Bob-omb Battlefield was the only course any body could enter; the lineage's game save now persists (`--lineage`, R619): every body boots holding the star, and the network alone walks into Whomp's Fortress 2.3 times a body-hour (9 percent of play) and, twice in 153 body-hours, into the slide's room. No new star: in the fortress 46 percent of visits end in a fall and 44 percent are cut by the lost-restart (highest ground 1,316 of King Whomp's 3,584), and no body entered the slide's window. **What binds: the agent's only progress sense, taught for the BoB star, pays entering any course, is flat inside one, and reads the slide's room (2.01) below the lobby (2.32); nothing it has points toward a star it does not hold.** Read this, then AGENTS.md
+# State (2026-11-15, 20:15): 1 star of 120, no second star, and the first entry into a level new to the lineage. Every run before tonight booted all bodies into a blank game save, so Bob-omb Battlefield was the only course any body could enter; the lineage's game save now persists (`--lineage`, R619): every body boots holding the star, and the network alone walks into Whomp's Fortress 2-4 times a body-hour and, in 422.8 body-hours, into the slide's room 20 times and once into its window: one body rode Princess's Secret Slide two thirds of the way down and fell off (R620). No new star. **What binds: the agent's only progress sense, taught for the BoB star, pays entering any course, is flat inside one, and reads the slide's room (2.01) below the lobby (2.32): nothing pulls bodies toward a star they do not hold, so the slide's window is jumped once in 20 visits to a room visited 0.047 times a body-hour.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -82,6 +82,15 @@ practice routine, no draws.
   1-star door, it has no enemies, a fall from it drops Mario into the main hall with no life lost, and its first star is in a
   yellow box on a block in the end room that breaks when Mario jumps into it. King Whomp is at (0, 3584, 0), +3,328 above the
   fortress start and 5,740 away.
+- **The first entry into a level new to the lineage, and the lost-restart is not what blocks it** (R620, 55 minutes, all on the
+  lineage save, rule on 130.9 body-hours against off 139.1, `lost/prediction.json` written first). Body 21 of on2 (the rule on)
+  walked through the balcony's 1-star door, across the room, jumped into the window and rode the slide from y 6,144 to about -880
+  in 33 s, two thirds of the drop to the end room, then fell off its side (the void returns Mario to the main hall, no life
+  lost); its progress sense read 5.72 there. With the rule off (`--lost-s 1e9`) bodies stay 5.6 times as long in the slide's
+  room and none jumps into the window; the fortress becomes a quarter of play (83 percent of its visits end in a fall, highest
+  ground 1,399) and BoB entries fall 37 percent. Over all lineage play, 422.8 body-hours: 20 visits to the slide's room (0.047
+  per body-hour, in 7 lives), 1 window entry, no new star. Sheets: `test/sheet_L0_body24_slide_room.png` (a visit to the room,
+  cut by the lost-restart), `smoke_wf_body1.png` (an entry into the fortress, its star select and its dialog).
 - **The frozen read of net_learn_2h.pt** (the blank arm; owed since R614): lives within 300 units of the post 23.1 per body-hour
   (the learners' second hour 23.6), on the top 1.34 (1.0), pound landings 0.43 (0.41), no star in 109.1 body-hours: the learner's
   gain holds frozen. B0 died at minute 23 when a game failed to restart and its shard timed out (19.1 body-hours).
@@ -444,18 +453,23 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 0. **The next star is the slide's (asked of the owner 11-15 evening; nothing started).** With the save, the nearest star the agent
    does not have is the first of the Princess's Secret Slide: no enemies, a fall costs no life, the slide carries Mario, the box
-   breaks on a jump. Every body already climbs to the balcony beside its door; two reached its room in 153 body-hours; none
-   entered the window. What binds is that nothing pays going there. My recommendation: a sense toward a star the agent does not
-   hold, taught where the bodies already roam. The teacher rates about 2,000 frames of lineage-save play, drawn evenly over
-   clusters of the agent's own state (not by telemetry; the full frames of `test/L2`), under one sentence: the next star Mario
-   does not hold; frames where it cannot see Mario are dropped. A ridge read of the trunk state is fitted in closed form and gated
-   offline (held-out bodies; the share of ordinary moments it marks high; whether it ranks the slide's door above the lobby,
-   telemetry scoring only). `Credit` is paid its change in place of the BoB-taught sense's: the network alone learning on the
-   lineage save for two hours against its frozen twin, the lost-restart off in both arms (it reads the old sense and cut 44
-   percent of fortress visits). Price: about 1 M teacher tokens (cap 1.5 M), two hours of build and gates, a two-hour run (needs
-   the owner's yes). My odds: the slide's star in that run 0.08; a first entry into the slide, a level new to the lineage, 0.3;
-   with a second round of rating and stepping, 0.15 for the star. The fortress's stars stay out of reach this way: its climb is
-   +3,328 with a fall on every side, and its only rated ground would be the start platform (C5/C10's flat ratings again).
+   in the end room breaks on a jump. The agent alone already gets there: 20 visits to its room and 1 entry in 422.8 body-hours,
+   and that entry rode two thirds of the slide. What binds is that nothing pulls bodies toward it (the progress sense reads the
+   room 2.01 against the lobby 2.32), while once inside the same sense pays the slide (5.72) and would punish falling off it.
+   My recommendation: a sense toward a star the agent does not hold, taught where the bodies already roam. The teacher rates
+   about 2,000 frames of lineage-save play, drawn evenly over clusters of the agent's own state (not by telemetry; the full
+   frames of `test/L2`, plus the slide room's and the slide's own frames, 96 px, from `test/L0` and `lost/on2`), under one
+   sentence: the next star Mario does not hold; frames where it cannot see Mario are dropped. A ridge read of the trunk state is
+   fitted in closed form and gated offline (held-out bodies; the share of ordinary moments it marks high; whether it ranks the
+   slide's door and room above the lobby, telemetry scoring only). `Credit` is paid its change in place of the BoB-taught
+   sense's: the network alone learning on the lineage save for two hours against its frozen twin. Price: about 1 M teacher
+   tokens (cap 1.5 M), two hours of build and gates before any token is spent on play, a two-hour run (needs the owner's yes).
+   My odds, worked from the rates above (about 0.15 of entries ending in the star: the end room reached about 0.3, the box and
+   the star about 0.5; one entry seen, so this is the weakest number): the learning arm takes the slide's star in that run 0.12
+   (room visits rising three times or more 0.3); either arm, the twin's own play included, 0.2; three or more slide entries in
+   the learning arm 0.4. For comparison, frozen play alone at today's rates on all three cards for two hours (about 560
+   body-hours) expects 1.3 entries and has about 0.17 for the star: by the agent's own play, with nothing learned from it. The
+   fortress's stars stay out of reach this way: its climb is +3,328 with a fall on every side.
 
 1. **Where the drive stands (11-15 evening; with the save, its nearest unworn ground is no longer only beside the start).** Not asked for and not started; the owner decides. The one
    thing R618 left unmeasured is whether pooled play moves the drive outward: `Credit` with U's change in its outcome
