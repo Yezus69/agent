@@ -1,4 +1,4 @@
-# State (2026-11-15, 23:50): 1 star of 120, no second star. The lineage's game save persists (`--lineage`, R619), so every body boots holding the star; the network alone enters the slide's room 0.05 times a body-hour and rode the slide once (R620). Tonight the teacher was used as goal-setter and frontier labeller (R621, 1.13 M tokens, all before play): asked for the star with the fewest and easiest remaining steps it named the slide; rounds chosen by its own taught read walked the labels to the door, the room and the slide without telemetry; the read of the agent's state passed its path gates offline. At play the learner on it (R622, two hours, three arms) left the courses (BoB -58 percent), stood and looked around (C-up 0.29 against 0.20), and reached the slide's room no more than the learner on the old sense (3 lives against 6; twin 2); no star. **What binds: the read is a read of views (first-person frames read 0.8 SD high; camera buttons carry 42 percent of the learner's step), and with one slide life labelled it does not rise down the slide.** Read this, then AGENTS.md
+# State (2026-11-16, 07:30): a second star was taken once and NOT kept; the lineage save still holds 1 of 120. A body of the network alone, its stick tilted by a direction field learned from recorded play, went through the 1-star door, into the window, down the Princess's Secret Slide in 49 s and took its star (R625: A21 body 8; the game's count 1 -> 2). It then left the game's save menu without saving and the hourly game restart dropped the star. In the same 55-minute test the field took bodies to the east landing 6.8 times as often as the frozen twin, to the slide's room 3.1 times, and to the slide 8 times against 0. Last night's read had a fault, now fixed: it was fitted to the teacher's 'last milestone passed', a property of the life's history, with a linear head (R623). **What binds now: the star is not repeatable yet (1 in 181 body-hours; 7 of 8 slide rides fell off) and a star the body does not save is lost.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -11,6 +11,16 @@ played under that (R613; its cap was one test), and his 'Yes, run it' was for th
 (`runs/lab/G1-policy/20261115/next_session_brief.md`) allowed two tests of 55 minutes; one was played (R618) and the session
 stopped there as the brief orders. 282 GB written in `runs/lab/G1-policy/20261115` (48 GB of it `drive`); 1.6 TB free. Ask
 before the next run. Tonight's lineage-save test wrote 61 GB in `runs/lab/H1-save/20261115` (32 GB of it the full frames of `test/L2`); 1.5 TB free.
+
+**The second star, once (R623-R625, 11-16 morning; `runs/lab/H2-prog/20261116`; predictions written first, `test/prediction.json`; 0 teacher tokens today).** The owner's ask: a star the agent does not hold, what is missing found and built, no hand-coded routes.
+
+- **A fault in last night's read (R623).** The teacher gave each frame a 'last milestone passed' and a progress of 0-100. The milestone is history: it stays at 'entered the slide' after the fall back to the lobby (16 of its 37 top-level frames are lobby frames). The progress is place: lobby 10-18, landing 15-25, door 18-26, room 30-35, 42 to 71 down the slide, 15-18 after the fall. read v6 was a linear ridge on the milestone. Refitted on the progress with a small nonlinear head (`fit_prog.py` -> `read_p1.pt`), on R622's play, which no fit saw: of the states at or above the room's median read 48 percent are in the room and 18 on the slide (v6: 3 and 2, with 51 percent in the lobby and side rooms); first-person gap 0.06 SD (0.16); the world model foretells what the pads do to it in the castle at 0.30 (0.115). 94 percent of last night's 1.13 M tokens labelled ground the agent already knows (353 of 7,824 frames past the lobby).
+- **What is built.** (1) `couch/agent/one.py` `Read`: a read file may hold small heads; `scripts/one.py --read <file>` puts a taught read in the place of the progress sense everywhere the loop uses it (search's rise, the lost-restart, the frontier, the dump, Credit's outcome); `--goals 0` makes every plan a free one. (2) `fit_ahead.py`: a look-ahead value of the read from recorded play alone (each recorded state is given the read averaged over its next 10 s in the same life, 0 after a death) -> `ahead_all.pt` (1,015 body-hours). (3) `field_mlp.py` and `Field`, `--field <file> --field-beta <b>`: a direction field - which way of the stick raised that value over the next 3 s - learned from every recorded moment (4.28 M) as six heads, each on three of the eighteen recorded processes; the policy's stick logits are tilted along their mean, less where they disagree. Nothing in it names a level, a place or a star, and it decides no pad: it is a learned head on the trunk state, fitted to the agent's own play.
+- **Why a field and not Credit or search (R624).** On held-out processes Credit's 3-s step ranks the decisions that led to the room at 0.49-0.53 under every signal tried. Search on the read walks to BoB (its 64 futures are the policy's habits; smoke: 69 percent of play in BoB, stalls on the star-select screen). The field foretells what the stick did to the look-ahead value at 0.62 on processes it never saw (grounds 0.79, castle ground floor 0.41, BoB 0.57), against 0.035-0.05 for Credit's per-decision read: it regresses the 3-s outcome on the whole 3 s of stick, in two numbers per state, from every tick.
+- **At play (R625: 55 minutes, the network alone, three arms of 72 bodies on the lineage save, one process of each on each card; T twin 80.7 body-hours, A1 field at 2 91.0, A2 field at 4 90.4; lost bodies restarted by the look-ahead read in all three).** Visits per body-hour: east landing **0.73, 4.96, 2.69**; the slide's room **0.149, 0.462, 0.100**; slide entries **0, 6, 2**. Bodies of 72 reaching the landing 28, 71, 58; the room 4, 20, 6; the slide 0, 6, 2. The castle is 0.29, 0.89, 0.90 of play and deaths fall from 21.8 per body-hour to 1.0 and 0.4.
+- **The star.** A21 body 8 (field at 4), in one life: the room at tick 22,178, the window at 22,610, 200 s on the flat start, the slide in 49 s, 748 s in the end room, the star at tick 32,576 (telemetry 1 -> 2; its own HUD sense logged `held 2`). Sheets: `test/sheet_A21_body8_room_window.png`, `_slide_ride.png`, `_star.png`. **Not kept**: it left the save menu without saving (its save file was never written), held 2 stars for 342 s, and the scheduled game restart at tick 36,000 booted it from the old save. Two stars of R614 were saved by their bodies; this one was not.
+- **Where the field is wrong.** At the door: room visits per landing visit 0.20 (twin), 0.093 (field at 2), 0.037 (at 4). Offline the same: landing moments followed by the room have the stick against the field 196 times, with it 55. The look-ahead value falls from 2.38 to 2.22 over the 15 s before the door on real entries (views at the door read low) though its average per place rises all the way. Recorded play there was thin (3,463 landing moments, 765 room moments) before today; today's run holds 753 landing visits, 63 room visits and 8 slide rides.
+- **A fleet fault fixed.** A game that timed out on a restart killed its process (T2 today at minute 46, B0 on 11-15): `boot` retried only bridge errors. It now retries a timeout, and scheduled restarts are staggered by shard (`couch/adapter/fleet.py`).
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -375,6 +385,15 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
+- **First now (11-16): the second star is a first, not a rate, and a star is lost when the body does not save.** One star in 181
+  body-hours of the field arms; 7 of 8 slide rides fell off; the body that took it spent 200 s on the slide's flat start and 748 s
+  in the end room before the star. The field is wrong at the door (above), thin in the room and on the slide, and was fitted
+  before any of today's frontier play. The game writes a star to its save only when the player picks 'Save & Continue'; the
+  lineage's save is merged from those files, so an unsaved star is gone at the next boot (the hourly restart, or the run's end).
+- **The read does not know the slide's start or its end room** (14 labelled slide frames; R622's and today's ten slide visits are
+  unlabelled), and the teacher's labels are spent where the agent already goes (353 of 7,824 frames past the lobby).
+- **Credit's 3-s step and search are both too weak to act on a taught read** (R624): the step ranks what led to the room at
+  0.49-0.53; search's candidates are the policy's habits. The field is the first learner here whose held-out read is large (0.62).
 - **First now: no outcome signal past what the teacher graded** (number 3 of the list of 11-15). The learner moves the
   policy wherever 3 s of its own senses speak (R612-R614): that is the commute and, from the second step on, the post.
   After a release and for every other star the progress sense says nothing or points back, and stars are too rare to credit.
@@ -442,6 +461,14 @@ star after 767 s and lost bodies are no longer recycled (R591).
   minutes, 66 GB of the pool, 5 GB of disk a process). Read with `read_play.py ref=<runs> <control>=<runs> <arm>=<runs>`
   (new and rare ground and new actions per life and per body-hour), then `where.py` (water, dry, by level) and a sheet
   (`alone/sheet.py`): the count alone called water and wall corners new ground.
+- **The refitted read, the look-ahead value and the field** (R623-R625; `runs/lab/H2-prog/20261116`): `fit_prog.py <teach dir> <read.pt>` (the
+  teacher's progress, a small nonlinear head); `fit_ahead.py <read.pt> <ahead.pt> <run> ...` (the look-ahead value from recorded runs that
+  dumped with `--dump -1`); `ticks.py <read or ahead.pt> <out dir> <name>=<run> ...` (its value on every tick); `FOLDS=1 field_mlp.py
+  ahead=<ticks dir> <prefix>` (the field fitted on all but one process and read on it: the gate) and `FOLDS=0 SEEDS=6 FIELD_RUNS=<name>=<run>,...
+  field_mlp.py ahead=<ticks dir> <prefix>` (the field for play); `gate_step.py`, `wm_gate.py`, `plan_terms.py` (Credit's step, the world model and
+  search on a read). At play: `--read <ahead.pt>` (the lost-restart and the dump read it) and `--field <field.pt> --field-beta 2`; `launch.sh
+  <folder> <minutes>` starts the nine processes of R625 (24 bodies each: 72 GB of the pool at its peak, 34 GB of disk); read with
+  `read_play.py T=<runs> A1=<runs> ...` (visits 10 s apart, per body-hour and by process; count visits, not lives: the field arms hardly die).
 - **The teacher-taught read** (R621-R622): `teach/ask.py goal|round|stills|centered <dir> <budget> ...` (the teacher, on recorded play
   only, hard token cap), `teach/fit.py <dir> <out.pt>` (closed-form ridge, folds by run), `teach/gate.py <dir> <read.pt>` (telemetry
   scores only), `teach/cache_read.py` and `teach/adv_read.py gate|step|stats` (the learner's step on the read, held-out checks, the
@@ -482,6 +509,22 @@ star after 767 s and lost bodies are no longer recycled (R591).
   dyn_refit*.py: the world model against "nothing changes"; heads_check.py: heads on imagined against real states).
 
 ## Next, in order
+
+00. **After the star of 11-16 (the owner decides the first point).**
+   (a) *Keeping a star.* The body left the save menu without saving. Three ways, none taken: the game port saves when a star is
+   collected (an adapter setting, like its scheduled restart; my recommendation: the agent still has to take every star itself, and
+   the final bar asks for a save that persists); or the lineage save is written from the star the agent's own HUD sense logged;
+   or nothing changes and the agent has to learn the menu. Until then run with `--restart-every 600` so a star at least lasts
+   the run. Do not edit the lineage save by hand (H4 is the owner's).
+   (b) *The field as a learner at play.* It is fitted between runs today. Each round so far: play 55 minutes, give every recorded
+   state its look-ahead value again (`fit_ahead.py`, 15 minutes), refit the field (`field_mlp.py`, 10 minutes). The first round's
+   data holds five times the landing and room moments the field was fitted on. Judge a round by a same-session control with
+   the previous field: room visits per landing visit, slide entries per room visit, how far down each ride gets, stars.
+   (c) *Labels where the frontier is.* One teacher round on the slide visits and end-room minutes of R622 and R625 (ten visits;
+   the read does not know the slide's start or the end room), chosen by the read's top as before, and labelled by progress:
+   about 100 k tokens. Ask first.
+   (d) *The same field for the other stars.* Nothing in it is about the slide: with the teacher's goal call re-asked on the
+   lineage's play (which now reaches the slide) the same three scripts give the next star's field.
 
 0. **The slide's star, after R622 (the owner decides).** The two things that bound the read at play, in order: views and the
    descent. My recommendation, one round: (a) make the read blind to the view by pairs from the agent's own pads - states across
@@ -607,5 +650,18 @@ draws is credited with what followed in 3 s in its own terms, and the pooled cre
   not new to it (11-15).
 - A learner paid only what it already senses narrows where it goes (11-15: rare ground in 6.3 percent of lives against
   its frozen twin's 9.8).
+- Check what each of the teacher's labels is a property of, the moment or the life so far, against where the body was, before fitting
+  a read of the moment to it (11-16: 'last milestone passed' stayed at its top in the lobby after a fall, and the read taught on it
+  paid the lobby).
+- Before trusting a linear read of a rare place, fit the true label both ways (11-16: the room at precision 0.35 linear, 0.77 with
+  a small head, from the same 447 states).
+- Regress an outcome over a window on what the pad did over the whole window, in the pad's own geometry, before crediting single
+  decisions (11-16: the stick as a two-number vector over 3 s reads 0.62 held out where the per-decision step reads 0.04).
+- A value of where a state is about to be carries a read across views that a read of the moment does not (11-16: the look-ahead
+  value doubled the field's held-out read on the castle's ground floor, 0.21 to 0.41).
+- A field is only as right as the play it was fitted on is thick: read it by place before play, and expect it wrong where
+  recorded moments are few (11-16: right from the lobby to the landing, wrong at the door, and the stronger tilt lost the room).
+- Count visits, not lives, when an arm stops dying (11-16: 139 lives in 90 body-hours against 2,758).
+- A star is in the game's memory until the player saves (11-16: taken, held 342 s, gone at the scheduled restart).
 - A frozen step of a drive shows where the drive points today, not where it goes once pooled play has used that up
   (11-15: the near ground loses 25-29 percent of its lead in 47 body-hours, the far ground 6).

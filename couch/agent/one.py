@@ -345,7 +345,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, say=None, fw=0.0):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None, eff=None, opt=-1.0, say=None, fw=0.0, read=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -356,7 +356,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     calm = idx >= n - int(round(still * n))
     s1, s2, d1, d2, gain, last, f1 = (torch.zeros(B * n, device=dev) for _ in range(7))
     ss = 0.0 if say is None else say.repeat_interleave(n, 0).to(hh.dtype)
-    p0 = net.prog(hh + ss).float()[:, 0] if pw and not by_goal else None
+    prog = (lambda x: net.prog(x + ss).float()[:, 0]) if read is None else read
+    p0 = prog(hh) if pw and not by_goal else None
     lg0 = net.act(h if say is None else h + say.to(h.dtype), eff).float()
     ee = None if eff is None else eff.float().repeat_interleave(n, 0).view(B * n, EFF, NB)
     disc, first, keep = 1.0, None, []
@@ -391,7 +392,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
             s1 = s1 + disc * (1 - d1) * (th.mean(net.rew(hh)) - cdmg * symexp(net.pain(hh).float()[:, 0]).clamp(min=0))
             s2 = s2 + disc * (1 - d2) * (th.mean(net.rew(h2)) - cdmg * symexp(net.pain(h2).float()[:, 0]).clamp(min=0))
             if p0 is not None:
-                last = (1 - d1) * (net.prog(hh + ss).float()[:, 0] - p0)
+                last = (1 - d1) * (prog(hh) - p0)
                 gain = torch.maximum(gain, last)
             if fw and j < FSTEPS:
                 f1 = f1 + (1 - d1) * symexp(net.out(hh + ss).float()[:, 0].clamp(0.0, 3.0)) / FSTEPS
@@ -1730,6 +1731,50 @@ class Way:
             arr["dead"] = z["dead"] if "dead" in z.files else np.zeros(len(arr["h"]), bool)
             self.past += [{k: v[a:b] for k, v in arr.items()} | {"end": int(e)} for a, b, e in zip(off[:-1], off[1:], z["end"])]
             self.played += int(z["played"])
+
+
+class Read:
+    def __init__(self, path, dev):
+        z = torch.load(path, map_location=dev, weights_only=False)
+        self.w, self.b, self.nets = None, 0.0, []
+        if "nets" in z:
+            self.mu, self.sd, self.cap, self.scale = z["mu"].float(), z["sd"].float(), float(z.get("cap", 1e9)), float(z.get("scale", 1.0))
+            for s in z["nets"]:
+                m = nn.Sequential(nn.Linear(s["0.weight"].shape[1], s["0.weight"].shape[0]), nn.GELU(), nn.Dropout(0.0), nn.Linear(s["3.weight"].shape[1], s["3.weight"].shape[0]), nn.GELU(),
+                                  nn.Linear(s["5.weight"].shape[1], s["5.weight"].shape[0])).to(dev)
+                m.load_state_dict(s)
+                self.nets.append(m.eval())
+        else:
+            self.w, self.b = z["w"].float(), float(z["b"])
+
+    @torch.no_grad()
+    def __call__(self, h):
+        h = h.float()
+        if self.w is not None:
+            return h @ self.w + self.b
+        x = (h - self.mu) / self.sd
+        return self.scale * torch.stack([m(x).float().clamp(-self.cap, self.cap).sum(-1) for m in self.nets]).mean(0)
+
+
+class Field:
+    def __init__(self, path, dev):
+        z = torch.load(path, map_location=dev, weights_only=False)
+        self.mu, self.sd, self.rms, self.nets = z["mu"].float(), z["sd"].float(), float(z["rms"]), []
+        for s in z["nets"]:
+            m = nn.Sequential(nn.Linear(s["0.weight"].shape[1], s["0.weight"].shape[0]), nn.GELU(), nn.Dropout(0.0), nn.Linear(s["3.weight"].shape[1], s["3.weight"].shape[0]), nn.GELU(),
+                              nn.Linear(s["5.weight"].shape[1], s["5.weight"].shape[0])).to(dev)
+            m.load_state_dict(s)
+            self.nets.append(m.eval())
+        c = torch.arange(STICK, device=dev)
+        self.dirs = torch.stack([(c % 5 - 2) / 2.0, (c // 5 - 2) / 2.0], -1).float()
+
+    @torch.no_grad()
+    def __call__(self, h):
+        x = (h.float() - self.mu) / self.sd
+        g = torch.stack([m(x).float()[:, :2] for m in self.nets])
+        mean = g.mean(0)
+        size, spread = mean.pow(2).sum(-1, keepdim=True), (g - mean).pow(2).sum(-1).mean(0).unsqueeze(-1)
+        return (mean * size / (size + spread + 1e-12) / self.rms) @ self.dirs.T
 
 
 class Credit:

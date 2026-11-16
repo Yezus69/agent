@@ -146,7 +146,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
             try:
                 fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, gpus, exe, first=lo)
                 break
-            except sm64_process.Sm64BridgeError as error:
+            except (sm64_process.Sm64BridgeError, OSError, EOFError) as error:
                 if attempt == 5:
                     raise
                 print(f"shard {k}: boot failed ({error!r}); retrying", flush=True)
@@ -279,7 +279,7 @@ class ShardedFleet:
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
             args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors, bufs, b)
-            p = CTX.Process(target=_work, args=args, kwargs={"every": int(restart_every)}, daemon=True)
+            p = CTX.Process(target=_work, args=args, kwargs={"every": int(restart_every) + int(restart_every) // 360 * k}, daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)

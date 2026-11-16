@@ -1463,7 +1463,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, Field, Read, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1499,8 +1499,9 @@ def play(a):
             return paid_d(row, i, v, death=death, counter=counter)
         ring.reward = dumped
     credit, cstat = Credit(net.d, n, dev, a.credit_from, pw=a.pw) if a.credit > 0 else None, {}
-    teach_read = torch.load(a.credit_read, map_location=dev, weights_only=False) if a.credit_read else None
+    teach_read = Read(a.read or a.credit_read, dev) if a.read or a.credit_read else None
     reads = np.zeros(n, np.float32)
+    field = Field(a.field, dev) if a.field else None
     if credit is not None:
         if not a.frozen:
             raise SystemExit("--credit writes the policy's fast layer during play; the learning process publishes its own: use it with --frozen 1")
@@ -1770,6 +1771,8 @@ def play(a):
                     h, mem_now = mem_tick(net, h, mem_now)
                 gs = net.told(gid_t).to(h.dtype)
                 lg = net.act(h + gs, ef).float()
+                if field is not None:
+                    lg[:, :STICK] += a.field_beta * field(h)
                 vv = net.values(h, th).float()
                 vt = vv.min(-1).values
                 if learn:
@@ -1777,7 +1780,7 @@ def play(a):
                     ring.vp[row % ring.c] = symexp(fo[:, 0].clamp(0.0, 8.0)).cpu().numpy().astype(np.float16)
                     ring.wp[row % ring.c] = torch.sigmoid(net.win(h + gs).float()[:, 0]).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
-                phi = net.prog(h + gs).float()[:, 0]
+                phi = teach_read(h) if a.read else net.prog(h + gs).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
@@ -1828,7 +1831,7 @@ def play(a):
                 mode = np.where(born, rng.random(n) < a.plan_share, mode)
             lid_seen = lives.lid.copy()
             phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
-            rd_np = (h.float() @ teach_read["w"].float() + float(teach_read["b"])).cpu().numpy() if teach_read is not None else phi_np
+            rd_np = teach_read(h).cpu().numpy() if teach_read is not None and not a.read else phi_np
             reads = np.where(born, rd_np, np.where(lit_now | (teach_read is None), 0.9 * reads + 0.1 * rd_np, reads))
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
@@ -1892,7 +1895,7 @@ def play(a):
                     if jam[i]:
                         w_[goal[i]] = 0.0
                 n_still[i] = 0
-                g = front.pick(rng, w_, layer=lay_now[i], rank=False) if mode[i] else -1
+                g = front.pick(rng, w_, layer=lay_now[i], rank=False) if mode[i] and a.goals else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
@@ -1900,7 +1903,7 @@ def play(a):
                     acc["goals"] += 1
             at0 = anchor & near
             busy = at0 | ((a_code >= 0) & (a_j < a_len))
-            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, a.try_p, rng)
+            tries = frontier_tries(phis, fpay.thr(a.try_q), lit_now, busy, a.try_p if a.goals else 0.0, rng)
             if a.q_go > 0:
                 with torch.autocast("cuda", torch.bfloat16):
                     qg = q_ready(net, h, a.adv_min, a.q_go) & lit_now & ~busy & mode
@@ -1979,7 +1982,8 @@ def play(a):
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
                                                still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec,
-                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt, say=gs[idx], fw=0.0 if by_goal else a.fw * a.coin_pay)
+                                               free=torch.as_tensor(np.repeat(own, a.cands), device=dev) if own.any() else None, opt=a.opt, say=gs[idx], fw=0.0 if by_goal else a.fw * a.coin_pay,
+                                               read=teach_read if a.read else None)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -2246,6 +2250,10 @@ def play_args(argv):
     ap.add_argument("--credit-pool", default="", help="a folder shared by processes that learn as one: each writes its own statistics there and solves on the sum of all")
     ap.add_argument("--credit-every", type=float, default=120.0)
     ap.add_argument("--credit-read", default="", help="a read of the trunk state taught by the teacher (a file holding w and b in raw-state units): Credit is paid --pw times its change over 3 s in place of the progress sense's; the dump's peak column records it (empty: the progress sense)")
+    ap.add_argument("--read", default="", help="a read of the trunk state taught by the teacher (teach/fit: a file holding w and b, or small heads with the state's scaling) that takes the place of the progress sense wherever the loop uses it: the rise search scores along its imagined futures, the lost-restart, the frontier, the dump's phi and Credit's outcome (empty: the network's own progress head)")
+    ap.add_argument("--field", default="", help="a direction field learned from the agent's own recorded play (runs/lab/H2-prog/20261116/field_mlp.py): small heads on the trunk state that say which way of the stick raised the read over the next 3 s; the policy's stick logits are tilted along it, less where the heads disagree (empty: off)")
+    ap.add_argument("--field-beta", type=float, default=1.0, help="size of the tilt: logits of a full stick deflection along a field of typical size move by this much")
+    ap.add_argument("--goals", type=int, default=1, help="0: bodies that plan take no goal from the frontier and start no practice try, so every plan is a free one: search over the world model scored by the pay, the value and the rise of the progress sense (1: the frontier's goals and practice tries)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")
