@@ -1769,12 +1769,32 @@ class Field:
         self.dirs = torch.stack([(c % 5 - 2) / 2.0, (c // 5 - 2) / 2.0], -1).float()
 
     @torch.no_grad()
-    def __call__(self, h):
+    def both(self, h):
         x = (h.float() - self.mu) / self.sd
-        g = torch.stack([m(x).float()[:, :2] for m in self.nets])
+        o = torch.stack([m(x).float() for m in self.nets])
+        g = o[..., :2]
         mean = g.mean(0)
         size, spread = mean.pow(2).sum(-1, keepdim=True), (g - mean).pow(2).sum(-1).mean(0).unsqueeze(-1)
-        return (mean * size / (size + spread + 1e-12) / self.rms) @ self.dirs.T
+        return (mean * size / (size + spread + 1e-12) / self.rms) @ self.dirs.T, o[..., 2].mean(0)
+
+    def __call__(self, h):
+        return self.both(h)[0]
+
+
+class Recall:
+    def __init__(self, path, dev):
+        z = torch.load(path, map_location=dev, weights_only=False)
+        self.mu, self.sd, self.nets = z["mu"].float(), z["sd"].float(), []
+        for s in z["nets"]:
+            m = nn.Sequential(nn.Linear(s["0.weight"].shape[1], s["0.weight"].shape[0]), nn.GELU(), nn.Dropout(0.0), nn.Linear(s["3.weight"].shape[1], s["3.weight"].shape[0]), nn.GELU(),
+                              nn.Linear(s["5.weight"].shape[1], s["5.weight"].shape[0])).to(dev)
+            m.load_state_dict(s)
+            self.nets.append(m.eval())
+
+    @torch.no_grad()
+    def __call__(self, h):
+        x = (h.float() - self.mu) / self.sd
+        return torch.stack([m(x).float() for m in self.nets]).mean(0)
 
 
 class Credit:

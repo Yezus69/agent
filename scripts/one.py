@@ -1463,7 +1463,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, Field, Read, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, Field, Read, Recall, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1502,6 +1502,8 @@ def play(a):
     teach_read = Read(a.read or a.credit_read, dev) if a.read or a.credit_read else None
     reads = np.zeros(n, np.float32)
     field = Field(a.field, dev) if a.field else None
+    recall = Recall(a.recall, dev) if a.recall else None
+    wide = None
     if credit is not None:
         if not a.frozen:
             raise SystemExit("--credit writes the policy's fast layer during play; the learning process publishes its own: use it with --frozen 1")
@@ -1772,7 +1774,14 @@ def play(a):
                 gs = net.told(gid_t).to(h.dtype)
                 lg = net.act(h + gs, ef).float()
                 if field is not None:
-                    lg[:, :STICK] += a.field_beta * field(h)
+                    tilt, fore = field.both(h)
+                    lg[:, :STICK] += a.field_beta * tilt
+                    if a.widen > 0:
+                        wd = a.widen * (-fore - 1.5).clamp(0, 4) / 4
+                        lg /= (1 + wd)[:, None]
+                        wide = (wd > 0.5).cpu().numpy() if a.widen_hold > 0 else None
+                if recall is not None:
+                    lg += a.recall_gamma * recall(h)
                 vv = net.values(h, th).float()
                 vt = vv.min(-1).values
                 if learn:
@@ -1913,7 +1922,7 @@ def play(a):
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA_), np.float16)
-            fresh = ~mode & (rng.random(n) >= a.stick)
+            fresh = ~mode & (rng.random(n) >= (a.stick if wide is None else np.where(wide, a.widen_hold, a.stick)))
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
@@ -2253,6 +2262,10 @@ def play_args(argv):
     ap.add_argument("--read", default="", help="a read of the trunk state taught by the teacher (teach/fit: a file holding w and b, or small heads with the state's scaling) that takes the place of the progress sense wherever the loop uses it: the rise search scores along its imagined futures, the lost-restart, the frontier, the dump's phi and Credit's outcome (empty: the network's own progress head)")
     ap.add_argument("--field", default="", help="a direction field learned from the agent's own recorded play (runs/lab/H2-prog/20261116/field_mlp.py): small heads on the trunk state that say which way of the stick raised the read over the next 3 s; the policy's stick logits are tilted along it, less where the heads disagree (empty: off)")
     ap.add_argument("--field-beta", type=float, default=1.0, help="size of the tilt: logits of a full stick deflection along a field of typical size move by this much")
+    ap.add_argument("--widen", type=float, default=0.0, help="where the field's own forecast says the value is about to fall whatever the stick (its third output, the expected change over 3 s, more than 1.5 SD below zero) the policy's logits are divided by up to 1 + this, so the agent varies what it presses where it expects to lose; the recall is added after, so what once worked there is not widened (0: off)")
+    ap.add_argument("--widen-hold", type=float, default=0.0, help="where the policy is widened (by more than half), a pad once drawn is repeated with this probability a tick in place of --stick, so a different thing is tried and held (0.9: about a second; 0.97: about three), not re-drawn every tick; 0: --stick everywhere")
+    ap.add_argument("--recall", default="", help="recall of the agent's own successes (runs/lab/H2-prog/20261116/recall.py): small heads on the trunk state fitted so that the pads it pressed before its value rose unusually far (its own star is in that value) become more likely where it pressed them; added to every logit of the pad, stick and buttons (empty: off)")
+    ap.add_argument("--recall-gamma", type=float, default=1.0)
     ap.add_argument("--goals", type=int, default=1, help="0: bodies that plan take no goal from the frontier and start no practice try, so every plan is a free one: search over the world model scored by the pay, the value and the rise of the progress sense (1: the frontier's goals and practice tries)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")

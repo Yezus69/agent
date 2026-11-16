@@ -1,4 +1,4 @@
-# State (2026-11-16, 08:55): a second star was taken once and NOT kept; the lineage save still holds 1 of 120. A body of the network alone, its stick tilted by a direction field learned from recorded play, went through the 1-star door, into the window, down the Princess's Secret Slide and took its star (R625: A21 body 8; the game's count 1 -> 2), then left the save menu without saving, and the hourly game restart dropped the star. The field learns the way there from the play it makes: slide entries per body-hour 0 (twin), 0.05-0.07 (first field), 0.34-0.50 (refitted with its own first hour), 0.81-1.08 (with its second); in the last test 60 of 72 bodies reached the slide within 55 minutes (R625-R627; 286 rides today against 3 in the 1,028 body-hours before; a refit takes three minutes; 0 teacher tokens today). Last night's read had a fault, now fixed: it was fitted to the teacher's 'last milestone passed', a property of the life's history, with a linear head (R623). **What binds now: the slide's turn. 284 of 286 rides fly off the sharp turn at the foot of its steep straight; every faller falls alike, so the field has nothing to tell apart there, and the read is blind past the turn (no labelled frame on the lower slide or in the end room). And a star the body does not save is lost.** Read this, then AGENTS.md
+# State (2026-11-16, 11:15): a second star was taken once and NOT kept; the lineage save still holds 1 of 120. A body of the network alone, its stick tilted by a direction field learned from recorded play, went through the 1-star door, into the window, down the Princess's Secret Slide and took its star (R625: A21 body 8; the game's count 1 -> 2), then left the save menu without saving, and the hourly game restart dropped the star. The way to the slide is learned from the agent's own play and holds in real time at 10 Hz with no LLM (R632: latency 30 ms median, 32 ms at the 95th percentile, 0.007 percent late decisions; the room 3.7 and the slide 0.77 visits a body-hour against the twin's 0.15 and 0). **The star was not repeated: 559 rides over the day, 2 past the slide's turn, none after the first two tests.** The owner's question, 'if it achieves a star then how is it forgetting that experience': nothing built in the morning could use one success; since then the teacher labelled the whole slide (66 k tokens), the agent's own star is in the value, a success is credited against what other bodies got from the same state, and a recall of its own successes moves the whole pad (R628-R631) - and one life's pads still do not make another life's pass, nor does varying what the policy presses where it expects to lose, tick by tick or held. **What binds now: at the turn every try fails alike and nothing the agent has says what to try; and a star the body does not save is lost.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -23,9 +23,17 @@ before the next run. Tonight's lineage-save test wrote 61 GB in `runs/lab/H1-sav
 - **Round two: the field refitted with its own play (R626; `round2/`, 55 minutes, C the first field at 2, B1 the value and field refitted with R625's nine processes at 2, B2 at 3; about 88 body-hours an arm; no scheduled game restart).** Visits per body-hour, C, B1, B2: east landing **5.63, 16.87, 19.50**; the room **0.342, 2.353, 2.106**; the slide **0.046, 0.503, 0.387** (4, 44, 34 rides). Bodies of 72 reaching the room 12, 54, 51; the slide 4, 36, 27. Room visits per landing visit 0.061, 0.139, 0.108: the door is half mended. No star.
 - **Round three (R627; `round3/`, C the second field at 2, D1 the value and field refitted with R626's play too at 2, D2 at 3; 88 body-hours an arm).** Visits per body-hour: the room **1.85, 2.40, 3.06**; the slide **0.34, 0.81, 1.08** (30, 71, 95 rides); the landing flat at 14-17. Slide entries per room visit 0.18, 0.34, 0.35; bodies of 72 on the slide within the 55 minutes 28, 46, 60. Offline, each process read by the heads that never saw it, landing moments followed by the room have the stick with the field 3,819 times, against it 1,343 (the second field 450/336, the first 55/196). No ride passed the turn, no star.
 - **The slide's turn is what binds.** 286 rides in the three tests, 2 past the turn: R625's star, and R626's B20 body 16, which then stood 1,381 s in the end room without the star until the run ended. The rides end where a steep straight (x -1,000 to 4,000, y 2,770 to 200) meets a sharp turn: bodies arrive at full speed and leave the track into the void, which returns Mario to the main hall. The ride that finished had jumped and dived off the straight and landed on the track below. Every faller falls alike whatever its stick, so the field (a regression of the value's change on the stick) has nothing to tell apart; the progress read is 3.3-4.4 on the flat start and the upper slide, 0.8-1.4 on the lower slide and 1.8-4.4 in the end room, so getting further round the turn does not show. Bodies stand 100-120 s on the flat start before riding (`rides.py`).
+- **After the owner's answer (R628-R632, 11-16 mid-morning).** His words: "Yeah label them but you do know the trained agent will have to play in real time or at 10 hz right? Also if it achieves a star then how the fuck it is forgetting that trajectory or experience? ... think about how a human would play the new game."
+  - *Why it forgot.* The field moves only the stick and the star life passed the turn with a jump and a dive; the value was blind past the turn and did not hold the agent's own star; and a regression pooled over every moment gives one success in 286 rides no weight.
+  - *Labels* (`teach2/`: `bank3.py`, `ask2.py`; 437 frames, 66,223 tokens, cap 100 k): stretches chosen without telemetry - the two minutes before its own star, the stretches leading into states like that star's, where its value was most wrong, the rarest states of its own play, and what followed the read's tops. The teacher's progress: flat start 40-45, the descent 45 to 78 through the lower slide, the end room 85, 95 with the block broken, 100 at the star. `fit_prog2.py` -> `read_p2.pt`: lower slide 6.4 (3.7 before), end room 8.4 (3.3).
+  - *The agent's own star in the value* (`STAR=10 fit_ahead.py` -> `ahead_v4.pt`): 5.5-6.9 on the lower slide of the star life (0.8-1.7), 8.5-9.1 before the star (4.0).
+  - *Recall of its own successes over the whole pad* (`recall.py`, `Recall`, `--recall`): a head fitted so that the pads pressed before an unusual rise become more likely; held to zero elsewhere. With the rise read from the value itself it never learned the jump (the value told the star life's states apart beforehand: round four, 0 of 40 rides). With credit against other bodies (`adv.py`: the value fitted three times, each without a third of the processes; each life read by the fit that never saw it) the star life stands out by 7-13 SD from its jump on and 37-53 SD before the star; the recall then lifts its jump (P(A) 0.10 -> 0.48, 0.31 -> 0.77) and, on held-out processes, the pads before a rise by 0.98 nats (27 of 27). At play it does not pass the turn (0 of 55 rides).
+  - *Trying something else where it expects to lose* (`--widen`, `--widen-hold`): the field's own forecast of the value's change is more than 1.5 SD below zero on 97 percent of the steep straight and 0.9 percent of all play; flattening the policy there, tick by tick or with the draw held 1 s or 3 s, passes no ride in 67 and costs rides.
+  - *Real time* (R632, `rt/`): the same weights on the real-time fleet at 10 Hz, 72 bodies, 25 minutes: latency 30 ms median, 32 ms at the 95th percentile, 0.007 percent late decisions; the landing 12.5, the room 3.67, the slide 0.77 visits a body-hour, as in lock-step.
+  - *The count*: 559 rides today, 2 past the turn (both in the first two tests), 1 star, not kept.
 - **A fleet fault fixed.** A game that timed out on a restart killed its process (T2 today at minute 46, B0 on 11-15): `boot` retried only bridge errors. It now retries a timeout, and scheduled restarts are staggered by shard (`couch/adapter/fleet.py`).
 
-**Disk on 11-16 at 08:50**: 106 GB written in `runs/lab/H2-prog/20261116` (three tests of nine processes, 34 GB each); 1.3 TB free. Each test peaked at 72-76 GB of the 96 GB pool with 24 bodies a process.
+**Disk on 11-16 at 11:15**: 165 GB written in `runs/lab/H2-prog/20261116` (three tests of nine processes at 34 GB each, three half tests, the real-time run, two state banks); 1.3 TB free. Each test peaked at 72-76 GB of the 96 GB pool with 24 bodies a process.
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -390,7 +398,12 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Which link fails now
 
-- **First now (11-16): the second star is a first, not a rate, and a star is lost when the body does not save.** One star in 708
+- **First now (11-16, 11:15): at the slide's turn every try fails alike, and nothing the agent has says what to try there.** 559 rides,
+  2 passes, none in the 273 rides since the labels, the star in the value, the recall and the widening (R629-R632). Rides reach the
+  turn at the same speed and in every lane; the two passes were different (a dive off the straight onto the track below; staying on
+  the track on its belly). A person sees the bend and knows what a stick does on a slide; the agent's learners only weigh what its
+  own pads did, and its own pads did not include the answer often enough to weigh.
+- **(11-16 morning) the second star is a first, not a rate, and a star is lost when the body does not save.** One star in 708
   body-hours of field arms; 284 of 286 slide rides flew off the turn at the foot of the steep straight; the body that took the star
   spent 200 s on the slide's flat start and 748 s in the end room first. Three rounds of its own play mended the field at the door
   and the window (R626, R627); they cannot mend the turn, where every ride fails alike. The game writes a star to its save only when the player picks 'Save & Continue'; the
@@ -474,6 +487,13 @@ star after 767 s and lost bodies are no longer recycled (R591).
   search on a read). At play: `--read <ahead.pt>` (the lost-restart and the dump read it) and `--field <field.pt> --field-beta 2`; `launch.sh
   <folder> <minutes>` starts the nine processes of R625 (24 bodies each: 72 GB of the pool at its peak, 34 GB of disk); read with
   `read_play.py T=<runs> A1=<runs> ...` (visits 10 s apart, per body-hour and by process; count visits, not lives: the field arms hardly die).
+- **Labels on new ground, the own star, recall, real time** (R628-R632; `runs/lab/H2-prog/20261116`): `teach2/bank3.py <dir> <run> ...` (one state a second of
+  the given runs), `teach2/ask2.py pick <dir> <read.pt> 12 2 2 <value.pt> 3` (the stretches, by the agent's own star, its value's surprise, rarity and
+  novelty) and `ask2.py ask <dir> 100000 2` (the calls, hard cap); `fit_prog2.py <read.pt> <teach dir> <teach dir>` (pooled label sets); `STAR=10
+  fit_ahead.py` (the own star in the value); `adv.py <read.pt> <out dir> <fold values> <name>=<run>:<fold> ...` (each life against what others got) and
+  `ADV=<dir> recall.py <ckpt> <field.pt> <beta> <ticks dir> <prefix> <name>=<run> ...` (`FOLDS=1` for its gate). At play: `--recall <file> --recall-gamma 1`,
+  `--widen 3 --widen-hold 0.9`. Real time: `launch_rt.sh <folder> <minutes> <flags>` (`--rt 1`, three processes of 24 bodies; the log's `rt` block has
+  the latency). `rides.py <name>=<runs>` reads how far each slide ride got. `launch4.sh` to `launch6.sh` are rounds four to six.
 - **The teacher-taught read** (R621-R622): `teach/ask.py goal|round|stills|centered <dir> <budget> ...` (the teacher, on recorded play
   only, hard token cap), `teach/fit.py <dir> <out.pt>` (closed-form ridge, folds by run), `teach/gate.py <dir> <read.pt>` (telemetry
   scores only), `teach/cache_read.py` and `teach/adv_read.py gate|step|stats` (the learner's step on the read, held-out checks, the
@@ -515,6 +535,16 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
+000. **The turn (after R632; the owner decides).** Three things could say what to try there, in the order I would take them:
+   (a) *the teacher as a prior for what to try at the one place the agent keeps failing*: shown the frames of the straight and the
+   turn from the agent's own rides (falls and the two passes), it says what a player does there in the game's own controls (hold
+   the stick which way, brake, jump); that is tried as held pads at that place only, and the recall on credit against other bodies
+   keeps what passes. A few calls, under 20 k tokens; the first star's pound came this way (the teacher's proposals, then the
+   agent's own outcome). It is advice on what to press, not pointing at a target, and the trained agent plays without it.
+   (b) *the recall and the field fitted during play* (a refit takes three minutes; today they were fitted between runs), so that
+   the first pass of an hour changes the next ride of the same hour.
+   (c) *a world model that can imagine leaving the track* (R606: it carries 1-6 percent of what a pad does); not for this week.
+   Do not repeat: more rounds of the field, the recall or the widening as they are (536 rides say no).
 00. **After the star of 11-16 (the owner decides the first point).**
    (a) *Keeping a star.* The body left the save menu without saving. Three ways, none taken: the game port saves when a star is
    collected (an adapter setting, like its scheduled restart; my recommendation: the agent still has to take every star itself, and
@@ -676,6 +706,14 @@ draws is credited with what followed in 3 s in its own terms, and the pooled cre
 - Count visits, not lives, when an arm stops dying (11-16: 139 lives in 90 body-hours against 2,758).
 - A regression of an outcome on what the pad did learns nothing where every try fails the same way (11-16: 284 rides off one
   turn; the field mended the door and the window, where some tries passed, in two rounds).
+- A value fitted on a success explains it by the state it happened in; credit a life against a value fitted without it (11-16:
+  the star life's jump got no weight until then, and 7-13 SD after).
+- One life's pads, keyed on that life's states, do not make another life's pass (11-16: the recall lifts the star life's own
+  jump to 0.77 and another body's at the same place not at all).
+- Where every try fails alike, varying what the policy already does finds nothing in hundreds of tries, held or not (11-16: 67
+  rides); something has to say what to try.
+- Check a result in real time before calling it the agent's (11-16: three lock-step tests reported before the owner asked; the
+  rates held at 10 Hz, 32 ms).
 - A star is in the game's memory until the player saves (11-16: taken, held 342 s, gone at the scheduled restart).
 - A frozen step of a drive shows where the drive points today, not where it goes once pooled play has used that up
   (11-15: the near ground loses 25-29 percent of its lead in 47 body-hours, the far ground 6).
