@@ -1,4 +1,4 @@
-# State (2026-11-15, 17:00): 1 star of 120, no second star, and no body on ground new to the lineage. The agent now has a drive of its own that the camera does not farm: the learner's own uncertainty about a state, paid as its change over 3 s. As one frozen step it puts the network alone on ground rare for it in 22.4 percent of lives against its frozen twin's 7.1 (R618, 55 minutes, 96 bodies an arm), and what it finds there first is the moat's water, wall corners and grass slopes: no body above 1,600 on the mountain, no new level, no new game event, and 39 percent of the course entries lost. In equal parts with today's outcome it keeps the commute and misses its bar (1.27 times per body-hour, 1.40 per life). The policy's own learner of the morning stands (R614: 65.6 percent of lives reach the post area against 46.8, two stars alone), and read for new ground it narrows play (6.3 percent of lives on rare ground against 9.8). **What binds: the drive is 3 s deep, so it takes the nearest unworn ground, which is beside the start; nothing tells unworn ground that leads on from a dead end; a frozen step uses nothing up.** Read this, then AGENTS.md
+# State (2026-11-15, 19:15): 1 star of 120, no second star. Every run before tonight booted all bodies into a blank game save, so Bob-omb Battlefield was the only course any body could enter; the lineage's game save now persists (`--lineage`, R619): every body boots holding the star, and the network alone walks into Whomp's Fortress 2.3 times a body-hour (9 percent of play) and, twice in 153 body-hours, into the slide's room. No new star: in the fortress 46 percent of visits end in a fall and 44 percent are cut by the lost-restart (highest ground 1,316 of King Whomp's 3,584), and no body entered the slide's window. **What binds: the agent's only progress sense, taught for the BoB star, pays entering any course, is flat inside one, and reads the slide's room (2.01) below the lobby (2.32); nothing it has points toward a star it does not hold.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -10,7 +10,7 @@ the hour of R609 and the three hours of R610, and on 11-15 he asked for the bloc
 played under that (R613; its cap was one test), and his 'Yes, run it' was for the two hours of R614. The afternoon's brief
 (`runs/lab/G1-policy/20261115/next_session_brief.md`) allowed two tests of 55 minutes; one was played (R618) and the session
 stopped there as the brief orders. 282 GB written in `runs/lab/G1-policy/20261115` (48 GB of it `drive`); 1.6 TB free. Ask
-before the next run.
+before the next run. Tonight's lineage-save test wrote 61 GB in `runs/lab/H1-save/20261115` (32 GB of it the full frames of `test/L2`); 1.5 TB free.
 
 **The direction (D075, 11-14 night; the owner's words: "what are we even trying to do with R602? feels like still a
 drift / we want to beat sm64 and get all stars").** The work on the pound's timing (R603-R606) and the planned repeat of
@@ -48,6 +48,43 @@ practice routine, no draws.
   cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
   search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
   counters reaches the bodies it was given and not others (R562).
+
+**The lineage's game save (R619, 11-15 evening; `runs/lab/H1-save/20261115`; predictions and odds written first, `test/prediction.json`).**
+
+- **What was missing.** Every run since 11-11 booted each body into a fresh `sims/sim<i>` with no save, so file A was new: 0 stars,
+  the castle's 1-star doors shut, Bob-omb Battlefield the only course. A body that took the star kept it in its own folder until
+  its run ended (R614 lrn_b body 3 and lrn_c body 30 then walked into Whomp's Fortress 7 times). The final bar asks for "a game save
+  that persists"; D057 lets a run start from saves that hold the lineage's stars, and first-star claims stay on blank saves.
+- **What is built.** `--lineage <file>` (`scripts/one.py`; `merge_saves` in `couch/adapter/fleet.py`): before the games boot the
+  lineage save is merged into each body's save, and at each `--save-every` and at the end every body's save is merged back. The
+  merge is a union of file A (star and cannon bits OR, flags OR without the lost-cap bits, coin scores max, checksum recomputed,
+  both copies). The game reads its save once at boot, so a star one body takes reaches the others at the next run. The lineage
+  save is `runs/core/saves/lineage/sm64_save_file.bin` (1 star, BoB star 6), seeded from the save R614 lrn_b body 3 earned alone;
+  `seed_sm64_save_file.bin` beside it is that seed, read-only. Its test merges bytes the game itself wrote and fails under three
+  injected faults. Merge into a copy, never into `runs/core/saves/o8` in place. Nothing in the network reads the save; the HUD
+  star count is the agent's own sense of it.
+- **At play** (R619: 55 minutes, net_learn_2h.pt frozen alone, one process of each arm on each card; lineage 152.8 body-hours,
+  blank 109.1): Whomp's Fortress **352 entries (2.30 per body-hour; 2.59, 2.53, 1.72 by card), 9.1 percent of play, 6.3 percent
+  of lives, against 0**; the slide 0 entries (two bodies of L0 walked into its room for 45 s and jumped 203 and 236 units from the
+  window's warp); every body of both arms reaches the balcony; **no new star**; BoB entries 28.8 against 30.9 per body-hour, lives
+  within 300 units of the post 20.6 against 23.1. In the fortress 163 visits end in a fall, 154 are cut by the lost-restart, the
+  highest ground stood is 1,316 (median 256, the start platform; none above 1,400), each entry spends a median 25 s frozen in the
+  entry dialog, and first-person view is 22.6 percent of the ticks. Every prediction held, my 0.15 for anything new included.
+  This is R432 and R561 again: the o8 holders had the access, and their 88 visits fell off the same platform.
+- **Why nothing new followed.** The progress sense pays entering any course (grounds 0.44, castle 2.3-3.3, BoB 5.65, the fortress
+  5.14) and is flat inside one (r -0.10 with height in the fortress); in the castle it reads the slide's room 2.01 and its door
+  2.39, below the lobby floor 2.32 and the painting rooms 3.0-3.3. A learner climbing it pushes bodies away from the slide.
+- **What the game does to a body holding only BoB star 6** (the decompilation, for predictions only): it boots onto the grounds
+  with the HUD at 1 and no intro; the BoB star select loads act 1 either way; retaking the Chomp star plays its dance and pays
+  nothing (the HUD stays 1), so the agent's star outcome now fires only for a star new to the lineage; a 1-star door opens only to
+  a body walking into it and plays its unlock once per boot; each fortress entry freezes the world in a 4-page dialog until four
+  A or B presses; the slide is entered by jumping into a window recess 154 units above the floor of the room behind the balcony's
+  1-star door, it has no enemies, a fall from it drops Mario into the main hall with no life lost, and its first star is in a
+  yellow box on a block in the end room that breaks when Mario jumps into it. King Whomp is at (0, 3584, 0), +3,328 above the
+  fortress start and 5,740 away.
+- **The frozen read of net_learn_2h.pt** (the blank arm; owed since R614): lives within 300 units of the post 23.1 per body-hour
+  (the learners' second hour 23.6), on the top 1.34 (1.0), pound landings 0.43 (0.41), no star in 109.1 body-hours: the learner's
+  gain holds frozen. B0 died at minute 23 when a game failed to restart and its shard timed out (19.1 body-hours).
 
 **A drive of its own (R616-R618, 11-15 afternoon; `runs/lab/G1-policy/20261115/drive`; every bar, prediction and odds
 written before its read; the brief's rule: judge by ground and game events new to the lineage, the network alone).**
@@ -368,6 +405,11 @@ star after 767 s and lost bodies are no longer recycled (R591).
   minutes, 66 GB of the pool, 5 GB of disk a process). Read with `read_play.py ref=<runs> <control>=<runs> <arm>=<runs>`
   (new and rare ground and new actions per life and per body-hour), then `where.py` (water, dry, by level) and a sheet
   (`alone/sheet.py`): the count alone called water and wall corners new ground.
+- **The lineage's save** (R619): add `--lineage runs/core/saves/lineage/sm64_save_file.bin` to any command; the log's first line
+  gives each body's star count after the merge, and each save adds a `lineage_stars` line. Star rates on it are not comparable with
+  runs on blank saves (only a new star pays). Reads: `runs/lab/H1-save/20261115/test/read_levels.py L=<runs> B=<runs>` (levels per
+  body-hour and per life), `castle_reach.py` (the balcony, the slide's door and room), `wf_visits.py` (falls, restarts and ground
+  height in the fortress).
 - **The policy's learner at play** (R614): add `--credit 4e-4 --credit-from learner/whiten.pt
   --credit-pool <a folder the arm's processes share>` to the command of the network alone; the layer is the checkpoint's
   plus the rate times the pooled credit. 1.45e-4 gives RMS 0.5 from 4.26 million decisions; 4e-4 about RMS 0.5 per 155
@@ -400,7 +442,22 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-0. **Where the drive stands (11-15 evening), before item 1.** Not asked for and not started; the owner decides. The one
+0. **The next star is the slide's (asked of the owner 11-15 evening; nothing started).** With the save, the nearest star the agent
+   does not have is the first of the Princess's Secret Slide: no enemies, a fall costs no life, the slide carries Mario, the box
+   breaks on a jump. Every body already climbs to the balcony beside its door; two reached its room in 153 body-hours; none
+   entered the window. What binds is that nothing pays going there. My recommendation: a sense toward a star the agent does not
+   hold, taught where the bodies already roam. The teacher rates about 2,000 frames of lineage-save play, drawn evenly over
+   clusters of the agent's own state (not by telemetry; the full frames of `test/L2`), under one sentence: the next star Mario
+   does not hold; frames where it cannot see Mario are dropped. A ridge read of the trunk state is fitted in closed form and gated
+   offline (held-out bodies; the share of ordinary moments it marks high; whether it ranks the slide's door above the lobby,
+   telemetry scoring only). `Credit` is paid its change in place of the BoB-taught sense's: the network alone learning on the
+   lineage save for two hours against its frozen twin, the lost-restart off in both arms (it reads the old sense and cut 44
+   percent of fortress visits). Price: about 1 M teacher tokens (cap 1.5 M), two hours of build and gates, a two-hour run (needs
+   the owner's yes). My odds: the slide's star in that run 0.08; a first entry into the slide, a level new to the lineage, 0.3;
+   with a second round of rating and stepping, 0.15 for the star. The fortress's stars stay out of reach this way: its climb is
+   +3,328 with a fall on every side, and its only rated ground would be the start platform (C5/C10's flat ratings again).
+
+1. **Where the drive stands (11-15 evening; with the save, its nearest unworn ground is no longer only beside the start).** Not asked for and not started; the owner decides. The one
    thing R618 left unmeasured is whether pooled play moves the drive outward: `Credit` with U's change in its outcome
    (from its own S, pooled as it already pools), against the learner without it and a frozen twin, one process of each
    on each card, two hours, read with `drive/read_play.py` and `where.py` by half hour. It needs the owner's yes (longer
@@ -408,7 +465,7 @@ star after 767 s and lost bodies are no longer recycled (R591).
    from R618 and `used_up.json`: bodies of the drive arm standing above 1,600 in the course measurably more than both
    controls 0.15; a level or game event new to the lineage 0.05; a second star under 0.03. What would raise them is a
    credit longer than 3 s, so that ground a minute away can pay at the start; that is not designed.
-1. **A second star: something must take bodies past the Chomp and rate what they find there** (the owner, 11-15: "didnt
+2. **A second star in BoB: something must take bodies past the Chomp and rate what they find there** (the owner, 11-15: "didnt
    you know the goal was to beat sm64?"; the eight-hour run I had proposed here was drift on the star it has, under 1
    percent for a second star, and is withdrawn). What is known: the learner climbs any sense with a slope, alone, in
    hours; no sense the agent has, taught or free, rises past the Chomp (R615); held pads put 3 percent of course lives

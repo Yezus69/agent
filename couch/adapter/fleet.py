@@ -41,6 +41,43 @@ SAVE = "sm64_save_file.bin"
 CTX = mp.get_context("spawn")
 
 
+def save_stars(block):
+    return sum(bin(x & 0x7F).count("1") for x in block[12:37]) + bin(block[11] & 0x1F).count("1")
+
+
+def merge_saves(paths, out):
+    import fcntl
+
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out.parent / ".merge.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        base, blocks = None, []
+        for p in map(Path, paths):
+            b = p.read_bytes() if p.is_file() else b""
+            if len(b) != 512:
+                continue
+            base = base or b
+            blocks += [s for s in (b[:56], b[56:112]) if s[52:54] == b"AD" and int.from_bytes(s[54:56], "little") == sum(s[:54]) & 0xFFFF and s[8] & 1]
+        if not blocks:
+            return -1
+        f, flags = bytearray(56), 0
+        for s in blocks:
+            flags |= int.from_bytes(s[8:12], "little")
+            f[12:37] = bytes(x | y for x, y in zip(f[12:37], s[12:37]))
+            f[37:52] = bytes(max(x, y) for x, y in zip(f[37:52], s[37:52]))
+        f[8:12] = (flags & ~0xF0000).to_bytes(4, "little")
+        f[52:54] = b"AD"
+        f[54:56] = (sum(f[:54]) & 0xFFFF).to_bytes(2, "little")
+        buf = bytearray(base)
+        buf[:56] = buf[56:112] = f
+        if not out.is_file() or out.read_bytes() != bytes(buf):
+            tmp = out.with_name(out.name + ".tmp")
+            tmp.write_bytes(bytes(buf))
+            os.replace(tmp, out)
+        return save_stars(f)
+
+
 class Fleet:
     def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0):
         self.n = n

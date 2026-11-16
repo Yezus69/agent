@@ -648,3 +648,53 @@ def test_an_agent_restart_relaunches_only_that_realtime_game(realtime):
     fleet._boots[1].result(timeout=2)
     fleet.step(action)
     assert fleet.dones().tolist() == [False, True] and first[1].closed and not first[0].closed and fleet.sims[1].d == first[1].d
+
+
+EARNED = bytes.fromhex("000000000000000001000000200000000000000000000000000000000000000000000000000200000000000000000000000000004144a800")
+MENU = bytes.fromhex("fcffff3fabaaaa2a565555150100000000000000000000000000000049480907") * 2
+
+
+def game_save(path, stars=None, flags=1, coins=0, block=None):
+    f = bytearray(block or bytes(56))
+    if block is None:
+        f[8:12] = flags.to_bytes(4, "little")
+        for course, bits in (stars or {}).items():
+            f[12 + course] = bits
+        f[37] = coins
+        f[52:54] = b"AD"
+        f[54:56] = (sum(f[:54]) & 0xFFFF).to_bytes(2, "little")
+    empty = bytearray(56)
+    empty[52:54], empty[54:56] = b"AD", (ord("A") + ord("D")).to_bytes(2, "little")
+    b = bytes(f) * 2 + bytes(empty) * 6 + MENU
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b)
+    return b
+
+
+def game_accepts(block):
+    return block[52:54] == b"AD" and int.from_bytes(block[54:56], "little") == sum(block[:54]) & 0xFFFF
+
+
+def test_lineage_save_keeps_every_star_any_body_saved_in_a_file_the_game_accepts(tmp_path):
+    from couch.adapter.fleet import merge_saves, save_stars
+
+    assert game_accepts(EARNED) and save_stars(EARNED) == 1
+    lineage = tmp_path / "lineage" / "sm64_save_file.bin"
+    game_save(lineage, block=EARNED)
+    body = game_save(tmp_path / "sim0" / "sm64_save_file.bin", {1: 0x01, 2: 0x80}, flags=1 | 0x800 | 0x10000, coins=9)
+    corrupt = bytearray(game_save(tmp_path / "sim1" / "sm64_save_file.bin", {3: 0x7F}))
+    corrupt[54] ^= 1
+    corrupt[110] ^= 1
+    (tmp_path / "sim1" / "sm64_save_file.bin").write_bytes(bytes(corrupt))
+    game_save(tmp_path / "sim2" / "sm64_save_file.bin", {4: 0x7F}, flags=0)
+    paths = [lineage] + [tmp_path / f"sim{j}" / "sm64_save_file.bin" for j in range(4)]
+    assert merge_saves(paths, lineage) == 2
+    out = lineage.read_bytes()
+    assert len(out) == 512 and out[:56] == out[56:112] and out[112:448] == body[112:448] and out[448:] == MENU
+    a = out[:56]
+    assert game_accepts(a)
+    assert a[12] == 0x20 and a[13] == 0x01 and a[14] == 0x80 and a[15] == 0 and a[16] == 0
+    assert int.from_bytes(a[8:12], "little") == 1 | 0x800 and a[37] == 9
+    assert merge_saves([lineage, tmp_path / "missing.bin"], tmp_path / "sim9" / "sm64_save_file.bin") == 2
+    assert (tmp_path / "sim9" / "sm64_save_file.bin").read_bytes() == out
+    assert merge_saves([tmp_path / "sim1" / "sm64_save_file.bin"], tmp_path / "x.bin") == -1 and not (tmp_path / "x.bin").exists()

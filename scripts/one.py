@@ -1540,12 +1540,16 @@ def play(a):
         p.start()
         procs.append(p)
     json.dump(vars(a) | {"init_updates": s0.get("updates")}, open(run / "config.json", "w"), indent=1)
+    from couch.adapter.fleet import SAVE, merge_saves
+    sims = Path(a.saves) if a.saves else run / "sims"
+    if a.lineage:
+        print(json.dumps({"lineage_stars": [merge_saves([a.lineage, sims / f"sim{i}" / SAVE], sims / f"sim{i}" / SAVE) for i in range(n)]}), flush=True)
     if a.rt:
         from couch.adapter.sm64_rt import RtFleet
-        env = RtFleet(n, Path(a.saves) if a.saves else run / "sims", a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=BUTTONS)
+        env = RtFleet(n, sims, a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=BUTTONS)
     else:
         from couch.adapter.fleet import make
-        env = make(n, Path(a.saves) if a.saves else run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
+        env = make(n, sims, a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
                    restart_every=round(a.restart_every * 600))
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
@@ -1668,6 +1672,11 @@ def play(a):
             atomic(lambda p: front.save(p, ring), run / "frontier.npz")
         except Exception as e:
             print(json.dumps({"save_failed": "frontier", "error": repr(e)}), flush=True)
+        if a.lineage:
+            try:
+                print(json.dumps({"t": t, "lineage_stars": merge_saves([a.lineage] + sorted(sims.glob(f"sim*/{SAVE}")), a.lineage)}), flush=True)
+            except Exception as e:
+                print(json.dumps({"save_failed": "lineage", "error": repr(e)}), flush=True)
         if not learn:
             return
         jobs = [(reserve, "reserve.npz"), (vault, "vault.npz")] + ([(ring, "learner_replay.npz")] if final or time.time() - t_ring >= a.ring_every * 60 else [])
@@ -2184,6 +2193,7 @@ def play_args(argv):
     ap.add_argument("--cdmg", type=float, default=0.1, help="the planner's cost per wedge of imagined damage (damage is never paid)")
     ap.add_argument("--restart-every", type=float, default=60.0)
     ap.add_argument("--saves", default="")
+    ap.add_argument("--lineage", default="", help="the lineage's game save (sm64_save_file.bin): every star and door any body of the lineage has saved; it is merged into each body's save before the games boot, and every body's save is merged back into it at each --save-every and at the end, so the stars the agent took stay taken in every later run (empty: each run starts from blank saves)")
     ap.add_argument("--stuck", type=int, default=250, help="ticks with the lives count unreadable (a game over) before the game restarts")
     ap.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
     ap.add_argument("--archive", type=int, default=0)
