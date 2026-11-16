@@ -1499,6 +1499,8 @@ def play(a):
             return paid_d(row, i, v, death=death, counter=counter)
         ring.reward = dumped
     credit, cstat = Credit(net.d, n, dev, a.credit_from, pw=a.pw) if a.credit > 0 else None, {}
+    teach_read = torch.load(a.credit_read, map_location=dev, weights_only=False) if a.credit_read else None
+    reads = np.zeros(n, np.float32)
     if credit is not None:
         if not a.frozen:
             raise SystemExit("--credit writes the policy's fast layer during play; the learning process publishes its own: use it with --frozen 1")
@@ -1826,6 +1828,8 @@ def play(a):
                 mode = np.where(born, rng.random(n) < a.plan_share, mode)
             lid_seen = lives.lid.copy()
             phis = np.where(born, phi_np, 0.9 * phis + 0.1 * phi_np)
+            rd_np = (h.float() @ teach_read["w"].float() + float(teach_read["b"])).cpu().numpy() if teach_read is not None else phi_np
+            reads = np.where(born, rd_np, np.where(lit_now | (teach_read is None), 0.9 * reads + 0.1 * rd_np, reads))
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
@@ -2025,7 +2029,7 @@ def play(a):
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
             if credit is not None:
-                credit.see(t, h + gs, hp, probs(lg), fresh & lit_now, lives.lid, phis)
+                credit.see(t, h + gs, hp, probs(lg), fresh & lit_now, lives.lid, reads)
                 if time.time() - t_credit >= a.credit_every:
                     t_credit, others = time.time(), []
                     if pool is not None:
@@ -2045,7 +2049,7 @@ def play(a):
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if dump is not None:
-                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, np.zeros(n, np.float32))
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, reads)
             if (stuck | astray).any():
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
@@ -2241,6 +2245,7 @@ def play_args(argv):
     ap.add_argument("--credit-from", default="", help="a statistics file of earlier play to start from (it also fixes the scaling of the state, which pooled processes must share)")
     ap.add_argument("--credit-pool", default="", help="a folder shared by processes that learn as one: each writes its own statistics there and solves on the sum of all")
     ap.add_argument("--credit-every", type=float, default=120.0)
+    ap.add_argument("--credit-read", default="", help="a read of the trunk state taught by the teacher (a file holding w and b in raw-state units): Credit is paid --pw times its change over 3 s in place of the progress sense's; the dump's peak column records it (empty: the progress sense)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
     ap.add_argument("--cons-w", type=float, default=20.0, help="weight of the world model's consistency with the trunk's own next states")

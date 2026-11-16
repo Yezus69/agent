@@ -1,4 +1,4 @@
-# State (2026-11-15, 20:15): 1 star of 120, no second star, and the first entry into a level new to the lineage. Every run before tonight booted all bodies into a blank game save, so Bob-omb Battlefield was the only course any body could enter; the lineage's game save now persists (`--lineage`, R619): every body boots holding the star, and the network alone walks into Whomp's Fortress 2-4 times a body-hour and, in 422.8 body-hours, into the slide's room 20 times and once into its window: one body rode Princess's Secret Slide two thirds of the way down and fell off (R620). No new star. **What binds: the agent's only progress sense, taught for the BoB star, pays entering any course, is flat inside one, and reads the slide's room (2.01) below the lobby (2.32): nothing pulls bodies toward a star they do not hold, so the slide's window is jumped once in 20 visits to a room visited 0.047 times a body-hour.** Read this, then AGENTS.md
+# State (2026-11-15, 23:50): 1 star of 120, no second star. The lineage's game save persists (`--lineage`, R619), so every body boots holding the star; the network alone enters the slide's room 0.05 times a body-hour and rode the slide once (R620). Tonight the teacher was used as goal-setter and frontier labeller (R621, 1.13 M tokens, all before play): asked for the star with the fewest and easiest remaining steps it named the slide; rounds chosen by its own taught read walked the labels to the door, the room and the slide without telemetry; the read of the agent's state passed its path gates offline. At play the learner on it (R622, two hours, three arms) left the courses (BoB -58 percent), stood and looked around (C-up 0.29 against 0.20), and reached the slide's room no more than the learner on the old sense (3 lives against 6; twin 2); no star. **What binds: the read is a read of views (first-person frames read 0.8 SD high; camera buttons carry 42 percent of the learner's step), and with one slide life labelled it does not rise down the slide.** Read this, then AGENTS.md
 
 **Disk: 1.9 TB free after the cleanup of 11-14 evening** (the owner's order; `runs/CLEANUP_LOG.md`, every path in
 `runs/lab/CLEANUP_2026-11-14_bulk.txt`): the frame archives and state dumps of runs before 11-14 are gone (1,626 GB), and the
@@ -48,6 +48,34 @@ practice routine, no draws.
   cloning by a weak advantage cloned pads that fell as fast as pads that crossed (10-04). Fitting the policy to
   search's implied choices changed nothing on the route and cemented standing (R595). Credit from the agent's own
   counters reaches the bodies it was given and not others (R562).
+
+**The teacher used sparingly, distilled into a read (R621-R622, 11-15 night; `runs/lab/H1-save/20261115/teach` and `run`; plan,
+gates and predictions written first: `teach/plan.json`, `run/prediction.json`).** The owner's direction that evening: use the
+teacher, but smartly, so that the same code serves later games, simulators and robots; LLMs are strong priors and cost money.
+
+- **The interface, the same for any game.** (1) Goal, one call: the teacher names the goal with the fewest and easiest remaining
+  steps for this player, from moments of its own play drawn evenly over clusters of its own state, and writes observable
+  milestones (asked by where the agent spends time, it named the BoB summit; asked this way, the slide). (2) Labels, in rounds,
+  on recorded play only: 96 frames a call (two to four stretches of one life in time order plus 4 fixed anchors), milestone
+  and progress per frame, about 136 tokens a labelled frame. (3) What gets asked is chosen by the agent's own state and its own
+  taught read, never by telemetry: round 1 by coverage of its state cells, then the read's highest moments, then one stretch per
+  cluster of the read's top 2 percent from the member least like anything labelled, then stretches running on after the read's
+  top. (4) A closed-form ridge read of the trunk state (milestone index with equal weight per level, progress demeaned within
+  each stretch); `--credit-read` pays its 3-s change to `Credit` in place of the old sense's. The teacher is never called at play.
+- **What the rounds found** (R621, 1,128,206 tokens in 87 calls): the agent's own novelty, its state cells and its eyes' features
+  do not mark the slide's room as rare, though its state separates the room linearly (0.994 held out); each round moved the
+  labels one milestone (door at round 2, room at round 3, the slide life at round 4); read v6 orders lobby 5.5 < stairs 6.8 <
+  upper floor 7.3 < door 7.2-7.8 < room 8.4 < slide 10.6, rises across the window warp, and reads courses low. Gates failed as
+  written: the slide's door above Whomp's door 0.63, the 'balcony' mask 0.44. The learner's step on it predicts held-out
+  processes 9 of 9.
+- **At play** (R622: R learner on the read, O learner on the old sense, F frozen twin; 185, 236 and 184 body-hours; R2 and F1 cut at
+  minute 55 by the pool's OOM kill): room lives 3, 6 and 2; door lives 18, 9 and 13; slide entries 1, 1, 0; no star. R left the
+  courses (BoB 7.3 against 17.2 per body-hour), stood more (still 0.57 against 0.45) and looked around (C-up 0.29 against 0.20).
+  R's slide visit stood 583 s on the slide's flat start and fell off 23 s into the descent.
+- **What binds.** Views: first-person frames read 0.8 SD above other views of the same place, and camera buttons are 42 percent
+  of the step (still-stick invariance pairs did not change it). The descent: one labelled slide life gives the read no slope
+  down the slide. The room: 3-6 lives in about 200 body-hours.
+- Memory: nine processes with learners and recording overran the 96 GiB pool once (peak 93.8 GB). Use six processes, or 24 bodies.
 
 **The lineage's game save (R619, 11-15 evening; `runs/lab/H1-save/20261115`; predictions and odds written first, `test/prediction.json`).**
 
@@ -414,6 +442,10 @@ star after 767 s and lost bodies are no longer recycled (R591).
   minutes, 66 GB of the pool, 5 GB of disk a process). Read with `read_play.py ref=<runs> <control>=<runs> <arm>=<runs>`
   (new and rare ground and new actions per life and per body-hour), then `where.py` (water, dry, by level) and a sheet
   (`alone/sheet.py`): the count alone called water and wall corners new ground.
+- **The teacher-taught read** (R621-R622): `teach/ask.py goal|round|stills|centered <dir> <budget> ...` (the teacher, on recorded play
+  only, hard token cap), `teach/fit.py <dir> <out.pt>` (closed-form ridge, folds by run), `teach/gate.py <dir> <read.pt>` (telemetry
+  scores only), `teach/cache_read.py` and `teach/adv_read.py gate|step|stats` (the learner's step on the read, held-out checks, the
+  pool seed). At play add `--credit-read <read.pt>` to the learner's command; the dump's `peak` column records the read.
 - **The lineage's save** (R619): add `--lineage runs/core/saves/lineage/sm64_save_file.bin` to any command; the log's first line
   gives each body's star count after the merge, and each save adds a `lineage_stars` line. Star rates on it are not comparable with
   runs on blank saves (only a new star pays). Reads: `runs/lab/H1-save/20261115/test/read_levels.py L=<runs> B=<runs>` (levels per
@@ -451,25 +483,14 @@ star after 767 s and lost bodies are no longer recycled (R591).
 
 ## Next, in order
 
-0. **The next star is the slide's (asked of the owner 11-15 evening; nothing started).** With the save, the nearest star the agent
-   does not have is the first of the Princess's Secret Slide: no enemies, a fall costs no life, the slide carries Mario, the box
-   in the end room breaks on a jump. The agent alone already gets there: 20 visits to its room and 1 entry in 422.8 body-hours,
-   and that entry rode two thirds of the slide. What binds is that nothing pulls bodies toward it (the progress sense reads the
-   room 2.01 against the lobby 2.32), while once inside the same sense pays the slide (5.72) and would punish falling off it.
-   My recommendation: a sense toward a star the agent does not hold, taught where the bodies already roam. The teacher rates
-   about 2,000 frames of lineage-save play, drawn evenly over clusters of the agent's own state (not by telemetry; the full
-   frames of `test/L2`, plus the slide room's and the slide's own frames, 96 px, from `test/L0` and `lost/on2`), under one
-   sentence: the next star Mario does not hold; frames where it cannot see Mario are dropped. A ridge read of the trunk state is
-   fitted in closed form and gated offline (held-out bodies; the share of ordinary moments it marks high; whether it ranks the
-   slide's door and room above the lobby, telemetry scoring only). `Credit` is paid its change in place of the BoB-taught
-   sense's: the network alone learning on the lineage save for two hours against its frozen twin. Price: about 1 M teacher
-   tokens (cap 1.5 M), two hours of build and gates before any token is spent on play, a two-hour run (needs the owner's yes).
-   My odds, worked from the rates above (about 0.15 of entries ending in the star: the end room reached about 0.3, the box and
-   the star about 0.5; one entry seen, so this is the weakest number): the learning arm takes the slide's star in that run 0.12
-   (room visits rising three times or more 0.3); either arm, the twin's own play included, 0.2; three or more slide entries in
-   the learning arm 0.4. For comparison, frozen play alone at today's rates on all three cards for two hours (about 560
-   body-hours) expects 1.3 entries and has about 0.17 for the star: by the agent's own play, with nothing learned from it. The
-   fortress's stars stay out of reach this way: its climb is +3,328 with a fall on every side.
+0. **The slide's star, after R622 (the owner decides).** The two things that bound the read at play, in order: views and the
+   descent. My recommendation, one round: (a) make the read blind to the view by pairs from the agent's own pads - states across
+   a camera-only press (a C button with the stick still and no A, B or Z) get equal reads - and gate the camera's share of the
+   step below 20 percent before any play; (b) one labelling round on R622's own recordings, chosen as before by the read's top
+   and distance from labels, which now holds two slide visits (R1 body 3, 606 s; O1 body 10, 200 s), so the read gets a slope
+   down the slide. About 100-150 k teacher tokens, an hour of build and gates, then the same two-hour test with six processes.
+   My odds: the slide's star 0.10; room lives in the read arm at least twice the twin's 0.3. If the camera share cannot be
+   brought under 20 percent, no run.
 
 1. **Where the drive stands (11-15 evening; with the save, its nearest unworn ground is no longer only beside the start).** Not asked for and not started; the owner decides. The one
    thing R618 left unmeasured is whether pooled play moves the drive outward: `Credit` with U's change in its outcome
