@@ -1379,6 +1379,130 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     save(run / f"ckpt_u{updates}.pt")
 
 
+RL_NAMES = ("pi.", "eff.", "fast_", "v.", "best_")
+
+
+def rl_state(net):
+    return {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(RL_NAMES)}
+
+
+def rl_learn(a):
+    import copy
+    from couch.agent.one import EFF, Tape, Vault, returns, rl_batch, rl_loss, sil_loss, tape_windows
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    dev = torch.device(a.learn_device)
+    torch.cuda.set_device(dev)
+    run, pool = Path(a.run), Path(a.rl_pool)
+    run.mkdir(parents=True, exist_ok=True)
+    pool.mkdir(parents=True, exist_ok=True)
+    (run / "STOP").unlink(missing_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
+    net, s0 = load_net(a.ckpt, dev)
+    prior = (load_net(a.rl_prior, dev)[0] if a.rl_prior else copy.deepcopy(net)).eval()
+    for p_ in prior.parameters():
+        p_.requires_grad_(False)
+    if a.rl_fresh_v:
+        with torch.no_grad():
+            net.v[-1].weight.zero_()
+            net.v[-1].bias.zero_()
+    for name, p_ in net.named_parameters():
+        p_.requires_grad_(name.startswith(RL_NAMES))
+    pol = [p_ for name, p_ in net.named_parameters() if name.startswith(("pi.", "eff.", "fast_"))]
+    cri = [p_ for name, p_ in net.named_parameters() if name.startswith(("v.", "best_"))]
+    opt = torch.optim.Adam([{"params": pol, "lr": a.rl_lr}, {"params": cri, "lr": a.rl_vlr}], eps=1e-6)
+    th = TwoHot().to(dev)
+    rng = np.random.default_rng([a.seed, 29])
+    P, T, B = EFF, a.rl_T, a.rl_bs
+    tapes, t0s, scan, vault = {}, {}, {}, Vault(a.rl_vault)
+    if a.rl_vault_from:
+        vault.lives = torch.load(a.rl_vault_from, weights_only=False)[:a.rl_vault]
+    scale, updates, t_scan, skips = 1.0, 0, 0.0, 0
+    json.dump(vars(a), open(run / "config.json", "w"), indent=1)
+
+    def pub():
+        tmp = pool / "policy.tmp"
+        torch.save({"rl": rl_state(net), "updates": updates, "scale": scale}, tmp)
+        tmp.replace(pool / "policy.pt")
+    pub()
+    t0 = t_pub = t_log = time.time()
+    acc, cnt = collections.Counter(), 0
+    while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60):
+        if time.time() - t_scan >= 20:
+            t_scan = time.time()
+            for m in sorted(pool.glob("*/meta.json")):
+                if m.parent.name not in tapes:
+                    tp = Tape(str(m.parent))
+                    tapes[m.parent.name], t0s[m.parent.name], scan[m.parent.name] = tp, tp.t, [tp.t, np.full(tp.n, -1, np.int64), tp.lid[(tp.t - 1) % tp.c].copy() if tp.t else np.full(tp.n, -1)]
+            for name, tp in tapes.items():
+                s_, start, lid0 = scan[name]
+                hi = tp.t - a.rl_lag
+                if hi <= s_:
+                    continue
+                rows = np.arange(s_, hi)
+                L = tp.lid[rows % tp.c]
+                for b in range(tp.n):
+                    ch = np.flatnonzero(np.diff(np.r_[lid0[b], L[:, b]]) != 0)
+                    for c_ in ch:
+                        end_row = rows[c_] - 1
+                        if start[b] >= 0 and start[b] > tp.t - tp.c + 1 and end_row - start[b] > P + T + 2:
+                            k = np.arange(start[b], end_row + 1) % tp.c
+                            life = {key: np.asarray(getattr(tp, key)[k, b]).copy() for key in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "best")}
+                            score = float(life["best"].max()) + 100.0 * float((life["rew"] >= 0.5 * a.star_pay).any())
+                            if score > a.rl_vault_min:
+                                life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.rl_gamma)
+                                vault.offer(score, life)
+                        start[b] = rows[c_]
+                    if len(L):
+                        lid0[b] = L[-1, b]
+                scan[name][0] = hi
+        if not tapes:
+            time.sleep(2.0)
+            continue
+        new = sum((tp.t - t0s[name]) * tp.n for name, tp in tapes.items())
+        if updates * B * T > new * a.rl_ratio:
+            time.sleep(0.05)
+            continue
+        bt = tape_windows(list(tapes.values()), rng, B, T, P, a.rl_lag)
+        if bt is None:
+            time.sleep(1.0)
+            continue
+        loss, st, vs, valid = rl_loss(net, prior, th, rl_batch(bt, dev), P, a.rl_gamma, a.rl_lam, scale, a.rl_ent, a.rl_kl, pi_on=updates >= a.rl_warm)
+        if a.rl_sil > 0 and updates >= a.rl_warm:
+            vb = vault.windows(rng, max(1, B // 4), T, P)
+            if vb is not None:
+                l_sil, s_sil = sil_loss(net, th, rl_batch(vb, dev), P, scale)
+                loss = loss + a.rl_sil * l_sil
+                st |= s_sil
+        gn = finite_step(net, opt, loss, clip=a.rl_clip)
+        if gn is None:
+            skips += 1
+            if skips > 50:
+                raise SystemExit("50 updates in a row with a non-finite loss or gradient")
+            continue
+        skips = 0
+        updates += 1
+        cnt += 1
+        if valid.any():
+            q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
+            scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0])) if updates > 1 else max(1.0, float(q[1] - q[0]))
+        for k, v in (st | {"g": gn}).items():
+            acc[k] += v
+        now = time.time()
+        if now - t_pub >= a.pub_every:
+            pub()
+            t_pub = now
+        if now - t_log >= a.log_every:
+            row = {"minutes": round((now - t0) / 60, 2), "updates": updates, "updates_per_s": round(cnt / (now - t_log), 2), "scale": round(scale, 4), "tapes": len(tapes),
+                   "new_rows": int(new), "vault": len(vault.lives), "vault_top": [round(s_, 2) for s_, _ in vault.lives[:5]]} | {k: round(v / cnt, 5) for k, v in acc.items()}
+            jsonl(run / "learn.jsonl", row)
+            print(json.dumps(row), flush=True)
+            acc, cnt, t_log = collections.Counter(), 0, now
+    pub()
+    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)), "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", [])},
+               run / "net_rl.pt")
+    torch.save(vault.lives, run / "vault.pt")
+
+
 @torch.no_grad()
 def rebuild(net, cache, ring, dev, group=4):
     from couch.agent.one import Cache
@@ -1498,6 +1622,19 @@ def play(a):
             dump.pay(row, i, v, 2 if death else 1 if counter else 0)
             return paid_d(row, i, v, death=death, counter=counter)
         ring.reward = dumped
+    tape = None
+    if a.rl_pool:
+        from couch.agent.one import Tape
+        if not a.frozen or not a.read or a.ev_pay > 0:
+            raise SystemExit("--rl-pool plays with --frozen 1 (the learning process is rl_learn), a taught --read for the progress pay, and --ev-pay 0")
+        tape = Tape(str(Path(a.rl_pool) / run.name), n, net.d, a.rl_cap, create=True)
+        paid_t, off_t = ring.reward, ring.t
+
+        def taped(row, i, v, death=False, counter=False):
+            tape.pay(row - off_t, i, v)
+            return paid_t(row, i, v, death=death, counter=counter)
+        ring.reward = taped
+        rl_s, rl_m, rl_mt, rl_up, read_mt = np.zeros(n, np.float32), np.zeros(n, np.float32), 0, -1, Path(a.read).stat().st_mtime_ns
     credit, cstat = Credit(net.d, n, dev, a.credit_from, pw=a.pw) if a.credit > 0 else None, {}
     teach_read = Read(a.read or a.credit_read, dev) if a.read or a.credit_read else None
     reads = np.zeros(n, np.float32)
@@ -1715,6 +1852,8 @@ def play(a):
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
             row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, prev_kind, lives.lid.astype(np.int32), sc)
             ring.gid[row % ring.c] = gid
+            if tape is not None:
+                tape.open(t)
             hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + NB] > 0).astype(np.float32)], 1)
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             blind, stuck = unstick(blind, lives_seen, first, a.stuck)
@@ -1729,6 +1868,8 @@ def play(a):
                     acc["late"] += int(not ok)
                     if way is not None:
                         way.pay(int(e["a"]), int(e["body"]), -a.death_cost, death=True)
+                    if tape is not None:
+                        tape.end(int(e["a"]), t, int(e["body"]))
                     end(e["body"], "death")
                 jsonl(run / "events.jsonl", {"kind": e["kind"], "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
             if counters is not None and senses.read is not None:
@@ -1756,6 +1897,8 @@ def play(a):
                             way.due.add(int(way.past[-1]["lay"][-1]))
                         if lives.start[i] <= tick:
                             lives.star_at[(int(i), int(lives.lid[i]))] = int(tick)
+                            if tape is not None:
+                                tape.end(int(tick), t, int(i))
                             end(int(i), "star")
                         else:
                             lives.mark_star(int(i), int(tick))
@@ -1789,7 +1932,7 @@ def play(a):
                     ring.vp[row % ring.c] = symexp(fo[:, 0].clamp(0.0, 8.0)).cpu().numpy().astype(np.float16)
                     ring.wp[row % ring.c] = torch.sigmoid(net.win(h + gs).float()[:, 0]).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
-                phi = teach_read(h) if a.read else net.prog(h + gs).float()[:, 0]
+                phi = teach_read(h, a.rl_ucb if tape is not None else 0.0) if a.read else net.prog(h + gs).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
@@ -1844,15 +1987,29 @@ def play(a):
             reads = np.where(born, rd_np, np.where(lit_now | (teach_read is None), 0.9 * reads + 0.1 * rd_np, reads))
             fpay.lay = lay_now
             for i, v in fpay(phis, lit_now):
+                if tape is not None:
+                    continue
                 lives.paid[i] += v
                 acc["own_up"] += v
                 ring.reward(row, i, v)
+            if tape is not None:
+                rl_s = np.where(born, phi_np, np.where(lit_now, 0.9 * rl_s + 0.1 * phi_np, rl_s)).astype(np.float32)
+                rl_m = np.where(born, rl_s, rl_m)
+                rl_best = rl_m.copy()
+                gain = np.where(lit_now & ~born, np.maximum(rl_s - rl_m, 0.0), 0.0)
+                rl_m = np.maximum(rl_m, np.where(lit_now, rl_s, rl_m))
+                for i in np.flatnonzero(gain > 1e-4):
+                    tape.pay(t, int(i), float(a.rl_w * gain[i]))
+                    lives.paid[i] += float(a.rl_w * gain[i])
+                    acc["own_up"] += float(a.rl_w * gain[i])
             t_dark[~lit_now] = t
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.thr(a.lost_q), lit_now, born, 10 * a.lost_s)
             astray &= t - t_dark > 100
             for i in np.flatnonzero(astray):
                 acc["lost"] += 1
                 ring.reward(row, int(i), -a.death_cost)
+                if tape is not None:
+                    tape.end(t, t, int(i))
                 lives.paid[i] -= a.death_cost
                 jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lost", "phi": round(float(phis[i]), 3)})
             if a.ev_pay > 0:
@@ -2022,6 +2179,8 @@ def play(a):
             secs["plan"] += c4 - c3
             if learn:
                 ring.pp[row % ring.c] = pp
+            if tape is not None:
+                tape.fill(t, h.float().cpu().numpy().astype(np.float16), hp, pp, fresh, lit_now, lives.lid.astype(np.int32), rl_best)
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
             acc["v"] += float(vt_np.mean())
             if thinker is not None:
@@ -2087,6 +2246,24 @@ def play(a):
                 if not p.is_alive():
                     raise RuntimeError(f"a learning process exited with code {p.exitcode}")
             if time.time() - t_load >= a.pub_every:
+                if tape is not None and Path(a.read).stat().st_mtime_ns != read_mt:
+                    try:
+                        teach_read, read_mt = Read(a.read, dev), Path(a.read).stat().st_mtime_ns
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            rl_s = teach_read(h, a.rl_ucb).float().cpu().numpy()
+                        rl_m = rl_s.copy()
+                        jsonl(run / "events.jsonl", {"kind": "read", "tick": int(t), "mean": round(float(rl_s.mean()), 3)})
+                    except Exception as e_:
+                        print(json.dumps({"read_load_failed": repr(e_)}), flush=True)
+                pol_f = Path(a.rl_pool) / "policy.pt" if tape is not None else None
+                if pol_f is not None and pol_f.exists() and pol_f.stat().st_mtime_ns != rl_mt:
+                    try:
+                        rl_mt = pol_f.stat().st_mtime_ns
+                        got = torch.load(pol_f, map_location=dev, weights_only=False)
+                        net.load_state_dict(got["rl"], strict=False)
+                        rl_up = int(got["updates"])
+                    except Exception as e_:
+                        print(json.dumps({"policy_load_failed": repr(e_)}), flush=True)
                 if learn and (run / "pub.pt").exists():
                     mt = (run / "pub.pt").stat().st_mtime_ns
                     if mt != m_pub:
@@ -2123,6 +2300,9 @@ def play(a):
                     rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fits": fits}
                 if credit is not None:
                     rowl["credit"] = cstat | {"decisions": int(credit.s["n"])}
+                if tape is not None:
+                    rowl["rl"] = {"tape_t": tape.t, "rl_updates": rl_up, "best_mean": round(float(rl_m.mean()), 3), "best_max": round(float(rl_m.max()), 3),
+                                  "read_mean": round(float(rl_s.mean()), 3)}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "attempts": acc["att"], "att_ended": acc["att_end"],
@@ -2340,6 +2520,29 @@ def play_args(argv):
     ap.add_argument("--zoom-after", type=float, default=5.0)
     ap.add_argument("--event-pay", type=float, default=0.3, help="pay of a step toward another star (Terra's check or review); the current star's steps pay --check-pay")
     ap.add_argument("--events-max", type=int, default=4)
+    ap.add_argument("--rl-pool", default="", help="a shared folder (on /dev/shm) where every play process writes its tape of trunk states, pads, policy probabilities and pays, and from which it loads the policy rl_learn publishes")
+    ap.add_argument("--rl-learn", type=int, default=0, help="1: this process is the learner of the pool: it plays no game and trains the network's policy and value heads by V-trace on every tape in --rl-pool")
+    ap.add_argument("--rl-cap", type=int, default=16384, help="tape rows per body")
+    ap.add_argument("--rl-w", type=float, default=1.0, help="pay per unit of the taught read by which a life beats its own best so far")
+    ap.add_argument("--rl-T", type=int, default=80)
+    ap.add_argument("--rl-bs", type=int, default=96)
+    ap.add_argument("--rl-lr", type=float, default=5e-5)
+    ap.add_argument("--rl-vlr", type=float, default=3e-4)
+    ap.add_argument("--rl-gamma", type=float, default=0.995)
+    ap.add_argument("--rl-lam", type=float, default=0.95)
+    ap.add_argument("--rl-ent", type=float, default=0.0, help="entropy bonus; 0 by default because a bonus on seven button probabilities pushes every button toward pressed half the time (C-up rose 0.098 to 0.117 offline in 100 updates); the KL to the starting policy keeps it from collapsing")
+    ap.add_argument("--rl-kl", type=float, default=0.05, help="weight of the KL from the starting policy to the learning one")
+    ap.add_argument("--rl-sil", type=float, default=0.5, help="weight of self-imitation on the vault of the best lives")
+    ap.add_argument("--rl-vault", type=int, default=64)
+    ap.add_argument("--rl-vault-min", type=float, default=0.5, help="a life enters the vault when the furthest point of the taught read it reached (plus 100 for a star) is above this")
+    ap.add_argument("--rl-ratio", type=float, default=4.0, help="transitions trained per transition played")
+    ap.add_argument("--rl-lag", type=int, default=400, help="rows a tape row waits before training, so late pays (stars after 300 ticks, deaths after 60+) land first")
+    ap.add_argument("--rl-warm", type=int, default=300, help="value-only updates before the policy moves")
+    ap.add_argument("--rl-clip", type=float, default=1.0)
+    ap.add_argument("--rl-fresh-v", type=int, default=1, help="1: zero the value head's last layer at the start (the pays differ from what it learned)")
+    ap.add_argument("--rl-ucb", type=float, default=0.0, help="the progress pay reads the taught read's mean plus this many standard deviations of its heads, so ground the teacher has not labelled yet, where the heads disagree, pays a body to go and look")
+    ap.add_argument("--rl-prior", default="", help="the network whose policy the KL holds the learner near (empty: --ckpt); a resumed learner keeps the first start network here")
+    ap.add_argument("--rl-vault-from", default="", help="a vault.pt of an earlier learner: its best lives are kept and imitated from the start")
     a = ap.parse_args(argv)
     if a.rt and not a.frozen:
         raise SystemExit("real-time play is for frozen reads (H5); training runs lock-step")
@@ -2347,7 +2550,8 @@ def play_args(argv):
 
 
 def main():
-    play(play_args(sys.argv[1:]))
+    a = play_args(sys.argv[1:])
+    rl_learn(a) if a.rl_learn else play(a)
 
 
 if __name__ == "__main__":

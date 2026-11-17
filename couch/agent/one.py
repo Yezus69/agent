@@ -39,7 +39,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.", "best_")
 NLAY = 8
 CGAMMA = 0.97
 NEAR = 100
@@ -242,6 +242,11 @@ class Net(nn.Module):
         self.register_buffer("words", torch.zeros(NSAY, WORDS))
         nn.init.constant_(self.dead[-1].bias, -4.0)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
+        self.best_w, self.best_b = nn.Parameter(torch.zeros(d)), nn.Parameter(torch.zeros(d))
+
+    def critic(self, h, best, th):
+        lg = self.v(h + best.unsqueeze(-1).to(h.dtype) * self.best_w + self.best_b).view(*h.shape[:-1], 2, BINS)
+        return lg, th.mean(lg).mean(-1)
 
     def told(self, gid):
         return self.say(self.words[gid.long().clamp(min=0)]) * (gid >= 0).unsqueeze(-1)
@@ -1748,12 +1753,13 @@ class Read:
             self.w, self.b = z["w"].float(), float(z["b"])
 
     @torch.no_grad()
-    def __call__(self, h):
+    def __call__(self, h, ucb=0.0):
         h = h.float()
         if self.w is not None:
             return h @ self.w + self.b
         x = (h - self.mu) / self.sd
-        return self.scale * torch.stack([m(x).float().clamp(-self.cap, self.cap).sum(-1) for m in self.nets]).mean(0)
+        o = self.scale * torch.stack([m(x).float().clamp(-self.cap, self.cap).sum(-1) for m in self.nets])
+        return o.mean(0) + ucb * o.std(0) if ucb and len(self.nets) > 1 else o.mean(0)
 
 
 class Field:
@@ -1867,3 +1873,201 @@ class Credit:
         tmp = str(path) + ".tmp"
         torch.save({k: (v.float().cpu() if k == "T" else v.cpu()) if torch.is_tensor(v) else v for k, v in self.s.items()} | {"mu": self.mu.cpu(), "sd": self.sd.cpu()}, tmp)
         os.replace(tmp, path)
+
+
+TAPE = {"h": ((), np.float16), "pad": ((1 + NB,), np.uint8), "mu": ((NA,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "best": ((), np.float32)}
+TAPE_KEYS = ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "best")
+
+
+class Tape:
+    def __init__(self, path=None, n=0, d=0, cap=0, create=False):
+        self.path = path
+        if path is None or create:
+            self.n, self.d, self.c = n, d, cap
+            if path is not None:
+                os.makedirs(path, exist_ok=True)
+                json.dump({"n": n, "d": d, "cap": cap}, open(os.path.join(path, "meta.json"), "w"))
+        else:
+            m = json.load(open(os.path.join(path, "meta.json")))
+            self.n, self.d, self.c = m["n"], m["d"], m["cap"]
+        for k, (s, dt) in TAPE.items():
+            shape = (self.c, self.n) + ((self.d,) if k == "h" else s)
+            if path is None:
+                arr = np.zeros(shape, dt)
+            else:
+                arr = np.lib.format.open_memmap(os.path.join(path, f"{k}.npy"), mode="w+" if create else "r+", dtype=dt, shape=shape if create else None)
+            setattr(self, k, arr)
+        self.head = np.zeros(1, np.int64) if path is None else np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r+", dtype=np.int64, shape=(1,) if create else None)
+        if path is None or create:
+            self.ok[:] = False
+
+    @property
+    def t(self):
+        return int(self.head[0])
+
+    def live(self, t):
+        return self.t - self.c < t <= self.t
+
+    def open(self, t):
+        k = t % self.c
+        self.rew[k], self.cut[k], self.ok[k] = 0.0, False, True
+
+    def fill(self, t, h, pad, mu, fresh, lit, lid, best):
+        k = t % self.c
+        self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.best[k] = h, pad, mu, fresh, lit, lid, best
+        self.head[0] = t + 1
+
+    def pay(self, t, i, v):
+        if self.t - self.c < t <= self.t:
+            self.rew[t % self.c, i] += v
+            return True
+        return False
+
+    def end(self, a, t, i):
+        if not self.t - self.c < a <= self.t:
+            return False
+        self.cut[a % self.c, i] = True
+        if t > a:
+            self.ok[np.arange(a + 1, t + 1) % self.c, i] = False
+        return True
+
+
+def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
+    spans = []
+    for tp in tapes:
+        lo, hi = max(0, tp.t - tp.c + 1) + P, tp.t - lag - T - 1
+        spans.append((lo, hi, max(0, hi - lo) * tp.n))
+    w = np.array([s[2] for s in spans], np.float64)
+    if w.sum() <= 0:
+        return None
+    k = rng.choice(len(tapes), size=B, p=w / w.sum())
+    out = {key: [] for key in TAPE_KEYS}
+    for j in k:
+        tp, (lo, hi, _) = tapes[j], spans[j]
+        s, b = int(rng.integers(lo, hi)), int(rng.integers(tp.n))
+        rows = np.arange(s - P, s + T + 1) % tp.c
+        for key in TAPE_KEYS:
+            out[key].append(getattr(tp, key)[rows, b])
+    return {key: np.stack(v) for key, v in out.items()}
+
+
+def logp_probs(pp, a):
+    s, bits = a[..., 0].long(), (a[..., 1:1 + NB] > 0).float()
+    ps = pp[..., :STICK].float().gather(-1, s.unsqueeze(-1)).squeeze(-1)
+    b = pp[..., STICK:].float()
+    return ps.clamp(min=1e-6).log() + (bits * b.clamp(min=1e-6).log() + (1 - bits) * (1 - b).clamp(min=1e-6).log()).sum(-1)
+
+
+def entropy(logits):
+    p, b = policy(logits)
+    return -(p * p.log()).sum(-1) - (b * b.log() + (1 - b) * (1 - b).log()).sum(-1)
+
+
+@torch.no_grad()
+def vtrace(v, r, disc, rho, lam=0.95, rho_bar=1.0, c_bar=1.0):
+    rc, cc = rho.clamp(max=rho_bar), lam * rho.clamp(max=c_bar)
+    delta = rc * (r + disc * v[:, 1:] - v[:, :-1])
+    out, acc = torch.zeros_like(delta), torch.zeros_like(delta[:, 0])
+    for t in range(delta.shape[1] - 1, -1, -1):
+        acc = delta[:, t] + disc[:, t] * cc[:, t] * acc
+        out[:, t] = acc
+    vs = v[:, :-1] + out
+    return vs, r + disc * torch.cat([vs[:, 1:], v[:, -1:]], 1) - v[:, :-1]
+
+
+def rl_batch(bt, dev):
+    return {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+
+
+def rl_parts(net, th, bt, P, gamma):
+    h, pad = bt["h"], bt["pad"]
+    L = h.shape[1]
+    T = L - P - 1
+    bits = (pad[..., 1:1 + NB] > 0).float()
+    ef = bits.unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
+    hs = h[:, P:P + T].float()
+    lg = net.act(hs, ef).float()
+    vlg, v = net.critic(h[:, P:].float(), bt["best"][:, P:].float(), th)
+    a = pad[:, P:P + T]
+    lp = logp(lg, a)
+    lid, cut = bt["lid"], bt["cut"]
+    same = lid[:, P + 1:P + T + 1] == lid[:, P:P + T]
+    f = bt["fresh"][:, P:P + T] & bt["lit"][:, P:P + T]
+    valid = bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same
+    r = bt["rew"][:, P + 1:P + T + 1].float() * same
+    disc = gamma * (same & ~cut[:, P + 1:P + T + 1]).float()
+    return dict(hs=hs, ef=ef, lg=lg, vlg=vlg, v=v, a=a, lp=lp, f=f, valid=valid, r=r, disc=disc)
+
+
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.05, pi_on=True):
+    q = rl_parts(net, th, bt, P, gamma)
+    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"])
+    rho = torch.where(q["f"], (q["lp"].detach() - lmu).clamp(max=20).exp(), torch.ones_like(lmu))
+    vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho, lam)
+    vm = q["valid"].float()
+    dm = (q["valid"] & q["f"]).float()
+    nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
+    l_v = ((th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)) * vm).sum() / nv
+    l_pg = -(rho.clamp(max=1.0) * (adv / scale) * q["lp"] * dm).sum() / nd
+    ent = entropy(q["lg"])
+    with torch.no_grad():
+        p0 = probs(prior.act(q["hs"], q["ef"]).float())
+    kl = kl_probs(p0, q["lg"])
+    l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
+    loss = l_v + ((l_pg + ent_w * l_ent + kl_w * l_kl) if pi_on else 0.0)
+    with torch.no_grad():
+        ps, pb = policy(q["lg"])
+        st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
+              "rho_clip": float(((rho > 1) * dm).sum() / nd), "adv_sd": float(((adv - (adv * vm).sum() / nv) ** 2 * vm).sum().div(nv).sqrt()),
+              "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "v_max": float(q["v"].max()), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
+              "p_still": float((ps[..., 12] * dm).sum() / nd), "p_cup": float((pb[..., 5] * dm).sum() / nd), "decisions": float(nd), "rows": float(nv)}
+    return loss, st, vs.detach(), q["valid"]
+
+
+def sil_loss(net, th, bt, P, scale=1.0):
+    q = rl_parts(net, th, bt, P, 1.0)
+    R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
+    v = q["v"][:, :-1]
+    gap = (R - v.detach()).clamp(min=0.0)
+    dm = (q["valid"] & q["f"] & (gap > 0)).float()
+    vm = (q["valid"] & (gap > 0)).float()
+    l_pi = -(gap / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
+    l_v = ((th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)) * vm).sum() / vm.sum().clamp(min=1.0)
+    return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi), "sil_v": float(l_v), "sil_rows": float(dm.sum())}
+
+
+def returns(rew, cut, lid, gamma):
+    R, acc = np.zeros(len(rew), np.float32), 0.0
+    for t in range(len(rew) - 1, -1, -1):
+        if t == len(rew) - 1 or cut[t] or lid[t + 1] != lid[t]:
+            acc = 0.0
+        else:
+            acc = rew[t + 1] + gamma * acc
+        R[t] = acc
+    return R
+
+
+class Vault:
+    def __init__(self, k=64, longest=4000):
+        self.k, self.longest, self.lives = k, longest, []
+
+    def offer(self, score, life):
+        if len(self.lives) >= self.k and score <= self.lives[-1][0]:
+            return False
+        self.lives.append((float(score), {key: v[-self.longest:] for key, v in life.items()}))
+        self.lives.sort(key=lambda x: -x[0])
+        del self.lives[self.k:]
+        return True
+
+    def windows(self, rng, B, T, P=EFF):
+        ok = [l for _, l in self.lives if len(l["h"]) > P + T + 1]
+        if not ok:
+            return None
+        out = {key: [] for key in TAPE_KEYS + ("ret",)}
+        for j in rng.integers(len(ok), size=B):
+            l = ok[j]
+            s = int(rng.integers(P, len(l["h"]) - T - 1))
+            for key in out:
+                out[key].append(l[key][s - P:s + T + 1])
+        return {key: np.stack(v) for key, v in out.items()}

@@ -1,0 +1,80 @@
+import glob
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+KING = np.array([1636.0, 4242.0, -5567.0])
+POST = (260.0, 1920.0)
+HEAVY = (0x08000208, 0x00000447, 0x80000589)
+BOB = 9
+BARS = (1600, 2000, 2500, 3000, 3500, 4000)
+
+
+def load(run):
+    zs, nxt = [], None
+    for f in sorted(glob.glob(str(Path(run) / "telem" / "t*.npz"))):
+        k = int(Path(f).stem[1:])
+        if nxt is not None and k != nxt:
+            break
+        with np.load(f) as z:
+            zs.append({c: z[c] for c in ("level", "pos", "action", "stars")})
+        nxt = k + len(zs[-1]["level"])
+    return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]} if zs else None
+
+
+def visits(lv):
+    m = np.r_[False, lv == BOB, False].astype(np.int8)
+    d = np.diff(m)
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+def read(run, lo=0):
+    D = load(run)
+    if D is not None and lo > 0:
+        D = {k: v[lo:] for k, v in D.items()}
+    if D is None:
+        return {"run": str(run), "body_hours": 0.0}
+    lv, pos, act, st = D["level"], D["pos"], D["action"].astype(np.int64), D["stars"].astype(np.int64)
+    T, B = lv.shape
+    tops, near, summit, held, grabs, stars, bob = [], [], 0, 0, 0, 0, 0
+    for b in range(B):
+        for s, e in visits(lv[:, b]):
+            if e - s < 20:
+                continue
+            p, a = pos[s:e, b], act[s:e, b]
+            bob += e - s
+            tops.append(float(p[:, 1].max()))
+            dist = np.linalg.norm(p - KING, axis=1)
+            near.append(float(dist.min()))
+            summit += bool(((np.hypot(p[:, 0] - KING[0], p[:, 2] - KING[2]) < 1500) & (p[:, 1] > 4000)).any())
+            hv = np.isin(a, HEAVY)
+            held += bool(hv.any())
+            grabs += int((hv[1:] & ~hv[:-1]).sum())
+            stars += int(np.clip(np.diff(st[s:e, b]), 0, None).sum())
+    chomp = deaths = 0
+    lp = Path(run) / "lives.jsonl"
+    for L in (json.loads(x) for x in open(lp)) if lp.exists() else []:
+        if L["why"] != "death" or not lo < L["end"] <= lo + T:
+            continue
+        b, e = L["body"], L["end"] - lo
+        k = np.flatnonzero(lv[max(0, e - 300):e, b] == BOB)
+        if len(k):
+            q = pos[max(0, e - 300) + k[-1], b]
+            deaths += 1
+            chomp += bool(np.hypot(q[0] - POST[0], q[2] - POST[1]) < 1200)
+    tops, near, bh = np.array(tops), np.array(near), T * B / 36000.0
+    out = {"run": str(run), "body_hours": round(bh, 2), "bob_share": round(bob / max(T * B, 1), 3), "bob_visits": len(tops),
+           "top_median": round(float(np.median(tops)), 0) if len(tops) else None, "top_max": round(float(tops.max()), 0) if len(tops) else None,
+           "nearest_king": round(float(near.min()), 0) if len(near) else None, "summit_visits": summit, "visits_holding_king": held, "grabs": grabs, "stars_in_bob": stars, "bob_deaths": deaths, "chomp_death_share": round(chomp / max(deaths, 1), 3)}
+    out |= {f"above_{y}": int((tops > y).sum()) for y in BARS}
+    out |= {f"near_{r_}": int((near < r_).sum()) for r_ in (6000, 5000, 4000, 3000)}
+    out |= {f"near_{r_}_per_bh": round(float((near < r_).sum()) / max(bh, 1e-9), 3) for r_ in (6000, 5000)}
+    out |= {f"above_{y}_per_bh": round(float((tops > y).sum()) / max(bh, 1e-9), 3) for y in (2000, 3000, 4000)}
+    return out
+
+
+if __name__ == "__main__":
+    for r in sys.argv[1:]:
+        print(json.dumps(read(r)))
