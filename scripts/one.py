@@ -1398,7 +1398,7 @@ def rl_state(net):
 
 def rl_learn(a):
     import copy
-    from couch.agent.one import EFF, Read, Tape, Vault, relabel_life, returns, rl_batch, rl_loss, sil_loss, tape_windows
+    from couch.agent.one import EFF, Read, Tape, Vault, logp, relabel_life, returns, rl_batch, rl_loss, sil_loss, tape_windows
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.learn_device)
     torch.cuda.set_device(dev)
@@ -1439,6 +1439,7 @@ def rl_learn(a):
         jsonl(run / "learn.jsonl", {"vault_rescored": len(vault.lives), "top_before": before, "top_after": [round(s_, 2) for s_, _ in vault.lives[:5]]})
     rescore()
     scale, updates, t_scan, skips = 1.0, 0, 0.0, 0
+    bc_h, refs_mt, t_refs = None, None, 0.0
     json.dump(vars(a), open(run / "config.json", "w"), indent=1)
 
     def pub():
@@ -1497,6 +1498,24 @@ def rl_learn(a):
                 l_sil, s_sil = sil_loss(net, th, rl_batch(vb, dev), P, scale)
                 loss = loss + a.rl_sil * l_sil
                 st |= s_sil
+        if a.rl_bc > 0 and a.rl_refs and updates >= a.rl_warm:
+            if time.time() - t_refs >= 60 and Path(a.rl_refs).exists() and Path(a.rl_refs).stat().st_mtime_ns != refs_mt:
+                refs_mt, t_refs = Path(a.rl_refs).stat().st_mtime_ns, time.time()
+                rs_ = [r for r in torch.load(a.rl_refs, map_location="cpu", weights_only=False)["refs"] if "h" in r and "ef" in r and "score" in r]
+                if rs_:
+                    sc_ = np.array([r["score"] for r in rs_])
+                    wr_ = np.exp((sc_ - sc_.max()) / a.rl_bc_tau)
+                    bc_h = torch.as_tensor(np.concatenate([r["h"] for r in rs_]), device=dev)
+                    bc_f = torch.as_tensor(np.concatenate([r["ef"].reshape(len(r["ef"]), -1) for r in rs_]), device=dev).float()
+                    bc_p = torch.as_tensor(np.concatenate([r["pad"] for r in rs_]), device=dev)
+                    bc_w = np.concatenate([np.full(len(r["h"]), w_ / len(r["h"])) for r, w_ in zip(rs_, wr_)])
+                    bc_w = bc_w / bc_w.sum()
+                    jsonl(run / "learn.jsonl", {"bc_refs": len(rs_), "bc_rows": int(len(bc_h)), "bc_top": [round(float(x), 2) for x in sorted(sc_)[::-1][:5]]})
+            if bc_h is not None:
+                q = torch.as_tensor(rng.choice(len(bc_w), size=B, p=bc_w), device=dev)
+                l_bc = -logp(net.act(bc_h[q].float(), bc_f[q]).float(), bc_p[q]).mean()
+                loss = loss + a.rl_bc * l_bc
+                st["bc"] = float(l_bc)
         gn = finite_step(net, opt, loss, clip=a.rl_clip)
         if gn is None:
             skips += 1
@@ -1805,6 +1824,38 @@ def play(a):
     if a.front_from:
         front.load(a.front_from)
     front.refresh(net, dev)
+    follow, f_acc = None, collections.Counter()
+    if a.follow:
+        import cv2
+        from couch.agent.one import Follow
+        refs = torch.load(a.follow, map_location="cpu", weights_only=False)["refs"]
+        follow = Follow(refs[:a.follow_n] if a.follow_n else refs, n, dev, k=a.follow_k, win=a.follow_win, thr=a.follow_thr, miss=a.follow_miss, mix=a.follow_mix)
+        f_E, f_T, f_J, f_P, f_lid, f_chk, f_mt = [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)], lives.lid.copy(), time.time(), Path(a.follow).stat().st_mtime_ns
+        f_H, f_F = [[] for _ in range(n)], [[] for _ in range(n)]
+        cdir = Path(a.follow).parent / "cand"
+        cdir.mkdir(parents=True, exist_ok=True)
+
+        def cand_out(i):
+            from_sc, ended = float(follow.sc[follow.r[i]]), bool(follow.ended[i])
+            if len(f_E[i]) < 20:
+                return 0
+            E_ = np.stack(f_E[i])
+            nov = follow.novel(E_) < a.follow_nov
+            follow.remember(E_)
+            if nov.sum() < a.follow_cand:
+                return 0
+            last = int(np.flatnonzero(nov)[-1])
+            tl = f_T[i][last]
+            js = [x for x in f_J[i] if x[0] <= tl]
+            if not js:
+                return 0
+            jp = next((x for x in reversed(js) if x[0] <= js[-1][0] - 50), js[0])
+            strip = [next((x for x in reversed(js) if x[0] <= js[-1][0] - d), js[0])[1] for d in (150, 50, 0)]
+            pads_ = np.stack(f_P[i])
+            torch.save({"e": torch.as_tensor(E_[:last + 1]), "pad": pads_[:last + 1], "h": np.stack(f_H[i][:last + 1]), "ef": np.stack(f_F[i][:last + 1]), "ticks": np.asarray(f_T[i][:last + 1]), "n_novel": int(nov.sum()), "end_tick": int(tl), "jpg_end": js[-1][1], "jpg_prev": jp[1], "jpg_strip": strip,
+                        "src": [str(run), int(i), int(f_lid[i])], "born": time.time(), "from_score": from_sc, "ended": ended, "id": f"{run.name}_{i}_{int(f_lid[i])}", "parent": follow.ids[follow.r[i]]},
+                       cdir / f"{run.name}_{i}_{int(f_lid[i])}.pt")
+            return 1
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
     a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
@@ -1977,6 +2028,9 @@ def play(a):
                 acc["pain"] += int(lost[i])
                 if learn:
                     ring.hurt(row - int(back[i]), int(i), int(lost[i]))
+                if tape is not None and a.rl_pain > 0:
+                    tape.pay(t - int(back[i]), int(i), -a.rl_pain * float(lost[i]))
+                    lives.paid[i] -= a.rl_pain * float(lost[i])
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
                 if mem_on:
@@ -1996,6 +2050,44 @@ def play(a):
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
+            if follow is not None:
+                fg, fm, fst = follow.step(e_now, lives.lid, ~np.asarray(dark, bool), rng)
+                for i, r_, j_ in fst.pop("ends", []):
+                    jsonl(run / "events.jsonl", {"kind": "follow_end", "tick": int(t), "body": i, "ref": r_, "id": follow.ids[r_], "at": j_})
+                f_acc.update(fst)
+                f_acc["on"] += int(fm.sum())
+                lg = follow.nudge(lg, a.follow_kappa)
+                if a.follow_temp != 1.0 and (follow.ended & ~follow.on).any():
+                    lg[torch.as_tensor(follow.ended & ~follow.on, device=dev)] /= a.follow_temp
+                lit_f = ~np.asarray(dark, bool)
+                for i in range(n):
+                    if f_T[i] and f_T[i][-1] == t - 1:
+                        f_P[i][-1] = prev_pad[i].copy()
+                for i in np.flatnonzero(lives.lid != f_lid):
+                    f_acc["cands"] += cand_out(i)
+                    f_E[i], f_T[i], f_J[i], f_P[i], f_H[i], f_F[i] = [], [], [], [], [], []
+                f_lid = lives.lid.copy()
+                if t % 3 == 0:
+                    en, hn = e_now.half().cpu().numpy(), h.half().cpu().numpy()
+                    for i in np.flatnonzero(lit_f):
+                        f_E[i].append(en[i])
+                        f_P[i].append(np.array([12] + [0] * NB, np.uint8))
+                        f_H[i].append(hn[i])
+                        f_F[i].append(hist[i].astype(np.uint8))
+                        f_T[i].append(t)
+                if t % 15 == 0:
+                    for i in np.flatnonzero(lit_f):
+                        f_J[i].append((t, cv2.imencode(".jpg", np.ascontiguousarray(frames[i][..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()))
+                if time.time() - f_chk >= 30:
+                    f_chk = time.time()
+                    mt = Path(a.follow).stat().st_mtime_ns
+                    if mt != f_mt:
+                        try:
+                            follow.load(torch.load(a.follow, map_location="cpu", weights_only=False)["refs"])
+                            f_mt = mt
+                            f_acc["reloads"] += 1
+                        except Exception as e_:
+                            print(json.dumps({"follow_load_failed": repr(e_)}), flush=True)
             a_ev[:] = np.where(a_code >= 0, np.maximum(a_ev, ev_np), 0.0)
             hi = ev_np >= a.win_ev
             for i in np.flatnonzero(hi & ~ev_hi):
@@ -2354,10 +2446,13 @@ def play(a):
                         "plan_still_pick": round(acc["still_pick"] / max(acc["plans"] + acc["ret_plans"], 1), 4),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
+                if follow is not None:
+                    rowl["follow"] = {"on_share": round(f_acc["on"] / max(acc["ticks"], 1), 4)} | {k: int(v) for k, v in f_acc.items() if k != "on"}
+                    f_acc = collections.Counter()
                 if way is not None:
                     rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fits": fits}
                 if tape is not None:
-                    rowl["rl"] = {"tape_t": tape.t, "rl_updates": rl_up, "best_mean": round(float(rl_m.mean()), 3), "best_max": round(float(rl_m.max()), 3),
+                    rowl["rl"] = {"tape_t": tape.t, "rl_updates": rl_up, "best_mean": round(float(rl_m.mean()), 3), "best_max": round(float(rl_m.max()), 3), 
                                   "read_mean": round(float(rl_s.mean()), 3)}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
@@ -2579,6 +2674,35 @@ def play_args(argv):
     ap.add_argument("--event-pay", type=float, default=0.3, help="pay of a step toward another star (Terra's check or review); the current star's steps pay --check-pay")
     ap.add_argument("--events-max", type=int, default=4)
     ap.add_argument("--archive-stride", type=int, default=1, help="keep the archive's frames only on ticks divisible by this")
+    ap.add_argument("--follow", default="", help="training only: a file of the agent's own best lives (frame embeddings and pads in order); each body follows one, matched by what it sees over several frames, and the pad that life pressed there gets --follow-kappa more logit; past the life's end the plain policy explores. The trained agent plays without it")
+    ap.add_argument("--follow-kappa", type=float, default=0.0, help="when a body sees what its followed life saw, the pad that life pressed there gets this much more logit (the agent's own episodic memory; 0: off)")
+    ap.add_argument("--follow-k", type=int, default=10)
+    ap.add_argument("--follow-win", type=int, default=40)
+    ap.add_argument("--follow-thr", type=float, default=0.88)
+    ap.add_argument("--follow-miss", type=int, default=30)
+    ap.add_argument("--follow-n", type=int, default=0)
+    ap.add_argument("--follow-max", type=int, default=96)
+    ap.add_argument("--follow-mix", type=float, default=0.5, help="share of the choice of which life to follow that is uniform over the kept lives, the rest by the teacher's place")
+    ap.add_argument("--curate", type=int, default=0, help="1: this process is the curator of --follow: it takes the lives the play processes offer, has the teacher place each life's furthest point on the way to its own goal, and publishes the best --follow-max lives")
+    ap.add_argument("--curate-goal", default="/home/yezus/agent/runs/lab/I1-rl/20261116/teach/goal.json")
+    ap.add_argument("--curate-model", default="gpt-6.1-terra")
+    ap.add_argument("--curate-tokens", type=float, default=150000)
+    ap.add_argument("--curate-batch", type=int, default=7)
+    ap.add_argument("--curate-every", type=float, default=120.0)
+    ap.add_argument("--curate-min", type=int, default=5)
+    ap.add_argument("--curate-runs", default="", help="the play runs whose follow ends the curator counts for its reviews (comma-separated)")
+    ap.add_argument("--curate-review", type=float, default=20.0, help="every this many minutes the teacher reviews the furthest points the player keeps reaching without going further, marks dead ends and corrects its own milestones (0: off)")
+    ap.add_argument("--curate-weekly", type=float, default=98.0, help="stop teacher calls when the Codex weekly meter reaches this percent")
+    ap.add_argument("--curate-step", type=float, default=0.25, help="a life that finished the life it followed and then went where no offered life had been is kept at once, one step above the life it followed; the teacher places it later")
+    ap.add_argument("--curate-seen", type=int, default=400000, help="the curator's memory of states already seen in any offered life; a life is new only where it leaves that memory")
+    ap.add_argument("--curate-wait", type=float, default=480.0)
+    ap.add_argument("--follow-temp", type=float, default=1.0, help="the plain policy's temperature for a body past the end of the life it followed (its own exploration at the frontier)")
+    ap.add_argument("--follow-nov", type=float, default=0.88, help="a life's state is new when no entry of any followed life is this similar")
+    ap.add_argument("--follow-cand", type=int, default=10, help="a finished life with at least this many new entries is offered to the curator")
+    ap.add_argument("--rl-refs", default="", help="the curated file of the agent's best lives (--follow); with --rl-bc the policy learns to press what those lives pressed, weighted by the teacher's place of each life's furthest point")
+    ap.add_argument("--rl-bc", type=float, default=0.0)
+    ap.add_argument("--rl-bc-tau", type=float, default=1.0)
+    ap.add_argument("--rl-pain", type=float, default=0.0, help="pay per wedge of health the agent's own health sense sees lost (a hit costs something, so the policy learns to avoid it)")
     ap.add_argument("--rl-pool", default="", help="a shared folder (on /dev/shm) where every play process writes its tape of trunk states, pads, policy probabilities and pays, and from which it loads the policy rl_learn publishes")
     ap.add_argument("--rl-learn", type=int, default=0, help="1: this process is the learner of the pool: it plays no game and trains the network's policy and value heads by V-trace on every tape in --rl-pool")
     ap.add_argument("--rl-cap", type=int, default=16384, help="tape rows per body")
@@ -2607,9 +2731,218 @@ def play_args(argv):
     return a
 
 
+RANK_LIVES = {"type": "object", "properties": {"frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "seen": {"type": "boolean"}, "place": {"type": "string"},
+              "mile": {"type": "integer"}}, "required": ["n", "seen", "place", "mile"], "additionalProperties": False}}, "order": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}},
+              "required": ["frames", "order"], "additionalProperties": False}
+
+
+def strip_sheets(lives, per=4, size=(256, 192)):
+    import cv2
+    rows = []
+    for k, r in enumerate(lives):
+        fs = [cv2.resize(cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_COLOR)[..., ::-1], size, interpolation=cv2.INTER_AREA) for j in r["jpg_strip"]]
+        fs[-1] = cv2.copyMakeBorder(fs[-1][4:-4, 4:-4], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(255, 210, 0))
+        line = np.concatenate(sum([[f, np.full((size[1], 8, 3), 255, np.uint8)] for f in fs], [])[:-1], 1)
+        bar = np.zeros((28, line.shape[1], 3), np.uint8)
+        cv2.putText(bar, f"Life {k + 1}", (6, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+        rows.append(np.concatenate([bar, line], 0))
+    out = []
+    for i in range(0, len(rows), per):
+        g = rows[i:i + per]
+        out.append(np.concatenate(sum([[x, np.full((10, x.shape[1], 3), 255, np.uint8)] for x in g], [])[:-1], 0))
+    return out
+
+
+REVIEW_LIVES = {"type": "object", "properties": {"lives": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "dead_end": {"type": "boolean"},
+                "why": {"type": "string"}, "mile": {"type": "integer"}}, "required": ["n", "dead_end", "why", "mile"], "additionalProperties": False}},
+                "milestones": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}}, "required": ["name", "looks"],
+                "additionalProperties": False}}}, "required": ["lives", "milestones"], "additionalProperties": False}
+
+
+def review(s2, goal, lives, stats, key):
+    from couch.agent import judge
+    miles = "\n".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(goal["milestones"]))
+    rows = "\n".join(f"Life {k + 1}: the player has reached this furthest point {st[0]} times and gone further from it {st[1]} times." for k, st in enumerate(stats))
+    text = (f"The game is Super Mario 64. The player's goal is the star \"{goal['star']}\". Your milestones on the way, in order, from the start of a life:\n{miles}\n"
+            "The player keeps repeating the lives shown in the images, one life per row: three frames in time order, about 15 and 5 seconds before its furthest point and the "
+            "furthest point itself (rightmost, framed in yellow). What the player's own play says about each:\n" + rows + "\nA furthest point the player reaches again and "
+            "again without ever going further may be a dead end, a closed way, or a place where the next step is hard. Look carefully at each life: for each say whether its "
+            "furthest point is a dead end or off the way to the goal (dead_end), why in one sentence (why), and the last milestone reached there (mile). Then, using what these "
+            "lives show about the course, write your milestones again from the start of a life to holding the star, each with a short name and what the screen looks like there, "
+            "correcting any that the player's play shows to be wrong or misplaced. Answer with JSON {\"lives\": [{\"n\": ..., \"dead_end\": ..., \"why\": ..., \"mile\": ...}, "
+            "...], \"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}.")
+    return s2.ask(text, strip_sheets(lives), schema=REVIEW_LIVES, key=key, scale=1, timeout=900).result(), text
+
+
+def curate(a):
+    from couch.agent import judge
+    from couch.agent.s2 import S2
+    run, refs_f = Path(a.run), Path(a.follow)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "STOP").unlink(missing_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
+    cdir = refs_f.parent / "cand"
+    cdir.mkdir(parents=True, exist_ok=True)
+    goal = json.load(open(a.curate_goal))["answer"]
+
+    def text_of(goal):
+        miles = "\n".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(goal["milestones"]))
+        return (f"The game is Super Mario 64. The player's goal is the star \"{goal['star']}\". The milestones on the way, in order, from the start of a life:\n{miles}\n"
+                "The images show lives of the player's own play, one life per row, numbered Life 1, Life 2 and so on. Each row shows three frames of that life in time order: about 15 "
+            "seconds before its furthest point, about 5 seconds before it, and the furthest point itself (the rightmost frame, framed in yellow). Use all three frames to tell where "
+            "Mario is and where he has been going: whether he is climbing, on level ground or going down, and what is around him. For every life say whether Mario is visible enough "
+            "in the rightmost frame to judge where he is (seen), where he is at the furthest point in two to four words (place), and the number of the last milestone he has reached "
+            "there (mile, -1 if none yet). Then put all the lives in order from least to most progress toward that star at their furthest point: order is a list of groups from least "
+            "to most progress, each group the life numbers that are at about the same point of progress; every life appears in exactly one group. Judge where Mario is in the game and "
+            "what he has done, not the camera angle, his health or his lives; a place off the way, such as a pit or a side area, is no further along than the part of the way it opens "
+            "off, and a life that is back in the castle has made no progress in the course. Answer with JSON {\"frames\": [{\"n\": <life number>, \"seen\": ..., \"place\": ..., "
+            "\"mile\": ...}, ...], \"order\": [[...], [...], ...]}.")
+    text = text_of(goal)
+    from couch.agent.one import shortcut
+
+    def cut(r):
+        if r.get("short") or len(r["e"]) < 8:
+            return r
+        k = shortcut(r["e"])
+        for key in ("e", "pad", "h", "ef", "ticks"):
+            if key in r:
+                r[key] = r[key][torch.as_tensor(k)] if torch.is_tensor(r[key]) else np.asarray(r[key])[k]
+        r["short"] = True
+        return r
+    refs = [cut(r) for r in torch.load(refs_f, map_location="cpu", weights_only=False)["refs"]]
+    for r in refs:
+        if "mile" in r and abs(r["score"] - r["mile"]) > 1.0:
+            r["score"] = r["mile"] + 0.15
+    s2 = S2(model=a.curate_model, effort="high", base=judge.BASE, instructions=judge.DEV, log=run / "s2.jsonl", budget=int(a.curate_tokens), timeout=900, workers=2, max_weekly=a.curate_weekly)
+    t_rev = time.time()
+
+    def reviewed():
+        nonlocal goal, text
+        ends, more = collections.Counter(), collections.Counter()
+        for d in (x for x in a.curate_runs.split(",") if x):
+            ev = Path(d) / "events.jsonl"
+            for line in open(ev) if ev.exists() else ():
+                if '"follow_end"' in line:
+                    ends[json.loads(line).get("id", "?")] += 1
+        for r in refs:
+            if r.get("auto"):
+                more[str(r.get("parent", ""))] += 1
+        good = [r for r in refs if r.get("score", -9) >= max(x.get("score", -9) for x in refs) - 4.0]
+        stall = sorted([r for r in good if ends.get(str(r.get("id")), 0) >= 10], key=lambda r: -ends[str(r.get("id"))])[:7]
+        rare = sorted([r for r in good if all(r is not x for x in stall)], key=lambda r: (ends.get(str(r.get("id")), 0), -r["score"]))[:5]
+        pick = stall + rare
+        if len(stall) < 2:
+            return None
+        ans, _ = review(s2, goal, pick, [(ends.get(str(r.get("id")), 0), more.get(str(r.get("id")), 0)) for r in pick], f"review{calls}")
+        if not ans:
+            return None
+        out = []
+        for k, r in enumerate(pick):
+            v = next((x for x in ans["lives"] if int(x["n"]) == k + 1), None)
+            if v is None:
+                continue
+            r["mile"], r["score"], r["dead"] = int(v["mile"]), int(v["mile"]) + 0.15 - (3.0 if v["dead_end"] else 0.0), bool(v["dead_end"])
+            out.append({"id": r.get("id"), "ends": ends.get(str(r.get("id")), 0), "dead_end": bool(v["dead_end"]), "mile": int(v["mile"]), "why": v["why"]})
+        if len(ans.get("milestones", [])) >= 5:
+            goal = dict(goal, milestones=ans["milestones"])
+            json.dump({"answer": goal}, open(run / f"goal_r{calls}.json", "w"), indent=1)
+            text = text_of(goal)
+        return out
+    names, pend, t_call, calls, t0, seen, cdev, admitted = set(), [], 0.0, 0, time.time(), None, torch.device(a.device), []
+    json.dump(vars(a), open(run / "config.json", "w"), indent=1)
+    while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60):
+        for f in sorted(cdir.glob("*.pt")):
+            if f.name in names:
+                continue
+            try:
+                c = torch.load(f, map_location="cpu", weights_only=False)
+            except Exception:
+                continue
+            names.add(f.name)
+            c["file"] = f.name
+            pend.append(c)
+        if a.curate_review and time.time() - t_rev >= a.curate_review * 60:
+            t_rev = time.time()
+            out_r = reviewed()
+            if out_r is not None:
+                refs = sorted(refs, key=lambda r: -r.get("score", -9))[:a.follow_max]
+                tmp = refs_f.with_suffix(".tmp")
+                torch.save({"refs": [r for r in refs if r.get("score", -9) >= max(x.get("score", -9) for x in refs) - 4.0], "curated": calls}, tmp)
+                tmp.replace(refs_f)
+                jsonl(run / "curate.jsonl", {"review": out_r, "goal": [m["name"] for m in goal["milestones"]], "tokens": s2.tokens})
+                print(json.dumps({"review": len(out_r), "dead": sum(x["dead_end"] for x in out_r), "tokens": s2.tokens}), flush=True)
+        if seen is None:
+            seen = torch.cat([r["e"] for r in refs]).to(cdev, torch.float16)
+        fresh_c, pend = [c for c in pend if "nres" not in c], [c for c in pend if "nres" in c]
+        for c in sorted(fresh_c, key=lambda c: c.get("born", 0.0)):
+            e_ = c["e"].to(cdev, torch.float16)
+            mx = torch.cat([(e_ @ seen[k:k + 65536].T).float().max(1).values[None] for k in range(0, len(seen), 65536)]).max(0).values
+            nv = (mx < a.follow_nov).cpu()
+            c["nres"] = int(nv.sum())
+            seen = torch.cat([seen, e_[::3]])[-a.curate_seen:]
+            if c["nres"] >= a.follow_cand and bool(nv[-1]) | bool(nv[-a.follow_cand:].any()):
+                if c.get("ended", False):
+                    c["score"], c["auto"] = float(c.get("from_score", 0.0)) + a.curate_step, True
+                    refs.append(cut(c))
+                    admitted.append(c["file"])
+                else:
+                    pend.append(c)
+        if admitted:
+            refs = sorted(refs, key=lambda r: -r.get("score", -9))[:a.follow_max]
+            tmp = refs_f.with_suffix(".tmp")
+            torch.save({"refs": [r for r in refs if r.get("score", -9) >= max(x.get("score", -9) for x in refs) - 4.0], "curated": calls}, tmp)
+            tmp.replace(refs_f)
+            jsonl(run / "curate.jsonl", {"admitted": admitted, "refs": len(refs), "top": [(round(r.get("score", -9), 2), r.get("place", "auto" if r.get("auto") else "")) for r in refs[:8]]})
+            print(json.dumps({"admitted": len(admitted), "refs": len(refs)}), flush=True)
+            admitted = []
+        todo = [r for r in refs if "mile" not in r][:a.curate_batch]
+        if not todo and pend:
+            pend = sorted(pend, key=lambda c: (-int(c.get("ended", False)), -c["nres"], -float(c.get("from_score", 0.0))))[:300]
+            todo, pend = pend[:a.curate_batch], pend[a.curate_batch:]
+        if not todo or time.time() - t_call < a.curate_every or s2.spent() or (len(todo) < a.curate_min and time.time() - t_call < a.curate_wait and any("mile" in r for r in refs)):
+            if todo and "file" in todo[0]:
+                pend = todo + pend
+            time.sleep(10)
+            continue
+        lab = sorted([r for r in refs if "mile" in r], key=lambda r: -r["score"])
+        anc = [lab[k] for k in sorted({int(round(q * (len(lab) - 1))) for q in (0.0, 0.15, 0.5)})] if len(lab) >= 3 else []
+        items = todo + anc
+        imgs = strip_sheets(items)
+        t_call = time.time()
+        ans = s2.ask(text, imgs, schema=RANK_LIVES, key=f"curate{calls}", scale=1, timeout=900).result()
+        calls += 1
+        if not ans:
+            jsonl(run / "curate.jsonl", {"call": calls, "failed": True, "tokens": s2.tokens})
+            pend = [r for r in todo if "file" in r] + pend
+            continue
+        by = {int(e["n"]): e for e in ans["frames"]}
+        G = max(len(ans["order"]) - 1, 1)
+        grp = {int(n): k for k, g_ in enumerate(ans["order"]) for n in g_}
+        out, aid, rid = [], {id(x) for x in anc}, {id(x) for x in refs}
+        for j, r in enumerate(items):
+            e_ = by.get(j + 1, {})
+            mile = int(e_.get("mile", -1)) if e_.get("seen", False) else -1
+            sc_ = mile + 0.3 * max(grp.get(j + 1, 0), 0) / G
+            if id(r) in aid:
+                r["score"], r["mile"] = 0.5 * r["score"] + 0.5 * sc_, mile
+                continue
+            r["mile"], r["place"], r["score"] = mile, str(e_.get("place", "")), sc_
+            out.append({"file": r.get("file", "init"), "mile": mile, "place": r["place"], "score": round(r["score"], 3), "n_novel": int(r.get("nres", r.get("n_novel", 0))), "ended": bool(r.get("ended", False))})
+            if "file" in r and id(r) not in rid:
+                refs.append(cut(r))
+        refs = sorted(refs, key=lambda r: -r.get("score", -9))[:a.follow_max]
+        tmp = refs_f.with_suffix(".tmp")
+        torch.save({"refs": [r for r in refs if r.get("score", -9) >= max(x.get("score", -9) for x in refs) - 4.0], "curated": calls}, tmp)
+        tmp.replace(refs_f)
+        jsonl(run / "curate.jsonl", {"call": calls, "tokens": s2.tokens, "labelled": out, "anchors": [round(r["score"], 3) for r in anc], "refs": len(refs),
+                                    "top": [(round(r.get("score", -9), 2), r.get("place", "")) for r in refs[:8]], "pending": len(pend)})
+        print(json.dumps({"call": calls, "tokens": s2.tokens, "refs": len(refs), "top": [round(r.get("score", -9), 2) for r in refs[:8]]}), flush=True)
+    s2.close()
+
+
 def main():
     a = play_args(sys.argv[1:])
-    rl_learn(a) if a.rl_learn else play(a)
+    curate(a) if a.curate else rl_learn(a) if a.rl_learn else play(a)
 
 
 if __name__ == "__main__":

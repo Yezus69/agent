@@ -1983,3 +1983,151 @@ class Vault:
             for key in out:
                 out[key].append(l[key][s - P:s + T + 1])
         return {key: np.stack(v) for key, v in out.items()}
+
+
+class Follow:
+    def __init__(self, refs, n, dev, k=10, win=40, thr=0.88, miss=30, end=5, back=4, tau=1.0, mix=0.3, resume=300):
+        self.dev, self.k, self.win, self.thr, self.miss_max, self.end_k, self.back, self.tau, self.mix, self.resume = dev, k, win, thr, miss, end, back, tau, mix, resume
+        self.since = np.zeros(n, np.int64)
+        self.r, self.j, self.miss = np.zeros(n, np.int64), np.zeros(n, np.int64), np.full(n, miss, np.int64)
+        self.on, self.lid, self.ended, self.ids = np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, bool), []
+        self.seen, self.n_seen = None, 0
+        self.hist, self.W = None, 4
+        self.load(refs)
+
+    def seq(self, S):
+        tot = S[0].clone()
+        for k in range(1, len(S)):
+            sh = torch.cat([S[0][..., :k], S[k][..., :-k]], -1)
+            sh = torch.maximum(sh, torch.maximum(torch.cat([sh[..., :1], sh[..., :-1]], -1), torch.cat([sh[..., 1:], sh[..., -1:]], -1)))
+            tot = tot + sh
+        return torch.minimum(tot / len(S), S[0])
+
+    @torch.no_grad()
+    def remember(self, E, cap=100000):
+        E = torch.as_tensor(E).to(self.dev, torch.float16)[::3]
+        if self.seen is None:
+            self.seen = torch.zeros(cap, E.shape[-1], device=self.dev, dtype=torch.float16)
+        k = (self.n_seen + torch.arange(len(E), device=self.dev)) % cap
+        self.seen[k] = E
+        self.n_seen += len(E)
+
+    def load(self, refs):
+        old = [self.ids[k] if k < len(self.ids) else None for k in self.r]
+        self.ids = [str(r.get("id", k)) for k, r in enumerate(refs)]
+        pos = {x: k for k, x in enumerate(self.ids)}
+        L, d = max(len(r["e"]) for r in refs), refs[0]["e"].shape[-1]
+        self.E = torch.zeros(len(refs), L, d, device=self.dev, dtype=torch.float16)
+        self.P = torch.zeros(len(refs), L, 1 + NB, device=self.dev, dtype=torch.uint8)
+        self.P[..., 0] = STILL
+        for i, r in enumerate(refs):
+            self.E[i, :len(r["e"])] = torch.as_tensor(r["e"]).to(self.dev, torch.float16)
+            if "pad" in r:
+                self.P[i, :len(r["pad"])] = torch.as_tensor(np.asarray(r["pad"]), device=self.dev)
+        self.L = torch.as_tensor([len(r["e"]) for r in refs], device=self.dev)
+        self.Ln = self.L.cpu().numpy()
+        self.valid = torch.arange(L, device=self.dev)[None] < self.L[:, None]
+        self.early = torch.arange(L, device=self.dev)[None] < (self.L[:, None] - self.end_k - self.k)
+        self.sc = np.array([float(r.get("score", -i)) for i, r in enumerate(refs)])
+        w = np.exp((self.sc - self.sc.max()) / self.tau)
+        top = (self.sc >= self.sc.max() - 3.0).astype(np.float64)
+        self.w = (1.0 - self.mix) * w / w.sum() + self.mix * top / top.sum()
+        kept = np.array([o in pos for o in old], bool)
+        self.r = np.array([pos[o] if o in pos else 0 for o in old], np.int64)
+        self.j = np.where(kept, np.minimum(self.j, self.Ln[self.r] - 1), 0)
+        self.miss = np.where(kept, self.miss, self.miss_max)
+
+    @torch.no_grad()
+    def novel(self, E, chunk=16384):
+        E = torch.as_tensor(E).to(self.dev, torch.float16)
+        flat, ok = self.E.view(-1, self.E.shape[-1]), self.valid.view(-1)
+        best = torch.full((len(E),), -2.0, device=self.dev)
+        for i in range(0, len(flat), chunk):
+            best = torch.maximum(best, (E @ flat[i:i + chunk].T).float().masked_fill(~ok[i:i + chunk][None], -2.0).max(1).values)
+        if self.seen is not None:
+            m = min(self.n_seen, len(self.seen))
+            for i in range(0, m, chunk):
+                best = torch.maximum(best, (E @ self.seen[i:min(i + chunk, m)].T).float().max(1).values)
+        return best.cpu().numpy()
+
+    @torch.no_grad()
+    def step(self, e, lid, lit, rng):
+        e, lid, lit = e.float(), np.asarray(lid, np.int64), np.asarray(lit, bool)
+        st = collections.Counter()
+        new = lid != self.lid
+        self.lid = lid.copy()
+        if new.any():
+            ids = np.flatnonzero(new)
+            self.r[ids] = rng.choice(len(self.w), size=len(ids), p=self.w)
+            self.j[ids], self.miss[ids], self.on[ids], self.ended[ids] = 0, self.miss_max, True, False
+        self.since += 1
+        back_on = ~self.on & self.ended & (self.since >= self.resume)
+        if back_on.any():
+            ids = np.flatnonzero(back_on)
+            self.r[ids] = rng.choice(len(self.w), size=len(ids), p=self.w)
+            self.on[ids], self.j[ids], self.miss[ids] = True, 0, self.miss_max
+            st["resumed"] = len(ids)
+        if self.hist is None:
+            self.hist = e[None].repeat(3 * self.W, 1, 1)
+        self.hist = torch.cat([self.hist[1:], e[None]])
+        self.hist[:, torch.as_tensor(new, device=self.dev)] = e[torch.as_tensor(new, device=self.dev)][None]
+        H = [self.hist[-1 - 3 * k] for k in range(self.W)]
+        act = self.on & lit
+        if act.any():
+            R, J = torch.as_tensor(self.r, device=self.dev), torch.as_tensor(self.j, device=self.dev)
+            lo_ = (J - self.back - self.W).clamp(min=0)
+            idx = torch.minimum(lo_[:, None] + torch.arange(self.back + self.W + self.win, device=self.dev)[None], (self.L[R] - 1)[:, None])
+            Ew = self.E[R[:, None], idx].float()
+            sc = self.seq([(Ew * hk[:, None]).sum(-1) for hk in H])
+            sb, si = sc.max(1)
+            hit = act & (sb >= self.thr).cpu().numpy()
+            self.j = np.where(hit, idx.gather(1, si[:, None])[:, 0].cpu().numpy(), self.j)
+            self.miss = np.where(hit, 0, np.where(act, self.miss + 1, self.miss))
+            st["hit"], st["miss"] = int(hit.sum()), int((act & ~hit).sum())
+            lost = act & (self.miss >= self.miss_max)
+            if lost.any():
+                ids = np.flatnonzero(lost)
+                ti = torch.as_tensor(ids, device=self.dev)
+                S = self.seq([torch.einsum("rld,bd->brl", self.E.float(), hk[ti]) for hk in H]).masked_fill(~self.early[None], -2.0)
+                bv, bj = S.max(2)
+                okm, bj = (bv >= self.thr).cpu().numpy(), bj.cpu().numpy()
+                okm &= (self.w >= 0.25 / len(self.w))[None]
+                for q, i in enumerate(ids):
+                    if okm[q].any():
+                        p = np.where(okm[q], self.w, 0.0)
+                        self.r[i] = rng.choice(len(p), p=p / p.sum())
+                        self.j[i] = bj[q, self.r[i]]
+                self.miss[ids] = np.where(okm.any(1), 0, self.miss_max // 2)
+                st["rematch"], st["refound"] = len(ids), int(okm.any(1).sum())
+            end = act & (self.j >= self.Ln[self.r] - 1 - self.end_k)
+            self.on[end], self.ended[end], self.since[end] = False, True, 0
+            st["end"] = int(end.sum())
+            st["ends"] = [(int(i), int(self.r[i]), int(self.j[i])) for i in np.flatnonzero(end)]
+        R, J = torch.as_tensor(self.r, device=self.dev), torch.as_tensor(self.j, device=self.dev)
+        g = self.E[R, torch.minimum(J + self.k, self.L[R] - 1)]
+        self.pad, self.fresh_hit = self.P[R, J], self.on & lit & (self.miss == 0)
+        return g, self.on & lit & (self.miss < self.miss_max // 2), st
+
+    def nudge(self, lg, kappa):
+        m = torch.as_tensor(self.fresh_hit, device=lg.device)
+        if kappa <= 0 or not bool(m.any()):
+            return lg
+        add = torch.cat([F.one_hot(self.pad[:, 0].long(), STICK).float(), 2.0 * (self.pad[:, 1:1 + NB] > 0).float() - 1.0], -1) * kappa
+        return lg + add * m[:, None].float()
+
+
+
+@torch.no_grad()
+def shortcut(E, tau=0.92, w=3):
+    E = F.normalize(torch.as_tensor(E).float(), dim=-1)
+    S = E @ E.T
+    Sw = S.clone()
+    for k in range(1, w):
+        Sw[k:, k:] += S[:-k, :-k]
+    Sw /= w
+    keep, i, L = [0], 0, len(E)
+    while i < L - 1:
+        js = torch.nonzero(Sw[i, i + 1:] >= tau).flatten()
+        i = max(int(js[-1]) + i + 1 if len(js) else i + 1, i + 1)
+        keep.append(i)
+    return np.array(keep)
