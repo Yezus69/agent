@@ -39,7 +39,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.", "best_")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.", "best_", "screen_delta", "steer_")
 NLAY = 8
 CGAMMA = 0.97
 NEAR = 100
@@ -243,6 +243,10 @@ class Net(nn.Module):
         nn.init.constant_(self.dead[-1].bias, -4.0)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
         self.best_w, self.best_b = nn.Parameter(torch.zeros(d)), nn.Parameter(torch.zeros(d))
+        self.register_buffer("screen_delta", torch.zeros(d, d))
+        self.register_buffer("steer_target", torch.zeros(d + 1, d))
+        self.register_buffer("steer_center", torch.zeros(d))
+        self.register_buffer("steer_scale", torch.zeros(2))
 
     def critic(self, h, best, th):
         lg = self.v(h + best.unsqueeze(-1).to(h.dtype) * self.best_w + self.best_b).view(*h.shape[:-1], 2, BINS)

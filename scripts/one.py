@@ -57,7 +57,7 @@ def load_net(path, dev):
     missing, bad = fit_state(net, s["net"])
     if bad:
         raise SystemExit(f"{path} does not fit the one network: missing {bad}")
-    if missing:
+    if any(not k.startswith(("screen_delta", "steer_")) for k in missing):
         s = dict(s, opt=None)
     return net.eval(), s
 
@@ -320,16 +320,21 @@ class FrontierPay:
 class Dump:
     def __init__(self, run, stride=3, every=1000):
         self.dir, self.stride, self.every, self.rows, self.toks, self.pays, self.t0, self.threads = Path(run) / "dump", stride, every, [], [], [], 0, []
+        self.screens, self.exec_ok = [], []
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def pay(self, row, i, v, kind):
         self.pays.append((int(row), int(i), float(v), int(kind)))
 
-    def add(self, t, tok, h, pad, lid, lit, first, sc, phi, phis, fresh, peak):
+    def add(self, t, tok, h, pad, lid, lit, first, sc, phi, phis, fresh, peak, screen=None, exec_ok=None):
         if not self.rows:
             self.t0 = t
         if self.stride > 0 and (t - self.t0) % self.stride == 0:
             self.toks.append(tok.copy())
+        if screen is not None:
+            if (t - self.t0) % CHUNK == 0:
+                self.screens.append(screen.detach().half().cpu().numpy())
+            self.exec_ok.append(exec_ok.copy())
         self.rows.append((h.astype(np.float16), pad.astype(np.uint8), np.asarray(lid, np.int32).copy(), np.asarray(lit, bool).copy(), np.asarray(first, bool).copy(), sc.astype(np.float16),
                           np.asarray(phi, np.float32).copy(), np.asarray(phis, np.float32).copy(), np.asarray(fresh, bool).copy(), np.asarray(peak, np.float32).copy()))
         if len(self.rows) >= self.every:
@@ -340,14 +345,17 @@ class Dump:
             return
         rows, toks, pays, t0 = self.rows, self.toks, self.pays, self.t0
         self.rows, self.toks, self.pays = [], [], []
-        th = threading.Thread(target=self._write, args=(rows, toks, pays, t0), daemon=True)
+        screens, ok = self.screens, self.exec_ok
+        self.screens, self.exec_ok = [], []
+        th = threading.Thread(target=self._write, args=(rows, toks, pays, t0, screens, ok), daemon=True)
         th.start()
         self.threads = [x for x in self.threads if x.is_alive()] + [th]
 
-    def _write(self, rows, toks, pays, t0):
+    def _write(self, rows, toks, pays, t0, screens, ok):
         cols = ("h", "pad", "lid", "lit", "first", "sc", "phi", "phis", "fresh", "peak")
         tmp = self.dir / f".d{t0:08d}.tmp.npz"
-        np.savez(tmp, tok=np.stack(toks) if toks else np.zeros(0, np.int8), stride=self.stride, pay=np.asarray(pays, np.float64).reshape(-1, 4), **{c: np.stack([r[j] for r in rows]) for j, c in enumerate(cols)})
+        screen_data = {"e": np.stack(screens), "e_stride": CHUNK, "exec_ok": np.stack(ok)} if screens else {}
+        np.savez(tmp, tok=np.stack(toks) if toks else np.zeros(0, np.int8), stride=self.stride, pay=np.asarray(pays, np.float64).reshape(-1, 4), **screen_data, **{c: np.stack([r[j] for r in rows]) for j, c in enumerate(cols)})
         tmp.replace(self.dir / f"d{t0:08d}.npz")
 
     def close(self):
@@ -1602,6 +1610,62 @@ def seed_pay(fpay, path):
         fpay.hist = {L: v[-fpay.keep:] for L, v in fpay.hist.items()}
 
 
+class Steering:
+    def __init__(self, a, net, dev, run):
+        if not a.frozen or a.plan != "off" or getattr(a, "follow", "") or a.rl_pool:
+            raise ValueError("screen steering uses a frozen policy with --plan off")
+        if not net.screen_delta.count_nonzero().item():
+            raise ValueError("screen steering requires a fitted screen_delta in the checkpoint")
+        self.trials = None
+        if a.steer_trials:
+            from couch.agent.steer_trial import SteerTrial
+            self.trials = SteerTrial(a.steer_trials, a.envs, a.seed, run)
+        elif not net.steer_scale[0].item():
+            raise ValueError("autonomous steering requires a fitted goal selector in the checkpoint")
+        self.gen = torch.Generator(device=dev).manual_seed(a.seed + 314159)
+        self.goal = torch.zeros(a.envs, net.d, device=dev)
+        self.until = np.zeros(a.envs, int)
+        self.next_pad = np.zeros(a.envs, int)
+        self.nominal = np.tile(NOPAD, (a.envs, 1))
+        self.lid = np.full(a.envs, -1)
+        self.stats = collections.Counter()
+
+    @torch.no_grad()
+    def step(self, t, net, frames, e, h, logits, lids, lit, previous, hp, held, fresh, kind, late=None):
+        from couch.agent.steer import steer_pad
+        reset = ~lit | (lids != self.lid)
+        self.until[reset], self.next_pad[reset] = 0, 0
+        self.lid[:] = lids
+        if self.trials is not None:
+            goal, mask = self.trials.step(t, frames, e, lids, lit, late=late)
+            active = mask.cpu().numpy() & lit
+        else:
+            from couch.agent.steer_goal import proposed_screen
+            goal = self.goal
+            self.nominal[reset] = previous[reset]
+            self.nominal[fresh] = hp[fresh]
+            due = np.flatnonzero(lit & (t >= self.until))
+            if len(due):
+                proposal = torch.as_tensor(self.nominal[due], device=e.device)
+                with torch.autocast(e.device.type, torch.bfloat16, enabled=e.is_cuda):
+                    goal[due] = proposed_screen(net, h[due], e[due], proposal)
+                self.until[due] = t + 3 * CHUNK
+            active = lit & (t < self.until)
+        self.next_pad[~active] = 0
+        choose = np.flatnonzero(active & (t >= self.next_pad))
+        hp[active] = previous[active]
+        held[active], fresh[active], kind[active] = True, False, 0
+        if len(choose):
+            p = torch.as_tensor(previous[choose], device=e.device)
+            with torch.autocast(e.device.type, torch.bfloat16, enabled=e.is_cuda):
+                picked = steer_pad(net, net.screen_delta, h[choose], e[choose], goal[choose], logits[choose], p, self.gen)
+            hp[choose] = picked.cpu().numpy()
+            held[choose], fresh[choose], kind[choose] = False, True, 6
+            self.next_pad[choose] = t + CHUNK
+        self.stats.update(active_ticks=int(active.sum()), decision_ticks=len(choose), lit_ticks=int(lit.sum()))
+        return active
+
+
 def play(a):
     from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Read, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
@@ -1621,6 +1685,7 @@ def play(a):
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
+    steering = Steering(a, net, dev, run) if a.steer or a.steer_trials else None
     known, gid = list(s0.get("goals", [])), np.full(n, -1)
     if a.goal:
         from couch.configs import load as game_config
@@ -1761,6 +1826,7 @@ def play(a):
     since = np.full(n, CHUNK)
     blind = np.zeros(n, int)
     t, off = 0, ring.t
+    delays = collections.Counter() if a.rt else None
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
@@ -2167,6 +2233,9 @@ def play(a):
                             prac_life[(int(i), int(lives.lid[i]))] = int(spots[r_])
                 a_j[start | cont] += 1
                 since[due] = 0
+            if steering is not None:
+                steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, lit_now, prev_pad, hp, held, fresh, kind,
+                                             late=env.late_actions() if a.rt and steering.trials is not None else None)
             since += 1
             c4 = time.perf_counter()
             secs["plan"] += c4 - c3
@@ -2199,7 +2268,7 @@ def play(a):
                     way.add(way_h, way_p, way_l[0] * n + np.arange(n), way_l[1], way_l[2], way_l[3])
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
-            if dump is not None:
+            if dump is not None and steering is None:
                 dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, reads)
             if (stuck | astray).any():
                 env.restart(stuck | astray)
@@ -2211,9 +2280,19 @@ def play(a):
             secs["env"] += time.perf_counter() - c5
             if a.rt:
                 lat = env.latency_ms()
+                delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
+                if steering is not None:
+                    sent = steer_active & env.live()
+                    applied = env.executed_actions()[:, :hp.shape[1]]
+                    matched = (applied == hp).all(1)
+                    exec_ok = env.live() & ~env.late_actions() & matched
+                    steering.stats.update(submitted_live=int(sent.sum()), observed_matching_pad=int((sent & matched).sum()))
                 acc["pad_ms"].append(lat[np.isfinite(lat)])
                 acc["late_pads"] += int(env.late_actions().sum())
                 acc["down"] += int((~env.live()).sum())
+            if dump is not None and steering is not None:
+                dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, reads,
+                         screen=e_now, exec_ok=exec_ok if a.rt else np.ones(n, bool))
             telem.add(t + off, env.telem())
             prev_pad, prev_h, prev_kind = hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
@@ -2287,6 +2366,8 @@ def play(a):
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds),
                                  "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "moved": acc["moved"], "jammed": acc["jammed"], "att_front": acc["att_front"], "q_go": acc["q_go"], "lost": acc["lost"],
                                  "att_own": acc["att_own"], "att_wander": acc["att_wander"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
+                if steering is not None:
+                    rowl["steering"] = dict(steering.stats)
                 if a.rt:
                     ms = np.concatenate([np.zeros(0)] + acc["pad_ms"])
                     rowl["rt"] = {"frame_to_pad_ms": {q: round(float(np.percentile(ms, p)), 1) for q, p in (("p50", 50), ("p95", 95), ("max", 100))} if ms.size else None,
@@ -2315,6 +2396,15 @@ def play(a):
             if (run / "STOP").exists() or (a.after_star and t_star is not None and time.time() - t_star >= a.after_star * 60):
                 break
     finally:
+        if steering is not None and steering.trials is not None:
+            steering.trials.close(t)
+        if delays:
+            ms = np.array(sorted(delays), dtype=np.int64)
+            counts = np.cumsum([delays[k] for k in ms])
+            latency = {k: float(ms[np.searchsorted(counts, q * counts[-1])] / 10) for k, q in (("p50", .5), ("p95", .95), ("p99", .99))}
+            with (run / "rt.json").open("w") as f:
+                json.dump({"frame_to_pad_ms": latency, "frames": int(counts[-1]), "deadlines": env.deadline_stats(),
+                           "steering": dict(steering.stats) if steering is not None else {}}, f)
         if procs:
             (run / "STOP_LEARN").touch()
         if way is not None and way.job is not None:
@@ -2351,6 +2441,8 @@ def play_args(argv):
     ap.add_argument("--minutes", type=float, default=0.0)
     ap.add_argument("--hours", type=float, default=0.0, help="game body-hours (frozen reads)")
     ap.add_argument("--frozen", type=int, default=0)
+    ap.add_argument("--steer", action="store_true", help="choose pads for the visual goal predicted by the checkpoint")
+    ap.add_argument("--steer-trials", default="", help="evaluate randomly requested visual outcomes at natural starts using an own-play trial file")
     ap.add_argument("--rt", type=int, default=0)
     ap.add_argument("--size", default="")
     ap.add_argument("--device", default="cuda:2")
