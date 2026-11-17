@@ -16,7 +16,7 @@ def steer_scores(net, read, h, current, goal, pads):
 
 
 @torch.no_grad()
-def steer_pad(net, read, h, current, goal, logits, prev, gen, candidates=8, goal_proposals=None):
+def steer_pad(net, read, h, current, goal, logits, prev, gen, candidates=8, goal_proposals=None, nominal=None):
     if goal_proposals is None:
         goal_proposals = (candidates - 1) // 2
     if not 0 <= goal_proposals <= candidates - 1 or candidates < 2:
@@ -29,5 +29,8 @@ def steer_pad(net, read, h, current, goal, logits, prev, gen, candidates=8, goal
         conditioned = torch.cat((net.gout(h, goal)[..., :STICK], logits[..., STICK:]), dim=-1)
         ls = torch.cat((ls, conditioned[:, None].expand(-1, goal_proposals, -1)), dim=1)
     pads = torch.cat((sample(ls, gen), prev[:, None].to(torch.uint8)), dim=1)
+    if nominal is not None:
+        replace = max(0, draws - goal_proposals - 1)
+        pads = torch.cat((nominal[:, None].to(pads), pads[:, :replace], pads[:, replace + 1:]), dim=1)
     best = steer_scores(net, read, h, current, goal, pads).argmax(1)
     return pads[torch.arange(len(h), device=h.device), best]

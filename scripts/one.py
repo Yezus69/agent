@@ -1646,6 +1646,7 @@ class Steering:
         self.until = np.zeros(a.envs, int)
         self.next_pad = np.zeros(a.envs, int)
         self.nominal = np.tile(NOPAD, (a.envs, 1))
+        self.goal_pad = self.nominal.copy() if getattr(a, "steer_nominal", False) else None
         self.lid = np.full(a.envs, -1)
         self.stats = collections.Counter()
 
@@ -1666,6 +1667,8 @@ class Steering:
             due = np.flatnonzero(lit & (t >= self.until))
             if len(due):
                 proposal = torch.as_tensor(self.nominal[due], device=e.device)
+                if self.goal_pad is not None:
+                    self.goal_pad[due] = self.nominal[due]
                 with torch.autocast(e.device.type, torch.bfloat16, enabled=e.is_cuda):
                     goal[due] = proposed_screen(net, h[due], e[due], proposal)
                 self.until[due] = t + 3 * CHUNK
@@ -1677,7 +1680,8 @@ class Steering:
         if len(choose):
             p = torch.as_tensor(previous[choose], device=e.device)
             with torch.autocast(e.device.type, torch.bfloat16, enabled=e.is_cuda):
-                picked = steer_pad(net, net.screen_delta, h[choose], e[choose], goal[choose], logits[choose], p, self.gen)
+                anchor = torch.as_tensor(self.goal_pad[choose], device=e.device) if self.goal_pad is not None else None
+                picked = steer_pad(net, net.screen_delta, h[choose], e[choose], goal[choose], logits[choose], p, self.gen, nominal=anchor)
             hp[choose] = picked.cpu().numpy()
             held[choose], fresh[choose], kind[choose] = False, True, 6
             self.next_pad[choose] = t + CHUNK
@@ -2537,6 +2541,7 @@ def play_args(argv):
     ap.add_argument("--hours", type=float, default=0.0, help="game body-hours (frozen reads)")
     ap.add_argument("--frozen", type=int, default=0)
     ap.add_argument("--steer", action="store_true", help="choose pads for the visual goal predicted by the checkpoint")
+    ap.add_argument("--steer-nominal", action="store_true", help="include the pad that supplied the current autonomous goal among its candidates")
     ap.add_argument("--steer-trials", default="", help="evaluate randomly requested visual outcomes at natural starts using an own-play trial file")
     ap.add_argument("--rt", type=int, default=0)
     ap.add_argument("--size", default="")
@@ -2726,6 +2731,8 @@ def play_args(argv):
     ap.add_argument("--rl-prior", default="", help="the network whose policy the KL holds the learner near (empty: --ckpt); a resumed learner keeps the first start network here")
     ap.add_argument("--rl-vault-from", default="", help="a vault.pt of an earlier learner: its best lives are kept and imitated from the start")
     a = ap.parse_args(argv)
+    if a.steer_nominal and (not a.steer or a.steer_trials):
+        ap.error("--steer-nominal requires autonomous --steer")
     if a.rt and not a.frozen:
         raise SystemExit("real-time play is for frozen reads (H5); training runs lock-step")
     return a
