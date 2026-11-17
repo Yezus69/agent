@@ -1465,7 +1465,8 @@ def rl_learn(a):
                             score = float(life["best"].max()) + 100.0 * float((life["rew"] >= 0.5 * a.star_pay).any())
                             if score > a.rl_vault_min:
                                 life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.rl_gamma)
-                                vault.offer(score, life)
+                                if vault.offer(score, life):
+                                    jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(start[b]), "end": int(end_row), "score": round(score, 4), "peak_row": int(start[b] + int(np.argmax(life["best"])))})
                         start[b] = rows[c_]
                     if len(L):
                         lid0[b] = L[-1, b]
