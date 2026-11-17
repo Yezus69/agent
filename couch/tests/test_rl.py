@@ -135,3 +135,27 @@ def test_rl_loss_runs_and_moves_the_policy_on_a_paid_pad():
         opt.step()
     p_after = probs(rl_parts(net, th, bt, EFF, 0.9)["lg"])[..., 3].mean().item()
     assert np.isfinite(st["v_loss"]) and p_after > p_before + 0.02
+
+
+def test_relabel_life_swaps_the_progress_pay_and_keeps_events():
+    from couch.agent.one import relabel_life
+
+    class Lin:
+        def __init__(self, k):
+            self.k = k
+
+        def __call__(self, h):
+            return self.k * h[:, 0]
+    n = 120
+    h = np.zeros((n, 4), np.float32)
+    h[:60, 0] = np.linspace(0, 3, 60)
+    h[60:, 0] = 3.0
+    life = {"h": h, "lit": np.ones(n, bool), "lid": np.zeros(n, np.int32), "cut": np.zeros(n, bool), "rew": np.zeros(n, np.float32), "best": np.zeros(n, np.float32)}
+    s1, l1 = relabel_life(life, Lin(1.0), 1.0, 0.99, 50.0, "cpu")
+    p1 = l1["rew"].copy()
+    l1["rew"] = l1["rew"].copy()
+    l1["rew"][20] += 0.1
+    s2, l2 = relabel_life(l1, Lin(2.0), 1.0, 0.99, 50.0, "cpu")
+    assert abs(float(l2["rew"].sum()) - (0.1 + 2 * float(p1.sum()))) < 1e-2
+    assert abs(float(l2["rew"][20]) - (0.1 + 2 * float(p1[20]))) < 1e-4
+    assert s2 > s1 > 0 and float(l2["ret"][19]) > 0.1

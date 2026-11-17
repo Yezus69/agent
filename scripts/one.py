@@ -209,12 +209,14 @@ class Telem:
 
 
 class Archive:
-    def __init__(self, run, every=1000, size=96):
-        self.dir, self.every, self.buf, self.t0, self.threads, self.size = Path(run) / "archive", every if size else 100, [], 0, [], size
+    def __init__(self, run, every=1000, size=96, stride=1):
+        self.dir, self.every, self.buf, self.t0, self.threads, self.size, self.stride = Path(run) / "archive", every if size else 100, [], 0, [], size, max(1, int(stride))
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def add(self, t, frames, act, lives, first):
         import cv2
+        if t % self.stride:
+            return
         if not self.buf:
             self.t0 = t
         self.buf.append(([cv2.resize(f, (self.size, self.size * 3 // 4), interpolation=cv2.INTER_AREA) if self.size else f.copy() for f in frames], act, lives, first))
@@ -234,7 +236,7 @@ class Archive:
         jp = [cv2.imencode(".jpg", f[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for row in buf for f in row[0]]
         off = np.cumsum([0] + [len(j) for j in jp])
         np.savez(self.dir / f"a{t0:08d}.npz", jpg=np.concatenate(jp), off=off, act=np.stack([r[1] for r in buf]), lives=np.stack([r[2] for r in buf]),
-                 first=np.stack([r[3] for r in buf]), n=len(buf[0][0]))
+                 first=np.stack([r[3] for r in buf]), n=len(buf[0][0]), stride=self.stride)
 
     def close(self):
         self.flush()
@@ -1388,7 +1390,7 @@ def rl_state(net):
 
 def rl_learn(a):
     import copy
-    from couch.agent.one import EFF, Tape, Vault, returns, rl_batch, rl_loss, sil_loss, tape_windows
+    from couch.agent.one import EFF, Read, Tape, Vault, relabel_life, returns, rl_batch, rl_loss, sil_loss, tape_windows
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.learn_device)
     torch.cuda.set_device(dev)
@@ -1416,6 +1418,18 @@ def rl_learn(a):
     tapes, t0s, scan, vault = {}, {}, {}, Vault(a.rl_vault)
     if a.rl_vault_from:
         vault.lives = torch.load(a.rl_vault_from, weights_only=False)[:a.rl_vault]
+    read_mt = None
+
+    def rescore():
+        nonlocal read_mt
+        if not a.read or not Path(a.read).exists() or Path(a.read).stat().st_mtime_ns == read_mt:
+            return
+        read_mt = Path(a.read).stat().st_mtime_ns
+        rd = Read(a.read, dev)
+        before = [round(s_, 2) for s_, _ in vault.lives[:3]]
+        vault.lives = sorted((relabel_life(l, rd, a.rl_w, a.rl_gamma, a.star_pay, dev) for _, l in vault.lives), key=lambda x: -x[0])
+        jsonl(run / "learn.jsonl", {"vault_rescored": len(vault.lives), "top_before": before, "top_after": [round(s_, 2) for s_, _ in vault.lives[:5]]})
+    rescore()
     scale, updates, t_scan, skips = 1.0, 0, 0.0, 0
     json.dump(vars(a), open(run / "config.json", "w"), indent=1)
 
@@ -1429,6 +1443,7 @@ def rl_learn(a):
     while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60):
         if time.time() - t_scan >= 20:
             t_scan = time.time()
+            rescore()
             for m in sorted(pool.glob("*/meta.json")):
                 if m.parent.name not in tapes:
                     tp = Tape(str(m.parent))
@@ -1587,7 +1602,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Credit, Field, Read, Recall, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
+    from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Read, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
     norm = torch.nn.functional.normalize
     need, (ram, shm) = ring_gb(a.envs * 512 if a.frozen else a.cap + a.reserve + a.vault), mem_gb()
     if ram - need - 0.17 * a.envs < a.mem_floor or shm - need < 4:
@@ -1635,22 +1650,8 @@ def play(a):
             return paid_t(row, i, v, death=death, counter=counter)
         ring.reward = taped
         rl_s, rl_m, rl_mt, rl_up, read_mt = np.zeros(n, np.float32), np.zeros(n, np.float32), 0, -1, Path(a.read).stat().st_mtime_ns
-    credit, cstat = Credit(net.d, n, dev, a.credit_from, pw=a.pw) if a.credit > 0 else None, {}
-    teach_read = Read(a.read or a.credit_read, dev) if a.read or a.credit_read else None
+    teach_read = Read(a.read, dev) if a.read else None
     reads = np.zeros(n, np.float32)
-    field = Field(a.field, dev) if a.field else None
-    recall = Recall(a.recall, dev) if a.recall else None
-    wide = None
-    if credit is not None:
-        if not a.frozen:
-            raise SystemExit("--credit writes the policy's fast layer during play; the learning process publishes its own: use it with --frozen 1")
-        paid_c, fast0, t_credit, pool = ring.reward, (net.fast_w.detach().clone(), net.fast_b.detach().clone()), time.time(), Path(a.credit_pool) if a.credit_pool else None
-
-        def credited(row, i, v, death=False, counter=False):
-            if death or counter:
-                credit.pay(row - off, i, v, death, counter and v >= 0.5 * a.star_pay)
-            return paid_c(row, i, v, death=death, counter=counter)
-        ring.reward = credited
     reserve = Ring(a.reserve, 1) if learn and a.reserve else None
     vault = Ring(a.vault, 1) if learn and a.vault else None
     src = Path(a.resume_from) if a.resume_from else None
@@ -1700,7 +1701,7 @@ def play(a):
     pain = Pain(n)
     from couch.agent.hud import Ledger
     counters = Ledger(n) if a.reader else None
-    telem, archive = Telem(run), Archive(run, size=getattr(a, "archive_size", 96)) if a.archive else None
+    telem, archive = Telem(run), Archive(run, size=getattr(a, "archive_size", 96), stride=getattr(a, "archive_stride", 1)) if a.archive else None
     lid0 = int(ring.lid[: min(ring.t, ring.c)].max()) + 1 if ring.t else 0
     lives, scal = Lives(run, n, lid0), Scalars(n)
     s2 = thinker = places = None
@@ -1916,15 +1917,6 @@ def play(a):
                     h, mem_now = mem_tick(net, h, mem_now)
                 gs = net.told(gid_t).to(h.dtype)
                 lg = net.act(h + gs, ef).float()
-                if field is not None:
-                    tilt, fore = field.both(h)
-                    lg[:, :STICK] += a.field_beta * tilt
-                    if a.widen > 0:
-                        wd = a.widen * (-fore - 1.5).clamp(0, 4) / 4
-                        lg /= (1 + wd)[:, None]
-                        wide = (wd > 0.5).cpu().numpy() if a.widen_hold > 0 else None
-                if recall is not None:
-                    lg += a.recall_gamma * recall(h)
                 vv = net.values(h, th).float()
                 vt = vv.min(-1).values
                 if learn:
@@ -1932,7 +1924,7 @@ def play(a):
                     ring.vp[row % ring.c] = symexp(fo[:, 0].clamp(0.0, 8.0)).cpu().numpy().astype(np.float16)
                     ring.wp[row % ring.c] = torch.sigmoid(net.win(h + gs).float()[:, 0]).cpu().numpy().astype(np.float16)
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
-                phi = teach_read(h, a.rl_ucb if tape is not None else 0.0) if a.read else net.prog(h + gs).float()[:, 0]
+                phi = teach_read(h) if a.read else net.prog(h + gs).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
@@ -2079,7 +2071,7 @@ def play(a):
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA_), np.float16)
-            fresh = ~mode & (rng.random(n) >= (a.stick if wide is None else np.where(wide, a.widen_hold, a.stick)))
+            fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
@@ -2200,20 +2192,6 @@ def play(a):
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[r_ % ring.c, i]]
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
-            if credit is not None:
-                credit.see(t, h + gs, hp, probs(lg), fresh & lit_now, lives.lid, reads)
-                if time.time() - t_credit >= a.credit_every:
-                    t_credit, others = time.time(), []
-                    if pool is not None:
-                        pool.mkdir(parents=True, exist_ok=True)
-                        credit.save(pool / f"{run.name}.pt")
-                        others = [torch.load(f, map_location=dev, weights_only=False) for f in sorted(pool.glob("*.pt")) if f.stem != run.name]
-                    got = credit.solve(a.credit, others)
-                    if got is not None:
-                        with torch.no_grad():
-                            net.fast_w.copy_(fast0[0] + got[0])
-                            net.fast_b.copy_(fast0[1] + got[1])
-                        cstat = got[2]
             if way is not None and way_h is not None:
                 way_p[:, t % CHUNK] = hp
                 if t % CHUNK == CHUNK - 1:
@@ -2250,7 +2228,7 @@ def play(a):
                     try:
                         teach_read, read_mt = Read(a.read, dev), Path(a.read).stat().st_mtime_ns
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-                            rl_s = teach_read(h, a.rl_ucb).float().cpu().numpy()
+                            rl_s = teach_read(h).float().cpu().numpy()
                         rl_m = rl_s.copy()
                         jsonl(run / "events.jsonl", {"kind": "read", "tick": int(t), "mean": round(float(rl_s.mean()), 3)})
                     except Exception as e_:
@@ -2298,8 +2276,6 @@ def play(a):
                         "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 if way is not None:
                     rowl["memory"] = {"decisions": int(way.t), "kept_lives": len(way.past), "fits": fits}
-                if credit is not None:
-                    rowl["credit"] = cstat | {"decisions": int(credit.s["n"])}
                 if tape is not None:
                     rowl["rl"] = {"tape_t": tape.t, "rl_updates": rl_up, "best_mean": round(float(rl_m.mean()), 3), "best_max": round(float(rl_m.max()), 3),
                                   "read_mean": round(float(rl_s.mean()), 3)}
@@ -2343,7 +2319,7 @@ def play(a):
         if way is not None and way.job is not None:
             way.job.join(600)
         for fn in (telem.flush, (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None),
-                   ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None), ((lambda: credit.save(run / "credit.pt")) if credit is not None else None)):
+                   ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None)):
             if fn is not None:
                 try:
                     fn()
@@ -2434,18 +2410,7 @@ def play_args(argv):
     ap.add_argument("--way-every", type=float, default=120.0, help="seconds between two rounds of learning from the memory, so the next try sees the last ones")
     ap.add_argument("--wm-steps", type=int, default=0, help="steps of the world model's own learning at each round of learning from the memory: both dynamics are fitted again to the trunk's remembered states 3 s on and the pads played between, and replace the ones search imagines with (0: off; the world model then never learns during a frozen read)")
     ap.add_argument("--val-steps", type=int, default=0, help="steps of the value's own learning at each round of learning from the memory: the value head search reads at the end of every imagined future is fitted to the discounted pay that really followed each remembered moment in its own life, as a distribution over its two-hot bins tilted to the upper expectile over alike moments (what the better of them got: bounded by the best return really seen, with no bootstrap to drift), on real states and on the states the world model imagines from them (0: off)")
-    ap.add_argument("--credit", type=float, default=0.0, help="the policy's own learner, for lives played by the policy alone: every pad the policy draws is credited with what followed in the next 3 s in the agent's own terms (coins, a star, a sensed death, and --pw times the change of its own progress sense), less what its state foretold; the credit of all decisions, raising and lowering, is solved in closed form and written into the policy's fast layer every --credit-every seconds. The value is the rate per decision: 1.4e-4 wrote a layer of RMS 0.5 from the 4.3 million decisions of 485 body-hours (R611). 0: off")
-    ap.add_argument("--credit-from", default="", help="a statistics file of earlier play to start from (it also fixes the scaling of the state, which pooled processes must share)")
-    ap.add_argument("--credit-pool", default="", help="a folder shared by processes that learn as one: each writes its own statistics there and solves on the sum of all")
-    ap.add_argument("--credit-every", type=float, default=120.0)
-    ap.add_argument("--credit-read", default="", help="a read of the trunk state taught by the teacher (a file holding w and b in raw-state units): Credit is paid --pw times its change over 3 s in place of the progress sense's; the dump's peak column records it (empty: the progress sense)")
-    ap.add_argument("--read", default="", help="a read of the trunk state taught by the teacher (teach/fit: a file holding w and b, or small heads with the state's scaling) that takes the place of the progress sense wherever the loop uses it: the rise search scores along its imagined futures, the lost-restart, the frontier, the dump's phi and Credit's outcome (empty: the network's own progress head)")
-    ap.add_argument("--field", default="", help="a direction field learned from the agent's own recorded play (runs/lab/H2-prog/20261116/field_mlp.py): small heads on the trunk state that say which way of the stick raised the read over the next 3 s; the policy's stick logits are tilted along it, less where the heads disagree (empty: off)")
-    ap.add_argument("--field-beta", type=float, default=1.0, help="size of the tilt: logits of a full stick deflection along a field of typical size move by this much")
-    ap.add_argument("--widen", type=float, default=0.0, help="where the field's own forecast says the value is about to fall whatever the stick (its third output, the expected change over 3 s, more than 1.5 SD below zero) the policy's logits are divided by up to 1 + this, so the agent varies what it presses where it expects to lose; the recall is added after, so what once worked there is not widened (0: off)")
-    ap.add_argument("--widen-hold", type=float, default=0.0, help="where the policy is widened (by more than half), a pad once drawn is repeated with this probability a tick in place of --stick, so a different thing is tried and held (0.9: about a second; 0.97: about three), not re-drawn every tick; 0: --stick everywhere")
-    ap.add_argument("--recall", default="", help="recall of the agent's own successes (runs/lab/H2-prog/20261116/recall.py): small heads on the trunk state fitted so that the pads it pressed before its value rose unusually far (its own star is in that value) become more likely where it pressed them; added to every logit of the pad, stick and buttons (empty: off)")
-    ap.add_argument("--recall-gamma", type=float, default=1.0)
+    ap.add_argument("--read", default="", help="a read of the trunk state taught by the teacher (teach/fit: a file holding w and b, or small heads with the state's scaling) that takes the place of the progress sense wherever the loop uses it: the rise search scores along its imagined futures, the lost-restart, the frontier, the dump's phi and, with --rl-pool, the progress pay (empty: the network's own progress head)")
     ap.add_argument("--goals", type=int, default=1, help="0: bodies that plan take no goal from the frontier and start no practice try, so every plan is a free one: search over the world model scored by the pay, the value and the rise of the progress sense (1: the frontier's goals and practice tries)")
     ap.add_argument("--mem-floor", type=float, default=16.0, help="GB of memory the box must keep available: a run whose replay would leave less does not start, and a run stops itself when half of it is left (11-11: a second learning run beside the first took the box to 8 GB and cut the owner's ssh)")
     ap.add_argument("--plan-share", type=float, default=1.0, help="share of lives played with search; the others play the policy's own samples, so the lives log reads what search adds in real outcomes")
@@ -2520,6 +2485,7 @@ def play_args(argv):
     ap.add_argument("--zoom-after", type=float, default=5.0)
     ap.add_argument("--event-pay", type=float, default=0.3, help="pay of a step toward another star (Terra's check or review); the current star's steps pay --check-pay")
     ap.add_argument("--events-max", type=int, default=4)
+    ap.add_argument("--archive-stride", type=int, default=1, help="keep the archive's frames only on ticks divisible by this")
     ap.add_argument("--rl-pool", default="", help="a shared folder (on /dev/shm) where every play process writes its tape of trunk states, pads, policy probabilities and pays, and from which it loads the policy rl_learn publishes")
     ap.add_argument("--rl-learn", type=int, default=0, help="1: this process is the learner of the pool: it plays no game and trains the network's policy and value heads by V-trace on every tape in --rl-pool")
     ap.add_argument("--rl-cap", type=int, default=16384, help="tape rows per body")
@@ -2540,7 +2506,6 @@ def play_args(argv):
     ap.add_argument("--rl-warm", type=int, default=300, help="value-only updates before the policy moves")
     ap.add_argument("--rl-clip", type=float, default=1.0)
     ap.add_argument("--rl-fresh-v", type=int, default=1, help="1: zero the value head's last layer at the start (the pays differ from what it learned)")
-    ap.add_argument("--rl-ucb", type=float, default=0.0, help="the progress pay reads the taught read's mean plus this many standard deviations of its heads, so ground the teacher has not labelled yet, where the heads disagree, pays a body to go and look")
     ap.add_argument("--rl-prior", default="", help="the network whose policy the KL holds the learner near (empty: --ckpt); a resumed learner keeps the first start network here")
     ap.add_argument("--rl-vault-from", default="", help="a vault.pt of an earlier learner: its best lives are kept and imitated from the start")
     a = ap.parse_args(argv)
