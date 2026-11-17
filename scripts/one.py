@@ -1887,6 +1887,7 @@ def play(a):
     hist, lid_seen, t_dark, claims = np.zeros((n, EFF, NB), np.float32), lives.lid.copy(), np.full(n, -10 ** 9), []
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
+    rt_epoch, minute_ticks = time.monotonic(), []
     m_pub = llm0 = tok0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
@@ -2375,6 +2376,9 @@ def play(a):
             frames = env.step(pads(hp, n))
             secs["env"] += time.perf_counter() - c5
             if a.rt:
+                minute = int((time.monotonic() - rt_epoch) // 60)
+                if minute > len(minute_ticks):
+                    minute_ticks.extend([t + off] * (minute - len(minute_ticks)))
                 lat = env.latency_ms()
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
                 if steering is not None:
@@ -2502,7 +2506,7 @@ def play(a):
             counts = np.cumsum([delays[k] for k in ms])
             latency = {k: float(ms[np.searchsorted(counts, q * counts[-1])] / 10) for k, q in (("p50", .5), ("p95", .95), ("p99", .99))}
             with (run / "rt.json").open("w") as f:
-                json.dump({"frame_to_pad_ms": latency, "frames": int(counts[-1]), "deadlines": env.deadline_stats(),
+                json.dump({"frame_to_pad_ms": latency, "frames": int(counts[-1]), "deadlines": env.deadline_stats(), "minute_ticks": minute_ticks,
                            "steering": dict(steering.stats) if steering is not None else {}}, f)
         if procs:
             (run / "STOP_LEARN").touch()
