@@ -7,7 +7,7 @@ import numpy as np
 
 
 ARMS = ("a", "b", "off", "swap")
-POINTS = ("start", "middle", "final", "shuffled", "gain3", "gain8")
+POINTS = ("start", "middle", "final", "shuffled", "gain3", "gain8", "steer5", "steer15")
 
 
 def trajectories(run, ticks, bodies):
@@ -184,7 +184,7 @@ def main():
                 group.update(attempts=n, signed_rate=signed / n if n else None, seeds_without_commands=int((scores[:, 1] == 0).sum()))
             roles[role], by_role[role] = group, rows[key]
         fork = source == "fork"
-        contrasts = {role: compare(by_role, fork, ("start", role)) for role in ("final", "gain3", "gain8") if role in by_role and "start" in by_role}
+        contrasts = {role: compare(by_role, fork, ("start", role)) for role in ("final", "gain3", "gain8", "steer5", "steer15") if role in by_role and "start" in by_role}
         return {"roles": roles, "primary": compare(by_role, fork), "descriptive_vs_start": contrasts}
 
     print(json.dumps(assemble("past") | {"fork": assemble("fork")}, indent=2, allow_nan=False))
