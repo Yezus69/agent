@@ -149,11 +149,14 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     an adapter and `couch/configs/<game>.yaml` (the brief, the counter schema), nothing else (H6).
   - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the HUD reader (lives, coins, stars,
     health from the screen). `couch/agent/replay.py`: frame tokens. `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: the network (trunk, world model, policy, values, senses), its replay and its loss.
-    `scripts/one.py`: the play and learn loop. `scripts/one_surgery.py`: model surgery.
-  - `couch/agent/s2.py`: the Codex client; `couch/agent/judge.py`: the teacher's prompts and contact sheets.
-  - Reads (telemetry, evaluation only): `scripts/frozen_read.py` (stages from the castle to the star), `post_read.py`,
-    `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
+  - `couch/agent/one.py`: the network (frozen trunk, policy, critic, reach head), the actors' tapes, the vault of best
+    lives, and the V-trace, self-imitation and reach losses. `scripts/one.py`: actors (`--pool`), frozen exams
+    (`--frozen 1`, `--rt 1`) and the learner (`--learn 1`). `scripts/one_surgery.py`: what a run changed.
+  - The teacher client and prompts (`s2.py`, `judge.py`) were removed on 11-18 with the steering fits; they are at
+    commit 9e5a3507.
+  - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
+    distance to King Bob-omb, the summit), `scripts/frozen_read.py` (stages from the castle to the Chomp star),
+    `post_read.py`, `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
 - Old code and notes: tags `pre-cleanup-2026-11-11` (everything up to the cleanup: the touch agent, the world-model agent,
   493 experiment cards), `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`,
   `pre-one-2026-10-03`, `pre-replay-2026-10-03`, and the branch `fusion`.

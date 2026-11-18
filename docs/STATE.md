@@ -1,67 +1,51 @@
 # One on SM64
 
-The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. Across five frozen real-time comparisons on November 18, One earned zero new stars in 408 power-ons and 114.71 player-hours. Big Bob-omb on the Summit was the explicit request for 312 starts. Every individual save retained the existing star. [Native reward](../runs/lab/One-native/20261118/RESULT.md) · [Instructions](../runs/lab/One-control/20261118/intent/exam/RESULT.md) · [Full-model retention](../runs/lab/One-native/20261118/full_retention/RESULT.md) · [Recurrent memory](../runs/lab/One-native/20261118/memory_retention/RESULT.md) · [Grounded full-model comparison](../runs/lab/One-native/20261118/grounded_exam/RESULT.md)
+The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. On November 18 One was rebuilt around one new
+signal, reach, and everything the live path no longer reached was deleted (10,620 lines). The first learning run with
+reach (live1) started at 07:57 on November 18. [Offline gate and its rule](../runs/lab/One-explore/20261118/RULE.txt)
 
-After six hours of ordinary online training, the full model reached the course before its first death in 12 of 16 matched starts, up from 8 for the parent. Its closest player reached a fence, took a hit and respawned. In the separate full-model comparison on identical replay, real versus shuffled pickup timing changed native return per alive hour by +4.43 (95% interval −0.65 to +9.36). Correct timing increased obstruction to 33.0% from 26.0% of sustained directional input. These weights have not passed the learning-speed comparison. [Frozen play](../runs/lab/One-native/20261118/grounded_exam/closest_stream.gif) · [Matched arms and denominators](../runs/lab/One-native/20261118/grounded_exam/RESULT.md)
+## Why the old learner stopped improving
 
-From zero to four to eight hours of its own training play, the controller's signed reward per alive hour went from −16.22 to −14.61 to −11.52. The final comparison with identical play and shuffled reward timing was +2.38 with a 95% interval of −1.00 to +5.61. Course entries fell from 61 to 40 per 24 starts. Blocked time rose from 27.8% to 30.6% of sustained directional input. The closest final player jumped repeatedly at a barred doorway. The lineage reference remains g6. [Body-level outcomes and saves](../runs/lab/One-native/20261118/exam/graded.json) · [Closest final player](../runs/lab/One-native/20261118/exam/closest.gif)
+The live learner was paid only by coin, star, death and damage counts. Nothing paid it for reaching ground it had not
+reached, so with more play it learned to stay safe: on November 18 eight hours of training cut course entries from 61 to
+40 per 24 starts and raised blocked pushing from 27.8 to 30.6 percent. At the barred gate in Bob-omb Battlefield, a pass
+earns -0.001 in the next 60 s and a push-and-return -0.157 (passers die less), an edge lost in the noise of a -1 death.
+[Gate pay](../runs/lab/One-explore/20261118/gate_pay.json)
 
-Earlier footage shows a second distinct star collected in play. On November 16 an older controller finished The Princess's Secret Slide, chose “Continue, don't save” and lost the award at the next ordinary restart. It had held two stars for 342.2 game seconds. That was lockstep play with a separate learned direction field. The strongest saved result is still one star. [Award, menu choice and save audit](../runs/lab/One-native/20261118/objective_replay/RESULT.md)
+Visual novelty does not fix it. On held-out frozen play, NGU-style novelty on the trunk state, or on a temporally
+contrastive projection, pays the way back over known ground 0.91-0.95 times the way in and pays pushing a wall or turning
+the camera 0.76 times the way in, because a new view of the same place looks as new as a new place. [Scores](../runs/lab/One-explore/20261118/gate.json)
 
-The instruction experiment used 591 earlier randomized stick choices and teacher judgments of what the player did. Asking for movement versus staying put changed physical movement by an estimated 4.38 percentage points in held randomized clips. In fresh play the trained network moved in 66.6% versus 66.7% of verified 1.2-second windows. Neither request reached the course in 32 starts. A separate fit to choose the movement skill for the Summit task showed no gain over a constant choice. The candidate remains experimental. [Held randomized trials](../runs/lab/One-control/20261118/intent/held.json) · [Fresh matched play](../runs/lab/One-control/20261118/intent/exam/matched.gif) · [Task transfer](../runs/lab/One-control/20261118/intent/transfer/RESULT.md)
+## Reach
 
-On 48 players' recorded decisions, One's visual goal head preferred the actual 1.2-second future to a visually matched alternative 79.1% of the time. Given the actual future and an equally distant past, it selected the future 48.1% of the time. Its hindsight action loss reached the visual head and supplied no gradient to the ordinary controller. Fitting those visual action predictions as corrections to ordinary controls fell below the frozen and shuffled policies on two further workers. In a separate randomized first-stick comparison, 231 windows with a minute of follow-up contained only four distinct HUD gains. Neither model demonstrated better action selection for the mission. [Time direction and gradient trace](../runs/lab/One-control/20261118/reach/RESULT.md) · [Two-worker confirmation](../runs/lab/One-control/20261118/reach_residual/RESULT.md) · [One-minute action consequences](../runs/lab/One-control/20261118/horizon60/RESULT.md)
+A reach head maps the trunk state to 64 numbers whose distance counts steps: it is trained (quasimetric objective) to push
+random pairs of states apart while consecutive states stay within one step. An actor is paid for every learned step it gets
+beyond the farthest point of the current life, measured from the life's first frame. Walking back, pushing a wall and
+spinning the camera do not move that maximum. On held-out frozen play it pays the way in 23 times the way back (interval
+20.5-25.9), passing visits at the barred gate 5 times push-and-return visits, and still pushing 0.27 times the way in.
+Nothing in it names a game, place or object, and it uses no telemetry. [Scores](../runs/lab/One-explore/20261118/gate2.json)
 
 ## The learner
 
-One processes the screen through the frozen DINO encoder and a causal network that also receives past executed controls and pixel-derived HUD readings. The checkpoint holds its controller, value functions, world model and language projection. The ordinary policy samples a full controller setting or holds the last one. The online reinforcement learner fits the controller and value functions to real trajectories. The world model has a separate replay training path. [Network](../couch/agent/one.py) · [Play and training entry point](../scripts/one.py)
-
-The g6 network is the reference for the current experiment. Its language projection was zero and its most recent training rewards emphasized a teacher's progress estimate. A separate fit demonstrated selecting between two named missions. [g6 checkpoint](../runs/lab/J1-follow/20261117/g6/learn/net_rl.pt) · [Named mission test](../runs/lab/Astra/20261117/plan/target_now/play/independent/named_result.json)
+Frames go through the frozen DINOv3 encoder and the frozen causal trunk (states shared since November 16, trunk hash
+50e2da7c74d7). Actors play with sticky actions (a fresh pad on a quarter of ticks), write states, pads, behaviour
+probabilities and rewards to tapes in `/dev/shm`, and reload published heads every 30 s. The learner trains the policy,
+critic and reach heads by V-trace, self-imitation of the 32 best lives and a small KL to the starting policy, and publishes
+them. Rewards: +0.1 a coin, +50 a star, -1 a death, -0.2 a lost health wedge, +0.02 a learned step of reach. The new network
+reproduces g6's states and policy logits exactly. [Network](../couch/agent/one.py) · [Actors, exams and learner](../scripts/one.py)
 
 ## Running One
 
-Use the GPU Python from the repository root. Give each comparison its own copy of the normal save. The actor merges earned progress back into its supplied save.
+Learning run (three actors and a learner): [live1/launch.sh](../runs/lab/One-explore/20261118/live1/launch.sh). Frozen exam
+in real time:
 
 ```bash
-out=$(mktemp -d "$PWD/runs/lab/one-frozen-XXXXXXXX")
-cp runs/core/saves/lineage/sm64_save_file.bin "$out/start.sav"
-~/venvs/gpu/bin/python scripts/one.py \
-  --ckpt runs/lab/One-native/20261118/parent.pt \
-  --run "$out/play" --lineage "$out/start.sav" \
-  --goal 'Big Bob-omb on the Summit' --plan off --frozen 1 --rt 1 \
-  --envs 8 --minutes 25 --device cuda:0 --gpus 0 \
-  --judge-every 0 --ev-pay 0 --lost-s 1e9 --restart-every 600 \
-  --archive 1 --archive-size 144 --archive-stride 5 --dump -1
+out=runs/lab/One-explore/exam-$(date +%H%M); mkdir -p $out; cp runs/core/saves/lineage/sm64_save_file.bin $out/start.sav
+~/venvs/gpu/bin/python scripts/one.py --run $out/play --ckpt <checkpoint> --reach-init runs/lab/One-explore/20261118/psi_init.pt \
+  --frozen 1 --rt 1 --envs 8 --minutes 25 --device cuda:0 --gpus 0 --lineage $out/start.sav
+~/venvs/gpu/bin/python scripts/summit.py $out/play
+~/venvs/gpu/bin/python scripts/one_surgery.py --start <parent> --end <checkpoint> --tapes /dev/shm/<pool>/* --reach-init runs/lab/One-explore/20261118/psi_init.pt --out <json>
 ```
 
-For live learning, the actor writes confirmed transitions with `--frozen 1 --plan off --rl-pool DIR`. A separate `--rl-learn 1` process reads the same pool and publishes policy weights. Both use visible game outcomes by default. Supplying a trained progress read enables its optional reward, weighted by `--rl-w`. Resume from the resulting RL checkpoint to retain the actor, critic, language projection and optimizer. Read each checkpoint in a fresh real-time fleet. [Two-stage collection and fit](../runs/lab/One-native/20261118/protocol.txt) · [Model surgery](../scripts/one_surgery.py)
-
-## Recent repairs
-
-The coin and star readers timestamp the first screen displaying the changed count. The learner credits the pad immediately before that screen. In 488 recorded coin pickups this changed which pad was credited 105 times. At tick 1835 of one life, that changed the credited analog stick from 23 to 20. Terminal confirmation preserves the first valid pad of the next life. The replay stores executed pads, and invalid receipts interrupt multi-step credit. [Recorded transition](../runs/lab/One-control/20261118/result/credit_trace.json)
-
-The online learner now trains the goal-conditioned controller used in ordinary play, including its learned named-menu transitions. Retained lives keep their observed rewards when the teacher changes. When a long life must be cropped, the crop includes the event that earned it a place in memory. Previously five of 49 examined crops omitted that event. [Goal and optimizer audit](../runs/lab/One-native/20261118/resume_audit.json) · [Menu replay](../runs/lab/One-control/20261118/validation/menu.json) · [Replay audit](../runs/lab/One-control/20261118/result/credit_trace.json)
-
-An existing actor pool can train the learner after collection. Each checkpoint records its position in that pool, the available training allowance and which completed lives it has already considered retaining. A restart on recorded play produced two updates on first opening, zero on reopening and one after more recorded decisions became available. Reopening preserved the retained life without adding a duplicate. Old checkpoints begin accounting from the oldest eligible decisions still present. [Replay and restart on the real tape](../runs/lab/One-native/20261118/budget_reopen/audit.json)
-
-The full learner keeps the requested goal and the identified outcome separately. A confirmed counter gain supplies shared policy credit even before the award has a name. A later identification from the play can also train the relevant named goal, including in retained copies of that experience. In old replay, a single field held both meanings. Existing names remain readable, with their original uncertainty. [Award, chosen pad and gradient trace](../runs/lab/One-native/20261118/objective_replay/goal_filing.json)
-
-Training on recorded menu decisions now uses the same learned controls as the player, for both the updated network and the parent used to check retention. On two real menu draws the old training calculation differed from the player's stick distribution by 0.58 and 0.71 total variation. [Menu replay](../runs/lab/One-control/20261118/validation/full_menu.json)
-
-The full learner cuts value and dynamics targets at confirmed terminal events, restarts, changes of life or player, and missing controller receipts. In 1.8 million archived rows, 95,507 possible 5.1-second world-model predictions had spanned a break. Two actual −1 deaths previously had value targets of −1.185 and −0.571. Both now yield −1. Earlier recordings lack outgoing receipts. With the terminal observed, 45 fresh choices in the historical slide clip received shared credit, up from 36. [Trajectory boundaries](../runs/lab/One-native/20261118/full_path/target_boundaries.json) · [Terminal award trace](../runs/lab/One-native/20261118/full_path/terminal_goal_credit.json)
-
-Value, counter and policy targets use one discounted sum across each observed trajectory. For batches of sixteen 2,048-decision sequences, those computations took 1.10 ms instead of 62.68 ms and used 1.50 MiB of extra GPU memory instead of 368.30 MiB. The largest numerical difference across seven measured outputs was below 0.00000027. [Real replay and continuation](../runs/lab/One-native/20261118/grounded_stream/returns/RESULT.md)
-
-Changing replay capacity on resume now transfers experience by its absolute game tick. The normal trainer preserved all 5,760 existing rows after doubling capacity, played 36,000 new decisions and made 81 updates while retaining its optimizer. This run recorded 15 coins and 4 deaths. On a separate archived reserve, the next admission preserved the existing 6,956 clips' numbering. [Resume audit](../runs/lab/One-native/20261118/full_resume/audit.json) · [Reserve audit](../runs/lab/One-native/20261118/full_resume/retained_count_fix.json)
-
-The learner can use a retained award clip shorter than its usual replay window. One historical star had 302 genuine observations against a requirement of 385, so it could be retained indefinitely without being sampled. After recovering the original pixel-reader receipt, the same 302 observations supplied credit to 57 decisions in the normal trainer. This archive predates execution receipts. Updating the full model still reduced the likelihood of the recorded pads even as the controller head learned them on the old representation. Only one of three other award-winning lives showed a larger gain immediately before its award than during its earlier actions, relative to a checkpoint using the original legacy clip. The replay copies also differed in their historical teacher labels. [Recorded star and two training runs](../runs/lab/One-native/20261118/objective_replay/short_award/RESULT.md) · [Transfer on three winning lives](../runs/lab/One-native/20261118/objective_replay/short_award/transfer/RESULT.md)
-
-A separate comparison kept the parent controller frozen and taught the changing visual representation to preserve its action distribution. This reduced drift on the original star clip. On three other winning lives, the changed model improved pre-award action likelihood against ordinary training on one life. A control that shuffled which of the 57 actions received credit scored higher on all three. The change stays experimental. [Matched training and held action scores](../runs/lab/One-native/20261118/objective_replay/short_award/retention/grade.json)
-
-The full trainer now uses the memory state that the player actually used, including when the memory weights are frozen. Four replayed action distributions differed from recorded play by 1.016 nats on average before the change and 0.00016 afterward. A verified counter gain can also teach the controller during an unfinished life. Two previously excluded gains in the resumed run supplied credit to 33 preceding decisions. The native learner checks new recordings against the observation weights that produced them. Both directions of a two-encoder replay test accepted exactly 5,960 compatible transitions. [Memory and controller read](../runs/lab/One-native/20261118/memory_and_outcome/trace.json) · [Open-life credit](../runs/lab/One-native/20261118/full_resume/open_credit.json) · [Two-encoder audit](../runs/lab/One-native/20261118/full_resume/basis_integration/receipt.json)
-
-The full learner used to reward increases in its own progress estimate. In 38.48 logged player-hours with no teacher and zero stars, this paid 1,023.93 against 64.10 from visible coin gains. The forecast now ranks opportunities for exploration and review. Only a verified event enters the reward for a proposed milestone. In six further player-hours, all 216,000 stored rewards matched observed counters and deaths. The learner made 483 updates, earned 24 coins in 15 pickups and saw 12 deaths. Historical replay keeps the rewards recorded at the time. The native learner checks the encoder and reward settings on new tapes, and the discount on retained returns. Older tapes with unknown settings are admitted and logged. [Original reward totals](../runs/lab/One-native/20261118/grounded/historical.json) · [Six-hour continuation](../runs/lab/One-native/20261118/grounded_stream/audit.json) · [Replay compatibility in the normal learner](../runs/lab/One-native/20261118/objective_replay/reward_source/receipt.json)
-
-In matched full-network fits on those six hours, the first update to sample a genuine pickup made the preceding pad more likely. Rotating the pickup times within each player's life made the same pad less likely. Ordinary sampling exposed 8 of 15 genuine pickups. A separate fit covered all 15, but the change in likelihood on six held pickups was only +0.003 nats above the timing control (95% interval −0.041 to +0.045). [Action, screen and update](../runs/lab/One-native/20261118/grounded_pair/RESULT.md) · [Coverage and held play](../runs/lab/One-native/20261118/grounded_pair/coverage/RESULT.md)
-
-The append-only ledgers and prior experiment evidence live under `lab/` and `runs/`. The previous long-form state document, including earlier commands and experiments, is in the run archive. [Results ledger](../lab/results.jsonl) · [Previous state document](../runs/lab/One-control/20261118/validation/state_before.md)
+The append-only ledgers and prior evidence live under `lab/` and `runs/`. The previous state document is in git at commit
+9e5a3507.
