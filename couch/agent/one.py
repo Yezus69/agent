@@ -262,7 +262,9 @@ class Net(nn.Module):
         self.register_buffer("steer_task_stick", torch.empty(0, STICK, STICK))
         self.register_buffer("steer_task_buttons", torch.empty(0, NB, 2, 2))
         from couch.agent.retry import RetryHead
+        from couch.agent.control_verb import VerbHead
         self.retry = RetryHead(d)
+        self.verbs = VerbHead(d)
 
     def grow_words(self, count):
         if count > len(self.words):
@@ -356,6 +358,13 @@ def fit_state(net, sd):
             raise ValueError("goal transition weights exceed the saved vocabulary")
         net.set_words(sd["words"])
     net.set_transitions(*(sd[k] if k in sd else getattr(net, k)[:0] for k in tables))
+    verb = ("verbs.ids", "verbs.basis", "verbs.read")
+    if any(k in sd for k in verb):
+        if not all(k in sd for k in verb) or (sd[verb[0]] >= len(net.words)).any():
+            raise ValueError("incomplete verb weights or unknown goal ids")
+        net.verbs.restore(*(sd[k] for k in verb))
+    else:
+        net.verbs.restore(net.verbs.ids[:0], net.verbs.basis[:0], net.verbs.read[:0])
     own = net.state_dict()
     sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
@@ -376,7 +385,7 @@ def fit_state(net, sd):
         net.intent_stick.zero_()
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    bad = [k for k in missing if not k.startswith(NEW + ("retry.",))]
+    bad = [k for k in missing if not k.startswith(NEW + ("retry.", "verbs."))]
     if net.retry.armed:
         bad.extend(k for k in missing if k.startswith("retry.") and k != "retry.family_gain" and k not in op_keys)
     if op_keys.intersection(keep):

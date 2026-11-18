@@ -22,6 +22,8 @@ def basis(net, span):
 def policy_basis(net):
     digest = hashlib.sha256()
     for name, v in net.state_dict().items():
+        if name.startswith("verbs.") and not len(net.verbs.ids):
+            continue
         if not name.startswith("retry."):
             digest.update(name.encode())
             digest.update(v.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
@@ -199,13 +201,18 @@ def path_response(net, start, middle, end, original_pad):
 
 
 class Retry:
-    def __init__(self, net, n, span, seed, run, collect, *, continuation=False):
+    def __init__(self, net, n, span, seed, run, collect, *, continuation=False, verb_slots=None):
         if not net.steer_grid_count.item() or span < 2:
             raise ValueError("retry control needs a calibrated native visual action read and its horizon")
         if continuation and not collect:
             raise ValueError("ordinary-policy retry trials require collection")
         self.continuation = continuation
         self.op = not collect and bool(net.retry.op_support.any())
+        self.verb_slots = np.full(n, -1) if collect or verb_slots is None else np.asarray(verb_slots, dtype=int)
+        self.has_verb = self.verb_slots >= 0
+        self.can_act = self.has_verb | bool(collect or getattr(net.retry, "armed", True))
+        self.partial = self.has_verb | bool(continuation or self.op)
+        self.trace = (Path(run) / "verb_trials.jsonl").open("x", buffering=1) if self.has_verb.any() else None
         self.n, self.span, self.collect = n, span, collect
         self.rng = np.random.default_rng(seed + 601)
         gain = None if collect else net.retry.family_gain
@@ -260,11 +267,22 @@ class Retry:
 
     def close(self):
         for i in list(self.trials):
-            self.finish(i, 0., False, False)
+            if self.has_verb[i]:
+                self.end_verb(i, self.last_tick, "stopped")
+            else:
+                self.finish(i, 0., False, False)
         self.flush()
+        if self.trace is not None:
+            self.trace.close()
+
+    def end_verb(self, i, tick, reason):
+        q = self.trials.pop(i)
+        self.trace.write(json.dumps(dict(event="end", body=int(i), life=q["life"], start=q["start"],
+                                         tick=tick, reason=reason)) + "\n")
 
     @torch.no_grad()
-    def step(self, t, net, tokens, frames, h, incoming, received, lit, lids, hp, held, fresh, kind, available, endpoint=None):
+    def step(self, t, net, tokens, frames, h, incoming, received, lit, lids, hp, held, fresh, kind, available, endpoint=None,
+             verb_context=None):
         k, n = self.span, self.n
         if self.last_tick is not None and t != self.last_tick + 1:
             received = np.zeros(n, bool)
@@ -273,7 +291,7 @@ class Retry:
         eligible_screen = lit & available
         same = received & eligible_screen & self.previously_eligible & (lids == self.life)
         self.previously_eligible[:] = eligible_screen
-        repeated = (incoming[:, 0] == self.last[:, 0]) if self.continuation or self.op else (incoming == self.last).all(1)
+        repeated = np.where(self.partial, incoming[:, 0] == self.last[:, 0], (incoming == self.last).all(1))
         self.repeats = np.where(same, np.where(repeated, self.repeats + 1, 1), 0)
         self.last[:] = incoming
         self.life[:] = lids
@@ -285,10 +303,15 @@ class Retry:
         done = []
         for i, q in list(self.trials.items()):
             age = t - q["start"]
-            if self.op:
-                if (age >= k or not lit[i] or lids[i] != q["life"] or not available[i]
-                        or not (received[i] or (endpoint is not None and endpoint[i])) or not np.array_equal(q["issued"], incoming[i])):
-                    self.trials.pop(i)
+            if q.get("partial"):
+                receipt = (received[i] or (endpoint is not None and endpoint[i])) and np.array_equal(q["issued"], incoming[i])
+                reason = ("receipt" if not receipt else "life" if lids[i] != q["life"] else "dark" if not lit[i]
+                          else "complete" if age >= k else "unavailable" if not available[i] else "")
+                if reason:
+                    if self.has_verb[i]:
+                        self.end_verb(i, t, reason)
+                    else:
+                        self.trials.pop(i)
                 continue
             expected = q["issued_pad"][age-1] if self.continuation and 1 <= age <= 2*k else (
                 q["detour_pad"] if age <= k else q["original_pad"])
@@ -321,13 +344,28 @@ class Retry:
                                               path_response=float(travel))
             for i, effect in zip(done, effects):
                 self.finish(i, float(effect), True, True)
-        eligible = np.flatnonzero(available & (self.repeats >= k) & (incoming[:, 0] != self.rest) & (self.next <= t)
+        eligible = np.flatnonzero(self.can_act & available & (self.repeats >= k) & (incoming[:, 0] != self.rest) & (self.next <= t)
                                   & ((t + np.arange(n)) % k == 0)) if t >= k else []
         if len(eligible):
             ranks = self.ranks(net, t, eligible, incoming[eligible])
             take = ranks <= .5
             eligible = eligible[take]
             before = self.effects(t, eligible, ranks[take]) if self.collect else np.zeros(len(eligible))
+            vi = eligible[self.has_verb[eligible]]
+            if len(vi):
+                state = h if verb_context is None else verb_context
+                scores = net.verbs.scores(state[vi], torch.as_tensor(hp[vi], device=h.device),
+                                          torch.as_tensor(self.verb_slots[vi], device=h.device)).cpu().numpy()
+                for i, score in zip(vi, scores):
+                    slot = int(self.verb_slots[i])
+                    self.trace.write(json.dumps(dict(event="eligible", tick=t, body=int(i), life=int(lids[i]), slot=slot,
+                                                     previous_pad=incoming[i].tolist(), ordinary_pad=hp[i].tolist())) + "\n")
+                    pair = self.rng.integers(NB, size=2)
+                    bit = int(pair[score[pair].argmax()])
+                    self.trials[i] = dict(start=t, life=int(lids[i]), partial=True, arm=2, assigned_control=bit)
+                    self.next[i] = t + 4*k
+                    self.trace.write(json.dumps(dict(event="start", tick=t, body=int(i), life=int(lids[i]), slot=slot,
+                                                     pair=pair.tolist(), bit=bit)) + "\n")
             if self.continuation or self.op:
                 pre = self.screens[(t-k) % (k+1), eligible]
                 current = tokens[eligible]
@@ -339,6 +377,8 @@ class Retry:
                 else:
                     signed, pre, current = signed.cpu().numpy(), pre.cpu().numpy(), current.cpu().numpy()
             for row, (i, initial) in enumerate(zip(eligible, before)):
+                if self.has_verb[i]:
+                    continue
                 original = incoming[i].copy()
                 detour = original.copy()
                 if self.continuation or self.op:
@@ -353,7 +393,7 @@ class Retry:
                     elif arm == 2:
                         control = int(self.rng.integers(NB))
                     if self.op:
-                        self.trials[i] = dict(start=t, life=int(lids[i]), arm=arm, assigned_control=control)
+                        self.trials[i] = dict(start=t, life=int(lids[i]), partial=True, arm=arm, assigned_control=control)
                         continue
                 elif self.collect or self.family:
                     arm = self.rng.integers(3) if self.collect else self.family
@@ -373,6 +413,7 @@ class Retry:
                                       randomized=self.collect)
                 if self.continuation:
                     self.trials[i].update(arm=arm, assigned_control=control, pre_response=float(signed[row]), net_response=0., path_response=0.,
+                                          raw_h=(h if verb_context is None else verb_context)[i].detach().half().cpu().numpy(),
                                           pre_tokens=pre[row].copy(), start_tokens=current[row].copy(),
                                           mid_tokens=np.zeros_like(current[row]), end_tokens=np.zeros_like(current[row]),
                                           ordinary_pad=np.full((2*k, NB+1), 255, np.uint8),
@@ -381,7 +422,7 @@ class Retry:
         active = np.zeros(n, bool)
         for i, q in self.trials.items():
             age = t - q["start"]
-            if self.continuation or self.op:
+            if self.continuation or q.get("partial"):
                 if self.collect:
                     q["ordinary_pad"][age] = hp[i]
                 if age < k and q["arm"] != 3:

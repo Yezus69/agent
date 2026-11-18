@@ -57,7 +57,7 @@ def load_net(path, dev):
     missing, bad = fit_state(net, s["net"])
     if bad:
         raise SystemExit(f"{path} does not fit the one network: missing {bad}")
-    if any(not k.startswith(("screen_delta", "steer_", "intent_stick", "intent_folded", "retry.")) for k in missing):
+    if any(not k.startswith(("screen_delta", "steer_", "intent_stick", "intent_folded", "retry.", "verbs.")) for k in missing):
         s = dict(s, opt=None)
     return net.eval(), s
 
@@ -1331,7 +1331,7 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
     w = weights_for(a) | {"taught": [k for k, g in enumerate(goals) if a.judge_every > 0 and a.judge_tokens > 0 and (not a.teach.strip() or g in [x.strip() for x in a.teach.split("|")])]}
-    calibration = {k: s[k] for k in ("screen_fit", "token_goal", "retry_sources", "opportunity_sources", "retry_fit") if k in s}
+    calibration = {k: s[k] for k in ("screen_fit", "token_goal", "retry_sources", "opportunity_sources", "retry_fit", "verb_fit") if k in s}
     save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | calibration | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
@@ -1615,7 +1615,7 @@ def rl_learn(a):
     publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)),
              "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", []),
              "rl_opt": opt.state_dict(), "rl_scale": scale,
-             **{k: s0[k] for k in ("screen_fit", "token_goal", "retry_sources", "opportunity_sources", "retry_fit") if k in s0}}, run / "net_rl.pt")
+             **{k: s0[k] for k in ("screen_fit", "token_goal", "retry_sources", "opportunity_sources", "retry_fit", "verb_fit") if k in s0}}, run / "net_rl.pt")
     torch.save(vault.lives, run / "vault.pt")
 
 
@@ -1883,11 +1883,6 @@ def play(a):
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
-    retry = None
-    if a.retry_probes or a.retry_opportunity or net.retry.armed.item():
-        from couch.agent.retry import Retry
-        retry = Retry(net, n, s0.get("token_goal", {}).get("horizon_ticks", 0), a.seed, run,
-                      a.retry_probes or a.retry_opportunity, continuation=a.retry_opportunity)
     steering = Steering(a, net, dev, run, s0.get("token_goal", {}).get("horizon_ticks", 0)) if a.steer or a.steer_trials else None
     probes = ControlTrials(n, a.probe_stick, a.probe_min_read, a.seed, run) if a.probe_stick else None
     intent = ControlTrials(n, 20, a.intent_trials, a.seed, run, intent=True, axis=a.intent_axis) if a.intent_trials is not None else None
@@ -1902,6 +1897,14 @@ def play(a):
         gid = ids[np.arange(n) % len(ids)]
     torch.save({"words": net.words.cpu(), "goals": known}, run / "goals.pt")
     gid_t = torch.as_tensor(gid, device=dev)
+    retry = None
+    slots = {goal: i for i, goal in enumerate(net.verbs.ids.tolist())}
+    verb_slots = np.array([slots.get(k, -1) for k in gid])
+    collecting = a.retry_probes or a.retry_opportunity
+    if collecting or net.retry.armed.item() or (verb_slots >= 0).any():
+        from couch.agent.retry import Retry
+        retry = Retry(net, n, s0.get("token_goal", {}).get("horizon_ticks", 0), a.seed, run,
+                      collecting, continuation=a.retry_opportunity, verb_slots=verb_slots)
     use_transitions = bool(a.goal and len(net.steer_task_edges))
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 512, n)
@@ -2560,7 +2563,7 @@ def play(a):
                 endpoint = env.action_intervals_complete() & env.live() & ~env.late_actions() & ~first if a.rt and not retry.collect else None
                 context = h + gs if retry.op or retry.continuation else h
                 recovering = retry.step(t, net, tok, frames, context, applied, received, lit_now, lives.lid, hp, held, fresh, kind,
-                                        available=steer_lit & ~(mode | stuck | astray), endpoint=endpoint)
+                                        available=steer_lit & ~(mode | stuck | astray), endpoint=endpoint, verb_context=h)
                 steer_lit = steer_lit & ~recovering
             if steering is not None:
                 steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, steer_lit, prev_pad, hp, held, fresh, kind,
@@ -3223,6 +3226,7 @@ def fit_control_command(cmd, argv):
     opportunity = cmd == "fit-opportunity"
     retry_fit = opportunity or cmd == "fit-retry"
     keys = {"fit-screen": ("hidden_states", "start", "end", "pads"),
+            "fit-verbs": ("h", "ordinary_pad", "assigned_control", "observed", "body", "randomized", "names", "goal_words"),
             "fit-retry": ("h", "original_pad", "detour_pad", "before", "after", "body", "randomized"),
             "fit-opportunity": ("h", "original_pad", "pre_response", "arm", "outcome", "body", "start", "stream", "randomized"),
             "fit-intent": ("hidden_states", "button_histories", "chosen_directions", "support_gate", "stick_outcomes"),
@@ -3245,8 +3249,8 @@ def fit_control_command(cmd, argv):
         ap.add_argument("--scale", type=float, help="reuse the gain of a matched fit; default calibrates it from support")
     if token_goal:
         ap.add_argument("--horizon-ticks", type=int, help="elapsed game decisions from the starting screen to its target")
-    if cmd == "fit-transition":
-        ap.add_argument("--shuffle-seed", type=int, help="shuffle observed outcomes within each starting goal and body")
+    if cmd in ("fit-transition", "fit-verbs"):
+        ap.add_argument("--shuffle-seed", type=int, help="shuffle observed outcomes within player")
     args = ap.parse_args(argv)
     if token_goal and args.horizon_ticks is not None and (args.horizon_ticks < CHUNK or args.horizon_ticks % CHUNK):
         ap.error("the goal horizon must be a positive whole number of controller chunks")
@@ -3296,6 +3300,24 @@ def fit_control_command(cmd, argv):
                 checkpoint["retry_fit"] = {"parent_sha256": hashlib.file_digest(parent, "sha256").hexdigest(),
                                            "batch_sha256": digest, "fit": result["fit"]}
         result["checkpoint_armed"] = bool(net.retry.armed)
+    elif cmd == "fit-verbs":
+        from couch.agent.control_verb import fit_verbs
+        if not net.steer_grid_count.item() or checkpoint.get("token_goal", {}).get("horizon_ticks", 0) < 2:
+            ap.error("verb trials require a native calibrated action read and horizon")
+        names = rows["names"].tolist()
+        if (not isinstance(names, list) or not all(isinstance(s, str) and s.strip() for s in names)
+                or len(set(names)) != len(names) or rows["observed"].shape[1:] != (len(names),)):
+            ap.error("provide one distinct request per observed outcome")
+        words = torch.as_tensor(rows["goal_words"])
+        if words.shape != (len(names), net.words.shape[1]) or not words.isfinite().all():
+            ap.error("goal embeddings must match the native vocabulary")
+        known, goal_ids = tell(net, checkpoint.get("goals", []), names, "",
+                               words=lambda new, _: words[[names.index(s) for s in new]])
+        basis, read = fit_verbs(*(rows[k] for k in keys[:6]), shuffle_seed=args.shuffle_seed)
+        net.verbs.install(torch.as_tensor(goal_ids), basis, read)
+        checkpoint["goals"] = known
+        checkpoint["verb_fit"] = dict(batch_sha256=digest, shuffle_seed=args.shuffle_seed)
+        result.update(goal_ids=goal_ids.tolist(), randomized=int(rows["randomized"].sum()))
     elif cmd == "fit-transition":
         from couch.agent.goal_transition import fit_observations
         checkpoint["goals"] = fit_observations(net, checkpoint.get("goals", []), rows, args.shuffle_seed)
@@ -3340,7 +3362,7 @@ def fit_control_command(cmd, argv):
 
 
 def main():
-    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"], ["fit-transition"], ["fit-retry"], ["fit-opportunity"]):
+    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"], ["fit-transition"], ["fit-retry"], ["fit-opportunity"], ["fit-verbs"]):
         return fit_control_command(sys.argv[1], sys.argv[2:])
     a = play_args(sys.argv[1:])
     curate(a) if a.curate else rl_learn(a) if a.rl_learn else play(a)
