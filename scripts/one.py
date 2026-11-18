@@ -245,7 +245,7 @@ def play(a):
         from couch.agent.atlas import Atlas
         atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap, area=a.goal_area)
     at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
-    at_was, at_lid, at_deep, at_age = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32), np.zeros(n, np.int64)
+    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
@@ -326,14 +326,10 @@ def play(a):
                 vw = view(tok) if a.goal_p > 0 or a.tok_cap or atlas is not None else None
                 if atlas is not None:
                     born = np.asarray(first, bool) | (t == 0)
-                    fresh_start = born & ((at_age >= 0.9 * a.restart_every * 600) if a.restart_every else (t == 0)) | (t == 0)
-                    acc["at_resets"] += int(fresh_start.sum())
-                    acc["at_forced"] += int((born & ~fresh_start).sum())
                     at_ds[born], at_ok[born] = 0.0, True
-                    at_best[fresh_start], at_age[fresh_start] = np.nan, 0               # the record restarts only with a scheduled power-on,
-                    at_age += 1                                                         # never with a reset the body brought about
                     died = (lid != at_lid) & ~born & (at_lid >= 0)
                     at_ok[died] = False
+                    at_best[born | died] = np.nan                                       # every life is paid from where it starts: its first read sets the record
                     seen_now = lit & ~born
                     free = seen_now & (~at_was | died)
                     d_now = atlas.step(vw.float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, free, at_ds, at_ok, at_firm)
@@ -857,7 +853,7 @@ def args(argv=None):
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
-    ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the body's own record since power-on (needs --atlas 1)")
+    ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (needs --atlas 1)")
     ap.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool and read every body's depth on it")
     ap.add_argument("--atlas-cap", type=int, default=1 << 20, help="views the place memory holds")
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
