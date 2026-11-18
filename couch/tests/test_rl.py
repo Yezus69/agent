@@ -88,6 +88,52 @@ def test_windows_wait_for_the_lag():
     assert max(rows_seen) <= tp.t - 400
 
 
+def test_screen_tape_aligns_outgoing_actions_through_wrap_and_masks_gaps(tmp_path):
+    t = Tape(tmp_path, 3, 2, 17, True, screen={"basis": "example", "span": 3})
+    body = np.arange(3)
+    for tick in range(21):
+        t.open(tick)
+        screen = np.column_stack([np.full(3, tick), body])
+        pad = np.zeros((3, 8), np.uint8)
+        pad[:, 0] = tick
+        t.fill(tick, screen, pad, 0, False, (tick != 16) | (body != 0), (tick > 10) & (body == 1), 0,
+               observed=screen if tick % 3 == 0 else None, received=(tick != 13) | (body != 2))
+    reader = Tape(tmp_path)
+    assert t.screen == reader.screen
+    cursor, (h, start, end, pads) = reader.screen_windows(0, 0, 100)
+    assert cursor == 18 and np.array_equal(start, h)
+    assert np.array_equal(start + [3, 0], end)
+    assert np.array_equal(pads[:, :, 0], start[:, :1] + np.arange(3))
+    expected = {(k, i) for k in (6, 9, 12, 15) for i in range(3)} - {(9, 1), (12, 2), (15, 0)}
+    assert set(map(tuple, start.tolist())) == expected
+    assert reader.screen_windows(cursor, 0, 100) == (cursor, None)
+    assert reader.screen_windows(0, 4, 100)[0] == 15
+
+
+def test_screen_receipt_rejects_final_pad_match_with_mixed_execution():
+    from scripts.one import screen_receipts
+
+    class Receipts:
+        def live(self):
+            return np.ones(4, bool)
+
+        def dones(self):
+            return np.zeros(4, bool)
+
+        def late_actions(self):
+            return np.array([False, False, False, True])
+
+        def submitted_sequences(self):
+            return [4] * 4
+
+        def action_intervals(self):
+            old = {"iterations": 1, "seq": 3, "pad": [12, 0]}
+            tried = {"iterations": 1, "seq": 4, "pad": [2, 0]}
+            return [{"complete": True, "segments": steps} for steps in ([tried], [old, tried], [dict(tried, seq=3)], [tried])]
+
+    assert screen_receipts(Receipts(), np.array([[2, 0]] * 4)).tolist() == [True, False, False, False]
+
+
 def test_returns_and_vault_match_vtrace_on_policy():
     rew = np.zeros(50, np.float32)
     rew[30] = 2.0

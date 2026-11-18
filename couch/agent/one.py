@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 GRID, K = (15, 20), 64
+GRID_FLOW, GRID_APPEAR = 2 * 5 * 9, K * 9
 STICK, NB = 25, 7
 NA = STICK + NB
 NSC = 8
@@ -39,7 +40,7 @@ HAZ = 60
 SIL = 30
 EFF = 8
 LAM = 0.98
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.", "best_", "screen_delta", "steer_")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "mem.", "mem_out.", "eff.", "q.", "cf.", "out.", "win.", "say.", "words", "fast_", "way.", "best_", "screen_delta", "steer_", "intent_stick", "intent_folded")
 NLAY = 8
 CGAMMA = 0.97
 NEAR = 100
@@ -244,9 +245,18 @@ class Net(nn.Module):
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
         self.best_w, self.best_b = nn.Parameter(torch.zeros(d)), nn.Parameter(torch.zeros(d))
         self.register_buffer("screen_delta", torch.zeros(d, d))
+        self.register_buffer("steer_metric", torch.eye(d))
+        self.register_buffer("steer_chunks", torch.tensor(0))
         self.register_buffer("steer_target", torch.zeros(d + 1, d))
+        self.register_buffer("intent_stick", torch.zeros(3, STICK, self.pi[2].in_features + 1))
+        self.register_buffer("intent_folded", torch.tensor(False))
         self.register_buffer("steer_center", torch.zeros(d))
         self.register_buffer("steer_scale", torch.zeros(2))
+        self.register_buffer("steer_grid_count", torch.tensor(0))
+        self.register_buffer("steer_grid_context", torch.zeros(d + 1, 4))
+        self.register_buffer("steer_grid_norm", torch.zeros(2, GRID_FLOW + GRID_APPEAR))
+        self.register_buffer("steer_grid_read", torch.zeros(5, GRID_FLOW + GRID_APPEAR, 3))
+        self.register_buffer("steer_grid_actions", torch.zeros(STICK, 3))
 
     def critic(self, h, best, th):
         lg = self.v(h + best.unsqueeze(-1).to(h.dtype) * self.best_w + self.best_b).view(*h.shape[:-1], 2, BINS)
@@ -258,9 +268,16 @@ class Net(nn.Module):
     def gemb(self, x):
         return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
 
-    def gout(self, h, g):
+    def gout(self, h, g, *, current_tokens=None, goal_tokens=None, current_e=None):
         g = self.gn(g.to(h.dtype))
-        return self.goal(torch.cat([h, g, h * g], -1))
+        logits = self.goal(torch.cat([h, g, h * g], -1))
+        if (current_tokens is None) != (goal_tokens is None):
+            raise ValueError("token conditioning needs both current and goal screens")
+        if current_tokens is not None and self.steer_grid_count.item():
+            from couch.agent.steer_goal import token_goal_scores
+            stick = token_goal_scores(self, current_tokens, goal_tokens, current_e)
+            logits = torch.cat([stick, logits[..., STICK:]], -1)
+        return logits
 
     def embed(self, x, a, sc, f):
         B, T = x.shape[:2]
@@ -283,6 +300,11 @@ class Net(nn.Module):
     def values(self, h, th):
         return th.mean(self.v(h).view(*h.shape[:-1], 2, BINS))
 
+    def intent_basis(self, h, e):
+        features = self.pi[1](self.pi[0](h) + self.eff(e.to(h.dtype)))
+        weights = self.intent_stick.flatten(0, 1)
+        return F.linear(features, weights[:, :-1], weights[:, -1]).view(*h.shape[:-1], 3, STICK)
+
     def act(self, h, e, lin=False, held=False):
         x = self.pi[0](h)
         if e is not None:
@@ -297,9 +319,24 @@ def fit_state(net, sd):
     own = net.state_dict()
     sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+    if "steer_chunks" not in keep:
+        net.steer_chunks.zero_()
+    if "steer_grid_count" not in keep:
+        net.steer_grid_count.zero_()
+    if "intent_folded" not in keep:
+        net.intent_folded.zero_()
+    if "intent_stick" not in keep:
+        net.intent_stick.zero_()
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    return missing, [k for k in missing if not k.startswith(NEW)]
+    bad = [k for k in missing if not k.startswith(NEW)]
+    if net.intent_folded and "intent_stick" in missing:
+        bad.append("intent_stick")
+    if net.steer_chunks.item() > 0:
+        bad.extend(k for k in ("steer_metric", "screen_delta") if k in missing)
+    if net.steer_grid_count.item() > 0:
+        bad.extend(k for k in missing if k.startswith("steer_grid_"))
+    return missing, bad
 
 
 class Cache:
@@ -1771,26 +1808,40 @@ TAPE_KEYS = ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "best"
 
 
 class Tape:
-    def __init__(self, path=None, n=0, d=0, cap=0, create=False):
+    def __init__(self, path=None, n=0, d=0, cap=0, create=False, screen=None):
         self.path = path
         if path is None or create:
             self.n, self.d, self.c = n, d, cap
+            self.screen = dict(screen, recording=os.urandom(16).hex()) if screen is not None else None
             if path is not None:
                 os.makedirs(path, exist_ok=True)
-                json.dump({"n": n, "d": d, "cap": cap}, open(os.path.join(path, "meta.json"), "w"))
+                if self.screen is None:
+                    json.dump({"n": n, "d": d, "cap": cap}, open(os.path.join(path, "meta.json"), "w"))
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
             self.n, self.d, self.c = m["n"], m["d"], m["cap"]
+            self.screen = m.get("screen")
+        def array(name, shape, dtype):
+            if path is None:
+                return np.zeros(shape, dtype)
+            return np.lib.format.open_memmap(os.path.join(path, name + ".npy"), mode="w+" if create else "r+", dtype=dtype, shape=shape if create else None)
         for k, (s, dt) in TAPE.items():
             shape = (self.c, self.n) + ((self.d,) if k == "h" else s)
-            if path is None:
-                arr = np.zeros(shape, dt)
-            else:
-                arr = np.lib.format.open_memmap(os.path.join(path, f"{k}.npy"), mode="w+" if create else "r+", dtype=dt, shape=shape if create else None)
-            setattr(self, k, arr)
-        self.head = np.zeros(1, np.int64) if path is None else np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r+", dtype=np.int64, shape=(1,) if create else None)
+            setattr(self, k, array(k, shape, dt))
+        self.head = array("head", (1,), np.int64)
+        if self.screen is not None:
+            stride = self.screen["span"]
+            if not 0 < stride < self.c or stride % CHUNK:
+                raise ValueError("screen horizon must fit in the tape and span whole chunks")
+            self.e = array("screen", ((self.c + stride - 1) // stride, self.n, self.d), np.float16)
+            self.received = array("received", (self.c, self.n), np.bool_)
         if path is None or create:
             self.ok[:] = False
+            if path is not None and self.screen is not None:
+                temp = os.path.join(path, "meta.tmp")
+                with open(temp, "w") as f:
+                    json.dump({"n": n, "d": d, "cap": cap, "screen": self.screen}, f)
+                os.replace(temp, os.path.join(path, "meta.json"))
 
     @property
     def t(self):
@@ -1803,10 +1854,47 @@ class Tape:
         k = t % self.c
         self.rew[k], self.cut[k], self.ok[k] = 0.0, False, True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, best):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, best, *, observed=None, received=None):
         k = t % self.c
+        if self.screen is not None:
+            if received is None:
+                raise ValueError("a screen tape needs a receipt for its outgoing pad")
+            self.received[k] = received
+            self.ok[k] &= self.received[k]
+            self.cut[k] |= ~self.received[k]
+            stride = self.screen["span"]
+            if t % stride == 0:
+                if observed is None:
+                    raise ValueError("missing observation at a screen horizon boundary")
+                self.e[(t // stride) % len(self.e)] = observed
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.best[k] = h, pad, mu, fresh, lit, lid, best
         self.head[0] = t + 1
+
+    def screen_windows(self, cursor, lag, limit):
+        span, head = self.screen["span"], self.t
+        lo = max(cursor, head - self.c + 1, 0)
+        starts = np.arange((lo + span - 1) // span * span, head - lag - span, span)
+        if not len(starts):
+            return cursor, None
+        rows = (starts[:, None] + np.arange(span + 1)) % self.c
+        lid = self.lid[rows]
+        outgoing = rows[:, :-1]
+        valid = (lid == lid[:, :1]).all(1) & self.lit[rows].all(1) & (self.received[outgoing] & self.ok[outgoing] & ~self.cut[outgoing]).all(1)
+        window, body = np.nonzero(valid)
+        if len(window) > limit:
+            rng = np.random.default_rng([int(self.screen["recording"], 16), int(starts[0])])
+            keep = rng.choice(len(window), limit, replace=False)
+            window, body = window[keep], body[keep]
+        if len(window) == 1:
+            return int(starts[window[0]]), None
+        batch = None
+        if len(window) >= 2:
+            anchor = starts[window] // span
+            batch = (self.h[rows[window, 0], body], self.e[anchor % len(self.e), body], self.e[(anchor + 1) % len(self.e), body],
+                     self.pad[rows[window, :-1], body[:, None]])
+        if starts[0] < self.t - self.c + 1:
+            return cursor, None
+        return int(starts[-1] + span), batch
 
     def pay(self, t, i, v):
         if self.t - self.c < t <= self.t:

@@ -57,7 +57,7 @@ def load_net(path, dev):
     missing, bad = fit_state(net, s["net"])
     if bad:
         raise SystemExit(f"{path} does not fit the one network: missing {bad}")
-    if any(not k.startswith(("screen_delta", "steer_")) for k in missing):
+    if any(not k.startswith(("screen_delta", "steer_", "intent_stick", "intent_folded")) for k in missing):
         s = dict(s, opt=None)
     return net.eval(), s
 
@@ -188,7 +188,7 @@ class Scalars:
 
 
 class Telem:
-    COLS = ("level", "pos", "health", "action", "stars")
+    COLS = ("level", "pos", "health", "action", "stars", "cam_yaw")
 
     def __init__(self, run):
         self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
@@ -197,14 +197,19 @@ class Telem:
     def add(self, t, tel):
         if not self.rows:
             self.k0 = t
-        self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16),
-                          tel["action"].astype(np.uint32), tel["stars"].astype(np.int16)))
+        row = (tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32),
+               tel["health"].astype(np.int16), tel["action"].astype(np.uint32), tel["stars"].astype(np.int16))
+        names = tel.keys() if isinstance(tel, dict) else tel.dtype.names
+        if "cam_yaw" in names:
+            row += (tel["cam_yaw"].astype(np.int16),)
+        self.rows.append(row)
         if len(self.rows) >= 600:
             self.flush()
 
     def flush(self):
         if self.rows:
-            np.savez(self.dir / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(self.COLS)})
+            cols = self.COLS[:len(self.rows[0])]
+            np.savez(self.dir / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(cols)})
             self.rows = []
 
 
@@ -1396,30 +1401,87 @@ def rl_state(net):
     return {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(RL_NAMES)}
 
 
+def calibrated_screen(net, checkpoint):
+    from couch.agent.steer_goal import screen_basis
+    fit = checkpoint.get("screen_fit")
+    if fit is None:
+        return None
+    span = fit["moments"]["span"]
+    if fit["basis"] != screen_basis(net) or span != int(net.steer_chunks) * CHUNK:
+        raise ValueError("screen calibration disagrees with the current state, dynamics or action horizon")
+    return {"basis": fit["basis"], "span": span}
+
+
+def update_screen(net, fit, tape, lag, limit):
+    from couch.agent.steer_goal import fit_screen_effect
+    if tape.screen is None:
+        return 0
+    if tape.screen["basis"] != fit["basis"] or tape.screen["span"] != fit["moments"]["span"]:
+        raise ValueError("screen tape belongs to a different representation or action horizon")
+    cursors = fit.setdefault("tapes", {})
+    key = tape.screen["recording"]
+    cursor, batch = tape.screen_windows(cursors.get(key, 0), lag, max(2, limit))
+    if batch is not None:
+        read, moments = fit_screen_effect(net, *batch, fit["moments"])
+        net.load_state_dict(read, strict=False)
+        fit["moments"] = moments
+    cursors[key] = cursor
+    return len(batch[0]) if batch is not None else 0
+
+
+def screen_receipts(env, submitted):
+    accepted = env.live() & ~env.late_actions() & ~env.dones()
+    for i, (history, sequence) in enumerate(zip(env.action_intervals(), env.submitted_sequences(), strict=True)):
+        if accepted[i]:
+            steps = [s for s in history["segments"] if s["iterations"]] if history and history["complete"] else []
+            accepted[i] = bool(steps and steps[-1]["seq"] == sequence and all(np.array_equal(s["pad"][:submitted.shape[1]], submitted[i]) for s in steps))
+    return accepted
+
+
+def rl_optimizer(net, checkpoint, a):
+    saved = checkpoint.get("rl_opt")
+    groups = []
+    for prefixes, rate, default in ((("pi.", "eff.", "fast_"), a.rl_lr, 5e-5), (("v.", "best_"), a.rl_vlr, 3e-4)):
+        named = {n: p for n, p in net.named_parameters() if n.startswith(prefixes)}
+        groups.append({"params": list(named.values()), "param_names": list(named), "lr": default if rate is None else rate})
+    opt = torch.optim.Adam(groups, eps=1e-6)
+    if saved is not None:
+        if [g["param_names"] for g in groups] != [g.get("param_names") for g in saved["param_groups"]]:
+            raise ValueError("checkpoint RL optimizer groups do not match the policy and value parameters")
+        opt.load_state_dict(saved)
+        for group, rate in zip(opt.param_groups, (a.rl_lr, a.rl_vlr), strict=True):
+            if rate is not None:
+                group["lr"] = rate
+    fresh = saved is None if a.rl_fresh_v is None else bool(a.rl_fresh_v)
+    if fresh:
+        with torch.no_grad():
+            for p in net.v[-1].parameters():
+                p.zero_()
+                opt.state.pop(p, None)
+    resume_scale = saved is not None and not fresh
+    return opt, float(checkpoint["rl_scale"]) if resume_scale else 1.0, resume_scale
+
+
 def rl_learn(a):
     import copy
     from couch.agent.one import EFF, Read, Tape, Vault, logp, relabel_life, returns, rl_batch, rl_loss, sil_loss, tape_windows
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.learn_device)
-    torch.cuda.set_device(dev)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
     run, pool = Path(a.run), Path(a.rl_pool)
     run.mkdir(parents=True, exist_ok=True)
     pool.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0 = load_net(a.ckpt, dev)
+    screen = calibrated_screen(net, s0) if "screen_fit" in s0 else None
     prior = (load_net(a.rl_prior, dev)[0] if a.rl_prior else copy.deepcopy(net)).eval()
     for p_ in prior.parameters():
         p_.requires_grad_(False)
-    if a.rl_fresh_v:
-        with torch.no_grad():
-            net.v[-1].weight.zero_()
-            net.v[-1].bias.zero_()
     for name, p_ in net.named_parameters():
         p_.requires_grad_(name.startswith(RL_NAMES))
-    pol = [p_ for name, p_ in net.named_parameters() if name.startswith(("pi.", "eff.", "fast_"))]
-    cri = [p_ for name, p_ in net.named_parameters() if name.startswith(("v.", "best_"))]
-    opt = torch.optim.Adam([{"params": pol, "lr": a.rl_lr}, {"params": cri, "lr": a.rl_vlr}], eps=1e-6)
+    opt, scale, resume_scale = rl_optimizer(net, s0, a)
     th = TwoHot().to(dev)
     rng = np.random.default_rng([a.seed, 29])
     P, T, B = EFF, a.rl_T, a.rl_bs
@@ -1438,13 +1500,16 @@ def rl_learn(a):
         vault.lives = sorted((relabel_life(l, rd, a.rl_w, a.rl_gamma, a.star_pay, dev) for _, l in vault.lives), key=lambda x: -x[0])
         jsonl(run / "learn.jsonl", {"vault_rescored": len(vault.lives), "top_before": before, "top_after": [round(s_, 2) for s_, _ in vault.lives[:5]]})
     rescore()
-    scale, updates, t_scan, skips = 1.0, 0, 0.0, 0
+    updates, t_scan, skips = 0, 0.0, 0
     bc_h, refs_mt, t_refs = None, None, 0.0
     json.dump(vars(a), open(run / "config.json", "w"), indent=1)
 
     def pub():
         tmp = pool / "policy.tmp"
-        torch.save({"rl": rl_state(net), "updates": updates, "scale": scale}, tmp)
+        weights = rl_state(net)
+        if screen is not None:
+            weights.update({k: getattr(net, k).detach().cpu() for k in ("screen_delta", "steer_metric", "steer_chunks")})
+        torch.save({"rl": weights, "updates": updates, "scale": scale} | ({"screen": screen} if screen is not None else {}), tmp)
         tmp.replace(pool / "policy.pt")
     pub()
     t0 = t_pub = t_log = time.time()
@@ -1458,6 +1523,10 @@ def rl_learn(a):
                     tp = Tape(str(m.parent))
                     tapes[m.parent.name], t0s[m.parent.name], scan[m.parent.name] = tp, tp.t, [tp.t, np.full(tp.n, -1, np.int64), tp.lid[(tp.t - 1) % tp.c].copy() if tp.t else np.full(tp.n, -1)]
             for name, tp in tapes.items():
+                if screen is not None:
+                    rows_used = update_screen(net, s0["screen_fit"], tp, a.rl_lag, B)
+                    if rows_used:
+                        jsonl(run / "learn.jsonl", {"screen_tape": name, "screen_rows": rows_used, "screen_total": s0["screen_fit"]["moments"]["n"]})
                 s_, start, lid0 = scan[name]
                 hi = tp.t - a.rl_lag
                 if hi <= s_:
@@ -1527,7 +1596,8 @@ def rl_learn(a):
         cnt += 1
         if valid.any():
             q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
-            scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0])) if updates > 1 else max(1.0, float(q[1] - q[0]))
+            spread = float(q[1] - q[0])
+            scale = max(1.0, 0.99 * scale + 0.01 * spread if updates > 1 or resume_scale else spread)
         for k, v in (st | {"g": gn}).items():
             acc[k] += v
         now = time.time()
@@ -1541,8 +1611,10 @@ def rl_learn(a):
             print(json.dumps(row), flush=True)
             acc, cnt, t_log = collections.Counter(), 0, now
     pub()
-    torch.save({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)), "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", [])},
-               run / "net_rl.pt")
+    publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)),
+             "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", []),
+             "rl_opt": opt.state_dict(), "rl_scale": scale,
+             **({"screen_fit": s0["screen_fit"]} if "screen_fit" in s0 else {})}, run / "net_rl.pt")
     torch.save(vault.lives, run / "vault.pt")
 
 
@@ -1629,17 +1701,52 @@ def seed_pay(fpay, path):
         fpay.hist = {L: v[-fpay.keep:] for L, v in fpay.hist.items()}
 
 
+class ControlTrials:
+    def __init__(self, n, duration, floor, seed, run, *, intent=False, axis="side", learned=False):
+        self.duration, self.floor = duration, floor
+        self.axis = axis if intent else None
+        if intent:
+            name, self.field, self.measure = "intent_trials", "side", "sensitivity"
+        else:
+            name, self.field, self.measure = "learned_sticks" if learned else "stick_trials", "stick", "score"
+        self.path = run / f"{name}.jsonl"
+        self.values = np.array([-1, 1]) if intent else np.arange(STICK + 1)
+        self.rng = np.random.default_rng([seed, 3022 if intent else 3021])
+        self.until = np.zeros(n, int)
+        self.next = self.rng.integers(1, 8 * duration, n)
+        self.lid = np.full(n, -1)
+        self.draw = np.zeros(n, int)
+
+    def sample(self, t, lids, lit, score, proposals=None):
+        self.until[(lids != self.lid) | ~lit] = t
+        self.lid[:] = lids
+        ready = lit & (score >= self.floor) & (t >= self.next)
+        if proposals is not None:
+            ready &= proposals >= 0
+        due = np.flatnonzero(ready)
+        if len(due):
+            self.draw[due] = self.rng.choice(self.values, len(due)) if proposals is None else proposals[due]
+            self.until[due] = t + self.duration
+            self.next[due] = t + self.rng.integers(6 * self.duration, 10 * self.duration, len(due))
+            for i in due:
+                jsonl(self.path, {"body": int(i), "tick": t, "life": int(lids[i]), self.field: int(self.draw[i]),
+                                  "duration": self.duration, self.measure: float(score[i]), **({"axis": self.axis} if self.axis else {})})
+        return t < self.until
+
+
 class Steering:
     def __init__(self, a, net, dev, run):
         if not a.frozen or a.plan != "off" or getattr(a, "follow", "") or a.rl_pool:
             raise ValueError("screen steering uses a frozen policy with --plan off")
         if not net.screen_delta.count_nonzero().item():
             raise ValueError("screen steering requires a fitted screen_delta in the checkpoint")
+        self.span = int(net.steer_chunks) * CHUNK
+        self.past = np.tile(NOPAD, (a.envs, self.span, 1)) if self.span else None
         self.trials = None
         if a.steer_trials:
             from couch.agent.steer_trial import SteerTrial
             self.trials = SteerTrial(a.steer_trials, a.envs, a.seed, run)
-        elif not net.steer_scale[0].item():
+        elif not self.span and not net.steer_scale[0].item():
             raise ValueError("autonomous steering requires a fitted goal selector in the checkpoint")
         self.gen = torch.Generator(device=dev).manual_seed(a.seed + 314159)
         self.goal = torch.zeros(a.envs, net.d, device=dev)
@@ -1651,11 +1758,18 @@ class Steering:
         self.stats = collections.Counter()
 
     @torch.no_grad()
-    def step(self, t, net, frames, e, h, logits, lids, lit, previous, hp, held, fresh, kind, late=None):
+    def step(self, t, net, frames, e, h, logits, lids, lit, previous, hp, held, fresh, kind, late=None, executed=None):
         from couch.agent.steer import steer_pad
         reset = ~lit | (lids != self.lid)
         self.until[reset], self.next_pad[reset] = 0, 0
         self.lid[:] = lids
+        if self.span:
+            self.past[:, :-1] = self.past[:, 1:]
+            self.past[:, -1] = previous if executed is None else executed
+            self.past[reset] = NOPAD
+            self.nominal[reset] = NOPAD
+            self.nominal[fresh] = hp[fresh]
+            return self.effect_step(t, net, frames, e, h, lids, lit, previous, hp, held, fresh, kind, late)
         if self.trials is not None:
             goal, mask = self.trials.step(t, frames, e, lids, lit, late=late)
             active = mask.cpu().numpy() & lit
@@ -1688,6 +1802,34 @@ class Steering:
         self.stats.update(active_ticks=int(active.sum()), decision_ticks=len(choose), lit_ticks=int(lit.sum()))
         return active
 
+    def effect_step(self, t, net, frames, e, h, lids, lit, previous, hp, held, fresh, kind, late):
+        from couch.agent.steer_goal import stick_effects
+        active, goal = lit, self.goal
+        if self.trials is not None:
+            goal, active = self.trials.step(t, frames, e, lids, lit, late=late)
+            active = active.cpu().numpy() & lit
+        self.next_pad[~active] = 0
+        indices = np.flatnonzero(active & (t >= self.next_pad))
+        hp[active & (t < self.next_pad), 0] = previous[active & (t < self.next_pad), 0]
+        if len(indices):
+            idx = torch.as_tensor(indices, device=h.device)
+            with torch.autocast(h.device.type, torch.bfloat16, enabled=h.is_cuda):
+                effect = stick_effects(net, h[idx], torch.as_tensor(self.past[indices], device=h.device))
+            if self.trials is None:
+                renew = np.flatnonzero(t >= self.until[indices])
+                b = indices[renew]
+                r = torch.as_tensor(renew, device=h.device)
+                proposed = torch.as_tensor(self.nominal[b, 0].astype(int), device=h.device)
+                goal[b] = e[b].float() + effect[r, proposed]
+                self.until[b] = t + self.span
+            error = (effect - (goal[idx].float() - e[idx].float())[:, None]) @ net.steer_metric
+            hp[indices, 0] = error.square().sum(-1).argmin(1).cpu().numpy()
+            self.next_pad[indices] = t + CHUNK
+        held[active] = np.all(hp[active] == previous[active], axis=1)
+        fresh[active], kind[active] = ~held[active], 6
+        self.stats.update(active_ticks=int(active.sum()), decision_ticks=len(indices), lit_ticks=int(lit.sum()))
+        return active
+
 
 def play(a):
     from couch.agent.one import EDGE, EFF, MOVE, NA as NA_, OWN, WANDER, Cache, Read, keep, Frontier, Health, Pain, Ring, Way, move_name, move_prior, move_quick, move_still, pick_move, plan, probs, q_ready, reach, sample, schedules, step, symexp
@@ -1709,6 +1851,12 @@ def play(a):
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
     steering = Steering(a, net, dev, run) if a.steer or a.steer_trials else None
+    probes = ControlTrials(n, a.probe_stick, a.probe_min_read, a.seed, run) if a.probe_stick else None
+    intent = ControlTrials(n, 20, a.intent_trials, a.seed, run, intent=True, axis=a.intent_axis) if a.intent_trials is not None else None
+    intent_dim = 2 if a.intent_axis == "depth" else 1
+    skill = ControlTrials(n, int(a.intent_hold[0]), a.intent_hold[1], a.seed, run, learned=True) if a.intent_hold else None
+    if (intent is not None or skill is not None) and not net.intent_stick[intent_dim].count_nonzero().item():
+        raise ValueError("intent control requires a checkpoint with trained weights for the selected axis")
     known, gid = list(s0.get("goals", [])), np.full(n, -1)
     if a.goal:
         from couch.configs import load as game_config
@@ -1727,11 +1875,24 @@ def play(a):
             return paid_d(row, i, v, death=death, counter=counter)
         ring.reward = dumped
     tape = None
+    screen_tape = None
     if a.rl_pool:
-        from couch.agent.one import Tape
+        from couch.agent.one import TAPE, Tape
         if not a.frozen or not a.read or a.ev_pay > 0:
             raise SystemExit("--rl-pool plays with --frozen 1 (the learning process is rl_learn), a taught --read for the progress pay, and --ev-pay 0")
-        tape = Tape(str(Path(a.rl_pool) / run.name), n, net.d, a.rl_cap, create=True)
+        path = Path(a.rl_pool) / run.name
+        if "screen_fit" in s0:
+            import tempfile
+            screen_tape = calibrated_screen(net, s0)
+            span = screen_tape["span"]
+            row_bytes = sum((net.d if k == "h" else int(np.prod(shape))) * np.dtype(dt).itemsize for k, (shape, dt) in TAPE.items())
+            need = n * (a.rl_cap * (row_bytes + 1) + 2 * net.d * ((a.rl_cap + span - 1) // span)) / 2**30
+            ram, shm = mem_gb()
+            if ram - need < a.mem_floor or shm - need < 4:
+                raise SystemExit(f"the calibrated actor's complete tape needs {need:.2f} GiB")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path = Path(tempfile.mkdtemp(dir=path.parent, prefix=run.name + "-"))
+        tape = Tape(str(path), n, net.d, a.rl_cap, create=True, screen=screen_tape)
         paid_t, off_t = ring.reward, ring.t
 
         def taped(row, i, v, death=False, counter=False):
@@ -2235,6 +2396,15 @@ def play(a):
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA_), np.float16)
+            if intent is not None or skill is not None:
+                with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                    basis = net.intent_basis(h + gs, ef).float()
+                effect = basis[:, intent_dim]
+                sensitivity = effect.std(-1).cpu().numpy()
+            if intent is not None:
+                active = intent.sample(t, lives.lid, lit_now, sensitivity)
+                sides = torch.as_tensor(np.where(active, intent.draw, 0), device=dev)
+                lg[:, :STICK] += basis[:, 0] * torch.as_tensor(active, device=dev)[:, None] + effect * sides[:, None]
             fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
@@ -2330,15 +2500,24 @@ def play(a):
                             prac_life[(int(i), int(lives.lid[i]))] = int(spots[r_])
                 a_j[start | cont] += 1
                 since[due] = 0
+            if probes is not None or skill is not None:
+                controller = probes if probes is not None else skill
+                chosen = np.where(fresh, hp[:, 0].astype(int), -1) if skill is not None else None
+                score = sensitivity if skill is not None else phis
+                active = controller.sample(t, lives.lid, lit_now, score, chosen) & (controller.draw < STICK)
+                hp[active, 0] = controller.draw[active]
+                held[active] = np.all(hp[active] == prev_pad[active], axis=1)
+                fresh[active], kind[active] = False, 6
             if steering is not None:
                 steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, lit_now, prev_pad, hp, held, fresh, kind,
-                                             late=env.late_actions() if a.rt and steering.trials is not None else None)
+                                             late=env.late_actions() if a.rt and steering.trials is not None else None,
+                                             executed=env.executed_actions()[:, :hp.shape[1]] if a.rt and steering.span else None)
             since += 1
             c4 = time.perf_counter()
             secs["plan"] += c4 - c3
             if learn:
                 ring.pp[row % ring.c] = pp
-            if tape is not None:
+            if tape is not None and screen_tape is None:
                 tape.fill(t, h.float().cpu().numpy().astype(np.float16), hp, pp, fresh, lit_now, lives.lid.astype(np.int32), rl_best)
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
             acc["v"] += float(vt_np.mean())
@@ -2375,6 +2554,13 @@ def play(a):
             secs["think"] += c5 - c4
             frames = env.step(pads(hp, n))
             secs["env"] += time.perf_counter() - c5
+            if screen_tape is not None:
+                received = screen_receipts(env, hp) if a.rt else ~env.dones()
+                received &= ~(stuck | astray)
+                applied_pad = env.executed_actions()[:, :hp.shape[1]] if a.rt else hp
+                observed = e_now.half().cpu().numpy() if t % screen_tape["span"] == 0 else None
+                tape.fill(t, h.detach().half().cpu().numpy(), applied_pad, pp, fresh & received, lit_now, lives.lid, rl_best,
+                          observed=observed, received=received)
             if a.rt:
                 minute = int((time.monotonic() - rt_epoch) // 60)
                 if minute > len(minute_ticks):
@@ -2394,7 +2580,7 @@ def play(a):
                 dump.add(t + off, tok_np, h.float().cpu().numpy(), hp, lives.lid, lit_now, first, sc, phi_np, phis, fresh, reads,
                          screen=e_now, exec_ok=exec_ok if a.rt else np.ones(n, bool))
             telem.add(t + off, env.telem())
-            prev_pad, prev_h, prev_kind = hp, held, kind
+            prev_pad, prev_h, prev_kind = applied_pad if screen_tape is not None and a.rt else hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
             acc["held"] += int(held.sum())
             acc["stick"] += np.bincount(hp[:, 0], minlength=STICK)
@@ -2418,6 +2604,8 @@ def play(a):
                     try:
                         rl_mt = pol_f.stat().st_mtime_ns
                         got = torch.load(pol_f, map_location=dev, weights_only=False)
+                        if got.get("screen") != screen_tape:
+                            raise ValueError("published weights and actor use different screen calibrations")
                         net.load_state_dict(got["rl"], strict=False)
                         rl_up = int(got["updates"])
                     except Exception as e_:
@@ -2537,7 +2725,8 @@ def play(a):
 
 
 def play_args(argv):
-    ap = argparse.ArgumentParser(description="one plays: every part of the network learns together from its own lives, Terra reviews them, and the agent plans with its own world model")
+    ap = argparse.ArgumentParser(description="one plays: every part of the network learns together from its own lives, Terra reviews them, and the agent plans with its own world model",
+                                 epilog="For an offline native intent fit, use: one.py fit-intent --help")
     ap.add_argument("--run", required=True)
     ap.add_argument("--ckpt", required=True, help="a one network: net.pt of an offline fit, or pub.pt / ckpt_u<k>.pt / net.pt of a live run")
     ap.add_argument("--envs", type=int, default=32)
@@ -2547,6 +2736,11 @@ def play_args(argv):
     ap.add_argument("--steer", action="store_true", help="choose pads for the visual goal predicted by the checkpoint")
     ap.add_argument("--steer-nominal", action="store_true", help="include the pad that supplied the current autonomous goal among its candidates")
     ap.add_argument("--steer-trials", default="", help="evaluate randomly requested visual outcomes at natural starts using an own-play trial file")
+    ap.add_argument("--intent-hold", type=float, nargs=2, metavar=("TICKS", "SENSITIVITY"), help="play the native network's chosen stick for the duration used to learn its effect at sufficiently sensitive views")
+    ap.add_argument("--intent-axis", choices=("side", "depth"), default="side", help="screen axis for goal trials or sensitivity-gated stick holds")
+    ap.add_argument("--intent-trials", type=float, help="test opposite two-second goals when their learned stick-logit sensitivity exceeds this value")
+    ap.add_argument("--probe-stick", type=int, default=0, help="collect training footage with randomized stick holds of this many ticks, including an ordinary-policy control")
+    ap.add_argument("--probe-min-read", type=float, default=-1e9, help="minimum smoothed screen score at which to start a training probe")
     ap.add_argument("--rt", type=int, default=0)
     ap.add_argument("--size", default="")
     ap.add_argument("--device", default="cuda:2")
@@ -2718,8 +2912,8 @@ def play_args(argv):
     ap.add_argument("--rl-w", type=float, default=1.0, help="pay per unit of the taught read by which a life beats its own best so far")
     ap.add_argument("--rl-T", type=int, default=80)
     ap.add_argument("--rl-bs", type=int, default=96)
-    ap.add_argument("--rl-lr", type=float, default=5e-5)
-    ap.add_argument("--rl-vlr", type=float, default=3e-4)
+    ap.add_argument("--rl-lr", type=float, help="policy learning rate (resume the saved rate, initially 5e-5)")
+    ap.add_argument("--rl-vlr", type=float, help="value learning rate (resume the saved rate, initially 3e-4)")
     ap.add_argument("--rl-gamma", type=float, default=0.995)
     ap.add_argument("--rl-lam", type=float, default=0.95)
     ap.add_argument("--rl-ent", type=float, default=0.0, help="entropy bonus; 0 by default because a bonus on seven button probabilities pushes every button toward pressed half the time (C-up rose 0.098 to 0.117 offline in 100 updates); the KL to the starting policy keeps it from collapsing")
@@ -2731,10 +2925,18 @@ def play_args(argv):
     ap.add_argument("--rl-lag", type=int, default=400, help="rows a tape row waits before training, so late pays (stars after 300 ticks, deaths after 60+) land first")
     ap.add_argument("--rl-warm", type=int, default=300, help="value-only updates before the policy moves")
     ap.add_argument("--rl-clip", type=float, default=1.0)
-    ap.add_argument("--rl-fresh-v", type=int, default=1, help="1: zero the value head's last layer at the start (the pays differ from what it learned)")
+    ap.add_argument("--rl-fresh-v", type=int, choices=(0, 1), help="reset the last value layer (default: only for a new RL optimizer)")
     ap.add_argument("--rl-prior", default="", help="the network whose policy the KL holds the learner near (empty: --ckpt); a resumed learner keeps the first start network here")
     ap.add_argument("--rl-vault-from", default="", help="a vault.pt of an earlier learner: its best lives are kept and imitated from the start")
     a = ap.parse_args(argv)
+    if not np.isfinite(a.probe_min_read) or (a.intent_trials is not None and not np.isfinite(a.intent_trials)):
+        ap.error("control trial thresholds must be finite")
+    if a.intent_hold and (not a.intent_hold[0].is_integer() or a.intent_hold[0] < 1 or not np.isfinite(a.intent_hold[1])):
+        ap.error("--intent-hold needs a positive integer duration and finite sensitivity")
+    if a.probe_stick < 0 or sum((bool(a.probe_stick), a.intent_trials is not None, bool(a.intent_hold))) > 1:
+        ap.error("choose one control trial mode with a positive hold duration")
+    if (a.probe_stick or a.intent_trials is not None or a.intent_hold) and (not a.frozen or a.plan != "off" or a.rl_pool or a.steer or a.steer_trials or a.follow):
+        ap.error("control trials require a fixed policy with --frozen 1 --plan off")
     if a.steer_nominal and (not a.steer or a.steer_trials):
         ap.error("--steer-nominal requires autonomous --steer")
     if a.rt and not a.frozen:
@@ -2951,7 +3153,85 @@ def curate(a):
     s2.close()
 
 
+def fit_control_command(argv, screen=False):
+    import hashlib
+    import io
+    import tempfile
+
+    from couch.agent.steer import fit_native_intent
+
+    keys = ("hidden_states", "start", "end", "pads") if screen else (
+        "hidden_states", "button_histories", "chosen_directions", "support_gate", "stick_outcomes")
+    cmd = "fit-screen" if screen else "fit-intent"
+    ap = argparse.ArgumentParser(prog=f"one.py {cmd}", description="Fit One's native control from recorded own play.")
+    ap.add_argument("--ckpt", type=Path, required=True, help="native One checkpoint to resume")
+    ap.add_argument("--batch", type=Path, required=True,
+                    help="NPZ containing " + ", ".join(keys))
+    ap.add_argument("--sha256", help="verify the batch against an expected SHA-256 digest")
+    ap.add_argument("--out", type=Path, required=True, help="new native checkpoint path")
+    if not screen:
+        ap.add_argument("--scale", type=float, help="reuse the gain of a matched fit; default calibrates it from support")
+    args = ap.parse_args(argv)
+    if os.path.lexists(args.out):
+        ap.error(f"output already exists: {args.out}")
+    torch.set_num_threads(min(2, torch.get_num_threads()))
+    payload = args.batch.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if args.sha256 is not None and digest != args.sha256.lower():
+        ap.error("fit batch SHA-256 does not match the expected digest")
+    with np.load(io.BytesIO(payload), allow_pickle=False) as batch:
+        missing = set(keys).difference(batch.files)
+        if missing:
+            ap.error(f"fit batch is missing {sorted(missing)}")
+        rows = {key: batch[key] for key in keys}
+        previous = batch["previous_delta"] if "previous_delta" in batch else None
+    del payload
+    checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    net = Net(**checkpoint["cfg"]).eval()
+    missing, bad = fit_state(net, checkpoint["net"])
+    if bad:
+        ap.error(f"checkpoint is missing native weights: {bad}")
+    if checkpoint.get("opt") is not None and set(missing).intersection(dict(net.named_parameters())):
+        ap.error("checkpoint optimizer cannot be resumed with missing trainable parameters")
+    result = {}
+    if screen:
+        from couch.agent.steer_goal import fit_screen_effect, screen_basis
+        key = screen_basis(net)
+        saved = checkpoint.get("screen_fit", {"basis": key, "batches": [], "moments": None})
+        if saved["basis"] != key:
+            ap.error("the screen or world model changed since calibration; refit on re-encoded play")
+        if digest not in saved["batches"]:
+            fitted, moments = fit_screen_effect(net, rows["hidden_states"], rows["start"], rows["end"], rows["pads"], saved["moments"])
+            net.load_state_dict(fitted, strict=False)
+            saved = {**saved, "batches": [*saved["batches"], digest], "moments": moments}
+        checkpoint["screen_fit"] = saved
+        result["total_transitions"] = saved["moments"]["n"]
+    else:
+        result["scale"] = fit_native_intent(net, **rows, scale=args.scale, previous_delta=previous)
+    rl_opt = checkpoint.get("rl_opt")
+    if rl_opt is not None and not screen:
+        for group in rl_opt["param_groups"]:
+            for name, idx in zip(group["param_names"], group["params"], strict=True):
+                if name in ("pi.2.weight", "pi.2.bias"):
+                    changed = checkpoint["net"][name] != net.get_parameter(name).detach()
+                    for key, moment in rl_opt["state"].get(idx, {}).items():
+                        if key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                            moment.masked_fill_(changed, 0)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=args.out.parent) as staging:
+        torch.save(dict(checkpoint, net=net.state_dict()), staging)
+        staging.flush()
+        try:
+            os.link(staging.name, args.out)
+        except FileExistsError:
+            ap.error(f"output already exists: {args.out}")
+    print(json.dumps({"checkpoint": str(args.out), "rows": len(rows["hidden_states"]), **result,
+                      "batch_sha256": digest}))
+
+
 def main():
+    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"]):
+        return fit_control_command(sys.argv[2:], screen=sys.argv[1] == "fit-screen")
     a = play_args(sys.argv[1:])
     curate(a) if a.curate else rl_learn(a) if a.rl_learn else play(a)
 

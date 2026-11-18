@@ -57,3 +57,62 @@ def test_balance_each_body_and_stratum_without_reusing_an_arm(tmp_path):
                 vals.append(tr.draw(b,k))
         assert all(set(vals) == arms for vals in draws.values())
     tr.close(0)
+
+
+def test_control_trial_duration_reset_and_record(tmp_path):
+    from scripts.one import ControlTrials
+
+    trials = ControlTrials(3, 3, 1., 7, tmp_path, intent=True)
+    trials.next[:] = 2
+    light = np.ones(3, bool)
+    life = np.zeros(3, int)
+    scores = np.array([2., 2., .25])
+    assert not trials.sample(1, life, light, scores).any()
+    assert trials.sample(2, life, light, scores).tolist() == [True, True, False]
+    assigned = trials.draw.copy()
+    life[1] += 1
+    assert trials.sample(3, life, light, scores).tolist() == [True, False, False]
+    assert trials.sample(4, life, light, scores).tolist() == [True, False, False]
+    assert not trials.sample(5, life, light, scores).any()
+    records = [json.loads(line) for line in (tmp_path / "intent_trials.jsonl").read_text().splitlines()]
+    assert [(r["tick"], r["body"], r["side"], r["duration"]) for r in records] == [
+        (2, i, int(assigned[i]), 3) for i in range(2)
+    ]
+    assert all(r["sensitivity"] == 2 and r["side"] in (-1, 1) for r in records)
+
+
+def test_only_a_fresh_native_draw_starts_a_learned_hold(tmp_path):
+    from scripts.one import ControlTrials
+
+    trial = ControlTrials(2, 3, 1., 7, tmp_path, learned=True)
+    trial.next[:] = 0
+    life = np.zeros(2, int)
+    lit = np.ones(2, bool)
+    score = np.ones(2)
+    assert trial.sample(0, life, lit, score, np.array([-1, 0])).tolist() == [False, True]
+    assert trial.sample(1, life, lit, score, np.array([24, 12])).all()
+    assert trial.draw.tolist() == [24, 0]
+    assert trial.sample(2, life, np.array([False, True]), score, np.array([-1, 4])).tolist() == [False, True]
+    assert not trial.sample(3, life, lit, score, np.array([12, 12])).any()
+    rows = [json.loads(line) for line in (tmp_path / "learned_sticks.jsonl").read_text().splitlines()]
+    assert [(r["tick"], r["body"], r["stick"]) for r in rows] == [(0, 1, 0), (1, 0, 24)]
+
+
+def test_telem_keeps_optional_signed_camera_yaw_in_eval_archive(tmp_path):
+    from couch.adapter.sm64_rt import TELEM
+    from scripts.one import Telem
+
+    packet = np.zeros(2, dtype=TELEM)
+    packet["cam_yaw"] = [16384, -32768]
+    packet["z"] = [17., 32.]
+    for available in [True, False]:
+        run = tmp_path / str(available)
+        store = Telem(run)
+        data = packet if available else {k: packet[k] for k in packet.dtype.names if k != "cam_yaw"}
+        store.add(3, data)
+        store.flush()
+        with np.load(run / "telem/t00000003.npz") as archive:
+            assert ("cam_yaw" in archive) == available
+            assert archive["pos"][0, :, 2].tolist() == [17., 32.]
+            if available:
+                assert archive["cam_yaw"].tolist() == [[16384, -32768]]
