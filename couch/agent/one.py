@@ -302,8 +302,9 @@ def reach_path(z, smooth=5):
 
 
 class Reach:
-    def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10):
-        self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every = n, smooth, cap, gap, rare, k, every
+    def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10, tau=0.0):
+        self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every, self.tau = n, smooth, cap, gap, rare, k, every, tau
+        self.cells = [None] * n
         self.hist = [[] for _ in range(n)]
         self.zs = torch.zeros(n, smooth, ZD, device=dev)
         self.z0 = torch.zeros(n, ZD, device=dev)
@@ -315,7 +316,7 @@ class Reach:
         self.A, self.na, self.med, self.calls = torch.zeros(max(rare, 1), ZD, device=dev), 0, 1.0, 0
 
     def reset(self, i):
-        self.hist[i], self.cnt[i], self.best[i], self.d[i] = [], 0, 0.0, 0.0
+        self.hist[i], self.cnt[i], self.best[i], self.d[i], self.cells[i] = [], 0, 0.0, 0.0, None
 
     @torch.no_grad()
     def rarity(self, z):
@@ -355,10 +356,23 @@ class Reach:
         zb = (self.zs[idx] * (torch.arange(self.smooth, device=z.device)[None] < k[:, None])[..., None]).sum(1) / k[:, None].float()
         start = torch.as_tensor(self.cnt[on] == 1, device=z.device)
         self.z0[idx[start]] = zb[start]
-        d = (zb - self.z0[idx]).norm(dim=-1).cpu().numpy()
-        gain[on] = np.maximum(d - self.best[on], 0.0)
-        self.d[on] = d
-        self.best[on] = np.maximum(self.best[on], d)
+        if self.tau > 0:
+            for j, i in enumerate(on):
+                if self.cells[i] is None:
+                    self.cells[i] = zb[j:j + 1].clone()
+                    self.d[i] = 0.0
+                    continue
+                near = float((self.cells[i] - zb[j]).norm(dim=-1).min())
+                self.d[i] = near
+                if near > self.tau:
+                    self.cells[i] = torch.cat([self.cells[i], zb[j:j + 1]])
+                    gain[i] = 1.0
+                    self.best[i] = len(self.cells[i])
+        else:
+            d = (zb - self.z0[idx]).norm(dim=-1).cpu().numpy()
+            gain[on] = np.maximum(d - self.best[on], 0.0)
+            self.d[on] = d
+            self.best[on] = np.maximum(self.best[on], d)
         if self.rare:
             self.L[on] = self.rarity(z[idx]).cpu().numpy()
             gain[on] *= self.L[on]
@@ -372,6 +386,8 @@ class Reach:
 
     @torch.no_grad()
     def refit(self, net):
+        if self.tau > 0:
+            return
         for i in range(self.n):
             if not self.hist[i]:
                 continue
