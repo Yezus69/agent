@@ -57,7 +57,7 @@ def load_net(path, dev):
     missing, bad = fit_state(net, s["net"])
     if bad:
         raise SystemExit(f"{path} does not fit the one network: missing {bad}")
-    if any(not k.startswith(("screen_delta", "steer_", "intent_stick", "intent_folded")) for k in missing):
+    if any(not k.startswith(("screen_delta", "steer_", "intent_stick", "intent_folded", "retry.")) for k in missing):
         s = dict(s, opt=None)
     return net.eval(), s
 
@@ -76,11 +76,11 @@ def words_of(sentences, brief):
 
 def tell(net, known, sentences, brief, words=words_of):
     new = [g for g in dict.fromkeys(sentences) if g not in known]
-    if len(known) + len(new) > net.words.shape[0]:
-        raise SystemExit(f"the goal table holds {net.words.shape[0]} sentences")
     if new:
         with torch.no_grad():
-            net.words[len(known):len(known) + len(new)] = words(new, brief).to(net.words)
+            encoded = words(new, brief).to(net.words)
+            net.grow_words(len(known) + len(new))
+            net.words[len(known):len(known) + len(new)] = encoded
     known = list(known) + new
     return known, np.array([known.index(g) for g in sentences])
 
@@ -1307,13 +1307,13 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     goals = list(s.get("goals", []))
     if (run / "goals.pt").exists():
         g = torch.load(run / "goals.pt", map_location=dev, weights_only=False)
-        net.words.copy_(g["words"])
+        net.set_words(g["words"])
         goals = list(g["goals"])
     net.train()
     elder = None
     if getattr(a, "hold", 0.0) > 0:
         elder = load_net(a.ckpt, dev)[0]
-        elder.words.copy_(net.words)
+        elder.set_words(net.words)
         for p_ in elder.parameters():
             p_.requires_grad_(False)
     th = TwoHot().to(dev)
@@ -1331,7 +1331,8 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
     w = weights_for(a) | {"taught": [k for k, g in enumerate(goals) if a.judge_every > 0 and a.judge_tokens > 0 and (not a.teach.strip() or g in [x.strip() for x in a.teach.split("|")])]}
-    save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | ({"opt": opt.state_dict()} if full else {}), path)
+    calibration = {k: s[k] for k in ("screen_fit", "token_goal", "retry_sources") if k in s}
+    save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | calibration | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
     t0 = t_pub = t_log = t_keep = time.time()
@@ -1614,7 +1615,7 @@ def rl_learn(a):
     publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)),
              "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", []),
              "rl_opt": opt.state_dict(), "rl_scale": scale,
-             **{k: s0[k] for k in ("screen_fit", "token_goal") if k in s0}}, run / "net_rl.pt")
+             **{k: s0[k] for k in ("screen_fit", "token_goal", "retry_sources") if k in s0}}, run / "net_rl.pt")
     torch.save(vault.lives, run / "vault.pt")
 
 
@@ -1882,6 +1883,10 @@ def play(a):
     rng = np.random.default_rng(a.seed)
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0 = load_net(a.ckpt, dev)
+    retry = None
+    if a.retry_probes or net.retry.armed.item():
+        from couch.agent.retry import Retry
+        retry = Retry(net, n, s0.get("token_goal", {}).get("horizon_ticks", 0), a.seed, run, bool(a.retry_probes))
     steering = Steering(a, net, dev, run, s0.get("token_goal", {}).get("horizon_ticks", 0)) if a.steer or a.steer_trials else None
     probes = ControlTrials(n, a.probe_stick, a.probe_min_read, a.seed, run) if a.probe_stick else None
     intent = ControlTrials(n, 20, a.intent_trials, a.seed, run, intent=True, axis=a.intent_axis) if a.intent_trials is not None else None
@@ -2548,6 +2553,13 @@ def play(a):
                 hp[active, 0] = controller.draw[active]
                 held[active] = np.all(hp[active] == prev_pad[active], axis=1)
                 fresh[active], kind[active] = False, 6
+            if retry is not None:
+                applied = env.executed_actions()[:, :hp.shape[1]] if a.rt else prev_pad
+                received = screen_receipts(env, prev_pad) if a.rt else ~np.asarray(env.dones(), bool)
+                endpoint = env.action_intervals_complete() & env.live() & ~env.late_actions() & ~first if a.rt and not retry.collect else None
+                recovering = retry.step(t, net, tok, frames, h, applied, received, lit_now, lives.lid, hp, held, fresh, kind,
+                                        available=steer_lit & ~(mode | stuck | astray), endpoint=endpoint)
+                steer_lit = steer_lit & ~recovering
             if steering is not None:
                 steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, steer_lit, prev_pad, hp, held, fresh, kind,
                                              late=env.late_actions() if a.rt and steering.trials is not None else None,
@@ -2740,7 +2752,7 @@ def play(a):
             (run / "STOP_LEARN").touch()
         if way is not None and way.job is not None:
             way.job.join(600)
-        for fn in (telem.flush, (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None),
+        for fn in (telem.flush, (retry.close if retry is not None else None), (archive.close if archive is not None else None), (dump.close if dump is not None else None), (thinker.close if thinker is not None else None),
                    ((lambda: atomic(way.save, run / "way.npz")) if way is not None else None)):
             if fn is not None:
                 try:
@@ -2780,6 +2792,7 @@ def play_args(argv):
     ap.add_argument("--intent-axis", choices=("side", "depth"), default="side", help="screen axis for goal trials or sensitivity-gated stick holds")
     ap.add_argument("--intent-trials", type=float, help="test opposite two-second goals when their learned stick-logit sensitivity exceeds this value")
     ap.add_argument("--probe-stick", type=int, default=0, help="collect training footage with randomized stick holds of this many ticks, including an ordinary-policy control")
+    ap.add_argument("--retry-probes", action="store_true", help="learn from randomized changes and retries of an ineffective sustained controller input")
     ap.add_argument("--probe-min-read", type=float, default=-1e9, help="minimum smoothed screen score at which to start a training probe")
     ap.add_argument("--rt", type=int, default=0)
     ap.add_argument("--size", default="")
@@ -2979,6 +2992,8 @@ def play_args(argv):
         ap.error("control trials require a fixed policy with --frozen 1 --plan off")
     if a.steer_nominal and (not a.steer or a.steer_trials):
         ap.error("--steer-nominal requires autonomous --steer")
+    if a.retry_probes and (not a.frozen or a.plan != "off" or a.rl_pool or a.steer or a.steer_trials or a.probe_stick or a.intent_trials is not None or a.intent_hold or a.follow):
+        ap.error("randomized retry collection needs one fixed native policy with --plan off")
     if a.rt and not a.frozen:
         raise SystemExit("real-time play is for frozen reads (H5); training runs lock-step")
     return a
@@ -3202,14 +3217,18 @@ def fit_control_command(cmd, argv):
 
     token_goal = cmd == "fit-token-goal"
     keys = {"fit-screen": ("hidden_states", "start", "end", "pads"),
+            "fit-retry": ("h", "original_pad", "detour_pad", "before", "after", "body", "randomized"),
             "fit-intent": ("hidden_states", "button_histories", "chosen_directions", "support_gate", "stick_outcomes"),
             "fit-transition": ("hidden_states", "observed_goal", "names", "goal_words", "start_gid", "end_gid",
                                "previous_pad", "drawn_pad", "body", "stick_vectors"),
             "fit-token-goal": ("start_tokens", "goal_tokens", "assigned_sticks", "stick_vectors")}[cmd]
     ap = argparse.ArgumentParser(prog=f"one.py {cmd}", description="Fit One's native control from recorded own play.")
     ap.add_argument("--ckpt", type=Path, required=True, help="native One checkpoint to resume")
-    ap.add_argument("--batch", type=Path, required=True,
-                    help=("complete replay batch to refit from: " if token_goal else "NPZ containing ") + ", ".join(keys))
+    if cmd == "fit-retry":
+        ap.add_argument("--batch", nargs="+", type=Path, required=True, help="native retry receipt directories to combine")
+    else:
+        ap.add_argument("--batch", type=Path, required=True,
+                        help=("complete replay batch to refit from: " if token_goal else "NPZ containing ") + ", ".join(keys))
     ap.add_argument("--sha256", help="verify the batch against an expected SHA-256 digest")
     ap.add_argument("--out", type=Path, required=True, help="new native checkpoint path")
     if cmd == "fit-intent":
@@ -3224,17 +3243,6 @@ def fit_control_command(cmd, argv):
     if os.path.lexists(args.out):
         ap.error(f"output already exists: {args.out}")
     torch.set_num_threads(min(2, torch.get_num_threads()))
-    payload = args.batch.read_bytes()
-    digest = hashlib.sha256(payload).hexdigest()
-    if args.sha256 is not None and digest != args.sha256.lower():
-        ap.error("fit batch SHA-256 does not match the expected digest")
-    with np.load(io.BytesIO(payload), allow_pickle=False) as batch:
-        missing = set(keys).difference(batch.files)
-        if missing:
-            ap.error(f"fit batch is missing {sorted(missing)}")
-        rows = {key: batch[key] for key in keys}
-        previous = batch["previous_delta"] if "previous_delta" in batch else None
-    del payload
     checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     net = Net(**checkpoint["cfg"]).eval()
     missing, bad = fit_state(net, checkpoint["net"])
@@ -3243,7 +3251,30 @@ def fit_control_command(cmd, argv):
     if checkpoint.get("opt") is not None and set(missing).intersection(dict(net.named_parameters())):
         ap.error("checkpoint optimizer cannot be resumed with missing trainable parameters")
     result = {}
-    if cmd == "fit-transition":
+    if cmd == "fit-retry":
+        from couch.agent.retry import load_trials
+        old = checkpoint.get("retry_sources", [])
+        sources = list(dict.fromkeys([*old, *(str(path.resolve()) for path in args.batch)]))
+        rows, digest, result["receipts"] = load_trials([Path(p) for p in sources], net, checkpoint.get("token_goal", {}).get("horizon_ticks", 0))
+        checkpoint["retry_sources"] = sources
+    else:
+        payload = args.batch.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        with np.load(io.BytesIO(payload), allow_pickle=False) as batch:
+            missing = set(keys).difference(batch.files)
+            if missing:
+                ap.error(f"fit batch is missing {sorted(missing)}")
+            rows = {key: batch[key] for key in keys}
+            previous = batch["previous_delta"] if "previous_delta" in batch else None
+        del payload
+    if args.sha256 is not None and digest != args.sha256.lower():
+        ap.error("fit batch SHA-256 does not match the expected digest")
+    if cmd == "fit-retry":
+        from couch.agent.control_retry import fit_retry
+        weights, result["fit"] = fit_retry(**rows)
+        net.retry.install(weights)
+        result["checkpoint_armed"] = bool(net.retry.armed)
+    elif cmd == "fit-transition":
         from couch.agent.goal_transition import fit_observations
         checkpoint["goals"] = fit_observations(net, checkpoint.get("goals", []), rows, args.shuffle_seed)
         result.update(edges=len(net.steer_task_edges), decisions=len(rows["drawn_pad"]))
@@ -3287,7 +3318,7 @@ def fit_control_command(cmd, argv):
 
 
 def main():
-    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"], ["fit-transition"]):
+    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"], ["fit-transition"], ["fit-retry"]):
         return fit_control_command(sys.argv[1], sys.argv[2:])
     a = play_args(sys.argv[1:])
     curate(a) if a.curate else rl_learn(a) if a.rl_learn else play(a)

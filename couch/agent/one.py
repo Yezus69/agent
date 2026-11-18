@@ -261,14 +261,26 @@ class Net(nn.Module):
         self.register_buffer("steer_task_edges", torch.empty(0, 2, dtype=torch.long))
         self.register_buffer("steer_task_stick", torch.empty(0, STICK, STICK))
         self.register_buffer("steer_task_buttons", torch.empty(0, NB, 2, 2))
+        from couch.agent.retry import RetryHead
+        self.retry = RetryHead(d)
+
+    def grow_words(self, count):
+        if count > len(self.words):
+            self.words = F.pad(self.words, (0, 0, 0, count - len(self.words)))
+
+    def set_words(self, words):
+        if words.ndim != 2 or not len(words) or words.shape[1] != self.words.shape[1]:
+            raise ValueError("incompatible goal embeddings")
+        self.words = words.detach().to(self.words, copy=True)
 
     def set_transitions(self, read, edges, stick, buttons):
         n = len(edges)
-        if (read.ndim != 2 or read.shape[1] != self.d + 1 or len(read) > NSAY + 1 or
+        if (read.ndim != 2 or read.shape[1] != self.d + 1 or
                 edges.shape != (n, 2) or edges.dtype != torch.long or stick.shape != (n, STICK, STICK) or
                 buttons.shape != (n, NB, 2, 2) or (edges < 0).any() or (edges >= len(read) - 1).any() or
                 not all(t.isfinite().all() for t in (read, stick, buttons))):
             raise ValueError("incompatible goal transition weights")
+        self.grow_words(len(read) - 1)
         for suffix, value in zip(("read", "edges", "stick", "buttons"), (read, edges, stick, buttons)):
             key = "steer_task_" + suffix
             setattr(self, key, value.detach().to(getattr(self, key), copy=True))
@@ -339,6 +351,10 @@ def fit_state(net, sd):
     tables = ("steer_task_read", "steer_task_edges", "steer_task_stick", "steer_task_buttons")
     if any(k in sd for k in tables) and not all(k in sd for k in tables):
         raise ValueError("incomplete goal transition weights")
+    if "words" in sd:
+        if tables[0] in sd and len(sd[tables[0]]) > len(sd["words"]) + 1:
+            raise ValueError("goal transition weights exceed the saved vocabulary")
+        net.set_words(sd["words"])
     net.set_transitions(*(sd[k] if k in sd else getattr(net, k)[:0] for k in tables))
     own = net.state_dict()
     sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
@@ -347,13 +363,17 @@ def fit_state(net, sd):
         net.steer_chunks.zero_()
     if "steer_grid_count" not in keep:
         net.steer_grid_count.zero_()
+    if "retry.armed" not in keep:
+        net.retry.armed.zero_()
     if "intent_folded" not in keep:
         net.intent_folded.zero_()
     if "intent_stick" not in keep:
         net.intent_stick.zero_()
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    bad = [k for k in missing if not k.startswith(NEW)]
+    bad = [k for k in missing if not k.startswith(NEW + ("retry.",))]
+    if net.retry.armed:
+        bad.extend(k for k in missing if k.startswith("retry."))
     if net.intent_folded and "intent_stick" in missing:
         bad.append("intent_stick")
     if net.steer_chunks.item() > 0:

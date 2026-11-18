@@ -112,8 +112,8 @@ def fit_observations(net, known, batch, shuffle_seed=None):
     if not isinstance(names, list) or not names or any(not isinstance(s, str) or not s.strip() for s in names) or len(set(names)) != len(names):
         raise ValueError("training names must be distinct, nonempty strings")
     goals = [*known, *(s for s in names if s not in known)]
-    if len(goals) > len(net.words) or any(known[i] not in names for i in net.steer_task_edges.unique().tolist()):
-        raise ValueError("refit on the full observed vocabulary within One's goal capacity")
+    if len(known) > len(net.words) or len(net.steer_task_read) > len(known) + 1:
+        raise ValueError("checkpoint goal names do not match its stored weights")
     words = torch.as_tensor(batch["goal_words"]).float()
     if words.shape != (len(names), net.words.shape[1]) or not words.isfinite().all():
         raise ValueError("each observed goal needs its language embedding")
@@ -134,7 +134,11 @@ def fit_observations(net, known, batch, shuffle_seed=None):
     read = torch.linalg.solve(gram, xt @ F.one_hot(y, len(classes)).float()).T.contiguous()
     background = F.linear(x[y == 0], read)
     read[1:, -1] -= torch.quantile(background[:, 1:].amax(1) - background[:, 0], .999)
-    stored = read[0].expand(len(goals) + 1, -1).clone()
+    old = net.steer_task_read.cpu()
+    stored = (old[0] if len(old) else read[0]).expand(len(goals) + 1, -1).clone()
+    if len(old):
+        stored[:len(old)] = old
+        read = (read - read[0]) + old[0]
     stored[ids + 1] = read[1:]
     source, target = (torch.as_tensor(batch[k]) for k in ("start_gid", "end_gid"))
     if any(i.is_floating_point() or (i < 0).any() or (i >= len(names)).any() for i in (source, target)):
@@ -142,6 +146,11 @@ def fit_observations(net, known, batch, shuffle_seed=None):
     edges, stick, buttons = fit(ids[source.long()], ids[target.long()], batch["previous_pad"], batch["drawn_pad"],
                                 body=batch["body"], stick_vectors=batch["stick_vectors"],
                                 shuffle=shuffle_seed is not None, seed=shuffle_seed or 0)
+    prior = net.steer_task_edges.cpu()
+    keep = ~torch.isin(prior, ids).all(1)
+    edges = torch.cat((prior[keep], edges))
+    stick = torch.cat((net.steer_task_stick.cpu()[keep], stick))
+    buttons = torch.cat((net.steer_task_buttons.cpu()[keep], buttons))
     net.set_transitions(stored, edges, stick, buttons)
     for i, name in enumerate(names):
         if name not in known:
