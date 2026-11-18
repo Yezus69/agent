@@ -13,8 +13,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, mem_tick, Vault, load_net, probs, publish, reach_loss, returns,
-                             rl_loss, sample, sil_loss, step, tape_windows, trunk_hash)
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
+                             mem_tick, Vault, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -194,7 +194,7 @@ def play(a):
         if a.frozen:
             raise SystemExit("a frozen read keeps its weights and writes no tape")
         pool.mkdir(parents=True, exist_ok=True)
-        tape = Tape(str(pool / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True, meta={"trunk": trunk_hash(net), "reward": recipe(a)})
+        tape = Tape(str(pool / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True, meta={"trunk": trunk_hash(net), "reward": recipe(a)}, ct=a.tok_cap)
     json.dump(vars(a) | {"trunk": trunk_hash(net), "start_rl_updates": s0.get("rl_updates")}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     if a.lineage:
@@ -218,6 +218,15 @@ def play(a):
     paid, coins, best = np.zeros(n), np.zeros(n, np.int64), np.zeros(n)
     prev_pad, hist, blind = np.tile(NOPAD, (n, 1)), np.zeros((n, EFF, NB), np.float32), np.zeros(n, np.int64)
     acc = collections.Counter()
+    theta, RL = a.goal_theta or float(s0.get("theta", 0.85)), a.goal_ring if a.goal_p > 0 else 1
+    lag_lo, lag_hi = (int(v) for v in a.goal_lag.split(","))
+    fw_lo, fw_hi = (int(v) for v in a.goal_ahead.split(","))
+    ring_tok, ring_vw = torch.zeros(RL, n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(RL, n, 12 * K, device=dev, dtype=torch.float16)
+    ring_lid, ring_ok = np.full((RL, n), -1, np.int64), torch.zeros(RL, n, dtype=torch.bool, device=dev)
+    g_on, g_cmd, g_id, g_dead, g_lid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
+    g_hit = np.full(n, -1, np.int64)
+    g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
+    g_info, g_seq = [None] * n, 0
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
@@ -292,7 +301,87 @@ def play(a):
                 h, mem = mem_tick(net, h, mem)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
-                lg = net.act(h, ef, rs).float()
+                res = None
+                if a.goal_p > 0:
+                    vw = view(tok)
+                    near = (vw * g_vw).sum(-1).float().cpu().numpy()
+                    for i in np.flatnonzero(g_on):
+                        why = "restart" if first[i] else "death" if lid[i] != g_lid[i] else "dark" if not lit[i] else None
+                        if why is None and near[i] >= theta and g_hit[i] < 0:
+                            g_hit[i] = t
+                            if g_cmd[i] and tape is not None:
+                                tape.arrive(t - 1, int(i), 1.0)
+                        if why is None and (t >= g_dead[i] or (g_hit[i] >= 0 and not a.goal_exam)):
+                            why = "arrived" if g_hit[i] >= 0 else "timeout"
+                        if why is None:
+                            continue
+                        acc["g_" + why] += 1
+                        acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_{'hit' if g_hit[i] >= 0 else 'miss'}"] += 1
+                        jsonl(run / "events.jsonl", g_info[i] | {"end": int(t), "why": why, "hit": int(g_hit[i])})
+                        g_on[i], g_cmd[i], g_id[i] = False, False, -1
+                    k = t % RL
+                    stored = lit & ~np.asarray(first, bool)
+                    ring_tok[k], ring_vw[k], ring_lid[k], ring_ok[k] = tok, vw.half(), np.where(stored, lid, -1), torch.as_tensor(stored, device=dev)
+                    draw = np.flatnonzero(~g_on & stored & (rng.random(n) < a.goal_p))
+                    match = (vw[torch.as_tensor(draw, device=dev)].half() @ ring_vw.view(RL * n, -1).T).float().masked_fill(~ring_ok.view(-1), -1.0) if len(draw) and a.goal_exam != 1 else None
+
+                    def ahead(i, hits):
+                        for c in hits[torch.randperm(len(hits), device=dev)[:16]].tolist():
+                            ks, j = divmod(c, n)
+                            s_ = t - ((t - ks) % RL)
+                            fw = min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
+                            kg = (s_ + fw) % RL
+                            if fw < fw_lo or (j == i and t - s_ < 150) or ring_lid[kg, j] != ring_lid[ks, j] or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
+                                continue
+                            yield s_ + fw, j, kg
+
+                    for r, i in enumerate(draw):
+                        i, picks, source = int(i), [], "fork"
+                        if match is not None:
+                            for g_t, j, kg in ahead(i, torch.nonzero(match[r] >= theta).flatten()):
+                                if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < theta - 0.1):
+                                    picks.append((g_t, j, kg))
+                                if len(picks) == (2 if a.goal_exam == 2 else 1):
+                                    break
+                        if not picks and a.goal_exam != 2 and (a.goal_exam == 1 or rng.random() < a.goal_past):
+                            source = "past"
+                            for la in rng.integers(lag_lo, lag_hi + 1, 2).tolist():
+                                kg = (t - la) % RL
+                                if ring_lid[kg, i] == lid[i] and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < theta - 0.1)):
+                                    picks.append((t - la, i, kg))
+                                if not a.goal_exam:
+                                    break
+                        if len(picks) < (2 if a.goal_exam else 1):
+                            continue
+                        arm, pick = "a", 0
+                        info = {"kind": "reach", "body": i, "tick": int(t), "source": source, "goal_ticks": [int(q[0]) for q in picks] + [-1] * (2 - len(picks)), "goal_bodies": [int(q[1]) for q in picks] + [-1] * (2 - len(picks)),
+                                "deadline": int(t + a.goal_dead), "id": int(g_seq)}
+                        if a.goal_exam:
+                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15)))]
+                            info["assigned"] = arm if arm in ("a", "b") else ("a", "b")[int(rng.integers(2))]
+                            pick = int(info["assigned"] == "b")
+                        elif rng.random() < a.goal_off:
+                            arm = "off"
+                        _, j, kg = picks[pick]
+                        src = j
+                        if arm == "swap":
+                            src = int((j + 1 + rng.integers(n - 1)) % n)
+                            if ring_lid[kg, src] < 0:
+                                continue
+                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1
+                        g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
+                        g_info[i] = info | {"arm": arm}
+                        if tape is not None and g_cmd[i]:
+                            tape.assign(int(g_seq), g_tok[i].cpu().numpy())
+                        g_seq += 1
+                        acc["g_start"] += 1
+                        acc["g_" + source] += 1
+                    on = np.flatnonzero(g_on & g_cmd)
+                    if len(on):
+                        idx = torch.as_tensor(on, device=dev)
+                        res = torch.zeros(n, NA + 1, device=dev)
+                        res[idx] = net.goal(tok[idx], g_tok[idx], h[idx])[1].float()
+                lg = net.act(h, ef, rs, res).float()
                 v = net.critic(h, th, rs)[1].float()
             if keep is not None:
                 keep.add(t, tok.cpu().numpy(), prev_pad, sc, first, lit)
@@ -316,7 +405,8 @@ def play(a):
                 lat = env.latency_ms()
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
-                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np)
+                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
+                          tok=tok.cpu().numpy() if a.tok_cap else None, vw=view(tok).half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32))
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -347,7 +437,8 @@ def play(a):
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
                        "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
-                       "v": round(acc["v"] / max(acc["ticks"] / n, 1), 4), "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
+                       "v": round(acc["v"] / max(acc["ticks"] / n, 1), 4), "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2),
+                       "goals": {k[2:]: acc[k] for k in sorted(acc) if k.startswith("g_")}}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -356,6 +447,8 @@ def play(a):
                 print(json.dumps(row), flush=True)
                 acc, t_log = collections.Counter(), now
     finally:
+        for i in np.flatnonzero(g_on):
+            jsonl(run / "events.jsonl", g_info[i] | {"end": int(min(t, g_dead[i])), "why": "shutdown", "hit": int(g_hit[i])})
         telem.flush()
         if archive is not None:
             archive.close()
@@ -416,6 +509,39 @@ def learn(a):
                        for sc_, l in torch.load(s0["vault"], weights_only=False)]
     tapes, cursor, seen, credit = {}, {}, {}, 0.0
     updates, base = 0, int(s0.get("rl_updates", 0))
+    theta = a.goal_theta or float(s0.get("theta", 0.85))
+    gparams = [p for name, p in net.named_parameters() if name.startswith("goal.")]
+    gopt = torch.optim.Adam(gparams, lr=a.goal_lr, eps=1e-6)
+    if "goal_opt" in s0:
+        gopt.load_state_dict(s0["goal_opt"])
+    gacc, gcnt, gupdates = collections.Counter(), 0, int(s0.get("goal_updates", 0))
+
+    def goal_step(live):
+        nonlocal gcnt, gupdates
+        gb = goal_pairs(live, rng, a.goal_bs, theta)
+        if gb is None:
+            return False
+        gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
+        with torch.autocast("cuda", torch.bfloat16):
+            loss, st = goal_loss(net, gb, a.goal_beta)
+        gw = goal_windows(live, rng, a.goal_rl, a.goal_T) if a.goal_rl else None
+        if gw is not None:
+            gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
+            with torch.autocast("cuda", torch.bfloat16):
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma)
+            loss, st = loss + a.goal_rl_w * l2, st | st2
+        if not torch.isfinite(loss):
+            gopt.zero_grad(set_to_none=True)
+            return False
+        gopt.zero_grad(set_to_none=True)
+        loss.backward()
+        st["g_goal"] = float(torch.nn.utils.clip_grad_norm_(gparams, 1.0))
+        gopt.step()
+        for k, v in st.items():
+            gacc[k] += v
+        gacc["rl_batches"] += gw is not None
+        gcnt, gupdates = gcnt + 1, gupdates + 1
+        return True
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed}, open(run / "config.json", "w"), indent=1)
 
     def pub():
@@ -426,7 +552,7 @@ def learn(a):
         vf = run / f"vault_u{k}.pt"
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
-                 "recipe": recipe(a), "vault": str(vf)}, run / ("net.pt" if final else f"net_u{k}.pt"))
+                 "recipe": recipe(a), "vault": str(vf), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_scan = t_pub = t_log = t_keep = time.time()
@@ -477,44 +603,41 @@ def learn(a):
                     credit += (until - frm) * tp.n * a.ratio
                     seen[name] = until
         live = [tp for tp in tapes.values() if tp is not None]
-        if not live or credit < B * T:
-            time.sleep(0.2)
-            continue
-        bt = tape_windows(live, rng, B, T, P, a.lag)
-        if bt is None:
-            time.sleep(1.0)
-            continue
-        bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-        loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0)
-        b_sd = st["adv_sd_batch"]
-        if b_sd > 0:
-            adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
-        r_loss, viol, st_r = reach_loss(net, bt, lam)
-        vb = vault.windows(rng, max(1, B // 4), T, P) if a.sil > 0 else None
-        if vb is not None:
-            vb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()}
-            l_sil, s_sil = sil_loss(net, th, vb, P, scale)
-            loss = loss + a.sil * l_sil
-            r_loss = r_loss + 0.25 * reach_loss(net, vb, lam)[0]
-            st |= s_sil
-        total = loss + r_loss
-        if not torch.isfinite(total):
+        gdid = goal_step(live) if a.goal_bs and live else False
+        bt = tape_windows(live, rng, B, T, P, a.lag) if live and credit >= B * T and (a.lr > 0 or a.vlr > 0) else None
+        if bt is not None:
+            bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+            loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0)
+            b_sd = st["adv_sd_batch"]
+            if b_sd > 0:
+                adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
+            r_loss, viol, st_r = reach_loss(net, bt, lam)
+            vb = vault.windows(rng, max(1, B // 4), T, P) if a.sil > 0 else None
+            if vb is not None:
+                vb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()}
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale)
+                loss = loss + a.sil * l_sil
+                r_loss = r_loss + 0.25 * reach_loss(net, vb, lam)[0]
+                st |= s_sil
+            total = loss + r_loss
             opt.zero_grad(set_to_none=True)
-            acc["skipped"] += 1
-            continue
-        opt.zero_grad(set_to_none=True)
-        total.backward()
-        g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0))]
-        opt.step()
-        lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
-        updates += 1
-        credit -= B * T
-        cnt += 1
-        if valid.any():
-            q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
-            scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0]))
-        for k, v in (st | st_r | {"g_pi": g[0], "g_v": g[1], "g_reach": g[2]}).items():
-            acc[k] += v
+            if not torch.isfinite(total):
+                acc["skipped"] += 1
+            else:
+                total.backward()
+                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0))]
+                opt.step()
+                lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
+                updates += 1
+                credit -= B * T
+                cnt += 1
+                if valid.any():
+                    q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
+                    scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0]))
+                for k, v in (st | st_r | {"g_pi": g[0], "g_v": g[1], "g_reach": g[2]}).items():
+                    acc[k] += v
+        elif not gdid:
+            time.sleep(0.2)
         now = time.time()
         if now - t_pub >= a.pub_every:
             pub()
@@ -523,11 +646,17 @@ def learn(a):
             save()
             t_keep = now
         if now - t_log >= a.log_every:
-            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2),
-                   "tapes": len(live), "vault": len(vault.lives), "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / cnt, 5) for k, v in acc.items()}
+            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "goal_updates": gupdates, "goal_per_s": round(gcnt / (now - t_log), 2),
+                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "vault": len(vault.lives),
+                   "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} | {k: round(v / max(gcnt, 1), 5) for k, v in gacc.items()}
+            if a.goal_bs and live:
+                gb = goal_pairs(live, rng, a.goal_bs, theta)
+                if gb is not None:
+                    with torch.autocast("cuda", torch.bfloat16):
+                        row["goal_check"] = {k: round(v, 4) for k, v in goal_gain(net, {k: torch.as_tensor(v).to(dev) for k, v in gb.items()}).items()}
             jsonl(run / "learn.jsonl", row)
             print(json.dumps(row), flush=True)
-            acc, cnt, t_log = collections.Counter(), 0, now
+            acc, cnt, t_log, gacc, gcnt = collections.Counter(), 0, now, collections.Counter(), 0
     pub()
     save(final=True)
 
@@ -550,6 +679,7 @@ def args(argv=None):
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
+    ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.94)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
@@ -569,6 +699,15 @@ def args(argv=None):
     g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
     g.add_argument("--reach-rare", type=int, default=0, help="size of the lifelong archive of reach states that scales pay by rarity (0: off)")
     g.add_argument("--keep-ticks", type=int, default=3000, help="frame tokens kept per body; a life that sets a reach record or takes a star is written to kept/")
+    g.add_argument("--tok-cap", type=int, default=0, help="ticks of frame tokens per body on the tape, for the goal learner (0: none)")
+    g.add_argument("--goal-p", type=float, default=0.0, help="chance per tick that a body with no goal is handed one of its own earlier views to get back to")
+    g.add_argument("--goal-lag", default="30,100", help="how many ticks back the goal view is taken from")
+    g.add_argument("--goal-dead", type=int, default=100, help="ticks a body has to reach its goal")
+    g.add_argument("--goal-exam", type=int, default=0, help="two goals are drawn and one is commanded at random (arms a, b, off, swap): 1 two of the body's own earlier views, 2 two stored continuations from a matching start")
+    g.add_argument("--goal-ring", type=int, default=3000, help="ticks of every body's frames an actor keeps to draw goals from")
+    g.add_argument("--goal-ahead", default="20,60", help="how many ticks after a matching stored frame the goal view is taken from")
+    g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
+    g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)
     g.add_argument("--bs", type=int, default=96)
@@ -587,6 +726,13 @@ def args(argv=None):
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=1)
     g.add_argument("--keep-min", type=float, default=30.0)
+    g.add_argument("--goal-lr", type=float, default=3e-4)
+    g.add_argument("--goal-bs", type=int, default=0, help="hindsight pairs per goal update (0: the goal module does not learn)")
+    g.add_argument("--goal-beta", type=float, default=1.0)
+    g.add_argument("--goal-rl", type=int, default=32, help="windows of assigned-goal attempts per goal update (0: none)")
+    g.add_argument("--goal-rl-w", type=float, default=1.0)
+    g.add_argument("--goal-T", type=int, default=24)
+    g.add_argument("--goal-gamma", type=float, default=0.98)
     return ap.parse_args(argv)
 
 

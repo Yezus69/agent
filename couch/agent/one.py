@@ -18,13 +18,25 @@ NMEM = 256
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_")
+HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_", "goal.")
 SW0 = -1.126
 NRS = 3
+TB = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 300)
+NT = len(TB) + 1
+GD = 192
 
 
 def tok(x):
     return (x.float() / 32.0).clamp(-4.0, 4.0)
+
+
+_VIEW = {}
+
+
+def view(x):
+    if x.device not in _VIEW:
+        _VIEW[x.device] = (torch.randn(GRID[0] * GRID[1] * K, 12 * K, generator=torch.Generator().manual_seed(7)) / (12 * K) ** 0.5).to(x.device)
+    return F.normalize(F.normalize(tok(x).flatten(-3), dim=-1) @ _VIEW[x.device], dim=-1)
 
 
 def pad32(p):
@@ -143,6 +155,37 @@ class Block(nn.Module):
         return x + self.mlp(self.n2(x))
 
 
+class Goal(nn.Module):
+    def __init__(self, d, width=GD, layers=4, heads=4):
+        super().__init__()
+        self.patch = nn.Linear(K, width)
+        self.pos = nn.Parameter(torch.randn(GRID[0] * GRID[1], width) * 0.02)
+        self.side = nn.Parameter(torch.randn(2, width) * 0.02)
+        self.cls = nn.Parameter(torch.randn(width) * 0.02)
+        self.state = nn.Linear(d, width)
+        self.blocks = nn.ModuleList(Block(width, heads) for _ in range(layers))
+        self.norm = nn.LayerNorm(width)
+        self.time = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NT))
+        self.pad = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NA + 1))
+        self.value = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 1))
+        for m in (self.pad[-1], self.value[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def full(self, x, g, h):
+        B = x.shape[0]
+        a = self.patch(tok(x).reshape(B, -1, K)) + self.pos + self.side[0]
+        b = self.patch(tok(g).reshape(B, -1, K)) + self.pos + self.side[1]
+        z = torch.cat([(self.cls + self.state(h.float()))[:, None], a, b], 1)
+        for blk in self.blocks:
+            z = blk(z, None)
+        z = self.norm(z[:, 0])
+        return self.time(z), self.pad(z), self.value(z).squeeze(-1)
+
+    def forward(self, x, g, h):
+        return self.full(x, g, h)[:2]
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256):
         super().__init__()
@@ -163,6 +206,7 @@ class Net(nn.Module):
         self.reach = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, ZD))
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
+        self.goal = Goal(d)
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
@@ -187,13 +231,14 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def act(self, h, e, rs=None):
+    def act(self, h, e, rs=None, res=None):
         x = self.pi[0](h) + self.eff(e.to(h.dtype))
         if rs is not None:
             x = x + self.rs_pi(rs_feat(rs).to(x.dtype))
         y = self.pi[1](x)
         pad = self.pi[2](y).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
-        return torch.cat([pad, self.sw(y).float()], -1)
+        out = torch.cat([pad, self.sw(y).float()], -1)
+        return out if res is None else out + res.float()
 
     def critic(self, h, th, rs=None):
         if rs is not None:
@@ -418,18 +463,25 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "rs": ((2,), np.float16)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32)}
+NG = 2048
 
 
 class Tape:
-    def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None):
+    def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None, ct=0):
         self.path = path
         if create:
-            self.n, self.d, self.c, self.meta = n, d, cap, dict(meta or {})
+            self.n, self.d, self.c, self.ct, self.meta = n, d, cap, ct, dict(meta or {})
             os.makedirs(path, exist_ok=True)
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
-            self.n, self.d, self.c, self.meta = m["n"], m["d"], m["cap"], m.get("meta", {})
+            self.n, self.d, self.c, self.ct, self.meta = m["n"], m["d"], m["cap"], m.get("ct", 0), m.get("meta", {})
+        if self.ct:
+            mode = "w+" if create else "r"
+            for k, shape, dt in (("tok", (self.ct, self.n, *GRID, K), np.int8), ("vw", (self.ct, self.n, 12 * K), np.float16), ("gtok", (NG, *GRID, K), np.int8), ("gid", (NG,), np.int64)):
+                setattr(self, k, np.lib.format.open_memmap(os.path.join(path, k + ".npy"), mode=mode, dtype=dt, shape=shape if create else None))
+            if create:
+                self.gid[:] = -1
         for k, spec in TAPE.items():
             shape, dt = ((self.d,), np.float16) if spec is None else spec
             f = os.path.join(path, k + ".npy")
@@ -440,8 +492,9 @@ class Tape:
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1,) if create else None)
         if create:
             self.ok[:] = False
+            self.ga[:] = -1
             with open(os.path.join(path, "meta.tmp"), "w") as f:
-                json.dump({"n": n, "d": d, "cap": cap, "meta": self.meta}, f)
+                json.dump({"n": n, "d": d, "cap": cap, "ct": ct, "meta": self.meta}, f)
             os.replace(os.path.join(path, "meta.tmp"), os.path.join(path, "meta.json"))
 
     @property
@@ -453,7 +506,7 @@ class Tape:
 
     def open(self, t):
         k = t % self.c
-        self.rew[k], self.cut[k], self.ok[k] = 0.0, False, True
+        self.rew[k], self.cut[k], self.ok[k], self.gr[k], self.ga[k] = 0.0, False, True, 0.0, -1
 
     def pay(self, t, i, v):
         if self.live(t):
@@ -470,10 +523,21 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs):
+    def arrive(self, t, i, v):
+        if self.live(t):
+            self.gr[t % self.c, i] += v
+
+    def assign(self, gid, tokens):
+        self.gtok[gid % NG], self.gid[gid % NG] = tokens, gid
+
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
+        if ga is not None:
+            self.ga[k] = ga
+        if self.ct and tok is not None:
+            self.tok[t % self.ct], self.vw[t % self.ct] = tok, vw
         self.head[0] = t + 1
 
 
@@ -610,3 +674,149 @@ def reach_loss(net, bt, lam, D=1000.0, S=100.0, eps2=0.01):
     dr = (zf - zf[torch.randperm(len(zf), device=zf.device)]).norm(dim=-1)
     loss = S * F.softplus((D - dr) / S).mean() + lam * viol
     return loss, float(viol.detach()), {"reach_pair": float(dr.detach().median()), "reach_step": float(dt.detach().mean()) if len(dt) else 0.0, "reach_viol": float(viol.detach())}
+
+
+def time_quantile(logits, q=0.5):
+    c = logits.float().softmax(-1)[..., :-1].cumsum(-1)
+    edges = torch.tensor(TB, device=logits.device, dtype=torch.float32)
+    return torch.where(c[..., -1] < q, torch.full(c.shape[:-1], 2.0 * TB[-1], device=logits.device), edges[(c >= q).float().argmax(-1)])
+
+
+def first_hit(vw, goal, theta):
+    c = np.asarray(vw, np.float32) @ np.asarray(goal, np.float32)
+    hit = np.flatnonzero(c >= theta)
+    return int(hit[0]) if len(hit) else -1
+
+
+def chunk_logp(logits, bt):
+    if "pads" not in bt:
+        return logp(logits, bt["pad"], bt["fresh"])
+    p, b, _ = policy(logits)
+    H, m = bt["pads"].shape[1], bt["pm"].float()
+    return (pad_logp(p[:, None].expand(-1, H, -1), b[:, None].expand(-1, H, -1), bt["pads"]) * m).sum(1) / m.sum(1).clamp(min=1.0)
+
+
+def goal_loss(net, bt, beta=1.0):
+    tl, res = net.goal(bt["x"], bt["g"], bt["h"])
+    with torch.no_grad():
+        base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
+    j = bt["j"].float()
+    y = torch.bucketize(j, torch.tensor(TB, device=j.device, dtype=torch.float32))
+    w = bt["w"].float()
+    l_t = (F.cross_entropy(tl.float(), y, reduction="none") * w).sum() / w.sum().clamp(min=1.0)
+    pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
+    lp, lp0 = chunk_logp(base + res.float(), bt), chunk_logp(base, bt)
+    with torch.no_grad():
+        wt = torch.exp((beta * (time_quantile(tl) - j) / j.clamp(min=4.0)).clamp(-2.0, 2.0)) * pos.float()
+    l_p = -(wt * lp).sum() / wt.sum().clamp(min=1e-6)
+    n = pos.float().sum().clamp(min=1.0)
+    st = {"goal_time": float(l_t.detach()), "goal_pad": float(l_p.detach()), "goal_gain": float(((lp - lp0).detach() * pos).sum() / n), "goal_pos": float(pos.float().mean()),
+          "goal_acc": float(((tl.argmax(-1) - y).abs() <= 1).float().mean()), "goal_res": float(res.detach().float().abs().mean())}
+    return l_t + l_p, st
+
+
+@torch.no_grad()
+def goal_gain(net, bt):
+    pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
+    base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
+    lp0 = chunk_logp(base, bt)
+    perm = torch.randperm(len(pos), device=pos.device)
+    out = {}
+    for name, g in (("real", bt["g"]), ("swapped", bt["g"][perm])):
+        tl, res = net.goal(bt["x"], g, bt["h"])
+        out[name] = float(((chunk_logp(base + res.float(), bt) - lp0) * pos).sum() / pos.float().sum().clamp(min=1.0))
+        out[name + "_time"] = float(time_quantile(tl)[pos].mean()) if bool(pos.any()) else 0.0
+    out["true_time"] = float(bt["j"].float()[pos].mean()) if bool(pos.any()) else 0.0
+    return out
+
+
+def goal_pairs(tapes, rng, B, theta, lag=8, far=0.25, H=8):
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "j", "w", "pads", "pm")
+    out, tries = {k: [] for k in keys}, 0
+    tapes = [tp for tp in tapes if tp.ct]
+    while tapes and len(out["j"]) < B and tries < 30 * B:
+        tries += 1
+        tp = tapes[int(rng.integers(len(tapes)))]
+        lo, hi = max(tp.t - tp.ct + 16, EFF + 1), tp.t - lag
+        if hi - lo < 64:
+            continue
+        b, t = int(rng.integers(tp.n)), int(rng.integers(lo, hi - 2))
+        cross = rng.random() < far
+        k = TB[-1] if cross else int(rng.integers(1, 31)) if rng.random() < 0.5 else int(np.exp(rng.uniform(np.log(30.0), np.log(float(TB[-1])))))
+        rows = np.arange(t, min(t + k, hi - 1) + 1)
+        rc = rows % tp.c
+        if not (tp.lit[rc[0], b] and tp.ok[rc[0], b]):
+            continue
+        same = (tp.lid[rc, b] == tp.lid[rc[0], b]) & tp.lit[rc, b]
+        if not same.all():
+            rows = rows[:int(np.argmin(same))]
+        if len(rows) < 2:
+            continue
+        vw = np.asarray(tp.vw[rows % tp.ct, b], np.float32)
+        if cross:
+            tq = tapes[int(rng.integers(len(tapes)))]
+            b2, t2 = int(rng.integers(tq.n)), int(rng.integers(max(tq.t - tq.ct + 16, 1), tq.t - lag))
+            if not tq.lit[t2 % tq.c, b2]:
+                continue
+            gv, g = np.asarray(tq.vw[t2 % tq.ct, b2], np.float32), tq.tok[t2 % tq.ct, b2]
+        else:
+            gv, g = vw[-1], tp.tok[rows[-1] % tp.ct, b]
+        j = first_hit(vw, gv, theta)
+        k0 = t % tp.c
+        prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H) % tp.c
+        pm = (np.arange(H) < j) & (tp.lid[nxt, b] == tp.lid[k0, b]) & tp.ok[nxt, b]
+        for key, v in (("x", tp.tok[t % tp.ct, b]), ("g", g), ("h", tp.h[k0, b]), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", tp.rs[k0, b]),
+                       ("pad", tp.pad[k0, b]), ("fresh", tp.fresh[k0, b]), ("j", 999 if j < 0 else j), ("w", 0.3 if j < 0 and cross else 1.0), ("pads", tp.pad[nxt, b]), ("pm", pm)):
+            out[key].append(np.asarray(v))
+    return {k: np.stack(v) for k, v in out.items()} if len(out["j"]) >= B // 2 else None
+
+
+def goal_windows(tapes, rng, B, T):
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m")
+    out, tries = {k: [] for k in keys}, 0
+    tapes = [tp for tp in tapes if tp.ct]
+    while tapes and len(out["m"]) < B and tries < 8:
+        tries += 1
+        tp = tapes[int(rng.integers(len(tapes)))]
+        lo, hi = max(tp.t - tp.ct + 16, EFF + 1), tp.t - 8 - T
+        if hi - lo < 64:
+            continue
+        bs, ts = rng.integers(tp.n, size=64 * B), rng.integers(lo, hi, size=64 * B)
+        ga0 = tp.ga[ts % tp.c, bs]
+        for i in np.flatnonzero(ga0 >= 0)[:B - len(out["m"])]:
+            b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
+            if int(tp.gid[gid % NG]) != gid:
+                continue
+            rows = np.arange(t, t + T + 1)
+            rc = rows % tp.c
+            m = np.cumprod((tp.ga[rc, b] == gid) & tp.ok[rc, b]).astype(bool)
+            allp = (tp.pad[np.arange(t - EFF, t + T + 1) % tp.c, b, 1:1 + NB] > 0).astype(np.float32)
+            ef = np.stack([allp[q:q + EFF].reshape(-1) for q in range(T + 1)])
+            for key, v in (("x", tp.tok[rows % tp.ct, b]), ("g", tp.gtok[gid % NG]), ("h", tp.h[rc, b]), ("ef", ef), ("rs", tp.rs[rc, b]), ("pad", tp.pad[rc, b]), ("fresh", tp.fresh[rc, b]),
+                           ("mu", tp.mu[rc, b]), ("gr", tp.gr[rc, b]), ("m", m)):
+                out[key].append(np.asarray(v))
+    return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
+
+
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3):
+    B, T1 = bt["m"].shape
+    T = T1 - 1
+    g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
+    _, res, val = net.goal.full(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1))
+    with torch.no_grad():
+        base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
+    lg, v = (base + res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
+    a, sw = bt["pad"][:, :T], bt["fresh"][:, :T]
+    lp = logp(lg, a, sw)
+    rho = (lp.detach() - logp_probs(bt["mu"][:, :T], a, sw)).clamp(max=20).exp()
+    valid = bt["m"][:, :T].float()
+    r = bt["gr"][:, :T].float() * valid
+    vs, adv = vtrace(v.detach(), r, gamma * bt["m"][:, 1:].float(), rho * valid, lam)
+    n = valid.sum().clamp(min=1.0)
+    l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
+    l_pg = -(rho.clamp(max=1.0) * adv * lp * valid).sum() / n
+    l_ent = -(entropy(lg) * valid).sum() / n
+    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
+          "gr_rho": float((rho * valid).sum() / n), "gr_adv": float((adv.abs() * valid).sum() / n)}
+    return l_v + l_pg + ent_w * l_ent, st
+
