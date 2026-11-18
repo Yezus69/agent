@@ -390,7 +390,7 @@ def play(a):
                             continue
                         if match is not None:
                             for g_t, j, kg in ahead(i, torch.nonzero(match[i] >= (a.goal_match or theta)).flatten()):
-                                if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < theta - 0.1):
+                                if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < (a.goal_apart or theta - 0.1)):
                                     picks.append((g_t, j, kg))
                                 if len(picks) == (2 if a.goal_exam == 2 else 1):
                                     break
@@ -398,7 +398,7 @@ def play(a):
                             source = "past"
                             for la in rng.integers(lag_lo, lag_hi + 1, 2).tolist():
                                 kg = (t - la) % RL
-                                if (ring_lid[np.arange(t - la, t + 1) % RL, i] == lid[i]).all() and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < theta - 0.1)):
+                                if (ring_lid[np.arange(t - la, t + 1) % RL, i] == lid[i]).all() and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < (a.goal_apart or theta - 0.1))):
                                     picks.append((t - la, i, kg))
                                 if not a.goal_exam:
                                     break
@@ -750,6 +750,7 @@ def args(argv=None):
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
     g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
     g.add_argument("--goal-far", type=int, default=600, help="how many ticks ahead on a stored life a new place is looked for")
+    g.add_argument("--goal-apart", type=float, default=0.0, help="in an exam, the two goal views must be less alike than this (0: the arrival threshold less 0.1)")
     g.add_argument("--goal-match", type=float, default=0.0, help="view cosine at which a stored frame counts as a matching start (0: the arrival threshold)")
     g.add_argument("--goal-place", type=float, default=0.75, help="view cosine at which two frames count as the same place when new places are counted")
     g = ap.add_argument_group("learner")
