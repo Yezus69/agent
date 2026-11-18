@@ -347,7 +347,7 @@ def play(a):
                         span = np.arange(s_ + fw_lo, min(s_ + fw_hi, t - 1) + 1)
                         if not len(span):
                             return 0
-                        far = np.flatnonzero((ring_vw[torch.as_tensor(span % RL, device=dev), j].float() @ vw[i]).cpu().numpy() < theta - 0.1)
+                        far = np.flatnonzero((ring_vw[torch.as_tensor(span % RL, device=dev), j].float() @ vw[i].float()).float().cpu().numpy() < theta - 0.1)
                         return int(span[far[0]] - s_) if len(far) else 0
 
                     def ahead(i, hits):
