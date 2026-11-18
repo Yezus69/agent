@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, flow_loss, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
                              mem_tick, Vault, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -421,6 +421,8 @@ def play(a):
                         res[idx] = a.goal_gain * net.goal.pad(z).float()
                         if a.goal_steer:
                             res[idx, :STICK] += a.goal_steer * net.goal.steer(z, net.act(h[idx], ef[idx], rs[idx]))
+                        if a.goal_plan:
+                            res[idx, :STICK] += a.goal_plan * net.flow.plan(tok[idx], g_tok[idx], h[idx], net.act(h[idx], ef[idx], rs[idx])).float()
                 lg = net.act(h, ef, rs, res).float()
                 v = net.critic(h, th, rs)[1].float()
             if keep is not None:
@@ -555,7 +557,9 @@ def learn(a):
     tapes, cursor, seen, credit = {}, {}, {}, 0.0
     updates, base = 0, int(s0.get("rl_updates", 0))
     theta = a.goal_theta or float(s0.get("theta", 0.85))
-    gparams = [p for name, p in net.named_parameters() if name.startswith("goal.")]
+    if a.flow_init:
+        net.flow.load_state_dict(torch.load(a.flow_init, map_location=dev, weights_only=False)["net"])
+    gparams = [p for name, p in net.named_parameters() if name.startswith(("goal.", "flow."))]
     gopt = torch.optim.Adam(gparams, lr=a.goal_lr, eps=1e-6)
     if "goal_opt" in s0:
         try:
@@ -580,9 +584,13 @@ def learn(a):
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma ** max(a.goal_hold, 1), gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma ** max(a.goal_hold, 1), gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd, plan=a.goal_plan)
             loss, st = loss + a.goal_rl_w * l2, st | st2
             gsd = st2["gr_adv"] if not gsd else 0.99 * gsd + 0.01 * st2["gr_adv"]
+            if a.goal_hold:
+                with torch.autocast("cuda", torch.bfloat16):
+                    l3, st3 = flow_loss(net, gw)
+                loss, st = loss + l3, st | st3
         if not torch.isfinite(loss):
             gopt.zero_grad(set_to_none=True)
             return False
@@ -736,6 +744,7 @@ def args(argv=None):
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
     ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.85)")
     ap.add_argument("--goal-gain", type=float, default=1.0, help="how many times the goal's residual is added to the plain pad logits")
+    ap.add_argument("--goal-plan", type=float, default=0.0, help="weight on the stick logits of the plan: how well each held stick's predicted shift of the view closes the gap to the goal view")
     ap.add_argument("--goal-steer", type=float, default=0.0, help="weight on the stick logits of how much sooner the goal is reached holding each stick (log2 of ticks, against the plain policy's average)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
@@ -802,6 +811,7 @@ def args(argv=None):
     g.add_argument("--goal-T", type=int, default=24)
     g.add_argument("--goal-gamma", type=float, default=0.98)
     g.add_argument("--goal-fresh-v", type=int, default=0, help="1: the goal value head starts from zero (after a change of its readout or of the shaping)")
+    g.add_argument("--flow-init", default="", help="weights of the view-shift model fitted offline")
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     return ap.parse_args(argv)
 

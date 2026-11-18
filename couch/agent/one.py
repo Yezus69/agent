@@ -18,7 +18,7 @@ NMEM = 256
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_", "goal.")
+HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_", "goal.", "flow.")
 SW0 = -1.126
 NRS = 3
 TB = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 300)
@@ -199,6 +199,45 @@ class Goal(nn.Module):
         return self.full(x, g, h)[:2]
 
 
+def field(a, b, where):
+    c = F.normalize(tok(a).flatten(1, 2), dim=-1) @ F.normalize(tok(b).flatten(1, 2), dim=-1).transpose(1, 2)
+    return (c * 20.0).softmax(-1) @ where - where, (c.max(-1).values - 0.5).clamp(min=0.0)
+
+
+class Flow(nn.Module):
+    def __init__(self, d, width=128):
+        super().__init__()
+        self.patch, self.state = nn.Linear(K, width), nn.Linear(d, width)
+        self.pos = nn.Parameter(torch.randn(GRID[0] * GRID[1], width) * 0.02)
+        self.blocks = nn.ModuleList(Block(width, 4) for _ in range(2))
+        self.norm = nn.LayerNorm(width)
+        self.stick, self.buttons = nn.Embedding(STICK, width), nn.Linear(NB, width)
+        self.out = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 2))
+        ys, xs = torch.meshgrid(torch.linspace(-1, 1, GRID[0]), torch.linspace(-1, 1, GRID[1]), indexing="ij")
+        self.register_buffer("where", torch.stack([xs, ys], -1).reshape(-1, 2), persistent=False)
+
+    def scene(self, x, h):
+        z = self.patch(tok(x).flatten(1, 2)) + self.pos + self.state(h.float())[:, None]
+        for blk in self.blocks:
+            z = blk(z, None)
+        return self.norm(z)
+
+    def forward(self, z, stick, buttons):
+        return self.out(z + (self.stick(stick) + self.buttons(buttons))[:, None])
+
+    def every(self, z, buttons):
+        return self.out(z[:, None] + (self.stick.weight[None] + self.buttons(buttons)[:, None])[:, :, None])
+
+    @torch.no_grad()
+    def plan(self, x, g, h, base):
+        want, w = field(x, g, self.where)
+        z = self.scene(x, h).float()
+        err = (((self.every(z, torch.zeros(len(x), NB, device=x.device)) - want[:, None]) ** 2).sum(-1) * w[:, None]).sum(-1) / w.sum(-1, keepdim=True).clamp(min=1e-3)
+        good = -err
+        good = good - (base[..., :STICK].float().softmax(-1) * good).sum(-1, keepdim=True)
+        return good / good.std(-1, keepdim=True).clamp(min=1e-6) * (w.sum(-1, keepdim=True) > 1.0)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256):
         super().__init__()
@@ -220,6 +259,7 @@ class Net(nn.Module):
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
         self.goal = Goal(d)
+        self.flow = Flow(d)
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
@@ -863,7 +903,7 @@ def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0, pg_w=0.5):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0, pg_w=0.5, plan=0.0):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
@@ -871,8 +911,11 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
     res, val = net.goal.pad(z), net.goal.value(z).squeeze(-1)
     with torch.no_grad():
         base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
+        plain = base
         if steer:
-            base = base + steer * F.pad(net.goal.steer(z, base), (0, NB + 1))
+            base = base + steer * F.pad(net.goal.steer(z, plain), (0, NB + 1))
+        if plan:
+            base = base + plan * F.pad(net.flow.plan(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1), plain).float(), (0, NB + 1))
     lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], 2.0 * torch.tanh(val.float()).view(B, T1)
     a, valid = bt["pad"][:, :T], bt["m"][:, :T]
     draw = (bt["fresh"][:, :T] & valid).float()
@@ -902,3 +945,17 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
     st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_draws": float(nd), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
           "gr_rho": float((rho * draw).sum() / nd), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
     return l_v + l_pg + ent_w * l_ent + l_h, st
+
+
+def flow_loss(net, bt):
+    m = bt["m"][:, 1:] & bt["m"][:, :-1]
+    if not bool(m.any()):
+        return bt["h"].sum() * 0.0, {}
+    x, y, h, pad = bt["x"][:, :-1][m], bt["x"][:, 1:][m], bt["h"][:, :-1][m], bt["pad"][:, :-1][m]
+    seen, w = field(x, y, net.flow.where)
+    out = net.flow(net.flow.scene(x, h).float(), pad[:, 0].long(), (pad[:, 1:1 + NB] > 0).float())
+    loss = (F.smooth_l1_loss(out.float(), seen, reduction="none", beta=0.05).sum(-1) * w).sum() / w.sum().clamp(min=1.0)
+    with torch.no_grad():
+        fit = 1.0 - (((out.float() - seen) ** 2).sum(-1) * w).sum() / ((seen ** 2).sum(-1) * w).sum().clamp(min=1e-6)
+    return loss, {"flow_loss": float(loss.detach()), "flow_fit": float(fit), "flow_rows": float(m.sum())}
+
