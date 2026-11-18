@@ -261,10 +261,6 @@ class Net(nn.Module):
         self.register_buffer("steer_task_edges", torch.empty(0, 2, dtype=torch.long))
         self.register_buffer("steer_task_stick", torch.empty(0, STICK, STICK))
         self.register_buffer("steer_task_buttons", torch.empty(0, NB, 2, 2))
-        from couch.agent.retry import RetryHead
-        from couch.agent.control_verb import VerbHead
-        self.retry = RetryHead(d)
-        self.verbs = VerbHead(d)
 
     def grow_words(self, count):
         if count > len(self.words):
@@ -350,6 +346,8 @@ class Net(nn.Module):
 
 
 def fit_state(net, sd):
+    if sd.get("retry.armed", False) or len(sd.get("verbs.ids", ())):
+        raise ValueError("This experimental checkpoint needs the matching One source saved with its run.")
     tables = ("steer_task_read", "steer_task_edges", "steer_task_stick", "steer_task_buttons")
     if any(k in sd for k in tables) and not all(k in sd for k in tables):
         raise ValueError("incomplete goal transition weights")
@@ -358,13 +356,6 @@ def fit_state(net, sd):
             raise ValueError("goal transition weights exceed the saved vocabulary")
         net.set_words(sd["words"])
     net.set_transitions(*(sd[k] if k in sd else getattr(net, k)[:0] for k in tables))
-    verb = ("verbs.ids", "verbs.basis", "verbs.read")
-    if any(k in sd for k in verb):
-        if not all(k in sd for k in verb) or (sd[verb[0]] >= len(net.words)).any():
-            raise ValueError("incomplete verb weights or unknown goal ids")
-        net.verbs.restore(*(sd[k] for k in verb))
-    else:
-        net.verbs.restore(net.verbs.ids[:0], net.verbs.basis[:0], net.verbs.read[:0])
     own = net.state_dict()
     sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
@@ -372,24 +363,13 @@ def fit_state(net, sd):
         net.steer_chunks.zero_()
     if "steer_grid_count" not in keep:
         net.steer_grid_count.zero_()
-    if "retry.armed" not in keep:
-        net.retry.armed.zero_()
-    if "retry.family_gain" not in keep:
-        net.retry.family_gain.zero_()
-    op_keys = {k for k in own if k.startswith("retry.op_")}
-    if not op_keys.intersection(keep):
-        net.retry.op_support.zero_()
     if "intent_folded" not in keep:
         net.intent_folded.zero_()
     if "intent_stick" not in keep:
         net.intent_stick.zero_()
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    bad = [k for k in missing if not k.startswith(NEW + ("retry.", "verbs."))]
-    if net.retry.armed:
-        bad.extend(k for k in missing if k.startswith("retry.") and k != "retry.family_gain" and k not in op_keys)
-    if op_keys.intersection(keep):
-        bad.extend(sorted(op_keys.difference(keep)))
+    bad = [k for k in missing if not k.startswith(NEW)]
     if net.intent_folded and "intent_stick" in missing:
         bad.append("intent_stick")
     if net.steer_chunks.item() > 0:
