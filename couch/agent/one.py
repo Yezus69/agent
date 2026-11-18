@@ -232,8 +232,8 @@ class Flow(nn.Module):
     def plan(self, x, g, h, base):
         want, w = field(x, g, self.where)
         z = self.scene(x, h).float()
-        err = (((self.every(z, torch.zeros(len(x), NB, device=x.device)) - want[:, None]) ** 2).sum(-1) * w[:, None]).sum(-1) / w.sum(-1, keepdim=True).clamp(min=1e-3)
-        good = -err
+        err = torch.cat([(((self.every(z[i:i + 32], torch.zeros(len(z[i:i + 32]), NB, device=x.device)) - want[i:i + 32, None]) ** 2).sum(-1) * w[i:i + 32, None]).sum(-1) for i in range(0, len(x), 32)])
+        good = -err / w.sum(-1, keepdim=True).clamp(min=1e-3)
         good = good - (base[..., :STICK].float().softmax(-1) * good).sum(-1, keepdim=True)
         return good / good.std(-1, keepdim=True).clamp(min=1e-6) * (w.sum(-1, keepdim=True) > 1.0)
 
