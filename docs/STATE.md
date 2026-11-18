@@ -3,8 +3,9 @@
 The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. No new star. On November 18 One was given three
 things and one of them survived its measurements: a memory of places that says how far from power-on a frame lies and is
 not fooled by the moat. The follower built the same afternoon (reach a remembered view, follow a stored life) steers a
-short fork and nothing more, and is set aside. A first run that pays the plain learner for depth on that memory is the
-work in hand (pilot10). Everything is under `runs/lab/One-reach/20261118/` ([NOTE.txt](../runs/lab/One-reach/20261118/NOTE.txt)
+short fork and nothing more, and is set aside. Paying the plain learner for depth on that memory is the work in hand:
+pilot10 (pay 0.03 a hop, a control actor beside it) could not be read and was stopped at minute 32; pilot11 (pay 0.1 a hop
+within a life, all 96 bodies) is running its first 50-minute segment. Everything is under `runs/lab/One-reach/20261118/` ([NOTE.txt](../runs/lab/One-reach/20261118/NOTE.txt)
 is the run log, `solid/RULE.txt` the log of the offline reads); results R714-R722 in the ledger. Built with Astra
 (GPT-6.2 Astra through the Codex CLI), which wrote the exam, the physical readers and the audits that ended the follower
 and the first depth signal.
@@ -40,9 +41,14 @@ this document at commit 56761635 and in R709-R713.
   depth; on the slope 30 of 999. Astra's independent replay of the earlier ring version reproduces the ranking (85 and 90
   percent in a course). Open: the store does not settle (582,186 views after 50 minutes, one frame in ten still new), and
   the thresholds were chosen on this one run.
-- What depth pay would have paid on pilot9's own play, record carried through death: a wall visit that passes 4.8 hops, one
-  that turns back 1.05; under water 0.41 hops a minute, standing still 0.50, beyond the wall 5.8; the minute after a death
-  1.3 hops. With the record reset each life a death is followed by 16 hops: that rule is not used.
+- What depth pay pays, on play it did not shape: on pilot9 a wall visit that passes 4.8 hops, one that turns back 1.05;
+  live on pilot10's new seeds 1.5 against 0.32 on the control's store and 6.0 against 1.4 on the paid fleet's; under water
+  0.4-0.8 hops a minute, standing still 0.6-0.8, a course 3.5-3.8. On the control (frozen parent, its own store) the
+  deepest 1 percent of frames is 99 percent in a course, the wall and beyond over-represented.
+- pilot10 (64 paid bodies at 0.03 a hop, one frozen control actor, stopped at minute 32): not readable. Actors with the
+  same policy differed by more than any effect could be (wall visits a body 0.56, 1.19 and 2.06 in the first session) and
+  the frozen control drifted between its own sessions as the paid actor did. A course life costs about 1.3-1.5 (a death
+  and hits) and at 0.03 a hop the walk to the wall paid 1.0-1.7: that pay could not hold the habit of going there.
 
 ## The learner
 
@@ -52,24 +58,29 @@ Frames go through the frozen DINOv3 encoder and the frozen causal trunk with g6'
   resembles it, and only reproduced views carry a depth: the count of hops from power-on by the shortest reproduced way,
   held within one hop of the body's own count so that a look-alike cannot be a wormhole. A view that never repeats is
   never counted and is the first overwritten. One store for all actors of a pool.
-- `--deep-pay`: a body is paid for every hop deeper than its own record since power-on; the plain learner (V-trace on g6)
-  learns from that, coins, stars, deaths and hits. The body's depth is written beside the telemetry (column `deep`).
+- `--deep-pay`: a body is paid for every hop deeper than the deepest its life has been, counted from the life's first
+  read; a depth read after darkness sets that record and is never paid. The learner treats a life as an episode, so
+  nothing after a death or a reset is credited to what came before. The plain learner (V-trace on g6, with its vault of
+  the 32 best-paid lives) learns from that, coins, stars, deaths and hits. Depth is written beside the telemetry (`deep`).
+  A full store keeps a tenth of its room for views waiting to be reproduced and otherwise drops the reproduced view
+  longest unseen, the deepest tenth excepted.
 - Kept in the code and off: `Goal` and `Flow` (the follower: reach a view from memory, plan with a model of what a held
   pad does to the view), stored-life following with its arms, and reach (the morning's pay; its head is still an input of
   the policy).
 
 ## Not done
 
-No run has yet shown bodies getting further because of anything learned today. pilot10 is the first to try: 64 paid bodies
-and a 32-body frozen control in the same session, 50 minutes, pass lines in NOTE.txt (17:15); a policy at this learning
-rate moves little in 50 minutes, so it is a check for farming and a first sign, and the run that could move the course
-yardstick is hours long. The place memory has to be bounded. Depth sees places, not the game's other progress: a hit, a
+No run has yet shown bodies getting further because of anything learned today. A policy at this learning rate makes about
+2,700 updates in 50 minutes on top of g6's 34,881, so the run that could move the course yardstick is hours long, and it
+is judged by frozen checkpoints against the frozen parent in one exam with several actors an arm, not by a control actor
+beside the learner. The store's eviction is coded and unit-tested, not yet seen at scale. Depth sees places, not the game's other progress: a hit, a
 grab, a counter. The slope and everything above it have almost no depth yet because almost no body has been there twice.
 
 ## Running One
 
-Latest launcher: [pilot10/launch.sh](../runs/lab/One-reach/20261118/pilot10/launch.sh) (learner on cuda:1, actors on cuda:0
-and cuda:2, through `capped`). Offline reads of a place memory: `solid/atlas_replay.py`, `atlas_grade.py`, `atlas_pay.py`.
+Latest launcher: [pilot11/launch.sh](../runs/lab/One-reach/20261118/pilot11/launch.sh) (segments: `MIN`, `SEG`, and `CK` to
+continue from its own checkpoint; learner on cuda:1, actors on cuda:0 and cuda:2, through `capped`). Reads of a paid run:
+`pilot10/sessions.py`, `pay_live.py`, `watch.py`. Offline reads of a place memory: `solid/atlas_replay.py`, `atlas_grade.py`, `atlas_pay.py`.
 Course yardstick: `scripts/summit.py`. Frozen exam of the follower: `exam4.sh`, read by `scripts/reach_exam.py`.
 Stop a run with `touch <run>/A*/STOP <run>/learn/STOP`. The checkpoint needs `--reach-init runs/lab/One-explore/20261118/psi_gated.pt`.
 
