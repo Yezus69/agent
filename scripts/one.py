@@ -222,6 +222,10 @@ def play(a):
         raise SystemExit("goal practice on a tape needs --tok-cap and lock-step play")
     theta, RL = a.goal_theta or float(s0.get("theta", 0.85)), a.goal_ring if a.goal_p > 0 else 1
     gen2 = torch.Generator(device=dev).manual_seed(a.seed + 1)
+    proposer = None
+    if a.goal_propose:
+        from couch.agent.propose import Continuation, Proposer
+        proposer = Proposer.load(a.goal_propose, dev)
     lag_lo, lag_hi = (int(v) for v in a.goal_lag.split(","))
     fw_lo, fw_hi = (int(v) for v in a.goal_ahead.split(","))
     ring_tok, ring_vw = torch.zeros(RL, n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(RL, n, 12 * K, device=dev, dtype=torch.float16)
@@ -349,7 +353,11 @@ def play(a):
                             on_ = np.arange(s_ + 1, min(s_ + a.goal_far, t)) % RL
                             found.append((bool((ring_new[on_, j] & (ring_lid[on_, j] == ring_lid[ks, j])).any()), s_ + fw, j, kg))
                         lead = [f for f in found if f[0]]
-                        if lead and not a.goal_exam and rng.random() < a.goal_lead:
+                        if proposer is not None and found and not a.goal_exam and rng.random() < a.goal_lead:
+                            best = proposer.choose(t, vw[i], [Continuation.from_ring(t, f[2], f[1], ring_tok, ring_vw, ring_lid, ring_new) for f in found])
+                            acc["g_proposed"] += 1
+                            found = [f for f in found if (f[1], f[2]) == (best.tick, best.body)] + found
+                        elif lead and not a.goal_exam and rng.random() < a.goal_lead:
                             acc["g_lead"] += 1
                             found = [lead[int(rng.integers(len(lead)))]] + found
                         return [f[1:] for f in found]
@@ -761,6 +769,7 @@ def args(argv=None):
     g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
     g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
+    g.add_argument("--goal-propose", default="", help="a fitted proposer (couch/agent/propose.py) that picks which stored continuation to command")
     g.add_argument("--goal-far", type=int, default=600, help="how many ticks ahead on a stored life a new place is looked for")
     g.add_argument("--goal-apart", type=float, default=0.0, help="in an exam, the two goal views must be less alike than this (0: the arrival threshold less 0.1)")
     g.add_argument("--goal-match", type=float, default=0.0, help="view cosine at which a stored frame counts as a matching start (0: the arrival threshold)")
