@@ -245,7 +245,7 @@ def play(a):
         from couch.agent.atlas import Atlas
         atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap, area=a.goal_area)
     at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
-    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
+    at_was, at_lid, at_deep, at_age = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32), np.zeros(n, np.int64)
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
@@ -326,20 +326,26 @@ def play(a):
                 vw = view(tok) if a.goal_p > 0 or a.tok_cap or atlas is not None else None
                 if atlas is not None:
                     born = np.asarray(first, bool) | (t == 0)
-                    at_ds[born], at_ok[born], at_best[born] = 0.0, True, np.nan
+                    fresh_start = born & ((at_age >= 0.9 * a.restart_every * 600) if a.restart_every else (t == 0)) | (t == 0)
+                    acc["at_resets"] += int(fresh_start.sum())
+                    acc["at_forced"] += int((born & ~fresh_start).sum())
+                    at_ds[born], at_ok[born] = 0.0, True
+                    at_best[fresh_start], at_age[fresh_start] = np.nan, 0               # the record restarts only with a scheduled power-on,
+                    at_age += 1                                                         # never with a reset the body brought about
                     died = (lid != at_lid) & ~born & (at_lid >= 0)
                     at_ok[died] = False
                     seen_now = lit & ~born
-                    d_now = atlas.step(vw.float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, seen_now & (~at_was | died), at_ds, at_ok, at_firm)
+                    free = seen_now & (~at_was | died)
+                    d_now = atlas.step(vw.float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, free, at_ds, at_ok, at_firm)
                     has = np.isfinite(d_now)
-                    won = np.where(has & np.isfinite(at_best), np.maximum(d_now - at_best, 0.0), 0.0)
+                    won = np.where(has & np.isfinite(at_best) & ~free, np.maximum(d_now - at_best, 0.0), 0.0)   # a depth read after darkness sets the record, it is never paid
                     at_best = np.where(has, np.fmax(at_best, d_now), at_best)
                     at_was, at_lid, at_deep = seen_now | born, lid.copy(), np.where(has, d_now, -1.0).astype(np.float32)
                     acc["at_depth"] += float(d_now[has].sum())
                     acc["at_n"] += int(has.sum())
                     acc["at_lit"] += int(seen_now.sum())
                     acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
-                    acc["at_views"], acc["at_refused"] = atlas.n, atlas.full
+                    acc["at_views"], acc["at_refused"], acc["at_lost"] = atlas.n, atlas.full, atlas.lost
                     if a.deep_pay:
                         for i in np.flatnonzero(won > 0):
                             pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
