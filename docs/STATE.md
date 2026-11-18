@@ -1,64 +1,75 @@
 # One on SM64
 
-The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. On November 18 One was rebuilt around a learned
-exploration signal and everything the live path no longer reached was deleted (10,620 lines). No new star. No run is active:
-live5 was stopped by the owner at 11:20. Every offline gate, with its rule written before scoring, is in
-[RULE.txt](../runs/lab/One-explore/20261118/RULE.txt); results are R709-R713 in the ledger.
+The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. No new star. On November 18 (afternoon) One was given
+a goal: it can be handed a view from its own memory and is learning to get there. That is the first rung of the loop the
+owner asked for that day: reach what is in memory, keep a memory of what was reached, try new things from its edge.
+Everything is under `runs/lab/One-reach/20261118/` ([NOTE.txt](../runs/lab/One-reach/20261118/NOTE.txt) is the run log);
+results R714-R718 and later in the ledger. Built with Astra (GPT-6.2 Astra through the Codex CLI), which wrote the offline
+fits, the exam reader and rule, the proposer and the bank, and audited each version of the learner before it cost a run.
 
-**Read first: the rewrite dropped g6's recurrent memory** (the old play loop added `mem_tick` output to the state before the
-policy). live1-live4 therefore learned from a crippled policy; their reward observations hold, their learning numbers do not.
-Restored in commit c3540220 and checked exact against the old code (`runs/lab/One-explore/20261118/mem_equiv.py`). Corrected
-frozen parent, lockstep, 48.4 body-hours (`exam3`): 309 barred-wall visits, 57 past (18.4 percent), 10 on to the slope,
-nearest 4,931 units from King Bob-omb, 6.2 course visits a body-hour. The memoryless parent passed 0 of 7.
+The morning's work (reach as an exploration pay, live1-live5, the recurrent-memory bug of the rewrite and its fix in commit
+c3540220, the corrected frozen parent: 309 barred-wall visits, 57 past, 10 on to the slope, nearest 4,931 units from King
+Bob-omb in 48.4 body-hours) is in this document at commit 56761635 and in R709-R713.
 
-live5 (the only run on the corrected actor: new places, zero pay at typical places, gamma 0.999, learned switch; 30 minutes,
-checkpoint `live5/learn/net.pt`) drifted toward nearby rare corners of the castle grounds (share 24 -> 37 percent) and its
-wall time fell; it was never examined. Its tapes are still in `/dev/shm/one_live5`.
+## What was measured on November 18 (afternoon)
 
-## Why the old learner stopped improving
-
-It was paid only by coin, star, death and damage counts, so more play made it safer, not further: eight hours of training on
-November 18 cut course entries from 61 to 40 per 24 starts. At the barred gate in Bob-omb Battlefield a pass earns -0.001 in
-the next 60 s against -0.157 for a push-and-return, an edge lost in the noise of a -1 death.
-
-## What was measured on November 18 (held-out g6 frozen play; telemetry only as the yardstick)
-
-- Visual novelty fails: it pays the way back 0.91-0.95 times the way in and wall pushing or camera turning 0.76 times.
-- Reach, a learned step metric on the trunk state (push random state pairs apart, keep consecutive frames within one step),
-  paid by distance from the life's start, passes three items (gate passes 5x push-and-return, way in 23x way back, still
-  0.27x). Live (live1, live2) it was farmed: the policy re-entered the course every life (a third of the pay lands right after
-  a level change). Frozen exam of live2: course entries 7.7 against 3.2 a body-hour for the parent, wall visits 18 against 7,
-  passes 1 against 0, deaths in the course 22 against 4 (lockstep, 4.7 body-hours an arm).
-- The trunk state carries slow context (time features, HUD counts, history): the same spot drifts from 1.05 to 6.15 steps
-  between 3 s and 400 s apart, and live policies learned to turn the camera, which any step metric pays as new views. A
-  per-frame input cuts the drift; holding the trunk's scalar input constant makes it worse. A camera-invariant notion of place
-  is unsolved.
-- Paying new places (more than one second of reach from every place of the life) scaled by lifelong rarity with zero pay at
-  typical places moves pay to the frontier: per tick past the wall 0.31 of the course-entry rate, against 0.01 for distance
-  from start. With rarity floored at one instead (live3) the policy drifted to the open castle grounds in 20 minutes.
-- Training the trunk with a latent world-model loss (6,000 steps) did not beat the frozen trunk on held-out token prediction.
+- The state One learns from keeps what the stick did for about a second: a random stick draw held 0.4 s explains 5.8 percent of
+  how far the body moves in 1.2 s, 0.4 percent of the trunk state's change, 0.1 percent of the reach embedding's displacement;
+  the state's best stick-set direction is "moving now" and is gone 3-6 s after release (R714, `runs/lab/One-grip/20261118`).
+- Hindsight on single delivered pads carries no goal: swapping the goal flips the preferred pad at 6 of 1,654 starts (R715,
+  R716). With the patch correlation between the two frames as an input it carries 0.06 nats (pilot3) rising to 0.27 (pilot6).
+- pilot1 (hindsight plus V-trace on assigned goals, 73 body-hours): no obedience, in its own log or frozen (R717).
+- pilot3 (patch correlation input, arrival at view cosine 0.904): frozen, real time, physical arrival within 100 units,
+  commanded minus the other goal: registered past-view exam, final minus start +0.049 [-0.001, +0.096]; forward goals +0.13
+  pooled over five arms on 301 assignments against -0.14 for the untrained start (R718). The registered pass is unresolved:
+  no goal-shuffled training run exists.
+- pilot4 (commanded bodies draw a pad every 8 ticks and hold it; stick advantage learned only from assigned goals; shaping by
+  the time head; decision-level learner from minute 21): pixel arrival of forward goals 16.9 percent commanded against 9.6
+  watched over 40 minutes; Astra's physical read of the same run 44.9 against 39.0 percent (the watched body already passes a
+  donor's view 1-4 s ahead four times in ten).
+- A model of what a held pad does to the view (`Flow`): fitted for two minutes on 20,602 held decisions, on held-out bodies
+  it explains 45 percent of the 0.8-s patch shift (32 without the stick) and names the held stick among 25 from the shift in
+  27 percent (top three 47). The plan score of the stick that was taken correlates 0.31 with getting nearer the goal view
+  when the goal's content is in view and 0.10 when it is not.
+- pilot6 (planning with `Flow`; the goal is the nearest view ahead on a stored life that still looks different), first 15
+  minutes, pixel arrival: the next view on a stored life is reached 50-60 percent of the time, chains of up to 17 hops, forward
+  goals 20-30 percent commanded against 11-16 watched, an own earlier view 2 percent against 0.3. No physical read yet.
+- Frontier flags from single views are unreliable: about seven in ten flagged frames lie at places memory already holds
+  (Astra, `frontier4`). Travel depth by the shortest stored way from power-on (`--goal-deep`) is the replacement; untested.
 
 ## The learner
 
-Frames go through the frozen DINOv3 encoder and the frozen causal trunk (trunk hash 50e2da7c74d7, g6's). The policy head
-samples a pad and, each tick, whether to keep the last pad or choose a new one (a learned switch, started at the old fixed
-quarter). Actors write states, pads, behaviour probabilities and rewards to tapes in `/dev/shm`, keep frame tokens of lives
-that set a record or take a star, and reload published heads every 30 s. The learner trains policy and critic by V-trace with
-advantages scaled to unit spread, self-imitation of the 32 best lives and a KL to its starting policy. Critic and policy also
-see the life's reach state. Rewards: +0.1 a coin, +50 a star, -1 a death, -0.2 a lost health wedge, plus reach pay.
-[Network](../couch/agent/one.py) · [Actors, exams and learner](../scripts/one.py) · [Surgery](../scripts/one_surgery.py)
+Frames go through the frozen DINOv3 encoder and the frozen causal trunk with g6's recurrent memory. The plain policy (g6) is
+unchanged; its learning is off in these runs (`--lr 0 --vlr 0`). New, all in [the network file](../couch/agent/one.py):
+- `Goal`: the token grids of the current frame and of a goal frame go through one small transformer together, with the patch
+  correlation between them and the trunk state; outputs a time-to-reach distribution, a residual on the pad logits, a value
+  and a stick advantage. `Flow`: the patch shift a held pad will cause, and `Flow.plan`, which scores every stick by how well
+  its predicted shift closes the gap to the goal view.
+- Actors keep 3,000 ticks of every body's frames. A body whose view matches a stored frame of another body or an earlier life
+  is handed a view further on that life (or one of its own earlier views), holds each drawn pad 8 ticks, and on arrival is
+  handed the next view of the same life. A fifth of goals are drawn and watched but not commanded: commanded against watched
+  arrival is the run's own learning curve (`curve.py`).
+- The learner trains the module from hindsight pairs of every tick (time head, pad residual), from the held decisions of
+  assigned goals (V-trace on arrival pay shaped by the time head, policy gradient with normalised advantages, stick
+  advantage) and `Flow` from every completed hold.
+- Astra's files: `scripts/reach_fit.py`, `scripts/reach_exam.py` with `EXAM_RULE.txt`, `couch/agent/propose.py` (which stored
+  continuation to command; wired as `--goal-propose`, off), `couch/agent/bank.py` (a bank of stored lives shared by all actor
+  processes; not wired yet).
+
+## Not done
+
+Bodies do not yet get further than before: the plain network is untouched and no run has shown a rise on the course
+yardstick (`scripts/summit.py`: wall passes, the slope, distance to King Bob-omb). The steps in order: stored lives that go
+deepest are followed to their end (`--goal-deep`, then the bank); the body tries new things there; what gets further is
+learned into the plain network (self-imitation), which is what a frozen exam reads. Goals are still views only; a hit or a
+counter change as a goal is not built. Words on the goal input are not built.
 
 ## Running One
 
-Last learning run (live5, stopped):
-[live5/launch.sh](../runs/lab/One-explore/20261118/live5/launch.sh). Frozen exams: `runs/lab/One-explore/20261118/exam.sh <out>
-<minutes> <rt> <envs> <device> <gpus> name=ckpt ...`, then `scripts/summit.py <out>/<name>` (distinct course visits, the wall,
-the slope, distance to King Bob-omb). Exam rule: [EXAM_RULE.txt](../runs/lab/One-explore/20261118/EXAM_RULE.txt).
+Latest launcher: [pilot6/launch.sh](../runs/lab/One-reach/20261118/pilot6/launch.sh) (learner on cuda:1, actors on cuda:0 and
+cuda:2, through `capped`). Read a run while it plays with `~/venvs/gpu/bin/python runs/lab/One-reach/20261118/curve.py <run> 5`.
+Frozen exam: `exam3.sh` / `exam4.sh` (Astra's launcher: fork wave then the registered past-view wave, real time), read by
+`scripts/reach_exam.py`. Stop a run with `touch <run>/A*/STOP <run>/learn/STOP`. Reach (the November 18 morning exploration
+pay) is still in the code and off (`--reach-pay 0`); the checkpoint needs `--reach-init runs/lab/One-explore/20261118/psi_gated.pt`.
 
-```bash
-~/venvs/gpu/bin/python scripts/one_surgery.py --start <parent> --end <checkpoint> --tapes /dev/shm/<pool>/* \
-  --reach-init runs/lab/One-explore/20261118/psi_gated.pt --out <json>
-```
-
-The append-only ledgers and prior evidence live under `lab/` and `runs/`. The previous state document is in git at commit
-9e5a3507.
+The append-only ledgers and prior evidence live under `lab/` and `runs/`.
