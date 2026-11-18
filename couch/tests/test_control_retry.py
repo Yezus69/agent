@@ -113,3 +113,59 @@ def test_automatic_family_requires_transfer_to_later_randomized_receipts():
     head.install(learned)
     head.install(unarmed)
     assert head.armed and torch.equal(head.family_gain, learned["family_gain"])
+
+
+def test_contextual_arm_uses_original_stick_and_confidence_before_overriding_ordinary():
+    from couch.agent.control_retry import opportunity_arm
+    h = torch.zeros(3, 4)
+    pad = torch.zeros(3, NB+1, dtype=torch.long)
+    pad[:,0] = torch.tensor([8,8,9])
+    pre = torch.tensor([-2.,2.,-2.])
+    assert opportunity_arm(h,pad,pre).tolist() == [3,3,3]
+    width = STICK+5
+    weights = dict(op_projection=torch.zeros(6,4), op_value=torch.zeros(4,width),
+                   op_cov=torch.zeros(3,width,width), op_support=torch.zeros(3,STICK,dtype=torch.bool))
+    weights["op_projection"][-2,3] = 1.
+    weights["op_value"][3,0] = .5
+    weights["op_value"][1,4] = -1.
+    weights["op_support"][1,8] = True
+    assert opportunity_arm(h,pad,pre,weights).tolist() == [1,3,3]
+    weights["op_cov"][1,0,0] = 1.
+    assert opportunity_arm(h[None].half(),pad[None],pre[None],weights).tolist() == [[3,3,3]]
+
+
+def test_contextual_fit_keeps_legacy_receipts_out_of_four_arm_certification():
+    from couch.agent.control_retry import _op_evaluate, fit_opportunity
+    root = Path(__file__).resolve().parents[2] / "runs/lab/Astra/20261117/plan/retry_collection"
+    if not all((root / "retained" / name).is_file() for name in ("eligible.npz", "path.npz")):
+        pytest.skip("verified original-screen retry outcomes are not installed")
+    recorded = {}
+    for f in sorted(root.glob("play/A?/retry/rows_*.npz")):
+        with np.load(f) as z:
+            for b,t,h in zip(z["body"],z["start"],z["h"],strict=True):
+                recorded[int(f.parents[1].name[1:]),int(b),int(t)] = h
+    with np.load(root/"retained/eligible.npz") as z, np.load(root/"retained/path.npz") as path:
+        k = z["eligible"]
+        w,b,t = (z[key][k] for key in ("worker","body","start"))
+        h = torch.from_numpy(np.stack([recorded[i,j,s] for i,j,s in zip(w,b,t,strict=True)])).float()
+        a,d = torch.from_numpy(z["original"][k]).long(),torch.from_numpy(z["alternate"][k]).long()
+        p = torch.from_numpy(z["initial"][k]).float()
+        whole = torch.from_numpy(path["whole"][k]).float()
+        final = torch.from_numpy((z["after"]-z["before"])[k]).float()
+    w,b,t = (torch.from_numpy(v).long() for v in (w,b,t))
+    g = torch.stack((w,b),1).unique(dim=0,return_inverse=True)[1]
+    arm = torch.where((a==d).all(1),3,torch.where(a[:,0]!=d[:,0],1,2))
+    empty, report = fit_opportunity(h,a,p,arm,whole,g,t,w,randomized=torch.ones(len(h),dtype=torch.bool),span=18)
+    assert not empty and "support" in report["reason"]
+    failed, entire = _op_evaluate(h,a,p,arm,whole,g,t,w,18,(1,2,3))
+    assert not failed and entire["held_bodies"]==93 and entire["vs_free"][1] <= 0
+    _, old = _op_evaluate(h,a,p,arm,final,g,t,w,18,(1,2,3))
+    assert old["held"] == entire["held"] and old["vs_free"][1] > 0
+    shuffled = final.clone()
+    for worker in w.unique():
+        ix = (w==worker).nonzero().flatten()
+        cutoff = (t[ix].max()+t[ix].min())//2
+        later = ix[t[ix]-18 >= cutoff]
+        shuffled[later] = final[later.flip(0)]
+    _, changed = _op_evaluate(h,a,p,arm,shuffled,g,t,w,18,(1,2,3))
+    assert changed["chosen"] == old["chosen"] and changed["shuffled"] == old["shuffled"]

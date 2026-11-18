@@ -297,3 +297,157 @@ def _validate(h, a, b, before, after, group, report):
         return {}, {**report, "reason": "body-held effect unresolved"}
     state, _, _, _ = _model(h, a, b, before, y, group)
     return state, {**report, "armed": True}
+
+
+def _op_x(h, pad, pre, projection):
+    raw = torch.cat((F.normalize(h.float(), dim=-1), pre.float().unsqueeze(-1)), dim=-1)
+    axes = F.linear(raw, projection[:-1].T.float(), projection[-1].float()).clamp(-3, 3)
+    return torch.cat((torch.ones_like(axes[..., :1]), axes, F.one_hot(pad[..., 0].long(), STICK).float()), -1)
+
+
+def opportunity_arm(h, original_pad, pre_response, weights=None):
+    shape = h.shape[:-1]
+    if original_pad.shape != (*shape, NB+1) or pre_response.shape != shape:
+        raise ValueError("native state, original pad and predecision response must share their batch shape")
+    if not weights:
+        return torch.full(shape, 3, device=h.device, dtype=torch.long)
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        x = _op_x(h, original_pad, pre_response, weights["op_projection"])
+        value = F.linear(x, weights["op_value"].float())
+        var = torch.einsum("...i,aij,...j->...a", x, weights["op_cov"].float(), x)
+        lower = value[..., :3] - value[..., 3:] - 2 * var.clamp_min(0).sqrt()
+        supported = weights["op_support"].T[original_pad[..., 0].long()]
+        gain, best = lower.masked_fill(~supported, -torch.inf).max(-1)
+        return torch.where(gain > 0, best, 3)
+
+
+def _op_model(h, pad, pre, arm, y, group, logged):
+    groups, ix = group.unique(return_inverse=True)
+    if any(len(group[arm == k].unique()) < 6 for k in logged):
+        return None
+    proj = h.new_zeros(h.shape[1]+2, 4)
+    pca = _projection(F.normalize(h, dim=1))
+    proj[:-2, :3], proj[-1, :3] = pca[:-1], pca[-1]
+    spread = pre.std(correction=0).clamp_min(.01)
+    proj[-2, -1], proj[-1, -1] = 1/spread, -pre.mean()/spread
+    x = _op_x(h, pad, pre, proj)
+    width = x.shape[1]
+    value = x.new_zeros(4, width)
+    influence = x.new_zeros(4, len(groups), width)
+    for k in logged:
+        take = arm == k
+        features = x[take]
+        value[k], factor = _ridge(features, y[take])
+        errors = y[take] - features @ value[k]
+        score = torch.zeros_like(influence[k]).index_add_(0, ix[take], features * errors[:, None])
+        influence[k] = torch.cholesky_solve(score.T, factor).T
+    contrast = influence[:3] - influence[3]
+    cov = (contrast.transpose(1, 2) @ contrast) * (len(groups) / (len(groups)-1))
+    covered = torch.stack((group, arm, pad[:, 0]), 1).unique(dim=0)
+    support = (covered[:, 1]*STICK + covered[:, 2]).bincount(minlength=4*STICK).reshape(4, STICK) >= 2
+    return dict(op_projection=proj, op_value=value, op_cov=cov, op_support=support[:3] & support[3])
+
+
+@torch.no_grad()
+def fit_opportunity(h, original_pad, pre_response, arm, outcome, body, start, stream, *, randomized, span, delivered=None):
+    h, pad, pre, arm, y, group, start, stream, verified = [
+        torch.as_tensor(v, device="cpu").detach() for v in (h, original_pad, pre_response, arm, outcome, body, start, stream, randomized)]
+    if h.ndim != 2 or h.shape[1] < 3 or pad.shape != (len(h), NB+1):
+        raise ValueError("expected predecision native states and original full pads")
+    if any(v.shape != (len(h),) for v in (pre, arm, y, group, start, stream, verified)) or verified.dtype != torch.bool:
+        raise ValueError("each trial requires a scalar outcome, predecision response and explicit assignment provenance")
+    ints = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+    if any(v.dtype not in ints for v in (pad, arm, group, start, stream)) or index(span) < 1:
+        raise ValueError("expected integer controller, assignment, body, recording, native tick and positive response horizon")
+    accepted = torch.ones_like(verified) if delivered is None else torch.as_tensor(delivered, device="cpu")
+    if accepted.shape != verified.shape or accepted.dtype != torch.bool:
+        raise ValueError("expected a verified-delivery flag for each opportunity")
+    accepted = accepted[verified]
+    h, pad, pre, arm, y, group, start, stream = [v[verified] for v in (h, pad, pre, arm, y, group, start, stream)]
+    if (not all(v.isfinite().all() for v in (h, pre, y)) or ((arm < 0) | (arm > 3)).any() or (start < 0).any()
+            or ((pad[:, 0] < 0) | (pad[:, 0] >= STICK)).any() or ((pad[:, 1:] != 0) & (pad[:, 1:] != 1)).any()):
+        raise ValueError("invalid randomized continuation receipt")
+    if torch.stack((stream.long(), group.long(), start.long()),1).unique(dim=0).shape[0] != len(start):
+        raise ValueError("duplicate randomized continuation at the same body and native tick")
+    return _op_evaluate(h.float(), pad.long(), pre.float(), arm.long(), y.float(), group.long(),
+                        start.long(), stream.long(), span, (0, 1, 2, 3), accepted)
+
+
+def _op_evaluate(h, pad, pre, arm, y, body, start, stream, span, logged, delivered=None):
+    report = dict(armed=False, assigned=len(h), families=arm.bincount(minlength=4).tolist())
+    if body.unique().numel() < 30:
+        return {}, {**report, "reason": "need thirty distinct randomized bodies"}
+    early = torch.zeros(len(h), dtype=torch.bool)
+    late = torch.zeros_like(early)
+    for worker in stream.unique():
+        take = stream == worker
+        ticks = start[take]
+        cutoff = (ticks.max() + ticks.min()) // 2
+        early[take], late[take] = ticks + 2*span < cutoff, ticks - span >= cutoff
+    if len(body[late].unique()) < 30 or not early.any():
+        return {}, {**report, "reason": "insufficient chronologically separate trials"}
+    groups = body.unique()
+    folds = groups[torch.randperm(len(groups), generator=torch.Generator().manual_seed(26117001))].tensor_split(5)
+    choices = torch.full((len(h), 2), 3, dtype=torch.long)
+    higher_pre = torch.zeros_like(late)
+    higher_free = torch.zeros_like(late)
+    gains = torch.zeros(len(h), 2)
+    rng = torch.Generator().manual_seed(26113490)
+    for fold in folds:
+        member = torch.isin(body,fold)
+        train, held = early & ~member, late & member
+        if not held.any():
+            continue
+        higher_pre[held] = pre[held] >= pre[train].median()
+        logged_arm = arm[train].clone()
+        for col in range(2):
+            if col:
+                for g in body[train].unique():
+                    ix = (body[train] == g).nonzero().flatten()
+                    logged_arm[ix] = logged_arm[ix[torch.randperm(len(ix), generator=rng)]]
+            weights = _op_model(h[train],pad[train],pre[train],logged_arm,y[train],body[train],logged)
+            if weights is None:
+                return {}, {**report, "reason": "insufficient treatment support in earlier training bodies"}
+            choices[held,col] = opportunity_arm(h[held],pad[held],pre[held],weights)
+            if col == 0:
+                x = _op_x(h[held],pad[held],pre[held],weights["op_projection"])
+                q = F.linear(x, weights["op_value"])
+                earlier_x = _op_x(h[train],pad[train],pre[train],weights["op_projection"])
+                higher_free[held] = q[:,3] >= (earlier_x @ weights["op_value"][3]).median()
+        factual = F.one_hot(arm[held], 4)
+        dr = q + len(logged) * factual * (y[held, None]-q)
+        value = dr.gather(1,choices[held])
+        gains[held] = value[:, :1] - torch.stack((dr[:, 3], value[:, 1]), 1)
+    groups, ix, count = body[late].unique(return_inverse=True, return_counts=True)
+    per = gains.new_zeros(len(groups),2).index_add_(0,ix,gains[late])/count[:,None]
+    active = late & (choices[:,0] != 3)
+    match = active & (choices[:,0] == arm)
+    free = active & (arm == 3)
+    report.update(earlier=int(early.sum()), held=int(late.sum()), held_bodies=len(groups),
+                  exact_changes=int(match.sum()), matched_bodies=len(body[match].unique()), free_bodies=len(body[free].unique()),
+                  chosen=choices[late,0].bincount(minlength=4).tolist(), shuffled=choices[late,1].bincount(minlength=4).tolist(),
+                  lower_pre_choices=choices[late & ~higher_pre,0].bincount(minlength=4).tolist(),
+                  upper_pre_choices=choices[late & higher_pre,0].bincount(minlength=4).tolist(),
+                  vs_free=_lower(per[:,0]), vs_shuffle=_lower(per[:,1]))
+    for name, rows in (("higher_ordinary_value",late & higher_free), ("lower_ordinary_value",late & ~higher_free)):
+        sub, inv, counts = body[rows].unique(return_inverse=True, return_counts=True)
+        if len(sub):
+            by_body = gains.new_zeros(len(sub)).index_add_(0, inv, gains[rows,0])/counts
+            report[name] = dict(rows=int(rows.sum()), proposals=int((active & rows).sum()), vs_free=_lower(by_body))
+    if delivered is not None:
+        take = delivered & late
+        groups, ix, count = body[take].unique(return_inverse=True, return_counts=True)
+        if len(groups) < 30:
+            return {}, {**report, "reason": "insufficient later bodies with verified opportunity outcomes"}
+        per = gains.new_zeros(len(groups), 2).index_add_(0, ix, gains[take]) / count[:, None]
+        free, shuffle = map(_lower, per.T)
+        report["delivered"] = dict(rows=int(take.sum()), bodies=len(groups), vs_free=free, vs_shuffle=shuffle)
+        if min(free[1], shuffle[1]) <= 0:
+            return {}, {**report, "reason": "advantage unresolved on delivered opportunities"}
+    if min(report["matched_bodies"],report["free_bodies"]) < 6 or min(report["vs_free"][1],report["vs_shuffle"][1]) <= 0:
+        return {}, {**report, "reason": "later whole-body advantage over ordinary and shuffled choices unresolved"}
+    state = _op_model(h,pad,pre,arm,y,body,logged)
+    state["op_support"] &= (choices[late,0].bincount(minlength=4)[:3] > 0)[:,None]
+    if not (opportunity_arm(h, pad, pre, state) != 3).any():
+        return {}, {**report, "reason": "refit found no supported changes to ordinary play"}
+    return state, {**report, "armed": True}
