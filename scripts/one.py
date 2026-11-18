@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, Vault, load_net, probs, publish, reach_loss, returns,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, mem_tick, Vault, load_net, probs, publish, reach_loss, returns,
                              rl_loss, sample, sil_loss, step, tape_windows, trunk_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -213,6 +213,7 @@ def play(a):
     keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
     stars_life = np.zeros(n, bool)
     cache = Cache(net, n, dev)
+    mem = torch.zeros(n, NMEM, device=dev)
     lid, start = np.arange(n, dtype=np.int64) * 0, np.zeros(n, np.int64)
     paid, coins, best = np.zeros(n), np.zeros(n, np.int64), np.zeros(n)
     prev_pad, hist, blind = np.tile(NOPAD, (n, 1)), np.zeros((n, EFF, NB), np.float32), np.zeros(n, np.int64)
@@ -288,6 +289,7 @@ def play(a):
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
+                h, mem = mem_tick(net, h, mem)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()

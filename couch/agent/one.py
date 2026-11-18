@@ -14,9 +14,10 @@ NSC = 8
 EFF = 8
 BINS = 255
 ZD = 64
+NMEM = 256
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
-TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.")
+TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_")
 SW0 = -1.126
 NRS = 3
@@ -154,6 +155,7 @@ class Net(nn.Module):
         self.blocks = nn.ModuleList(Block(d, self.heads) for _ in range(c["layers"]))
         self.norm = nn.LayerNorm(d)
         self.register_buffer("slopes", torch.tensor([2.0 ** (-8.0 * (i + 1) / self.heads) for i in range(self.heads)]))
+        self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         self.pi = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA))
         self.eff = nn.Linear(EFF * NB, 512)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
@@ -163,7 +165,7 @@ class Net(nn.Module):
         self.sw = nn.Linear(512, 1)
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.eff, self.v[-1], self.rs_pi, self.rs_v):
+        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -244,6 +246,18 @@ class Cache:
         age = (self.t - self.tick).float()
         b = -net.slopes[:, None] * age[None]
         return b.masked_fill(age[None] >= net.ctx, float("-inf"))[None, :, None, :].to(dtype)
+
+
+def mem_cell(net, h, m):
+    g = net.mem
+    with torch.autocast(h.device.type, enabled=False):
+        gi, gh = F.linear(h.float(), g.weight_ih_l0, g.bias_ih_l0), F.linear(m.float(), g.weight_hh_l0, g.bias_hh_l0)
+        r, z = torch.sigmoid(gi[..., :NMEM] + gh[..., :NMEM]), torch.sigmoid(gi[..., NMEM:2 * NMEM] + gh[..., NMEM:2 * NMEM])
+        return (1 - z) * torch.tanh(gi[..., 2 * NMEM:] + r * gh[..., 2 * NMEM:]) + z * m.float()
+
+
+def mem_tick(net, h, m):
+    return h + net.mem_out(m.to(h.dtype)).to(h.dtype), mem_cell(net, h, m)
 
 
 @torch.no_grad()
