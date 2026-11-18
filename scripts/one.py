@@ -218,7 +218,10 @@ def play(a):
     paid, coins, best = np.zeros(n), np.zeros(n, np.int64), np.zeros(n)
     prev_pad, hist, blind = np.tile(NOPAD, (n, 1)), np.zeros((n, EFF, NB), np.float32), np.zeros(n, np.int64)
     acc = collections.Counter()
+    if a.goal_p > 0 and tape is not None and (not a.tok_cap or a.rt):
+        raise SystemExit("goal practice on a tape needs --tok-cap and lock-step play")
     theta, RL = a.goal_theta or float(s0.get("theta", 0.85)), a.goal_ring if a.goal_p > 0 else 1
+    gen2 = torch.Generator(device=dev).manual_seed(a.seed + 1)
     lag_lo, lag_hi = (int(v) for v in a.goal_lag.split(","))
     fw_lo, fw_hi = (int(v) for v in a.goal_ahead.split(","))
     ring_tok, ring_vw = torch.zeros(RL, n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(RL, n, 12 * K, device=dev, dtype=torch.float16)
@@ -303,8 +306,8 @@ def play(a):
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
                 res = None
+                vw = view(tok) if a.goal_p > 0 or a.tok_cap else None
                 if a.goal_p > 0:
-                    vw = view(tok)
                     near = (vw * g_vw).sum(-1).float().cpu().numpy()
                     for i in np.flatnonzero(g_on):
                         why = "restart" if first[i] else "death" if lid[i] != g_lid[i] else "dark" if not lit[i] else None
@@ -335,7 +338,7 @@ def play(a):
 
                     def ahead(i, hits):
                         found = []
-                        for c in hits[torch.randperm(len(hits), device=dev)[:16]].tolist():
+                        for c in hits[torch.randperm(len(hits), device=dev, generator=gen2)[:16]].tolist():
                             ks, j = divmod(c, n)
                             s_ = t - ((t - ks) % RL)
                             fw = min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
@@ -355,18 +358,17 @@ def play(a):
                         arm, pick = "a", 0
                         info = {"kind": "reach", "body": i, "tick": int(t), "source": source, "goal_ticks": [int(q[0]) for q in picks] + [-1] * (2 - len(picks)), "goal_bodies": [int(q[1]) for q in picks] + [-1] * (2 - len(picks)),
                                 "deadline": int(t + a.goal_dead), "id": int(g_seq), "depth": depth}
+                        subs = [np.flatnonzero((ring_lid[q[2]] >= 0) & (np.arange(n) != q[1])) for q in picks] if a.goal_exam else []
                         if a.goal_exam:
-                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15)))]
+                            if n > 1 and any(len(u) == 0 for u in subs):
+                                return
+                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15) if n > 1 else (0.4, 0.4, 0.2, 0.0)))]
                             info["assigned"] = arm if arm in ("a", "b") else ("a", "b")[int(rng.integers(2))]
                             pick = int(info["assigned"] == "b")
                         elif not depth and rng.random() < a.goal_off:
                             arm = "off"
                         g_t, j, kg = picks[pick]
-                        src = j
-                        if arm == "swap":
-                            src = int((j + 1 + rng.integers(n - 1)) % n)
-                            if ring_lid[kg, src] < 0:
-                                return
+                        src = int(rng.choice(subs[pick])) if arm == "swap" else j
                         g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth
                         g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
                         g_info[i] = info | {"arm": arm}
@@ -396,7 +398,7 @@ def play(a):
                             source = "past"
                             for la in rng.integers(lag_lo, lag_hi + 1, 2).tolist():
                                 kg = (t - la) % RL
-                                if ring_lid[kg, i] == lid[i] and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < theta - 0.1)):
+                                if (ring_lid[np.arange(t - la, t + 1) % RL, i] == lid[i]).all() and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < theta - 0.1)):
                                     picks.append((t - la, i, kg))
                                 if not a.goal_exam:
                                     break
@@ -435,7 +437,7 @@ def play(a):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
-                          tok=tok.cpu().numpy() if a.tok_cap else None, vw=view(tok).half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32))
+                          tok=tok.cpu().numpy() if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32))
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -477,7 +479,7 @@ def play(a):
                 acc, t_log = collections.Counter(), now
     finally:
         for i in np.flatnonzero(g_on):
-            jsonl(run / "events.jsonl", g_info[i] | {"end": int(min(t, g_dead[i])), "why": "shutdown", "hit": int(g_hit[i])})
+            jsonl(run / "events.jsonl", g_info[i] | {"end": int(min(t - 1, g_dead[i])), "why": "shutdown", "hit": int(g_hit[i])})
         telem.flush()
         if archive is not None:
             archive.close()
@@ -542,18 +544,21 @@ def learn(a):
     gparams = [p for name, p in net.named_parameters() if name.startswith("goal.")]
     gopt = torch.optim.Adam(gparams, lr=a.goal_lr, eps=1e-6)
     if "goal_opt" in s0:
-        gopt.load_state_dict(s0["goal_opt"])
+        try:
+            gopt.load_state_dict(s0["goal_opt"])
+        except ValueError as e_:
+            jsonl(run / "learn.jsonl", {"fresh_goal_optimizer": repr(e_)})
     gacc, gcnt, gupdates = collections.Counter(), 0, int(s0.get("goal_updates", 0))
 
     def goal_step(live):
         nonlocal gcnt, gupdates
-        gb = goal_pairs(live, rng, a.goal_bs, theta)
+        gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
         if gb is None:
             return False
         gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
         with torch.autocast("cuda", torch.bfloat16):
             loss, st = goal_loss(net, gb, a.goal_beta)
-        gw = goal_windows(live, rng, a.goal_rl, a.goal_T) if a.goal_rl else None
+        gw = goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag) if a.goal_rl else None
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
@@ -681,7 +686,7 @@ def learn(a):
                    "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "vault": len(vault.lives),
                    "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} | {k: round(v / max(gcnt, 1), 5) for k, v in gacc.items()}
             if a.goal_bs and live:
-                gb = goal_pairs(live, rng, a.goal_bs, theta)
+                gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
                 if gb is not None:
                     with torch.autocast("cuda", torch.bfloat16):
                         row["goal_check"] = {k: round(v, 4) for k, v in goal_gain(net, {k: torch.as_tensor(v).to(dev) for k, v in gb.items()}).items()}

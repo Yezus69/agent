@@ -537,7 +537,9 @@ class Tape:
             self.gr[t % self.c, i] += v
 
     def assign(self, gid, tokens):
-        self.gtok[gid % NG], self.gid[gid % NG] = tokens, gid
+        self.gid[gid % NG] = -1
+        self.gtok[gid % NG] = tokens
+        self.gid[gid % NG] = gid
 
     def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None):
         k = t % self.c
@@ -750,14 +752,14 @@ def goal_gain(net, bt):
     return out
 
 
-def goal_pairs(tapes, rng, B, theta, lag=8, far=0.25, H=8):
+def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
     keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "j", "w", "pads", "pm")
     out, tries = {k: [] for k in keys}, 0
     tapes = [tp for tp in tapes if tp.ct]
     while tapes and len(out["j"]) < B and tries < 30 * B:
         tries += 1
         tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 16, EFF + 1), tp.t - lag
+        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag
         if hi - lo < 64:
             continue
         b, t = int(rng.integers(tp.n)), int(rng.integers(lo, hi - 2))
@@ -765,58 +767,71 @@ def goal_pairs(tapes, rng, B, theta, lag=8, far=0.25, H=8):
         k = TB[-1] if cross else int(rng.integers(1, 31)) if rng.random() < 0.5 else int(np.exp(rng.uniform(np.log(30.0), np.log(float(TB[-1])))))
         rows = np.arange(t, min(t + k, hi - 1) + 1)
         rc = rows % tp.c
-        if not (tp.lit[rc[0], b] and tp.ok[rc[0], b]):
+        life = tp.lid[rc, b]
+        bad = (life != life[0]) | ~tp.lit[rc, b] | ~tp.ok[rc, b] | np.r_[False, tp.cut[rc[:-1], b]]
+        if bad[0]:
             continue
-        same = (tp.lid[rc, b] == tp.lid[rc[0], b]) & tp.lit[rc, b]
-        if not same.all():
-            rows = rows[:int(np.argmin(same))]
+        if bad.any():
+            rows = rows[:int(np.argmax(bad))]
         if len(rows) < 2:
             continue
-        vw = np.asarray(tp.vw[rows % tp.ct, b], np.float32)
+        vw = np.array(tp.vw[rows % tp.ct, b], np.float32)
         if cross:
             tq = tapes[int(rng.integers(len(tapes)))]
-            if tq.t - lag - max(tq.t - tq.ct + 16, 1) < 64:
+            if tq.t - lag - max(tq.t - tq.ct + 128, 1) < 64:
                 continue
-            b2, t2 = int(rng.integers(tq.n)), int(rng.integers(max(tq.t - tq.ct + 16, 1), tq.t - lag))
-            if not tq.lit[t2 % tq.c, b2]:
+            b2, t2 = int(rng.integers(tq.n)), int(rng.integers(max(tq.t - tq.ct + 128, 1), tq.t - lag))
+            if not tq.lit[t2 % tq.c, b2] or (tq is tp and b2 == b and tq.lid[t2 % tq.c, b2] == life[0]):
                 continue
-            gv, g = np.asarray(tq.vw[t2 % tq.ct, b2], np.float32), tq.tok[t2 % tq.ct, b2]
+            gv, g = np.array(tq.vw[t2 % tq.ct, b2], np.float32), np.array(tq.tok[t2 % tq.ct, b2])
+            if t2 <= tq.t - tq.ct:
+                continue
         else:
-            gv, g = vw[-1], tp.tok[rows[-1] % tp.ct, b]
+            gv, g = vw[-1], np.array(tp.tok[rows[-1] % tp.ct, b])
         j = first_hit(vw, gv, theta)
-        k0 = t % tp.c
-        prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H) % tp.c
-        pm = (np.arange(H) < j) & (tp.lid[nxt, b] == tp.lid[k0, b]) & tp.ok[nxt, b]
-        for key, v in (("x", tp.tok[t % tp.ct, b]), ("g", g), ("h", tp.h[k0, b]), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", tp.rs[k0, b]),
-                       ("pad", tp.pad[k0, b]), ("fresh", tp.fresh[k0, b]), ("j", 999 if j < 0 else j), ("w", 0.3 if j < 0 and cross else 1.0), ("pads", tp.pad[nxt, b]), ("pm", pm)):
-            out[key].append(np.asarray(v))
+        if j < 0 and len(rows) <= TB[-1]:
+            continue
+        k0, jj = t % tp.c, 999 if j < 0 else j
+        prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H)
+        pm = np.cumprod((np.arange(H) < min(jj, len(rows))) & (nxt <= rows[-1])).astype(bool)
+        item = (("x", np.array(tp.tok[t % tp.ct, b])), ("g", g), ("h", np.array(tp.h[k0, b])), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", np.array(tp.rs[k0, b])),
+                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("j", np.array(jj)), ("w", np.array(0.3 if j < 0 else 1.0)), ("pads", np.array(tp.pad[nxt % tp.c, b])), ("pm", pm))
+        if t - EFF <= tp.t - tp.ct:
+            continue
+        for key, v in item:
+            out[key].append(v)
     return {k: np.stack(v) for k, v in out.items()} if len(out["j"]) >= B // 2 else None
 
 
-def goal_windows(tapes, rng, B, T):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m")
+def goal_windows(tapes, rng, B, T, lag=400):
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut")
     out, tries = {k: [] for k in keys}, 0
     tapes = [tp for tp in tapes if tp.ct]
     while tapes and len(out["m"]) < B and tries < 8:
         tries += 1
         tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 16, EFF + 1), tp.t - 8 - T
+        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag - T
         if hi - lo < 64:
             continue
         bs, ts = rng.integers(tp.n, size=64 * B), rng.integers(lo, hi, size=64 * B)
         ga0 = tp.ga[ts % tp.c, bs]
         for i in np.flatnonzero(ga0 >= 0)[:B - len(out["m"])]:
             b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
+            g = np.array(tp.gtok[gid % NG])
             if int(tp.gid[gid % NG]) != gid:
                 continue
             rows = np.arange(t, t + T + 1)
             rc = rows % tp.c
-            m = np.cumprod((tp.ga[rc, b] == gid) & tp.ok[rc, b]).astype(bool)
+            cut = np.array(tp.cut[rc, b])
+            m = np.cumprod((tp.ga[rc, b] == gid) & tp.ok[rc, b] & ~np.r_[False, cut[:-1]]).astype(bool)
             allp = (tp.pad[np.arange(t - EFF, t + T + 1) % tp.c, b, 1:1 + NB] > 0).astype(np.float32)
             ef = np.stack([allp[q:q + EFF].reshape(-1) for q in range(T + 1)])
-            for key, v in (("x", tp.tok[rows % tp.ct, b]), ("g", tp.gtok[gid % NG]), ("h", tp.h[rc, b]), ("ef", ef), ("rs", tp.rs[rc, b]), ("pad", tp.pad[rc, b]), ("fresh", tp.fresh[rc, b]),
-                           ("mu", tp.mu[rc, b]), ("gr", tp.gr[rc, b]), ("m", m)):
-                out[key].append(np.asarray(v))
+            item = (("x", np.array(tp.tok[rows % tp.ct, b])), ("g", g), ("h", np.array(tp.h[rc, b])), ("ef", ef), ("rs", np.array(tp.rs[rc, b])), ("pad", np.array(tp.pad[rc, b])), ("fresh", np.array(tp.fresh[rc, b])),
+                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.array(tp.gr[rc, b])), ("m", m), ("cut", cut))
+            if t - EFF <= tp.t - tp.ct:
+                continue
+            for key, v in item:
+                out[key].append(v)
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
@@ -836,7 +851,7 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0)
     rho = (lp.detach() - logp_probs(bt["mu"][:, :T], a, sw)).clamp(max=20).exp()
     valid = bt["m"][:, :T].float()
     r = bt["gr"][:, :T].float() * valid
-    vs, adv = vtrace(v.detach(), r, gamma * bt["m"][:, 1:].float(), rho * valid, lam)
+    vs, adv = vtrace(v.detach(), r, gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float(), rho * valid, lam)
     n = valid.sum().clamp(min=1.0)
     l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
     l_pg = -(rho.clamp(max=1.0) * adv * lp * valid).sum() / n
