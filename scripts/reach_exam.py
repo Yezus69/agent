@@ -8,6 +8,7 @@ import numpy as np
 
 ARMS = ("a", "b", "off", "swap")
 POINTS = ("start", "middle", "final", "shuffled", "gain3", "gain8", "steer5", "steer15")
+FORK_SEPARATION = 300
 
 
 def trajectories(run, ticks, bodies):
@@ -50,7 +51,7 @@ def read(run, plain):
     level, pos, valid = trajectories(run, ticks, bodies)
     summary = {"run": str(run), "checkpoint": config["ckpt"], "gain": config.get("goal_gain", 1.0), "seed": config["seed"], "bodies": bodies,
                "ticks": ticks, "body_hours": ticks * bodies / 36000, "frame_to_pad_p95_ms": meta["frame_to_pad_ms"]["p95"]}
-    scores = {s: np.zeros((bodies, 2), np.int64) for s in ("past", "fork")}
+    scores = {s: np.zeros((bodies, 2), np.int64) for s in ("past", "fork", "separated")}
     course = (level == 9) & valid
     for_body = np.zeros(bodies, np.int64)
     for b in range(bodies):
@@ -59,6 +60,7 @@ def read(run, plain):
     if plain:
         summary["course_entries"] = int(for_body.sum())
     counts = {s: defaultdict(Counter) for s in scores}
+    reference_pairs = defaultdict(Counter)
     life_ends = defaultdict(list)
     lifelog = run / "lives.jsonl"
     if lifelog.exists():
@@ -81,7 +83,7 @@ def read(run, plain):
                 arm, why = e["arm"], e["why"]
                 source = e.get("source", "past")
                 donors = e["goal_bodies"] if source == "fork" else e.get("goal_bodies", [b, b])
-                if (plain or source not in scores or arm not in ARMS or why not in ("arrived", "timeout", "death", "dark", "life", "restart", "shutdown")
+                if (plain or source not in ("past", "fork") or arm not in ARMS or why not in ("arrived", "timeout", "death", "dark", "life", "restart", "shutdown")
                     or not 0 <= b < bodies or start < last[b] or start < 1 or len(goals) != 2 or len(donors) != 2
                     or not all(0 <= d < bodies for d in donors) or not all(0 <= g < start for g in goals)
                     or len(set(zip(donors, goals, strict=True))) != 2
@@ -105,18 +107,38 @@ def read(run, plain):
                 if assigned == "b":
                     a, other = other, a
                 signed = int(a) - int(other)
-                counts[source][arm].update(attempts=1, commanded=int(a), uncommanded=int(other), both=int(a and other),
-                                   neither=int(not a and not other), unreadable=int(not readable), interrupted=int(end < deadline),
-                                   signed=signed)
-                if arm in ("a", "b"):
-                    scores[source][b] += signed, 1
-    for source in sorted(sources or {"fork" if config.get("goal_exam") == 2 and not plain else "past"}):
+                groups = [source]
+                if source == "fork":
+                    refs = np.asarray(goals) - 1
+                    if not readable:
+                        distance_group = "unreadable"
+                    elif level[refs[0], donors[0]] != level[refs[1], donors[1]]:
+                        distance_group = "different_levels"
+                    elif np.linalg.norm(np.diff(pos[refs, donors].astype(np.float64), axis=0)) >= FORK_SEPARATION:
+                        distance_group = "separated"
+                        groups.append(distance_group)
+                    else:
+                        distance_group = "closer"
+                    reference_pairs[arm][distance_group] += 1
+                for group in groups:
+                    counts[group][arm].update(attempts=1, commanded=int(a), uncommanded=int(other), both=int(a and other),
+                                              neither=int(not a and not other), unreadable=int(not readable), interrupted=int(end < deadline), signed=signed)
+                    if arm in ("a", "b"):
+                        scores[group][b] += signed, 1
+    if not sources:
+        sources.add("fork" if config.get("goal_exam") == 2 and not plain else "past")
+    if "fork" in sources:
+        sources.add("separated")
+    for source in sorted(sources):
         body_scores = scores[source]
         arms = {k: dict(counts[source][k]) for k in ARMS if k in counts[source]}
         clusters = {(config["seed"] + (i << 16)) & 0xFFFFFFFF: s for i, s in enumerate(body_scores)}
-        if source == "fork":
+        if source in ("fork", "separated"):
             clusters = {(config["seed"], bodies): body_scores.sum(axis=0)}
-        yield source, summary | {"arms": arms}, body_scores, clusters
+        report = summary | {"arms": arms}
+        if source == "separated":
+            report["reference_pairs"] = dict(reference_pairs)
+        yield source, report, body_scores, clusters
 
 
 def compare(rows, fork=False, roles=("start", "final", "shuffled")):
@@ -182,12 +204,21 @@ def main():
                 group["course_entries_per_power_on"] = sum(r["course_entries"] for r in runs) / len(scores)
             else:
                 group.update(attempts=n, signed_rate=signed / n if n else None, seeds_without_commands=int((scores[:, 1] == 0).sum()))
+            if source == "separated":
+                for field in ("arms", "reference_pairs"):
+                    merged = defaultdict(Counter)
+                    for run in runs:
+                        for arm, counts in run[field].items():
+                            merged[arm].update(counts)
+                    group[field] = merged
             roles[role], by_role[role] = group, rows[key]
-        fork = source == "fork"
+        fork = source in ("fork", "separated")
         contrasts = {role: compare(by_role, fork, ("start", role)) for role in ("final", "gain3", "gain8", "steer5", "steer15") if role in by_role and "start" in by_role}
+        if source == "separated":
+            return {"minimum_same_level_distance": FORK_SEPARATION, "roles": roles, "descriptive_vs_start": contrasts}
         return {"roles": roles, "primary": compare(by_role, fork), "descriptive_vs_start": contrasts}
 
-    print(json.dumps(assemble("past") | {"fork": assemble("fork")}, indent=2, allow_nan=False))
+    print(json.dumps(assemble("past") | {"fork": assemble("fork") | {"separated_references": assemble("separated")}}, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
