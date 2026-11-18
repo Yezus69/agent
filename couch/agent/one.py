@@ -829,7 +829,41 @@ def goal_windows(tapes, rng, B, T, lag=400):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0):
+def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut")
+    out, tries = {k: [] for k in keys}, 0
+    tapes = [tp for tp in tapes if tp.ct]
+    w = gamma ** np.arange(hold)
+    while tapes and len(out["m"]) < B and tries < 8:
+        tries += 1
+        tp = tapes[int(rng.integers(len(tapes)))]
+        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag - hold * D
+        if hi - lo < 64:
+            continue
+        bs, ts = rng.integers(tp.n, size=256 * B), rng.integers(lo, hi, size=256 * B)
+        ga0 = tp.ga[ts % tp.c, bs]
+        for i in np.flatnonzero((ga0 >= 0) & tp.fresh[ts % tp.c, bs])[:B - len(out["m"])]:
+            b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
+            g = np.array(tp.gtok[gid % NG])
+            if int(tp.gid[gid % NG]) != gid:
+                continue
+            every = np.arange(t, t + hold * D + 1) % tp.c
+            on = np.cumprod((tp.ga[every, b] == gid) & tp.ok[every, b] & ~np.r_[False, tp.cut[every[:-1], b]]).astype(bool)
+            rows = t + hold * np.arange(D + 1)
+            rc = rows % tp.c
+            m = np.cumprod(on[::hold] & tp.fresh[rc, b]).astype(bool)
+            pay = (np.array(tp.gr[every[:-1], b]) * on[:-1]).reshape(D, hold) @ w
+            ef = np.stack([(tp.pad[np.arange(q - EFF, q) % tp.c, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1) for q in rows])
+            item = (("x", np.array(tp.tok[rows % tp.ct, b])), ("g", g), ("h", np.array(tp.h[rc, b])), ("ef", ef), ("rs", np.array(tp.rs[rc, b])), ("pad", np.array(tp.pad[rc, b])), ("fresh", m.copy()),
+                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.r_[pay, 0.0].astype(np.float32)), ("m", m), ("cut", np.zeros(D + 1, bool)))
+            if t - EFF <= tp.t - tp.ct:
+                continue
+            for key, v in item:
+                out[key].append(v)
+    return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
+
+
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0, pg_w=0.5):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
@@ -856,11 +890,11 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0,
     vs, adv = vtrace(v.detach(), r, disc, rho * valid, lam)
     n, nd = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0)
     l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
-    l_pg = -(rho.clamp(max=1.0) * adv * lp * draw).sum() / nd
-    l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
-    every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
     rms = (((adv ** 2) * draw).sum() / nd).sqrt()
     sd = torch.as_tensor(adv_sd, device=adv.device).clamp(min=1e-3) if adv_sd else rms.clamp(min=1e-3)
+    l_pg = -pg_w * (rho.clamp(max=1.0) * (adv / sd).clamp(-5.0, 5.0) * lp * draw).sum() / nd
+    l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
+    every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
     taken = every.gather(-1, a[..., :1].long()).squeeze(-1)
     l_h = (F.smooth_l1_loss(taken, adv / sd, reduction="none") * draw).sum() / nd + shrink * ((every ** 2).mean(-1) * valid).sum() / n
     with torch.no_grad():

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
                              mem_tick, Vault, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -576,11 +576,11 @@ def learn(a):
         gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
         with torch.autocast("cuda", torch.bfloat16):
             loss, st = goal_loss(net, gb, a.goal_beta)
-        gw = goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag) if a.goal_rl else None
+        gw = (goal_decisions(live, rng, a.goal_rl, a.goal_T, a.goal_hold, a.lag, a.goal_gamma) if a.goal_hold else goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag)) if a.goal_rl else None
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma ** max(a.goal_hold, 1), gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd)
             loss, st = loss + a.goal_rl_w * l2, st | st2
             gsd = st2["gr_adv"] if not gsd else 0.99 * gsd + 0.01 * st2["gr_adv"]
         if not torch.isfinite(loss):
