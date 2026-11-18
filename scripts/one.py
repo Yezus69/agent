@@ -234,6 +234,7 @@ def play(a):
     g_hit, g_don, g_gt, g_depth, chain = np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64), {}
     g_hold, on, g_best, g_first = np.zeros(n, np.int64), np.zeros(0, np.int64), np.zeros(n), np.zeros(n)
     ring_new, recent, cols = np.zeros((RL, n), bool), torch.arange(min(300, RL), device=dev), torch.arange(n, device=dev)
+    ring_deep, deep = torch.zeros(RL, n, device=dev), np.zeros(n, np.float32)
     g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
     g_info, g_seq = [None] * n, 0
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
@@ -342,6 +343,13 @@ def play(a):
                             match.view(n, RL, n)[cols[:, None], ((t - recent) % RL)[None, :], cols[:, None]] = -1.0
                             ring_new[k] = stored & ((match >= a.goal_place).sum(-1).cpu().numpy() < a.goal_new)
                             acc["g_new"] += int(ring_new[k].sum())
+                            known = torch.where(match >= a.goal_place, ring_deep.view(-1)[None], torch.full_like(match, 1e9)).min(-1).values.cpu().numpy()
+                            walked = np.where(stored & (ring_lid[(t - 1) % RL] == lid), deep + 1.0, 1e9)
+                            deep = np.where(np.asarray(first, bool), 0.0, np.where(np.minimum(known + 1.0, walked) < 1e8, np.minimum(known + 1.0, walked), 0.0)).astype(np.float32)
+                            ring_deep[k] = torch.as_tensor(np.where(stored, deep, 1e9), device=dev)
+                            acc["g_deep"] += float(deep[stored].sum())
+                            acc["g_deep_n"] += int(stored.sum())
+                            acc["g_deepest"] = max(acc["g_deepest"], float(deep[stored].max()) if stored.any() else 0.0)
 
                     def carrot(i, j, s_):
                         span = np.arange(s_ + fw_lo, min(s_ + fw_hi, t - 1) + 1)
@@ -360,7 +368,15 @@ def play(a):
                             if fw < fw_lo or (j == i and ring_lid[ks, j] == lid[i]) or (ring_lid[np.arange(s_, s_ + fw + 1) % RL, j] != ring_lid[ks, j]).any() or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
                                 continue
                             on_ = np.arange(s_ + 1, min(s_ + a.goal_far, t)) % RL
-                            found.append((bool((ring_new[on_, j] & (ring_lid[on_, j] == ring_lid[ks, j])).any()), s_ + fw, j, kg))
+                            if a.goal_deep:
+                                later = ring_deep[torch.as_tensor(on_[ring_lid[on_, j] == ring_lid[ks, j]], device=dev), j]
+                                found.append((float(later[later < 1e8].max()) - float(deep[i]) if bool((later < 1e8).any()) else -1e9, s_ + fw, j, kg))
+                            else:
+                                found.append((bool((ring_new[on_, j] & (ring_lid[on_, j] == ring_lid[ks, j])).any()), s_ + fw, j, kg))
+                        if a.goal_deep and found and not a.goal_exam and rng.random() < a.goal_lead:
+                            acc["g_lead"] += 1
+                            found = [max(found, key=lambda f: f[0])] + found
+                            return [f[1:] for f in found]
                         lead = [f for f in found if f[0]]
                         if proposer is not None and found and not a.goal_exam and rng.random() < a.goal_lead:
                             best = proposer.choose(t, vw[i], [Continuation.from_ring(t, f[2], f[1], ring_tok, ring_vw, ring_lid, ring_new) for f in found])
@@ -785,6 +801,7 @@ def args(argv=None):
     g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
     g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
     g.add_argument("--goal-hold", type=int, default=0, help="a commanded body draws a pad every this many ticks and holds it between (0: the policy's own switch)")
+    g.add_argument("--goal-deep", type=int, default=0, help="1: every stored frame carries how many ticks of travel it lies from power-on by the shortest stored way, and the stored life that goes deepest is preferred")
     g.add_argument("--goal-carrot", type=int, default=0, help="1: the goal on a stored life is its nearest view ahead (within --goal-ahead) that does not yet look like the body's own")
     g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
