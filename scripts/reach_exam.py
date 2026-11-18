@@ -7,7 +7,7 @@ import numpy as np
 
 
 ARMS = ("a", "b", "off", "swap")
-POINTS = ("start", "middle", "final", "shuffled")
+POINTS = ("start", "middle", "final", "shuffled", "gain3", "gain8")
 
 
 def trajectories(run, ticks, bodies):
@@ -48,7 +48,7 @@ def read(run, plain):
         raise ValueError(f"{run}: expected frozen real-time play without a learner")
     bodies, ticks = config["envs"], meta["ticks"]
     level, pos, valid = trajectories(run, ticks, bodies)
-    summary = {"run": str(run), "checkpoint": config["ckpt"], "seed": config["seed"], "bodies": bodies,
+    summary = {"run": str(run), "checkpoint": config["ckpt"], "gain": config.get("goal_gain", 1.0), "seed": config["seed"], "bodies": bodies,
                "ticks": ticks, "body_hours": ticks * bodies / 36000, "frame_to_pad_p95_ms": meta["frame_to_pad_ms"]["p95"]}
     scores = {s: np.zeros((bodies, 2), np.int64) for s in ("past", "fork")}
     course = (level == 9) & valid
@@ -98,6 +98,8 @@ def read(run, plain):
                 assigned = e.get("assigned", arm)
                 if assigned not in ("a", "b") or (arm in ("a", "b") and arm != assigned):
                     raise ValueError(f"{run}: missing or inconsistent intended goal in {e}")
+                if why == "shutdown":
+                    end = min(end, meta.get("last_goal_observation", ticks - 1))
                 observed_end = end - (why in ("dark", "death", "life", "restart"))
                 a, other, readable = arrivals(level, pos, valid, b, donors, goals, start, observed_end)
                 if assigned == "b":
@@ -117,10 +119,9 @@ def read(run, plain):
         yield source, summary | {"arms": arms}, body_scores, clusters
 
 
-def compare(rows, fork=False):
-    roles = ("start", "final", "shuffled")
+def compare(rows, fork=False, roles=("start", "final", "shuffled")):
     if any(r not in rows for r in roles):
-        return {"pass": None, "reason": "missing start, final or shuffled arm"}
+        return {"pass": None, "reason": "missing checkpoints: " + ", ".join(r for r in roles if r not in rows)}
     keys = sorted(rows["start"])
     if len(keys) < 2 or any(set(rows[r]) != set(keys) for r in roles[1:]):
         return {"pass": None, "reason": "need at least two matched actor fleets" if fork else "need matched power-on seed clusters"}
@@ -138,16 +139,20 @@ def compare(rows, fork=False):
     if not np.isfinite(samples).all() or not np.isfinite(means).all():
         return {"pass": None, "reason": "an arm has insufficient assigned attempts across seed clusters"}
     comparisons = {}
-    for i in (0, 2):
-        comparisons[f"final_minus_{roles[i]}"] = {"rate": float(means[1] - means[i]),
+    for i, role in enumerate(roles):
+        if i == 1:
+            continue
+        comparisons[f"{roles[1]}_minus_{role}"] = {"rate": float(means[1] - means[i]),
             "ci95": np.quantile(samples[1] - samples[i], [.025, .975]).tolist()}
-    return {"pass": bool(means[1] > 0 and all(v["ci95"][0] > 0 for v in comparisons.values())),
-            ("matched_fleets" if fork else "matched_power_ons"): len(keys), **comparisons}
+    result = {("matched_fleets" if fork else "matched_power_ons"): len(keys), **comparisons}
+    if roles == ("start", "final", "shuffled"):
+        result["pass"] = bool(means[1] > 0 and all(v["ci95"][0] > 0 for v in comparisons.values()))
+    return result
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("runs", nargs="+", metavar="role=actor_directory", help="start, middle, final, shuffled or plain-ROLE; repeat for additional workers")
+    ap.add_argument("runs", nargs="+", metavar="role=actor_directory", help="start, middle, final, shuffled, gain3, gain8 or plain-ROLE; repeat for additional workers")
     args = ap.parse_args()
     all_runs, rows = defaultdict(list), defaultdict(dict)
     for item in args.runs:
@@ -155,6 +160,8 @@ def main():
         if not sep or role.removeprefix("plain-") not in POINTS:
             ap.error(f"unknown role or missing directory: {item}")
         for source, report, body_scores, clusters in read(Path(path), role.startswith("plain-")):
+            if role in ("gain3", "gain8") and report["gain"] != int(role[4:]):
+                ap.error(f"{role} has gain {report['gain']} at {path}")
             key = (source, role)
             if rows[key].keys() & clusters.keys():
                 ap.error(f"duplicate {source} seed clusters in {role} at {path}")
@@ -176,7 +183,9 @@ def main():
             else:
                 group.update(attempts=n, signed_rate=signed / n if n else None, seeds_without_commands=int((scores[:, 1] == 0).sum()))
             roles[role], by_role[role] = group, rows[key]
-        return {"roles": roles, "primary": compare(by_role, fork=source == "fork")}
+        fork = source == "fork"
+        contrasts = {role: compare(by_role, fork, ("start", role)) for role in ("final", "gain3", "gain8") if role in by_role and "start" in by_role}
+        return {"roles": roles, "primary": compare(by_role, fork), "descriptive_vs_start": contrasts}
 
     print(json.dumps(assemble("past") | {"fork": assemble("fork")}, indent=2, allow_nan=False))
 
