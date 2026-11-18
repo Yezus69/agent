@@ -3,9 +3,10 @@
 The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. No new star. On November 18 One was given three
 things and one of them survived its measurements: a memory of places that says how far from power-on a frame lies and is
 not fooled by the moat. The follower built the same afternoon (reach a remembered view, follow a stored life) steers a
-short fork and nothing more, and is set aside. Paying the plain learner for depth on that memory is the work in hand:
-pilot10 (pay 0.03 a hop, a control actor beside it) could not be read and was stopped at minute 32; pilot11 (pay 0.1 a hop
-within a life, all 96 bodies) is running its first 50-minute segment. Everything is under `runs/lab/One-reach/20261118/` ([NOTE.txt](../runs/lab/One-reach/20261118/NOTE.txt)
+short fork and nothing more, and is set aside. Paying the plain learner for depth on that memory was started twice and
+shows nothing: pilot10 (pay 0.03 a hop, a control actor beside it) could not be read and was stopped at minute 32; pilot11
+(pay 0.1 a hop within a life, all 96 bodies) was stopped at minute 6 on the owner's order at 17:44, when my odds for all 120
+stars stood under 2 percent, unchanged by the day. Nothing is running. Whether depth pay makes a body get further is untested. Everything is under `runs/lab/One-reach/20261118/` ([NOTE.txt](../runs/lab/One-reach/20261118/NOTE.txt)
 is the run log, `solid/RULE.txt` the log of the offline reads); results R714-R722 in the ledger. Built with Astra
 (GPT-6.2 Astra through the Codex CLI), which wrote the exam, the physical readers and the audits that ended the follower
 and the first depth signal.
