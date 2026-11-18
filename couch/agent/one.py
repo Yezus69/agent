@@ -711,7 +711,7 @@ def chunk_logp(logits, bt):
     return (pad_logp(p[:, None].expand(-1, H, -1), b[:, None].expand(-1, H, -1), bt["pads"]) * m).sum(1) / m.sum(1).clamp(min=1.0)
 
 
-def goal_loss(net, bt, beta=1.0):
+def goal_loss(net, bt, beta=1.0, shrink=0.2):
     z = net.goal.encode(bt["x"], bt["g"], bt["h"])
     tl, res = net.goal.time(z), net.goal.pad(z)
     with torch.no_grad():
@@ -735,8 +735,9 @@ def goal_loss(net, bt, beta=1.0):
         wh = (cnt.max(-1).values / tot.clamp(min=1.0)) * w * ((tot >= 2) & (bt["j"] != 0)).float()
         with torch.no_grad():
             sooner = (tl.float().softmax(-1) * torch.arange(NT, device=y.device)).sum(-1) - y.float()
-        hl = net.goal.held(z).float()[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
-        l_h = (F.smooth_l1_loss(hl, sooner, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6)
+        every = net.goal.held(z).float()
+        hl = every[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
+        l_h = (F.smooth_l1_loss(hl, sooner, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6) + shrink * (every ** 2).mean()
         with torch.no_grad():
             sp = net.goal.steer(z, base)
             fit = 1.0 - (((hl - sooner) ** 2) * wh).sum() / ((sooner ** 2) * wh).sum().clamp(min=1e-6)

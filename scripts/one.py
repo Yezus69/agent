@@ -333,7 +333,7 @@ def play(a):
                         match = (vw.half() @ ring_vw.view(RL * n, -1).T).float().masked_fill(~ring_ok.view(-1), -1.0)
                         if not a.goal_exam:
                             match.view(n, RL, n)[cols[:, None], ((t - recent) % RL)[None, :], cols[:, None]] = -1.0
-                            ring_new[k] = stored & ((match >= theta).sum(-1).cpu().numpy() < a.goal_new)
+                            ring_new[k] = stored & ((match >= a.goal_place).sum(-1).cpu().numpy() < a.goal_new)
                             acc["g_new"] += int(ring_new[k].sum())
 
                     def ahead(i, hits):
@@ -389,7 +389,7 @@ def play(a):
                         if g_on[i]:
                             continue
                         if match is not None:
-                            for g_t, j, kg in ahead(i, torch.nonzero(match[i] >= theta).flatten()):
+                            for g_t, j, kg in ahead(i, torch.nonzero(match[i] >= (a.goal_match or theta)).flatten()):
                                 if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < theta - 0.1):
                                     picks.append((g_t, j, kg))
                                 if len(picks) == (2 if a.goal_exam == 2 else 1):
@@ -557,7 +557,7 @@ def learn(a):
             return False
         gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = goal_loss(net, gb, a.goal_beta)
+            loss, st = goal_loss(net, gb, a.goal_beta, a.goal_shrink)
         gw = goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag) if a.goal_rl else None
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
@@ -750,6 +750,8 @@ def args(argv=None):
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
     g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
     g.add_argument("--goal-far", type=int, default=600, help="how many ticks ahead on a stored life a new place is looked for")
+    g.add_argument("--goal-match", type=float, default=0.0, help="view cosine at which a stored frame counts as a matching start (0: the arrival threshold)")
+    g.add_argument("--goal-place", type=float, default=0.75, help="view cosine at which two frames count as the same place when new places are counted")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)
     g.add_argument("--bs", type=int, default=96)
@@ -771,6 +773,7 @@ def args(argv=None):
     g.add_argument("--goal-lr", type=float, default=3e-4)
     g.add_argument("--goal-bs", type=int, default=0, help="hindsight pairs per goal update (0: the goal module does not learn)")
     g.add_argument("--goal-beta", type=float, default=1.0)
+    g.add_argument("--goal-shrink", type=float, default=0.2, help="pull of every stick's advantage toward zero, so sticks that were not tried do not steer")
     g.add_argument("--goal-rl", type=int, default=32, help="windows of assigned-goal attempts per goal update (0: none)")
     g.add_argument("--goal-rl-w", type=float, default=1.0)
     g.add_argument("--goal-T", type=int, default=24)
