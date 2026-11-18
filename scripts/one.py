@@ -34,7 +34,7 @@ def pads(act, n):
 
 
 def recipe(a):
-    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap}
+    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap, "deep": a.deep_pay}
 
 
 class Senses:
@@ -240,6 +240,12 @@ def play(a):
     ring_pad, g_did = torch.zeros(RL, n, 1 + NB, dtype=torch.long, device=dev), np.full((n, 1 + NB), 255, np.uint8)
     g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
     g_info, g_seq = [None] * n, 0
+    atlas = None
+    if a.atlas:
+        from couch.agent.atlas import Atlas
+        atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap, area=a.goal_area)
+    at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
+    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
@@ -317,7 +323,26 @@ def play(a):
                 res = None
                 g_did[:] = 255
                 solid = np.zeros(n, bool)
-                vw = view(tok) if a.goal_p > 0 or a.tok_cap else None
+                vw = view(tok) if a.goal_p > 0 or a.tok_cap or atlas is not None else None
+                if atlas is not None:
+                    born = np.asarray(first, bool) | (t == 0)
+                    at_ds[born], at_ok[born], at_best[born] = 0.0, True, np.nan
+                    died = (lid != at_lid) & ~born & (at_lid >= 0)
+                    at_ok[died] = False
+                    seen_now = lit & ~born
+                    d_now = atlas.step(vw.float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, seen_now & (~at_was | died), at_ds, at_ok, at_firm)
+                    has = np.isfinite(d_now)
+                    won = np.where(has & np.isfinite(at_best), np.maximum(d_now - at_best, 0.0), 0.0)
+                    at_best = np.where(has, np.fmax(at_best, d_now), at_best)
+                    at_was, at_lid, at_deep = seen_now | born, lid.copy(), np.where(has, d_now, -1.0).astype(np.float32)
+                    acc["at_depth"] += float(d_now[has].sum())
+                    acc["at_n"] += int(has.sum())
+                    acc["at_lit"] += int(seen_now.sum())
+                    acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
+                    acc["at_views"], acc["at_refused"] = atlas.n, atlas.full
+                    if a.deep_pay:
+                        for i in np.flatnonzero(won > 0):
+                            pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
                 if a.goal_p > 0:
                     near = (vw * g_vw).sum(-1).float().cpu().numpy()
                     g_best = np.where(g_on & lit, np.maximum(g_best, near), g_best)
@@ -536,7 +561,7 @@ def play(a):
                           tok=tok.cpu().numpy() if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did)
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
-            telem.add(t, env.telem(), a.reach_pay * gain, np.where(solid, deep, -1.0))
+            telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else np.where(solid, deep, -1.0))
             prev_pad = applied
             if a.goal_p > 0:
                 ring_pad[t % RL] = torch.as_tensor(applied.astype(np.int64), device=dev)
@@ -565,7 +590,8 @@ def play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
-                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
+                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "deep_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
+                       "atlas": {k[3:]: round(acc[k], 1) for k in sorted(acc) if k.startswith("at_")},
                        "v": round(acc["v"] / max(acc["ticks"] / n, 1), 4), "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2),
                        "goals": {k[2:]: acc[k] for k in sorted(acc) if k.startswith("g_")}}
                 if a.rt and delays:
@@ -825,6 +851,9 @@ def args(argv=None):
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
+    ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the body's own record since power-on (needs --atlas 1)")
+    ap.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool and read every body's depth on it")
+    ap.add_argument("--atlas-cap", type=int, default=1 << 20, help="views the place memory holds")
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
     ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.85)")
     ap.add_argument("--goal-gain", type=float, default=1.0, help="how many times the goal's residual is added to the plain pad logits")
