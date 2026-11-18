@@ -423,10 +423,11 @@ def play(a):
             pa, sw = sample(lg, gen)
             fresh = sw.cpu().numpy()
             mu = probs(lg).cpu().numpy().astype(np.float16)
-            if a.goal_hold and len(on):
-                fresh[on] = g_hold[on] <= 0
-                g_hold[on] = np.where(fresh[on], a.goal_hold - 1, g_hold[on] - 1)
-                mu[on, NA] = fresh[on]
+            clock = np.flatnonzero(g_on) if a.goal_hold and a.goal_p > 0 else on[:0]
+            if len(clock):
+                fresh[clock] = g_hold[clock] <= 0
+                g_hold[clock] = np.where(fresh[clock], a.goal_hold - 1, g_hold[clock] - 1)
+                mu[clock, NA] = fresh[clock]
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
             if stuck.any():
                 env.restart(stuck)
@@ -553,10 +554,14 @@ def learn(a):
             gopt.load_state_dict(s0["goal_opt"])
         except ValueError as e_:
             jsonl(run / "learn.jsonl", {"fresh_goal_optimizer": repr(e_)})
-    gacc, gcnt, gupdates = collections.Counter(), 0, int(s0.get("goal_updates", 0))
+    gacc, gcnt, gupdates, gsd = collections.Counter(), 0, int(s0.get("goal_updates", 0)), 0.0
+    if a.goal_fresh_v:
+        with torch.no_grad():
+            for p_ in net.goal.value[-1].parameters():
+                p_.zero_()
 
     def goal_step(live):
-        nonlocal gcnt, gupdates
+        nonlocal gcnt, gupdates, gsd
         gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
         if gb is None:
             return False
@@ -567,8 +572,9 @@ def learn(a):
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd)
             loss, st = loss + a.goal_rl_w * l2, st | st2
+            gsd = st2["gr_adv"] if not gsd else 0.99 * gsd + 0.01 * st2["gr_adv"]
         if not torch.isfinite(loss):
             gopt.zero_grad(set_to_none=True)
             return False
@@ -786,6 +792,7 @@ def args(argv=None):
     g.add_argument("--goal-rl-w", type=float, default=1.0)
     g.add_argument("--goal-T", type=int, default=24)
     g.add_argument("--goal-gamma", type=float, default=0.98)
+    g.add_argument("--goal-fresh-v", type=int, default=0, help="1: the goal value head starts from zero (after a change of its readout or of the shaping)")
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     return ap.parse_args(argv)
 

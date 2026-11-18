@@ -807,9 +807,9 @@ def goal_windows(tapes, rng, B, T, lag=400):
         lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag - T
         if hi - lo < 64:
             continue
-        bs, ts = rng.integers(tp.n, size=64 * B), rng.integers(lo, hi, size=64 * B)
+        bs, ts = rng.integers(tp.n, size=256 * B), rng.integers(lo, hi, size=256 * B)
         ga0 = tp.ga[ts % tp.c, bs]
-        for i in np.flatnonzero(ga0 >= 0)[:B - len(out["m"])]:
+        for i in np.flatnonzero((ga0 >= 0) & tp.fresh[ts % tp.c, bs])[:B - len(out["m"])]:
             b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
             g = np.array(tp.gtok[gid % NG])
             if int(tp.gid[gid % NG]) != gid:
@@ -829,7 +829,7 @@ def goal_windows(tapes, rng, B, T, lag=400):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2, shape=0.0):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
@@ -859,11 +859,12 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0,
     l_pg = -(rho.clamp(max=1.0) * adv * lp * draw).sum() / nd
     l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
     every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
-    sd = (((adv ** 2) * draw).sum() / nd).sqrt().clamp(min=1e-3)
+    rms = (((adv ** 2) * draw).sum() / nd).sqrt()
+    sd = torch.as_tensor(adv_sd, device=adv.device).clamp(min=1e-3) if adv_sd else rms.clamp(min=1e-3)
     taken = every.gather(-1, a[..., :1].long()).squeeze(-1)
     l_h = (F.smooth_l1_loss(taken, adv / sd, reduction="none") * draw).sum() / nd + shrink * ((every ** 2).mean(-1) * valid).sum() / n
     with torch.no_grad():
         fit = 1.0 - (((taken - adv / sd) ** 2) * draw).sum() / (((adv / sd) ** 2) * draw).sum().clamp(min=1e-6)
     st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_draws": float(nd), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
-          "gr_rho": float((rho * draw).sum() / nd), "gr_adv": float(sd), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
+          "gr_rho": float((rho * draw).sum() / nd), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
     return l_v + l_pg + ent_w * l_ent + l_h, st
