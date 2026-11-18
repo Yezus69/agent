@@ -168,18 +168,27 @@ class Goal(nn.Module):
         self.time = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NT))
         self.pad = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NA + 1))
         self.value = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 1))
+        self.held = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, STICK * NT))
         for m in (self.pad[-1], self.value[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
-    def full(self, x, g, h):
+    def encode(self, x, g, h):
         B = x.shape[0]
         a = self.patch(tok(x).reshape(B, -1, K)) + self.pos + self.side[0]
         b = self.patch(tok(g).reshape(B, -1, K)) + self.pos + self.side[1]
         z = torch.cat([(self.cls + self.state(h.float()))[:, None], a, b], 1)
         for blk in self.blocks:
             z = blk(z, None)
-        z = self.norm(z[:, 0])
+        return self.norm(z[:, 0])
+
+    def steer(self, z, base):
+        q = self.held(z).float().view(-1, STICK, NT).softmax(-1)
+        speed = -(q * torch.log2(1.0 + torch.tensor(TB + (2 * TB[-1],), device=z.device, dtype=torch.float32))).sum(-1)
+        return speed - (base[..., :STICK].float().softmax(-1) * speed).sum(-1, keepdim=True)
+
+    def full(self, x, g, h):
+        z = self.encode(x, g, h)
         return self.time(z), self.pad(z), self.value(z).squeeze(-1)
 
     def forward(self, x, g, h):
@@ -697,7 +706,8 @@ def chunk_logp(logits, bt):
 
 
 def goal_loss(net, bt, beta=1.0):
-    tl, res = net.goal(bt["x"], bt["g"], bt["h"])
+    z = net.goal.encode(bt["x"], bt["g"], bt["h"])
+    tl, res = net.goal.time(z), net.goal.pad(z)
     with torch.no_grad():
         base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
     j = bt["j"].float()
@@ -712,7 +722,17 @@ def goal_loss(net, bt, beta=1.0):
     n = pos.float().sum().clamp(min=1.0)
     st = {"goal_time": float(l_t.detach()), "goal_pad": float(l_p.detach()), "goal_gain": float(((lp - lp0).detach() * pos).sum() / n), "goal_pos": float(pos.float().mean()),
           "goal_acc": float(((tl.argmax(-1) - y).abs() <= 1).float().mean()), "goal_res": float(res.detach().float().abs().mean())}
-    return l_t + l_p, st
+    l_h = z.sum() * 0.0
+    if "pads" in bt:
+        cnt = (F.one_hot(bt["pads"][..., 0].long(), STICK).float() * bt["pm"].float()[..., None]).sum(1)
+        tot = cnt.sum(-1)
+        wh = (cnt.max(-1).values / tot.clamp(min=1.0)) * w * ((tot >= 2) & (bt["j"] != 0)).float()
+        hl = net.goal.held(z).float().view(-1, STICK, NT)[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
+        l_h = (F.cross_entropy(hl, y, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6)
+        with torch.no_grad():
+            sp = net.goal.steer(z, base)
+            st |= {"held_ce": float(l_h.detach()), "held_spread": float(sp.std(-1).mean()), "held_top": float(sp.max(-1).values.mean())}
+    return l_t + l_p + l_h, st
 
 
 @torch.no_grad()
@@ -800,13 +820,16 @@ def goal_windows(tapes, rng, B, T):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
-    _, res, val = net.goal.full(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1))
+    z = net.goal.encode(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1))
+    res, val = net.goal.pad(z), net.goal.value(z).squeeze(-1)
     with torch.no_grad():
         base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
+        if steer:
+            base = base + steer * F.pad(net.goal.steer(z, base), (0, NB + 1))
     lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
     a, sw = bt["pad"][:, :T], bt["fresh"][:, :T]
     lp = logp(lg, a, sw)
