@@ -302,8 +302,8 @@ def reach_path(z, smooth=5):
 
 
 class Reach:
-    def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10, tau=0.0):
-        self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every, self.tau = n, smooth, cap, gap, rare, k, every, tau
+    def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10, tau=0.0, sub=0.0):
+        self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every, self.tau, self.sub = n, smooth, cap, gap, rare, k, every, tau, sub
         self.cells = [None] * n
         self.hist = [[] for _ in range(n)]
         self.zs = torch.zeros(n, smooth, ZD, device=dev)
@@ -321,10 +321,10 @@ class Reach:
     @torch.no_grad()
     def rarity(self, z):
         if self.na < 1000:
-            return torch.ones(len(z), device=z.device)
+            return torch.full((len(z),), 1.0 - self.sub, device=z.device)
         A = self.A[:self.na]
-        kth = torch.cat([torch.cdist(z[i:i + 1024], A).topk(self.k, largest=False).values[:, -1] for i in range(0, len(z), 1024)])
-        return (kth / self.med).clamp(1.0, 5.0)
+        kth = torch.cat([torch.cdist(z[i:i + 32], A).topk(self.k, largest=False).values[:, -1] for i in range(0, len(z), 32)])
+        return (kth / self.med).clamp(1.0, 5.0) - self.sub
 
     @torch.no_grad()
     def remember(self, z):
@@ -334,8 +334,8 @@ class Reach:
             self.na = min(self.na + 1, self.rare)
         self.calls += 1
         if self.na >= 1000 and self.calls % 200 == 1:
-            q = self.A[torch.randint(0, self.na, (1000,), device=z.device)]
-            self.med = float(torch.cdist(q, self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1].median())
+            q = self.A[torch.randint(0, self.na, (256,), device=z.device)]
+            self.med = float(torch.cat([torch.cdist(q[i:i + 32], self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1] for i in range(0, 256, 32)]).median())
 
     @torch.no_grad()
     def step(self, net, h, lit):

@@ -34,7 +34,7 @@ def pads(act, n):
 
 
 def recipe(a):
-    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "gap": a.reach_gap}
+    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap}
 
 
 class Senses:
@@ -208,7 +208,7 @@ def play(a):
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
-    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau)
+    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
     telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
     keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
     stars_life = np.zeros(n, bool)
@@ -564,6 +564,7 @@ def args(argv=None):
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
     g.add_argument("--reach-tau", type=float, default=0.0, help="pay a new place, one more than tau reach steps from every place of this life, instead of distance from the life's start")
+    g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
     g.add_argument("--reach-rare", type=int, default=0, help="size of the lifelong archive of reach states that scales pay by rarity (0: off)")
     g.add_argument("--keep-ticks", type=int, default=3000, help="frame tokens kept per body; a life that sets a reach record or takes a star is written to kept/")
     g = ap.add_argument_group("learner")
