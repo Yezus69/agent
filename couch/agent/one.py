@@ -829,7 +829,7 @@ def goal_windows(tapes, rng, B, T, lag=400):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2, shape=0.0):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
@@ -839,7 +839,7 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0,
         base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
         if steer:
             base = base + steer * F.pad(net.goal.steer(z, base), (0, NB + 1))
-    lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
+    lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], 2.0 * torch.tanh(val.float()).view(B, T1)
     a, valid = bt["pad"][:, :T], bt["m"][:, :T]
     draw = (bt["fresh"][:, :T] & valid).float()
     p, b, _ = policy(lg)
@@ -847,8 +847,13 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0,
     lmu = pad_logp(bt["mu"][:, :T, :STICK].float().clamp(min=1e-6), bt["mu"][:, :T, STICK:NA].float().clamp(1e-6, 1 - 1e-6), a)
     rho = torch.where(draw > 0, (lp.detach() - lmu).clamp(max=20).exp(), torch.ones_like(lp))
     valid = valid.float()
+    disc = gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float()
     r = bt["gr"][:, :T].float() * valid
-    vs, adv = vtrace(v.detach(), r, gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float(), rho * valid, lam)
+    if shape:
+        with torch.no_grad():
+            near = -(net.goal.time(z).float().softmax(-1) * torch.arange(NT, device=z.device)).sum(-1).view(B, T1) / (NT - 1)
+            r = r + shape * (disc * near[:, 1:] - near[:, :T]) * valid
+    vs, adv = vtrace(v.detach(), r, disc, rho * valid, lam)
     n, nd = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0)
     l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
     l_pg = -(rho.clamp(max=1.0) * adv * lp * draw).sum() / nd

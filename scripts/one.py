@@ -567,7 +567,7 @@ def learn(a):
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape)
             loss, st = loss + a.goal_rl_w * l2, st | st2
         if not torch.isfinite(loss):
             gopt.zero_grad(set_to_none=True)
@@ -780,6 +780,7 @@ def args(argv=None):
     g.add_argument("--goal-lr", type=float, default=3e-4)
     g.add_argument("--goal-bs", type=int, default=0, help="hindsight pairs per goal update (0: the goal module does not learn)")
     g.add_argument("--goal-beta", type=float, default=1.0)
+    g.add_argument("--goal-shape", type=float, default=0.0, help="weight of the drop in the time head's forecast as potential-based shaping of the arrival pay")
     g.add_argument("--goal-shrink", type=float, default=0.2, help="pull of every stick's advantage toward zero, so sticks that were not tried do not steer")
     g.add_argument("--goal-rl", type=int, default=32, help="windows of assigned-goal attempts per goal update (0: none)")
     g.add_argument("--goal-rl-w", type=float, default=1.0)
