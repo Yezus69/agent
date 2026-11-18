@@ -328,6 +328,8 @@ class Reach:
 
     @torch.no_grad()
     def remember(self, z):
+        if self.na:
+            z = z[torch.cat([torch.cdist(z[i:i + 32], self.A[:self.na]).min(-1).values for i in range(0, len(z), 32)]) > 0.05 * self.med]
         for v in z:
             slot = self.na if self.na < self.rare else int(np.random.randint(self.rare))
             self.A[slot] = v
@@ -335,7 +337,7 @@ class Reach:
         self.calls += 1
         if self.na >= 1000 and self.calls % 200 == 1:
             q = self.A[torch.randint(0, self.na, (256,), device=z.device)]
-            self.med = float(torch.cat([torch.cdist(q[i:i + 32], self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1] for i in range(0, 256, 32)]).median())
+            self.med = max(1e-3, float(torch.cat([torch.cdist(q[i:i + 32], self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1] for i in range(0, 256, 32)]).median()))
 
     @torch.no_grad()
     def step(self, net, h, lit):

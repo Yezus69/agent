@@ -102,3 +102,14 @@ def test_new_places_pay_once_and_not_on_the_way_back():
     gains = [float(rc.step(net, H[t:t + 1], np.ones(1, bool))[0]) for t in range(20)]
     back = [float(rc.step(net, H[t:t + 1], np.ones(1, bool))[0]) for t in range(19, -1, -1)]
     assert sum(gains) == 19 and sum(back) == 0
+
+
+def test_rarity_stays_finite_when_the_screen_freezes():
+    torch.manual_seed(0)
+    net = Net("S").eval()
+    rr = Reach(1, torch.device("cpu"), rare=5000, sub=1.0)
+    still = net.reach(torch.randn(1, net.d)).detach()
+    rr.remember(net.reach(torch.randn(1200, net.d)).detach())
+    for _ in range(300):
+        rr.remember(still.repeat(8, 1))
+    assert rr.med > 0 and torch.isfinite(rr.rarity(still)).all() and torch.isfinite(rr.rarity(net.reach(torch.randn(4, net.d)).detach())).all()
