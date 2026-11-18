@@ -34,7 +34,7 @@ def pads(act, n):
 
 
 def recipe(a):
-    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap, "deep": a.deep_pay}
+    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {})
 
 
 class Senses:
