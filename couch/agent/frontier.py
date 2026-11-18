@@ -27,14 +27,18 @@ class Frontier(nn.Module):
 
     @staticmethod
     def ring_eligible(ticks, bodies, stored_ticks, stored_bodies, stored):
-        age = ticks[:, None] - stored_ticks
-        return stored & (age > 0) & (age < 3000) & ((bodies[:, None] != stored_bodies) | (age >= 10))
+        stored = torch.as_tensor(stored, dtype=torch.bool)
+        ticks, bodies, stored_ticks, stored_bodies = (torch.as_tensor(x, device=stored.device)
+                                                      for x in (ticks, bodies, stored_ticks, stored_bodies))
+        age = ticks.reshape(-1, 1) - stored_ticks
+        return stored & (age > 0) & (age < 3000) & ((bodies.reshape(-1, 1) != stored_bodies) | (age >= 10))
 
     @torch.no_grad()
     def forward(self, current, memory, eligible, visible):
+        visible = torch.as_tensor(visible, dtype=torch.bool, device=current.device)
         if not len(memory):
-            return current.new_full((len(current),), float("inf")), visible.bool().clone()
+            return current.new_full((len(current),), float("inf")), visible.clone()
         with torch.autocast(device_type=current.device.type, enabled=False):
             distance = torch.cdist(current.float(), memory.float(), compute_mode="donot_use_mm_for_euclid_dist")
-        nearest = distance.masked_fill(~eligible, float("inf")).amin(-1)
+        nearest = distance.masked_fill(~torch.as_tensor(eligible, device=current.device, dtype=torch.bool), float("inf")).amin(-1)
         return nearest, visible & (nearest > self.radius)
