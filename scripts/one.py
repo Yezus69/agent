@@ -288,8 +288,10 @@ def play(a):
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
-                lg = net.act(h, ef).float()
-                v = net.critic(h, th)[1].float()
+                rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
+                rs = torch.as_tensor(rs_np, device=dev)
+                lg = net.act(h, ef, rs).float()
+                v = net.critic(h, th, rs)[1].float()
             if keep is not None:
                 keep.add(t, tok.cpu().numpy(), prev_pad, sc, first, lit)
             gain = reach.step(net, h, lit)
