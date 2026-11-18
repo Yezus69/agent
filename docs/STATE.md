@@ -1,9 +1,19 @@
 # One on SM64
 
 The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. On November 18 One was rebuilt around a learned
-exploration signal and everything the live path no longer reached was deleted (10,620 lines). No new star yet. Four learning
-runs (live1-live4) and their frozen exams are under `runs/lab/One-explore/20261118/`; every offline gate, with its rule
-written before scoring, is in [RULE.txt](../runs/lab/One-explore/20261118/RULE.txt).
+exploration signal and everything the live path no longer reached was deleted (10,620 lines). No new star. No run is active:
+live5 was stopped by the owner at 11:20. Every offline gate, with its rule written before scoring, is in
+[RULE.txt](../runs/lab/One-explore/20261118/RULE.txt); results are R709-R713 in the ledger.
+
+**Read first: the rewrite dropped g6's recurrent memory** (the old play loop added `mem_tick` output to the state before the
+policy). live1-live4 therefore learned from a crippled policy; their reward observations hold, their learning numbers do not.
+Restored in commit c3540220 and checked exact against the old code (`runs/lab/One-explore/20261118/mem_equiv.py`). Corrected
+frozen parent, lockstep, 48.4 body-hours (`exam3`): 309 barred-wall visits, 57 past (18.4 percent), 10 on to the slope,
+nearest 4,931 units from King Bob-omb, 6.2 course visits a body-hour. The memoryless parent passed 0 of 7.
+
+live5 (the only run on the corrected actor: new places, zero pay at typical places, gamma 0.999, learned switch; 30 minutes,
+checkpoint `live5/learn/net.pt`) drifted toward nearby rare corners of the castle grounds (share 24 -> 37 percent) and its
+wall time fell; it was never examined. Its tapes are still in `/dev/shm/one_live5`.
 
 ## Why the old learner stopped improving
 
@@ -40,8 +50,8 @@ see the life's reach state. Rewards: +0.1 a coin, +50 a star, -1 a death, -0.2 a
 
 ## Running One
 
-Current learning run (live4: new places, zero-floor rarity, gamma 0.999):
-[live4/launch.sh](../runs/lab/One-explore/20261118/live4/launch.sh). Frozen exams: `runs/lab/One-explore/20261118/exam.sh <out>
+Last learning run (live5, stopped):
+[live5/launch.sh](../runs/lab/One-explore/20261118/live5/launch.sh). Frozen exams: `runs/lab/One-explore/20261118/exam.sh <out>
 <minutes> <rt> <envs> <device> <gpus> name=ckpt ...`, then `scripts/summit.py <out>/<name>` (distinct course visits, the wall,
 the slope, distance to King Bob-omb). Exam rule: [EXAM_RULE.txt](../runs/lab/One-explore/20261118/EXAM_RULE.txt).
 
