@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, HEADS, NA, NB, NSC, STICK, Cache, Health, Pain, Reach, Tape, TwoHot, Vault, load_net, probs, publish, reach_loss, returns,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NSC, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, Vault, load_net, probs, publish, reach_loss, returns,
                              rl_loss, sample, sil_loss, step, tape_windows, trunk_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -86,17 +86,17 @@ class Scalars:
 
 
 class Telem:
-    COLS = ("level", "pos", "health", "action", "stars")
+    COLS = ("level", "pos", "health", "action", "stars", "reach")
 
     def __init__(self, run):
         self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
         self.dir.mkdir(parents=True, exist_ok=True)
 
-    def add(self, t, tel):
+    def add(self, t, tel, reach):
         if not self.rows:
             self.k0 = t
         self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16),
-                          tel["action"].astype(np.uint32), tel["stars"].astype(np.int16)))
+                          tel["action"].astype(np.uint32), tel["stars"].astype(np.int16), reach.astype(np.float16)))
         if len(self.rows) >= 600:
             self.flush()
 
@@ -104,6 +104,34 @@ class Telem:
         if self.rows:
             np.savez(self.dir / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(self.COLS)})
             self.rows = []
+
+
+class Keep:
+    def __init__(self, run, n, L):
+        self.dir, self.n, self.L = Path(run) / "kept", n, L
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.tok = np.zeros((L, n, *GRID, K), np.int8)
+        self.pad, self.sc = np.zeros((L, n, 1 + NB), np.uint8), np.zeros((L, n, NSC), np.float16)
+        self.first, self.lit, self.rew = np.zeros((L, n), bool), np.zeros((L, n), bool), np.zeros((L, n), np.float32)
+        self.t, self.record = 0, 0.0
+
+    def add(self, t, tok, pad, sc, first, lit):
+        k = t % self.L
+        self.tok[k], self.pad[k], self.sc[k], self.first[k], self.lit[k], self.rew[k] = tok, pad, sc, first, lit, 0.0
+        self.t = t + 1
+
+    def pay(self, row, i, v):
+        if self.t - self.L <= row < self.t:
+            self.rew[row % self.L, i] += v
+
+    def end(self, i, start, t, reach, star, life):
+        if not (star or reach > self.record) or t - start < 50:
+            return False
+        self.record = max(self.record, reach)
+        rows = np.arange(max(start, t - self.L, 0), t) % self.L
+        threading.Thread(target=np.savez, args=(self.dir / f"b{i}_l{life}_t{t}.npz",), kwargs=dict(tok=self.tok[rows, i], pad=self.pad[rows, i], sc=self.sc[rows, i],
+                         first=self.first[rows, i], lit=self.lit[rows, i], rew=self.rew[rows, i], start=start, end=t, reach=reach, star=star), daemon=True).start()
+        return True
 
 
 class Archive:
@@ -182,6 +210,8 @@ def play(a):
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
     pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev)
     telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
+    keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
+    stars_life = np.zeros(n, bool)
     cache = Cache(net, n, dev)
     lid, start = np.arange(n, dtype=np.int64) * 0, np.zeros(n, np.int64)
     paid, coins, best = np.zeros(n), np.zeros(n, np.int64), np.zeros(n)
@@ -197,11 +227,16 @@ def play(a):
         paid[i] += v
         if tape is not None:
             tape.pay(row, i, v)
+        if keep is not None:
+            keep.pay(row, i, v)
 
     def end(i, why):
         jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why, "paid": round(float(paid[i]), 4),
                                     "coins": int(coins[i]), "reach": round(float(reach.best[i]), 2)})
         best[i] = max(best[i], reach.best[i])
+        if keep is not None and keep.end(int(i), int(start[i]), t, float(reach.best[i]), bool(stars_life[i] or why == "star"), int(lid[i])):
+            jsonl(run / "events.jsonl", {"kind": "kept", "tick": int(t), "body": int(i), "life": int(lid[i]), "reach": round(float(reach.best[i]), 2), "why": why})
+        stars_life[i] = False
         lid[i] += 1
         start[i], paid[i], coins[i] = t, 0.0, 0
         reach.reset(i)
@@ -239,6 +274,7 @@ def play(a):
                     pay(tick, i, a.coin_pay * c, "coin_pay")
                 else:
                     acc["stars"] += 1
+                    stars_life[i] = True
                     pay(tick, i, a.star_pay, "star_pay")
                     jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                     if tape is not None:
@@ -254,6 +290,8 @@ def play(a):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
                 lg = net.act(h, ef).float()
                 v = net.critic(h, th)[1].float()
+            if keep is not None:
+                keep.add(t, tok.cpu().numpy(), prev_pad, sc, first, lit)
             gain = reach.step(net, h, lit)
             for i in np.flatnonzero(gain > 0):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
@@ -276,10 +314,10 @@ def play(a):
                 lat = env.latency_ms()
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
-                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received)
+                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np)
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
-            telem.add(t, env.telem())
+            telem.add(t, env.telem(), a.reach_pay * gain)
             prev_pad = applied
             acc["v"] += float(v.mean())
             acc["ticks"] += n
@@ -356,12 +394,17 @@ def learn(a):
     opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}], eps=1e-6)
     resumed = "learn_opt" in s0 and s0.get("recipe") == recipe(a)
     if resumed:
-        opt.load_state_dict(s0["learn_opt"])
-    elif a.fresh_v:
+        try:
+            opt.load_state_dict(s0["learn_opt"])
+        except ValueError as e_:
+            resumed = False
+            jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
+    if not resumed and a.fresh_v and "learn_opt" not in s0:
         with torch.no_grad():
             for p in net.v[-1].parameters():
                 p.zero_()
-    scale = float(s0.get("scale", 1.0)) if resumed else 1.0
+    scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
+    adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = EFF, a.T, a.bs
     vault = Vault(a.vault)
@@ -378,7 +421,7 @@ def learn(a):
         k = base + updates
         vf = run / f"vault_u{k}.pt"
         publish(vault.lives, vf)
-        publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "reach_lam": lam,
+        publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "recipe": recipe(a), "vault": str(vf)}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
     pub()
@@ -413,7 +456,7 @@ def learn(a):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
                             k = np.arange(lo, end_row + 1) % tp.c
-                            life = {key: np.asarray(getattr(tp, key)[k, b]).copy() for key in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok")}
+                            life = {key: np.asarray(getattr(tp, key)[k, b]).copy() for key in TAPE}
                             life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"])
                             peak = int(np.argmax(life["ret"]))
                             score = float(life["ret"][peak]) + (100.0 if (life["rew"] >= 0.5 * a.star_pay).any() else 0.0)
@@ -437,7 +480,10 @@ def learn(a):
             time.sleep(1.0)
             continue
         bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-        loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl)
+        loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0)
+        b_sd = st["adv_sd_batch"]
+        if b_sd > 0:
+            adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
         r_loss, viol, st_r = reach_loss(net, bt, lam)
         vb = vault.windows(rng, max(1, B // 4), T, P) if a.sil > 0 else None
         if vb is not None:
@@ -472,7 +518,7 @@ def learn(a):
             save()
             t_keep = now
         if now - t_log >= a.log_every:
-            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "scale": round(scale, 3), "lam": round(lam, 2),
+            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2),
                    "tapes": len(live), "vault": len(vault.lives), "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / cnt, 5) for k, v in acc.items()}
             jsonl(run / "learn.jsonl", row)
             print(json.dumps(row), flush=True)
@@ -513,6 +559,7 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=16384)
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
+    g.add_argument("--keep-ticks", type=int, default=3000, help="frame tokens kept per body; a life that sets a reach record or takes a star is written to kept/")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)
     g.add_argument("--bs", type=int, default=96)

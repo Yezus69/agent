@@ -17,7 +17,8 @@ ZD = 64
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.")
-HEADS = ("pi.", "eff.", "fast_", "v.", "reach.")
+HEADS = ("pi.", "eff.", "fast_", "v.", "reach.", "rs_")
+NRS = 3
 
 
 def tok(x):
@@ -149,7 +150,8 @@ class Net(nn.Module):
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 2 * BINS))
         self.reach = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, ZD))
-        for m in (self.eff, self.v[-1]):
+        self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
+        for m in (self.eff, self.v[-1], self.rs_pi, self.rs_v):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -171,13 +173,22 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def act(self, h, e):
+    def act(self, h, e, rs=None):
         x = self.pi[0](h) + self.eff(e.to(h.dtype))
+        if rs is not None:
+            x = x + self.rs_pi(rs_feat(rs).to(x.dtype))
         return self.pi[2](self.pi[1](x)).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
 
-    def critic(self, h, th):
+    def critic(self, h, th, rs=None):
+        if rs is not None:
+            h = h + self.rs_v(rs_feat(rs).to(h.dtype))
         lg = self.v(h).view(*h.shape[:-1], 2, BINS)
         return lg, th.mean(lg).mean(-1)
+
+
+def rs_feat(rs):
+    rs = rs.float()
+    return torch.stack([torch.log1p(rs[..., 0]), torch.log1p(rs[..., 1]), torch.log1p((rs[..., 1] - rs[..., 0]).clamp(min=0))], -1)
 
 
 def trunk_hash(net):
@@ -284,9 +295,10 @@ class Reach:
         self.z0 = torch.zeros(n, ZD, device=dev)
         self.cnt = np.zeros(n, np.int64)
         self.best = np.zeros(n, np.float32)
+        self.d = np.zeros(n, np.float32)
 
     def reset(self, i):
-        self.hist[i], self.cnt[i], self.best[i] = [], 0, 0.0
+        self.hist[i], self.cnt[i], self.best[i], self.d[i] = [], 0, 0.0, 0.0
 
     @torch.no_grad()
     def step(self, net, h, lit):
@@ -304,6 +316,7 @@ class Reach:
         self.z0[idx[start]] = zb[start]
         d = (zb - self.z0[idx]).norm(dim=-1).cpu().numpy()
         gain[on] = np.maximum(d - self.best[on], 0.0)
+        self.d[on] = d
         self.best[on] = np.maximum(self.best[on], d)
         for j, i in enumerate(on):
             if len(self.hist[i]) < self.cap:
@@ -316,7 +329,8 @@ class Reach:
             if not self.hist[i]:
                 continue
             z = net.reach(torch.stack(self.hist[i]).float()).float()
-            self.best[i] = float(reach_path(z, self.smooth).max())
+            path = reach_path(z, self.smooth)
+            self.best[i], self.d[i] = float(path.max()), float(path[-1])
             self.z0[i] = z[0]
             m = min(len(z), self.smooth)
             self.zs[i] = 0.0
@@ -325,7 +339,7 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "rs": ((2,), np.float16)}
 
 
 class Tape:
@@ -339,7 +353,11 @@ class Tape:
             self.n, self.d, self.c, self.meta = m["n"], m["d"], m["cap"], m.get("meta", {})
         for k, spec in TAPE.items():
             shape, dt = ((self.d,), np.float16) if spec is None else spec
-            setattr(self, k, np.lib.format.open_memmap(os.path.join(path, k + ".npy"), mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
+            f = os.path.join(path, k + ".npy")
+            if not create and not os.path.exists(f):
+                setattr(self, k, np.zeros((self.c, self.n) + shape, dt))
+                continue
+            setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1,) if create else None)
         if create:
             self.ok[:] = False
@@ -373,10 +391,10 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs):
         k = t % self.c
         self.ok[k] &= received
-        self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k] = h, pad, mu, fresh, lit, lid
+        self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
         self.head[0] = t + 1
 
 
@@ -448,17 +466,18 @@ def parts(net, th, bt, P, gamma):
     T = h.shape[1] - P - 1
     bits = (pad[..., 1:1 + NB] > 0).float()
     ef = bits.unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
-    lg = net.act(h[:, P:P + T], ef)
-    vlg, v = net.critic(h[:, P:], th)
+    rs = bt["rs"].float() if "rs" in bt else torch.zeros(*h.shape[:2], 2, device=h.device)
+    lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
+    vlg, v = net.critic(h[:, P:], th, rs[:, P:])
     a = pad[:, P:P + T]
     lid, cut = bt["lid"], bt["cut"]
     same = lid[:, P + 1:P + T + 1] == lid[:, P:P + T]
-    return dict(ef=ef, lg=lg, vlg=vlg, v=v, a=a, lp=logp(lg, a), f=bt["fresh"][:, P:P + T] & bt["lit"][:, P:P + T],
+    return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, lp=logp(lg, a), f=bt["fresh"][:, P:P + T] & bt["lit"][:, P:P + T],
                 valid=bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 disc=gamma * (same & ~cut[:, P + 1:P + T + 1]).float())
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02):
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0):
     q = parts(net, th, bt, P, gamma)
     lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"])
     rho = torch.where(q["f"], (q["lp"].detach() - lmu).clamp(max=20).exp(), torch.ones_like(lmu))
@@ -466,10 +485,10 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
     l_v = ((th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)) * vm).sum() / nv
-    l_pg = -(rho.clamp(max=1.0) * (adv / scale) * q["lp"] * dm).sum() / nd
+    l_pg = -(rho.clamp(max=1.0) * (adv / adv_sd) * q["lp"] * dm).sum() / nd
     ent = entropy(q["lg"])
     with torch.no_grad():
-        p0 = probs(prior.act(bt["h"][:, P:P + q["lp"].shape[1]].float(), q["ef"]))
+        p0 = probs(prior.act(bt["h"][:, P:P + q["lp"].shape[1]].float(), q["ef"], q["rs"]))
     kl = kl_probs(p0, q["lg"])
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
@@ -477,7 +496,7 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
         ps, _ = policy(q["lg"])
         st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
               "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
-              "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(nd)}
+              "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(nd), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
     return loss, st, vs.detach(), q["valid"]
 
 
@@ -491,11 +510,21 @@ def sil_loss(net, th, bt, P, scale=1.0):
     return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
 
+def next_lit(lit, lid):
+    B, T = lit.shape
+    idx = torch.arange(T, device=lit.device).expand(B, T)
+    at = torch.flip(torch.cummin(torch.flip(torch.where(lit, idx, torch.full_like(idx, T)), [1]), 1).values, [1])
+    nxt = torch.cat([at[:, 1:], torch.full_like(at[:, :1], T)], 1)
+    ok = lit & (nxt < T)
+    nxt = nxt.clamp(max=T - 1)
+    return nxt, ok & (lid.gather(1, nxt) == lid)
+
+
 def reach_loss(net, bt, lam, D=1000.0, S=100.0, eps2=0.01):
-    h, lid, lit, cut = bt["h"].float(), bt["lid"], bt["lit"], bt["cut"]
+    h, lid, lit = bt["h"].float(), bt["lid"], bt["lit"]
     z = net.reach(h)
-    near = lit[:, 1:] & lit[:, :-1] & (lid[:, 1:] == lid[:, :-1]) & ~cut[:, :-1] & bt["ok"][:, :-1]
-    dt = (z[:, 1:] - z[:, :-1]).norm(dim=-1)[near]
+    nxt, near = next_lit(lit, lid)
+    dt = (z.gather(1, nxt[..., None].expand_as(z)) - z).norm(dim=-1)[near]
     viol = F.relu(dt - 1.0).pow(2).mean() if len(dt) else z.sum() * 0
     zf = z[lit]
     dr = (zf - zf[torch.randperm(len(zf), device=zf.device)]).norm(dim=-1)

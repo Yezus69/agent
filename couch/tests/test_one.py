@@ -22,11 +22,11 @@ def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
     for t in range(EFF + T + 1):
         tp.open(t)
         tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
-                np.zeros(n, np.int32), np.ones(n, bool))
+                np.zeros(n, np.int32), np.ones(n, bool), np.zeros((n, 2), np.float16))
     hit = EFF + 3
     tp.pay(hit, 0, 1.0)
     rows = np.arange(EFF + T + 1)
-    bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok")}
+    bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "rs")}
     q = parts(Net("S"), TwoHot(), bt, EFF, 0.99)
     assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1]
 
@@ -36,7 +36,7 @@ def test_end_cuts_the_death_row_and_drops_the_rest_of_that_life(tmp_path):
     for t in range(10):
         tp.open(t)
         tp.fill(t, np.zeros((1, 8), np.float16), np.zeros((1, 1 + NB), np.uint8), np.zeros((1, NA), np.float16), np.ones(1, bool), np.ones(1, bool),
-                np.full(1, 0 if t < 9 else 1, np.int32), np.ones(1, bool))
+                np.full(1, 0 if t < 9 else 1, np.int32), np.ones(1, bool), np.zeros((1, 2), np.float16))
     tp.end(4, 9, 0)
     assert np.asarray(tp.cut)[:, 0].nonzero()[0].tolist() == [4]
     assert np.asarray(tp.ok)[:10, 0].tolist() == [True] * 5 + [False] * 4 + [True]
@@ -55,3 +55,12 @@ def test_reach_pays_only_new_ground_and_refit_keeps_the_best():
     best = float(rc.best[0])
     rc.refit(net)
     assert abs(float(rc.best[0]) - best) < 1e-4
+
+
+def test_reach_pairs_skip_dark_frames_but_not_life_changes():
+    from couch.agent.one import next_lit
+    lit = torch.tensor([[1, 0, 0, 1, 1, 0, 1]], dtype=torch.bool)
+    lid = torch.tensor([[0, 0, 0, 0, 1, 1, 1]])
+    nxt, near = next_lit(lit, lid)
+    assert near[0].tolist() == [True, False, False, False, True, False, False]
+    assert nxt[0, 0] == 3 and nxt[0, 4] == 6

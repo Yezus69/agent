@@ -30,15 +30,17 @@ def visits(lv):
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
-def read(run, lo=0):
+def read(run, lo=0, hi=None):
     D = load(run)
-    if D is not None and lo > 0:
-        D = {k: v[lo:] for k, v in D.items()}
+    if D is not None and (lo > 0 or hi is not None):
+        D = {k: v[lo:hi] for k, v in D.items()}
+        D = D if len(D["level"]) else None
     if D is None:
         return {"run": str(run), "body_hours": 0.0}
     lv, pos, act, st = D["level"], D["pos"], D["action"].astype(np.int64), D["stars"].astype(np.int64)
     T, B = lv.shape
     tops, near, summit, held, grabs, stars, bob = [], [], 0, 0, 0, 0, 0
+    wall, past, slope = 0, 0, 0
     for b in range(B):
         for s, e in visits(lv[:, b]):
             if e - s < 20:
@@ -53,6 +55,15 @@ def read(run, lo=0):
             held += bool(hv.any())
             grabs += int((hv[1:] & ~hv[:-1]).sum())
             stars += int(np.clip(np.diff(st[s:e, b]), 0, None).sum())
+            X, Y, Z = p[:, 0], p[:, 1], p[:, 2]
+            up = (X > -2600) & (X < -300) & (Z > -6400) & (Z < -3200) & (Y > 900)
+            m = np.r_[False, (Y < 900) & (X > -3900) & (X < -600) & (Z < -2600), False].astype(np.int8)
+            for c0, c1 in zip(np.flatnonzero(np.diff(m) == 1), np.flatnonzero(np.diff(m) == -1)):
+                if c1 - c0 >= 10:
+                    wall += 1
+                    if Z[c0:c1].min() <= -3600:
+                        past += 1
+                        slope += bool(up[c0:].any())
     chomp = deaths = 0
     lp = Path(run) / "lives.jsonl"
     for L in (json.loads(x) for x in open(lp)) if lp.exists() else []:
@@ -67,7 +78,8 @@ def read(run, lo=0):
     tops, near, bh = np.array(tops), np.array(near), T * B / 36000.0
     out = {"run": str(run), "body_hours": round(bh, 2), "bob_share": round(bob / max(T * B, 1), 3), "bob_visits": len(tops),
            "top_median": round(float(np.median(tops)), 0) if len(tops) else None, "top_max": round(float(tops.max()), 0) if len(tops) else None,
-           "nearest_king": round(float(near.min()), 0) if len(near) else None, "summit_visits": summit, "visits_holding_king": held, "grabs": grabs, "stars_in_bob": stars, "bob_deaths": deaths, "chomp_death_share": round(chomp / max(deaths, 1), 3)}
+           "nearest_king": round(float(near.min()), 0) if len(near) else None, "summit_visits": summit, "visits_holding_king": held, "grabs": grabs, "stars_in_bob": stars, "bob_deaths": deaths, "chomp_death_share": round(chomp / max(deaths, 1), 3),
+           "wall_visits": wall, "past_wall": past, "past_share": round(past / max(wall, 1), 3), "slope_after_pass": slope, "bob_visits_per_bh": round(len(tops) / max(bh, 1e-9), 3)}
     out |= {f"above_{y}": int((tops > y).sum()) for y in BARS}
     out |= {f"near_{r_}": int((near < r_).sum()) for r_ in (6000, 5000, 4000, 3000)}
     out |= {f"near_{r_}_per_bh": round(float((near < r_).sum()) / max(bh, 1e-9), 3) for r_ in (6000, 5000)}
@@ -76,5 +88,18 @@ def read(run, lo=0):
 
 
 if __name__ == "__main__":
-    for r in sys.argv[1:]:
-        print(json.dumps(read(r)))
+    args = sys.argv[1:]
+    step = int(args.pop(args.index("--window") + 1)) if "--window" in args else 0
+    if step:
+        args.remove("--window")
+    for r in args:
+        if not step:
+            print(json.dumps(read(r)))
+            continue
+        lo = 0
+        while True:
+            out = read(r, lo, lo + step)
+            if out.get("body_hours", 0) == 0:
+                break
+            print(json.dumps({"from_tick": lo} | out))
+            lo += step
