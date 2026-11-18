@@ -168,11 +168,11 @@ class Goal(nn.Module):
         self.time = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NT))
         self.pad = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NA + 1))
         self.value = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 1))
-        self.held = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, STICK * NT))
+        self.held = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, STICK))
         self.shift = nn.Linear(3, width)
         ys, xs = torch.meshgrid(torch.linspace(-1, 1, GRID[0]), torch.linspace(-1, 1, GRID[1]), indexing="ij")
         self.register_buffer("where", torch.stack([xs, ys], -1).reshape(-1, 2), persistent=False)
-        for m in (self.pad[-1], self.value[-1], self.shift):
+        for m in (self.pad[-1], self.value[-1], self.held[-1], self.shift):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -188,9 +188,8 @@ class Goal(nn.Module):
         return self.norm(z[:, 0])
 
     def steer(self, z, base):
-        q = self.held(z).float().view(-1, STICK, NT).softmax(-1)
-        speed = -(q * torch.log2(1.0 + torch.tensor(TB + (2 * TB[-1],), device=z.device, dtype=torch.float32))).sum(-1)
-        return speed - (base[..., :STICK].float().softmax(-1) * speed).sum(-1, keepdim=True)
+        sooner = self.held(z).float()
+        return sooner - (base[..., :STICK].float().softmax(-1) * sooner).sum(-1, keepdim=True)
 
     def full(self, x, g, h):
         z = self.encode(x, g, h)
@@ -734,11 +733,14 @@ def goal_loss(net, bt, beta=1.0):
         cnt = (F.one_hot(bt["pads"][..., 0].long(), STICK).float() * bt["pm"].float()[..., None]).sum(1)
         tot = cnt.sum(-1)
         wh = (cnt.max(-1).values / tot.clamp(min=1.0)) * w * ((tot >= 2) & (bt["j"] != 0)).float()
-        hl = net.goal.held(z).float().view(-1, STICK, NT)[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
-        l_h = (F.cross_entropy(hl, y, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6)
+        with torch.no_grad():
+            sooner = (tl.float().softmax(-1) * torch.arange(NT, device=y.device)).sum(-1) - y.float()
+        hl = net.goal.held(z).float()[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
+        l_h = (F.smooth_l1_loss(hl, sooner, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6)
         with torch.no_grad():
             sp = net.goal.steer(z, base)
-            st |= {"held_ce": float(l_h.detach()), "held_spread": float(sp.std(-1).mean()), "held_top": float(sp.max(-1).values.mean())}
+            fit = 1.0 - (((hl - sooner) ** 2) * wh).sum() / ((sooner ** 2) * wh).sum().clamp(min=1e-6)
+            st |= {"held_loss": float(l_h.detach()), "held_fit": float(fit), "held_spread": float(sp.std(-1).mean()), "held_top": float(sp.max(-1).values.mean())}
     return l_t + l_p + l_h, st
 
 
