@@ -169,14 +169,19 @@ class Goal(nn.Module):
         self.pad = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NA + 1))
         self.value = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 1))
         self.held = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, STICK * NT))
-        for m in (self.pad[-1], self.value[-1]):
+        self.shift = nn.Linear(3, width)
+        ys, xs = torch.meshgrid(torch.linspace(-1, 1, GRID[0]), torch.linspace(-1, 1, GRID[1]), indexing="ij")
+        self.register_buffer("where", torch.stack([xs, ys], -1).reshape(-1, 2), persistent=False)
+        for m in (self.pad[-1], self.value[-1], self.shift):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
     def encode(self, x, g, h):
         B = x.shape[0]
-        a = self.patch(tok(x).reshape(B, -1, K)) + self.pos + self.side[0]
-        b = self.patch(tok(g).reshape(B, -1, K)) + self.pos + self.side[1]
+        ta, tb = tok(x).reshape(B, -1, K), tok(g).reshape(B, -1, K)
+        c = F.normalize(ta, dim=-1) @ F.normalize(tb, dim=-1).transpose(1, 2)
+        a = self.patch(ta) + self.pos + self.side[0] + self.shift(torch.cat([(c * 20.0).softmax(-1) @ self.where - self.where, c.max(-1, keepdim=True).values], -1))
+        b = self.patch(tb) + self.pos + self.side[1]
         z = torch.cat([(self.cls + self.state(h.float()))[:, None], a, b], 1)
         for blk in self.blocks:
             z = blk(z, None)
