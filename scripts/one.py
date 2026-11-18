@@ -331,7 +331,7 @@ def play(a):
                             s_ = t - ((t - ks) % RL)
                             fw = min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
                             kg = (s_ + fw) % RL
-                            if fw < fw_lo or (j == i and t - s_ < 150) or ring_lid[kg, j] != ring_lid[ks, j] or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
+                            if fw < fw_lo or (j == i and ring_lid[ks, j] == lid[i]) or (ring_lid[np.arange(s_, s_ + fw + 1) % RL, j] != ring_lid[ks, j]).any() or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
                                 continue
                             yield s_ + fw, j, kg
 
@@ -380,7 +380,7 @@ def play(a):
                     if len(on):
                         idx = torch.as_tensor(on, device=dev)
                         res = torch.zeros(n, NA + 1, device=dev)
-                        res[idx] = net.goal(tok[idx], g_tok[idx], h[idx])[1].float()
+                        res[idx] = a.goal_gain * net.goal(tok[idx], g_tok[idx], h[idx])[1].float()
                 lg = net.act(h, ef, rs, res).float()
                 v = net.critic(h, th, rs)[1].float()
             if keep is not None:
@@ -528,7 +528,7 @@ def learn(a):
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain)
             loss, st = loss + a.goal_rl_w * l2, st | st2
         if not torch.isfinite(loss):
             gopt.zero_grad(set_to_none=True)
@@ -679,7 +679,8 @@ def args(argv=None):
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
-    ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.94)")
+    ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.85)")
+    ap.add_argument("--goal-gain", type=float, default=1.0, help="how many times the goal's residual is added to the plain pad logits")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")

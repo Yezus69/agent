@@ -755,6 +755,8 @@ def goal_pairs(tapes, rng, B, theta, lag=8, far=0.25, H=8):
         vw = np.asarray(tp.vw[rows % tp.ct, b], np.float32)
         if cross:
             tq = tapes[int(rng.integers(len(tapes)))]
+            if tq.t - lag - max(tq.t - tq.ct + 16, 1) < 64:
+                continue
             b2, t2 = int(rng.integers(tq.n)), int(rng.integers(max(tq.t - tq.ct + 16, 1), tq.t - lag))
             if not tq.lit[t2 % tq.c, b2]:
                 continue
@@ -798,14 +800,14 @@ def goal_windows(tapes, rng, B, T):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
     _, res, val = net.goal.full(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1))
     with torch.no_grad():
         base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
-    lg, v = (base + res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
+    lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
     a, sw = bt["pad"][:, :T], bt["fresh"][:, :T]
     lp = logp(lg, a, sw)
     rho = (lp.detach() - logp_probs(bt["mu"][:, :T], a, sw)).clamp(max=20).exp()
