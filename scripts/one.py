@@ -232,7 +232,7 @@ def play(a):
     ring_lid, ring_ok = np.full((RL, n), -1, np.int64), torch.zeros(RL, n, dtype=torch.bool, device=dev)
     g_on, g_cmd, g_id, g_dead, g_lid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
     g_hit, g_don, g_gt, g_depth, chain = np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64), {}
-    g_hold, on = np.zeros(n, np.int64), np.zeros(0, np.int64)
+    g_hold, on, g_best, g_first = np.zeros(n, np.int64), np.zeros(0, np.int64), np.zeros(n), np.zeros(n)
     ring_new, recent, cols = np.zeros((RL, n), bool), torch.arange(min(300, RL), device=dev), torch.arange(n, device=dev)
     g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
     g_info, g_seq = [None] * n, 0
@@ -314,6 +314,7 @@ def play(a):
                 vw = view(tok) if a.goal_p > 0 or a.tok_cap else None
                 if a.goal_p > 0:
                     near = (vw * g_vw).sum(-1).float().cpu().numpy()
+                    g_best = np.where(g_on & lit, np.maximum(g_best, near), g_best)
                     for i in np.flatnonzero(g_on):
                         why = "restart" if first[i] else "death" if lid[i] != g_lid[i] else "dark" if not lit[i] else None
                         if why is None and near[i] >= theta and g_hit[i] < 0:
@@ -326,7 +327,8 @@ def play(a):
                             continue
                         acc["g_" + why] += 1
                         acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_{'hit' if g_hit[i] >= 0 else 'miss'}"] += 1
-                        jsonl(run / "events.jsonl", g_info[i] | {"end": int(t), "why": why, "hit": int(g_hit[i])})
+                        jsonl(run / "events.jsonl", g_info[i] | {"end": int(t), "why": why, "hit": int(g_hit[i]), "first": round(float(g_first[i]), 3), "best": round(float(g_best[i]), 3)})
+                        acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_gain"] += float(g_best[i] - g_first[i])
                         if why == "arrived" and g_cmd[i] and a.goal_chain and not a.goal_exam and g_info[i]["source"] != "past":
                             chain[int(i)] = (int(g_don[i]), int(g_gt[i]), int(g_depth[i]) + 1)
                         g_on[i], g_cmd[i], g_id[i] = False, False, -1
@@ -341,12 +343,19 @@ def play(a):
                             ring_new[k] = stored & ((match >= a.goal_place).sum(-1).cpu().numpy() < a.goal_new)
                             acc["g_new"] += int(ring_new[k].sum())
 
+                    def carrot(i, j, s_):
+                        span = np.arange(s_ + fw_lo, min(s_ + fw_hi, t - 1) + 1)
+                        if not len(span):
+                            return 0
+                        far = np.flatnonzero((ring_vw[torch.as_tensor(span % RL, device=dev), j].float() @ vw[i]).cpu().numpy() < theta - 0.1)
+                        return int(span[far[0]] - s_) if len(far) else 0
+
                     def ahead(i, hits):
                         found = []
                         for c in hits[torch.randperm(len(hits), device=dev, generator=gen2)[:16]].tolist():
                             ks, j = divmod(c, n)
                             s_ = t - ((t - ks) % RL)
-                            fw = min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
+                            fw = carrot(i, j, s_) if a.goal_carrot else min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
                             kg = (s_ + fw) % RL
                             if fw < fw_lo or (j == i and ring_lid[ks, j] == lid[i]) or (ring_lid[np.arange(s_, s_ + fw + 1) % RL, j] != ring_lid[ks, j]).any() or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
                                 continue
@@ -380,6 +389,7 @@ def play(a):
                         src = int(rng.choice(subs[pick])) if arm == "swap" else j
                         g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i], g_hold[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth, 0
                         g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
+                        g_first[i] = g_best[i] = float((vw[i] * g_vw[i]).sum())
                         g_info[i] = info | {"arm": arm}
                         if tape is not None and g_cmd[i]:
                             tape.assign(int(g_seq), g_tok[i].cpu().numpy())
@@ -388,7 +398,7 @@ def play(a):
 
                     for i, (j, g0, depth) in list(chain.items()):
                         del chain[i]
-                        g1 = min(g0 + int(rng.integers(fw_lo, fw_hi + 1)), t - 1)
+                        g1 = g0 + carrot(i, j, g0) if a.goal_carrot else min(g0 + int(rng.integers(fw_lo, fw_hi + 1)), t - 1)
                         if g_on[i] or not stored[i] or g1 - g0 < fw_lo or g0 <= t - RL or (ring_lid[np.arange(g0, g1 + 1) % RL, j] != ring_lid[g0 % RL, j]).any() or ring_lid[g0 % RL, j] < 0:
                             continue
                         if float((vw[i] * ring_vw[g1 % RL, j]).sum()) < theta - 0.1:
@@ -775,6 +785,7 @@ def args(argv=None):
     g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
     g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
     g.add_argument("--goal-hold", type=int, default=0, help="a commanded body draws a pad every this many ticks and holds it between (0: the policy's own switch)")
+    g.add_argument("--goal-carrot", type=int, default=0, help="1: the goal on a stored life is its nearest view ahead (within --goal-ahead) that does not yet look like the body's own")
     g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
     g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
