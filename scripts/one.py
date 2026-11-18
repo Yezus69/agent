@@ -334,6 +334,15 @@ def play(a):
                         acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_gain"] += float(g_best[i] - g_first[i])
                         if why == "arrived" and g_cmd[i] and a.goal_chain and not a.goal_exam and g_info[i]["source"] != "past":
                             chain[int(i)] = (int(g_don[i]), int(g_gt[i]), int(g_depth[i]) + 1)
+                        elif why == "timeout" and g_cmd[i] and a.goal_recover and not a.goal_exam and g_info[i]["source"] != "past":
+                            j = int(g_don[i])
+                            around = np.arange(max(g_gt[i] - a.goal_recover, t - RL + 1), min(g_gt[i] + a.goal_recover, t - 1))
+                            around = around[ring_lid[around % RL, j] == ring_lid[g_gt[i] % RL, j]]
+                            if len(around):
+                                cs = (ring_vw[torch.as_tensor(around % RL, device=dev), j].float() @ vw[i].float()).float()
+                                if float(cs.max()) >= a.goal_overlap:
+                                    chain[int(i)] = (j, int(around[int(cs.argmax())]), int(g_depth[i]) + 1)
+                                    acc["g_recover"] += 1
                         g_on[i], g_cmd[i], g_id[i] = False, False, -1
                     k = t % RL
                     stored = lit & ~np.asarray(first, bool)
@@ -825,6 +834,7 @@ def args(argv=None):
     g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
     g.add_argument("--goal-hold", type=int, default=0, help="a commanded body draws a pad every this many ticks and holds it between (0: the policy's own switch)")
     g.add_argument("--goal-deep", type=int, default=0, help="1: every stored frame carries how many ticks of travel it lies from power-on by the shortest stored way, and the stored life that goes deepest is preferred")
+    g.add_argument("--goal-recover", type=int, default=0, help="after a missed goal, look this many ticks either side of it on the same stored life for the frame most like the body's view and carry on from there (0: drop the life)")
     g.add_argument("--goal-donor", type=float, default=0.0, help="weight on the pad logits of the pad the stored life used at its frame most like the body's view")
     g.add_argument("--goal-overlap", type=float, default=0.55, help="with --goal-carrot, the goal is the furthest view ahead that is still at least this alike")
     g.add_argument("--goal-carrot", type=int, default=0, help="1: the goal on a stored life is its nearest view ahead (within --goal-ahead) that does not yet look like the body's own")
