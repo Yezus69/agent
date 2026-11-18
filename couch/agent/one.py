@@ -257,6 +257,26 @@ class Net(nn.Module):
         self.register_buffer("steer_grid_norm", torch.zeros(2, GRID_FLOW + GRID_APPEAR))
         self.register_buffer("steer_grid_read", torch.zeros(5, GRID_FLOW + GRID_APPEAR, 3))
         self.register_buffer("steer_grid_actions", torch.zeros(STICK, 3))
+        self.register_buffer("steer_task_read", torch.empty(0, d + 1))
+        self.register_buffer("steer_task_edges", torch.empty(0, 2, dtype=torch.long))
+        self.register_buffer("steer_task_stick", torch.empty(0, STICK, STICK))
+        self.register_buffer("steer_task_buttons", torch.empty(0, NB, 2, 2))
+
+    def set_transitions(self, read, edges, stick, buttons):
+        n = len(edges)
+        if (read.ndim != 2 or read.shape[1] != self.d + 1 or len(read) > NSAY + 1 or
+                edges.shape != (n, 2) or edges.dtype != torch.long or stick.shape != (n, STICK, STICK) or
+                buttons.shape != (n, NB, 2, 2) or (edges < 0).any() or (edges >= len(read) - 1).any() or
+                not all(t.isfinite().all() for t in (read, stick, buttons))):
+            raise ValueError("incompatible goal transition weights")
+        for suffix, value in zip(("read", "edges", "stick", "buttons"), (read, edges, stick, buttons)):
+            key = "steer_task_" + suffix
+            setattr(self, key, value.detach().to(getattr(self, key), copy=True))
+
+    def transition_policy(self, logits, h, previous, gid):
+        from couch.agent.goal_transition import apply
+        return apply(logits, h, previous, gid, self.steer_task_read, self.steer_task_edges,
+                     self.steer_task_stick, self.steer_task_buttons)
 
     def critic(self, h, best, th):
         lg = self.v(h + best.unsqueeze(-1).to(h.dtype) * self.best_w + self.best_b).view(*h.shape[:-1], 2, BINS)
@@ -316,6 +336,10 @@ class Net(nn.Module):
 
 
 def fit_state(net, sd):
+    tables = ("steer_task_read", "steer_task_edges", "steer_task_stick", "steer_task_buttons")
+    if any(k in sd for k in tables) and not all(k in sd for k in tables):
+        raise ValueError("incomplete goal transition weights")
+    net.set_transitions(*(sd[k] if k in sd else getattr(net, k)[:0] for k in tables))
     own = net.state_dict()
     sd = {k: v[:1] if k.startswith("out.") and k in own and v.shape[0] == 2 and own[k].shape[0] == 1 else v for k, v in sd.items()}
     keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}

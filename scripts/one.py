@@ -1614,7 +1614,7 @@ def rl_learn(a):
     publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)),
              "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", []),
              "rl_opt": opt.state_dict(), "rl_scale": scale,
-             **({"screen_fit": s0["screen_fit"]} if "screen_fit" in s0 else {})}, run / "net_rl.pt")
+             **{k: s0[k] for k in ("screen_fit", "token_goal") if k in s0}}, run / "net_rl.pt")
     torch.save(vault.lives, run / "vault.pt")
 
 
@@ -1896,6 +1896,7 @@ def play(a):
         gid = ids[np.arange(n) % len(ids)]
     torch.save({"words": net.words.cpu(), "goals": known}, run / "goals.pt")
     gid_t = torch.as_tensor(gid, device=dev)
+    use_transitions = bool(a.goal and len(net.steer_task_edges))
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 512, n)
     dump = Dump(run, a.dump) if a.dump else None
@@ -2437,12 +2438,19 @@ def play(a):
                 active = intent.sample(t, lives.lid, lit_now, sensitivity)
                 sides = torch.as_tensor(np.where(active, intent.draw, 0), device=dev)
                 lg[:, :STICK] += basis[:, 0] * torch.as_tensor(active, device=dev)[:, None] + effect * sides[:, None]
-            fresh = ~mode & (rng.random(n) >= a.stick)
+            planner, steer_lit = mode, lit_now
+            if use_transitions:
+                previous = env.executed_actions()[:, :1 + NB] if a.rt else prev_pad
+                with torch.no_grad():
+                    lg, recognized = net.transition_policy(lg, h, torch.as_tensor(previous, device=dev), gid_t)
+                recognized = recognized.cpu().numpy() & lit_now
+                planner, steer_lit = mode & ~recognized, lit_now & ~recognized
+            fresh = ~planner & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
-            due = mode & (since >= CHUNK)
+            due = planner & (since >= CHUNK)
             c3 = time.perf_counter()
             secs["decide"] += c3 - c2
             if due.any():
@@ -2541,7 +2549,7 @@ def play(a):
                 held[active] = np.all(hp[active] == prev_pad[active], axis=1)
                 fresh[active], kind[active] = False, 6
             if steering is not None:
-                steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, lit_now, prev_pad, hp, held, fresh, kind,
+                steer_active = steering.step(t, net, frames, e_now, h, lg, lives.lid, steer_lit, prev_pad, hp, held, fresh, kind,
                                              late=env.late_actions() if a.rt and steering.trials is not None else None,
                                              executed=env.executed_actions()[:, :hp.shape[1]] if a.rt and steering.span else None, tokens=tok)
             since += 1
@@ -3185,16 +3193,18 @@ def curate(a):
     s2.close()
 
 
-def fit_control_command(argv, screen=False, *, token_goal=False):
+def fit_control_command(cmd, argv):
     import hashlib
     import io
     import tempfile
 
     from couch.agent.steer import fit_native_intent
 
-    cmd = "fit-token-goal" if token_goal else "fit-screen" if screen else "fit-intent"
+    token_goal = cmd == "fit-token-goal"
     keys = {"fit-screen": ("hidden_states", "start", "end", "pads"),
             "fit-intent": ("hidden_states", "button_histories", "chosen_directions", "support_gate", "stick_outcomes"),
+            "fit-transition": ("hidden_states", "observed_goal", "names", "goal_words", "start_gid", "end_gid",
+                               "previous_pad", "drawn_pad", "body", "stick_vectors"),
             "fit-token-goal": ("start_tokens", "goal_tokens", "assigned_sticks", "stick_vectors")}[cmd]
     ap = argparse.ArgumentParser(prog=f"one.py {cmd}", description="Fit One's native control from recorded own play.")
     ap.add_argument("--ckpt", type=Path, required=True, help="native One checkpoint to resume")
@@ -3206,6 +3216,8 @@ def fit_control_command(argv, screen=False, *, token_goal=False):
         ap.add_argument("--scale", type=float, help="reuse the gain of a matched fit; default calibrates it from support")
     if token_goal:
         ap.add_argument("--horizon-ticks", type=int, help="elapsed game decisions from the starting screen to its target")
+    if cmd == "fit-transition":
+        ap.add_argument("--shuffle-seed", type=int, help="shuffle observed outcomes within each starting goal and body")
     args = ap.parse_args(argv)
     if token_goal and args.horizon_ticks is not None and (args.horizon_ticks < CHUNK or args.horizon_ticks % CHUNK):
         ap.error("the goal horizon must be a positive whole number of controller chunks")
@@ -3231,11 +3243,15 @@ def fit_control_command(argv, screen=False, *, token_goal=False):
     if checkpoint.get("opt") is not None and set(missing).intersection(dict(net.named_parameters())):
         ap.error("checkpoint optimizer cannot be resumed with missing trainable parameters")
     result = {}
-    if token_goal:
+    if cmd == "fit-transition":
+        from couch.agent.goal_transition import fit_observations
+        checkpoint["goals"] = fit_observations(net, checkpoint.get("goals", []), rows, args.shuffle_seed)
+        result.update(edges=len(net.steer_task_edges), decisions=len(rows["drawn_pad"]))
+    elif token_goal:
         from couch.agent.steer_goal import fit_token_goal
         fit_token_goal(net, **rows)
         checkpoint["token_goal"] = {"horizon_ticks": args.horizon_ticks or 0, "batch_sha256": digest}
-    elif screen:
+    elif cmd == "fit-screen":
         from couch.agent.steer_goal import fit_screen_effect, screen_basis
         key = screen_basis(net)
         saved = checkpoint.get("screen_fit", {"basis": key, "batches": [], "moments": None})
@@ -3271,8 +3287,8 @@ def fit_control_command(argv, screen=False, *, token_goal=False):
 
 
 def main():
-    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"]):
-        return fit_control_command(sys.argv[2:], screen=sys.argv[1] == "fit-screen", token_goal=sys.argv[1] == "fit-token-goal")
+    if sys.argv[1:2] in (["fit-intent"], ["fit-screen"], ["fit-token-goal"], ["fit-transition"]):
+        return fit_control_command(sys.argv[1], sys.argv[2:])
     a = play_args(sys.argv[1:])
     curate(a) if a.curate else rl_learn(a) if a.rl_learn else play(a)
 
