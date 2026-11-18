@@ -228,6 +228,7 @@ def play(a):
     ring_lid, ring_ok = np.full((RL, n), -1, np.int64), torch.zeros(RL, n, dtype=torch.bool, device=dev)
     g_on, g_cmd, g_id, g_dead, g_lid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
     g_hit, g_don, g_gt, g_depth, chain = np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64), {}
+    g_hold, on = np.zeros(n, np.int64), np.zeros(0, np.int64)
     ring_new, recent, cols = np.zeros((RL, n), bool), torch.arange(min(300, RL), device=dev), torch.arange(n, device=dev)
     g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
     g_info, g_seq = [None] * n, 0
@@ -369,7 +370,7 @@ def play(a):
                             arm = "off"
                         g_t, j, kg = picks[pick]
                         src = int(rng.choice(subs[pick])) if arm == "swap" else j
-                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth
+                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i], g_hold[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth, 0
                         g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
                         g_info[i] = info | {"arm": arm}
                         if tape is not None and g_cmd[i]:
@@ -421,8 +422,12 @@ def play(a):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
             pa, sw = sample(lg, gen)
             fresh = sw.cpu().numpy()
-            hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
             mu = probs(lg).cpu().numpy().astype(np.float16)
+            if a.goal_hold and len(on):
+                fresh[on] = g_hold[on] <= 0
+                g_hold[on] = np.where(fresh[on], a.goal_hold - 1, g_hold[on] - 1)
+                mu[on, NA] = fresh[on]
+            hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
@@ -557,12 +562,12 @@ def learn(a):
             return False
         gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = goal_loss(net, gb, a.goal_beta, a.goal_shrink)
+            loss, st = goal_loss(net, gb, a.goal_beta)
         gw = goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag) if a.goal_rl else None
         if gw is not None:
             gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
             with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer)
+                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma, gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink)
             loss, st = loss + a.goal_rl_w * l2, st | st2
         if not torch.isfinite(loss):
             gopt.zero_grad(set_to_none=True)
@@ -746,6 +751,7 @@ def args(argv=None):
     g.add_argument("--goal-ahead", default="20,60", help="how many ticks after a matching stored frame the goal view is taken from")
     g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
     g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
+    g.add_argument("--goal-hold", type=int, default=0, help="a commanded body draws a pad every this many ticks and holds it between (0: the policy's own switch)")
     g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
     g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
     g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")

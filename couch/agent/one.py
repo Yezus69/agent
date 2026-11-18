@@ -711,7 +711,7 @@ def chunk_logp(logits, bt):
     return (pad_logp(p[:, None].expand(-1, H, -1), b[:, None].expand(-1, H, -1), bt["pads"]) * m).sum(1) / m.sum(1).clamp(min=1.0)
 
 
-def goal_loss(net, bt, beta=1.0, shrink=0.2):
+def goal_loss(net, bt, beta=1.0):
     z = net.goal.encode(bt["x"], bt["g"], bt["h"])
     tl, res = net.goal.time(z), net.goal.pad(z)
     with torch.no_grad():
@@ -728,21 +728,7 @@ def goal_loss(net, bt, beta=1.0, shrink=0.2):
     n = pos.float().sum().clamp(min=1.0)
     st = {"goal_time": float(l_t.detach()), "goal_pad": float(l_p.detach()), "goal_gain": float(((lp - lp0).detach() * pos).sum() / n), "goal_pos": float(pos.float().mean()),
           "goal_acc": float(((tl.argmax(-1) - y).abs() <= 1).float().mean()), "goal_res": float(res.detach().float().abs().mean())}
-    l_h = z.sum() * 0.0
-    if "pads" in bt:
-        cnt = (F.one_hot(bt["pads"][..., 0].long(), STICK).float() * bt["pm"].float()[..., None]).sum(1)
-        tot = cnt.sum(-1)
-        wh = (cnt.max(-1).values / tot.clamp(min=1.0)) * w * ((tot >= 2) & (bt["j"] != 0)).float()
-        with torch.no_grad():
-            sooner = (tl.float().softmax(-1) * torch.arange(NT, device=y.device)).sum(-1) - y.float()
-        every = net.goal.held(z).float()
-        hl = every[torch.arange(len(y), device=y.device), cnt.argmax(-1)]
-        l_h = (F.smooth_l1_loss(hl, sooner, reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6) + shrink * (every ** 2).mean()
-        with torch.no_grad():
-            sp = net.goal.steer(z, base)
-            fit = 1.0 - (((hl - sooner) ** 2) * wh).sum() / ((sooner ** 2) * wh).sum().clamp(min=1e-6)
-            st |= {"held_loss": float(l_h.detach()), "held_fit": float(fit), "held_spread": float(sp.std(-1).mean()), "held_top": float(sp.max(-1).values.mean())}
-    return l_t + l_p + l_h, st
+    return l_t + l_p, st
 
 
 @torch.no_grad()
@@ -843,7 +829,7 @@ def goal_windows(tapes, rng, B, T, lag=400):
     return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
 
 
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0):
+def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0, shrink=0.2):
     B, T1 = bt["m"].shape
     T = T1 - 1
     g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
@@ -854,17 +840,25 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-3, gain=1.0, steer=0.0)
         if steer:
             base = base + steer * F.pad(net.goal.steer(z, base), (0, NB + 1))
     lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], torch.sigmoid(val.float()).view(B, T1)
-    a, sw = bt["pad"][:, :T], bt["fresh"][:, :T]
-    lp = logp(lg, a, sw)
-    rho = (lp.detach() - logp_probs(bt["mu"][:, :T], a, sw)).clamp(max=20).exp()
-    valid = bt["m"][:, :T].float()
+    a, valid = bt["pad"][:, :T], bt["m"][:, :T]
+    draw = (bt["fresh"][:, :T] & valid).float()
+    p, b, _ = policy(lg)
+    lp = pad_logp(p, b, a)
+    lmu = pad_logp(bt["mu"][:, :T, :STICK].float().clamp(min=1e-6), bt["mu"][:, :T, STICK:NA].float().clamp(1e-6, 1 - 1e-6), a)
+    rho = torch.where(draw > 0, (lp.detach() - lmu).clamp(max=20).exp(), torch.ones_like(lp))
+    valid = valid.float()
     r = bt["gr"][:, :T].float() * valid
     vs, adv = vtrace(v.detach(), r, gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float(), rho * valid, lam)
-    n = valid.sum().clamp(min=1.0)
+    n, nd = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0)
     l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
-    l_pg = -(rho.clamp(max=1.0) * adv * lp * valid).sum() / n
-    l_ent = -(entropy(lg) * valid).sum() / n
-    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
-          "gr_rho": float((rho * valid).sum() / n), "gr_adv": float((adv.abs() * valid).sum() / n)}
-    return l_v + l_pg + ent_w * l_ent, st
-
+    l_pg = -(rho.clamp(max=1.0) * adv * lp * draw).sum() / nd
+    l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
+    every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
+    sd = (((adv ** 2) * draw).sum() / nd).sqrt().clamp(min=1e-3)
+    taken = every.gather(-1, a[..., :1].long()).squeeze(-1)
+    l_h = (F.smooth_l1_loss(taken, adv / sd, reduction="none") * draw).sum() / nd + shrink * ((every ** 2).mean(-1) * valid).sum() / n
+    with torch.no_grad():
+        fit = 1.0 - (((taken - adv / sd) ** 2) * draw).sum() / (((adv / sd) ** 2) * draw).sum().clamp(min=1e-6)
+    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_draws": float(nd), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
+          "gr_rho": float((rho * draw).sum() / nd), "gr_adv": float(sd), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
+    return l_v + l_pg + ent_w * l_ent + l_h, st
