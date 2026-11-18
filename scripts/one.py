@@ -208,7 +208,7 @@ def play(a):
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
-    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev)
+    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, gap=a.reach_gap, rare=a.reach_rare)
     telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
     keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
     stars_life = np.zeros(n, bool)
@@ -562,6 +562,8 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=16384)
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
+    g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
+    g.add_argument("--reach-rare", type=int, default=0, help="size of the lifelong archive of reach states that scales pay by rarity (0: off)")
     g.add_argument("--keep-ticks", type=int, default=3000, help="frame tokens kept per body; a life that sets a reach record or takes a star is written to kept/")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)

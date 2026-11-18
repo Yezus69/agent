@@ -77,3 +77,18 @@ def test_switch_choice_matches_its_recorded_probabilities_and_starts_at_a_quarte
         assert abs(float(sw.float().mean()) - 0.25) < 0.03
         assert torch.allclose(logp(lg, pad, sw), logp_probs(probs(lg), pad, sw), atol=1e-4)
         assert torch.allclose(logp(lg[:1], pad[:1], torch.tensor([False])), torch.log(torch.tensor([0.75])), atol=1e-3)
+
+
+def test_reach_restarts_after_a_dark_run_and_rare_places_pay_more():
+    torch.manual_seed(0)
+    net = Net("S").eval()
+    H = torch.randn(30, net.d)
+    rc = Reach(1, torch.device("cpu"), gap=3)
+    lit = [True] * 10 + [False] * 3 + [True] * 17
+    for t in range(30):
+        rc.step(net, H[t:t + 1], np.array([lit[t]]))
+    seg = reach_path(net.reach(H[13:]).detach())
+    assert abs(float(rc.best[0]) - float(seg.max())) < 1e-4
+    rr = Reach(1, torch.device("cpu"), rare=5000)
+    rr.remember(net.reach(H[:1].repeat(2000, 1) + 0.01 * torch.randn(2000, net.d)).detach())
+    assert float(rr.rarity(net.reach(H[:1]).detach())[0]) < float(rr.rarity(net.reach(H[5:6]).detach())[0])

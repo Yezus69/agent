@@ -302,20 +302,47 @@ def reach_path(z, smooth=5):
 
 
 class Reach:
-    def __init__(self, n, dev, smooth=5, cap=36000):
-        self.n, self.smooth, self.cap = n, smooth, cap
+    def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10):
+        self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every = n, smooth, cap, gap, rare, k, every
         self.hist = [[] for _ in range(n)]
         self.zs = torch.zeros(n, smooth, ZD, device=dev)
         self.z0 = torch.zeros(n, ZD, device=dev)
         self.cnt = np.zeros(n, np.int64)
         self.best = np.zeros(n, np.float32)
         self.d = np.zeros(n, np.float32)
+        self.dark = np.zeros(n, np.int64)
+        self.L = np.ones(n, np.float32)
+        self.A, self.na, self.med, self.calls = torch.zeros(max(rare, 1), ZD, device=dev), 0, 1.0, 0
 
     def reset(self, i):
         self.hist[i], self.cnt[i], self.best[i], self.d[i] = [], 0, 0.0, 0.0
 
     @torch.no_grad()
+    def rarity(self, z):
+        if self.na < 1000:
+            return torch.ones(len(z), device=z.device)
+        A = self.A[:self.na]
+        kth = torch.cat([torch.cdist(z[i:i + 1024], A).topk(self.k, largest=False).values[:, -1] for i in range(0, len(z), 1024)])
+        return (kth / self.med).clamp(1.0, 5.0)
+
+    @torch.no_grad()
+    def remember(self, z):
+        for v in z:
+            slot = self.na if self.na < self.rare else int(np.random.randint(self.rare))
+            self.A[slot] = v
+            self.na = min(self.na + 1, self.rare)
+        self.calls += 1
+        if self.na >= 1000 and self.calls % 200 == 1:
+            q = self.A[torch.randint(0, self.na, (1000,), device=z.device)]
+            self.med = float(torch.cdist(q, self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1].median())
+
+    @torch.no_grad()
     def step(self, net, h, lit):
+        lit = np.asarray(lit, bool)
+        if self.gap:
+            for i in np.flatnonzero(lit & (self.dark >= self.gap)):
+                self.reset(i)
+            self.dark = np.where(lit, 0, self.dark + 1)
         z = net.reach(h.float()).float()
         on = np.flatnonzero(lit)
         gain = np.zeros(self.n, np.float32)
@@ -332,7 +359,13 @@ class Reach:
         gain[on] = np.maximum(d - self.best[on], 0.0)
         self.d[on] = d
         self.best[on] = np.maximum(self.best[on], d)
-        for j, i in enumerate(on):
+        if self.rare:
+            self.L[on] = self.rarity(z[idx]).cpu().numpy()
+            gain[on] *= self.L[on]
+            new = on[self.cnt[on] % self.every == 0]
+            if len(new):
+                self.remember(z[torch.as_tensor(new, device=z.device)])
+        for i in on:
             if len(self.hist[i]) < self.cap:
                 self.hist[i].append(h[i].detach().half())
         return gain
