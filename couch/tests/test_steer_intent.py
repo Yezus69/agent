@@ -127,7 +127,7 @@ def test_screen_effect_accumulates_recorded_actions_and_preserves_actor():
         fit_screen_effect(net, *arrays[:-1], pads[:, :3], first)
 
 
-def test_feedback_renews_from_the_policy_and_remembers_the_pad_the_game_received(tmp_path):
+def test_feedback_renews_from_the_policy_and_remembers_the_pad_the_game_received():
     from couch.agent.steer_goal import stick_effects
     from scripts.one import NOPAD, Steering, load_net
 
@@ -141,8 +141,8 @@ def test_feedback_renews_from_the_policy_and_remembers_the_pad_the_game_received
         h = torch.from_numpy(data["h"][:1]).float()
         e = torch.from_numpy(data["e0"][:1]).float()
         sticks = np.unique(data["assignment"][data["assignment"] < STICK])
-    args = SimpleNamespace(frozen=True, plan="off", rl_pool="", envs=1, seed=1, steer_trials="")
-    steering = Steering(args, net, torch.device("cpu"), tmp_path)
+    args = SimpleNamespace(frozen=True, plan="off", rl_pool="", envs=1, seed=1)
+    steering = Steering(args, net, torch.device("cpu"))
     previous = NOPAD[None].copy()
     first, alternate = sticks[0], sticks[-1]
     for t in range(steering.span + 1):
@@ -151,7 +151,7 @@ def test_feedback_renews_from_the_policy_and_remembers_the_pad_the_game_received
         if fresh[0]:
             pad[0, 0] = first if t == 0 else alternate
         sent = actual[max(t - 1, 0)][None]
-        steering.step(t, net, None, e, h, None, np.array([0]), np.array([True]), previous, pad,
+        steering.step(t, net, e, h, None, np.array([0]), np.array([True]), previous, pad,
                       ~fresh, fresh, np.zeros(1, int), executed=sent)
         previous = pad.copy()
     np.testing.assert_array_equal(steering.past[0], actual)

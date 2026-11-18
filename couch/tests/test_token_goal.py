@@ -52,7 +52,7 @@ def test_native_token_goal_reload_refit_and_legacy():
     assert torch.equal(net.gout(h, destination, current_tokens=start, goal_tokens=goal), original)
 
 @torch.no_grad()
-def test_frozen_grid_goal_depends_on_proposal_and_uses_only_the_desired_picture(tmp_path):
+def test_frozen_grid_goal_depends_on_proposal_and_uses_only_the_desired_picture():
     from types import SimpleNamespace
     from couch.agent.one import CHUNK
     from couch.agent.steer_goal import imagined_tokens
@@ -73,13 +73,13 @@ def test_frozen_grid_goal_depends_on_proposal_and_uses_only_the_desired_picture(
         rows = np.searchsorted(np.flatnonzero(r["assignment"] < STICK), take)
     ids = np.load(lab / "token_goal/indices.npy")[rows, 2]
     tokens = torch.from_numpy(np.load(lab / "token_goal/tokens.npy", mmap_mode="r")[ids])
-    args = SimpleNamespace(frozen=True, plan="off", rl_pool="", envs=len(ids), seed=24, steer_trials="")
-    control = Steering(args, net, torch.device("cpu"), tmp_path, grid_ticks=6 * CHUNK)
+    args = SimpleNamespace(frozen=True, plan="off", rl_pool="", envs=len(ids), seed=24)
+    control = Steering(args, net, torch.device("cpu"), grid_ticks=6 * CHUNK)
     life = np.zeros(len(h), int)
     control.lid[:] = life
     light = np.ones(len(h), bool)
     pad = proposal.copy()
-    control.step(0, net, None, e, h, None, life, light, past, pad, ~light, light.copy(),
+    control.step(0, net, e, h, None, life, light, past, pad, ~light, light.copy(),
                  life.copy(), executed=past, tokens=tokens)
     expected = imagined_tokens(net, h, torch.from_numpy(proposal), 6 * CHUNK)
     torch.testing.assert_close(control.grid_goal, expected)
@@ -88,6 +88,6 @@ def test_frozen_grid_goal_depends_on_proposal_and_uses_only_the_desired_picture(
     saved = control.grid_goal.clone()
     alternate = proposal.copy()
     alternate[:, 0] = (alternate[:, 0] + 1) % STICK
-    control.step(CHUNK, net, None, e, h, None, life, light, pad, alternate, ~light,
+    control.step(CHUNK, net, e, h, None, life, light, pad, alternate, ~light,
                  light.copy(), life.copy(), executed=pad, tokens=tokens)
     torch.testing.assert_close(control.grid_goal, saved)

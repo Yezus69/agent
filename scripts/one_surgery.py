@@ -9,8 +9,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, confirm, eff_of, fetch, lam_returns, live, logp, pad32, plan, policy, state, symlog, train_loss
-from one import load_net, npz_memmap
+from couch.agent.one import CHUNK, GAMMA, SIL, SPEC, STICK, TwoHot, confirm, eff_of, fetch, future_death, lam_returns, logp, pad32, plan, policy, replay_edges, state, symlog, train_loss
+from one import load_net, npz_memmap, read_goals
 
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "pi", "out", "place", "inv", "goal", "gpi", "adv", "ev")
 
@@ -25,14 +25,16 @@ class Saved:
                 kind = torch.zeros(0, dtype=SPEC[k][1]).numpy().dtype
                 fill = False if kind == bool else {"mem": 0.0, "kw": 1.0}.get(k, np.nan) if kind.kind == "f" else -1
                 setattr(self, k, np.asarray(z[k]) if k in z.files else np.full((self.c, self.n, *SPEC[k][0]), fill, kind))
-        self.meta = np.array([int(z["t"]), 0, 0, 0])
+        if "achieved" not in z.files:
+            self.achieved[:] = np.where(self.won, self.gid, -1)
+        self.meta = np.array([int(z["t"]), 0, 0, max(int(z.get("lo", 0)), int(z.get("t_end", z["t"])) - self.c)])
 
     @property
     def t(self):
         return int(self.meta[0])
 
     def lo(self):
-        return max(0, self.t - self.c)
+        return max(0, self.t - self.c, int(self.meta[3]))
 
 
 def part_of(name):
@@ -55,8 +57,8 @@ def weights(a, b):
     return {p: round((d[0] / max(d[1], 1e-12)) ** 0.5, 5) for p, d in out.items()}
 
 
-def pulls(net, th, ring, rng, dev, P, T, batches):
-    w0 = {k: 0.0 for k in TERMS} | ({"mem": 1.0} if live(net.mem_out) else {})
+def pulls(net, th, ring, rng, dev, P, T, batches, memory=0):
+    w0 = {k: 0.0 for k in TERMS} | {"mem": memory}
     share = {}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
@@ -105,23 +107,34 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         say = net.told(bt["gid"][:, :T1]).float()
         hg = h + say
         B = h.shape[0]
-        jm = bt["jd"][:, P:T1].bool()
+        valid, terminal, group = replay_edges(bt)
+        jm = bt["jd"][:, P:T1].bool() & valid[:, P:T1]
         fol, won, near, _ = confirm(bt, P, T1)
-        fo = net.out(hg[:, P:]).float()
+        outcome = torch.where(won.bool(), bt["achieved"][:, P:T1], bt["gid"][:, P:T1])
+        ho = h[:, P:] + net.told(outcome)
+        fo = net.out(ho).float()
         out["fo"].append(fo[..., 0][jm & (near > 0)].cpu())
         out["fol"].append(symlog(fol)[jm & (near > 0)].cpu())
-        out["wl"].append(net.win(hg[:, P:]).float()[..., 0][jm].cpu())
+        out["wl"].append(net.win(ho).float()[..., 0][jm].cpu())
         out["won"].append(won[jm].cpu())
         vv = net.values(h[:, P:], th).float()
         v = vv[..., 0]
         out["v"].append(v[jm].cpu())
-        out["g"].append(lam_returns(bt["r"][:, P + 1:T1 + 1].float(), vv[..., 1])[jm].cpu())
+        out["g"].append(lam_returns(bt["r"][:, P + 1:T1 + 1].float(), vv[..., 1], valid=valid[:, P:T1], terminal=terminal[:, P + 1:T1 + 1])[jm].cpu())
         out["gl"].append(bt["G"][:, P:T1][jm].float().cpu())
         for j in range(len(s_)):
             lo_, hi_ = s_[j] + P + 1, s_[j] + T1 + len(w_long) - 1
             if hi_ < ring.t:
-                out["glong"].append(np.correlate(ring.r[np.arange(lo_, hi_ + 1) % ring.c, b_[j]].astype(np.float64), w_long, "valid"))
-                out["vlong"].append(vv[j].mean(-1).cpu().numpy())
+                rows = np.arange(lo_ - 1, hi_ + 1) % ring.c
+                edges = {k: torch.from_numpy(getattr(ring, k)[rows, b_[j]])[None] for k in ("dead", "objective", "f", "unreceived", "lid", "tg")}
+                _, done, segment = replay_edges(edges)
+                windows = np.lib.stride_tricks.sliding_window_view
+                observed = windows(segment[0, 1:].numpy(), len(w_long)) == segment[0, :T].numpy()[:, None]
+                usable = jm[j].cpu().numpy() & (observed[:, -1] | (observed & windows(done[0, 1:].numpy(), len(w_long))).any(1))
+                if usable.any():
+                    r = windows(ring.r[rows[1:], b_[j]], len(w_long))
+                    out["glong"].append((r[usable] * observed[usable]) @ w_long)
+                    out["vlong"].append(vv[j].mean(-1).cpu().numpy()[usable])
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
@@ -166,18 +179,25 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
                 hh = net.dyn(hh, pad32(allseq[:, CHUNK * (k - 1):CHUNK * k]).to(dev)).float()
             alive = alive * (1 - torch.sigmoid(net.dead(hh).float()[:, 0]))
             if k in out["auc"]:
-                tgt = h[bb, (t0 + CHUNK * k).reshape(-1)]
+                to = (t0 + CHUNK * k).reshape(-1)
+                seen = group[bb, to] == group[bb, t0.reshape(-1)]
+                if not seen.any():
+                    continue
+                tgt = h[bb, to]
                 d = (hh.view(N, M + 1, -1) - tgt[:, None]).pow(2).mean(-1)
+                d = d[seen]
                 out["auc"][k].append(float(((d[:, 1:] > d[:, :1]).float() + 0.5 * (d[:, 1:] == d[:, :1]).float()).mean()))
                 with torch.autocast("cuda", torch.bfloat16):
                     xp = net.dec(hh.view(N, M + 1, -1)[:, 0]).float()
                 xt = (bt["x"][bb, (t0 + CHUNK * k).reshape(-1)].float() / 32).clamp(-4, 4)
                 x0 = (bt["x"][bb, t0.reshape(-1)].float() / 32).clamp(-4, 4)
-                out["pred"][k].append(float((xp - xt).pow(2).mean()))
-                out["pers"][k].append(float((x0 - xt).pow(2).mean()))
+                out["pred"][k].append(float((xp[seen] - xt[seen]).pow(2).mean()))
+                out["pers"][k].append(float((x0[seen] - xt[seen]).pow(2).mean()))
             if k == 10:
-                out["death_s"].append((1 - alive.view(N, M + 1)[:, 0]).cpu())
-                out["death_y"].append(torch.stack([bt["dead"][bb, (t0.reshape(-1) + j)] for j in range(1, CHUNK * 10 + 1)], 1).any(1).cpu())
+                death, observed = future_death(bt["dead"], valid, CHUNK * k)
+                mask = observed[bb, t0.reshape(-1)]
+                out["death_s"].append((1 - alive.view(N, M + 1)[:, 0])[mask].cpu())
+                out["death_y"].append(death[bb, t0.reshape(-1)][mask].cpu())
         hs = h[bi, t0].reshape(N, -1)
         es = eff_of(bt["a"][:, :h.shape[1]])[bi, t0].reshape(N, -1)
         with torch.autocast("cuda", torch.bfloat16):
@@ -189,8 +209,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
          "value_corr_life": round(float(torch.corrcoef(vg[::2])[0, 1]), 4) if vg.shape[1] > 10 else None,
          "value_corr_long": round(float(np.corrcoef(np.concatenate(out["vlong"]), np.concatenate(out["glong"]))[0, 1]), 4) if out["glong"] else None,
          "value_bias_long": round(float(np.mean(np.concatenate(out["vlong"]) - np.concatenate(out["glong"]))), 4) if out["glong"] else None,
-         "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) for k, v in out["auc"].items()},
-         "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
+         "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) if v else None for k, v in out["auc"].items()},
+         "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v) / max(np.mean(out["pers"][k]), 1e-9)), 4) if v else None for k, v in out["pred"].items()},
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,
          "progress_rank_corr_within_life": round(float(np.nanmean(out["prog"])), 4) if out["prog"] else None, "progress_lives": len(out["prog"]),
          "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4),
@@ -258,9 +278,9 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
                 lps.append(logp(net.act(h[:, -1] + net.told(bt["gid"][:, 300]).to(h.dtype), eff_of(bt["a"][:, :301])[:, -1]).float(), act))
             dl.append((lps[1] - lps[0]).cpu())
         d = torch.cat(dl)
-        res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4), "se": round(float(d.std() / max(len(d), 1) ** 0.5), 4)}
-    for g in res:
-        res[g]["over_random"] = round(res[g]["dlogp"] - res["random"]["dlogp"], 4)
+        res[g] = {"n": len(d), "dlogp": round(float(d.mean()), 4), "se": round(float(d.std() / len(d) ** 0.5), 4) if len(d) > 1 else None}
+    for group in res.values():
+        group["over_random"] = round(group["dlogp"] - res["random"]["dlogp"], 4) if "random" in res else None
     return res
 
 
@@ -320,12 +340,18 @@ def main():
     ring = Saved(a.replay or run / "learner_replay.npz")
     start, s0 = load_net(start_p, dev)
     end, s1 = load_net(end_p, dev)
+    if (run / "goals.pt").exists():
+        read_goals(run / "goals.pt", end, list(s1.get("goals", [])))
+    if s1.get("goals", [])[:len(s0.get("goals", []))] == s0.get("goals", []):
+        start.set_words(end.words)
     th = TwoHot().to(dev)
     rng = np.random.default_rng(0)
     rep = {"start": str(start_p), "end": str(end_p), "updates": [s0.get("updates"), s1.get("updates")], "rows": int(ring.t - ring.lo())}
     rep["weight_change"] = weights(s0["net"], s1["net"])
     end.train()
-    rep["pull"] = pulls(end, th, ring, rng, dev, a.P, a.T, a.batches)
+    config = run / "config.json"
+    memory = json.loads(config.read_text()).get("mem", 0) if config.is_file() else 0
+    rep["pull"] = pulls(end, th, ring, rng, dev, a.P, a.T, a.batches, memory)
     end.eval()
     rep["dead_mlp_units"] = dead_units(end, ring, rng, dev, a.P, a.T)
     rep["heads_end"] = heads(end, th, ring, rng, dev, a.P, a.T, a.batches)

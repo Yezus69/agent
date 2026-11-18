@@ -1,22 +1,14 @@
-import io
-import json
-import threading
-import time
-import zlib
 from collections import deque
-from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageDraw
 
 SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
 FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 33, "lives": 22, "health": 10, "shown": 8}
 SLOTS = {"coins": 3, "stars": 3, "lives": 2}
-KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
 def digits(value, slots):
@@ -152,138 +144,6 @@ def accuracy(out, T):
     return res
 
 
-def sheet(ims):
-    h, w = ims[0].shape[0] * 2, ims[0].shape[1] * 2
-    img = Image.new("RGB", (2 * w, ((len(ims) + 1) // 2) * (h + 24)))
-    for j, im in enumerate(ims):
-        x, y = (j % 2) * w, (j // 2) * (h + 24)
-        img.paste(Image.fromarray(im).resize((w, h), Image.NEAREST), (x, y + 24))
-        ImageDraw.Draw(img).text((x + 6, y + 4), f"#{j + 1}", fill=(255, 255, 0))
-    return img
-
-
-def unpack(path):
-    with np.load(path) as z:
-        src, jpg, off = z["src"], z["jpg"], z["off"]
-    return [(str(src[i]), jpg[off[i]:off[i + 1]].tobytes()) for i in range(len(off) - 1)]
-
-
-def decode(b):
-    return np.asarray(Image.open(io.BytesIO(b)).convert("RGB"))
-
-
-def encode(im):
-    b = io.BytesIO()
-    Image.fromarray(np.ascontiguousarray(im)).save(b, "JPEG", quality=90)
-    return b.getvalue()
-
-
-class Relabel:
-    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.0002, calls=2, checks=4, seed=0, device="cuda", steps=8000, keep=4000):
-        self.s2, self.prompt, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.checks, self.device, self.steps = s2, prompt, base, Path(out), every * 60, need, per, rate, calls, checks, device, steps
-        self.rng, self.pool, self.jobs, self.sent, self.asked, self.claims = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque(), deque(), deque()
-        self.prev, self.reader, self.current, self.fitting, self.last, self.fits, self.seen, self.verdicts = None, None, None, None, time.time(), [], [], []
-        self.out.mkdir(parents=True, exist_ok=True)
-        self.rows = {k: v for k, v in (json.loads((self.out / "labels.json").read_text()) if (self.out / "labels.json").exists() else {}).items()}
-        self.jpgs = dict(unpack(self.out / "frames.npz")) if (self.out / "frames.npz").exists() else {}
-        self.fresh, self.keep = 0, keep
-
-    def offer(self, frames, read, tick):
-        key = np.stack([np.asarray(read[k]) for k in SLOTS], 1)
-        pick = self.rng.random(len(frames)) < self.rate
-        if self.prev is not None:
-            pick |= (key != self.prev).any(1)
-        self.prev = key
-        self.pool.extend((i, tick, encode(frames[i])) for i in np.flatnonzero(pick))
-        self.step()
-
-    def claim(self, e, shots):
-        self.claims.append(([(e, t, encode(im)) for t, im in shots], 0))
-
-    def ask(self, batch):
-        return self.s2.ask(self.prompt.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, _, b in batch]))], key="hud")
-
-    def step(self, final=False):
-        now = time.time()
-        for job in [j for j in self.jobs if j[0].done()]:
-            self.jobs.remove(job)
-            (f, batch, tries), got = job, {}
-            try:
-                a = f.result()
-            except Exception:
-                a = None
-            for o in a if isinstance(a, list) else []:
-                try:
-                    j = int(o.get("frame", 0)) - 1
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                if 0 <= j < len(batch):
-                    e, t, b = batch[j]
-                    self.rows[f"live{t}:{e}"], self.jpgs[f"live{t}:{e}"], self.fresh, got[j] = {q: o.get(q) for q in KEYS}, b, self.fresh + 1, o.get("stars")
-            stars = [s if type(s) is int and s >= 0 else None for s in map(got.get, range(len(batch)))]
-            if tries is None:
-                self.seen += [(e, t, s) for (e, t, _), s in zip(batch, stars) if s is not None]
-            elif stars[0] is not None and stars.count(stars[0]) == len(stars):
-                self.verdicts.append((*batch[-1][:2], stars[0]))
-            elif tries == 0:
-                self.claims.appendleft((batch, 1))
-            else:
-                self.verdicts.append((*batch[-1][:2], None))
-        for q in (self.sent, self.asked):
-            while q and now - q[0] > 60:
-                q.popleft()
-        while len(self.asked) < self.checks and self.claims:
-            batch, tries = self.claims.popleft()
-            self.jobs.append((self.ask(batch), batch, tries))
-            self.asked.append(now)
-        if final:
-            return
-        while len(self.sent) < self.calls and len(self.pool) >= self.per:
-            batch = [self.pool.popleft() for _ in range(self.per)]
-            self.jobs.append((self.ask(batch), batch, None))
-            self.sent.append(now)
-        if self.fitting is None and self.fresh >= self.need and now - self.last >= self.every:
-            self.last, self.fresh = now, 0
-            self.save()
-            self.fitting = threading.Thread(target=self.refit, args=(dict(self.rows), dict(self.jpgs)), daemon=True)
-            self.fitting.start()
-        elif self.fitting is not None and not self.fitting.is_alive():
-            self.fitting = None
-
-    def save(self):
-        for k in list(self.rows)[:max(0, len(self.rows) - self.keep)]:
-            self.rows.pop(k, None)
-            self.jpgs.pop(k, None)
-        (self.out / "labels.json").write_text(json.dumps(self.rows))
-        srcs = list(self.jpgs)
-        np.savez(self.out / "frames.npz", src=np.array(srcs), jpg=np.frombuffer(b"".join(self.jpgs[k] for k in srcs), np.uint8), off=np.cumsum([0] + [len(self.jpgs[k]) for k in srcs]))
-
-    def refit(self, rows, jpgs, current=None):
-        base = [(k, b, lab[k]) for fz, lj in self.base for lab in [json.loads(Path(lj).read_text())] for k, b in unpack(fz) if k in lab]
-        live = [(k, jpgs[k], rows[k]) for k in sorted(rows) if k in jpgs]
-        held = np.array([zlib.crc32(k.split(":")[0].encode()) % 5 == 0 for k, _, _ in base] + [j % 5 == 0 for j in range(len(live))])
-        X = np.stack([decode(b) for _, b, _ in base + live])
-        T = targets([r for _, _, r in base + live])
-        v = fit(X[~held], {k: t[~held] for k, t in T.items()}, steps=self.steps, device=self.device)
-        path = self.out / f"reader_{len(self.fits):03d}.pt"
-        torch.save(v, path)
-        for old in sorted(self.out.glob("reader_*.pt"))[:-10]:
-            if not any(f.get("accepted") and f["path"] == str(old) for f in self.fits[-10:]):
-                old.unlink(missing_ok=True)
-        new, old = Reader(path, self.device), current or self.current
-        Th = {k: torch.as_tensor(t[held], device=self.device) for k, t in T.items()}
-        nb, part = len(base), np.flatnonzero(held)
-        score = lambda r, m: accuracy(torch.cat([r.logits(X[part[m][s:s + 128]]) for s in range(0, int(m.sum()), 128)]), {k: t[torch.as_tensor(m, device=self.device)] for k, t in Th.items()})
-        on_base, on_live = part < nb, part >= nb
-        got = {"base": [score(new, on_base), score(old, on_base)] if on_base.any() else None, "live": [score(new, on_live), score(old, on_live)] if on_live.any() else None}
-        mean = lambda a: np.mean([a[k][0] for k in SLOTS])
-        ok = got["live"] is not None and mean(got["live"][0]) > mean(got["live"][1]) and (got["base"] is None or mean(got["base"][0]) >= mean(got["base"][1]) - 0.01)
-        self.fits.append({"path": str(path), "accepted": bool(ok), "live": len(live), "base": nb, "acc": {k: [round(mean(x[0]), 3), round(mean(x[1]), 3)] for k, x in got.items() if x}})
-        (self.out / "fits.json").write_text(json.dumps(self.fits))
-        if ok:
-            self.reader = new
-
-
 class Ledger:
     def __init__(self, n, hold=3, star_hold=5, step=5, gap=30, star_sure=300):
         self.n, self.hold, self.star_hold, self.step_max, self.gap, self.star_sure = n, hold, star_hold, step, gap, star_sure
@@ -308,7 +168,7 @@ class Ledger:
                 if self.coin_ref[i] < 0:
                     self.coin_ref[i] = v
                 elif 1 <= v - self.coin_ref[i] <= self.step_max:
-                    out.append((i, list(h)[-self.hold][0] - 1, "coin", int(v - self.coin_ref[i])))
+                    out.append((i, list(h)[-self.hold][0], "coin", int(v - self.coin_ref[i])))
                     self.coin_ref[i] = v
             s = [x[2] for x in list(h)[-self.star_hold:]]
             if len(s) == self.star_hold and s[0] >= 0 and all(v == s[0] for v in s):
@@ -316,7 +176,7 @@ class Ledger:
                 if self.star_ref[i] < 0:
                     self.star_ref[i] = v
                 elif v == self.star_ref[i] + 1:
-                    self.star_ref[i], self.star_for[i], self.pend[i] = v, 0, list(h)[-self.star_hold][0] - 1
+                    self.star_ref[i], self.star_for[i], self.pend[i] = v, 0, list(h)[-self.star_hold][0]
                 if v == self.star_ref[i]:
                     self.star_for[i], self.alt_for[i] = self.star_for[i] + 1, 0
                     if self.pend[i] >= 0 and self.star_for[i] >= self.star_sure:

@@ -4,7 +4,6 @@ adapter:
   boot: couch/adapter/sm64_boot.yaml
   native_fps: 30
   realtime: false
-  probe_fixup: {confirm: A, after: [START, C_UP]}
 avatar: Mario, the small man in a red cap and red shirt with blue overalls
 brief: |
   GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You play Mario, the small man in a red cap and red shirt with blue overalls.

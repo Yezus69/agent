@@ -41,8 +41,8 @@ def prompt(brief, star, n=1, offsets=None):
             f"to go for was \"{star}\".\n" + where + " The two moments come from different times and possibly different lives.\n"
             "Question: at which moment has Mario made more progress toward that star and the game's objective? Judge where Mario is in the game, "
             "not the camera angle, his health or his lives. Use everything the screens show to tell where Mario is, including what the HUD displays. "
-            "Answer \"equal\" when both moments are at about the same point of progress, for example "
-            "in the same area; answer A or B only when one is clearly further along. "
+            "Answer \"equal\" when the evidence supports comparable progress. "
+            "Answer A or B only when one is clearly further along. "
             'Answer with JSON {"more": "A" | "B" | "equal", "why": "<one sentence>"}.')
 
 
@@ -71,41 +71,35 @@ GAME_RUBRIC = {"type": "object", "properties": {"stars": {"type": "array", "item
 
 
 def game_rubric_prompt(brief, held, most=6, fine=False, names=()):
-    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player holds {held} stars"
-            + (" - among them " + "; ".join(names) + " - so leave those out" if names else "") + ". From the manual and what you know, "
-            f"name the stars this player could get next - up to {most}, the ones nearest for a player who holds that many stars and starts a fresh life - and for "
-            "each list in order the milestones a player passes from the start of a life to holding it, each with a short name and what the screen looks like "
-            "there, so that someone could tell from a screenshot which milestone was last reached." + (FINE_RUBRIC if fine else "") +
+    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player has {held} recorded awards"
+            + (" including " + "; ".join(names) if names else "") + f". Name up to {most} remaining goals that advance the game's objective, "
+            "and the milestones toward each from the start of play. Give each milestone a short name and the visible evidence for reaching it."
+            + (FINE_RUBRIC if fine else "") +
             " Answer with JSON {\"stars\": [{\"star\": ..., \"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}, ...]}.")
 
 
-FINE_RUBRIC = (" Be fine-grained where the play is hard. Besides the places on the way, list as its own milestone each step a player must do there - a move to make, "
-               "something to stand on, hit, carry or throw, an enemy to get past or beat - and each change in the world that the step causes, each time it must "
-               "happen, so that partial progress on a hard step can be told apart in screenshots. Keep the milestones before the hard steps short.")
+FINE_RUBRIC = (" For difficult milestones, describe what the player must achieve and the visible result that distinguishes partial "
+               "progress from completion. Keep earlier milestones brief.")
 
 
 def game_review_prompt(brief, held, k, secs, rubric, fine=True):
     text = ("You are reviewing a recording of one life of an agent that is learning to play a video game from its own experience. What the game's "
-            "manual and its own screens tell a player:\n" + brief + f"\nThe agent's goal is the game's objective: to get every star. It holds {held} stars, "
-            "so its next goal is a new star - any star it does not hold yet.\n"
+            "manual and its own screens tell a player:\n" + brief + f"\nThe player has {held} recorded awards and is pursuing the following goals.\n"
             f"The images show this life's frames in time order: {k} frames over its {secs} seconds, each labelled with its number and the seconds "
-            "since the life began. The life begins at a game restart, right after a death or right after a new star, and ends at the next one.\n"
-            "Before this review you wrote these stars a player holding that many stars could get next, with the milestones on the way to each:\n" +
+            "since the life began.\n"
+            "Your proposed goals and milestones:\n" +
             "\n".join(f"{chr(65 + j)}. {s['star']}: " + "; ".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(s["milestones"])) for j, s in enumerate(rubric)) + "\n"
-            "For every frame, say where Mario is, in a few words of your own, and rate how far along he is toward getting a new star - toward whichever of "
-            "those stars he is nearest to getting from where he is - from 0 (the start of a life) to 100 (touching a new star). The rating is about where Mario "
-            "is and what he has done toward the star - not the camera angle, his health or his lives. Use the whole recording: what happens before and after a "
-            "frame tells you where it is and what changed. Keep the scale the same for every recording, so that the same progress gets the same number in any "
-            "life, consistent with your milestones." + (FINE_GAME if fine else "") +
+            "For each frame, describe the player's situation (place) and rate progress toward the most advanced of the listed goals "
+            "from 0 (no visible progress) to 100 (the goal is achieved). Use the whole recording to identify which outcomes have "
+            "happened by that frame and still hold. Use the same scale across lives." + (FINE_GAME if fine else "") +
             " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per frame, in order.")
     return text
 
 
 ZOOM_EVENTS = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "events": {"type": "array", "items": {"type": "object", "properties": {
                "n": {"type": "integer"}, "what": {"type": "string"}}, "required": ["n", "what"], "additionalProperties": False}}}, "required": ["frames", "events"], "additionalProperties": False}
-EVENTS = (" Also list as events the frames where Mario completes a step on the way to a star that changes the world and lasts - in your milestones' terms, something "
-          "pounded, pressed, broken, opened, freed, beaten, grabbed, thrown or collected that a star needs - each with the frame where it happens and a few words. "
-          "Do not list walking, jumping, ordinary coins, getting hurt or tries that fail. List none if nothing like that happens in the stretch.")
+EVENTS = (" List an event at the first frame showing a completed milestone or a lasting change that advances a listed goal under the game's rules. "
+          "Describe the visible outcome in a few words. Use an empty list if there is no such evidence in the stretch.")
 
 
 def game_zoom_events_prompt(brief, held, k, secs, rubric, r0, r1):
@@ -116,29 +110,18 @@ def game_zoom_events_prompt(brief, held, k, secs, rubric, r0, r1):
 
 def game_zoom_prompt(brief, held, k, secs, rubric, r0, r1):
     return ("You are reviewing a short stretch of one life of an agent that is learning to play a video game from its own experience. What the game's "
-            "manual and its own screens tell a player:\n" + brief + f"\nThe agent's goal is the game's objective: to get every star. It holds {held} stars, "
-            "so its next goal is a new star - any star it does not hold yet.\n"
-            "Before this review you wrote these stars a player holding that many stars could get next, with the milestones on the way to each:\n" +
+            "manual and its own screens tell a player:\n" + brief + f"\nThe player has {held} recorded awards and is pursuing the following goals.\n"
+            "Your proposed goals and milestones:\n" +
             "\n".join(f"{chr(65 + j)}. {s['star']}: " + "; ".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(s["milestones"])) for j, s in enumerate(rubric)) + "\n"
             f"The images show {k} frames of a stretch of {secs:.1f} seconds in time order, about three per second, each labelled with its number and the seconds "
             f"since the life began. In your review of the whole life you rated this stretch's first moment {r0:.1f} and its last {r1:.1f}, on your scale from 0 "
-            "(the start of a life) to 100 (touching a new star), toward whichever of those stars Mario is nearest to getting. Rate every frame on that same scale. "
-            "Look closely at what Mario does inside the stretch: a frame right after he does something that brings him nearer a star - reaching a new spot on "
-            "the way, landing a move the star needs, changing something in the world - gets a higher number than the frames before it, and a frame after he "
-            "loses ground gets a lower one. Say in a few words where Mario is and what he is doing." + FINE_GAME +
+            "(no visible progress) to 100 (the goal is achieved). Rate every frame on that scale. Describe the player's situation in a few words "
+            "and use the brief and the recording to identify gains, losses and outcomes that persist." + FINE_GAME +
             " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per frame, in order.")
 
 
-FINE_GAME = (" The same spot with the world in the same state gets the same number whether Mario arrives, returns or is leaving; something he changed "
-             "on the way to a star - a switch pressed, an enemy beaten, an object moved - counts while it lasts. Inside one area, a spot nearer the way on "
-             "toward the star gets a higher number than a spot farther from it. Where the next step needs a move made at one spot - on, beside or at "
-             "something - a frame with Mario right at that spot, ready to make the move, gets a clearly higher number than frames with him only in the same "
-             "area. Use one decimal place.")
-
-
-FINE = (" Rate where Mario is, not what he did before: the same spot gets the same number whether he arrives, returns or is leaving. Inside one "
-        "area, a spot nearer the way on toward the star gets a higher number than a spot farther from it; give two frames the same number only "
-        "when Mario is at about the same spot. Use one decimal place.")
+FINE = FINE_GAME = (" Use one decimal place. Give comparable goal states comparable scores, including after a change of scene. "
+                    "When the score changes, ground it in evidence that the player has gained or lost progress toward the goal.")
 
 
 AHEAD = (" For every frame also say where Mario should head next from there to get on toward that star: the next place on the way, one a player "

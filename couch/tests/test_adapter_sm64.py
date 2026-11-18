@@ -698,3 +698,23 @@ def test_lineage_save_keeps_every_star_any_body_saved_in_a_file_the_game_accepts
     assert merge_saves([lineage, tmp_path / "missing.bin"], tmp_path / "sim9" / "sm64_save_file.bin") == 2
     assert (tmp_path / "sim9" / "sm64_save_file.bin").read_bytes() == out
     assert merge_saves([tmp_path / "sim1" / "sm64_save_file.bin"], tmp_path / "x.bin") == -1 and not (tmp_path / "x.bin").exists()
+
+
+def test_telem_keeps_optional_signed_camera_yaw_in_eval_archive(tmp_path):
+    from couch.adapter.sm64_rt import TELEM
+    from scripts.one import Telem
+
+    packet = np.zeros(2, dtype=TELEM)
+    packet["cam_yaw"] = [16384, -32768]
+    packet["z"] = [17., 32.]
+    for available in [True, False]:
+        run = tmp_path / str(available)
+        store = Telem(run)
+        data = packet if available else {k: packet[k] for k in packet.dtype.names if k != "cam_yaw"}
+        store.add(3, data)
+        store.flush()
+        with np.load(run / "telem/t00000003.npz") as archive:
+            assert ("cam_yaw" in archive) == available
+            assert archive["pos"][0, :, 2].tolist() == [17., 32.]
+            if available:
+                assert archive["cam_yaw"].tolist() == [[16384, -32768]]

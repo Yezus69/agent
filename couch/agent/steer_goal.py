@@ -129,10 +129,11 @@ def token_goal_scores(net, current_tokens, goal_tokens, current_e=None):
         return torch.cat(scores).reshape(*shape[:-3], STICK)
 
 
-def screen_basis(net):
+def screen_basis(net, *, dynamics=True):
     signature = hashlib.sha256(json.dumps(net.cfg, sort_keys=True).encode())
+    layers = ("enc.", "inp_", "blocks.", "norm.", "mem.", "mem_out.") + (("dyn.", "dyn2.") if dynamics else ("slopes",))
     for name, value in net.state_dict().items():
-        if name.startswith(("enc.", "inp_", "blocks.", "norm.", "mem.", "mem_out.", "dyn.", "dyn2.")):
+        if name.startswith(layers):
             signature.update(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
     return signature.hexdigest()
 
