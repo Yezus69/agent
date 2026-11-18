@@ -365,6 +365,8 @@ def fit_state(net, sd):
         net.steer_grid_count.zero_()
     if "retry.armed" not in keep:
         net.retry.armed.zero_()
+    if "retry.family_gain" not in keep:
+        net.retry.family_gain.zero_()
     if "intent_folded" not in keep:
         net.intent_folded.zero_()
     if "intent_stick" not in keep:
@@ -373,7 +375,7 @@ def fit_state(net, sd):
     missing = [k for k in own if k not in keep]
     bad = [k for k in missing if not k.startswith(NEW + ("retry.",))]
     if net.retry.armed:
-        bad.extend(k for k in missing if k.startswith("retry."))
+        bad.extend(k for k in missing if k.startswith("retry.") and k != "retry.family_gain")
     if net.intent_folded and "intent_stick" in missing:
         bad.append("intent_stick")
     if net.steer_chunks.item() > 0:

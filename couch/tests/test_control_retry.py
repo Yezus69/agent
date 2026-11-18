@@ -1,3 +1,6 @@
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
 
@@ -55,3 +58,58 @@ def test_empty_and_unverified_receipts_cannot_activate_retry():
         fit_retry(h, pad, pad, bad, bad, group, randomized=torch.tensor([True]))
     with pytest.raises(ValueError, match="randomized"):
         fit_retry(h, pad, pad, bad, bad, group, randomized=torch.tensor([1]))
+
+
+def test_pooled_effect_uses_random_assignments_and_keeps_repeat_as_its_control():
+    half = Path(__file__).resolve().parents[2] / "runs/lab/Astra/20261117/plan/retry_collection/half"
+    files = sorted(half.glob("A?/rows_*.npz"))
+    if not files:
+        pytest.skip("native randomized first-half recordings are not installed")
+    blocks = []
+    for file in files:
+        with np.load(file) as data:
+            blocks.append({k: data[k] for k in ("h", "original_pad", "detour_pad", "before", "after")} |
+                          dict(body=data["body"] + 1000 * int(file.parent.name[1:]), randomized=data["randomized"] & data["delivered"]))
+    rows = {k: np.concatenate([d[k] for d in blocks]) for k in blocks[0]}
+    learned, report = fit_retry(**rows, pool_actuators=True)
+    assert report["family_counts"] == [110, 102, 107]
+    assert learned["family_gain"][0] > 0 and learned["family_gain"][1] == 0
+    shuffled, _ = fit_retry(**rows, pool_actuators=True, shuffle_seed=26113490)
+    assert not shuffled
+
+
+def test_automatic_family_requires_transfer_to_later_randomized_receipts():
+    from couch.agent.control_retry import _future_family
+    root = Path(__file__).resolve().parents[2] / "runs/lab/Astra/20261117/plan/retry_collection"
+    files = sorted(root.glob("play/A?/retry/rows_*.npz"))
+    if not (root / "play/receipts.json").is_file() or not files:
+        pytest.skip("complete native recovery trials are not installed")
+    parts = []
+    for path in files:
+        worker = int(path.parents[1].name[1:])
+        with np.load(path) as z:
+            assert z["randomized"].all()
+            parts.append(dict(a=z["original_pad"], b=z["detour_pad"], y=z["after"]-z["before"],
+                              stream=np.full(len(z["start"]), worker), start=z["start"], body=z["body"], admitted=z["delivered"]))
+    p = {k: torch.from_numpy(np.concatenate([v[k] for v in parts])) for k in parts[0]}
+    p["body"] = torch.stack((p["stream"], p["body"]), 1).unique(dim=0, return_inverse=True)[1]
+    p["y"] = p["y"].float()
+    learned, report = _future_family(**p, span=18, report={})
+    check = report["future_family"]
+    assert learned["family_gain"][0] > 0 and learned["family_gain"][1] == 0
+    assert (check["held"], check["delivered"]["rows"], check["bodies"], check["family"]) == (468, 459, 96, 1)
+    assert min(check['all_assigned'][k][1] for k in ('vs_repeat', 'vs_shuffle')) > 0
+
+    rng = torch.Generator().manual_seed(26113490)
+    for g in p["body"].unique():
+        rows = (p["body"] == g).nonzero().flatten()
+        later = rows[p["start"][rows].argsort()][len(rows)//2:]
+        shuffled = later[torch.randperm(len(later), generator=rng)]
+        p["a"][later], p["b"][later] = p["a"][shuffled], p["b"][shuffled]
+    unarmed, falsified = _future_family(**p, span=18, report={})
+    assert falsified["future_family"]["family"] == check["family"] and not unarmed
+    from couch.agent.retry import RetryHead
+    head = RetryHead(4)
+    head.install(learned)
+    head.install(unarmed)
+    assert head.armed and torch.equal(head.family_gain, learned["family_gain"])

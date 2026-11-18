@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+import shutil
+
 import numpy as np
 import pytest
 import torch
@@ -10,14 +13,17 @@ class NativeBuffers(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.cfg = {}
+        self.retry = SimpleNamespace(family_gain=torch.zeros(2))
         self.register_buffer("words", torch.zeros(1, 1))
         self.register_buffer("steer_grid_count", torch.tensor(1))
         self.register_buffer("steer_grid_actions", torch.zeros(STICK, 3))
         self.steer_grid_actions[12, -1] = -1
 
 
-def run_trial(path, monkeypatch, event=None, collect=True):
+def run_trial(path, monkeypatch, event=None, collect=True, family=None):
     model = NativeBuffers()
+    if family is not None:
+        model.retry.family_gain = torch.tensor(family)
     seed = next(s for s in range(10) if np.random.default_rng(s + 601).integers(3) == 1)
     trial = Retry(model, 1, 3, seed, path, collect)
     original = np.array([[9, 0, 1, 0, 0, 0, 0, 0]], np.uint8)
@@ -95,6 +101,14 @@ def test_frozen_retry_never_processes_optical_frames(tmp_path, monkeypatch):
     assert reads == [(3, 0, 3)] and data is None
 
 
+@pytest.mark.parametrize("gain,stick_changed", [([.2, 0.], True), ([0., .2], False)])
+def test_learned_actuator_family_only_changes_that_controller_factor(tmp_path, monkeypatch, gain, stick_changed):
+    _, original, _, out, _ = run_trial(tmp_path, monkeypatch, collect=False, family=gain)
+    changes = out[3] != original
+    assert changes.sum() == 1 and bool(changes[0]) == stick_changed
+    np.testing.assert_array_equal(out[6], original)
+
+
 @pytest.mark.parametrize("tick,continues", [(4, True), (5, False), (7, True)])
 def test_realtime_control_accepts_a_mixed_frame_only_while_switching(tmp_path, monkeypatch, tick, continues):
     _, _, _, out, _ = run_trial(tmp_path, monkeypatch, ("mixed", tick), collect=False)
@@ -125,3 +139,22 @@ def test_before_anchor_requires_a_continuously_available_screen(tmp_path, monkey
     assert data["start"].item() == 6 and list(out)[0] == 6
     assert reads == [(6, 3, 6)]
     assert not data["completed"].item()
+
+
+def test_reloaded_receipt_shards_keep_the_same_clock_and_distinct_runs_keep_their_own(tmp_path, monkeypatch):
+    net, _, row, _, _ = run_trial(tmp_path, monkeypatch)
+    initial = tmp_path / "retry"
+    prefix = tmp_path / "prefix"
+    shutil.copytree(initial, prefix)
+    later = {**row, "start": row["start"] + 10}
+    np.savez(initial / "rows_000000013_0000.npz", **later)
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.copy(initial / "source.json", other / "source.json")
+    np.savez(other / "rows_000000003_0000.npz", **{**row, "before": row["before"] + 1})
+    rows, digest, _ = load_trials([prefix, other, initial], net, 3)
+    swapped, other_digest, _ = load_trials([initial, other], net, 3)
+    assert digest == other_digest and len(rows["start"]) == 3
+    assert np.array_equal(rows["stream"], swapped["stream"])
+    assert sorted(np.unique(rows["stream"], return_counts=True)[1]) == [1, 2]
+    assert len(np.unique(rows["body"])) == 1 and rows["assigned"].all()

@@ -1,3 +1,5 @@
+from operator import index
+
 import torch
 import torch.nn.functional as F
 
@@ -124,7 +126,8 @@ def _lower(values):
 
 
 @torch.no_grad()
-def fit_retry(h, original_pad, detour_pad, before, after, body, *, randomized=None):
+def fit_retry(h, original_pad, detour_pad, before, after, body, *, randomized=None, pool_actuators=False, shuffle_seed=None,
+              start=None, stream=None, span=0, assigned=None):
     h, a, b, before, after, group = [torch.as_tensor(v, device="cpu").detach()
                                       for v in (h, original_pad, detour_pad, before, after, body)]
     if h.ndim != 2 or h.shape[1] < 3 or a.shape != (len(h), NB + 1) or b.shape != a.shape:
@@ -140,8 +143,19 @@ def fit_retry(h, original_pad, detour_pad, before, after, body, *, randomized=No
         selected = torch.as_tensor(randomized, device="cpu")
         if selected.shape != (len(h),) or selected.dtype != torch.bool:
             raise ValueError("randomized must explicitly identify each experimentally assigned trial")
-    rows = int(selected.sum())
-    h, a, b, before, after, group = [v[selected] for v in (h, a, b, before, after, group)]
+    admitted = selected
+    assigned = admitted if assigned is None else torch.as_tensor(assigned, device="cpu")
+    if assigned.dtype != torch.bool or assigned.shape != admitted.shape or (admitted & ~assigned).any():
+        raise ValueError("delivered randomized retries must be a subset of all randomized assignments")
+    if start is not None:
+        start = torch.as_tensor(start, device="cpu")
+        stream = torch.zeros_like(start) if stream is None else torch.as_tensor(stream, device="cpu")
+        if (start.shape != group.shape or stream.shape != group.shape or start.dtype not in integers or
+                stream.dtype not in integers or (start[assigned] < 0).any() or index(span) < 1):
+            raise ValueError("expected a native decision tick, recording and positive response horizon")
+        start, stream = start[assigned].long(), stream[assigned].long()
+    h, a, b, before, after, group = [v[assigned] for v in (h, a, b, before, after, group)]
+    admitted = admitted[assigned]
     h, a, b, before, after, group = h.float(), a.long(), b.long(), before.float(), after.float(), group.long()
     if any(not torch.isfinite(v).all() for v in (h, before, after)):
         raise ValueError("randomized trials need finite predecision states and both registered response measurements")
@@ -150,10 +164,85 @@ def fit_retry(h, original_pad, detour_pad, before, after, body, *, randomized=No
             raise ValueError("native pad components outside their vocabulary")
     if ((a != b).sum(1) > 1).any():
         raise ValueError("a randomized retry must repeat or change one controller component")
-    report = dict(assigned=rows, controls=int((a == b).all(1).sum()), bodies=len(group.unique()), armed=False)
-    if not rows:
+    y = after - before
+    report = dict(assigned=int(admitted.sum()), controls=int(((a == b).all(1) & admitted).sum()),
+                  bodies=len(group[admitted].unique()), armed=False)
+    if not admitted.any():
         return {}, {**report, "reason": "no explicitly randomized retry receipts"}
-    return _validate(h, a, b, before, after, group, report)
+    if pool_actuators:
+        return _families(a[admitted], b[admitted], y[admitted], group[admitted], report, shuffle_seed)
+    weights, report = _validate(*(v[admitted] for v in (h, a, b, before, after, group)), report)
+    if weights or start is None:
+        return weights, report
+    return _future_family(a, b, y, group, start, stream, span, admitted, report)
+
+
+def _families(a, b, y, body, report, shuffle_seed):
+    kind = torch.where((a == b).all(1), 0, torch.where(a[:, 0] != b[:, 0], 1, 2))
+    groups, ix = body.unique(return_inverse=True)
+    if shuffle_seed is not None:
+        rng = torch.Generator().manual_seed(shuffle_seed)
+        for g in range(len(groups)):
+            rows = (ix == g).nonzero().flatten()
+            kind[rows] = kind[rows[torch.randperm(len(rows), generator=rng)]]
+    draws = F.one_hot(kind, 3).float()
+    counts = torch.zeros(len(groups), 3).index_add_(0, ix, draws)
+    sums = torch.zeros_like(counts).index_add_(0, ix, draws * y[:, None])
+    report.update(family_counts=counts.sum(0).int().tolist(), family_means=(sums.sum(0) / counts.sum(0).clamp_min(1)).tolist())
+    if ((counts > 0).sum(0) < 6).any():
+        return {}, {**report, "reason": "insufficient independently randomized actuator families"}
+    held_mean = ((sums.sum(0) - sums) / (counts.sum(0) - counts))[ix]
+    corrected = held_mean + 3 * draws * (y[:, None] - held_mean)
+    values = torch.zeros_like(counts).index_add_(0, ix, corrected) / counts.sum(1, keepdim=True)
+    effects = [_lower(v) for v in (values[:, 1:] - values[:, :1]).T]
+    gain = torch.tensor([max(0., effect[1]) for effect in effects])
+    report.update(family_gain=effects, armed=bool(gain.any()))
+    return ({"family_gain": gain} if report["armed"] else {}), report
+
+
+def _future_family(a, b, y, body, start, stream, span, admitted, report):
+    train_rows = []
+    held = torch.zeros_like(admitted)
+    recordings = torch.stack((stream, body), 1)
+    for key in recordings.unique(dim=0):
+        rows = (recordings == key).all(1).nonzero().flatten()
+        rows = rows[start[rows].argsort()]
+        if (start[rows][1:] == start[rows][:-1]).any():
+            raise ValueError("duplicate retry at the same recording, body and decision tick")
+        past, future = rows[:len(rows)//2], rows[len(rows)//2:]
+        train_rows.append(past[admitted[past] & (start[past] + 2*span < start[future[0]] - span)])
+        held[future] = True
+    train = torch.cat(train_rows)
+    check = dict(train=len(train), held=int(held.sum()), bodies=len(body[held].unique()))
+    report = {**report, "future_family": check}
+    if check["bodies"] < 30 or not len(train):
+        return {}, report
+    args = [v[train] for v in (a, b, y, body)]
+    candidate, first = _families(*args, {}, None)
+    sham, _ = _families(*args, {}, 26113490)
+    if not candidate:
+        return {}, report
+    choice = 1 + int(candidate["family_gain"].argmax())
+    control = 1 + int(sham["family_gain"].argmax()) if sham else 0
+    check.update(family=choice, shuffled_family=control)
+    means = torch.tensor(first["family_means"])
+    kind = torch.where((a == b).all(1), 0, torch.where(a[:, 0] != b[:, 0], 1, 2))
+    values = means + 3 * F.one_hot(kind, 3) * (y[:, None] - means)
+    gain = values[:, choice, None] - values[:, [0, control]]
+    for name, take in (("all_assigned", held), ("delivered", held & admitted)):
+        groups, ix, counts = body[take].unique(return_inverse=True, return_counts=True)
+        if len(groups) < 30 or any(len(body[take & (kind == c)].unique()) < 6 for c in (0, choice, control)):
+            return {}, report
+        per_body = torch.zeros(len(groups), 2).index_add_(0, ix, gain[take]) / counts[:, None]
+        repeat, shuffled = map(_lower, per_body.T)
+        check[name] = dict(rows=int(take.sum()), bodies=len(groups), vs_repeat=repeat, vs_shuffle=shuffled)
+        if min(repeat[1], shuffled[1]) <= 0:
+            return {}, report
+    weights, full = _families(a[admitted], b[admitted], y[admitted], body[admitted], {}, None)
+    if not weights or weights["family_gain"][choice-1] <= 0:
+        return {}, report
+    weights["family_gain"][torch.arange(len(weights["family_gain"])) != choice-1] = 0
+    return weights, {**report, "armed": True, "reason": "pooled actuator verified on later randomized trials", "refit": full}
 
 
 def _validate(h, a, b, before, after, group, report):

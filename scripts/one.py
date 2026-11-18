@@ -1331,7 +1331,7 @@ def learner(cfg, arrays, rarrays=None, varrays=None):
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
     w = weights_for(a) | {"taught": [k for k, g in enumerate(goals) if a.judge_every > 0 and a.judge_tokens > 0 and (not a.teach.strip() or g in [x.strip() for x in a.teach.split("|")])]}
-    calibration = {k: s[k] for k in ("screen_fit", "token_goal", "retry_sources") if k in s}
+    calibration = {k: s[k] for k in ("screen_fit", "token_goal", "retry_sources", "retry_fit") if k in s}
     save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates, "goals": goals} | calibration | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
@@ -1615,7 +1615,7 @@ def rl_learn(a):
     publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": int(s0.get("updates", 0)),
              "rl_updates": int(s0.get("rl_updates", 0)) + updates, "goals": s0.get("goals", []),
              "rl_opt": opt.state_dict(), "rl_scale": scale,
-             **{k: s0[k] for k in ("screen_fit", "token_goal", "retry_sources") if k in s0}}, run / "net_rl.pt")
+             **{k: s0[k] for k in ("screen_fit", "token_goal", "retry_sources", "retry_fit") if k in s0}}, run / "net_rl.pt")
     torch.save(vault.lives, run / "vault.pt")
 
 
@@ -3226,6 +3226,8 @@ def fit_control_command(cmd, argv):
     ap.add_argument("--ckpt", type=Path, required=True, help="native One checkpoint to resume")
     if cmd == "fit-retry":
         ap.add_argument("--batch", nargs="+", type=Path, required=True, help="native retry receipt directories to combine")
+        ap.add_argument("--pool-actuators", action="store_true", help="learn the shared recovery effect of varying each type of controller input")
+        ap.add_argument("--shuffle-seed", type=int, help="shuffle actuator family assignments within player for a matched control")
     else:
         ap.add_argument("--batch", type=Path, required=True,
                         help=("complete replay batch to refit from: " if token_goal else "NPZ containing ") + ", ".join(keys))
@@ -3271,8 +3273,14 @@ def fit_control_command(cmd, argv):
         ap.error("fit batch SHA-256 does not match the expected digest")
     if cmd == "fit-retry":
         from couch.agent.control_retry import fit_retry
-        weights, result["fit"] = fit_retry(**rows)
+        if args.shuffle_seed is not None and not args.pool_actuators:
+            ap.error("retry family shuffling requires --pool-actuators")
+        weights, result["fit"] = fit_retry(**rows, pool_actuators=args.pool_actuators, shuffle_seed=args.shuffle_seed)
         net.retry.install(weights)
+        if weights:
+            with args.ckpt.open("rb") as parent:
+                checkpoint["retry_fit"] = {"parent_sha256": hashlib.file_digest(parent, "sha256").hexdigest(),
+                                           "batch_sha256": digest, "fit": result["fit"]}
         result["checkpoint_armed"] = bool(net.retry.armed)
     elif cmd == "fit-transition":
         from couch.agent.goal_transition import fit_observations
