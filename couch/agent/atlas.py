@@ -78,7 +78,8 @@ class Atlas:
         n0, out = self.n, np.full(len(life), np.nan, np.float32)
         vh = vw.half()
         if n0:
-            top = (vh @ self.V[:n0].T).float().topk(min(self.k, n0), dim=1)
+            m = min(self.cap, -(-n0 // 65536) * 65536)                  # whole blocks: the unused rows are zero and match nothing,
+            top = (vh @ self.V[:m].T).float().topk(self.k, dim=1)       # and the product keeps one size while the store fills a block
             tv, ti = top.values.cpu().numpy(), top.indices.cpu().numpy()
         for i in np.flatnonzero(lit):
             idx, sim = (ti[i][tv[i] >= self.area], tv[i][tv[i] >= self.area]) if n0 else (np.zeros(0, np.int64), np.zeros(0, np.float32))
