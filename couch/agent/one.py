@@ -17,7 +17,8 @@ ZD = 64
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.")
-HEADS = ("pi.", "eff.", "fast_", "v.", "reach.", "rs_")
+HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_")
+SW0 = -1.126
 NRS = 3
 
 
@@ -37,43 +38,51 @@ def eff_of(a):
 
 def policy(logits):
     p = 0.99 * logits[..., :STICK].float().softmax(-1) + 0.01 / STICK
-    b = 0.98 * torch.sigmoid(logits[..., STICK:].float()) + 0.01
-    return p, b
+    b = 0.98 * torch.sigmoid(logits[..., STICK:NA].float()) + 0.01
+    return p, b, 0.98 * torch.sigmoid(logits[..., NA].float()) + 0.01
 
 
 def probs(logits):
-    return torch.cat(policy(logits), -1)
+    p, b, s = policy(logits)
+    return torch.cat([p, b, s[..., None]], -1)
 
 
-def logp(logits, a):
-    p, b = policy(logits)
+def pad_logp(p, b, a):
     s, bits = a[..., 0].long(), (a[..., 1:1 + NB] > 0).float()
-    return p.log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + (bits * b.log() + (1 - bits) * (1 - b).log()).sum(-1)
+    return p.clamp(min=1e-6).log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + (bits * b.clamp(min=1e-6).log() + (1 - bits) * (1 - b).clamp(min=1e-6).log()).sum(-1)
 
 
-def logp_probs(pp, a):
-    s, bits = a[..., 0].long(), (a[..., 1:1 + NB] > 0).float()
-    ps = pp[..., :STICK].float().gather(-1, s.unsqueeze(-1)).squeeze(-1)
-    b = pp[..., STICK:].float()
-    return ps.clamp(min=1e-6).log() + (bits * b.clamp(min=1e-6).log() + (1 - bits) * (1 - b).clamp(min=1e-6).log()).sum(-1)
+def logp(logits, a, sw):
+    p, b, s = policy(logits)
+    return torch.where(sw, s.log() + pad_logp(p, b, a), (1 - s).log())
+
+
+def switch_of(pp):
+    return (pp[..., NA].float() if pp.shape[-1] > NA else torch.full(pp.shape[:-1], 0.25, device=pp.device)).clamp(1e-6, 1 - 1e-6)
+
+
+def logp_probs(pp, a, sw):
+    s = switch_of(pp)
+    return torch.where(sw, s.log() + pad_logp(pp[..., :STICK].float(), pp[..., STICK:NA].float(), a), (1 - s).log())
 
 
 def sample(logits, gen=None):
-    p, b = policy(logits)
-    s = torch.multinomial(p.reshape(-1, STICK), 1, generator=gen).reshape(p.shape[:-1])
-    return torch.cat([s.unsqueeze(-1), torch.bernoulli(b, generator=gen).long()], -1).to(torch.uint8)
+    p, b, s = policy(logits)
+    stick = torch.multinomial(p.reshape(-1, STICK), 1, generator=gen).reshape(p.shape[:-1])
+    return torch.cat([stick.unsqueeze(-1), torch.bernoulli(b, generator=gen).long()], -1).to(torch.uint8), torch.bernoulli(s, generator=gen).bool()
 
 
 def entropy(logits):
-    p, b = policy(logits)
-    return -(p * p.log()).sum(-1) - (b * b.log() + (1 - b) * (1 - b).log()).sum(-1)
+    p, b, s = policy(logits)
+    hp = -(p * p.log()).sum(-1) - (b * b.log() + (1 - b) * (1 - b).log()).sum(-1)
+    return -(s * s.log() + (1 - s) * (1 - s).log()) + s * hp
 
 
 def kl_probs(pp, logits):
-    p0 = pp[..., :STICK].float().clamp(min=1e-6)
-    b0 = pp[..., STICK:].float().clamp(1e-6, 1 - 1e-6)
-    p1, b1 = policy(logits)
-    return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), switch_of(pp)
+    p1, b1, s1 = policy(logits)
+    kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+    return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
 
 
 def symlog(x):
@@ -151,6 +160,9 @@ class Net(nn.Module):
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 2 * BINS))
         self.reach = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, ZD))
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
+        self.sw = nn.Linear(512, 1)
+        nn.init.zeros_(self.sw.weight)
+        nn.init.constant_(self.sw.bias, SW0)
         for m in (self.eff, self.v[-1], self.rs_pi, self.rs_v):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
@@ -177,7 +189,9 @@ class Net(nn.Module):
         x = self.pi[0](h) + self.eff(e.to(h.dtype))
         if rs is not None:
             x = x + self.rs_pi(rs_feat(rs).to(x.dtype))
-        return self.pi[2](self.pi[1](x)).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
+        y = self.pi[1](x)
+        pad = self.pi[2](y).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
+        return torch.cat([pad, self.sw(y).float()], -1)
 
     def critic(self, h, th, rs=None):
         if rs is not None:
@@ -338,7 +352,7 @@ class Reach:
                 self.zs[i, (self.cnt[i] - m + j) % self.smooth] = z[len(z) - m + j]
 
 
-TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
+TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "rs": ((2,), np.float16)}
 
 
@@ -472,15 +486,16 @@ def parts(net, th, bt, P, gamma):
     a = pad[:, P:P + T]
     lid, cut = bt["lid"], bt["cut"]
     same = lid[:, P + 1:P + T + 1] == lid[:, P:P + T]
-    return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, lp=logp(lg, a), f=bt["fresh"][:, P:P + T] & bt["lit"][:, P:P + T],
+    sw = bt["fresh"][:, P:P + T]
+    return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, lp=logp(lg, a, sw), f=bt["lit"][:, P:P + T],
                 valid=bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 disc=gamma * (same & ~cut[:, P + 1:P + T + 1]).float())
 
 
 def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0):
     q = parts(net, th, bt, P, gamma)
-    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"])
-    rho = torch.where(q["f"], (q["lp"].detach() - lmu).clamp(max=20).exp(), torch.ones_like(lmu))
+    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"], q["sw"])
+    rho = (q["lp"].detach() - lmu).clamp(max=20).exp()
     vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * q["valid"], lam)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
@@ -493,7 +508,7 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
     with torch.no_grad():
-        ps, _ = policy(q["lg"])
+        ps = policy(q["lg"])[0]
         st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
               "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
               "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(nd), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}

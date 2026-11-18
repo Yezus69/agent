@@ -52,12 +52,13 @@ def main():
         ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i]) for i in range(len(bt["rew"]))])[:, EFF:EFF + a.T]
         bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
         q0, q1 = parts(s, th, bt, EFF, a.gamma), parts(e, th, bt, EFF, a.gamma)
-        m = (q0["valid"] & q0["f"])
+        m = q0["valid"] & q0["f"] & q0["sw"]
         paid = m & (q0["r"] > 0)
         acc["kl"].append(float(kl_probs(probs(q0["lg"]), q1["lg"])[m].mean()))
         for j, q in ((0, q0), (1, q1)):
-            p, b = policy(q["lg"])
+            p, b, sw = policy(q["lg"])
             acc[f"still{j}"].append(float(p[..., STILL][m].mean()))
+            acc.setdefault(f"switch{j}", []).append(float(sw[m].mean()))
             acc[f"ent{j}"].append(float(entropy(q["lg"])[m].mean()))
             acc[f"press{j}"].append(b[m].mean(0).cpu().numpy())
         dl = q1["lp"] - q0["lp"]
@@ -77,6 +78,7 @@ def main():
            "still": [round(float(np.mean(acc["still0"])), 4), round(float(np.mean(acc["still1"])), 4)],
            "entropy": [round(float(np.mean(acc["ent0"])), 4), round(float(np.mean(acc["ent1"])), 4)],
            "press_start": np.mean(acc["press0"], 0).round(4).tolist(), "press_end": np.mean(acc["press1"], 0).round(4).tolist(),
+           "switch": [round(float(np.mean(acc["switch0"])), 4), round(float(np.mean(acc["switch1"])), 4)],
            "logp_change_paid_rows": round(float(np.nanmean(acc["dlogp_paid"])), 5), "logp_change_unpaid_rows": round(float(np.mean(acc["dlogp_unpaid"])), 5),
            "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4)},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}

@@ -21,7 +21,7 @@ def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
     tp = Tape(str(tmp_path / "t"), n, d, 64, create=True)
     for t in range(EFF + T + 1):
         tp.open(t)
-        tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
+        tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
                 np.zeros(n, np.int32), np.ones(n, bool), np.zeros((n, 2), np.float16))
     hit = EFF + 3
     tp.pay(hit, 0, 1.0)
@@ -35,7 +35,7 @@ def test_end_cuts_the_death_row_and_drops_the_rest_of_that_life(tmp_path):
     tp = Tape(str(tmp_path / "t"), 1, 8, 64, create=True)
     for t in range(10):
         tp.open(t)
-        tp.fill(t, np.zeros((1, 8), np.float16), np.zeros((1, 1 + NB), np.uint8), np.zeros((1, NA), np.float16), np.ones(1, bool), np.ones(1, bool),
+        tp.fill(t, np.zeros((1, 8), np.float16), np.zeros((1, 1 + NB), np.uint8), np.zeros((1, NA + 1), np.float16), np.ones(1, bool), np.ones(1, bool),
                 np.full(1, 0 if t < 9 else 1, np.int32), np.ones(1, bool), np.zeros((1, 2), np.float16))
     tp.end(4, 9, 0)
     assert np.asarray(tp.cut)[:, 0].nonzero()[0].tolist() == [4]
@@ -64,3 +64,16 @@ def test_reach_pairs_skip_dark_frames_but_not_life_changes():
     nxt, near = next_lit(lit, lid)
     assert near[0].tolist() == [True, False, False, False, True, False, False]
     assert nxt[0, 0] == 3 and nxt[0, 4] == 6
+
+
+def test_switch_choice_matches_its_recorded_probabilities_and_starts_at_a_quarter():
+    from couch.agent.one import logp, logp_probs, probs, sample
+    torch.manual_seed(1)
+    net = Net("S").eval()
+    h, e = torch.randn(4000, net.d), torch.zeros(4000, EFF * NB)
+    with torch.no_grad():
+        lg = net.act(h, e)
+        pad, sw = sample(lg)
+        assert abs(float(sw.float().mean()) - 0.25) < 0.03
+        assert torch.allclose(logp(lg, pad, sw), logp_probs(probs(lg), pad, sw), atol=1e-4)
+        assert torch.allclose(logp(lg[:1], pad[:1], torch.tensor([False])), torch.log(torch.tensor([0.75])), atol=1e-3)

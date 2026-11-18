@@ -297,12 +297,10 @@ def play(a):
             gain = reach.step(net, h, lit)
             for i in np.flatnonzero(gain > 0):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
-            fresh = rng.random(n) >= a.stick
-            hp, mu = prev_pad.copy(), np.zeros((n, NA), np.float16)
-            if fresh.any():
-                pa = sample(lg, gen).cpu().numpy()
-                hp[fresh] = pa[fresh]
-                mu[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
+            pa, sw = sample(lg, gen)
+            fresh = sw.cpu().numpy()
+            hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
+            mu = probs(lg).cpu().numpy().astype(np.float16)
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
@@ -392,7 +390,7 @@ def learn(a):
         p.requires_grad_(False)
     for name, p in net.named_parameters():
         p.requires_grad_(name.startswith(HEADS))
-    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (("pi.", "eff.", "fast_", "rs_pi."), ("v.", "rs_v."), ("reach.",))]
+    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (("pi.", "eff.", "fast_", "rs_pi.", "sw."), ("v.", "rs_v."), ("reach.",))]
     opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}], eps=1e-6)
     resumed = "learn_opt" in s0 and s0.get("recipe") == recipe(a)
     if resumed:
@@ -411,7 +409,9 @@ def learn(a):
     P, T, B = EFF, a.T, a.bs
     vault = Vault(a.vault)
     if resumed and s0.get("vault") and Path(s0["vault"]).exists():
-        vault.lives = [(sc_, l | {k: np.zeros((len(l["h"]),) + TAPE[k][0], TAPE[k][1]) for k in TAPE if k not in l}) for sc_, l in torch.load(s0["vault"], weights_only=False)]
+        vault.lives = [(sc_, l | {k: np.zeros((len(l["h"]),) + TAPE[k][0], TAPE[k][1]) for k in TAPE if k not in l}
+                        | ({"mu": np.concatenate([l["mu"], np.full((len(l["mu"]), 1), 0.25, np.float16)], 1)} if l["mu"].shape[1] == NA else {}))
+                       for sc_, l in torch.load(s0["vault"], weights_only=False)]
     tapes, cursor, seen, credit = {}, {}, {}, 0.0
     updates, base = 0, int(s0.get("rl_updates", 0))
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed}, open(run / "config.json", "w"), indent=1)
@@ -554,7 +554,6 @@ def args(argv=None):
     g.add_argument("--hours", type=float, default=0.0, help="body-hours")
     g.add_argument("--frozen", type=int, default=0, help="1: fixed weights, no tape (an exam)")
     g.add_argument("--rt", type=int, default=0, help="1: real-time fleet at 10 Hz")
-    g.add_argument("--stick", type=float, default=0.75, help="share of ticks that hold the last pad")
     g.add_argument("--stuck", type=int, default=250, help="restart a game whose lives count is unreadable this many ticks")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file whose stars every game starts with; new stars are merged back")
