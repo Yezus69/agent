@@ -224,7 +224,8 @@ def play(a):
     ring_tok, ring_vw = torch.zeros(RL, n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(RL, n, 12 * K, device=dev, dtype=torch.float16)
     ring_lid, ring_ok = np.full((RL, n), -1, np.int64), torch.zeros(RL, n, dtype=torch.bool, device=dev)
     g_on, g_cmd, g_id, g_dead, g_lid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
-    g_hit = np.full(n, -1, np.int64)
+    g_hit, g_don, g_gt, g_depth, chain = np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64), {}
+    ring_new, recent, cols = np.zeros((RL, n), bool), torch.arange(min(300, RL), device=dev), torch.arange(n, device=dev)
     g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
     g_info, g_seq = [None] * n, 0
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
@@ -318,14 +319,22 @@ def play(a):
                         acc["g_" + why] += 1
                         acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_{'hit' if g_hit[i] >= 0 else 'miss'}"] += 1
                         jsonl(run / "events.jsonl", g_info[i] | {"end": int(t), "why": why, "hit": int(g_hit[i])})
+                        if why == "arrived" and g_cmd[i] and a.goal_chain and not a.goal_exam and g_info[i]["source"] != "past":
+                            chain[int(i)] = (int(g_don[i]), int(g_gt[i]), int(g_depth[i]) + 1)
                         g_on[i], g_cmd[i], g_id[i] = False, False, -1
                     k = t % RL
                     stored = lit & ~np.asarray(first, bool)
                     ring_tok[k], ring_vw[k], ring_lid[k], ring_ok[k] = tok, vw.half(), np.where(stored, lid, -1), torch.as_tensor(stored, device=dev)
-                    draw = np.flatnonzero(~g_on & stored & (rng.random(n) < a.goal_p))
-                    match = (vw[torch.as_tensor(draw, device=dev)].half() @ ring_vw.view(RL * n, -1).T).float().masked_fill(~ring_ok.view(-1), -1.0) if len(draw) and a.goal_exam != 1 else None
+                    draw, match = np.flatnonzero(~g_on & stored & (rng.random(n) < a.goal_p)), None
+                    if a.goal_exam != 1 and (len(draw) or not a.goal_exam):
+                        match = (vw.half() @ ring_vw.view(RL * n, -1).T).float().masked_fill(~ring_ok.view(-1), -1.0)
+                        if not a.goal_exam:
+                            match.view(n, RL, n)[cols[:, None], ((t - recent) % RL)[None, :], cols[:, None]] = -1.0
+                            ring_new[k] = stored & ((match >= theta).sum(-1).cpu().numpy() < a.goal_new)
+                            acc["g_new"] += int(ring_new[k].sum())
 
                     def ahead(i, hits):
+                        found = []
                         for c in hits[torch.randperm(len(hits), device=dev)[:16]].tolist():
                             ks, j = divmod(c, n)
                             s_ = t - ((t - ks) % RL)
@@ -333,12 +342,52 @@ def play(a):
                             kg = (s_ + fw) % RL
                             if fw < fw_lo or (j == i and ring_lid[ks, j] == lid[i]) or (ring_lid[np.arange(s_, s_ + fw + 1) % RL, j] != ring_lid[ks, j]).any() or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
                                 continue
-                            yield s_ + fw, j, kg
+                            on_ = np.arange(s_ + 1, min(s_ + a.goal_far, t)) % RL
+                            found.append((bool((ring_new[on_, j] & (ring_lid[on_, j] == ring_lid[ks, j])).any()), s_ + fw, j, kg))
+                        lead = [f for f in found if f[0]]
+                        if lead and not a.goal_exam and rng.random() < a.goal_lead:
+                            acc["g_lead"] += 1
+                            found = [lead[int(rng.integers(len(lead)))]] + found
+                        return [f[1:] for f in found]
 
-                    for r, i in enumerate(draw):
+                    def assign(i, picks, source, depth=0):
+                        nonlocal g_seq
+                        arm, pick = "a", 0
+                        info = {"kind": "reach", "body": i, "tick": int(t), "source": source, "goal_ticks": [int(q[0]) for q in picks] + [-1] * (2 - len(picks)), "goal_bodies": [int(q[1]) for q in picks] + [-1] * (2 - len(picks)),
+                                "deadline": int(t + a.goal_dead), "id": int(g_seq), "depth": depth}
+                        if a.goal_exam:
+                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15)))]
+                            info["assigned"] = arm if arm in ("a", "b") else ("a", "b")[int(rng.integers(2))]
+                            pick = int(info["assigned"] == "b")
+                        elif not depth and rng.random() < a.goal_off:
+                            arm = "off"
+                        g_t, j, kg = picks[pick]
+                        src = j
+                        if arm == "swap":
+                            src = int((j + 1 + rng.integers(n - 1)) % n)
+                            if ring_lid[kg, src] < 0:
+                                return
+                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth
+                        g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
+                        g_info[i] = info | {"arm": arm}
+                        if tape is not None and g_cmd[i]:
+                            tape.assign(int(g_seq), g_tok[i].cpu().numpy())
+                        g_seq += 1
+                        acc["g_start"] += 1
+
+                    for i, (j, g0, depth) in list(chain.items()):
+                        del chain[i]
+                        g1 = min(g0 + int(rng.integers(fw_lo, fw_hi + 1)), t - 1)
+                        if g_on[i] or not stored[i] or g1 - g0 < fw_lo or g0 <= t - RL or (ring_lid[np.arange(g0, g1 + 1) % RL, j] != ring_lid[g0 % RL, j]).any() or ring_lid[g0 % RL, j] < 0:
+                            continue
+                        if float((vw[i] * ring_vw[g1 % RL, j]).sum()) < theta - 0.1:
+                            assign(i, [(g1, j, g1 % RL)], "chain", depth)
+                    for i in draw:
                         i, picks, source = int(i), [], "fork"
+                        if g_on[i]:
+                            continue
                         if match is not None:
-                            for g_t, j, kg in ahead(i, torch.nonzero(match[r] >= theta).flatten()):
+                            for g_t, j, kg in ahead(i, torch.nonzero(match[i] >= theta).flatten()):
                                 if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < theta - 0.1):
                                     picks.append((g_t, j, kg))
                                 if len(picks) == (2 if a.goal_exam == 2 else 1):
@@ -351,31 +400,8 @@ def play(a):
                                     picks.append((t - la, i, kg))
                                 if not a.goal_exam:
                                     break
-                        if len(picks) < (2 if a.goal_exam else 1):
-                            continue
-                        arm, pick = "a", 0
-                        info = {"kind": "reach", "body": i, "tick": int(t), "source": source, "goal_ticks": [int(q[0]) for q in picks] + [-1] * (2 - len(picks)), "goal_bodies": [int(q[1]) for q in picks] + [-1] * (2 - len(picks)),
-                                "deadline": int(t + a.goal_dead), "id": int(g_seq)}
-                        if a.goal_exam:
-                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15)))]
-                            info["assigned"] = arm if arm in ("a", "b") else ("a", "b")[int(rng.integers(2))]
-                            pick = int(info["assigned"] == "b")
-                        elif rng.random() < a.goal_off:
-                            arm = "off"
-                        _, j, kg = picks[pick]
-                        src = j
-                        if arm == "swap":
-                            src = int((j + 1 + rng.integers(n - 1)) % n)
-                            if ring_lid[kg, src] < 0:
-                                continue
-                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1
-                        g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
-                        g_info[i] = info | {"arm": arm}
-                        if tape is not None and g_cmd[i]:
-                            tape.assign(int(g_seq), g_tok[i].cpu().numpy())
-                        g_seq += 1
-                        acc["g_start"] += 1
-                        acc["g_" + source] += 1
+                        if len(picks) == (2 if a.goal_exam else 1):
+                            assign(i, picks, source)
                     on = np.flatnonzero(g_on & g_cmd)
                     if len(on):
                         idx = torch.as_tensor(on, device=dev)
@@ -715,6 +741,10 @@ def args(argv=None):
     g.add_argument("--goal-ahead", default="20,60", help="how many ticks after a matching stored frame the goal view is taken from")
     g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
     g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
+    g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
+    g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
+    g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
+    g.add_argument("--goal-far", type=int, default=600, help="how many ticks ahead on a stored life a new place is looked for")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)
     g.add_argument("--bs", type=int, default=96)
