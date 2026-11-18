@@ -384,7 +384,7 @@ def learn(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, missing = load_net(a.ckpt, dev)
     lam = float(s0.get("reach_lam", 1.0))
-    if any(k.startswith("reach.") for k in missing):
+    if any(k.startswith("reach.") for k in missing) or a.reach_reset:
         lam = load_reach(net, a.reach_init)
     trunk = trunk_hash(net)
     prior = copy.deepcopy(net).eval()
@@ -392,7 +392,7 @@ def learn(a):
         p.requires_grad_(False)
     for name, p in net.named_parameters():
         p.requires_grad_(name.startswith(HEADS))
-    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (("pi.", "eff.", "fast_"), ("v.",), ("reach.",))]
+    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (("pi.", "eff.", "fast_", "rs_pi."), ("v.", "rs_v."), ("reach.",))]
     opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}], eps=1e-6)
     resumed = "learn_opt" in s0 and s0.get("recipe") == recipe(a)
     if resumed:
@@ -411,7 +411,7 @@ def learn(a):
     P, T, B = EFF, a.T, a.bs
     vault = Vault(a.vault)
     if resumed and s0.get("vault") and Path(s0["vault"]).exists():
-        vault.lives = torch.load(s0["vault"], weights_only=False)
+        vault.lives = [(sc_, l | {k: np.zeros((len(l["h"]),) + TAPE[k][0], TAPE[k][1]) for k in TAPE if k not in l}) for sc_, l in torch.load(s0["vault"], weights_only=False)]
     tapes, cursor, seen, credit = {}, {}, {}, 0.0
     updates, base = 0, int(s0.get("rl_updates", 0))
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed}, open(run / "config.json", "w"), indent=1)
@@ -442,6 +442,7 @@ def learn(a):
                     tapes[name] = None
                     continue
                 tapes[name], cursor[name] = tp, [max(0, tp.t - tp.c + 1), np.full(tp.n, -1, np.int64), np.full(tp.n, -1, np.int64)]
+                seen.setdefault(name, max(0, tp.t - a.lag - 4 * a.T))
             for name, tp in tapes.items():
                 if tp is None:
                     continue
@@ -536,6 +537,7 @@ def args(argv=None):
     ap.add_argument("--learn", type=int, default=0, help="1: the learner process that reads the actors' tapes in --pool and publishes heads there")
     ap.add_argument("--pool", default="", help="folder of actor tapes and the published heads (put it in /dev/shm)")
     ap.add_argument("--reach-init", default="", help="reach weights for a checkpoint that has none (runs/lab/One-explore/20261118/psi_init.pt)")
+    ap.add_argument("--reach-reset", type=int, default=0, help="learner: replace the checkpoint's reach head with --reach-init")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--minutes", type=float, default=0.0)
