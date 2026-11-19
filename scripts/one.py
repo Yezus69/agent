@@ -39,6 +39,15 @@ def recipe(a, pain_weights=None):
     return reward
 
 
+def task_rewards(net, a):
+    if a.objective_first:
+        net.set_objective_prices((a.star_pay, a.coin_pay))
+    if net.objective_first:
+        a.objective_first = True
+        a.star_pay, a.coin_pay = net.objective_prices
+        a.death_cost = a.pain_cost = a.cur_pay = a.reach_pay = 0.0
+
+
 class Senses:
     def __init__(self, n, dev, reader):
         from couch.agent.climb import Sense
@@ -275,6 +284,7 @@ def _play(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0, missing = load_net(a.ckpt, "cpu")
+    task_rewards(net, a)
     start_updates = int(s0.get("rl_updates", 0))
     old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
     del s0
@@ -491,6 +501,8 @@ def _play(a):
                             raise ValueError("published weights belong to other eyes")
                         if net.goals is None and any(k.startswith("goals.") for k in got["heads"]):
                             net.enable_goals()
+                        if net.goals is not None and net.goals.far is None and "goals.far.weight" in got["heads"]:
+                            net.extend_goals()
                         own = net.state_dict()
                         heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS + BRAIN)}
                         if any(v.shape != own[k].shape for k, v in heads.items()):
@@ -562,6 +574,7 @@ def learn(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, missing = load_net(a.ckpt, dev)
+    task_rewards(net, a)
     lam = float(s0.get("reach_lam", 1.0))
     if a.executed_credit is None:
         a.executed_credit = s0.get("executed_credit", False)
@@ -578,14 +591,26 @@ def learn(a):
             net.enable_goals()
             if a.goals != "learn":
                 net.goals.load_state_dict(torch.load(a.goals, map_location=dev, weights_only=True))
+    if a.long_goals:
+        if net.goals is None:
+            net.enable_goals()
+        if net.goals.far is None:
+            net.extend_goals()
+            if a.long_goals != "learn":
+                net.goals.far.load_state_dict(torch.load(a.long_goals, map_location=dev, weights_only=True))
+        elif a.long_goals != "learn":
+            raise ValueError("a resumed controller already has its longer goals")
     reward = recipe(a)
     same_reward = s0.get("recipe") == reward
+    same_targets = same_reward and s0["cfg"].get("objective_prices") == net.cfg.get("objective_prices")
     previous_reward = dict(s0.get("recipe") or {})
     if "surprise" in previous_reward:
         previous_reward["visual_surprise_v2"] = previous_reward.pop("surprise")
     saved_bootstrap = s0.get("policy_bootstrap")
     if a.adaptive_bootstrap is None:
         a.adaptive_bootstrap = saved_bootstrap is not None
+    if net.objective_first:
+        a.adaptive_bootstrap = False
     bootstrap, panel, panel_rows = None, None, -1
     if a.adaptive_bootstrap:
         bootstrap = dict(method="settled_affine_v1", gamma=a.gamma, slope=1.0, intercept=0.0, ordinary_updates=0)
@@ -610,6 +635,10 @@ def learn(a):
         p.requires_grad_(name.startswith(learning))
     eyes = weights_hash(net.state_dict(), EYES)[:12]
     groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN)]
+    for group, lr in zip(groups, (a.lr, a.vlr, a.reach_lr, a.brain_lr), strict=True):
+        if lr == 0:
+            for p in group:
+                p.requires_grad_(False)
     opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}, {"params": groups[3], "lr": a.brain_lr}], eps=1e-6)
     named = dict(net.named_parameters())
     resumed = "learn_opt" in s0 and (same_reward or not a.fresh_v and (previous_reward == reward or not (a.cur_pay or a.reach_pay)))
@@ -629,7 +658,10 @@ def learn(a):
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
-    vault = Vault(a.vault)
+    if net.goals is not None and net.goals.far is not None:
+        P = max(P, net.goals.far_span)
+    prices = net.objective_prices
+    vault = Vault(a.vault, prices=prices)
     source_vault = Path(s0["vault"]) if s0.get("vault") else None
     if source_vault is not None and not source_vault.is_file():
         source_vault = Path(a.ckpt).parent / source_vault.name
@@ -638,14 +670,24 @@ def learn(a):
     if source_vault is not None and source_vault.is_file():
         for score, life in torch.load(source_vault, weights_only=False):
             if "won" not in life:
+                if net.objective_first:
+                    continue
                 old_price = s0.get("recipe", {}).get("star", a.star_pay)
                 life["won"] = (old_price > 0) & (life["rew"] >= 0.5 * old_price)
+            old_ret = life.get("ret")
+            unknown_progress = net.objective_first and life["won"].any() and (
+                not same_reward or old_ret is not None and old_ret.ndim == 2 and not np.isfinite(old_ret[:, 1]).any()
+                or old_ret is not None and old_ret.ndim == 1 and not np.any((life["rew"] > 0) & (life["won"] == 0)))
             if not same_reward:
                 if not life["won"].any():
                     continue
                 life["rew"] = (life["won"] != 0).astype(np.float32) * a.star_pay
-                life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"])
-                score = float(life["ret"].max()) + 100.0
+            if not same_targets:
+                life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"], won=life["won"], prices=prices, closed=False)
+                if unknown_progress:
+                    life["ret"][:, 1] = np.nan
+                value = np.nansum(life["ret"], axis=-1) if net.objective_first else life["ret"]
+                score = float(value.max()) + 100.0 * bool(life["won"].any())
             for k in TAPE.keys() - life.keys():
                 shape, dtype = TAPE[k] or ((net.d,), np.float16)
                 life[k] = np.full((len(life["h"]),) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dtype)
@@ -654,18 +696,24 @@ def learn(a):
                     clip = {k: v[:at + 1] for k, v in life.items()}
                     clip["ok"] = clip["ok"].copy()
                     clip["ok"][:EFF] = False
-                    clip["ret"] = returns(clip["rew"], clip["cut"], clip["lid"], a.gamma, clip["ok"])
-                    vault.offer(float(clip["ret"].max()) + 100.0, clip | {"event": None}, at)
+                    clip["ret"] = returns(clip["rew"], clip["cut"], clip["lid"], a.gamma, clip["ok"], won=clip["won"], prices=prices)
+                    if unknown_progress:
+                        clip["ret"][:, 1] = np.nan
+                    value = np.nansum(clip["ret"], axis=-1) if net.objective_first else clip["ret"]
+                    vault.offer(float(value.max()) + 100.0, clip | {"event": None}, at)
             else:
-                vault.offer(score, life, int(np.argmax(life["ret"])))
+                value = np.nansum(life["ret"], axis=-1) if net.objective_first else life["ret"]
+                at = int(np.flatnonzero(life["won"])[-1]) if life["won"].any() else int(value.argmax())
+                vault.offer(score, life, at)
     tapes = {}
     progress = s0.get("tape_progress", {})
-    if not same_reward:
+    if not same_targets:
         progress = {key: [None, None, None, cursor[3]] for key, cursor in progress.items()}
     credit = float(s0.get("replay_credit", 0.0)) if same_reward or not (a.cur_pay or a.reach_pay) else 0.0
     settled_rows = int(s0.get("settled_rows", 0))
     episode_credit = episode_history(s0)
     updates, base = 0, int(s0.get("rl_updates", 0))
+    shuffle = torch.Generator(device=dev).manual_seed(a.seed + base + 17) if a.shuffle_credit else False
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed, "reward": reward}, open(run / "config.json", "w"), indent=1)
 
     def pub():
@@ -698,7 +746,7 @@ def learn(a):
                 if name in tapes:
                     continue
                 tp = Tape(str(m.parent))
-                if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if replay_brain else tp.meta.get("trunk") != trunk) or not tp.use_reward(reward) or (not a.legacy_boot and not tp.meta.get("session_counters")):
+                if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if replay_brain else tp.meta.get("trunk") != trunk) or not tp.use_reward(reward) or (net.objective_first and (not tp.marked or tp.screen is None)) or (not a.legacy_boot and not tp.meta.get("session_counters")):
                     jsonl(run / "learn.jsonl", {"skipped_tape": name, "meta": tp.meta})
                     tapes[name] = None
                     continue
@@ -707,7 +755,7 @@ def learn(a):
                 if cursor is None or cursor[0] is None:
                     oldest = np.full(tp.n, max(0, tp.t - tp.c + 1), np.int64)
                     seen = oldest.copy() if cursor is None else cursor[3]
-                    if cursor is not None and tp.native_prices is not None:
+                    if cursor is not None and (tp.native_prices is not None or not same_targets):
                         relabelled = int(np.maximum(0, np.minimum(seen, tp.ready(a.lag)) - oldest).sum())
                         credit += relabelled * a.ratio
                         jsonl(run / "learn.jsonl", {"tape": name, "relabelled_rows": relabelled})
@@ -762,7 +810,7 @@ def learn(a):
                         bt["h"] = brain(net, bt)
                         with torch.no_grad():
                             hp = brain(prior, bt)
-                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit, bootstrap=bootstrap, hp=hp, practice_w=.1 if net.goals is not None else 0.)
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp, practice_w=.1 if net.goals is not None else 0.)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
@@ -781,7 +829,7 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         vb["h"] = torch.where((vb["e"].float().abs().sum(-1) > 0)[..., None], brain(net, vb).float(), vb["h"].float())
-                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=a.shuffle_credit)
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle)
                 total = total + a.sil * l_sil
                 if a.reach_lr and bt is not None and vb["lit"].any():
                     total = total + 0.25 * reach_loss(net, vb, lam)[0]
@@ -845,6 +893,7 @@ def args(argv=None):
     ap.add_argument("--pub-every", type=float, default=30.0)
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
+    ap.add_argument("--objective-first", action="store_true", help="predict the next verified objective before death and the next positive progress event separately")
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
@@ -887,6 +936,7 @@ def args(argv=None):
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
     g.add_argument("--goals", nargs="?", const="learn", help="learn short visual goals; optionally initialize from a fit to the agent's own replay")
+    g.add_argument("--long-goals", nargs="?", const="learn", help="learn to choose between short and longer visual goals using the same controller")
     g.add_argument("--anchor", type=float, default=0.1, help="pull of the brain toward the weights it started from (keeps what it knew)")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")

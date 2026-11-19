@@ -163,7 +163,7 @@ class Block(nn.Module):
 
 
 class Net(nn.Module):
-    def __init__(self, size="S", ctx=256, goals=False):
+    def __init__(self, size="S", ctx=256, goals=False, long_goals=False, objective_prices=None):
         super().__init__()
         c = SIZES[size]
         d = c["d"]
@@ -189,12 +189,39 @@ class Net(nn.Module):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         self.goals = None
+        self.objective_prices, self.objective_first = None, False
+        if objective_prices is not None:
+            self.set_objective_prices(objective_prices)
         if goals:
             self.enable_goals()
+            if long_goals:
+                self.extend_goals()
 
     def enable_goals(self):
-        self.goals = Goals(self.d, NA + 1).to(self.inp_a.weight.device)
+        if self.goals is None:
+            self.goals = Goals(self.d, NA + 1).to(self.inp_a.weight.device)
         self.cfg["goals"] = True
+
+    def extend_goals(self):
+        self.goals.extend()
+        self.cfg["long_goals"] = True
+
+    def set_objective_prices(self, prices):
+        objective, progress = map(float, prices)
+        if not np.isfinite([objective, progress]).all() or not 0 <= progress < objective:
+            raise ValueError("the objective price must exceed the nonnegative progress price")
+        self.objective_first, self.objective_prices = True, (objective, progress)
+        self.cfg["objective_prices"] = list(self.objective_prices)
+        bins = np.linspace(-20.0, 20.0, BINS)
+        self.event_splits = [int(np.clip(bins.searchsorted(np.log1p(price / 2), side="right"), 1, BINS - 1)) for price in self.objective_prices]
+
+    def event_logits(self, lg):
+        lg = lg.float()
+        return torch.stack([lg[..., j, k:].logsumexp(-1) - lg[..., j, :k].logsumexp(-1) for j, k in enumerate(self.event_splits)], -1)
+
+    def event_values(self, lg):
+        logits = self.event_logits(lg)
+        return logits.sigmoid() * logits.new_tensor(self.objective_prices)
 
     def encode(self, x):
         B, T = x.shape[:2]
@@ -232,7 +259,7 @@ class Net(nn.Module):
         if rs is not None:
             h = h + self.rs_v(rs_feat(rs).to(h.dtype))
         lg = self.v(h).view(*h.shape[:-1], 2, BINS)
-        return lg, th.mean(lg).mean(-1)
+        return lg, self.event_values(lg).sum(-1) if self.objective_first else th.mean(lg).mean(-1)
 
 
 def rs_feat(rs):
@@ -288,7 +315,10 @@ def load_adam(opt, saved, net):
         for i, group in enumerate(old_groups):
             ids = current["param_groups"][i]["params"]
             if i == 0 and len(group["params"]) != len(ids):
-                ids = [j for j, p in zip(ids, opt.param_groups[i]["params"], strict=True) if not names[id(p)].startswith("goals.")]
+                pairs = list(zip(ids, opt.param_groups[i]["params"], strict=True))
+                ids = [j for j, p in pairs if not names[id(p)].startswith("goals.far")]
+                if len(group["params"]) != len(ids):
+                    ids = [j for j, p in pairs if not names[id(p)].startswith("goals.")]
             if i == 1 and len(old_groups) == 3 and len(opt.param_groups) == 4:
                 ids = [j for j, p in zip(ids, opt.param_groups[i]["params"], strict=True) if not names[id(p)].startswith("wm.")]
             for old, new in zip(group["params"], ids, strict=True):
@@ -309,7 +339,8 @@ def load_adam(opt, saved, net):
 
 def load_net(path, dev):
     s = torch.load(path, map_location=dev, weights_only=False)
-    net = Net(s["cfg"]["size"], ctx=s["cfg"]["ctx"], goals=s["cfg"].get("goals", False)).to(dev)
+    cfg = s["cfg"]
+    net = Net(cfg["size"], cfg["ctx"], cfg.get("goals", False), cfg.get("long_goals", False), cfg.get("objective_prices")).to(dev)
     own = net.state_dict()
     keep = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in s["net"].items() if k in own}
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
@@ -739,7 +770,28 @@ def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
     return stack_replay(out)
 
 
-def returns(rew, cut, lid, gamma, ok=None):
+def event_flags(rew, won, prices):
+    objective = won != 0
+    progress = (prices[1] > 0) & (rew > objective * prices[0] + .5 * prices[1])
+    return objective, progress
+
+
+def returns(rew, cut, lid, gamma, ok=None, won=None, prices=None, closed=True):
+    if prices is not None:
+        if won is None:
+            raise ValueError("next-event returns need confirmed objective markers")
+        objective, progress = event_flags(rew, won, prices)
+        R = np.full((len(rew), 2), np.nan, np.float32)
+        if len(R) and (closed or cut[-1]):
+            R[-1] = 0.
+        for t in range(len(R) - 2, -1, -1):
+            if cut[t] or lid[t] != lid[t + 1]:
+                R[t] = 0.
+            elif ok is None or ok[t]:
+                R[t, 0] = prices[0] if objective[t + 1] else R[t + 1, 0]
+                next_progress = 0. if objective[t + 1] or gamma == 0 else gamma * R[t + 1, 1]
+                R[t, 1] = prices[1] if progress[t + 1] else next_progress
+        return R
     R, acc = np.zeros(len(rew), np.float32), 0.0
     for t in range(len(rew) - 1, -1, -1):
         if t == len(rew) - 1 or cut[t] or lid[t + 1] != lid[t] or (ok is not None and not ok[t]):
@@ -800,8 +852,8 @@ def fit_bootstrap(net, th, panel):
 
 
 class Vault:
-    def __init__(self, k=32, longest=4000):
-        self.k, self.longest, self.lives = k, longest, []
+    def __init__(self, k=32, longest=4000, prices=None):
+        self.k, self.longest, self.prices, self.lives = k, longest, prices, []
 
     def offer(self, score, life, peak=0):
         award = "event" in life
@@ -810,8 +862,9 @@ class Vault:
         slots = [i for i, (_, old) in enumerate(self.lives) if ("event" in old) == award and old.get("objective_count", 0) == count]
         if self.k <= 0:
             return False
-        start = max(0, min(peak - self.longest // 2, len(life["h"]) - self.longest))
-        rows = slice(start, start + self.longest)
+        limit_rows = len(life["h"]) if award and self.prices is not None else self.longest
+        start = max(0, min(peak - limit_rows // 2, len(life["h"]) - limit_rows))
+        rows = slice(start, start + limit_rows)
         h, pad = life["h"][rows], life["pad"][rows]
         if award:
             priority = hashlib.blake2b(h[-2:].tobytes() + pad[-2:].tobytes(), digest_size=8).digest()
@@ -849,7 +902,9 @@ class Vault:
         return True
 
     def record(self, tape, body, lo, end, gamma, pay, award=False):
-        if award:
+        if self.prices is not None and not tape.marked:
+            raise ValueError("next-event rehearsal requires confirmed objective markers")
+        if award and self.prices is None:
             lo = max(lo, end - self.longest + 1)
         rows = np.arange(lo, end + 1)
         if award:
@@ -879,9 +934,10 @@ class Vault:
             life["won"] = -marked.astype(np.int32)
         elif award:
             life["objective_count"] = max(0, int(life["won"][-1]))
-        life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"])
-        peak = int(np.argmax(life["ret"]))
-        accepted = self.offer(float(life["ret"][peak]) + 100 * award, life, end - lo if award else peak)
+        life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"], life["won"], self.prices)
+        scores = life["ret"] if self.prices is None else np.nansum(life["ret"], axis=-1)
+        peak = int(np.argmax(scores))
+        accepted = self.offer(float(scores[peak]) + 100 * award, life, end - lo if award else peak)
         return life.get("event", True) if accepted else False
 
     def windows(self, rng, B, T, P=EFF, recent=()):
@@ -896,6 +952,8 @@ class Vault:
             pool = [latest[j]] if j < len(latest) else awards if target else ok
             l = pool[rng.integers(len(pool))]
             n = len(l["h"])
+            if target and self.prices is not None and j >= len(latest):
+                target = rng.random() < .5
             s = max(0, n - T - 1) if target or n < P + T + 1 else int(rng.integers(P, n - T))
             rows = np.arange(s - P, s + T + 1)
             idx = rows.clip(0, n - 1)
@@ -980,16 +1038,22 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
         pick_lp, pick_mu, pick_ent = (context[k][:, :-1] for k in ("pick_lp", "pick_mu", "pick_ent"))
         valid &= context["valid"][:, :-1] & torch.isfinite(pick_mu)
         lp = lp + pick_lp
+    continuing = same & ~cut[:, P + 1:P + T + 1]
     return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
                 valid=valid, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
-                disc=gamma * (same & ~cut[:, P + 1:P + T + 1]).float())
+                continuing=continuing, disc=gamma * continuing.float())
+
+
+def permuted(rows, shuffle):
+    gen = shuffle if isinstance(shuffle, torch.Generator) else None
+    return rows[torch.randperm(len(rows), device=rows.device, generator=gen)]
 
 
 def policy_credit(adv, mask, shuffle):
     if shuffle:
         adv = adv.clone()
         values = adv[mask]
-        adv[mask] = values[torch.randperm(len(values), device=values.device)]
+        adv[mask] = permuted(values, shuffle)
     return adv
 
 
@@ -998,7 +1062,12 @@ def goal_practice(goals, bt, q, P, shuffle):
     n, length = e.shape[:2]
     b = torch.arange(n, device=e.device)[:, None]
     t = torch.arange(P, length - 1, device=e.device)[None]
-    future = t + torch.randint(2, goals.span + 2, (n, t.shape[1]), device=e.device)
+    dt = torch.randint(2, goals.span + 2, (n, t.shape[1]), device=e.device)
+    far = None
+    if goals.far is not None:
+        far = torch.rand(dt.shape, device=e.device) < .5
+        dt = torch.where(far, goals.far_span, dt)
+    future = t + dt
     inside = future < length
     future = future.clamp(max=length - 1)
     bad = ~bt["lit"] | ~bt["ok"] | bt["cut"]
@@ -1009,10 +1078,11 @@ def goal_practice(goals, bt, q, P, shuffle):
     target = e[b, future]
     if shuffle:
         target = target.clone()
-        rows = target[valid]
-        target[valid] = rows[torch.randperm(len(rows), device=e.device)]
+        for group in ((valid,) if far is None else (valid & far, valid & ~far)):
+            rows = target[group]
+            target[group] = permuted(rows, shuffle)
     score = lambda logits: logp(logits, q["a"], q["sw"], q["repeat"])
-    return goals.practice(bt["h"][:, P:-1], e[:, P:-1], target, q["base_lg"], score, valid), valid.sum()
+    return goals.practice(bt["h"][:, P:-1], e[:, P:-1], target, q["base_lg"], score, valid, far), valid.sum()
 
 
 def worker_check(goals, bt, q, P, shuffle):
@@ -1051,9 +1121,16 @@ def worker_check(goals, bt, q, P, shuffle):
     if shuffle:
         for length in duration.unique():
             group = (duration == length).nonzero(as_tuple=True)[0]
-            credit[group] = credit[group[torch.randperm(len(group), device=b.device)]]
+            credit[group] = credit[permuted(group, shuffle)]
     loss = -(weight[:, None] * credit * lp * used).sum() / used.sum()
     return loss, {"worker_attempts": len(credit), "worker_progress": float(credit[:, 0].mean()), "worker_weight": float(weight.mean())}
+
+
+def event_value_loss(net, logits, targets):
+    prices = torch.as_tensor(net.objective_prices, device=logits.device, dtype=torch.float32)
+    known = targets.isfinite() & (prices > 0)
+    probability = (targets.masked_fill(~known, 0.) / prices.masked_fill(prices == 0, 1.)).clamp(0., 1.)
+    return (F.binary_cross_entropy_with_logits(net.event_logits(logits), probability, reduction="none") * known).sum(-1)
 
 
 def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0):
@@ -1063,10 +1140,23 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     q["valid"] = q["valid"] & logged
     lmu = logp_probs(mu, q["a"], q["sw"], q["repeat"]) + q["pick_mu"]
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
-    vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * q["valid"], lam)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    l_v = ((th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)) * vm).sum() / nv
+    if getattr(net, "objective_first", False):
+        if bootstrap is not None:
+            raise ValueError("scalar bootstrap calibration cannot represent the two event continuations")
+        prices = net.objective_prices
+        objective, progress = event_flags(q["r"], bt["won"][:, P + 1:], prices)
+        v = net.event_values(q["vlg"].detach())
+        future = q["continuing"] & ~objective
+        obj_vs, obj_adv = vtrace(v[..., 0], prices[0] * objective, future.float(), rho * vm, 1.)
+        prog_vs, prog_adv = vtrace(v[..., 1], prices[1] * progress, gamma * (future & ~progress), rho * vm, lam)
+        vs, adv = obj_vs + prog_vs, obj_adv + prog_adv
+        value_loss = event_value_loss(net, q["vlg"][:, :-1], torch.stack((obj_vs, prog_vs), -1))
+    else:
+        vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * q["valid"], lam)
+        value_loss = th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)
+    l_v = (value_loss * vm).sum() / nv
     actor_adv = adv
     if bootstrap is not None:
         v = bootstrap["slope"] * q["v"].detach() + bootstrap["intercept"]
@@ -1091,17 +1181,30 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
         loss = loss + practice_w * (aux + worker)
         st.update(stats)
         st.update(goal_practice=float(aux.detach()), goal_pairs=int(samples))
+    if getattr(net, "objective_first", False):
+        st.update(objective_targets=float((obj_vs * vm).sum() / nv), progress_targets=float((prog_vs * vm).sum() / nv))
     return loss, st, vs.detach(), q["valid"]
 
 
 def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
     q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
-    gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
+    if getattr(net, "objective_first", False):
+        if R.ndim != 3 or R.shape[-1] != 2:
+            raise ValueError("next-event rehearsal needs one stored target per component")
+        value_loss = event_value_loss(net, q["vlg"][:, :-1], R)
+        advantage = R - net.event_values(q["vlg"][:, :-1].detach())
+        gap = advantage.masked_fill(~R.isfinite(), 0.).sum(-1).clamp(min=0.)
+        vm = (q["valid"] & R.isfinite().any(-1)).float()
+        scale = max(scale, net.objective_prices[0])
+    else:
+        value_loss = th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)
+        gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
+        vm = (q["valid"] & (gap > 0)).float()
     credit = policy_credit(gap, q["valid"] & q["f"], shuffle)
-    dm, vm = (q["valid"] & q["f"] & (credit > 0)).float(), (q["valid"] & (gap > 0)).float()
+    dm = (q["valid"] & q["f"] & (credit > 0)).float()
     l_pi = -(credit / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
-    l_v = ((th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)) * vm).sum() / vm.sum().clamp(min=1.0)
+    l_v = (value_loss * vm).sum() / vm.sum().clamp(min=1.0)
     return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
 

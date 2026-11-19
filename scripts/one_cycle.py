@@ -174,8 +174,8 @@ def parameters(checkpoint, requested_meter):
     for key, group in zip(rate_keys, groups, strict=True):
         defaults[key] = group['lr']
     keys = ('lr', 'vlr', 'reach_lr', 'bs', 'T', 'ratio', 'gamma', 'lam', 'kl', 'ent', 'sil', 'clip', 'vault')
-    if defaults['brain_lr'] or curiosity or state['cfg'].get('goals'):
-        defaults['adaptive_bootstrap'] = int('policy_bootstrap' in state)
+    if defaults['brain_lr'] or curiosity or state['cfg'].get('goals') or state['cfg'].get('objective_prices'):
+        defaults['adaptive_bootstrap'] = int('policy_bootstrap' in state and not state['cfg'].get('objective_prices'))
         keys += ('brain_lr', 'wm', 'anchor', 'burn', 'adaptive_bootstrap')
     training = [e for k in keys for e in ('--' + k.replace('_', '-'), defaults[k])]
     if state['cfg'].get('goals'):

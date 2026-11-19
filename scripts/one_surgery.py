@@ -47,6 +47,7 @@ def main():
     del state
     missing = set(missing) | set(end_missing) | (s.state_dict().keys() ^ e.state_dict().keys())
     goals = s.goals is not None or e.goals is not None
+    history = max([EFF] + [m.goals.far_span for m in (s, e) if m.goals is not None and m.goals.far is not None])
     th, rng = TwoHot().to(dev), np.random.default_rng(0)
     tapes = [Tape(p) for p in a.tapes]
     eyes = weights_hash(s.state_dict(), EYES)[:12]
@@ -61,18 +62,21 @@ def main():
             raise ValueError(f"{tp.path}: missing compatible native reward observations")
         groups.setdefault(tp.replay_burn(trunks, eyes), []).append(tp)
     burns = list(groups)
-    widths = np.array([sum(np.maximum(tp.ready(400) - max(0, tp.t - tp.c + 1) - max(EFF, b) - a.T - 1, 0).sum() for tp in groups[b]) for b in burns])
+    widths = np.array([sum(np.maximum(tp.ready(400) - max(0, tp.t - tp.c + 1) - max(history, b) - a.T - 1, 0).sum() for tp in groups[b]) for b in burns])
     pick_rows, pick_gain = 0, 0.
     acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "ret", "step", "pair")}
     for _ in range(a.batches):
         if not widths.sum():
             break
         burn = burns[0] if len(burns) == 1 else rng.choice(burns, p=widths / widths.sum())
-        P = max(EFF, burn)
+        P = max(history, burn)
         bt = tape_windows(groups[burn], rng, 32, a.T, P, lag=400)
         if bt is None:
             break
-        ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i]) for i in range(len(bt["rew"]))])[:, P:P + a.T]
+        ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i],
+                                won=bt["won"][i], prices=e.objective_prices, closed=False) for i in range(len(bt["rew"]))])[:, P:P + a.T]
+        if e.objective_first:
+            ret = ret.sum(-1)
         bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
         if goals and not bt["intent"][:, P:-1].any():
             continue
@@ -107,7 +111,7 @@ def main():
         dl = logp(q1["lg"], q1["a"], q1["sw"]) - logp(q0["lg"], q0["a"], q0["sw"])
         acc["dlogp_paid"].append(dl[paid].cpu().numpy())
         acc["dlogp_unpaid"].append(dl[m & ~paid].cpu().numpy())
-        vm = q1["valid"].cpu().numpy()
+        vm = q1["valid"].cpu().numpy() & np.isfinite(ret)
         acc["v"].append(q1["v"][:, :-1].cpu().numpy()[vm])
         acc["ret"].append(ret[vm])
         z = e.reach(bt["h"][:, P:].float())
@@ -124,6 +128,7 @@ def main():
         json.dump(out, open(a.out, "w"), indent=1)
         return
     v, r = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
+    corr = round(float(np.corrcoef(v, r)[0, 1]), 4) if v.size > 1 and np.ptp(v) and np.ptp(r) else None
     paid, unpaid = np.concatenate(acc["dlogp_paid"]), np.concatenate(acc["dlogp_unpaid"])
     ep, eu = np.concatenate(acc["executed_paid"]), np.concatenate(acc["executed_unpaid"])
     out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "policy_kl": round(float(np.mean(acc["kl"])), 5),
@@ -135,7 +140,7 @@ def main():
            "logp_change_unpaid_rows": round(float(unpaid.mean()), 5) if len(unpaid) else None,
            "executed_pad": {"positive_rows": len(ep), "other_rows": len(eu), "positive_logp_change": float(ep.mean()) if len(ep) else None,
                             "other_logp_change": float(eu.mean()) if len(eu) else None},
-           "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4)},
+           "critic_vs_return": {"rows": len(v), "corr": corr, "v_mean": round(float(v.mean()), 4) if len(v) else None, "return_mean": round(float(r.mean()), 4) if len(r) else None},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
     if goals:
         out["policy_comparison"] = "Pad conditional on recorded goal choices"

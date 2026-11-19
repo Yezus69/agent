@@ -78,7 +78,7 @@ def panel(path, trunks, eyes, lag, goal_net=None):
     if goal_net is not None and not tp.meta.get('goals'):
         raise ValueError('closed-loop goal calibration requires a tape with the controller’s recorded choices')
     if burn or goal_net is not None:
-        P = max(EFF, burn)
+        P = max(EFF if goal_net is None or goal_net.goals.far is None else goal_net.goals.far_span, burn)
         sample = tape_windows([tp], rng, 8, 128, P, lag or 0)
         if sample is None or max(0, tp.t - tp.c + 1) != oldest:
             raise ValueError(f'need settled replay windows with {P} ticks of intact history')
@@ -161,7 +161,10 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
     if not np.isfinite(price).all() or (price < 0).any():
         raise ValueError('invalid progress or objective reward price')
     price /= price[0] or price[1] or 1.
-    scores = np.array([price[0] * np.asarray(r['progress']) + price[1] * np.asarray(r['objectives']) for r in rows])
+    progress = np.array([r['progress'] for r in rows])
+    if net.objective_first:
+        progress = progress > 0
+    scores = price[0] * progress + price[1] * np.array([r['objectives'] for r in rows])
     def coefficients(values):
         centered = (values - values.mean(0)).mean(1)
         return np.zeros_like(centered) if np.ptp(values.sum(1)) == 0 else centered / max(abs(centered).sum(), 1e-9)
