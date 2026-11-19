@@ -1,5 +1,22 @@
 # One on SM64
 
+## November 19, evening: a drive to understand, and what the brain still lacks
+
+**1/120 stars saved. No new star.** The weights of record are still u52391. The curious learner's u56680 is unexamined.
+
+**What changed in the brain.** Until today One's learner was paid only by coins and stars. A star it had never touched gave it no gradient, so no amount of training could take it up the mountain. One now has a lifelong drive to understand what it sees (`--novelty`): a random-network-distillation predictor on its own per-frame embedding, trained in the learner on everything the actors record. Frames it has not yet learned pay a normalised curiosity reward. That reward has its own value head, carried across deaths and ended only by a game restart, and it is mixed into the policy and intention credit beside stars and coins. Anything the agent repeats stops paying, so camera turns, standing still, menus, course re-entry and the moat earn nothing. `--novelty-sil 1` keeps the lives that found the most and rehearses them while what they found is still new; it is built and tested offline, but no run has used it. Both are off by default, and the play path is unchanged (identical logits).
+
+**Measured.** The offline grade passed 6 of 7 pre-written lines. The moat is the most boring place One knows (0.07 against 0.44 in Bob-omb), and novelty rises 1.9x toward King Bob-omb. It failed the frontier line: frames past the barred wall were only 1.35x the course entry, against a 2x line (R788). Thirty-seven minutes of online learning on 96 bodies cut time under water from 42% to 15-18% and standing still from 31% to under 5%, and raised wall visits severalfold. That gave 4 wall passes and no slope or summit, with 1.5-2x more deaths and the policy pressing jump twice as often (R789). These are training-time reads, not a frozen result. The owner stopped the run as play without understanding. [Grade](../runs/lab/One-curious/20261119/grade.json) · [Rules](../runs/lab/One-curious/20261119/RULE.txt) · [Run notes](../runs/lab/One-curious/20261119/r1/NOTE.txt)
+
+**What the brain lacks, by measurement (R790).**
+- One's eyes see its motion. From two of its view embeddings a probe recovers 36-41% of Mario's camera-relative horizontal movement and 72-81% of vertical movement.
+- Its actions shape that motion only modestly: over 1.5 s the stick sequence adds 15 points of variance to the view.
+- A model that predicts the whole view barely uses the actions (wrong actions add 3-7% error).
+- The trunk and memory are frozen and hold 25 seconds, so One never learns a model of itself moving through space over time. It has no lasting sense of where it is and nothing to plan or imagine with.
+- That, not reward or drive, is why each skill costs thousands of tries. The next build is One's brain learning continuously from predicting its own future at several horizons, focused on what its actions control, inside the one architecture (`--brain-lr`, a new predictive target), with retention as the first live gate.
+
+**Run it.** [launch.sh](../runs/lab/One-curious/20261119/launch.sh) runs the learner and two 48-body actors from [start.pt](../runs/lab/One-curious/20261119/start.pt), which is u52391 with the fitted predictor and the prior set to u52391. [launch2.sh](../runs/lab/One-curious/20261119/launch2.sh) adds discovery rehearsal. [exam.sh](../runs/lab/One-curious/20261119/exam.sh) is one real-time frozen arm. The run's replay is copied to [r1/pool](../runs/lab/One-curious/20261119/r1/pool).
+
 ## November 19
 
 **1/120 stars saved. Big Bob-omb remains unbeaten.** The native save contains the Chain Chomp star. Two historical pickup episodes remain in rehearsal, including a slide pickup on which the agent selected “Continue, Don’t Save.” The continuing weights are [u52391](../runs/lab/One-brain/20261119/continual/coverage/learn/net.pt). [Native save](../runs/lab/One-brain/20261119/continual/lineage.sav)
