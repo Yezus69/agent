@@ -134,10 +134,10 @@ class TwoHot(nn.Module):
         i = torch.bucketize(x, self.bins).clamp(1, BINS - 1)
         lo, hi = self.bins[i - 1], self.bins[i]
         w = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
-        t = torch.zeros(*x.shape, BINS, device=x.device)
-        t.scatter_(-1, (i - 1).unsqueeze(-1), (1 - w).unsqueeze(-1))
-        t.scatter_add_(-1, i.unsqueeze(-1), w.unsqueeze(-1))
-        return -(t * logits.float().log_softmax(-1)).sum(-1)
+        logp = logits.float().log_softmax(-1)
+        lower = logp.gather(-1, (i - 1).unsqueeze(-1)).squeeze(-1)
+        upper = logp.gather(-1, i.unsqueeze(-1)).squeeze(-1)
+        return -((1 - w) * lower + w * upper)
 
 
 def discounted_sum(values, discount):
