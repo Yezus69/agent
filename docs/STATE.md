@@ -17,8 +17,11 @@ outputs; tapes now keep the brain's inputs and the learner re-runs the current b
 burn-in reproduce the actor's own states to 0.5 percent), so trunk, memory and heads all train (`--brain-lr`), pulled toward
 their starting weights (`--anchor`). A world model (`wm.`) learns to predict what the eyes see next from every replayed tick,
 and actors are paid the brain's own surprise (`--cur-pay`): where its model is worse than usual, on calm frames of one life.
-Pushing into a wall becomes predictable and stops paying; places it has not learned keep paying until it learns them.
-**Running since 09:09:** [runs/lab/One-brain/20261119](../runs/lab/One-brain/20261119/launch.sh), learner cuda:1, two actors
+The intended effect (pushing into a wall becomes predictable and stops paying; places not yet learned keep paying) is a
+prediction, not a measurement. The world model predicts the change from the current frame (after the first launch's model
+lost to copying, R771). Known regressions: opening an old tape allocates zero-filled `e` and `m` in RAM (about 2 GB for a
+cycle tape), and `one_cycle.py`/`one_returns.py` reject a checkpoint whose brain has learned (they compare `trunk_hash`).
+**Running since 09:25 (relaunch), planned stop 11:30, then a frozen exam of `learn/net.pt` against the parent (30 min):** [runs/lab/One-brain/20261119](../runs/lab/One-brain/20261119/launch.sh), learner cuda:1, two actors
 of 48 bodies, until stopped (`touch runs/lab/One-brain/20261119/{learn,A0,A1}/STOP`; resume with `CK=<run>/learn/net.pt`).
 Judge its checkpoints frozen against the parent with `runs/lab/One-progress/20261119/exam/exam.sh` and `scripts/summit.py`
 (wall passed, slope, nearest King, summit), never by training-time rates.
