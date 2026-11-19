@@ -5,7 +5,6 @@ import json
 import os
 import signal
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -181,7 +180,8 @@ class Keep:
 class Archive:
     def __init__(self, run, size=96, stride=10, every=None):
         self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride) if every is None else every
-        self.buf, self.t0, self.threads = [], 0, []
+        self.buf, self.t0 = [], 0
+        self.writer, self.writes = ThreadPoolExecutor(1), collections.deque()
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def add(self, t, frames, act, lives, first):
@@ -197,9 +197,18 @@ class Archive:
     def flush(self):
         if self.buf:
             buf, t0, self.buf = self.buf, self.t0, []
-            th = threading.Thread(target=self._write, args=(buf, t0), daemon=True)
-            th.start()
-            self.threads = [x for x in self.threads if x.is_alive()] + [th]
+            self.submit(self._write, buf, t0)
+
+    def submit(self, work, *args):
+        while self.writes and self.writes[0].done():
+            self.writes.popleft().result()
+        self.writes.append(self.writer.submit(work, *args))
+
+    def counter(self, tick, frames, before, after):
+        from PIL import Image
+        for body in np.flatnonzero((after >= 0) & (after != before)):
+            frame = Image.fromarray(frames[body].copy())
+            self.submit(frame.save, self.dir / f"counter_b{body}_t{tick}_{before[body]}_to_{after[body]}.png")
 
     def _write(self, buf, t0):
         import cv2
@@ -209,8 +218,9 @@ class Archive:
 
     def close(self):
         self.flush()
-        for th in self.threads:
-            th.join()
+        self.writer.shutdown()
+        for write in self.writes:
+            write.result()
 
 
 def record_pay(tape, keep, row, i, value, objective=False):
@@ -353,6 +363,7 @@ def play(a):
                         tape.end(int(e["a"]), t, int(e["body"]))
                     end(e["body"], "death")
             rd = senses.read
+            before = counters.star_ref.copy() if archive is not None else None
             for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark, with_levels=True):
                 if kind == "coin":
                     if tick >= start[i]:
@@ -364,6 +375,8 @@ def play(a):
                     receipt = pay(tick, i, a.star_pay, "star_pay", objective=int(c))
                     jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(c),
                                                  **receipt})
+            if archive is not None:
+                archive.counter(t, frames, before, counters.star_ref)
             lost, back = pain.step(sensed, first, dark)
             for i in np.flatnonzero(lost):
                 acc["pain"] += int(lost[i])
