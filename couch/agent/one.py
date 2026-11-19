@@ -914,7 +914,7 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
         ps = policy(q["lg"])[0]
         st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
               "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
-              "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(nd), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
+              "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
     return loss, st, vs.detach(), q["valid"]
 
 
@@ -1059,7 +1059,7 @@ def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
         prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H)
         pm = np.cumprod((np.arange(H) < min(jj, len(rows))) & (nxt <= rows[-1])).astype(bool)
         item = (("x", np.array(tp.tok[t % tp.ct, b])), ("g", g), ("h", np.array(tp.h[k0, b])), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", np.array(tp.rs[k0, b])),
-                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("clock", tp.mu.shape[-1] in (STICK + 8, NA + 1) and tp.mu[k0, b, -1] in (0, 1)),
+                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("clock", tp.mu.shape[-1] not in (STICK + 8, NA + 1) or not 0 < tp.mu[k0, b, -1] < 1),
                 ("j", np.array(jj)), ("w", np.array(0.3 if j < 0 else 1.0)), ("pads", np.array(tp.pad[nxt % tp.c, b])), ("pm", pm))
         if t - EFF <= tp.t - tp.ct:
             continue
@@ -1071,7 +1071,7 @@ def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
 def goal_windows(tapes, rng, B, T, lag=400):
     keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut", "gd")
     out, tries = {k: [] for k in keys}, 0
-    tapes = [tp for tp in tapes if tp.ct]
+    tapes = [tp for tp in tapes if tp.ct and tp.mu.shape[-1] in (STICK + 8, NA + 1)]
     while tapes and len(out["m"]) < B and tries < 8:
         tries += 1
         tp = tapes[int(rng.integers(len(tapes)))]
@@ -1158,12 +1158,14 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
     lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], 2.0 * torch.tanh(val.float()).view(B, T1)
     a, valid = bt["pad"][:, :T], bt["m"][:, :T]
     fresh, mu = bt["fresh"][:, :T], bt["mu"][:, :T].float()
+    logged = mu.isfinite().all(-1) & (mu[..., :STICK].sum(-1) > 0)
+    valid = valid & logged
     clock = (mu[..., NA] == 0) | (mu[..., NA] == 1) if mu.shape[-1] > NA else torch.zeros_like(fresh)
     draw, decision = (fresh & valid).float(), ((fresh | ~clock) & valid).float()
     p, b, s = policy(lg)
     lp = goal_action_logp(p, b, s, a, fresh, clock)
     lmu = goal_action_logp(mu[..., :STICK], mu[..., STICK:NA], switch_of(mu), a, fresh, clock)
-    rho = (lp.detach() - lmu).clamp(max=20).exp()
+    rho = torch.where(logged, (lp.detach() - lmu).clamp(max=20).exp(), 0.0)
     valid = valid.float()
     disc = gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float()
     r = bt["gr"][:, :T].float() * valid
@@ -1183,7 +1185,7 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
     l_h = (F.smooth_l1_loss(taken, adv / sd, reduction="none") * draw).sum() / nd + shrink * ((every ** 2).mean(-1) * valid).sum() / n
     with torch.no_grad():
         fit = 1.0 - (((taken - adv / sd) ** 2) * draw).sum() / (((adv / sd) ** 2) * draw).sum().clamp(min=1e-6)
-    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_draws": float(nd), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
+    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(valid.sum()), "gr_draws": float(draw.sum()), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
           "gr_rho": float((rho * decision).sum() / choices), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
     return l_v + l_pg + ent_w * l_ent + l_h, st
 
