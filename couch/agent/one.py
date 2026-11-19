@@ -183,7 +183,7 @@ class Net(nn.Module):
         self.wm = nn.Sequential(nn.Linear(d + NA, 512), nn.GELU(), nn.Linear(512, d))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
+        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -342,7 +342,7 @@ def wm_feat(e):
 
 def wm_loss(net, h, bt, P):
     T = h.shape[1] - P - 1
-    pred = net.wm(torch.cat([h[:, P:P + T].float(), pad32(bt["pad"][:, P:P + T])], -1))
+    pred = wm_feat(bt["e"][:, P:P + T]) + net.wm(torch.cat([h[:, P:P + T].float(), pad32(bt["pad"][:, P:P + T])], -1))
     err = ((pred - wm_feat(bt["e"][:, P + 1:P + T + 1])) ** 2).mean(-1)
     keep = (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T]) & bt["lit"][:, P:P + T] & bt["lit"][:, P + 1:P + T + 1]
     loss = (err * keep).sum() / keep.sum().clamp(min=1)
@@ -873,7 +873,7 @@ def policy_credit(adv, mask, shuffle):
     return adv
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None):
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None):
     q = parts(net, th, bt, P, gamma, executed_credit)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
@@ -893,7 +893,7 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     known = q["a"][..., 1:] != 255
     ent = entropy(q["lg"], known)
     with torch.no_grad():
-        p0 = probs(prior.act(bt["h"][:, P:P + q["lp"].shape[1]].float(), q["ef"], q["rs"]))
+        p0 = probs(prior.act((bt["h"] if hp is None else hp)[:, P:P + q["lp"].shape[1]].float(), q["ef"], q["rs"]))
     kl = kl_probs(p0, q["lg"], known)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl

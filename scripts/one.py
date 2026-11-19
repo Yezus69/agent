@@ -326,7 +326,7 @@ def _play(a):
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
-    h_prev, lid_prev, lit_hist, ema = None, lid.copy(), np.zeros((n, 3), bool), None
+    h_prev, e_prev, lid_prev, lit_hist, ema = None, None, lid.copy(), np.zeros((n, 3), bool), None
 
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
@@ -403,14 +403,14 @@ def _play(a):
                 h, e_now = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
                 m_in = mem
                 if a.cur_pay and h_prev is not None and pol_up >= start_updates + 200:
-                    err = ((net.wm(torch.cat([h_prev.float(), pad32(torch.as_tensor(prev_pad, device=dev))], -1)) - wm_feat(e_now)) ** 2).mean(-1).cpu().numpy()
+                    err = ((wm_feat(e_prev) + net.wm(torch.cat([h_prev.float(), pad32(torch.as_tensor(prev_pad, device=dev))], -1)) - wm_feat(e_now)) ** 2).mean(-1).cpu().numpy()
                     calm = lit & lit_hist.all(1) & (lid == lid_prev)
                     if calm.any():
                         ema = float(err[calm].mean()) if ema is None else 0.999 * ema + 0.001 * float(err[calm].mean())
                         for i in np.flatnonzero(calm & (err > ema)):
                             pay(t - 1, i, a.cur_pay * min(4.0, float(err[i]) / ema - 1.0), "surprise_pay")
                 h, mem = mem_tick(net, h, mem)
-                h_prev, lid_prev = h, lid.copy()
+                h_prev, lid_prev, e_prev = h, lid.copy(), e_now
                 lit_hist = np.concatenate([lit_hist[:, 1:], lit[:, None]], 1)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
@@ -708,10 +708,13 @@ def learn(a):
                             bootstrap["slope"], bootstrap["intercept"] = fit
                             jsonl(run / "learn.jsonl", {"policy_bootstrap": bootstrap, "samples": len(panel[2])})
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+                hp = None
                 if a.brain_lr > 0:
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt)
-                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit, bootstrap=bootstrap)
+                        with torch.no_grad():
+                            hp = brain(prior, bt)
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit, bootstrap=bootstrap, hp=hp)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
@@ -835,7 +838,7 @@ def args(argv=None):
     g.add_argument("--kl", type=float, default=0.02)
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
-    g.add_argument("--anchor", type=float, default=1e-3, help="pull of the brain toward the weights it started from (keeps what it knew)")
+    g.add_argument("--anchor", type=float, default=0.1, help="pull of the brain toward the weights it started from (keeps what it knew)")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
