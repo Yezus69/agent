@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
                              mem_tick, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -229,8 +229,8 @@ class Archive:
         self.writer.close()
 
 
-def record_pay(tape, keep, row, i, value, objective=False):
-    taped = tape.pay(row, i, value, objective) if tape is not None else None
+def record_pay(tape, keep, row, i, value, objective=False, progress=0, lost=0):
+    taped = tape.pay(row, i, value, objective, progress, lost) if tape is not None else None
     clip_life = keep.pay(row, i, value, objective) if keep is not None else None
     if objective:
         return {"clip_queued": clip_life is not None, "taped": taped,
@@ -281,7 +281,7 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "reward": recipe(a), "session_counters": True, "fixed_weights": pool is None}, ct=a.tok_cap)
+                    meta={"trunk": signature, "reward": recipe(a), "session_counters": True, "fixed_weights": pool is None, "screen_fields": SCREEN_FIELDS}, ct=a.tok_cap)
     json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
@@ -342,12 +342,12 @@ def _play(a):
     t_log = t_load = t_save = t_wall
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
 
-    def pay(row, i, v, kind, objective=False):
+    def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
         total_pay[kind] += v
         if row >= start[i]:
             paid[i] += v
-        return record_pay(tape, keep, row, i, v, objective)
+        return record_pay(tape, keep, row, i, v, objective, progress, lost)
 
     def end(i, why):
         jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why, "paid": round(float(paid[i]), 4),
@@ -392,7 +392,7 @@ def _play(a):
                     if tick >= start[i]:
                         coins[i] += c
                     acc["coins"] += c
-                    pay(tick, i, a.coin_pay * c, "coin_pay")
+                    pay(tick, i, a.coin_pay * c, "coin_pay", progress=c)
                 else:
                     acc["stars"] += 1
                     receipt = pay(tick, i, a.star_pay, "star_pay", objective=int(c))
@@ -403,7 +403,7 @@ def _play(a):
             lost, back = pain.step(sensed, first, dark)
             for i in np.flatnonzero(lost):
                 acc["pain"] += int(lost[i])
-                pay(t - int(back[i]), i, -a.pain_cost * float(lost[i]), "pain_pay")
+                pay(t - int(back[i]), i, -a.pain_cost * float(lost[i]), "pain_pay", lost=lost[i])
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
@@ -663,7 +663,7 @@ def _play(a):
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
                           tok=tokens if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did,
-                          settled=settled)
+                          settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1))
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else np.where(solid, deep, -1.0))

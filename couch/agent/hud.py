@@ -127,6 +127,7 @@ class Reader:
         out["health"] = np.where(a["health"] == 9, -1, a["health"])
         out["black"], out["text"], out["scene"] = a["black"].astype(bool), a["text"].astype(bool), a["scene"]
         out["shown"] = a["shown"].astype(bool)
+        out["health_visible"] = out["shown"][:, SHOWN.index("power")]
         for field in ("coins", "stars"):
             visible = out["shown"][:, SHOWN.index(field)] & (out["scene"] != SCENES.index("menu"))
             out[field] = np.where(visible, out[field], -1)

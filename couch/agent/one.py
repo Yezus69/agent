@@ -582,6 +582,7 @@ class Reach:
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
 NG = 2048
+SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 
 
 class Tape:
@@ -596,6 +597,12 @@ class Tape:
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
             self.n, self.d, self.c, self.ct, self.meta = m["n"], m["d"], m["cap"], m.get("ct", 0), m.get("meta", {})
+        self.screen = None
+        if self.meta.get("screen_fields"):
+            if tuple(self.meta["screen_fields"]) != SCREEN_FIELDS:
+                raise ValueError("unsupported screen observation fields")
+            self.screen = np.lib.format.open_memmap(os.path.join(path, "screen.npy"), mode="w+" if create else "r",
+                                                    dtype=np.int16, shape=(self.c, self.n, len(SCREEN_FIELDS)) if create else None)
         if self.ct:
             mode = "w+" if create else "r"
             for k, shape, dt in (("tok", (self.ct, self.n, *GRID, K), np.int8), ("vw", (self.ct, self.n, 12 * K), np.float16), ("gtok", (NG, *GRID, K), np.int8), ("gid", (NG,), np.int64)):
@@ -637,12 +644,16 @@ class Tape:
         k = t % self.c
         self.rew[k], self.cut[k], self.ok[k], self.gr[k], self.ga[k], self.gd[k] = 0.0, False, True, 0.0, -1, 255
         self.won[k] = False
+        if self.screen is not None:
+            self.screen[k, :, :4], self.screen[k, :, 4:] = -1, 0
 
-    def pay(self, t, i, v, objective=False):
+    def pay(self, t, i, v, objective=False, progress=0, lost=0):
         if self.live(t):
             self.rew[t % self.c, i] += v
             if objective:
                 self.won[t % self.c, i] = -1 if isinstance(objective, (bool, np.bool_)) else int(objective)
+            if self.screen is not None and (progress or lost):
+                self.screen[t % self.c, i, 4:] += (progress, lost)
             return True
         return False
 
@@ -668,10 +679,12 @@ class Tape:
         self.gtok[gid % NG] = tokens
         self.gid[gid % NG] = gid
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None, readings=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
+        if self.screen is not None and readings is not None:
+            self.screen[k, :, :4] = readings
         if ga is not None:
             self.ga[k] = ga
         if gd is not None:
