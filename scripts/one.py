@@ -1,10 +1,12 @@
 import argparse
 import collections
 import copy
+import fcntl
 import json
 import os
 import signal
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -123,6 +125,21 @@ class Telem:
             self.rows = []
 
 
+class RecordingWriter:
+    def __init__(self):
+        self.pool, self.pending = ThreadPoolExecutor(1), collections.deque()
+
+    def submit(self, work, *args):
+        while self.pending and self.pending[0].done():
+            self.pending.popleft().result()
+        self.pending.append(self.pool.submit(work, *args))
+
+    def close(self):
+        self.pool.shutdown()
+        for job in self.pending:
+            job.result()
+
+
 class Keep:
     def __init__(self, run, n, L):
         self.dir, self.n, self.L = Path(run) / "kept", n, L
@@ -132,7 +149,7 @@ class Keep:
         self.first, self.lit, self.rew = np.zeros((L, n), bool), np.zeros((L, n), bool), np.zeros((L, n), np.float32)
         self.lid = np.zeros((L, n), np.int32)
         self.t, self.record = 0, 0.0
-        self.writer, self.writes = ThreadPoolExecutor(1), collections.deque()
+        self.writer = RecordingWriter()
 
     def add(self, t, tok, pad, sc, first, lit, lid):
         k = t % self.L
@@ -160,9 +177,7 @@ class Keep:
         suffix = "" if award < 0 else f"_award{award}"
         data = {key: getattr(self, key)[rows, i] for key in ("tok", "pad", "sc", "first", "lit", "rew")}
         data.update(start=ticks[0] if start is None else start, end=end, reach=reach, star=award >= 0, award=award)
-        while self.writes and self.writes[0].done():
-            self.writes.popleft().result()
-        self.writes.append(self.writer.submit(self.write, self.dir / f"b{i}_l{life}_t{end}{suffix}.npz", data))
+        self.writer.submit(self.write, self.dir / f"b{i}_l{life}_t{end}{suffix}.npz", data)
         return int(life)
 
     def write(self, path, data):
@@ -172,16 +187,14 @@ class Keep:
         tmp.replace(path)
 
     def close(self):
-        self.writer.shutdown()
-        for write in self.writes:
-            write.result()
+        self.writer.close()
 
 
 class Archive:
     def __init__(self, run, size=96, stride=10, every=None):
         self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride) if every is None else every
         self.buf, self.t0 = [], 0
-        self.writer, self.writes = ThreadPoolExecutor(1), collections.deque()
+        self.writer = RecordingWriter()
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def add(self, t, frames, act, lives, first):
@@ -197,18 +210,13 @@ class Archive:
     def flush(self):
         if self.buf:
             buf, t0, self.buf = self.buf, self.t0, []
-            self.submit(self._write, buf, t0)
-
-    def submit(self, work, *args):
-        while self.writes and self.writes[0].done():
-            self.writes.popleft().result()
-        self.writes.append(self.writer.submit(work, *args))
+            self.writer.submit(self._write, buf, t0)
 
     def counter(self, tick, frames, before, after):
         from PIL import Image
         for body in np.flatnonzero((after >= 0) & (after != before)):
             frame = Image.fromarray(frames[body].copy())
-            self.submit(frame.save, self.dir / f"counter_b{body}_t{tick}_{before[body]}_to_{after[body]}.png")
+            self.writer.submit(frame.save, self.dir / f"counter_b{body}_t{tick}_{before[body]}_to_{after[body]}.png")
 
     def _write(self, buf, t0):
         import cv2
@@ -218,9 +226,7 @@ class Archive:
 
     def close(self):
         self.flush()
-        self.writer.shutdown()
-        for write in self.writes:
-            write.result()
+        self.writer.close()
 
 
 def record_pay(tape, keep, row, i, value, objective=False):
@@ -238,6 +244,18 @@ def load_reach(net, path):
 
 
 def play(a):
+    path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
+    mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
+    with path.open("a") as lease:
+        try:
+            fcntl.flock(lease, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for the active real-time exam or gameplay fleet to finish.", flush=True)
+            fcntl.flock(lease, mode)
+        return _play(a)
+
+
+def _play(a):
     from couch.adapter.fleet import SAVE, merge_saves
     from couch.agent.hud import Ledger
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -253,11 +271,12 @@ def play(a):
         load_reach(net, a.reach_init)
     signature = trunk_hash(net)
     tape, pool = None, Path(a.pool) if a.pool else None
-    if pool is not None:
-        if a.frozen:
-            raise SystemExit("a frozen read keeps its weights and writes no tape")
-        pool.mkdir(parents=True, exist_ok=True)
-        tape = Tape(str(pool / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True, meta={"trunk": signature, "reward": recipe(a), "session_counters": True}, ct=a.tok_cap)
+    if a.frozen and pool is not None:
+        raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
+    tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
+    if tape_root is not None:
+        tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
+                    meta={"trunk": signature, "reward": recipe(a), "session_counters": True, "fixed_weights": pool is None}, ct=a.tok_cap)
     json.dump(vars(a) | {"trunk": signature, "start_rl_updates": s0.get("rl_updates")}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
@@ -611,6 +630,7 @@ def play(a):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
             env.send(hp[:, :1 + len(buttons)])
+            sent = env.submitted_sequences() if a.rt and tape is not None else None
             tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 or (tape is not None and a.tok_cap) else None
             if keep is not None:
                 keep.add(t, tokens, prev_pad, sc, first, lit, lid)
@@ -629,6 +649,10 @@ def play(a):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
                 mu = probs(lg).cpu().numpy().astype(np.float16)
+                if sent is not None:
+                    received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
+                if drawn_buttons < NB:
+                    mu[:, STICK + drawn_buttons:NA] = 0
                 mu[clock, NA] = fresh[clock]
                 oldest = max(0, t - tape.c + 1)
                 settled = [min(u, max(0, t + 2 - pain.hold), senses.sense.sure(i, t, max(oldest, start[i])))
@@ -695,6 +719,10 @@ def play(a):
             except Exception as e_:
                 print(json.dumps({"save_failed": repr(e_)}), flush=True)
         out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "pay": dict(total_pay)}
+        if any(counters.pending):
+            out["unconfirmed_objectives"] = [{"body": i, "at": int(at), "count": int(v)} for i, pending in enumerate(counters.pending) for v, at in pending]
+        if tape is not None:
+            out["tape"] = tape.path
         if a.rt:
             out["latency_samples"] = sum(delays.values())
             out["rt"] = env.deadline_stats()
@@ -998,7 +1026,8 @@ def args(argv=None):
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
     g.add_argument("--hours", type=float, default=0.0, help="body-hours")
-    g.add_argument("--frozen", type=int, default=0, help="1: fixed weights, no tape (an exam)")
+    g.add_argument("--frozen", type=int, default=0, help="1: an exam with fixed weights from the checkpoint")
+    g.add_argument("--record-tape", action="store_true", help="retain the observed states, applied controls and outcomes in the run's tapes directory with fixed weights")
     g.add_argument("--rt", type=int, default=0, help="1: real-time fleet at 10 Hz")
     g.add_argument("--legacy-boot", action="store_true", help="reproduce the historical scripted start and random prefix")
     g.add_argument("--stuck", type=int, help="restart after this many unreadable lives counts (default: 0 from power-on, 250 with legacy boot)")
