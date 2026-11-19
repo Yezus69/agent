@@ -89,7 +89,7 @@ def collect(folder, checkpoint, starting_save, seed, hours, a, reward):
         if starting_save.is_file():
             shutil.copyfile(starting_save, save)
         invoke(run, 'actor', 'one.py', ['--run', run, '--ckpt', checkpoint, '--lineage', save, '--envs', a.envs,
-               '--hours', hours, '--device', a.actor_device, '--gpus', a.gpus, '--rt', a.rt, '--seed', seed,
+               '--body-hours', hours, '--device', a.actor_device, '--gpus', a.gpus, '--rt', a.rt, '--seed', seed,
                '--frozen', 1, '--record-tape', '--tape-cap', ticks + 100, '--archive-stride', 10, '--keep-ticks', 1200, *reward])
         if not complete(run):
             raise RuntimeError(f'incomplete trial in {run}')
@@ -255,7 +255,7 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt', type=Path, help='starting shared checkpoint; inferred from an existing run')
     parser.add_argument('--lineage', type=Path, help='earned native save for the first round; omit for a new game')
     parser.add_argument('--pain-reader', type=Path)
-    parser.add_argument('--hours', type=float, help='base body-hours per matched trial (default 8); round lengths use multiples 1, 1, 2, 1, 1, 2, 4, ...')
+    parser.add_argument('--body-hours', '--hours', dest='hours', type=float, help='base body-hours per matched trial (default 8); round lengths use multiples 1, 1, 2, 1, 1, 2, 4, ...')
     parser.add_argument('--envs', type=int, help='bodies per trial (default 48)')
     parser.add_argument('--seed', type=int)
     parser.add_argument('--rounds', type=int, default=1, help='total rounds including completed rounds; zero repeats. A STOP file ends the loop between rounds.')

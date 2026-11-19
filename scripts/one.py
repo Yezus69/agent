@@ -934,7 +934,7 @@ def args(argv=None):
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
-    g.add_argument("--hours", type=float, default=0.0, help="body-hours")
+    g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0, help="simulated experience summed across bodies; 12 body-hours at 24 bodies is 30 real-time minutes")
     g.add_argument("--frozen", type=int, default=0, help="1: an exam with fixed weights from the checkpoint")
     g.add_argument("--record-tape", action="store_true", help="retain the observed states, applied controls and outcomes in the run's tapes directory with fixed weights")
     g.add_argument("--rt", type=int, default=0, help="1: real-time fleet at 10 Hz")
