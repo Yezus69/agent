@@ -21,10 +21,11 @@ def frames(run, body, lo, hi):
             rows = len(z["act"])
             if t0 + rows * stride < lo or t0 > hi:
                 continue
+            jpg, off = z["jpg"], z["off"]
             for r in range(rows):
                 t = t0 + r * stride
                 if lo <= t <= hi:
-                    out.append((t, decode(z["jpg"], z["off"], r * n + body)))
+                    out.append((t, decode(jpg, off, r * n + body)))
     return out
 
 

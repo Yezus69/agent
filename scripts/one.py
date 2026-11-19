@@ -179,8 +179,9 @@ class Keep:
 
 
 class Archive:
-    def __init__(self, run, size=96, stride=10, every=1000):
-        self.dir, self.size, self.stride, self.every, self.buf, self.t0, self.threads = Path(run) / "archive", size, stride, every, [], 0, []
+    def __init__(self, run, size=96, stride=10, every=None):
+        self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride) if every is None else every
+        self.buf, self.t0, self.threads = [], 0, []
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def add(self, t, frames, act, lives, first):
@@ -265,7 +266,7 @@ def play(a):
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
     if a.rt and a.frozen and a.goal_p == 0:
         warm_player(net, senses, health, env.frame_hw, dev)
-    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, cap=36000 if pool is not None else 0, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
+    pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, cap=36000 if pool is not None and not a.reach_tau else 0, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
     telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
     keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
     cache = Cache(net, n, dev)
