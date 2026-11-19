@@ -923,15 +923,17 @@ def goal_context(net, bt, h, P):
     if goals is None or "intent" not in bt or not bt["intent"][:, P:].any():
         return None
     intent, age = bt["intent"][:, P:].long(), bt["age"][:, P:].long()
-    rows = torch.arange(P, h.shape[1], device=h.device)[None]
-    at = (rows - age).clamp(min=0)
+    ticks = torch.arange(h.shape[1], device=h.device)[None]
+    redraws = (bt["intent"] != 0) & (bt["age"] == 0)
+    start = torch.where(redraws, ticks, -1).cummax(1).values[:, P:]
+    at = start.clamp(min=0)
     bodies = torch.arange(h.shape[0], device=h.device)[:, None]
     active = intent != 0
     choice = (intent - 1).clamp(0, goals.choices - 1)
     broken = ~bt["ok"][:, :-1] | bt["cut"][:, :-1] | (bt["lid"][:, 1:] != bt["lid"][:, :-1])
     breaks = F.pad(broken.long().cumsum(1), (1, 0))
-    found = ((age < goals.span) & (rows >= age) & (intent <= goals.choices) & (bt["intent"][bodies, at] == intent)
-             & (bt["age"][bodies, at] == 0) & (breaks[:, P:] == breaks[bodies, at]))
+    found = ((start >= 0) & (ticks[:, P:] - start == age) & (intent <= goals.choices)
+             & (bt["intent"][bodies, at] == intent) & (breaks[:, P:] == breaks[bodies, at]))
     current = goals.goal(bt["e"][:, P:])
     desired = goals.target(h[bodies, at], goals.goal(bt["e"][bodies, at]), choice)
     effect = goals.effect(h[:, P:], current, desired) * (active & found)[..., None]
@@ -1015,36 +1017,42 @@ def goal_practice(goals, bt, q, P, shuffle):
 
 def worker_check(goals, bt, q, P, shuffle):
     trace = bt.get("goal_trace")
-    span = goals.span
-    if trace is None or trace.shape[1] <= P + span:
+    if trace is None:
         return q["lg"].new_zeros(()), {}
-    start = (bt["intent"][:, P:-span] > 0) & (bt["age"][:, P:-span] == 0)
-    b, t = start.nonzero(as_tuple=True)
-    steps = torch.arange(span, device=t.device)
-    j = t[:, None] + steps
-    t, end = P + j, P + t + span
-    b = b[:, None]
-    mu = bt["mu"][b, t]
+    b, draw = ((bt["intent"][:, P:] > 0) & (bt["age"][:, P:] == 0)).nonzero(as_tuple=True)
+    pair = b[:-1] == b[1:]
+    b, start, end = b[:-1][pair], draw[:-1][pair] + P, draw[1:][pair] + P
+    if not len(start):
+        return q["lg"].new_zeros(()), {}
+    duration = end - start
+    steps = torch.arange(duration.max(), device=b.device)
+    used = steps < duration[:, None]
+    t = torch.minimum(start[:, None] + steps, end[:, None] - 1)
+    j, body = t - P, b[:, None]
+    mu = bt["mu"][body, t]
     trace = trace.detach().float()
-    delta, distance = trace[b, t, :-1], trace[b[:, 0], end, -1]
-    ok = q["valid"][b, j] & q["f"][b, j] & (bt["age"][b, t] == steps) & (bt["intent"][b, t] == bt["intent"][b, t[:, :1]])
-    ok &= (q["a"][b, j] != 255).all(-1) & mu.isfinite().all(-1) & (mu[..., :STICK].sum(-1) > 0) & delta.isfinite().all(-1)
-    keep = ok.all(-1) & bt["lit"][b[:, 0], end] & ~bt["cut"][b[:, 0], end] & distance.isfinite()
-    prev = t[:, 0] - 1
-    keep &= (bt["age"][b[:, 0], end] == 0) & bt["ok"][b[:, 0], prev] & ~bt["cut"][b[:, 0], prev] & (bt["lid"][b[:, 0], prev] == bt["lid"][b[:, 0], prev + 1])
+    delta, distance = trace[body, t, :-1], trace[b, end, -1]
+    ok = q["valid"][body, j] & q["f"][body, j] & (bt["age"][body, t] == steps) & (bt["intent"][body, t] == bt["intent"][b, start, None])
+    ok &= (q["a"][body, j] != 255).all(-1) & mu.isfinite().all(-1) & (mu[..., :STICK].sum(-1) > 0) & delta.isfinite().all(-1)
+    keep = (ok | ~used).all(-1) & bt["lit"][b, end] & ~bt["cut"][b, end] & distance.isfinite()
+    prev = start - 1
+    keep &= bt["ok"][b, prev] & ~bt["cut"][b, prev] & (bt["lid"][b, prev] == bt["lid"][b, start])
     if not keep.any():
         return q["lg"].new_zeros(()), {}
-    b, t, j, delta, distance, mu = b[keep], t[keep], j[keep], delta[keep], distance[keep, None], mu[keep]
+    b, t, j, delta, distance, mu = body[keep], t[keep], j[keep], delta[keep], distance[keep, None], mu[keep]
+    used, duration = used[keep], duration[keep]
     logits = q["base_lg"][b, j].detach() + goals.effect(bt["h"][b, t].detach(), 0., delta)
     repeats = repeated_pads(bt, bt["pad"], P, q["lp"].shape[1])[b, j]
     a, sw = q["a"][b, j], q["sw"][b, j]
     lp = logp(logits, a, sw, repeats)
-    weight = (lp.detach() - logp_probs(mu.detach(), a, sw, repeats)).sum(-1).clamp(max=0).exp()
+    weight = ((lp.detach() - logp_probs(mu.detach(), a, sw, repeats)) * used).sum(-1).clamp(max=0).exp()
     before = delta.norm(dim=-1)
     credit = (before - distance) / (before + distance).clamp_min(1e-6)
     if shuffle:
-        credit = credit[torch.randperm(len(credit), device=credit.device)]
-    loss = -(weight[:, None] * credit * lp).mean()
+        for length in duration.unique():
+            group = (duration == length).nonzero(as_tuple=True)[0]
+            credit[group] = credit[group[torch.randperm(len(group), device=b.device)]]
+    loss = -(weight[:, None] * credit * lp * used).sum() / used.sum()
     return loss, {"worker_attempts": len(credit), "worker_progress": float(credit[:, 0].mean()), "worker_weight": float(weight.mean())}
 
 
