@@ -4,6 +4,17 @@
 
 **1/120 stars saved. Big Bob-omb remains unbeaten.** The native save contains the Chain Chomp star. Two historical pickup episodes remain in rehearsal, including a slide pickup on which the agent selected “Continue, Don’t Save.” The continuing weights are [u52391](../runs/lab/One-brain/20261119/continual/coverage/learn/net.pt). [Native save](../runs/lab/One-brain/20261119/continual/lineage.sav)
 
+### Final test of the continuing brain
+
+On fresh seed 852719, u52391 and its exact u50897 parent each played 24 native starts for **19 minutes**. Neither earned a new star, reached the summit or engaged Big Bob-omb. The latest controller collected 96 visible progress units versus 94, or +0.26 per body-hour [−7.76, 8.03]. The replay repair did not demonstrate a gameplay gain.
+
+| Frozen weights | Course entrants | Visits | Visits reaching wall | Passes / later slopes / summits | Best King distance | Median visit closest | Frame-to-pad p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| u52391 after first pass | 14/24 | 54 | 0 | 0 / 0 / 0 | 5,846 | 9,650 | 57.2 ms |
+| u50897 before first pass | 13/24 | 40 | 1 | 0 / 0 / 0 | 5,638 | 9,934 | 57.8 ms |
+
+Each arm had 7.6 body-hours and all 273,600 pad decisions met the deadline. The two training collections generated 168.78 body-hours of new play in two 30-minute fleet waves. All jobs were stopped by 15:41 Chicago time, inside the session cap, with 114 GiB free. [Final matched read](../runs/lab/One-brain/20261119/continual/frozen/coverage-3/vs-coverage-parent/summary.json) · [Closest recorded play](../runs/lab/One-brain/20261119/continual/frozen/coverage-3/vs-coverage-parent/coverage-3-closest-b18-t4686.png) · [Session receipt](../runs/lab/One-brain/20261119/continual/session-end.json)
+
 ### Frozen gameplay
 
 Each arm in the following independent comparison played 24 native starts for 30 wall-clock minutes, or 12 body-hours. All arms started from the same one-star save on seed 852113. True and shuffled learning used the same 84.06 body-hours of new experience and 734 updates from the same starting weights.
@@ -15,6 +26,8 @@ Each arm in the following independent comparison played 24 native starts for 30 
 | Shuffled u50897 | 18/24 | 91 | 1 | 0 | 0 | 8,738 | 156 | 56.7 ms |
 
 The learner gained 8.17 progress units per body-hour over its parent [1.33, 15.17], and 5.17 over shuffled feedback [−1.58, 11.92]. The shuffle also improved median approach to the King. All 432,000 decisions per arm met their deadlines. No thinker-written controller or LLM acted. Training used zero LLM calls per body-hour. [Learning curve](../runs/lab/One-brain/20261119/continual/learning-curve.png) · [Body-paired parent comparison](../runs/lab/One-brain/20261119/continual/frozen/online-2/vs-base-2/summary.json) · [Shuffled comparison](../runs/lab/One-brain/20261119/continual/frozen/online-2/vs-shuffled-2/summary.json) · [Play at the wall](../runs/lab/One-brain/20261119/continual/frozen/online-2/analysis/online-2-contact-b9-t14701.png)
+
+On the development seed, the six-tick controller improved entry from 12/24 to 19/24 and visible progress from 63 to 142 units over 30 minutes. Neither arm passed the boundary. The supplemental shuffle used the first 10 minutes of all three arms to preserve time for the new first-pass test. Progress was 43 units for learned weights, 16 for the starting weights and 28 for shuffled feedback, with no passage or summit. [Matched 30-minute comparison](../runs/lab/One-brain/20261119/continual/frozen/online-1/vs-replay-0/summary.json) · [Matched 10-minute shuffle](../runs/lab/One-brain/20261119/continual/frozen/online-1/first-6000-vs-shuffled-1/summary.json)
 
 The earlier u47831 inherited brain regressed against u39504. Entry fell from 17/24 to 5/24 in the real-time exam. On the separate 48-body lock-step diagnostic, the parent crossed the measured boundary in one of 304 visits, the child in zero of 48, with no later slope or summit for either. Model error was 0.895 times copying, and camera-only error was 0.800 times walking. Surprise paid 7,096 units against 31.8 from visible game progress in 104.99 body-hours. The revised predictor uses recent visual motion. The current player earns no surprise bonus. The teacher progress read remains shelved. [Real-time exam](../runs/lab/One-brain/20261119/rt/analysis/summary.json) · [Distinct lock-step visits](../runs/lab/One-brain/20261119/exam/analysis/summary.json) · [Surprise check](../runs/lab/One-brain/20261119/surprise-final.json)
 
