@@ -29,7 +29,7 @@ def jsonl(path, row):
 
 
 def recipe(a):
-    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {})
+    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
 
 
 class Senses:
@@ -597,9 +597,10 @@ def play(a):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
             env.send(hp[:, :1 + len(buttons)])
+            tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 or (tape is not None and a.tok_cap) else None
             if keep is not None:
-                keep.add(t, tok.cpu().numpy(), prev_pad, sc, first, lit, lid)
-            gain = reach.step(net, h, lit)
+                keep.add(t, tokens, prev_pad, sc, first, lit, lid)
+            gain = reach.step(net, h, lit, tokens)
             for i in np.flatnonzero(gain > 0):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
             frames = env.recv()
@@ -619,7 +620,7 @@ def play(a):
                 settled = [min(u, max(0, t + 2 - pain.hold), senses.sense.sure(i, t, max(oldest, start[i])))
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
-                          tok=tok.cpu().numpy() if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did,
+                          tok=tokens if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did,
                           settled=settled)
             if shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
@@ -934,7 +935,7 @@ def learn(a):
             t_keep = now
         if now - t_log >= a.log_every:
             row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "goal_updates": gupdates, "goal_per_s": round(gcnt / (now - t_log), 2),
-                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "vault": len(vault.lives),
+                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault.lives),
                    "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} | {k: round(v / max(gcnt, 1), 5) for k, v in gacc.items()}
             if a.goal_bs and live:
                 gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)

@@ -137,8 +137,8 @@ def test_new_places_pay_once_and_not_on_the_way_back():
     net = Net("S").eval()
     H = torch.randn(20, net.d) * 3
     rc = Reach(1, torch.device("cpu"), tau=1e-3, smooth=1)
-    gains = [float(rc.step(net, H[t:t + 1], np.ones(1, bool))[0]) for t in range(20)]
-    back = [float(rc.step(net, H[t:t + 1], np.ones(1, bool))[0]) for t in range(19, -1, -1)]
+    gains = [float(rc.step(net, H[t:t + 1], np.ones(1, bool), [t])[0]) for t in range(20)]
+    back = [float(rc.step(net, -H[t:t + 1], np.ones(1, bool), [t])[0]) for t in range(19, -1, -1)]
     assert sum(gains) == 19 and sum(back) == 0
 
 

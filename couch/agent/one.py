@@ -471,6 +471,7 @@ class Reach:
     def __init__(self, n, dev, smooth=5, cap=36000, gap=0, rare=0, k=10, every=10, tau=0.0, sub=0.0):
         self.n, self.smooth, self.cap, self.gap, self.rare, self.k, self.every, self.tau, self.sub = n, smooth, cap, gap, rare, k, every, tau, sub
         self.cells = [None] * n
+        self.last_view, self.cell_views = [None] * n, [set() for _ in range(n)]
         self.hist = [[] for _ in range(n)]
         self.zs = torch.zeros(n, smooth, ZD, device=dev)
         self.z0 = torch.zeros(n, ZD, device=dev)
@@ -481,8 +482,10 @@ class Reach:
         self.L = np.ones(n, np.float32)
         self.A, self.na, self.med, self.calls = torch.zeros(max(rare, 1), ZD, device=dev), 0, 1.0, 0
 
-    def reset(self, i):
+    def reset(self, i, life=True):
         self.hist[i], self.cnt[i], self.best[i], self.d[i], self.cells[i] = [], 0, 0.0, 0.0, None
+        if life:
+            self.last_view[i], self.cell_views[i] = None, set()
 
     @torch.no_grad()
     def rarity(self, z):
@@ -506,11 +509,11 @@ class Reach:
             self.med = max(1e-3, float(torch.cat([torch.cdist(q[i:i + 32], self.A[:self.na]).topk(self.k + 1, largest=False).values[:, -1] for i in range(0, 256, 32)]).median()))
 
     @torch.no_grad()
-    def step(self, net, h, lit):
+    def step(self, net, h, lit, tokens=None):
         lit = np.asarray(lit, bool)
         if self.gap:
             for i in np.flatnonzero(lit & (self.dark >= self.gap)):
-                self.reset(i)
+                self.reset(i, life=False)
             self.dark = np.where(lit, 0, self.dark + 1)
         z = net.reach(h.float()).float()
         on = np.flatnonzero(lit)
@@ -525,15 +528,22 @@ class Reach:
         start = torch.as_tensor(self.cnt[on] == 1, device=z.device)
         self.z0[idx[start]] = zb[start]
         if self.tau > 0:
+            if tokens is None:
+                raise ValueError("cell coverage requires visible frame tokens")
             for j, i in enumerate(on):
+                key = hashlib.blake2b(np.ascontiguousarray(tokens[i]), digest_size=16).digest()
+                changed = key != self.last_view[i]
+                self.last_view[i] = key
                 if self.cells[i] is None:
                     self.cells[i] = zb[j:j + 1].clone()
                     self.d[i] = 0.0
+                    self.cell_views[i].add(key)
                     continue
                 near = float((self.cells[i] - zb[j]).norm(dim=-1).min())
                 self.d[i] = near
-                if near > self.tau:
+                if near > self.tau and changed and key not in self.cell_views[i]:
                     self.cells[i] = torch.cat([self.cells[i], zb[j:j + 1]])
+                    self.cell_views[i].add(key)
                     gain[i] = 1.0
                     self.best[i] = len(self.cells[i])
         else:
