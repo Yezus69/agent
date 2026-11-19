@@ -17,8 +17,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, fit_bootstrap,
-                             mem_tick, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
+from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, fit_bootstrap,
+                             mem_tick, pad32, wm_feat, wm_loss, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -32,7 +32,7 @@ def jsonl(path, row):
 
 
 def recipe(a, pain_weights=None):
-    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"cell_view": 1} if a.reach_tau > 0 else {}) | ({"surprise": a.cur_pay} if a.cur_pay else {})
     if a.pain_reader:
         reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
     return reward
@@ -76,7 +76,7 @@ def warm_player(net, senses, health, frame_hw, dev):
     health.read(tok)
     pad = torch.as_tensor(np.tile(NOPAD, (n, 1)), device=dev)
     with torch.autocast("cuda", torch.bfloat16):
-        h = step(net, Cache(net, n, dev), tok, pad, torch.zeros(n, NSC, device=dev, dtype=torch.float16), torch.ones(n, device=dev, dtype=torch.bool))
+        h, _ = step(net, Cache(net, n, dev), tok, pad, torch.zeros(n, NSC, device=dev, dtype=torch.float16), torch.ones(n, device=dev, dtype=torch.bool))
         h, _ = mem_tick(net, h, torch.zeros(n, NMEM, device=dev))
         logits = net.act(h, torch.zeros(n, EFF * NB, device=dev), torch.zeros(n, 2, device=dev, dtype=torch.float16))
     sample(logits.float(), torch.Generator(device=dev))
@@ -278,7 +278,7 @@ def _play(a):
         if not a.reach_init:
             raise SystemExit(f"{a.ckpt} has no reach head; pass --reach-init")
         load_reach(net, a.reach_init)
-    signature = trunk_hash(net)
+    signature, eyes = trunk_hash(net), weights_hash(net.state_dict(), EYES)[:12]
     return_policy = weights_hash(net.state_dict(), POLICY + ("reach.",)) if not a.pool else None
     net.to(dev)
     tape, pool = None, Path(a.pool) if a.pool else None
@@ -291,7 +291,7 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields})
+                    meta={"trunk": signature, "eyes": eyes, "brain": True, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
@@ -326,6 +326,7 @@ def _play(a):
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
+    h_prev, lid_prev, lit_hist, ema = None, lid.copy(), np.zeros((n, 3), bool), None
 
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
@@ -399,8 +400,18 @@ def _play(a):
                 lost, back = charge(t, sensed, first, dark)
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-                h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
+                h, e_now = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
+                m_in = mem
+                if a.cur_pay and h_prev is not None and pol_up >= start_updates + 200:
+                    err = ((net.wm(torch.cat([h_prev.float(), pad32(torch.as_tensor(prev_pad, device=dev))], -1)) - wm_feat(e_now)) ** 2).mean(-1).cpu().numpy()
+                    calm = lit & lit_hist.all(1) & (lid == lid_prev)
+                    if calm.any():
+                        ema = float(err[calm].mean()) if ema is None else 0.999 * ema + 0.001 * float(err[calm].mean())
+                        for i in np.flatnonzero(calm & (err > ema)):
+                            pay(t - 1, i, a.cur_pay * min(4.0, float(err[i]) / ema - 1.0), "surprise_pay")
                 h, mem = mem_tick(net, h, mem)
+                h_prev, lid_prev = h, lid.copy()
+                lit_hist = np.concatenate([lit_hist[:, 1:], lit[:, None]], 1)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()
@@ -442,7 +453,7 @@ def _play(a):
                 oldest = max(0, t - tape.c + 1)
                 settled = [min(u, max(0, t + 2 - pain.hold), senses.sense.sure(i, t, max(oldest, start[i])))
                            for i, u in enumerate(counters.settled(t, oldest))]
-                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
+                tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
@@ -459,10 +470,10 @@ def _play(a):
                     try:
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
-                        if got["trunk"] != signature:
-                            raise ValueError("published heads belong to another trunk")
+                        if got.get("eyes", got["trunk"]) not in (eyes, signature):
+                            raise ValueError("published weights belong to other eyes")
                         own = net.state_dict()
-                        heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS)}
+                        heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS + BRAIN)}
                         if any(v.shape != own[k].shape for k, v in heads.items()):
                             raise ValueError("published head shapes differ from the actor")
                         refit = any(k.startswith("reach.") and not torch.equal(own[k], v) for k, v in heads.items())
@@ -478,7 +489,7 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
-                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
+                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "surprise_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
                        "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -552,10 +563,16 @@ def learn(a):
         if anchor.keys() != s0["policy_prior"].keys():
             raise ValueError("incomplete saved policy prior")
         prior.load_state_dict({k: expand_buttons(k, v, anchor[k].shape, weight=True) for k, v in s0["policy_prior"].items()}, strict=False)
+    learning = HEADS + (BRAIN if a.brain_lr > 0 else ())
+    net.mem.train()
     for name, p in net.named_parameters():
-        p.requires_grad_(name.startswith(HEADS))
-    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v."), ("reach.",))]
-    opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}], eps=1e-6)
+        p.requires_grad_(name.startswith(learning))
+    eyes = weights_hash(net.state_dict(), EYES)[:12]
+    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN)]
+    opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}, {"params": groups[3], "lr": a.brain_lr}], eps=1e-6)
+    keel = {k: v.detach().clone() for k, v in (s0.get("brain_anchor") or {}).items()} or {k: v.detach().clone() for k, v in net.state_dict().items() if k.startswith(BRAIN)}
+    keel = {k: v.to(dev) for k, v in keel.items()}
+    named = dict(net.named_parameters())
     resumed = "learn_opt" in s0 and same_reward
     if resumed:
         try:
@@ -563,7 +580,7 @@ def learn(a):
         except ValueError as e_:
             resumed = False
             jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
-        for group, lr in zip(opt.param_groups, (a.lr, a.vlr, a.reach_lr), strict=True):
+        for group, lr in zip(opt.param_groups, (a.lr, a.vlr, a.reach_lr, a.brain_lr), strict=True):
             group["lr"] = lr
     if a.fresh_v and not same_reward:
         with torch.no_grad():
@@ -572,7 +589,7 @@ def learn(a):
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
-    P, T, B = EFF, a.T, a.bs
+    P, T, B = (max(EFF, a.burn) if a.brain_lr > 0 else EFF), a.T, a.bs
     vault = Vault(a.vault)
     source_vault = Path(s0["vault"]) if s0.get("vault") else None
     if source_vault is not None and not source_vault.is_file():
@@ -590,7 +607,7 @@ def learn(a):
             if "won" not in life:
                 life["won"] = (a.star_pay > 0) & (life["rew"] >= 0.5 * a.star_pay)
             for k in TAPE.keys() - life.keys():
-                shape, dtype = TAPE[k]
+                shape, dtype = TAPE[k] or ((net.d,), np.float16)
                 life[k] = np.full((len(life["h"]),) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dtype)
             if "event" not in life and life["won"].any():
                 for at in np.flatnonzero(life["won"]):
@@ -612,7 +629,7 @@ def learn(a):
     def pub():
         if a.no_pub:
             return
-        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(HEADS)}, "updates": base + updates, "trunk": trunk}, pool / "policy.pt")
+        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes}, pool / "policy.pt")
 
     drained = False
 
@@ -622,7 +639,7 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
-                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
                  **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
@@ -639,7 +656,7 @@ def learn(a):
                 if name in tapes:
                     continue
                 tp = Tape(str(m.parent))
-                if tp.meta.get("trunk") != trunk or tp.meta.get("reward") != reward or (not a.legacy_boot and not tp.meta.get("session_counters")):
+                if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if a.brain_lr > 0 else tp.meta.get("trunk") != trunk) or tp.meta.get("reward") != reward or (not a.legacy_boot and not tp.meta.get("session_counters")):
                     jsonl(run / "learn.jsonl", {"skipped_tape": name, "meta": tp.meta})
                     tapes[name] = None
                     continue
@@ -691,16 +708,28 @@ def learn(a):
                             bootstrap["slope"], bootstrap["intercept"] = fit
                             jsonl(run / "learn.jsonl", {"policy_bootstrap": bootstrap, "samples": len(panel[2])})
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+                if a.brain_lr > 0:
+                    with torch.autocast("cuda", torch.bfloat16):
+                        bt["h"] = brain(net, bt)
                 loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit, bootstrap=bootstrap)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
                 total = loss
+                if a.brain_lr > 0 or a.cur_pay:
+                    l_wm, st_wm = wm_loss(net, bt["h"], bt, P)
+                    total, st = total + a.wm * l_wm, st | st_wm
+                if a.brain_lr > 0:
+                    drift = sum(((named[k] - v) ** 2).sum() for k, v in keel.items())
+                    total, st = total + a.anchor * drift, st | {"brain_drift": float(drift.detach())}
                 if a.reach_lr:
                     r_loss, viol, st_r = reach_loss(net, bt, lam)
                     total, st = total + r_loss, st | st_r
             if vb is not None:
                 vb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()}
+                if a.brain_lr > 0:
+                    with torch.autocast("cuda", torch.bfloat16):
+                        vb["h"] = torch.where((vb["e"].float().abs().sum(-1) > 0)[..., None], brain(net, vb).float(), vb["h"].float())
                 l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=a.shuffle_credit)
                 total = total + a.sil * l_sil
                 if a.reach_lr and bt is not None and vb["lit"].any():
@@ -711,7 +740,7 @@ def learn(a):
                 acc["skipped"] += 1
             else:
                 total.backward()
-                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0))]
+                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip))]
                 opt.step()
                 if bt is not None:
                     if a.reach_lr:
@@ -768,6 +797,7 @@ def args(argv=None):
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
+    ap.add_argument("--cur-pay", type=float, default=0.0, help="pay for the brain's own surprise: how much worse than usual its world model predicted what the eyes saw next")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
@@ -804,6 +834,10 @@ def args(argv=None):
     g.add_argument("--ent", type=float, default=3e-3)
     g.add_argument("--kl", type=float, default=0.02)
     g.add_argument("--sil", type=float, default=0.5)
+    g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
+    g.add_argument("--anchor", type=float, default=1e-3, help="pull of the brain toward the weights it started from (keeps what it knew)")
+    g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
+    g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
     g.add_argument("--adaptive-bootstrap", type=int, choices=(0, 1), help="calibrate the ordinary actor's value bootstrap on settled returns (default: checkpoint setting)")
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")

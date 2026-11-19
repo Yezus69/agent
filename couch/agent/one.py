@@ -19,7 +19,9 @@ STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.")
-HEADS = POLICY + ("v.", "rs_v.", "reach.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.")
+BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
+EYES = ("enc.",)
 SW0 = -1.126
 NRS = 3
 
@@ -178,15 +180,19 @@ class Net(nn.Module):
         self.reach = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, ZD))
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
+        self.wm = nn.Sequential(nn.Linear(d + NA, 512), nn.GELU(), nn.Linear(512, d))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
-    def embed(self, x, a, sc, f):
+    def encode(self, x):
         B, T = x.shape[:2]
-        e = self.enc(tok(x.reshape(B * T, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)).view(B, T, -1)
+        return self.enc(tok(x.reshape(B * T, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)).view(B, T, -1)
+
+    def embed(self, x, a, sc, f, e=None):
+        e = self.encode(x) if e is None else e
         return e + self.inp_a(pad32(a)) + self.inp_s(sc.float()) + f.float().unsqueeze(-1) * self.inp_f
 
     def bias(self, T, dev, dtype):
@@ -195,8 +201,8 @@ class Net(nn.Module):
         b = -self.slopes[:, None, None] * dist
         return b.masked_fill((dist < 0) | (dist >= self.ctx), float("-inf")).to(dtype)
 
-    def forward(self, x, a, sc, f):
-        z = self.embed(x, a, sc, f)
+    def forward(self, x, a, sc, f, e=None):
+        z = self.embed(x, a, sc, f, e)
         bias = self.bias(z.shape[1], z.device, z.dtype)
         for blk in self.blocks:
             z = blk(z, bias)
@@ -321,16 +327,39 @@ def mem_tick(net, h, m):
     return h + net.mem_out(m.to(h.dtype)).to(h.dtype), mem_cell(net, h, m)
 
 
+def brain(net, bt):
+    y = net(None, bt["pad"][:, :-1], bt["sc"][:, 1:], bt["first"][:, 1:], bt["e"][:, 1:].float())
+    with torch.autocast(y.device.type, enabled=False):
+        out, _ = net.mem(y.float(), bt["m"][:, 1].float()[None].contiguous())
+    m = torch.cat([bt["m"][:, 1:2].float(), out[:, :-1]], 1)
+    h = y + net.mem_out(m.to(y.dtype)).to(y.dtype)
+    return torch.cat([bt["h"][:, :1].to(h.dtype), h], 1)
+
+
+def wm_feat(e):
+    return F.layer_norm(e.float(), e.shape[-1:])
+
+
+def wm_loss(net, h, bt, P):
+    T = h.shape[1] - P - 1
+    pred = net.wm(torch.cat([h[:, P:P + T].float(), pad32(bt["pad"][:, P:P + T])], -1))
+    err = ((pred - wm_feat(bt["e"][:, P + 1:P + T + 1])) ** 2).mean(-1)
+    keep = (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T]) & bt["lit"][:, P:P + T] & bt["lit"][:, P + 1:P + T + 1]
+    loss = (err * keep).sum() / keep.sum().clamp(min=1)
+    return loss, {"wm_loss": float(loss.detach()), "wm_rows": float(keep.sum())}
+
+
 @torch.no_grad()
 def step(net, cache, x, a, sc, f):
-    z = net.embed(x[:, None], a[:, None], sc[:, None], f[:, None])
+    e = net.encode(x[:, None])
+    z = net.embed(None, a[:, None], sc[:, None], f[:, None], e)
     slot = cache.t % net.ctx
     cache.tick[slot] = cache.t
     bias = cache.bias(net, z.dtype)
     for l, blk in enumerate(net.blocks):
         z = blk(z, bias, (cache.k[l], cache.v[l], slot))
     cache.t += 1
-    return net.norm(z)[:, 0]
+    return net.norm(z)[:, 0], e[:, 0]
 
 
 class Health(nn.Module):
@@ -489,7 +518,7 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 
 
@@ -573,10 +602,12 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
+        if e is not None:
+            self.e[k], self.m[k], self.sc[k], self.first[k] = e, m, sc, first
         if self.screen is not None and readings is not None:
             self.screen[k, :, :4] = readings
             if pain_level is not None:
