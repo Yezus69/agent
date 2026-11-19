@@ -636,12 +636,13 @@ def learn(a):
     for name, p in net.named_parameters():
         p.requires_grad_(name.startswith(learning))
     eyes = weights_hash(net.state_dict(), EYES)[:12]
-    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN)]
-    for group, lr in zip(groups, (a.lr, a.vlr, a.reach_lr, a.brain_lr), strict=True):
+    rates = (a.lr, a.vlr, a.reach_lr, a.brain_lr, a.novelty_lr if a.novelty else 0.0)
+    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN, ("nv.", "nov."))]
+    for group, lr in zip(groups, rates, strict=True):
         if lr == 0:
             for p in group:
                 p.requires_grad_(False)
-    opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}, {"params": groups[3], "lr": a.brain_lr}], eps=1e-6)
+    opt = torch.optim.Adam([{"params": g_, "lr": lr} for g_, lr in zip(groups, rates)], eps=1e-6)
     named = dict(net.named_parameters())
     resumed = "learn_opt" in s0 and (same_reward or not a.fresh_v and (previous_reward == reward or not (a.cur_pay or a.reach_pay)))
     if resumed:
@@ -650,7 +651,7 @@ def learn(a):
         except ValueError as e_:
             resumed = False
             jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
-        for group, lr in zip(opt.param_groups, (a.lr, a.vlr, a.reach_lr, a.brain_lr), strict=True):
+        for group, lr in zip(opt.param_groups, rates, strict=True):
             group["lr"] = lr
     if a.fresh_v and not same_reward:
         with torch.no_grad():
@@ -658,6 +659,7 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd")}
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
     if net.goals is not None and net.goals.far is not None:
@@ -740,6 +742,7 @@ def learn(a):
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
                  **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
@@ -832,10 +835,14 @@ def learn(a):
                         bt["h"] = brain(net, bt, native_left)
                         with torch.no_grad():
                             hp = brain(prior, bt, native_left)
-                loss, st, vs, valid = rl_loss(net, prior, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp, practice_w=.1 if net.goals is not None else 0.)
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp,
+                                              practice_w=.1 if net.goals is not None else 0., cur=cur if a.novelty else None)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
+                for k, x in (("mean", st.get("cur_err", 0.0)), ("sd", st.get("cur_adv_sd_batch", 0.0))):
+                    if x > 0:
+                        cur[k] = x if cur[k] is None else 0.99 * cur[k] + 0.01 * x
                 total = loss
                 if a.brain_lr > 0 or a.cur_pay:
                     l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P)
@@ -861,7 +868,7 @@ def learn(a):
                 acc["skipped"] += 1
             else:
                 total.backward()
-                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip))]
+                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip, a.clip), strict=True)]
                 opt.step()
                 if bt is not None:
                     if a.reach_lr:
@@ -971,6 +978,9 @@ def args(argv=None):
     g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
     g.add_argument("--goals", nargs="?", const="learn", help="learn short visual goals; optionally initialize from a fit to the agent's own replay")
     g.add_argument("--long-goals", nargs="?", const="learn", help="learn to choose between short and longer visual goals using the same controller")
+    g.add_argument("--novelty", type=float, default=0.0, help="weight of curiosity in the policy's credit: pay for frames its lifelong novelty predictor has not yet learned (0: off)")
+    g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the curiosity value, carried across deaths; only a game restart ends it")
+    g.add_argument("--novelty-lr", type=float, default=1e-4)
     g.add_argument("--anchor", type=float, default=0.1, help="pull of the brain toward the weights it started from (keeps what it knew)")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")

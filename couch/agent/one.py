@@ -23,7 +23,7 @@ STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.", "goals.")
-HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.", "nv.", "nov.")
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 EYES = ("enc.",)
 SW0 = -1.126
@@ -164,6 +164,22 @@ class Block(nn.Module):
         return x + self.mlp(self.n2(x))
 
 
+class Novelty(nn.Module):
+    def __init__(self, d, k=128):
+        super().__init__()
+        g = torch.Generator().manual_seed(1)
+        self.register_buffer("w1", torch.randn(d, 512, generator=g) / d ** 0.5)
+        self.register_buffer("w2", torch.randn(512, k, generator=g) / 512 ** 0.5)
+        self.register_buffer("mu", torch.zeros(d))
+        self.register_buffer("sd", torch.ones(d))
+        self.pred = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, k))
+
+    def forward(self, e):
+        x = ((e.float() - self.mu) / self.sd).clamp(-5.0, 5.0)
+        with torch.autocast(x.device.type, enabled=False):
+            return (self.pred(x) - F.gelu(x @ self.w1) @ self.w2).square().mean(-1)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, goals=False, long_goals=False, objective_prices=None):
         super().__init__()
@@ -185,9 +201,10 @@ class Net(nn.Module):
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
         self.wm = nn.Sequential(nn.Linear(4 * d + NA, 512), nn.GELU(), nn.Linear(512, d))
+        self.nov, self.nv = Novelty(d), nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1]):
+        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1], self.nv[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         self.goals = None
@@ -1138,7 +1155,8 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     base_lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
     context = goal_context(net, bt, h, P)
     lg = base_lg if context is None else base_lg + context["effect"][:, :-1]
-    vlg, v = net.critic(h[:, P:] if context is None else context["value"], th, rs[:, P:])
+    vin = h[:, P:] if context is None else context["value"]
+    vlg, v = net.critic(vin, th, rs[:, P:])
     a = pad[:, P:P + T]
     lid, cut = bt["lid"], bt["cut"]
     same = lid[:, P + 1:P + T + 1] == lid[:, P:P + T]
@@ -1152,7 +1170,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
         valid &= context["valid"][:, :-1] & torch.isfinite(pick_mu)
         lp = lp + pick_lp
     continuing = same & ~cut[:, P + 1:P + T + 1]
-    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
+    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
                 valid=valid, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 continuing=continuing, disc=gamma * continuing.float())
 
@@ -1275,7 +1293,23 @@ def retention_kl(net, prior_logits, bt, q, P):
     return kl
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0):
+def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
+    T = q["lp"].shape[1]
+    seen = bt["lit"][:, P + 1:P + T + 1]
+    err = net.nov(bt["e"][:, P + 1:P + T + 1])
+    fit = (err * seen).sum() / seen.sum().clamp(min=1)
+    mean = max(cur["mean"] or float(fit.detach()), 1e-8)
+    r = (err.detach() / mean - 1.0).clamp(0.0, 10.0) * seen
+    vlg = net.nv(q["vin"].float())
+    going = ~bt["first"][:, P + 1:P + T + 1]
+    vs, adv = vtrace(th.mean(vlg).detach(), r, cur["gamma"] * going.float(), rho * going, lam)
+    l_v = (th.loss(vlg[:, :-1], vs) * going).sum() / going.sum().clamp(min=1)
+    sd = float(adv[decided].std()) if int(decided.sum()) > 1 else 0.0
+    return adv / max(cur["sd"] or sd, 1e-6), fit + l_v, {"cur_err": float(fit.detach()), "cur_r": float(r.sum() / seen.sum().clamp(min=1)),
+                                                      "cur_r_max": float(r.max()), "cur_v": float(vs.mean()), "cur_adv_sd_batch": sd}
+
+
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0, cur=None):
     q = parts(net, th, bt, P, gamma, executed_credit)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0) & torch.isfinite(q["pick_mu"])
@@ -1306,16 +1340,20 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     with torch.no_grad():
         prior_logits = prior.act((bt["h"] if hp is None else hp)[:, P:-1].float(), q["ef"], q["rs"])
     kl = retention_kl(net, prior_logits, bt, q, P)
-    credit = policy_credit(actor_adv, dm.bool(), shuffle)
-    l_pg = -(rho.clamp(max=1.0) * (credit / adv_sd) * q["lp"] * dm).sum() / nd
+    credit, l_cur, st_cur = actor_adv / adv_sd, 0.0, {}
+    if cur is not None:
+        adv_i, l_cur, st_cur = curiosity(net, th, bt, q, rho, P, lam, cur, dm.bool())
+        credit = credit + cur["w"] * adv_i
+    credit = policy_credit(credit, dm.bool(), shuffle)
+    l_pg = -(rho.clamp(max=1.0) * credit * q["lp"] * dm).sum() / nd
     ent = entropy(q["lg"], q["a"][..., 1:] != 255) + q["pick_ent"]
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
+    loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl + l_cur
     with torch.no_grad():
         ps = policy(q["lg"])[0]
-        st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
-              "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
-              "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
+        st = st_cur | {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
+                       "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
+                       "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
     if practice_w and getattr(net, "goals", None) is not None:
         aux, samples = goal_practice(net.goals, bt, q, P, shuffle)
         worker, stats = worker_check(net.goals, bt, q, P, shuffle)
