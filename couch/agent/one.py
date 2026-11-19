@@ -385,13 +385,20 @@ def mem_tick(net, h, m):
     return h + net.mem_out(m.to(h.dtype)).to(h.dtype), mem_cell(net, h, m)
 
 
-def brain(net, bt):
-    y = net(None, bt["pad"][:, :-1], bt["sc"][:, 1:], bt["first"][:, 1:], bt["e"][:, 1:].float())
+def brain(net, bt, native_left=None):
+    start = 1 if native_left is None else native_left
+    pads = bt["pad"][:, :-1]
+    if native_left is not None:
+        initial = torch.zeros_like(bt["pad"][:, :1])
+        initial[..., 0] = STILL
+        pads = torch.cat((initial, pads[:, start:]), 1)
+    y = net(None, pads, bt["sc"][:, start:], bt["first"][:, start:], bt["e"][:, start:].float())
+    initial_m = bt["m"][:, start:start + 1].float()
     with torch.autocast(y.device.type, enabled=False):
-        out, _ = net.mem(y.float(), bt["m"][:, 1].float()[None].contiguous())
-    m = torch.cat([bt["m"][:, 1:2].float(), out[:, :-1]], 1)
+        out, _ = net.mem(y.float(), initial_m[:, 0][None].contiguous())
+    m = torch.cat([initial_m, out[:, :-1]], 1)
     h = y + net.mem_out(m.to(y.dtype)).to(y.dtype)
-    return torch.cat([bt["h"][:, :1].to(h.dtype), h], 1)
+    return torch.cat([bt["h"][:, :start].to(h.dtype), h], 1)
 
 
 def wm_feat(e):
@@ -798,7 +805,7 @@ def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
     w = np.array([s[2].sum() for s in spans], np.float64)
     if w.sum() <= 0:
         return None
-    out, traces = {k: [] for k in TAPE}, []
+    batch = []
     for j in rng.choice(len(tapes), size=B, p=w / w.sum()):
         tp, (lo, hi, width) = tapes[j], spans[j]
         if (hi == hi[0]).all():
@@ -806,13 +813,56 @@ def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
         else:
             b = int(rng.choice(tp.n, p=width / width.sum()))
             s = int(rng.integers(lo, hi[b]))
-        rows = np.arange(s - P, s + T + 1) % tp.c
+        batch.append((tp, b, s))
+    return read_windows(batch, T, P)
+
+
+def read_windows(batch, T, P):
+    out, traces = {k: [] for k in TAPE}, []
+    for tp, b, s in batch:
+        ticks = np.arange(s - P, s + T + 1)
+        rows = ticks.clip(min=0) % tp.c
         for k in TAPE:
-            out[k].append(tp.read(k, rows, b))
+            values = tp.read(k, rows, b)
+            if s < P:
+                values[:P - s] = {"cut": True, "lid": -1, "mu": np.nan}.get(k, 0)
+                if k == "pad":
+                    values[:P - s, 0] = STILL
+            out[k].append(values)
         traces.append(tp.goal_trace[rows, b] if tp.goal_trace is not None and out["intent"][-1].any() else None)
+        if s < P and traces[-1] is not None:
+            traces[-1][:P - s] = np.nan
     if any(trace is not None for trace in traces):
         out["goal_trace"] = [trace if trace is not None else np.full((P + T + 1, Goals.width + 1), np.nan, np.float16) for trace in traces]
     return stack_replay(out)
+
+
+def first_windows(tapes, cursors, rng, B, T, P, lag, flush):
+    groups = {}
+    for tp in tapes:
+        oldest = max(0, tp.t - tp.c + 1)
+        cursor = cursors.setdefault(tp.key, np.zeros(tp.n, np.int64))
+        native = (oldest == 0) & tp.first[0]
+        starts = np.maximum(cursor, np.where(native, 0, oldest + P))
+        available = tp.ready(0 if len(tp.head) > 1 else lag) - 1 - starts
+        for b in np.flatnonzero(available >= (1 if flush or tp.meta.get("closed") else T)):
+            s = int(starts[b])
+            burn = max(EFF, min(P, s)) if native[b] else P
+            left = max(0, burn - s) if native[b] and s <= P else None
+            width = min(T, int(available[b]))
+            groups.setdefault((burn, left, width), []).append((tp, b, s))
+    if not groups:
+        return None
+    keys = list(groups)
+    sizes = np.array([len(groups[k]) * k[2] for k in keys], np.float64)
+    key = keys[rng.choice(len(keys), p=sizes / sizes.sum())]
+    burn, left, width = key
+    group = groups[key]
+    batch = [group[i] for i in rng.choice(len(group), size=min(B, len(group)), replace=False)]
+    data = read_windows(batch, width, burn)
+    if any(max(0, tp.t - tp.c + 1) > max(0, s - burn) for tp, _, s in batch):
+        return None
+    return data, burn, left, [(tp.key, b, s, s + width) for tp, b, s in batch]
 
 
 def event_flags(rew, won, prices):
@@ -911,10 +961,19 @@ class Vault:
         start = max(0, min(peak - limit_rows // 2, len(life["h"]) - limit_rows))
         rows = slice(start, start + limit_rows)
         h, pad = life["h"][rows], life["pad"][rows]
+        if not award and len(slots) >= self.k and score < self.lives[slots[-1]][0]:
+            return False
+
+        def ordinary_priority(item, view=slice(None)):
+            actions = item["pad"][view]
+            eyes = item.get("e", item["h"])[view]
+            stride = max(1, (len(actions) + 15) // 16)
+            return hashlib.blake2b(actions.tobytes() + eyes[::stride].tobytes(), digest_size=8).digest()
+
         if award:
             priority = hashlib.blake2b(h[-2:].tobytes() + pad[-2:].tobytes(), digest_size=8).digest()
-        if not award and len(slots) >= self.k and score <= self.lives[slots[-1]][0]:
-            return False
+        else:
+            priority = ordinary_priority(life, rows)
         for i in slots:
             old_score, old = self.lives[i]
             if award:
@@ -933,8 +992,15 @@ class Vault:
                 break
         else:
             if len(slots) >= limit:
-                worst = min(slots, key=lambda i: self.lives[i][1]["priority"]) if award else slots[-1]
-                if award and priority <= self.lives[worst][1]["priority"]:
+                if not award:
+                    low = self.lives[slots[-1]][0]
+                    slots = [i for i in slots if self.lives[i][0] == low]
+                    for i in slots:
+                        old = self.lives[i][1]
+                        if "priority" not in old:
+                            old["priority"] = ordinary_priority(old)
+                worst = min(slots, key=lambda i: self.lives[i][1]["priority"])
+                if (award or score == self.lives[worst][0]) and priority <= self.lives[worst][1]["priority"]:
                     return False
                 self.lives.pop(worst)
         clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key == "ret"}
@@ -942,6 +1008,8 @@ class Vault:
             clip["event"], clip["priority"] = life["event"], priority
             if count:
                 clip["objective_count"] = count
+        else:
+            clip["priority"] = priority
         self.lives.append((float(score), clip))
         self.lives.sort(key=lambda x: -x[0])
         return True

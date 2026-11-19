@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.goals import GoalState
-from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, fit_bootstrap,
+from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_feat, wm_input, wm_loss, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -549,6 +549,8 @@ def _play(a):
             out["unconfirmed_objectives"] = [{"body": i, "at": int(at), "count": int(v)} for i, pending in enumerate(counters.pending) for v, at in pending]
         if tape is not None:
             out["tape"] = tape.path
+            tape.meta["closed"] = True
+            tape.write_meta()
         if a.rt:
             out["latency_samples"] = sum(delays.values())
             out["rt"] = env.deadline_stats()
@@ -706,8 +708,14 @@ def learn(a):
                 at = int(np.flatnonzero(life["won"])[-1]) if life["won"].any() else int(value.argmax())
                 vault.offer(score, life, at)
     tapes = {}
+    a.first_pass = a.first_pass or s0.get("first_pass", False)
+    covered = s0.get("coverage_cursors", {})
+    covered_rows = int(s0.get("coverage_rows", 0))
+    coverage_inputs = int(s0.get("coverage_inputs", 0))
+    coverage_decisions = int(s0.get("coverage_decisions", 0))
+    coverage_unavailable = int(s0.get("coverage_unavailable", 0))
     progress = s0.get("tape_progress", {})
-    if not same_targets:
+    if not same_targets or (a.first_pass and not s0.get("first_pass")):
         progress = {key: [None, None, None, cursor[3]] for key, cursor in progress.items()}
     credit = float(s0.get("replay_credit", 0.0)) if same_reward or not (a.cur_pay or a.reach_pay) else 0.0
     settled_rows = int(s0.get("settled_rows", 0))
@@ -729,6 +737,8 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
+                 **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
+                     "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
                  **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
@@ -744,6 +754,9 @@ def learn(a):
             for m in sorted(pool.glob("*/meta.json")):
                 name = m.parent.name
                 if name in tapes:
+                    if a.first_pass and tapes[name] is not None and not tapes[name].meta.get("closed"):
+                        with m.open() as stream:
+                            tapes[name].meta["closed"] = json.load(stream)["meta"].get("closed", False)
                     continue
                 tp = Tape(str(m.parent))
                 if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if replay_brain else tp.meta.get("trunk") != trunk) or not tp.use_reward(reward, events=net.objective_first) or (not a.legacy_boot and not tp.meta.get("session_counters")):
@@ -755,7 +768,7 @@ def learn(a):
                 if cursor is None or cursor[0] is None:
                     oldest = np.full(tp.n, max(0, tp.t - tp.c + 1), np.int64)
                     seen = oldest.copy() if cursor is None else cursor[3]
-                    if cursor is not None and (tp.native_prices is not None or not same_targets):
+                    if cursor is not None and (not same_targets or tp.native_prices is not None and not a.first_pass):
                         relabelled = int(np.maximum(0, np.minimum(seen, tp.ready(a.lag)) - oldest).sum())
                         credit += relabelled * a.ratio
                         jsonl(run / "learn.jsonl", {"tape": name, "relabelled_rows": relabelled})
@@ -783,13 +796,22 @@ def learn(a):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
-                hi = tp.ready(a.lag)
+                hi = tp.ready(0 if a.first_pass and len(tp.head) > 1 else a.lag)
                 added = int(np.maximum(0, hi - np.maximum(oldest, seen)).sum())
                 settled_rows += added
                 credit += added * a.ratio
                 np.maximum(hi, seen, out=seen)
         live = [tp for tp in tapes.values() if tp is not None]
-        bt = tape_windows(live, rng, B, T, P, a.lag) if live and credit >= B * T and (a.lr > 0 or a.vlr > 0) else None
+        training = bool(live) and (a.lr > 0 or a.vlr > 0)
+        can_replay = training and credit >= B * T
+        replay_turn = a.first_pass and not a.drain and updates % 2 == 1 and can_replay
+        bt = tape_windows(live, rng, B, T, P, a.lag) if replay_turn else None
+        first_batch = first_windows(live, covered, rng, B, T, P, a.lag, a.drain) if bt is None and training and a.first_pass else None
+        batch_P, native_left, acknowledgements = P, None, ()
+        if first_batch is not None:
+            bt, batch_P, native_left, acknowledgements = first_batch
+        elif bt is None and can_replay and not replay_turn:
+            bt = tape_windows(live, rng, B, T, P, a.lag)
         rehearse = bt is not None or recent and (a.lr > 0 or a.vlr > 0)
         vb = vault.windows(rng, max(1, B // 4, min(len(recent), vault.k)), T, P, recent) if a.sil > 0 and rehearse else None
         if bt is not None or vb is not None:
@@ -807,16 +829,16 @@ def learn(a):
                 hp = None
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
-                        bt["h"] = brain(net, bt)
+                        bt["h"] = brain(net, bt, native_left)
                         with torch.no_grad():
-                            hp = brain(prior, bt)
-                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp, practice_w=.1 if net.goals is not None else 0.)
+                            hp = brain(prior, bt, native_left)
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp, practice_w=.1 if net.goals is not None else 0.)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
                 total = loss
                 if a.brain_lr > 0 or a.cur_pay:
-                    l_wm, st_wm = wm_loss(net, bt["h"], bt, P)
+                    l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P)
                     total, st = total + a.wm * l_wm, st | st_wm
                 if a.brain_lr > 0:
                     drift = sum(((named[k] - v) ** 2).sum() for k, v in keel.items())
@@ -844,7 +866,15 @@ def learn(a):
                 if bt is not None:
                     if a.reach_lr:
                         lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
-                    credit -= B * T
+                    if acknowledgements:
+                        covered_rows += int(valid.numel())
+                        coverage_decisions += int(st["decisions"])
+                        coverage_inputs += bt["h"].shape[0] * bt["h"].shape[1]
+                        for tape_id, body, start_row, stop in acknowledgements:
+                            coverage_unavailable += max(0, start_row - covered[tape_id][body])
+                            covered[tape_id][body] = stop
+                    else:
+                        credit -= B * T
                     if bootstrap is not None:
                         bootstrap["ordinary_updates"] += 1
                 updates += 1
@@ -870,6 +900,9 @@ def learn(a):
             row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2),
                    "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault.lives),
                    "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+            if a.first_pass:
+                row.update(coverage_rows=covered_rows, coverage_inputs=coverage_inputs, coverage_decisions=coverage_decisions,
+                           coverage_unavailable=int(coverage_unavailable))
             jsonl(run / "learn.jsonl", row)
             print(json.dumps(row), flush=True)
             acc, cnt, t_log = collections.Counter(), 0, now
@@ -925,6 +958,7 @@ def args(argv=None):
     g.add_argument("--bs", type=int, default=96)
     g.add_argument("--lag", type=int, default=400)
     g.add_argument("--ratio", type=float, default=4.0)
+    g.add_argument("--first-pass", action="store_true", help="train on each settled replay transition in order within each body before spending random replay credit")
     g.add_argument("--lr", type=float, default=5e-5)
     g.add_argument("--vlr", type=float, default=3e-4)
     g.add_argument("--reach-lr", type=float, default=1e-4)

@@ -236,6 +236,27 @@ def test_legacy_rebound_preserves_raw_evidence_and_independent_progress(tmp_path
     np.testing.assert_allclose(tape.read("rew", rows, 0), [.2, 50.])
 
 
+def test_first_pass_covers_each_settled_transition_once_and_resumes(tmp_path):
+    from couch.agent.one import first_windows
+
+    tape = Tape(str(tmp_path), 2, 1, 40, create=True)
+    tape.h[:, :, 0] = np.arange(40)[:, None]
+    tape.head[:] = [33, 33, 27]
+    tape.first[0] = True
+    cursor, rng = {}, np.random.default_rng(1)
+    while batch := first_windows([tape], cursor, rng, 2, 11, 16, 400, True):
+        rows, burn, left, updates = batch
+        for i, (key, body, start, end) in enumerate(updates):
+            assert cursor[key][body] == start
+            np.testing.assert_array_equal(rows["h"][i, burn:-1, 0], np.arange(start, end))
+            if start == 0:
+                assert left == EFF and not rows["lit"][i, :left].any()
+            cursor[key][body] = end
+    np.testing.assert_array_equal(cursor[tape.key], [32, 26])
+    tape.head[:] = [35, 35, 27]
+    assert first_windows([tape], cursor, rng, 2, 11, 16, 400, True)[-1] == [(tape.key, 0, 32, 34)]
+
+
 def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
     from couch.agent.hud import Ledger
     from couch.agent.one import tape_windows
