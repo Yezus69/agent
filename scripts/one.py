@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.goals import GoalState
-from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, fit_bootstrap,
+from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, fit_bootstrap,
                              mem_tick, wm_feat, wm_input, wm_loss, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -114,7 +114,7 @@ class Scalars:
         sc = np.zeros((self.n, NSC), np.float32)
         sc[:, 0], sc[:, 1] = np.clip(self.health, 0, 8) / 8.0, self.health >= 0
         sc[:, 2], sc[:, 3] = np.clip(self.lives, 0, 8) / 8.0, self.lives >= 0
-        sc[:, 4], sc[:, 5] = np.clip(counters.coin_ref, 0, 100) / 100.0, np.clip(counters.star_ref, 0, 120) / 120.0
+        sc[:, 4], sc[:, OBJECTIVE_SC] = np.clip(counters.coin_ref, 0, 100) / 100.0, np.clip(counters.star_ref, 0, 120) / 120.0
         sc[:, 6] = np.clip(t - self.t_restart, 0, PERIOD) / PERIOD
         sc[:, 7] = np.clip(t - np.asarray(start), 0, PERIOD) / PERIOD
         return sc
@@ -305,9 +305,9 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "eyes": eyes, "brain": True, "goals": net.goals is not None, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields})
+                    meta={"trunk": signature, "eyes": eyes, "brain": True, "goals": net.goals is not None, "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
-    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "record_high_objectives": True, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
     buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
@@ -746,7 +746,7 @@ def learn(a):
                 if name in tapes:
                     continue
                 tp = Tape(str(m.parent))
-                if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if replay_brain else tp.meta.get("trunk") != trunk) or not tp.use_reward(reward) or (net.objective_first and (not tp.marked or tp.screen is None)) or (not a.legacy_boot and not tp.meta.get("session_counters")):
+                if (tp.meta.get("eyes") != eyes or not tp.meta.get("brain") if replay_brain else tp.meta.get("trunk") != trunk) or not tp.use_reward(reward, events=net.objective_first) or (not a.legacy_boot and not tp.meta.get("session_counters")):
                     jsonl(run / "learn.jsonl", {"skipped_tape": name, "meta": tp.meta})
                     tapes[name] = None
                     continue

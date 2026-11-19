@@ -8,11 +8,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.goals import Goals
+from couch.agent.hud import OBJECTIVE_HOLD, OBJECTIVE_STABLE
 
 GRID, K = (15, 20), 64
 STICK, NB = 25, 9
 NA = STICK + NB
 NSC = 8
+OBJECTIVE_SC = 5
 EFF = 8
 BINS = 255
 ZD = 64
@@ -589,6 +591,7 @@ class Tape:
     def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None):
         self.path = path
         self.native_prices = None
+        self.reviewed_awards = {}
         self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
         if create:
             self.n, self.d, self.c, self.meta = n, d, cap, dict(meta or {})
@@ -653,10 +656,10 @@ class Tape:
             raise ValueError(f"{self.path}: replay across learned brains needs recorded brain inputs from the same eyes")
         return 512
 
-    def use_reward(self, reward):
+    def use_reward(self, reward, events=False):
         source = self.meta.get("reward")
         self.native_prices = None
-        if source == reward:
+        if source == reward and not events:
             return True
         if not source or any(reward.get(k) for k in INTRINSIC) or self.screen is None or not self.marked or not isinstance(self.cut, np.memmap):
             return False
@@ -665,11 +668,53 @@ class Tape:
         self.native_prices = tuple(reward[k] for k in ("coin", "star", "pain", "death"))
         return True
 
+    def new_record(self, tick, body, count):
+        key = (body, tick, count)
+        if key in self.reviewed_awards:
+            return self.reviewed_awards[key]
+        oldest = max(0, self.t - self.c + 1)
+        if tick < oldest or tick + OBJECTIVE_HOLD >= self.t:
+            return True
+        if oldest:
+            self.reviewed_awards = {k: v for k, v in self.reviewed_awards.items() if k[1] >= oldest}
+        rows = np.arange(oldest, tick + 1) % self.c
+        resets = np.flatnonzero(self.first[rows, body])
+        if len(resets):
+            rows = rows[resets[-1]:]
+        level = self.sc[(tick + OBJECTIVE_HOLD) % self.c, body, OBJECTIVE_SC]
+        past = self.sc[rows, body, OBJECTIVE_SC]
+        repeated = np.any(self.won[rows[:-1], body] >= count)
+        if len(past) > 1 and level > past[-1]:
+            cuts = np.flatnonzero(np.r_[True, past[1:-1] != past[:-2], True])
+            durable = np.diff(cuts) >= OBJECTIVE_STABLE
+            repeated |= np.any(past[cuts[:-1][durable]] >= level)
+        self.reviewed_awards[key] = not repeated
+        return not repeated
+
+    def objective_marks(self, rows, body):
+        marks = self.won[rows, body]
+        if self.meta.get("record_high_objectives") or not self.meta.get("brain") or not self.meta.get("objective_counts") or not np.any(marks > 0):
+            return marks
+        indices = np.broadcast_to(np.arange(self.c)[:, None], self.won.shape)[rows, body]
+        bodies = np.broadcast_to(np.arange(self.n), self.won.shape)[rows, body]
+        out = np.array(marks, copy=True)
+        last = self.t - 1
+        for j in np.flatnonzero(out > 0):
+            tick = last - (last - int(indices.flat[j])) % self.c
+            if not self.new_record(tick, int(bodies.flat[j]), int(out.flat[j])):
+                out.flat[j] = 0
+        return out
+
     def read(self, key, rows, body):
+        if key == "won":
+            return self.objective_marks(rows, body)
         if key == "rew" and self.native_prices is not None:
             coin, star, pain, death = self.native_prices
             events = self.screen[rows, body, 4:6].astype(np.float32)
-            return (coin * events[..., 0] + star * (self.won[rows, body] != 0) - pain * events[..., 1] - death * self.cut[rows, body]).astype(np.float32)
+            return (coin * events[..., 0] + star * (self.objective_marks(rows, body) != 0) - pain * events[..., 1] - death * self.cut[rows, body]).astype(np.float32)
+        if key == "rew" and self.marked and not self.meta.get("record_high_objectives") and np.any(self.won[rows, body] > 0):
+            rejected = (self.won[rows, body] > 0) & (self.objective_marks(rows, body) == 0)
+            return self.rew[rows, body] - np.float32((self.meta.get("reward") or {}).get("star", 0)) * rejected
         return getattr(self, key)[rows, body]
 
     def live(self, t):
@@ -695,7 +740,7 @@ class Tape:
 
     def awards(self, rows, i, pay):
         k = rows % self.c
-        return self.won[k, i] != 0 if self.marked else (pay > 0) & (self.rew[k, i] >= pay * 0.5)
+        return self.objective_marks(k, i) != 0 if self.marked else (pay > 0) & (self.rew[k, i] >= pay * 0.5)
 
     def end(self, a, t, i):
         if not self.live(a):
@@ -1133,6 +1178,35 @@ def event_value_loss(net, logits, targets):
     return (F.binary_cross_entropy_with_logits(net.event_logits(logits), probability, reduction="none") * known).sum(-1)
 
 
+def retention_kl(net, prior_logits, bt, q, P):
+    known = q["a"][..., 1:] != 255
+    kl = kl_probs(probs(prior_logits), q["base_lg"], known)
+    goals = getattr(net, "goals", None)
+    if goals is None or bt["pad"].shape[-1] != 1 + NB:
+        return kl
+    prev = bt["pad"][:, P - 1:-2]
+    redraw = q["valid"] & q["f"] & (q["pick_lp"] < 0) & (q["pick_mu"] < 0) & known.all(-1)
+    redraw &= bt["ok"][:, P - 1:-2] & ~bt["cut"][:, P - 1:-2] & (bt["lid"][:, P - 1:-2] == bt["lid"][:, P:-1])
+    redraw &= (prev[..., 0] < STICK) & (prev[..., 1:] != 255).all(-1)
+    if not redraw.any():
+        return kl
+    h, e = bt["h"][:, P:-1][redraw].float(), bt["e"][:, P:-1][redraw]
+    z = goals.goal(e)
+    conditional = q["base_lg"][redraw][:, None] + goals.effect(h[:, None], z[:, None], goals.candidates(h, z))
+    with torch.no_grad():
+        old = prior_logits[redraw][:, None].expand(-1, 4, -1)
+        drawn, switch = sample(old)
+        incoming = prev[redraw][:, None]
+        pads = torch.where(switch[..., None], drawn, incoming)
+        repeat = (pads == incoming).all(-1)
+        old_lp = logp(old, pads, switch, repeat)
+    pads = pads[:, :, None].expand(-1, -1, goals.choices, -1)
+    lp = logp(conditional[:, None].expand(-1, 4, -1, -1), pads, switch[:, :, None], repeat[:, :, None])
+    log_ratio = (goals.choose(h).log()[:, None] + lp).logsumexp(-1) - old_lp
+    kl[redraw] = (log_ratio.expm1() - log_ratio).mean(-1)
+    return kl
+
+
 def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0):
     q = parts(net, th, bt, P, gamma, executed_credit)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
@@ -1161,13 +1235,12 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     if bootstrap is not None:
         v = bootstrap["slope"] * q["v"].detach() + bootstrap["intercept"]
         _, actor_adv = vtrace(v, q["r"], q["disc"], rho * q["valid"], lam)
+    with torch.no_grad():
+        prior_logits = prior.act((bt["h"] if hp is None else hp)[:, P:-1].float(), q["ef"], q["rs"])
+    kl = retention_kl(net, prior_logits, bt, q, P)
     credit = policy_credit(actor_adv, dm.bool(), shuffle)
     l_pg = -(rho.clamp(max=1.0) * (credit / adv_sd) * q["lp"] * dm).sum() / nd
-    known = q["a"][..., 1:] != 255
-    ent = entropy(q["lg"], known) + q["pick_ent"]
-    with torch.no_grad():
-        p0 = probs(prior.act((bt["h"] if hp is None else hp)[:, P:P + q["lp"].shape[1]].float(), q["ef"], q["rs"]))
-    kl = kl_probs(p0, q["lg"], known)
+    ent = entropy(q["lg"], q["a"][..., 1:] != 255) + q["pick_ent"]
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
     with torch.no_grad():

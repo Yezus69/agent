@@ -202,6 +202,40 @@ def test_delayed_counter_credit_keeps_play_between_award_and_confirmation(tmp_pa
     assert Tape(str(tmp_path / "t")).ready(5) == tape.t - 5
 
 
+def test_objective_rebound_needs_a_new_session_record():
+    from couch.agent.hud import Ledger
+
+    hud = Ledger(1, star_hold=2, star_sure=4)
+    awards = []
+    for t, count in enumerate(np.repeat([1, 0, 1, 2, 0, 1], 6)):
+        if t in (0, 24):
+            hud.reset([True])
+        awards.extend(hud.step(t, [0], [count], [False], [False], with_levels=True))
+        if t == 11:
+            assert hud.star_ref[0] == 0
+        if t == 15:
+            assert hud.settled(t, 0) == [14]
+    assert awards == [(0, 18, "star", 2), (0, 30, "star", 1)]
+
+
+def test_legacy_rebound_preserves_raw_evidence_and_independent_progress(tmp_path):
+    from couch.agent.one import OBJECTIVE_SC, SCREEN_FIELDS
+
+    prices = dict(coin=.1, star=50., pain=0., death=0.)
+    tape = Tape(str(tmp_path), 1, 1, 501, create=True, meta=dict(brain=True, reward=prices, screen_fields=SCREEN_FIELDS))
+    tape.head[:] = 500
+    tape.first[0] = True
+    tape.sc[:, 0, OBJECTIVE_SC] = .25
+    tape.sc[310:330, 0, OBJECTIVE_SC] = 0.
+    tape.sc[405:, 0, OBJECTIVE_SC] = .5
+    rows = np.array([325, 400])
+    tape.won[rows, 0], tape.rew[rows, 0], tape.screen[325, 0, 4] = [1, 2], [50.2, 50.], 2
+    assert tape.use_reward(prices, events=True)
+    assert tape.awards(rows, 0, 50.).tolist() == [False, True]
+    assert tape.read("won", rows, 0).tolist() == [0, 2] and tape.won[325, 0] == 1
+    np.testing.assert_allclose(tape.read("rew", rows, 0), [.2, 50.])
+
+
 def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
     from couch.agent.hud import Ledger
     from couch.agent.one import tape_windows

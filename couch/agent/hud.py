@@ -9,6 +9,8 @@ SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
 FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 33, "lives": 22, "health": 10, "shown": 8}
 SLOTS = {"coins": 3, "stars": 3, "lives": 2}
+OBJECTIVE_HOLD = 5
+OBJECTIVE_STABLE = 300
 
 
 def digits(value, slots):
@@ -195,10 +197,11 @@ def accuracy(out, T):
 
 
 class Ledger:
-    def __init__(self, n, hold=3, star_hold=5, step=5, gap=30, star_sure=300):
+    def __init__(self, n, hold=3, star_hold=OBJECTIVE_HOLD, step=5, gap=30, star_sure=OBJECTIVE_STABLE):
         self.n, self.hold, self.star_hold, self.step_max, self.gap, self.star_sure = n, hold, star_hold, step, gap, star_sure
         self.coin_ref = np.full(n, -1, np.int64)
         self.star_ref = np.full(n, -1, np.int64)
+        self.star_high = np.full(n, -1, np.int64)
         self.star_for = np.zeros(n, np.int64)
         self.last_read = np.full(n, -1, np.int64)
         self.calibrating = np.zeros(n, bool)
@@ -209,7 +212,7 @@ class Ledger:
 
     def reset(self, first):
         for i in np.flatnonzero(first):
-            self.coin_ref[i] = self.star_ref[i] = self.alt[i] = self.last_read[i] = -1
+            self.coin_ref[i] = self.star_ref[i] = self.star_high[i] = self.alt[i] = self.last_read[i] = -1
             self.off[i] = self.star_for[i] = self.alt_for[i] = 0
             self.calibrating[i] = True
             self.hist[i].clear()
@@ -241,7 +244,7 @@ class Ledger:
                 elif self.star_ref[i] < 0:
                     self.star_ref[i] = v
                 elif v == self.star_ref[i] + 1:
-                    if source - self.last_read[i] <= self.gap:
+                    if v > self.star_high[i] and source - self.last_read[i] <= self.gap:
                         self.pending[i].append((v, source))
                     self.star_ref[i], self.star_for[i] = v, 0
                 if v == self.star_ref[i]:
@@ -253,7 +256,8 @@ class Ledger:
                         self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
                 if self.star_for[i] >= self.star_sure:
                     self.calibrating[i] = False
-                    out.extend((i, tick, "star", value if with_levels else 1) for value, tick in self.pending[i] if value <= self.star_ref[i])
+                    out.extend((i, tick, "star", value if with_levels else 1) for value, tick in self.pending[i] if self.star_high[i] < value <= self.star_ref[i])
+                    self.star_high[i] = max(self.star_high[i], self.star_ref[i])
                     self.pending[i].clear()
         return out
 

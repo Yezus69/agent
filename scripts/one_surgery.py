@@ -58,7 +58,7 @@ def main():
     for tp in tapes:
         if goals and not tp.meta.get("goals"):
             continue
-        if reward and not any(reward.get(k) for k in INTRINSIC) and not tp.use_reward(reward):
+        if reward and not any(reward.get(k) for k in INTRINSIC) and not tp.use_reward(reward, events=e.objective_first):
             raise ValueError(f"{tp.path}: missing compatible native reward observations")
         groups.setdefault(tp.replay_burn(trunks, eyes), []).append(tp)
     burns = list(groups)

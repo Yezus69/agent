@@ -59,12 +59,28 @@ def trial(run, eyes, cfg):
     paid = [final['pay'].get(k, 0.) for k in ('coin_pay', 'star_pay')]
     if counts.shape != (bodies, 2) or counts.dtype.kind not in 'iu' or (counts < 0).any() or not np.allclose(counts.sum(0) * price, paid, rtol=0, atol=abs(price) / 2):
         raise ValueError(f'{run}: invalid or unreconciled screen returns')
+    raw_objectives = counts[:, 1].copy()
+    if raw_objectives.any() and not config.get('record_high_objectives'):
+        if final.get('tape'):
+            path = run / 'tapes' / Path(final['tape']).name
+            tape = Tape(str(path if path.is_dir() else ROOT / final['tape']))
+            if tape.t == ticks and tape.c >= ticks and tape.n == bodies and tape.meta.get('brain'):
+                rows = np.arange(ticks)
+                if not np.array_equal((tape.won[:ticks] != 0).sum(0), raw_objectives):
+                    raise ValueError(f'{run}: raw objective receipt does not match the recorded markers')
+                counts[:, 1] = [np.count_nonzero(tape.objective_marks(rows, b)) for b in range(bodies)]
+            elif cfg.get('objective_prices'):
+                raise ValueError(f'{run}: incomplete objective counter history for this legacy receipt')
+        elif cfg.get('objective_prices'):
+            raise ValueError(f'{run}: the original objective counter history is missing')
     match = {k: config.get(k) for k in ('seed', 'envs', 'rt', 'legacy_boot', 'stuck', 'restart_every', 'reach_tau', 'reach_gap', 'reach_rare', 'reach_sub')}
     match.update(ticks_per_body=ticks, body_hours=ticks * bodies / 36000, saved_start=bool(config.get('lineage')), reach=weights_hash(net.state_dict(), ('reach.',)))
     row = dict(id=capture or identity([match, trunk, signature, counts.tolist()]), run=str(run.resolve()), checkpoint=str(checkpoint), policy=signature, trunk=trunk,
                progress=counts[:, 0].tolist(), objectives=counts[:, 1].tolist(), reader=config.get('reader'), sensors=(receipt or {}).get('sensors'),
                capture_policy_verified=receipt is not None, pending_objectives=len(final.get('unconfirmed_objectives', [])),
                wall_seconds=final['wall_seconds'], controller_intervals=final.get('rt', {}).get('controller_intervals'))
+    if not np.array_equal(counts[:, 1], raw_objectives):
+        row['raw_objectives'] = raw_objectives.tolist()
     return row, match, {k: v for k, v in net.state_dict().items() if k.startswith(BRAIN + POLICY)}
 
 
