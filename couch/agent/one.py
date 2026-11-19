@@ -580,7 +580,7 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.bool_), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
 NG = 2048
 
 
@@ -591,6 +591,7 @@ class Tape:
         if create:
             self.n, self.d, self.c, self.ct, self.meta = n, d, cap, ct, dict(meta or {})
             self.meta["id"] = os.urandom(16).hex()
+            self.meta["objective_counts"] = True
             os.makedirs(path, exist_ok=True)
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
@@ -641,13 +642,13 @@ class Tape:
         if self.live(t):
             self.rew[t % self.c, i] += v
             if objective:
-                self.won[t % self.c, i] = True
+                self.won[t % self.c, i] = -1 if isinstance(objective, (bool, np.bool_)) else int(objective)
             return True
         return False
 
     def awards(self, rows, i, pay):
         k = rows % self.c
-        return self.won[k, i] if self.marked else (pay > 0) & (self.rew[k, i] >= pay * 0.5)
+        return self.won[k, i] != 0 if self.marked else (pay > 0) & (self.rew[k, i] >= pay * 0.5)
 
     def end(self, a, t, i):
         if not self.live(a):
@@ -742,7 +743,9 @@ class Vault:
 
     def offer(self, score, life, peak=0):
         award = "event" in life
-        slots = [i for i, (_, old) in enumerate(self.lives) if ("event" in old) == award]
+        count = life.get("objective_count", 0) if award else 0
+        limit = 1 if count else self.k
+        slots = [i for i, (_, old) in enumerate(self.lives) if ("event" in old) == award and old.get("objective_count", 0) == count]
         if self.k <= 0:
             return False
         start = max(0, min(peak - self.longest // 2, len(life["h"]) - self.longest))
@@ -752,10 +755,9 @@ class Vault:
             priority = hashlib.blake2b(h[-2:].tobytes() + pad[-2:].tobytes(), digest_size=8).digest()
         if not award and len(slots) >= self.k and score <= self.lives[slots[-1]][0]:
             return False
-        for i, (old_score, old) in enumerate(self.lives):
-            if award or "event" in old:
-                if not (award and "event" in old):
-                    continue
+        for i in slots:
+            old_score, old = self.lives[i]
+            if award:
                 if life["event"] is not None and old["event"] is not None:
                     if life["event"] == old["event"]:
                         return False
@@ -770,7 +772,7 @@ class Vault:
                 self.lives.pop(i)
                 break
         else:
-            if len(slots) >= self.k:
+            if len(slots) >= limit:
                 worst = min(slots, key=lambda i: self.lives[i][1]["priority"]) if award else slots[-1]
                 if award and priority <= self.lives[worst][1]["priority"]:
                     return False
@@ -778,6 +780,8 @@ class Vault:
         clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key == "ret"}
         if award:
             clip["event"], clip["priority"] = life["event"], priority
+            if count:
+                clip["objective_count"] = count
         self.lives.append((float(score), clip))
         self.lives.sort(key=lambda x: -x[0])
         return True
@@ -809,7 +813,10 @@ class Vault:
             if lo > 0:
                 before[:EFF] = True
             life["ok"][before], life["lit"][before] = False, False
-        life["won"] = marked
+        if not tape.meta.get("objective_counts"):
+            life["won"] = -marked.astype(np.int32)
+        elif award:
+            life["objective_count"] = max(0, int(life["won"][-1]))
         life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"])
         peak = int(np.argmax(life["ret"]))
         accepted = self.offer(float(life["ret"][peak]) + 100 * award, life, end - lo if award else peak)

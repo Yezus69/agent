@@ -168,7 +168,7 @@ class Ledger:
             self.hist[i].clear()
             self.pending[i].clear()
 
-    def step(self, t, coins, stars, shown, dark):
+    def step(self, t, coins, stars, shown, dark, *, with_levels=False):
         out = []
         for i in range(self.n):
             h = self.hist[i]
@@ -206,7 +206,7 @@ class Ledger:
                         self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
                 if self.star_for[i] >= self.star_sure:
                     self.calibrating[i] = False
-                    out.extend((i, tick, "star", 1) for value, tick in self.pending[i] if value <= self.star_ref[i])
+                    out.extend((i, tick, "star", value if with_levels else 1) for value, tick in self.pending[i] if value <= self.star_ref[i])
                     self.pending[i].clear()
         return out
 

@@ -353,7 +353,7 @@ def play(a):
                         tape.end(int(e["a"]), t, int(e["body"]))
                     end(e["body"], "death")
             rd = senses.read
-            for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark):
+            for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark, with_levels=True):
                 if kind == "coin":
                     if tick >= start[i]:
                         coins[i] += c
@@ -361,8 +361,8 @@ def play(a):
                     pay(tick, i, a.coin_pay * c, "coin_pay")
                 else:
                     acc["stars"] += 1
-                    receipt = pay(tick, i, a.star_pay, "star_pay", objective=True)
-                    jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i]),
+                    receipt = pay(tick, i, a.star_pay, "star_pay", objective=int(c))
+                    jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(c),
                                                  **receipt})
             lost, back = pain.step(sensed, first, dark)
             for i in np.flatnonzero(lost):
@@ -746,7 +746,7 @@ def learn(a):
             if not resumed:
                 if "event" not in life or not life["won"][-1]:
                     continue
-                life["rew"] = life["won"].astype(np.float32) * a.star_pay
+                life["rew"] = (life["won"] != 0).astype(np.float32) * a.star_pay
                 life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"])
                 score = float(life["ret"].max()) + 100.0
             if "won" not in life:
