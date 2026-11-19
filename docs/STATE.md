@@ -12,6 +12,17 @@ yardstick ([R768-R770](../lab/results.jsonl)):
   wall a past-the-wall goal does not prefer the bodies that went round (9 against 29 visits, unresolved), and a camera turn
   in place still reads as 0.35 of a random move.
 
+**One's brain now keeps learning** (commit 2318687d). The trunk and its memory were frozen only because tapes kept their
+outputs; tapes now keep the brain's inputs and the learner re-runs the current brain over every replay window (512 ticks of
+burn-in reproduce the actor's own states to 0.5 percent), so trunk, memory and heads all train (`--brain-lr`), pulled toward
+their starting weights (`--anchor`). A world model (`wm.`) learns to predict what the eyes see next from every replayed tick,
+and actors are paid the brain's own surprise (`--cur-pay`): where its model is worse than usual, on calm frames of one life.
+Pushing into a wall becomes predictable and stops paying; places it has not learned keep paying until it learns them.
+**Running since 09:09:** [runs/lab/One-brain/20261119](../runs/lab/One-brain/20261119/launch.sh), learner cuda:1, two actors
+of 48 bodies, until stopped (`touch runs/lab/One-brain/20261119/{learn,A0,A1}/STOP`; resume with `CK=<run>/learn/net.pt`).
+Judge its checkpoints frozen against the parent with `runs/lab/One-progress/20261119/exam/exam.sh` and `scripts/summit.py`
+(wall passed, slope, nearest King, summit), never by training-time rates.
+
 
 **1/120 stars saved.** The saved Chain Chomp acquisition and an earlier Princess’s Secret Slide pickup are both in rehearsal. The slide player used an earlier steering aid and selected “Continue, Don’t Save.” The two records come from the agent’s own confirmed HUD gains. [Recovery evidence](../runs/lab/One-power/20261118/recovered/verification.json)
 
