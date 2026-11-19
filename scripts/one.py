@@ -715,7 +715,8 @@ def learn(a):
     trunk = trunk_hash(net)
     prior = copy.deepcopy(net).eval().requires_grad_(False)
     anchor = {k: v for k, v in prior.state_dict().items() if k.startswith(POLICY)}
-    if s0.get("recipe") == recipe(a) and "policy_prior" in s0:
+    same_reward = s0.get("recipe") == recipe(a)
+    if same_reward and "policy_prior" in s0:
         if anchor.keys() != s0["policy_prior"].keys():
             raise ValueError("incomplete saved policy prior")
         prior.load_state_dict({k: expand_buttons(k, v, anchor[k].shape, weight=True) for k, v in s0["policy_prior"].items()}, strict=False)
@@ -723,7 +724,7 @@ def learn(a):
         p.requires_grad_(name.startswith(HEADS))
     groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v."), ("reach.",))]
     opt = torch.optim.Adam([{"params": groups[0], "lr": a.lr}, {"params": groups[1], "lr": a.vlr}, {"params": groups[2], "lr": a.reach_lr}], eps=1e-6)
-    resumed = "learn_opt" in s0 and s0.get("recipe") == recipe(a)
+    resumed = "learn_opt" in s0 and same_reward
     if resumed:
         try:
             load_adam(opt, s0["learn_opt"], net)
@@ -732,7 +733,7 @@ def learn(a):
             jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
         for group, lr in zip(opt.param_groups, (a.lr, a.vlr, a.reach_lr), strict=True):
             group["lr"] = lr
-    if a.fresh_v and s0.get("recipe") != recipe(a):
+    if a.fresh_v and not same_reward:
         with torch.no_grad():
             for p in net.v[-1].parameters():
                 p.zero_()
@@ -741,9 +742,14 @@ def learn(a):
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = EFF, a.T, a.bs
     vault = Vault(a.vault)
-    if s0.get("vault") and Path(s0["vault"]).exists():
-        for score, life in torch.load(s0["vault"], weights_only=False):
-            if not resumed:
+    source_vault = Path(s0["vault"]) if s0.get("vault") else None
+    if source_vault is not None and not source_vault.is_file():
+        source_vault = Path(a.ckpt).parent / source_vault.name
+        if not source_vault.is_file():
+            jsonl(run / "learn.jsonl", {"missing_vault": s0["vault"]})
+    if source_vault is not None and source_vault.is_file():
+        for score, life in torch.load(source_vault, weights_only=False):
+            if not same_reward:
                 if "event" not in life or not life["won"][-1]:
                     continue
                 life["rew"] = (life["won"] != 0).astype(np.float32) * a.star_pay
@@ -764,8 +770,8 @@ def learn(a):
             else:
                 vault.offer(score, life, int(np.argmax(life["ret"])))
     tapes = {}
-    progress = s0.get("tape_progress", {}) if resumed else {}
-    credit = float(s0.get("replay_credit", 0.0)) if resumed else 0.0
+    progress = s0.get("tape_progress", {}) if same_reward else {}
+    credit = float(s0.get("replay_credit", 0.0)) if same_reward else 0.0
     settled_rows = int(s0.get("settled_rows", 0))
     updates, base = 0, int(s0.get("rl_updates", 0))
     theta = a.goal_theta or float(s0.get("theta", 0.85))
@@ -832,7 +838,7 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
-                 "recipe": recipe(a), "policy_prior": anchor, "vault": str(vf), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 "recipe": recipe(a), "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()
