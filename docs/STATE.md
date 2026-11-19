@@ -18,6 +18,18 @@ The calibrated u37887 player also had a 75-minute uninterrupted opportunity per 
 
 [scripts/one_returns.py](../scripts/one_returns.py) updates the shared policy from the agent's own screen gains across fixed-policy trials with matched starts and exposure. It takes the current resumable checkpoint, an ordered list of trial directories, an agent-recorded calibration tape and a new checkpoint path. The first trial supplies the reference policy. On a separate native seed the new weights entered the first course on 19/48 starts, compared with 4/48 for the parent and 0/48 for shuffled outcomes. Stable saved stars remained at one. [Frozen results](../runs/lab/One-act/20261118/intent/episode-credit/exam/sealed/result.json) · [Canonical update and resume](../runs/lab/One-act/20261118/intent/episode-credit/integration/RESULT.md)
 
+## Running the complete training loop
+
+[scripts/one_cycle.py](../scripts/one_cycle.py) runs the actor, learner and whole-run return update from one command. The current weights play from the earned save. Two proposals learn from settled self-play under different replay seeds. All three policies play matched starts, and their observed game returns update one shared controller. Each following round can learn from both proposals’ recorded actions. The optimizer, prior, objective rehearsal, replay cursors and saved game carry forward. The first two rounds collected 48 body-hours without a teacher and ended at u39504. [Round receipts](../runs/lab/One-act/20261118/cycle/verified.json) · [Latest weights and save](../runs/lab/One-act/20261118/cycle/first/latest.json)
+
+From the repository root, this resumes the existing run and stops after three total rounds.
+
+```bash
+~/venvs/gpu/bin/python scripts/one_cycle.py --run runs/lab/One-act/20261118/cycle/first --rounds 3
+```
+
+`--rounds 0` continues across round boundaries. A `STOP` file in the run directory ends the loop between rounds. Each trial starts naturally. The three trials within a round have equal duration. Across rounds the duration multiplier follows 1, 1, 2, 1, 1, 2, 4 and continues to larger powers of two, allowing long attempts while retaining short practice. For a new run specify `--ckpt`, and supply the earned `--lineage` and matching `--pain-reader` when applicable. The experiment’s native frozen comparisons are separate from training feedback.
+
 ## Running the current learner
 
 One controls START and R and begins at the actual title screen. The historical scripted opening is available through `--legacy-boot`. Continue the saved coverage recipe with `--reach-tau 1.956314 --reach-pay 0.02 --reach-lr 0` and the earned native game file via `--lineage`. A new visible cell can earn a reward only on a changed screen that has not previously earned that reward in the life. Known objective counts keep one exemplar apiece in addition to the ordinary and older unlabelled vaults. Replay cursors and unused update credit survive restart. [Cell reward check](../runs/lab/One-power/20261118/reach_coverage/guard.json) · [Replay accounting](../runs/lab/One-power/20261118/replay_meter/result.json)

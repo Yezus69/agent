@@ -918,6 +918,8 @@ def learn(a):
             return
         publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(HEADS)}, "updates": base + updates, "trunk": trunk}, pool / "policy.pt")
 
+    drained = False
+
     def save(final=False):
         k = base + updates
         vf = run / f"vault_u{k}.pt"
@@ -925,7 +927,8 @@ def learn(a):
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
                  "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
-                 **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
+                 **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()
@@ -1028,6 +1031,9 @@ def learn(a):
                     scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0]))
                 for k, v in (st | {"g_pi": g[0], "g_v": g[1], "g_reach": g[2]}).items():
                     acc[k] += v
+        elif a.drain:
+            drained = True
+            break
         elif not gdid:
             time.sleep(0.2)
         now = time.time()
@@ -1058,6 +1064,7 @@ def args(argv=None):
     ap.add_argument("--run", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--learn", type=int, default=0, help="1: the learner process that reads the actors' tapes in --pool and publishes heads there")
+    ap.add_argument("--drain", action="store_true", help="finish once the available settled replay has no further ordinary or rehearsal update")
     ap.add_argument("--pool", default="", help="folder of actor tapes and the published heads (put it in /dev/shm)")
     ap.add_argument("--reach-init", default="", help="reach weights for a checkpoint that has none (runs/lab/One-explore/20261118/psi_init.pt)")
     ap.add_argument("--reach-reset", type=int, default=0, help="learner: replace the checkpoint's reach head with --reach-init")
