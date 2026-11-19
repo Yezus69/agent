@@ -10,7 +10,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from couch.agent.one import EFF, NB, POLICY, Tape, episode_history, kl_probs, load_net, probs, trunk_hash, weights_hash
+from couch.agent.one import BRAIN, EFF, EYES, NB, POLICY, Tape, brain, eff_of, episode_history, goal_context, kl_probs, load_net, probs, tape_windows, trunk_hash, weights_hash
 from scripts.one_controls import save_new
 
 
@@ -22,19 +22,22 @@ def identity(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def trial(run, trunk):
+def trial(run, eyes, cfg):
     config, final = read(run / 'config.json'), read(run / 'meta.json')
     ticks, bodies = final['ticks'], config['envs']
     if ticks <= 0 or bodies <= 0 or not math.isclose(final['body_hours'], ticks * bodies / 36000, abs_tol=.000051):
         raise ValueError(f'{run}: inconsistent measured exposure')
-    if config['pool'] or config.get('goal_p', 0) or config['trunk'] != trunk:
-        raise ValueError(f'{run}: need a completed fixed policy with the same trunk and no external goal')
+    if config['pool'] or config.get('goal_p', 0):
+        raise ValueError(f'{run}: need a completed fixed policy with no external goal')
     receipt = final.get('screen_returns')
     checkpoint = Path((receipt or {}).get('checkpoint', config['ckpt']))
     if not checkpoint.is_file():
         checkpoint = ROOT / checkpoint
     net, state, missing = load_net(checkpoint, 'cpu')
-    if trunk_hash(net) != trunk or any(k.startswith(POLICY + ('reach.',)) for k in missing) or state.get('rl_updates', 0) != config['start_rl_updates']:
+    trunk = trunk_hash(net)
+    if net.cfg != cfg or weights_hash(net.state_dict(), EYES)[:12] != eyes:
+        raise ValueError(f'{run}: incompatible controller architecture or frozen eyes')
+    if trunk != config['trunk'] or any(k.startswith(POLICY + ('reach.',)) for k in missing) or state.get('rl_updates', 0) != config['start_rl_updates']:
         raise ValueError(f'{run}: checkpoint does not match the recorded controller')
     signature = weights_hash(net.state_dict(), POLICY + ('reach.',))
     if receipt is not None:
@@ -58,22 +61,60 @@ def trial(run, trunk):
         raise ValueError(f'{run}: invalid or unreconciled screen returns')
     match = {k: config.get(k) for k in ('seed', 'envs', 'rt', 'legacy_boot', 'stuck', 'restart_every', 'reach_tau', 'reach_gap', 'reach_rare', 'reach_sub')}
     match.update(ticks_per_body=ticks, body_hours=ticks * bodies / 36000, saved_start=bool(config.get('lineage')), reach=weights_hash(net.state_dict(), ('reach.',)))
-    row = dict(id=capture or identity([match, trunk, signature, counts.tolist()]), run=str(run.resolve()), checkpoint=str(checkpoint), policy=signature,
+    row = dict(id=capture or identity([match, trunk, signature, counts.tolist()]), run=str(run.resolve()), checkpoint=str(checkpoint), policy=signature, trunk=trunk,
                progress=counts[:, 0].tolist(), objectives=counts[:, 1].tolist(), reader=config.get('reader'), sensors=(receipt or {}).get('sensors'),
                capture_policy_verified=receipt is not None, pending_objectives=len(final.get('unconfirmed_objectives', [])),
                wall_seconds=final['wall_seconds'], controller_intervals=final.get('rt', {}).get('controller_intervals'))
-    return row, match, {k: v for k, v in net.state_dict().items() if k.startswith(POLICY)}
+    return row, match, {k: v for k, v in net.state_dict().items() if k.startswith(BRAIN + POLICY)}
 
 
-def panel(path, trunk, lag):
+def panel(path, trunks, eyes, lag, goal_net=None):
     tp = Tape(str(path))
-    if tp.meta.get('trunk') != trunk:
-        raise ValueError('calibration tape belongs to a different trunk')
     rng = np.random.default_rng(38713)
-    body = rng.integers(tp.n, size=2048)
     if len(tp.head) == 1 and (lag is None or lag <= 0):
         raise ValueError('this calibration tape has no settled watermark; specify a positive --lag')
     oldest = max(0, tp.t - tp.c + 1)
+    burn = tp.replay_burn(trunks, eyes)
+    if goal_net is not None and not tp.meta.get('goals'):
+        raise ValueError('closed-loop goal calibration requires a tape with the controller’s recorded choices')
+    if burn or goal_net is not None:
+        P = max(EFF, burn)
+        sample = tape_windows([tp], rng, 8, 128, P, lag or 0)
+        if sample is None or max(0, tp.t - tp.c + 1) != oldest:
+            raise ValueError(f'need settled replay windows with {P} ticks of intact history')
+        bt = {k: torch.from_numpy(v) for k, v in sample.items()}
+        scored = slice(P, -1)
+        keep = torch.from_numpy((sample['ok'] & sample['lit'])[:, scored])
+        if goal_net is not None:
+            ctx = goal_context(goal_net, bt, bt['h'].float(), P)
+            if ctx is None:
+                raise ValueError('no captured goal choices in the calibration windows')
+            keep &= ctx['valid'][:, :-1] & ctx['pick_mu'][:, :-1].isfinite()
+            if not (keep & (bt['intent'][:, scored] != 0) & (bt['age'][:, scored] == 0)).any():
+                raise ValueError('no eligible goal redraw in the calibration windows')
+        if not keep.any():
+            raise ValueError('no settled, visible calibration states')
+        rs = torch.from_numpy(sample['rs'][:, scored])[keep].float()
+        ef = eff_of(bt['pad'])[:, P - 1:-2][keep]
+        digest = identity([hashlib.sha256(a.contiguous().numpy()).hexdigest() for a in (*bt.values(), keep, rs)])
+
+        def readout(net):
+            h = brain(net, bt) if burn else bt['h'].float()
+            state = h[:, scored][keep]
+            base = net.act(state, ef, rs)
+            if goal_net is None:
+                return base, None, None
+            ctx = goal_context(net, bt, h, P)
+            draw = (bt['age'][:, scored][keep] == 0) & (bt['intent'][:, scored][keep] != 0)
+            held = (base + ctx['effect'][:, :-1][keep])[~draw]
+            e = net.goals.goal(bt['e'][:, scored][keep][draw])
+            hd = state[draw]
+            options = net.goals.candidates(hd, e)
+            all_draws = base[draw, None] + net.goals.effect(hd[:, None], e[:, None], options)
+            return held, all_draws, net.goals.choose(hd)
+
+        return readout, int(keep.sum()), digest
+    body = rng.integers(tp.n, size=2048)
     first, end = oldest + EFF, tp.ready(lag or 0)[body]
     t = rng.integers(first, np.maximum(first + 1, end))
     t[:512] = rng.integers(first, max(first + 1, oldest + (tp.t - oldest) // 10), 512)
@@ -87,7 +128,7 @@ def panel(path, trunk, lag):
     panel = tuple(torch.as_tensor(a, dtype=torch.float32) for a in (tp.h[idx, body], bits.reshape(len(body), -1), tp.rs[idx, body]))
     if t.min() - EFF < max(0, tp.t - tp.c + 1):
         raise ValueError('calibration rows were overwritten during sampling; retry')
-    return panel, identity([hashlib.sha256(a.contiguous().numpy()).hexdigest() for a in panel])
+    return lambda net: (net.act(*panel), None, None), len(body), identity([hashlib.sha256(a.contiguous().numpy()).hexdigest() for a in panel])
 
 
 @torch.no_grad()
@@ -99,8 +140,8 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
         raise ValueError('calibration lag must be nonnegative')
     if 'learn_opt' not in state or any(k.startswith(POLICY) for k in missing):
         raise ValueError('need a resumable shared policy checkpoint')
-    trunk = trunk_hash(net)
-    rows, exposures, policies = zip(*(trial(run, trunk) for run in trials), strict=True)
+    eyes = weights_hash(net.state_dict(), EYES)[:12]
+    rows, exposures, policies = zip(*(trial(run, eyes, net.cfg) for run in trials), strict=True)
     ids = [row['id'] for row in rows]
     if len(set(ids)) != len(ids) or any(x != exposures[0] for x in exposures):
         raise ValueError('need distinct trials matched by seed, body count, start convention and measured ticks')
@@ -113,7 +154,8 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
     new, reused = [i for i in ids if i not in used], [i for i in ids if i in used]
     if not new:
         raise ValueError('these trial returns have already been applied')
-    ctx, panel_hash = panel(calibration, trunk, lag)
+    trunks = {trunk_hash(net), *(row['trunk'] for row in rows)}
+    logits, calibration_rows, panel_hash = panel(calibration, trunks, eyes, lag, net if net.goals is not None else None)
     recipe = state['recipe']
     price = np.array([recipe['coin'], recipe['star']], dtype=float)
     if not np.isfinite(price).all() or (price < 0).any():
@@ -127,8 +169,9 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
     rng = np.random.default_rng(671901)
     null = np.stack([rng.permutation(column) for column in scores.T], axis=1)
     weights = coefficients(null if shuffle else scores)
-    base = {k: v.clone() for k, v in net.state_dict().items() if k.startswith(POLICY)}
-    ref = policies[0]
+    trained = BRAIN + POLICY if len(trunks) > 1 else POLICY
+    base = {k: v.clone() for k, v in net.state_dict().items() if k.startswith(trained)}
+    ref = {k: policies[0][k] for k in base}
     delta = {k: torch.stack([p[k] - ref[k] for p in policies]) for k in base}
     def mix(w):
         return {k: torch.tensordot(torch.as_tensor(w, dtype=v.dtype), v, dims=1) for k, v in delta.items()}
@@ -151,8 +194,13 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
 
     def evaluate(head, prior=None):
         net.load_state_dict(head, strict=False)
-        logits = net.act(*ctx)
-        return probs(logits) if prior is None else float(kl_probs(prior, logits).mean())
+        held, draws, pick = logits(net)
+        if prior is None:
+            return probs(held), None if draws is None else probs(draws), pick
+        total = kl_probs(prior[0], held).sum()
+        if pick is not None:
+            total += (prior[2] * (prior[2].log() - pick.log() + kl_probs(prior[1], draws))).sum()
+        return float(total / calibration_rows)
 
     prior = evaluate(ref)
     doses = [evaluate({k: ref[k] + v[i] for k, v in delta.items()}, prior) for i in range(1, len(rows))]
@@ -187,7 +235,7 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
     status = 'applied' if scale else 'no direction or dose'
     record = dict(feedback=feedback, parent=str(ckpt.resolve()), parent_policy=weights_hash(base, POLICY), calibration=str(calibration.resolve()), trials=rows, matched_exposure=exposures[0],
                   new_trials=new, reused_trials=reused, new_body_hours=len(new) * exposures[0]['body_hours'], shuffle=shuffle, price=price.tolist(),
-                  candidate_weights=weights.tolist(), candidate_kl=doses, target_kl=target, functional_scale=scale, fitting_kl=measured, calibration_rows=len(ctx[0]), calibration_hash=panel_hash, lag=lag,
+                  candidate_weights=weights.tolist(), candidate_kl=doses, target_kl=target, functional_scale=scale, fitting_kl=measured, calibration_rows=calibration_rows, calibration_hash=panel_hash, lag=lag,
                   auxiliary_updates=int(bool(scale)), status=status)
     state['episode_credit'] = [*history, record]
     save_new(state, ckpt, out)
@@ -199,7 +247,7 @@ if __name__ == '__main__':
                                  epilog='Older tapes certify returns but lack capture-time policy and sensor fingerprints. Unkeyed prototype receipts identify only reproducible steps from legacy recordings in the recorded policy order.')
     ap.add_argument('--ckpt', type=Path, required=True, help='current resumable checkpoint to update')
     ap.add_argument('--trials', type=Path, nargs='+', required=True, help='ordered, closed fixed-policy trial directories on matched starts and exposure')
-    ap.add_argument('--calibration', type=Path, required=True, help='trunk-compatible actor tape directory for the KL dose')
+    ap.add_argument('--calibration', type=Path, required=True, help='actor tape for the KL dose; differing brains require replay inputs from the same frozen eyes')
     ap.add_argument('--out', type=Path, required=True, help='new checkpoint path, never overwritten')
     ap.add_argument('--shuffle', action='store_true', help='permute the measured returns among policies independently within each paired body')
     ap.add_argument('--lag', type=int, help='additional calibration settlement lag; required when the tape lacks per-body watermarks')

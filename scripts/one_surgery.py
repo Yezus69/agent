@@ -7,9 +7,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, POLICY, STILL, TRUNK, Tape, TwoHot, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, tape_windows
+from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, tape_windows, trunk_hash, weights_hash
 
-PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",)}
+PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "world_model": ("wm.",)}
 
 
 def change(a, b, missing):
@@ -42,24 +42,57 @@ def main():
     if a.reach_init and any(k.startswith("reach.") for k in missing):
         s.reach.load_state_dict(torch.load(a.reach_init, map_location=dev, weights_only=False)["reach"])
         missing = [k for k in missing if not k.startswith("reach.")]
-    e, _, end_missing = load_net(a.end, dev)
-    missing = set(missing) | set(end_missing)
+    e, state, end_missing = load_net(a.end, dev)
+    reward = state.get("recipe")
+    del state
+    missing = set(missing) | set(end_missing) | (s.state_dict().keys() ^ e.state_dict().keys())
+    goals = s.goals is not None or e.goals is not None
     th, rng = TwoHot().to(dev), np.random.default_rng(0)
     tapes = [Tape(p) for p in a.tapes]
+    eyes = weights_hash(s.state_dict(), EYES)[:12]
+    if weights_hash(e.state_dict(), EYES)[:12] != eyes:
+        raise ValueError("surgery requires the same frozen eyes")
+    trunks = {trunk_hash(s), trunk_hash(e)}
+    groups = {}
+    for tp in tapes:
+        if goals and not tp.meta.get("goals"):
+            continue
+        if reward and not any(reward.get(k) for k in INTRINSIC) and not tp.use_reward(reward):
+            raise ValueError(f"{tp.path}: missing compatible native reward observations")
+        groups.setdefault(tp.replay_burn(trunks, eyes), []).append(tp)
+    burns = list(groups)
+    widths = np.array([sum(np.maximum(tp.ready(400) - max(0, tp.t - tp.c + 1) - max(EFF, b) - a.T - 1, 0).sum() for tp in groups[b]) for b in burns])
+    pick_rows, pick_gain = 0, 0.
     acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "ret", "step", "pair")}
     for _ in range(a.batches):
-        bt = tape_windows(tapes, rng, 32, a.T, EFF, lag=400)
+        if not widths.sum():
+            break
+        burn = burns[0] if len(burns) == 1 else rng.choice(burns, p=widths / widths.sum())
+        P = max(EFF, burn)
+        bt = tape_windows(groups[burn], rng, 32, a.T, P, lag=400)
         if bt is None:
             break
-        ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i]) for i in range(len(bt["rew"]))])[:, EFF:EFF + a.T]
+        ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i]) for i in range(len(bt["rew"]))])[:, P:P + a.T]
         bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
-        q0, q1 = (parts(net, th, bt, EFF, a.gamma, executed_credit=True) for net in (s, e))
-        eligible = q0["valid"] & q0["f"]
-        mu = bt["mu"][:, EFF:EFF + a.T]
-        prev = slice(EFF - 1, EFF + a.T - 1)
+        if goals and not bt["intent"][:, P:-1].any():
+            continue
+        qs = []
+        for net in (s, e):
+            if burn:
+                with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+                    bt["h"] = brain(net, bt)
+            qs.append(parts(net, th, bt, P, a.gamma, executed_credit=True))
+        q0, q1 = qs
+        eligible = q0["valid"] & q1["valid"] & q0["f"]
+        mu = bt["mu"][:, P:P + a.T]
+        prev = slice(P - 1, P + a.T - 1)
         natural = eligible & mu.isfinite().all(-1) & (mu[..., -1] > 0) & (mu[..., -1] < 1)
-        natural &= bt["ok"][:, prev] & ~bt["cut"][:, prev] & (bt["lid"][:, prev] == bt["lid"][:, EFF:EFF + a.T])
-        executed = q1["lp"] - q0["lp"]
+        natural &= bt["ok"][:, prev] & ~bt["cut"][:, prev] & (bt["lid"][:, prev] == bt["lid"][:, P:P + a.T])
+        executed = (q1["lp"] - q1["pick_lp"]) - (q0["lp"] - q0["pick_lp"])
+        if s.goals is not None and e.goals is not None:
+            picked = eligible & (q0["pick_mu"] < 0)
+            pick_rows += int(picked.sum())
+            pick_gain += float((q1["pick_lp"] - q0["pick_lp"])[picked].sum())
         acc["executed_paid"].append(executed[natural & (q0["r"] > 0)].cpu().numpy())
         acc["executed_unpaid"].append(executed[natural & (q0["r"] <= 0)].cpu().numpy())
         m = eligible & q0["sw"]
@@ -77,14 +110,16 @@ def main():
         vm = q1["valid"].cpu().numpy()
         acc["v"].append(q1["v"][:, :-1].cpu().numpy()[vm])
         acc["ret"].append(ret[vm])
-        z = e.reach(bt["h"].float())
-        lit = bt["lit"]
-        near = lit[:, 1:] & lit[:, :-1] & (bt["lid"][:, 1:] == bt["lid"][:, :-1]) & ~bt["cut"][:, :-1]
+        z = e.reach(bt["h"][:, P:].float())
+        lit = bt["lit"][:, P:]
+        near = lit[:, 1:] & lit[:, :-1] & (bt["lid"][:, P + 1:] == bt["lid"][:, P:-1]) & ~bt["cut"][:, P:-1]
         acc["step"].append(float((z[:, 1:] - z[:, :-1]).norm(dim=-1)[near].mean()))
         zf = z[lit]
         acc["pair"].append(float((zf - zf[torch.randperm(len(zf), device=dev)]).norm(dim=-1).median()))
     if not acc["v"]:
         out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "sampled_windows": 0}
+        if goals:
+            out["policy_comparison"] = "No settled windows with recorded goal choices"
         print(json.dumps(out, indent=1))
         json.dump(out, open(a.out, "w"), indent=1)
         return
@@ -102,6 +137,10 @@ def main():
                             "other_logp_change": float(eu.mean()) if len(eu) else None},
            "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4)},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
+    if goals:
+        out["policy_comparison"] = "Pad conditional on recorded goal choices"
+        out["captured_redraws_compared"] = pick_rows
+        out["selector_logp_change"] = pick_gain / pick_rows if pick_rows else None
     print(json.dumps(out, indent=1))
     json.dump(out, open(a.out, "w"), indent=1)
 

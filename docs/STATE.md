@@ -12,20 +12,9 @@ yardstick ([R768-R770](../lab/results.jsonl)):
   wall a past-the-wall goal does not prefer the bodies that went round (9 against 29 visits, unresolved), and a camera turn
   in place still reads as 0.35 of a random move.
 
-**One's brain now keeps learning** (commit 2318687d). The trunk and its memory were frozen only because tapes kept their
-outputs; tapes now keep the brain's inputs and the learner re-runs the current brain over every replay window (512 ticks of
-burn-in reproduce the actor's own states to 0.5 percent), so trunk, memory and heads all train (`--brain-lr`), pulled toward
-their starting weights (`--anchor`). A world model (`wm.`) learns to predict what the eyes see next from every replayed tick,
-and actors are paid the brain's own surprise (`--cur-pay`): where its model is worse than usual, on calm frames of one life.
-The intended effect (pushing into a wall becomes predictable and stops paying; places not yet learned keep paying) is a
-prediction, not a measurement. The world model predicts the change from the current frame (after the first launch's model
-lost to copying, R771). Known regressions: opening an old tape allocates zero-filled `e` and `m` in RAM (about 2 GB for a
-cycle tape), and `one_cycle.py`/`one_returns.py` reject a checkpoint whose brain has learned (they compare `trunk_hash`).
-**Running since 09:15 (relaunch), planned stop 11:30, then a frozen exam of `learn/net.pt` against the parent (30 min):** [runs/lab/One-brain/20261119](../runs/lab/One-brain/20261119/launch.sh), learner cuda:1, two actors
-of 48 bodies, until stopped (`touch runs/lab/One-brain/20261119/{learn,A0,A1}/STOP`; resume with `CK=<run>/learn/net.pt`).
-Judge its checkpoints frozen against the parent with `runs/lab/One-progress/20261119/exam/exam.sh` and `scripts/summit.py`
-(wall passed, slope, nearest King, summit), never by training-time rates.
+**The 09:15 run stopped at 09:49 CST with zero new stars in 104.99 body-hours.** Its last checkpoint is update 47,831. The world model's error was 0.895 times copying, and a stationary camera turn scored 0.800 times walking. Surprise paid 7,096 units versus 31.8 from visible progress. The resumed learner uses only screen outcomes for its game objective. It can reprice existing replay, preserve its two historical pickup clips, and resume its optimizer and original policy anchor. The brain re-reads 512 ticks before each update. The cycle and audit tools compare learned brains from the same frozen eyes. [Final surprise check](../runs/lab/One-brain/20261119/surprise-final.json) · [Recorded reward audit](../runs/lab/One-brain/20261119/readout/native-replay.json)
 
+A continuous visual goal helped predict One's first pad choice 0.2–0.7 seconds before the outcome on held bodies. The gain over a matched alternative was 0.055 nats on 8,723 draws. An eight-way goal selector proposes short outcomes from the current screen. The controller observes the game again after each pad while pursuing the selected outcome. Across six steps on separate recorded play, the matched choice reduced the increase in distance to the target by 0.00495 [0.00399, 0.00596]. Both policies moved away from the target on average. Frozen gameplay determines whether this helps win. [Held goal tests](../runs/lab/One-brain/20261119/skills/continuous.json) · [Off-policy estimate](../runs/lab/One-brain/20261119/skills/causal_reach.json)
 
 **1/120 stars saved.** The saved Chain Chomp acquisition and an earlier Princess’s Secret Slide pickup are both in rehearsal. The slide player used an earlier steering aid and selected “Continue, Don’t Save.” The two records come from the agent’s own confirmed HUD gains. [Recovery evidence](../runs/lab/One-power/20261118/recovered/verification.json)
 

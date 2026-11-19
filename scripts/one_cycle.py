@@ -151,6 +151,9 @@ def parameters(checkpoint, requested_meter):
     mapping = {'coin': 'coin-pay', 'star': 'star-pay', 'death': 'death-cost', 'pain': 'pain-cost', 'reach': 'reach-pay',
                'tau': 'reach-tau', 'rare': 'reach-rare', 'sub': 'reach-sub', 'gap': 'reach-gap'}
     reward = [e for k, flag in mapping.items() for e in (f'--{flag}', recipe[k])]
+    curiosity = recipe.get('visual_surprise_v2', recipe.get('surprise', 0.))
+    if curiosity:
+        reward.extend(['--cur-pay', curiosity])
     if recipe.get('pain_reader'):
         import hashlib
         meter = requested_meter or checkpoint.parent / 'pain-reader.npz'
@@ -166,10 +169,17 @@ def parameters(checkpoint, requested_meter):
         defaults.update(read(config))
     elif assets.is_file():
         defaults.update(vars(one_args(['--run', '.', '--ckpt', str(checkpoint), *read(assets)['learner_args']])))
-    for key, group in zip(('lr', 'vlr', 'reach_lr'), state['learn_opt']['param_groups'], strict=True):
+    groups = state['learn_opt']['param_groups']
+    rate_keys = ('lr', 'vlr', 'reach_lr') if len(groups) == 3 else ('lr', 'vlr', 'reach_lr', 'brain_lr')
+    for key, group in zip(rate_keys, groups, strict=True):
         defaults[key] = group['lr']
     keys = ('lr', 'vlr', 'reach_lr', 'bs', 'T', 'ratio', 'gamma', 'lam', 'kl', 'ent', 'sil', 'clip', 'vault')
+    if defaults['brain_lr'] or curiosity or state['cfg'].get('goals'):
+        defaults['adaptive_bootstrap'] = int('policy_bootstrap' in state)
+        keys += ('brain_lr', 'wm', 'anchor', 'burn', 'adaptive_bootstrap')
     training = [e for k in keys for e in ('--' + k.replace('_', '-'), defaults[k])]
+    if state['cfg'].get('goals'):
+        training.extend(['--goals', 'learn'])
     return list(map(str, reward)), list(map(str, training))
 
 
