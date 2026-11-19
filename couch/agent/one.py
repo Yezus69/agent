@@ -316,7 +316,7 @@ class Net(nn.Module):
         if rs is not None:
             h = h + self.rs_v(rs_feat(rs).to(h.dtype))
         lg = self.v(h).view(*h.shape[:-1], 2, BINS)
-        return lg, th.mean(lg[..., 0, :])
+        return lg, th.mean(lg).mean(-1)
 
 
 def rs_feat(rs):
@@ -923,10 +923,10 @@ def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
     credit = policy_credit(gap, q["valid"] & q["f"], shuffle)
-    dm, vm = (q["valid"] & q["f"] & (credit > 0)).float(), (q["valid"] & (R > 0)).float()
+    dm, vm = (q["valid"] & q["f"] & (credit > 0)).float(), (q["valid"] & (gap > 0)).float()
     l_pi = -(credit / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
-    l_v = (th.loss(q["vlg"][:, :-1, 1], R) * vm).sum() / vm.sum().clamp(min=1.0)
-    return l_pi + l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
+    l_v = ((th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)) * vm).sum() / vm.sum().clamp(min=1.0)
+    return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
 
 def next_lit(lit, lid):
