@@ -24,7 +24,8 @@ class FakeGame:
         self.lines = []
         self.seed = None
         self.returncode = None
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.server_thread = threading.Thread(target=self.serve, daemon=True)
+        self.server_thread.start()
 
     def serve(self):
         conn, _ = self.server.accept()
@@ -224,6 +225,7 @@ def test_telem_passthrough(adapter):
 def test_close_quits_and_releases_lease(adapter):
     ad, games = adapter
     ad.close()
+    games[0].server_thread.join(1)
     assert games[0].lines[-1].startswith(b"QUIT") and ad.proc.proc is None
     m._lease()()
 

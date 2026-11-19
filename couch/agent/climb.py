@@ -119,7 +119,8 @@ class Sense:
         out, self.events = self.events, []
         return out
 
-    def sure(self, i, t):
-        return min([f["a"] for f in self.open[i]] + ([self.run0[i]] if self.run0[i] >= 0 else []) + [t + 1])
+    def sure(self, i, t, oldest=0):
+        pending = [self.run0[i]] + [f["a"] for f in self.open[i]]
+        return min([t + 1] + [a for a in pending if a >= oldest])
 
 

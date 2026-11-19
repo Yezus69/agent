@@ -18,7 +18,8 @@ NMEM = 256
 STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-HEADS = ("pi.", "eff.", "fast_", "sw.", "v.", "reach.", "rs_", "goal.", "flow.")
+POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.", "goal.", "flow.")
 SW0 = -1.126
 NRS = 3
 TB = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 300)
@@ -65,18 +66,22 @@ def pad_logp(p, b, a):
     return p.clamp(min=1e-6).log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + (bits * b.clamp(min=1e-6).log() + (1 - bits) * (1 - b).clamp(min=1e-6).log()).sum(-1)
 
 
-def logp(logits, a, sw):
-    p, b, s = policy(logits)
-    return torch.where(sw, s.log() + pad_logp(p, b, a), (1 - s).log())
+def choice_logp(p, b, s, a, sw, repeat):
+    draw, hold = s.log() + pad_logp(p, b, a), (1 - s).log()
+    lp = torch.where(sw, draw, hold)
+    return lp if repeat is None else torch.where(repeat, torch.logaddexp(draw, hold), lp)
+
+
+def logp(logits, a, sw, repeat=None):
+    return choice_logp(*policy(logits), a, sw, repeat)
 
 
 def switch_of(pp):
     return (pp[..., NA].float() if pp.shape[-1] > NA else torch.full(pp.shape[:-1], 0.25, device=pp.device)).clamp(1e-6, 1 - 1e-6)
 
 
-def logp_probs(pp, a, sw):
-    s = switch_of(pp)
-    return torch.where(sw, s.log() + pad_logp(pp[..., :STICK].float(), pp[..., STICK:NA].float(), a), (1 - s).log())
+def logp_probs(pp, a, sw, repeat=None):
+    return choice_logp(pp[..., :STICK].float(), pp[..., STICK:NA].float(), switch_of(pp), a, sw, repeat)
 
 
 def sample(logits, gen=None):
@@ -544,7 +549,7 @@ class Tape:
                 setattr(self, k, np.zeros((self.c, self.n) + shape, dt))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
-        self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1,) if create else None)
+        self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
         if create:
             self.ok[:] = False
             self.ga[:] = -1
@@ -555,6 +560,11 @@ class Tape:
     @property
     def t(self):
         return int(self.head[0])
+
+    def ready(self, lag):
+        if len(self.head) == 1:
+            return np.full(self.n, self.t - lag, np.int64)
+        return np.minimum(self.t - lag, self.head[1:])
 
     def live(self, t):
         return max(0, self.t - self.c + 1) <= t <= self.t
@@ -587,7 +597,7 @@ class Tape:
         self.gtok[gid % NG] = tokens
         self.gid[gid % NG] = gid
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
@@ -597,21 +607,26 @@ class Tape:
             self.gd[k] = gd
         if self.ct and tok is not None:
             self.tok[t % self.ct], self.vw[t % self.ct] = tok, vw
+        self.head[1:] = t + 1 if settled is None else settled
         self.head[0] = t + 1
 
 
 def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
     spans = []
     for tp in tapes:
-        lo, hi = max(0, tp.t - tp.c + 1) + P, tp.t - lag - T - 1
-        spans.append((lo, hi, max(0, hi - lo) * tp.n))
-    w = np.array([s[2] for s in spans], np.float64)
+        lo, hi = max(0, tp.t - tp.c + 1) + P, tp.ready(lag) - T - 1
+        spans.append((lo, hi, np.maximum(hi - lo, 0)))
+    w = np.array([s[2].sum() for s in spans], np.float64)
     if w.sum() <= 0:
         return None
     out = {k: [] for k in TAPE}
     for j in rng.choice(len(tapes), size=B, p=w / w.sum()):
-        tp, (lo, hi, _) = tapes[j], spans[j]
-        s, b = int(rng.integers(lo, hi)), int(rng.integers(tp.n))
+        tp, (lo, hi, width) = tapes[j], spans[j]
+        if (hi == hi[0]).all():
+            s, b = int(rng.integers(lo, hi[0])), int(rng.integers(tp.n))
+        else:
+            b = int(rng.choice(tp.n, p=width / width.sum()))
+            s = int(rng.integers(lo, hi[b]))
         rows = np.arange(s - P, s + T + 1) % tp.c
         for k in TAPE:
             out[k].append(getattr(tp, k)[rows, b])
@@ -663,7 +678,7 @@ def vtrace(v, r, disc, rho, lam=0.95, rho_bar=1.0, c_bar=1.0):
     return vs, r + disc * torch.cat([vs[:, 1:], v[:, -1:]], 1) - v[:, :-1]
 
 
-def parts(net, th, bt, P, gamma):
+def parts(net, th, bt, P, gamma, executed_credit=False):
     h, pad = bt["h"].float(), bt["pad"]
     T = h.shape[1] - P - 1
     bits = (pad[..., 1:1 + NB] > 0).float()
@@ -675,14 +690,21 @@ def parts(net, th, bt, P, gamma):
     lid, cut = bt["lid"], bt["cut"]
     same = lid[:, P + 1:P + T + 1] == lid[:, P:P + T]
     sw = bt["fresh"][:, P:P + T]
-    return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, lp=logp(lg, a, sw), f=bt["lit"][:, P:P + T],
+    repeat = None
+    if executed_credit:
+        prev = slice(P - 1, P + T - 1)
+        repeat = (a == pad[:, prev]).all(-1) & (lid[:, P:P + T] == lid[:, prev]) & bt["ok"][:, prev] & ~cut[:, prev]
+        if bt["mu"].shape[-1] > NA:
+            s = bt["mu"][:, P:P + T, NA]
+            repeat &= (s > 0) & (s < 1)
+    return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=logp(lg, a, sw, repeat), f=bt["lit"][:, P:P + T],
                 valid=bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 disc=gamma * (same & ~cut[:, P + 1:P + T + 1]).float())
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0):
-    q = parts(net, th, bt, P, gamma)
-    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"], q["sw"])
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False):
+    q = parts(net, th, bt, P, gamma, executed_credit)
+    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"], q["sw"], q["repeat"])
     rho = (q["lp"].detach() - lmu).clamp(max=20).exp()
     vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * q["valid"], lam)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
@@ -703,8 +725,8 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     return loss, st, vs.detach(), q["valid"]
 
 
-def sil_loss(net, th, bt, P, scale=1.0):
-    q = parts(net, th, bt, P, 1.0)
+def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False):
+    q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
     dm, vm = (q["valid"] & q["f"] & (gap > 0)).float(), (q["valid"] & (gap > 0)).float()

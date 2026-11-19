@@ -1,5 +1,13 @@
 # One on SM64
 
+**1/120 saved.** The evening's 120 frozen six-minute power-ons earned zero new stars. After 49.42 body-hours of replay, the final policy reached the course on 10/24 starts, its frozen parent on 12/24, and the reward-shuffled control on 12/24. None passed the wall in six eligible visits across all five arms. The two seeds and few encounters leave the change in crossing skill unresolved. The parent remains the baseline. [Exam and films](../runs/lab/One-executed-credit/20261118/curve/exam/RESULT.md)
+
+The ordinary player met every 10 Hz deadline in a separate 12-body, one-minute cold-start check. It submits the pad before replay bookkeeping and warms inference before the game starts. The p95 from frame capture to pad was 15.7 ms. All 7,200 learned decisions were measured. [Native receipts and matched comparison](../runs/lab/One-executed-credit/20261118/dispatch/first_tick.json)
+
+The learner now keeps ordinary decisions after screen-confirmed objective gains and preserves its reference policy when resuming the same reward objective. An older checkpoint starts the reference at its loaded policy. The frozen visual world model can distinguish some button effects in later play, particularly camera changes. Forecast-based choices have yet to demonstrate higher subsequent native reward. The ordinary policy still has no text-brief input. There is no measured probability for completing all 120 stars. [Reward trace](../runs/lab/One-objective/20261118/replay.json) · [Resume check](../runs/lab/One-prior/20261118/resume/result.json) · [Reward under randomized goal offers](../runs/lab/One-bouts/20261118/prior-support/offer-result.json)
+
+## November 18 before 17:44
+
 The persistent save holds one of 120 stars, Behind Chain Chomp's Gate. No new star. On November 18 One was given three
 things and one of them survived its measurements: a memory of places that says how far from power-on a frame lies and is
 not fooled by the moat. The follower built the same afternoon (reach a remembered view, follow a stored life) steers a

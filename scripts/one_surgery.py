@@ -7,20 +7,19 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, STILL, TRUNK, Tape, TwoHot, entropy, kl_probs, load_net, parts, policy, probs, returns, tape_windows
+from couch.agent.one import EFF, POLICY, STILL, TRUNK, Tape, TwoHot, entropy, kl_probs, load_net, parts, policy, probs, returns, tape_windows
 
-PARTS = {"trunk": TRUNK, "policy": ("pi.", "eff.", "fast_"), "critic": ("v.",), "reach": ("reach.",)}
+PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "flow": ("flow.",), "goal": ("goal.",)}
 
 
-def change(a, b):
+def change(a, b, missing):
+    a, b = a.state_dict(), b.state_dict()
     out = {}
     for name, pre in PARTS.items():
-        num = den = 0.0
-        for k, v in b.state_dict().items():
-            if k.startswith(pre) and k in a.state_dict():
-                num += float((v.float() - a.state_dict()[k].float()).pow(2).sum())
-                den += float(a.state_dict()[k].float().pow(2).sum())
-        out[name] = round((num / max(den, 1e-12)) ** 0.5, 6)
+        keys = [k for k in b if k.startswith(pre) and k not in missing]
+        num = sum(float((b[k].float() - a[k].float()).square().sum()) for k in keys)
+        den = sum(float(a[k].float().square().sum()) for k in keys)
+        out[name] = round((num / max(den, 1e-12)) ** 0.5, 6) if keys else None
     return out
 
 
@@ -41,7 +40,9 @@ def main():
     s, _, missing = load_net(a.start, dev)
     if a.reach_init and any(k.startswith("reach.") for k in missing):
         s.reach.load_state_dict(torch.load(a.reach_init, map_location=dev, weights_only=False)["reach"])
-    e, _, _ = load_net(a.end, dev)
+        missing = [k for k in missing if not k.startswith("reach.")]
+    e, _, end_missing = load_net(a.end, dev)
+    missing = set(missing) | set(end_missing)
     th, rng = TwoHot().to(dev), np.random.default_rng(0)
     tapes = [Tape(p) for p in a.tapes]
     acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "v", "ret", "step", "pair")}
@@ -62,8 +63,8 @@ def main():
             acc[f"ent{j}"].append(float(entropy(q["lg"])[m].mean()))
             acc[f"press{j}"].append(b[m].mean(0).cpu().numpy())
         dl = q1["lp"] - q0["lp"]
-        acc["dlogp_paid"].append(float(dl[paid].mean()) if paid.any() else np.nan)
-        acc["dlogp_unpaid"].append(float(dl[m & ~paid].mean()))
+        acc["dlogp_paid"].append(dl[paid].cpu().numpy())
+        acc["dlogp_unpaid"].append(dl[m & ~paid].cpu().numpy())
         vm = q1["valid"].cpu().numpy()
         acc["v"].append(q1["v"][:, :-1].cpu().numpy()[vm])
         acc["ret"].append(ret[vm])
@@ -74,12 +75,14 @@ def main():
         zf = z[lit]
         acc["pair"].append(float((zf - zf[torch.randperm(len(zf), device=dev)]).norm(dim=-1).median()))
     v, r = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
-    out = {"weights": change(s, e), "policy_kl": round(float(np.mean(acc["kl"])), 5),
+    paid, unpaid = np.concatenate(acc["dlogp_paid"]), np.concatenate(acc["dlogp_unpaid"])
+    out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "policy_kl": round(float(np.mean(acc["kl"])), 5),
            "still": [round(float(np.mean(acc["still0"])), 4), round(float(np.mean(acc["still1"])), 4)],
            "entropy": [round(float(np.mean(acc["ent0"])), 4), round(float(np.mean(acc["ent1"])), 4)],
            "press_start": np.mean(acc["press0"], 0).round(4).tolist(), "press_end": np.mean(acc["press1"], 0).round(4).tolist(),
            "switch": [round(float(np.mean(acc["switch0"])), 4), round(float(np.mean(acc["switch1"])), 4)],
-           "logp_change_paid_rows": round(float(np.nanmean(acc["dlogp_paid"])), 5), "logp_change_unpaid_rows": round(float(np.mean(acc["dlogp_unpaid"])), 5),
+           "paid_rows": len(paid), "unpaid_rows": len(unpaid), "logp_change_paid_rows": round(float(paid.mean()), 5) if len(paid) else None,
+           "logp_change_unpaid_rows": round(float(unpaid.mean()), 5) if len(unpaid) else None,
            "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4)},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
     print(json.dumps(out, indent=1))

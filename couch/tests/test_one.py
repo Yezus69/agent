@@ -79,6 +79,44 @@ def test_switch_choice_matches_its_recorded_probabilities_and_starts_at_a_quarte
         assert torch.allclose(logp(lg[:1], pad[:1], torch.tensor([False])), torch.log(torch.tensor([0.75])), atol=1e-3)
 
 
+def test_repeated_pad_sums_the_two_physical_choices_for_both_policies():
+    from couch.agent.one import STICK, logp, logp_probs, probs
+    pad = torch.tensor([[2, 0, 1, 0, 0, 1, 0, 0]])
+    draw, hold = torch.tensor([True]), torch.tensor([False])
+    lg = torch.linspace(-1.0, 1.0, NA + 1)[None].requires_grad_()
+    pp = probs(lg)
+    joint = torch.stack([logp(lg, pad, hold), logp(lg, pad, draw)])
+    expected = joint.exp().sum(0)
+    for flag in (draw, hold):
+        assert torch.allclose(logp(lg, pad, flag, repeat=draw).exp(), expected)
+        assert torch.allclose(logp_probs(pp, pad, flag, repeat=draw).exp(), expected)
+    g, = torch.autograd.grad(logp(lg, pad, hold, repeat=draw).sum(), lg, retain_graph=True)
+    ref, = torch.autograd.grad(expected.log().sum(), lg)
+    assert torch.allclose(g, ref, atol=1e-7)
+    assert g[0, :STICK].abs().sum() > 0
+    assert torch.allclose(logp(lg, pad, draw, repeat=hold), joint[1])
+
+
+def test_executed_credit_needs_a_known_previous_pad_and_a_free_switch():
+    T = 8
+    L = EFF + T + 1
+    bt = dict(h=torch.zeros(1, L, 384), pad=torch.zeros(1, L, 1 + NB, dtype=torch.uint8), lid=torch.zeros(1, L, dtype=torch.long),
+              fresh=torch.zeros(1, L, dtype=torch.bool), cut=torch.zeros(1, L, dtype=torch.bool), ok=torch.ones(1, L, dtype=torch.bool),
+              mu=torch.full((1, L, NA + 1), .25), rew=torch.zeros(1, L), lit=torch.ones(1, L, dtype=torch.bool))
+    bt["pad"][:, EFF + 1:, 1] = 1
+    bt["ok"][:, EFF + 1] = False
+    bt["cut"][:, EFF + 2] = True
+    bt["lid"][:, EFF + 4:] = 1
+    bt["mu"][:, EFF + 5, NA] = 0
+    bt["mu"][:, EFF + 6, NA] = 1
+    net, th = Net("S"), TwoHot()
+    q = parts(net, th, bt, EFF, .99, executed_credit=True)
+    assert q["repeat"].tolist() == [[True, False, False, False, False, False, False, True]]
+    old = parts(net, th, bt, EFF, .99)["lp"]
+    assert (q["lp"][q["repeat"]] > old[q["repeat"]]).all()
+    assert torch.equal(q["lp"][~q["repeat"]], old[~q["repeat"]])
+
+
 def test_reach_restarts_after_a_dark_run_and_rare_places_pay_more():
     torch.manual_seed(0)
     net = Net("S").eval()
@@ -113,3 +151,107 @@ def test_rarity_stays_finite_when_the_screen_freezes():
     for _ in range(300):
         rr.remember(still.repeat(8, 1))
     assert rr.med > 0 and torch.isfinite(rr.rarity(still)).all() and torch.isfinite(rr.rarity(net.reach(torch.randn(4, net.d)).detach())).all()
+
+
+def test_delayed_counter_credit_keeps_play_between_award_and_confirmation(tmp_path):
+    from couch.agent.hud import Ledger
+    from couch.agent.one import returns
+    from scripts.one import Keep, record_pay
+
+    tape = Tape(str(tmp_path / "t"), 1, 1, 64, create=True)
+    keep = Keep(tmp_path, 1, 32)
+    hud = Ledger(1, star_hold=2, star_sure=12)
+    received = np.ones(1, bool)
+    pad = np.zeros((1, NB + 1), np.uint8)
+    first = np.zeros(1, bool)
+    amounts, receipts, readiness = [], [], []
+    for t in range(26):
+        tape.open(t)
+        first[0] = t == 12
+        lid = np.array([int(t >= 12)], np.int32)
+        total = int(t >= 3) + int(t >= 7)
+        dark = 10 <= t < 12
+        for i, row, kind, amount in hud.step(t, [0], [total], [False], [dark]):
+            assert kind == "star"
+            amounts.append((row, amount))
+            receipts.append(record_pay(tape, keep, row, i, 50.0, objective=True))
+        if t == 9:
+            pad[0, 1] = 1
+        elif t == 10:
+            pad[0, 1] = 0
+        keep.add(t, np.zeros_like(keep.tok[0]), pad, np.zeros_like(keep.sc[0]), first, ~np.array([dark]), lid)
+        tape.fill(t, np.zeros((1, 1)), pad, np.zeros((1, NA + 1)), received, ~np.array([dark]), lid, received,
+                  np.zeros((1, 2)), settled=hud.settled(t, 0))
+        readiness.append(tape.ready(0))
+    assert amounts == [(3, 1), (7, 1)]
+    assert receipts == [{"clip_queued": True, "taped": True, "source_life": 0}] * 2
+    assert readiness[18] == 3 and readiness[-1] > 12
+    assert tape.ok[:tape.t, 0].all() and not tape.cut[:tape.t, 0].any()
+    assert tape.pad[9, 0, 1] and tape.lid[9, 0] == 0
+    assert tape.lid[12, 0] == 1 and tape.rew[12:tape.t, 0].sum() == 0
+    r = returns(tape.rew[:tape.t, 0], tape.cut[:tape.t, 0], tape.lid[:tape.t, 0], 1.0, tape.ok[:tape.t, 0])
+    assert r[2] == 100 and r[6] == 50 and r[7] == 0
+    keep.close()
+    for award in (3, 7):
+        with np.load(next(keep.dir.glob(f"*_award{award}.npz"))) as clip:
+            assert int(clip["end"]) == 12
+            assert clip["star"] and clip["rew"][award - int(clip["start"])] == 50
+    reopened = Tape(str(tmp_path / "t"))
+    assert reopened.ready(0) == readiness[-1]
+    np.save(tmp_path / "t" / "head.npy", np.array([tape.t], np.int64))
+    assert Tape(str(tmp_path / "t")).ready(5) == tape.t - 5
+
+
+def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
+    from couch.agent.hud import Ledger
+    from couch.agent.one import tape_windows
+
+    hud = Ledger(2, star_hold=2, star_sure=300)
+    tape = Tape(str(tmp_path), 2, 1, 64, create=True)
+    for t in range(50):
+        tape.open(t)
+        hud.step(t, [0, 0], [int(t >= 4), 0], [True, True], [False, False])
+        tape.fill(t, [[0], [1]], np.zeros((2, NB + 1)), np.zeros((2, NA + 1)), [True, True], [True, True],
+                  [0, 0], [True, True], [[0, 0], [0, 0]], settled=hud.settled(t, t - tape.c + 1))
+    assert np.array_equal(tape.ready(0), [4, 48])
+    batch = tape_windows([tape], np.random.default_rng(41), 32, 8, lag=0)
+    assert (batch["h"] == 1).all()
+    assert hud.settled(69, 6) == [68, 68]
+
+
+def test_incomplete_clip_is_never_published(tmp_path, monkeypatch):
+    import pytest
+    from scripts.one import Keep, record_pay
+
+    def fail(file, **data):
+        file.write(b"partial")
+        raise OSError("out of space")
+
+    monkeypatch.setattr(np, "savez", fail)
+    keep = Keep(tmp_path, 1, 1)
+    keep.t = 60
+    assert keep.save(0, 99, 0, 10) is None and keep.record == 0
+    keep.add(0, keep.tok[0], keep.pad[0], keep.sc[0], [True], [True], [2])
+    assert record_pay(None, keep, 0, 0, 50, objective=True) == {"clip_queued": True, "taped": None, "source_life": 2}
+    with pytest.raises(OSError, match="out of space"):
+        keep.close()
+    assert not list(keep.dir.glob("*.npz"))
+
+
+def test_counter_and_death_sources_stay_unsettled_across_darkness():
+    from couch.agent.climb import Sense
+    from couch.agent.hud import Ledger
+
+    hud, death = Ledger(1, star_hold=3, star_sure=6), Sense(1, 0.1)
+    events, awards = [], []
+    for t in range(85):
+        dark = 10 <= t < 22
+        events.extend(death.step(t, [dark], [4 if t < 10 else 3], np.ones((1, 2)), [t == 0]))
+        awards.extend(hud.step(t, [0], [int(t >= 7)], [False], [dark]))
+        if 7 <= t < 27:
+            assert hud.settled(t, 0)[0] <= 7 or bool(awards)
+        if 10 <= t < 82:
+            assert death.sure(0, t) == 10 and death.sure(0, t, oldest=11) == t + 1
+    assert awards == [(0, 7, "star", 1)]
+    assert [(e["kind"], e["a"]) for e in events] == [("death", 10)]
+    assert death.sure(0, 84) == 85
