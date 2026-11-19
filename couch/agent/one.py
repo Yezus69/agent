@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.goals import Goals
+from couch.agent.goals import Goals, recall_input
 from couch.agent.hud import OBJECTIVE_HOLD, OBJECTIVE_STABLE
 
 GRID, K = (15, 20), 64
@@ -365,7 +365,7 @@ def load_net(path, dev):
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) and not k.startswith("goals.act.") for k in missing):
+    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) and not k.startswith(("goals.act.", "goals.recall.")) for k in missing):
         raise SystemExit(f"{path} does not hold the One trunk and policy: missing {missing}")
     return net.eval(), s, missing
 
@@ -1129,7 +1129,13 @@ def goal_context(net, bt, h, P):
     effect = goals.effect(h[:, P:], current, desired) * (active & found)[..., None]
     held = active & found & (age > 0)
     value = h[:, P:] + goals.value((desired - current).detach()) * held[..., None]
-    pick = goals.choose(h[:, P:])
+    last = None
+    if bt.get("goal_trace") is not None:
+        prev = F.pad(torch.where(redraws, ticks, -1).cummax(1).values[:, :-1], (1, 0), value=-1)[:, P:]
+        prev_at, trace = prev.clamp(min=0), bt["goal_trace"].float()
+        last = recall_input(goals, bt["intent"][:, P - 1:-1].long(), trace[bodies, prev_at, :-1].norm(dim=-1), trace[:, P:, -1],
+                            (prev >= 0) & (breaks[:, P:] == breaks[bodies, prev_at]))
+    pick = goals.choose(h[:, P:], last)
     redraw = active & found & (age == 0)
     pick_lp = pick.gather(-1, choice[..., None]).squeeze(-1).log()
     return {"effect": effect, "value": value, "valid": ~active | found,
