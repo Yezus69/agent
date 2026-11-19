@@ -22,6 +22,9 @@ class Goals(nn.Module):
         self.far = self.far_pick = None
         nn.init.zeros_(self.pad.weight)
         nn.init.zeros_(self.value.weight)
+        self.act = nn.Sequential(nn.Linear(3 * self.width, 256), nn.GELU(), nn.Linear(256, actions))
+        nn.init.zeros_(self.act[-1].weight)
+        nn.init.zeros_(self.act[-1].bias)
 
     def extend(self):
         if self.far is not None:
@@ -35,7 +38,8 @@ class Goals(nn.Module):
         return self.key(F.layer_norm(e.float(), (e.shape[-1],)))
 
     def effect(self, h, current, desired):
-        return self.pad(F.gelu(self.state(h.float())) * (desired - current))
+        s, current, delta = torch.broadcast_tensors(F.gelu(self.state(h.float())), current, desired - current)
+        return self.pad(s * delta) + self.act(torch.cat((s, current, delta), -1))
 
     def candidates(self, h, current):
         x = self.plan[1](self.plan[0](torch.cat((h.float(), current), -1)))
