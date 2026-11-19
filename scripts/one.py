@@ -15,10 +15,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
-                             mem_tick, Vault, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
+                             mem_tick, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
-BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
 NOPAD = np.array([12] + [0] * NB, np.uint8)
 PERIOD = 3600.0
 
@@ -26,12 +26,6 @@ PERIOD = 3600.0
 def jsonl(path, row):
     with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
-
-
-def pads(act, n):
-    out = np.zeros((n, 1 + len(BUTTONS)), np.int64)
-    out[:, :1 + NB] = act
-    return out
 
 
 def recipe(a):
@@ -219,7 +213,7 @@ class Archive:
 
 
 def record_pay(tape, keep, row, i, value, objective=False):
-    taped = tape.pay(row, i, value) if tape is not None else None
+    taped = tape.pay(row, i, value, objective) if tape is not None else None
     clip_life = keep.pay(row, i, value, objective) if keep is not None else None
     if objective:
         return {"clip_queued": clip_life is not None, "taped": taped,
@@ -246,22 +240,26 @@ def play(a):
         if not a.reach_init:
             raise SystemExit(f"{a.ckpt} has no reach head; pass --reach-init")
         load_reach(net, a.reach_init)
+    signature = trunk_hash(net)
     tape, pool = None, Path(a.pool) if a.pool else None
     if pool is not None:
         if a.frozen:
             raise SystemExit("a frozen read keeps its weights and writes no tape")
         pool.mkdir(parents=True, exist_ok=True)
-        tape = Tape(str(pool / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True, meta={"trunk": trunk_hash(net), "reward": recipe(a)}, ct=a.tok_cap)
-    json.dump(vars(a) | {"trunk": trunk_hash(net), "start_rl_updates": s0.get("rl_updates")}, open(run / "config.json", "w"), indent=1)
+        tape = Tape(str(pool / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True, meta={"trunk": signature, "reward": recipe(a), "session_counters": True}, ct=a.tok_cap)
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": s0.get("rl_updates")}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
+    prefix = (30, 100) if a.legacy_boot else None
+    old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
+    buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
     if a.lineage:
         print(json.dumps({"lineage_stars": [merge_saves([a.lineage, sims / f"sim{i}" / SAVE], sims / f"sim{i}" / SAVE) for i in range(n)]}), flush=True)
     if a.rt:
         from couch.adapter.sm64_rt import RtFleet
-        env = RtFleet(n, sims, a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=BUTTONS)
+        env = RtFleet(n, sims, a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=buttons, prefix=prefix)
     else:
         from couch.adapter.fleet import make
-        env = make(n, sims, a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")), restart_every=round(a.restart_every * 600))
+        env = make(n, sims, a.seed, shards=min(8, n), buttons=buttons, prefix=prefix, gpus=tuple(int(g) for g in a.gpus.split(",")), restart_every=round(a.restart_every * 600))
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
@@ -327,7 +325,7 @@ def play(a):
         start[i], paid[i], coins[i] = t, 0.0, 0
         reach.reset(i)
 
-    frames = env.step(pads(prev_pad, n))
+    frames = env.step(prev_pad[:, :1 + len(buttons)]) if a.legacy_boot else env.initial_frames()
     try:
         while not stop(t, time.time() - t_wall):
             first = env.dones()
@@ -335,13 +333,14 @@ def play(a):
             lit = ~np.asarray(dark, bool)
             for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
+            counters.reset(first)
             sensed = health.read(tok).cpu().numpy()
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, start).astype(np.float16)
             if tape is not None:
                 tape.open(t)
             hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + NB] > 0).astype(np.float32)], 1)
             blind = np.where(np.asarray(lives_seen) < 0, blind + 1, 0)
-            stuck = (blind >= a.stuck) & ~np.asarray(first, bool)
+            stuck = (a.stuck > 0) & (blind >= a.stuck) & ~np.asarray(first, bool)
             blind[stuck] = 0
             for e in events:
                 if e.get("gameover") or e.get("a", t) < start[e["body"]]:
@@ -585,7 +584,7 @@ def play(a):
                                 res[i, STICK:NA] += a.goal_donor * (2.0 * (did[1:] > 0).float() - 1.0)
                                 g_did[i] = did.cpu().numpy().astype(np.uint8)
                 lg = net.act(h, ef, rs, res).float()
-            pa, sw = sample(lg, gen)
+            pa, sw = sample(lg, gen, buttons=drawn_buttons)
             fresh = sw.cpu().numpy()
             clock = np.flatnonzero(g_on) if a.goal_hold and a.goal_p > 0 else on[:0]
             if len(clock):
@@ -597,14 +596,17 @@ def play(a):
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
-            env.send(pads(hp, n))
+            env.send(hp[:, :1 + len(buttons)])
             if keep is not None:
                 keep.add(t, tok.cpu().numpy(), prev_pad, sc, first, lit, lid)
             gain = reach.step(net, h, lit)
             for i in np.flatnonzero(gain > 0):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
             frames = env.recv()
-            applied = env.executed_actions()[:, :1 + NB].astype(np.uint8) if a.rt else hp
+            applied = hp
+            if a.rt:
+                applied = np.zeros_like(hp)
+                applied[:, :1 + len(buttons)] = env.executed_actions()
             received = ~env.dones() & ~stuck
             if a.rt:
                 received &= env.live() & ~env.late_actions()
@@ -634,13 +636,19 @@ def play(a):
                 f = pool / "policy.pt"
                 if f.exists() and f.stat().st_mtime_ns != pol_mt:
                     try:
-                        pol_mt = f.stat().st_mtime_ns
+                        modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
-                        if got["trunk"] != trunk_hash(net):
+                        if got["trunk"] != signature:
                             raise ValueError("published heads belong to another trunk")
-                        net.load_state_dict(got["heads"], strict=False)
-                        reach.refit(net)
-                        pol_up = got["updates"]
+                        own = net.state_dict()
+                        heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS)}
+                        if any(v.shape != own[k].shape for k, v in heads.items()):
+                            raise ValueError("published head shapes differ from the actor")
+                        refit = any(k.startswith("reach.") and not torch.equal(own[k], v) for k, v in heads.items())
+                        net.load_state_dict(heads, strict=False)
+                        if refit:
+                            reach.refit(net)
+                        pol_mt, pol_up = modified, got["updates"]
                     except Exception as e_:
                         print(json.dumps({"policy_load_failed": repr(e_)}), flush=True)
             if a.lineage and now - t_save >= a.save_every * 60:
@@ -671,7 +679,7 @@ def play(a):
                 print(json.dumps({"lineage_stars": merge_saves([a.lineage] + sorted(sims.glob(f"sim*/{SAVE}")), a.lineage)}), flush=True)
             except Exception as e_:
                 print(json.dumps({"save_failed": repr(e_)}), flush=True)
-        out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "pay": dict(total_pay)}
+        out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "pay": dict(total_pay)}
         if a.rt:
             out["latency_samples"] = sum(delays.values())
             out["rt"] = env.deadline_stats()
@@ -688,7 +696,9 @@ def play(a):
 def learn(a):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
-    torch.cuda.set_device(dev)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+    torch.manual_seed(a.seed)
     run, pool = Path(a.run), Path(a.pool)
     run.mkdir(parents=True, exist_ok=True)
     pool.mkdir(parents=True, exist_ok=True)
@@ -706,7 +716,7 @@ def learn(a):
     if s0.get("recipe") == recipe(a) and "policy_prior" in s0:
         if anchor.keys() != s0["policy_prior"].keys():
             raise ValueError("incomplete saved policy prior")
-        prior.load_state_dict(s0["policy_prior"], strict=False)
+        prior.load_state_dict({k: expand_buttons(k, v, anchor[k].shape, weight=True) for k, v in s0["policy_prior"].items()}, strict=False)
     for name, p in net.named_parameters():
         p.requires_grad_(name.startswith(HEADS))
     groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v."), ("reach.",))]
@@ -714,10 +724,12 @@ def learn(a):
     resumed = "learn_opt" in s0 and s0.get("recipe") == recipe(a)
     if resumed:
         try:
-            opt.load_state_dict(s0["learn_opt"])
+            load_adam(opt, s0["learn_opt"], net)
         except ValueError as e_:
             resumed = False
             jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
+        for group, lr in zip(opt.param_groups, (a.lr, a.vlr, a.reach_lr), strict=True):
+            group["lr"] = lr
     if a.fresh_v and s0.get("recipe") != recipe(a):
         with torch.no_grad():
             for p in net.v[-1].parameters():
@@ -727,22 +739,45 @@ def learn(a):
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = EFF, a.T, a.bs
     vault = Vault(a.vault)
-    if resumed and s0.get("vault") and Path(s0["vault"]).exists():
-        vault.lives = [(sc_, l | {k: np.zeros((len(l["h"]),) + TAPE[k][0], TAPE[k][1]) for k in TAPE if k not in l}
-                        | ({"mu": np.concatenate([l["mu"], np.full((len(l["mu"]), 1), 0.25, np.float16)], 1)} if l["mu"].shape[1] == NA else {}))
-                       for sc_, l in torch.load(s0["vault"], weights_only=False)]
-    tapes, cursor, seen, credit = {}, {}, {}, 0.0
+    if s0.get("vault") and Path(s0["vault"]).exists():
+        for score, life in torch.load(s0["vault"], weights_only=False):
+            if not resumed:
+                if "event" not in life or not life["won"][-1]:
+                    continue
+                life["rew"] = life["won"].astype(np.float32) * a.star_pay
+                life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"])
+                score = float(life["ret"].max()) + 100.0
+            if "won" not in life:
+                life["won"] = (a.star_pay > 0) & (life["rew"] >= 0.5 * a.star_pay)
+            for k in TAPE.keys() - life.keys():
+                shape, dtype = TAPE[k]
+                life[k] = np.full((len(life["h"]),) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dtype)
+            if "event" not in life and life["won"].any():
+                for at in np.flatnonzero(life["won"]):
+                    clip = {k: v[:at + 1] for k, v in life.items()}
+                    clip["ok"] = clip["ok"].copy()
+                    clip["ok"][:EFF] = False
+                    clip["ret"] = returns(clip["rew"], clip["cut"], clip["lid"], a.gamma, clip["ok"])
+                    vault.offer(float(clip["ret"].max()) + 100.0, clip | {"event": None}, at)
+            else:
+                vault.offer(score, life, int(np.argmax(life["ret"])))
+    tapes = {}
+    progress = s0.get("tape_progress", {}) if resumed else {}
+    credit = float(s0.get("replay_credit", 0.0)) if resumed else 0.0
+    settled_rows = int(s0.get("settled_rows", 0))
     updates, base = 0, int(s0.get("rl_updates", 0))
     theta = a.goal_theta or float(s0.get("theta", 0.85))
     if a.flow_init:
-        net.flow.load_state_dict(torch.load(a.flow_init, map_location=dev, weights_only=False)["net"])
+        flow = torch.load(a.flow_init, map_location=dev, weights_only=False)["net"]
+        net.flow.load_state_dict({k: expand_buttons("flow." + k, v, net.flow.state_dict()[k].shape) for k, v in flow.items()})
     gparams = [p for name, p in net.named_parameters() if name.startswith(("goal.", "flow."))]
     gopt = torch.optim.Adam(gparams, lr=a.goal_lr, eps=1e-6)
     if "goal_opt" in s0:
         try:
-            gopt.load_state_dict(s0["goal_opt"])
+            load_adam(gopt, s0["goal_opt"], net)
         except ValueError as e_:
             jsonl(run / "learn.jsonl", {"fresh_goal_optimizer": repr(e_)})
+        gopt.param_groups[0]["lr"] = a.goal_lr
     gacc, gcnt, gupdates, gsd = collections.Counter(), 0, int(s0.get("goal_updates", 0)), 0.0
     if a.goal_fresh_v:
         with torch.no_grad():
@@ -794,12 +829,15 @@ def learn(a):
         vf = run / f"vault_u{k}.pt"
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
-                 "recipe": recipe(a), "policy_prior": anchor, "vault": str(vf), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
+                 "recipe": recipe(a), "policy_prior": anchor, "vault": str(vf), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
-    t0 = t_scan = t_pub = t_log = t_keep = time.time()
+    t0 = t_pub = t_log = t_keep = time.time()
+    t_scan = t0 - 20
     acc, cnt = collections.Counter(), 0
     while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60):
+        recent = []
         if time.time() - t_scan >= 20:
             t_scan = time.time()
             for m in sorted(pool.glob("*/meta.json")):
@@ -807,55 +845,66 @@ def learn(a):
                 if name in tapes:
                     continue
                 tp = Tape(str(m.parent))
-                if tp.meta.get("trunk") != trunk or tp.meta.get("reward") != recipe(a):
+                if tp.meta.get("trunk") != trunk or tp.meta.get("reward") != recipe(a) or (not a.legacy_boot and not tp.meta.get("session_counters")):
                     jsonl(run / "learn.jsonl", {"skipped_tape": name, "meta": tp.meta})
                     tapes[name] = None
                     continue
-                tapes[name], cursor[name] = tp, [np.full(tp.n, max(0, tp.t - tp.c + 1), np.int64), np.full(tp.n, -1, np.int64), np.full(tp.n, -1, np.int64)]
-                seen[name] = np.maximum(0, tp.ready(a.lag) - 4 * a.T)
+                tapes[name] = tp
+                if tp.key not in progress:
+                    oldest = np.full(tp.n, max(0, tp.t - tp.c + 1), np.int64)
+                    progress[tp.key] = [oldest.copy(), np.full(tp.n, -1, np.int64), np.full(tp.n, -1, np.int64), oldest]
             for name, tp in tapes.items():
                 if tp is None:
                     continue
-                s_, st_, lid0 = cursor[name]
-                hi = tp.ready(a.lag)
+                s_, st_, lid0, seen = progress[tp.key]
+                hi = tp.ready(0 if len(tp.head) > 1 else a.lag)
                 oldest = max(0, tp.t - tp.c + 1)
                 stale = s_ < oldest
                 s_[stale], st_[stale], lid0[stale] = oldest, -1, -1
                 for b in np.flatnonzero(hi > s_):
                     rows = np.arange(s_[b], hi[b])
                     L = tp.lid[rows % tp.c, b]
+                    for at in rows[tp.awards(rows, b, a.star_pay)]:
+                        event = vault.record(tp, b, oldest, at, a.gamma, a.star_pay, award=True)
+                        if event:
+                            recent.append(event)
+                            jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "objective": int(at)})
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            k = np.arange(lo, end_row + 1) % tp.c
-                            life = {key: np.asarray(getattr(tp, key)[k, b]).copy() for key in TAPE}
-                            life["ret"] = returns(life["rew"], life["cut"], life["lid"], a.gamma, life["ok"])
-                            peak = int(np.argmax(life["ret"]))
-                            score = float(life["ret"][peak]) + (100.0 if (life["rew"] >= 0.5 * a.star_pay).any() else 0.0)
-                            if vault.offer(score, life, peak):
-                                jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row), "score": round(score, 3)})
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay):
+                                jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
-                credit += np.maximum(0, hi - np.maximum(oldest, seen[name])).sum() * a.ratio
-                seen[name] = np.maximum(hi, seen[name])
+                hi = tp.ready(a.lag)
+                added = int(np.maximum(0, hi - np.maximum(oldest, seen)).sum())
+                settled_rows += added
+                credit += added * a.ratio
+                np.maximum(hi, seen, out=seen)
         live = [tp for tp in tapes.values() if tp is not None]
         gdid = goal_step(live) if a.goal_bs and live else False
         bt = tape_windows(live, rng, B, T, P, a.lag) if live and credit >= B * T and (a.lr > 0 or a.vlr > 0) else None
-        if bt is not None:
-            bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-            loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit)
-            b_sd = st["adv_sd_batch"]
-            if b_sd > 0:
-                adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
-            r_loss, viol, st_r = reach_loss(net, bt, lam)
-            vb = vault.windows(rng, max(1, B // 4), T, P) if a.sil > 0 else None
+        rehearse = bt is not None or recent and (a.lr > 0 or a.vlr > 0)
+        vb = vault.windows(rng, max(1, B // 4, min(len(recent), vault.k)), T, P, recent) if a.sil > 0 and rehearse else None
+        if bt is not None or vb is not None:
+            total, st = 0.0, {}
+            if bt is not None:
+                bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit)
+                b_sd = st["adv_sd_batch"]
+                if b_sd > 0:
+                    adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
+                total = loss
+                if a.reach_lr:
+                    r_loss, viol, st_r = reach_loss(net, bt, lam)
+                    total, st = total + r_loss, st | st_r
             if vb is not None:
                 vb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()}
-                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit)
-                loss = loss + a.sil * l_sil
-                r_loss = r_loss + 0.25 * reach_loss(net, vb, lam)[0]
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=a.shuffle_credit)
+                total = total + a.sil * l_sil
+                if a.reach_lr and bt is not None and vb["lit"].any():
+                    total = total + 0.25 * reach_loss(net, vb, lam)[0]
                 st |= s_sil
-            total = loss + r_loss
             opt.zero_grad(set_to_none=True)
             if not torch.isfinite(total):
                 acc["skipped"] += 1
@@ -863,14 +912,16 @@ def learn(a):
                 total.backward()
                 g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0))]
                 opt.step()
-                lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
+                if bt is not None:
+                    if a.reach_lr:
+                        lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
+                    credit -= B * T
                 updates += 1
-                credit -= B * T
                 cnt += 1
-                if valid.any():
+                if bt is not None and valid.any():
                     q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
                     scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0]))
-                for k, v in (st | st_r | {"g_pi": g[0], "g_v": g[1], "g_reach": g[2]}).items():
+                for k, v in (st | {"g_pi": g[0], "g_v": g[1], "g_reach": g[2]}).items():
                     acc[k] += v
         elif not gdid:
             time.sleep(0.2)
@@ -883,7 +934,7 @@ def learn(a):
             t_keep = now
         if now - t_log >= a.log_every:
             row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "goal_updates": gupdates, "goal_per_s": round(gcnt / (now - t_log), 2),
-                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "vault": len(vault.lives),
+                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "vault": len(vault.lives),
                    "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} | {k: round(v / max(gcnt, 1), 5) for k, v in gacc.items()}
             if a.goal_bs and live:
                 gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
@@ -928,7 +979,8 @@ def args(argv=None):
     g.add_argument("--hours", type=float, default=0.0, help="body-hours")
     g.add_argument("--frozen", type=int, default=0, help="1: fixed weights, no tape (an exam)")
     g.add_argument("--rt", type=int, default=0, help="1: real-time fleet at 10 Hz")
-    g.add_argument("--stuck", type=int, default=250, help="restart a game whose lives count is unreadable this many ticks")
+    g.add_argument("--legacy-boot", action="store_true", help="reproduce the historical scripted start and random prefix")
+    g.add_argument("--stuck", type=int, help="restart after this many unreadable lives counts (default: 0 from power-on, 250 with legacy boot)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file whose stars every game starts with; new stars are merged back")
     g.add_argument("--save-every", type=float, default=15.0)
@@ -981,9 +1033,10 @@ def args(argv=None):
     g.add_argument("--kl", type=float, default=0.02)
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
+    g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
     g.add_argument("--vault", type=int, default=32)
     g.add_argument("--clip", type=float, default=1.0)
-    g.add_argument("--fresh-v", type=int, default=1)
+    g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)
     g.add_argument("--goal-lr", type=float, default=3e-4)
     g.add_argument("--goal-bs", type=int, default=0, help="hindsight pairs per goal update (0: the goal module does not learn)")
@@ -997,7 +1050,10 @@ def args(argv=None):
     g.add_argument("--goal-fresh-v", type=int, default=0, help="1: the goal value head starts from zero (after a change of its readout or of the shaping)")
     g.add_argument("--flow-init", default="", help="weights of the view-shift model fitted offline")
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.stuck is None:
+        a.stuck = 250 if a.legacy_boot else 0
+    return a
 
 
 if __name__ == "__main__":

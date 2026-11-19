@@ -1,5 +1,13 @@
 # One on SM64
 
+**1/120 saved, two distinct historical pickups.** The second pickup was on Princess’s Secret Slide under an earlier steering aid. The player selected “Continue, Don’t Save.” Both screen-confirmed acquisitions now train the current shared policy from its own replay. The resumed checkpoint at update 35,115 preserves both episodes, the original ordinary replay and both optimizers. [Checkpoint and recovery verification](../runs/lab/One-power/20261118/recovered/)
+
+One now begins at the actual title in both fleets and controls START and R. Use `--legacy-boot` to reproduce the earlier scripted opening. A new real-time exam used the earned one-star file, 32 bodies and a 180-second cap per start. Mean time to the grounds was 138.22 seconds for the parent, 104.66 after 44 online updates, 104.62 after 234, and 130.12 for shuffled credit. The final paired difference from shuffle spans zero. Castle entries were 2, 4, 4 and 3. No new stars were saved. [Frozen gameplay and denominators](../runs/lab/One-power/20261118/online_exam/results.json)
+
+The default raw learner accepts tapes from the corrected session-aware HUD reader. Screen-confirmed awards can enter rehearsal before the life ends. Checkpoints now record each tape’s settled position and unused update budget so reopening a recording cannot count it as new play. The first run from an older checkpoint starts this accounting. [Replay checks](../runs/lab/One-power/20261118/replay_meter/result.json)
+
+## Earlier scripted-start measurements
+
 **1/120 saved.** The evening's 120 frozen six-minute power-ons earned zero new stars. After 49.42 body-hours of replay, the final policy reached the course on 10/24 starts, its frozen parent on 12/24, and the reward-shuffled control on 12/24. None passed the wall in six eligible visits across all five arms. The two seeds and few encounters leave the change in crossing skill unresolved. The parent remains the baseline. [Exam and films](../runs/lab/One-executed-credit/20261118/curve/exam/RESULT.md)
 
 The ordinary player met every 10 Hz deadline in a separate 12-body, one-minute cold-start check. It submits the pad before replay bookkeeping and warms inference before the game starts. The p95 from frame capture to pad was 15.7 ms. All 7,200 learned decisions were measured. [Native receipts and matched comparison](../runs/lab/One-executed-credit/20261118/dispatch/first_tick.json)

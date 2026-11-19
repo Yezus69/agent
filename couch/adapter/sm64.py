@@ -8,10 +8,19 @@ from couch.adapter.sm64_process import STRICT_EXE, Sm64Process
 from couch.configs import load
 
 BUTTONS = "A B Z START C_UP C_DOWN C_LEFT C_RIGHT D_UP D_DOWN D_LEFT D_RIGHT L R".split()
+PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 MASKS = np.array([0x8000, 0x4000, 0x2000, 0x1000, 8, 4, 2, 1, 0x0800, 0x0400, 0x0200, 0x0100, 0x0020, 0x0010])
 SPEC = ActionSpec(factors=[("stick_l", "grid", 25), ("btn", "tap_hold", 14)], names={"btn": BUTTONS})
 BOOT = yaml.safe_load((Path(__file__).resolve().parent / "sm64_boot.yaml").read_text())["steps"]
 MAG = (0, 40, 127)
+
+
+def boot_buttons(buttons):
+    return PAD_BUTTONS if tuple(buttons) == PAD_BUTTONS + ("R",) else buttons
+
+
+def body_seed(seed, body, legacy_boot):
+    return (int(seed) + int(body) * (0x10000 if legacy_boot else 0x9E3779B1)) & 0xFFFFFFFF
 
 
 def stick_xy(cell: int) -> tuple[int, int]:
@@ -39,6 +48,7 @@ class Sm64:
         visible=False,
         exclusive=True,
         gpu=None,
+        legacy_boot=True,
     ):
         if 30 % tick_hz:
             raise ValueError("tick_hz must divide 30")
@@ -51,10 +61,14 @@ class Sm64:
         self.cmd = 0
         self._acks = []
         self.native = None
-        self._boot()
+        self.proc.start()
+        if legacy_boot:
+            self._boot()
+        else:
+            self._send(0, 0, 0, 1)
+        self.get_frame()
 
     def _boot(self):
-        self.proc.start()
         for step in BOOT:
             for _ in range(step["repeat"]):
                 self._send(0, 0, step["action"]["buttons"], step["action"]["chunk_len"])
@@ -62,7 +76,6 @@ class Sm64:
             self._send(0, 0, 0x8000, 3)
             self._send(0, 0, 0, 30)
         self._send(0, 0, 0, 30)
-        self.get_frame()
 
     def _send(self, sx, sy, buttons, repeat):
         bursts = [1] * repeat if self.native is not None else [repeat]

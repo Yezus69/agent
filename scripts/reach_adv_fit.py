@@ -28,7 +28,7 @@ def body_pools(tapes):
     for a, tp in enumerate(tapes):
         for b in range(tp.n):
             u = a * 32 + b
-            fields = {k: getattr(tp, k)[:, b:b + 1] for k in ("pad", "fresh", "rs", "lid", "lit", "ok", "cut", "tok", "vw")}
+            fields = {k: getattr(tp, k)[:, b:b + 1] for k in ("pad", "fresh", "mu", "rs", "lid", "lit", "ok", "cut", "tok", "vw")}
             index = np.column_stack([np.full(tp.c, u, np.int32), np.arange(tp.c, dtype=np.int32)])
             pools[int(u % 3 == 2)].append(SimpleNamespace(**fields, h=index[:, None], n=1, c=tp.c, ct=tp.ct, t=tp.t))
     return pools

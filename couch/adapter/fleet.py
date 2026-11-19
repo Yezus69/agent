@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from couch.adapter import sm64_process
-from couch.adapter.sm64 import BUTTONS, Sm64
+from couch.adapter.sm64 import BUTTONS, PAD_BUTTONS, Sm64, body_seed, boot_buttons
 
 TELEM = np.dtype(
     [
@@ -52,39 +52,44 @@ def merge_saves(paths, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out.parent / ".merge.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        base, blocks = None, []
+        saves = []
         for p in map(Path, paths):
             b = p.read_bytes() if p.is_file() else b""
-            if len(b) != 512:
+            if len(b) == 512:
+                saves.append(b)
+        buf = bytearray(saves[0]) if saves else bytearray()
+        best = -1
+        for slot in range(0, 448, 112):
+            copies = (b[offset:offset + 56] for b in saves for offset in (slot, slot + 56))
+            blocks = [s for s in copies if s[52:54] == b"AD" and int.from_bytes(s[54:56], "little") == sum(s[:54]) & 0xFFFF and s[8] & 1]
+            if not blocks:
                 continue
-            base = base or b
-            blocks += [s for s in (b[:56], b[56:112]) if s[52:54] == b"AD" and int.from_bytes(s[54:56], "little") == sum(s[:54]) & 0xFFFF and s[8] & 1]
-        if not blocks:
+            f, flags = bytearray(56), 0
+            for s in blocks:
+                flags |= int.from_bytes(s[8:12], "little")
+                f[12:37] = bytes(x | y for x, y in zip(f[12:37], s[12:37]))
+                f[37:52] = bytes(max(x, y) for x, y in zip(f[37:52], s[37:52]))
+            f[8:12] = (flags & ~0xF0000).to_bytes(4, "little")
+            f[52:54] = b"AD"
+            f[54:56] = (sum(f[:54]) & 0xFFFF).to_bytes(2, "little")
+            buf[slot:slot + 112] = f * 2
+            best = max(best, save_stars(f))
+        if best < 0:
             return -1
-        f, flags = bytearray(56), 0
-        for s in blocks:
-            flags |= int.from_bytes(s[8:12], "little")
-            f[12:37] = bytes(x | y for x, y in zip(f[12:37], s[12:37]))
-            f[37:52] = bytes(max(x, y) for x, y in zip(f[37:52], s[37:52]))
-        f[8:12] = (flags & ~0xF0000).to_bytes(4, "little")
-        f[52:54] = b"AD"
-        f[54:56] = (sum(f[:54]) & 0xFFFF).to_bytes(2, "little")
-        buf = bytearray(base)
-        buf[:56] = buf[56:112] = f
         if not out.is_file() or out.read_bytes() != bytes(buf):
             tmp = out.with_name(out.name + ".tmp")
             tmp.write_bytes(bytes(buf))
             os.replace(tmp, out)
-        return save_stars(f)
+        return best
 
 
 class Fleet:
-    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0):
+    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0, legacy_boot=True):
         self.n = n
         self.factors = [25] + [3] * 14
         self.pool = ThreadPoolExecutor(n)
-        futs = [self.pool.submit(lambda i=i: Sm64(Path(run_dir) / f"sim{first + i}", seed + (i << 16), exe, framebuffer=framebuffer, exclusive=False,
-                                                  gpu=gpus[i % len(gpus)])) for i in range(n)]
+        futs = [self.pool.submit(lambda i=i: Sm64(Path(run_dir) / f"sim{first + i}", body_seed(seed, i, legacy_boot), exe, framebuffer=framebuffer, exclusive=False,
+                                                  gpu=gpus[i % len(gpus)], legacy_boot=legacy_boot)) for i in range(n)]
         sims, err = [], None
         for f in futs:
             try:
@@ -137,6 +142,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 12) + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones, want, hold = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
+    prefix_cols = cols[:len(factors)]
     gpus = tuple(gpus[(lo + j) % len(gpus)] for j in range(len(gpus)))
     full = np.zeros((m, 15), np.int64)
 
@@ -144,17 +150,19 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
         t0 = time.perf_counter()
         for attempt in range(6):
             try:
-                fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, gpus, exe, first=lo)
+                fleet = Fleet(m, run_dir, body_seed(seed + restarts, lo, prefix is not None), framebuffer, gpus, exe, first=lo, legacy_boot=prefix is not None)
                 break
             except (sm64_process.Sm64BridgeError, OSError, EOFError) as error:
                 if attempt == 5:
                     raise
                 print(f"shard {k}: boot failed ({error!r}); retrying", flush=True)
                 time.sleep(1 + attempt)
+        if prefix is None:
+            return fleet, time.perf_counter() - t0
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)
-        a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
-        a[:, :, cols[1:]] *= 2
+        a[:, :, prefix_cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
+        a[:, :, prefix_cols[1:]] *= 2
         a[:, :, 1 + BUTTONS.index("START")] = 0
 
         def play(j):
@@ -180,30 +188,33 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
         fleet.sims[j].close()
         for attempt in range(6):
             try:
-                sim = Sm64(Path(run_dir) / f"sim{lo + j}", seed + ((lo + j) << 16) + restarts + 7919 * int(alone[j]) + 104729 * attempt, exe, framebuffer=framebuffer, exclusive=False,
-                           gpu=gpus[j % len(gpus)])
+                restart_seed = seed + restarts + 7919 * int(alone[j]) + 104729 * attempt
+                sim = Sm64(Path(run_dir) / f"sim{lo + j}", body_seed(restart_seed, lo + j, prefix is not None), exe, framebuffer=framebuffer, exclusive=False,
+                           gpu=gpus[j % len(gpus)], legacy_boot=prefix is not None)
                 break
             except sm64_process.Sm64BridgeError as error:
                 if attempt == 5:
                     raise
                 print(f"shard {k}: game {lo + j} failed to start ({error!r}); retrying", flush=True)
                 time.sleep(1 + attempt)
-        a = np.zeros((int(rng.integers(prefix[0], prefix[1] + 1)), 15), np.int64)
-        a[:, cols] = rng.integers(0, factors, (len(a), len(factors)))
-        a[:, cols[1:]] *= 2
-        a[:, 1 + BUTTONS.index("START")] = 0
-        for x in a:
-            sim.set_pad(x)
-        sim.acks()
-        sim.get_frame()
         fleet.sims[j] = sim
+        if prefix is not None:
+            a = np.zeros((int(rng.integers(prefix[0], prefix[1] + 1)), 15), np.int64)
+            a[:, prefix_cols] = rng.integers(0, factors, (len(a), len(factors)))
+            a[:, prefix_cols[1:]] *= 2
+            a[:, 1 + BUTTONS.index("START")] = 0
+            for x in a:
+                sim.set_pad(x)
+            sim.acks()
+            sim.get_frame()
 
     restarts = since = 0
     alone = np.zeros(m, np.int64)
     fleet, boot_s = boot(restarts)
     try:
         emit()
-        first = True
+        dones[lo:hi] = True
+        first = prefix is not None
         conn.send(boot_s)
         while conn.recv() is not None:
             now = time.perf_counter()
@@ -258,7 +269,7 @@ class ShardedFleet:
         framebuffer=(320, 240),
         gpus=(0,),
         prefix=(30, 100),
-        buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"),
+        buttons=PAD_BUTTONS,
         exe=sm64_process.STRICT_EXE,
         restart_every=0,
     ):
@@ -278,7 +289,7 @@ class ShardedFleet:
         self.conns, self.procs = [], []
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
-            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors, bufs, b)
+            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors[:1 + len(boot_buttons(buttons))], bufs, b)
             p = CTX.Process(target=_work, args=args, kwargs={"every": int(restart_every) + int(restart_every) // 360 * k}, daemon=True)
             p.start()
             self.conns.append(a)
@@ -300,6 +311,9 @@ class ShardedFleet:
 
     def recv(self):
         self.work_s = self._recv(self.conns)
+        return self.frames
+
+    def initial_frames(self):
         return self.frames
 
     def step(self, actions):

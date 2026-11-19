@@ -127,6 +127,9 @@ class Reader:
         out["health"] = np.where(a["health"] == 9, -1, a["health"])
         out["black"], out["text"], out["scene"] = a["black"].astype(bool), a["text"].astype(bool), a["scene"]
         out["shown"] = a["shown"].astype(bool)
+        for field in ("coins", "stars"):
+            visible = out["shown"][:, SHOWN.index(field)] & (out["scene"] != SCENES.index("menu"))
+            out[field] = np.where(visible, out[field], -1)
         out["course"] = out["shown"][:, 1]
         return out
 
@@ -150,17 +153,27 @@ class Ledger:
         self.coin_ref = np.full(n, -1, np.int64)
         self.star_ref = np.full(n, -1, np.int64)
         self.star_for = np.zeros(n, np.int64)
+        self.last_read = np.full(n, -1, np.int64)
+        self.calibrating = np.zeros(n, bool)
         self.alt, self.alt_for = np.full(n, -1, np.int64), np.zeros(n, np.int64)
         self.pending = [[] for _ in range(n)]
         self.off = np.zeros(n, np.int64)
         self.hist = [deque(maxlen=max(hold, star_hold)) for _ in range(n)]
+
+    def reset(self, first):
+        for i in np.flatnonzero(first):
+            self.coin_ref[i] = self.star_ref[i] = self.alt[i] = self.last_read[i] = -1
+            self.off[i] = self.star_for[i] = self.alt_for[i] = 0
+            self.calibrating[i] = True
+            self.hist[i].clear()
+            self.pending[i].clear()
 
     def step(self, t, coins, stars, shown, dark):
         out = []
         for i in range(self.n):
             h = self.hist[i]
             h.append((t, int(coins[i]) if shown[i] and not dark[i] else -1, int(stars[i]) if not dark[i] else -1))
-            self.off[i] = 0 if (shown[i] and not dark[i]) else self.off[i] + 1
+            self.off[i] = 0 if h[-1][1] >= 0 else self.off[i] + 1
             if self.off[i] >= self.gap:
                 self.coin_ref[i] = -1
             c = [x[1] for x in list(h)[-self.hold:]]
@@ -174,18 +187,25 @@ class Ledger:
             s = [x[2] for x in list(h)[-self.star_hold:]]
             if len(s) == self.star_hold and s[0] >= 0 and all(v == s[0] for v in s):
                 v = s[0]
-                if self.star_ref[i] < 0:
+                source = list(h)[-self.star_hold][0]
+                if self.calibrating[i] and (v != self.star_ref[i] or source - self.last_read[i] > self.gap):
+                    self.star_for[i] = 0
+                    self.star_ref[i] = v
+                elif self.star_ref[i] < 0:
                     self.star_ref[i] = v
                 elif v == self.star_ref[i] + 1:
-                    self.pending[i].append((v, list(h)[-self.star_hold][0]))
+                    if source - self.last_read[i] <= self.gap:
+                        self.pending[i].append((v, source))
                     self.star_ref[i], self.star_for[i] = v, 0
                 if v == self.star_ref[i]:
+                    self.last_read[i] = t
                     self.star_for[i], self.alt_for[i] = self.star_for[i] + 1, 0
                 else:
                     self.star_for[i], self.alt_for[i], self.alt[i] = 0, self.alt_for[i] + 1 if v == self.alt[i] else 1, v
                     if v < self.star_ref[i] and self.alt_for[i] >= self.star_sure:
                         self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
-                if self.pending[i] and self.star_for[i] >= self.star_sure:
+                if self.star_for[i] >= self.star_sure:
+                    self.calibrating[i] = False
                     out.extend((i, tick, "star", 1) for value, tick in self.pending[i] if value <= self.star_ref[i])
                     self.pending[i].clear()
         return out

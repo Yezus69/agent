@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, NA, NB, NMEM, TB, first_hit, load_net, logp, policy, publish, time_quantile, trunk_hash, view
+from couch.agent.one import EFF, NA, NMEM, TB, first_hit, load_net, logp, policy, publish, replay_row, time_quantile, trunk_hash, view
 
 
 BANDS = ((1, 10), (11, 30), (31, 100), (101, 300))
@@ -82,7 +82,7 @@ def prepare(net, dev, root=Path("runs/lab/One-explore/20261118"), tape_root=Path
         actor = cfgfile.parent
         cfg = json.loads(cfgfile.read_text())
         for path in sorted(actor.glob("kept/*.npz")):
-            body, lid, end = map(int, re.fullmatch(r"b(\d+)_l(\d+)_t(\d+)", path.stem).groups())
+            body, lid, end = map(int, re.fullmatch(r"b(\d+)_l(\d+)_t(\d+)(?:_award\d+)?", path.stem).groups())
             x = npz_memmap(path, "tok")
             with np.load(path) as f:
                 incoming, sc, first, lit = [f[k] for k in ("pad", "sc", "first", "lit")]
@@ -93,7 +93,8 @@ def prepare(net, dev, root=Path("runs/lab/One-explore/20261118"), tape_root=Path
             h, vw = reconstruct(net, dev, x, incoming, sc, first, probe)
             pad = np.concatenate((incoming[1:], incoming[-1:]))
             ef = np.lib.stride_tricks.sliding_window_view(np.pad(incoming[:, 1:], ((EFF - 1, 0), (0, 0))), EFF, axis=0)
-            ef = np.ascontiguousarray(ef.transpose(0, 2, 1).reshape(n, EFF * NB))
+            ef = replay_row("ef", np.ascontiguousarray(ef.transpose(0, 2, 1).reshape(n, -1)))
+            incoming, pad = replay_row("pad", incoming), replay_row("pad", pad)
             ok = lit & np.r_[lit[1:] & ~first[1:], False]
             if zero:
                 ok[:EFF - 1] = False
@@ -111,7 +112,7 @@ def prepare(net, dev, root=Path("runs/lab/One-explore/20261118"), tape_root=Path
                     if not np.array_equal(tp["lit"][ii, body], lit[i]) or not np.all(tp["lid"][ii, body] == lid):
                         raise ValueError(f"tape observation misalignment {path}")
                     a = i < n - 1
-                    if not np.array_equal(tp["pad"][ii[a], body], pad[i[a]]):
+                    if not np.array_equal(replay_row("pad", tp["pad"][ii[a], body]), pad[i[a]]):
                         raise ValueError(f"tape action misalignment {path}")
                     diff = (h[i].astype(np.float32) - tp["h"][ii, body].astype(np.float32)) ** 2
                     for lo, hi in ((0, 8), (8, 32), (32, 128), (128, 512), (512, n)):
@@ -119,7 +120,7 @@ def prepare(net, dev, root=Path("runs/lab/One-explore/20261118"), tape_root=Path
                         key = ("crop" if zero else "boot") + f"_{lo}"
                         count, sq = costs.get(key, (0, 0.0))
                         costs[key] = (count + int(m.sum()), sq + float(diff[m].sum(dtype=np.float64)))
-                    h[i], pad[i], mu[i], rs[i] = [tp[k][ii, body] for k in ("h", "pad", "mu", "rs")]
+                    h[i], pad[i], mu[i], rs[i] = [replay_row(k, tp[k][ii, body]) for k in ("h", "pad", "mu", "rs")]
                     fresh[i], known[i], joined[i] = tp["fresh"][ii, body], True, True
                     ok[i] &= tp["ok"][ii, body] & ~tp["cut"][ii, body]
             unit = f"{cfg['seed']}:{body}"

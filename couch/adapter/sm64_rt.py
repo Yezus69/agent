@@ -9,12 +9,11 @@ from pathlib import Path
 import numpy as np
 
 from couch.adapter.history import History
-from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
+from couch.adapter.sm64 import BUTTONS, MASKS, PAD_BUTTONS, Sm64, body_seed, boot_buttons, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
 
 EXE = STRICT_EXE
-PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 RECORD = struct.Struct("!4sHHIQbbHQ")
 VERSION = 6
 HEADER = struct.Struct("!4sHHIIHHHH7QIIQhhfffIhhhHf")
@@ -32,7 +31,7 @@ class RtGame:
         self, instance_dir, seed, framebuffer=(320, 240), prefix=(30, 100),
         buttons=PAD_BUTTONS, gpu=0, exe=EXE, start=True,
     ):
-        if len(prefix) != 2 or not 0 <= prefix[0] <= prefix[1]:
+        if prefix is not None and (len(prefix) != 2 or not 0 <= prefix[0] <= prefix[1]):
             raise ValueError("prefix must be a nonnegative inclusive range")
         masks = np.array([MASKS[BUTTONS.index(b)] for b in buttons], np.int64)
         if len(set(buttons)) != len(buttons):
@@ -50,14 +49,16 @@ class RtGame:
         try:
             Sm64.__init__(
                 self.sim, instance_dir, seed, executable=exe, framebuffer=framebuffer,
-                exclusive=False, gpu=gpu,
+                exclusive=False, gpu=gpu, legacy_boot=prefix is not None,
             )
-            rng = np.random.default_rng(seed)
-            for _ in range(int(rng.integers(prefix[0], prefix[1] + 1))):
-                sx, sy = stick_xy(int(rng.integers(25)))
-                pad = int(masks @ rng.integers(2, size=len(masks))) & ~int(MASKS[BUTTONS.index("START")])
-                self.sim._send(sx, sy, pad, self.sim.repeat)
-                self.sim.get_frame()
+            if prefix is not None:
+                rng = np.random.default_rng(seed)
+                prefix_masks = masks[:len(boot_buttons(buttons))]
+                for _ in range(int(rng.integers(prefix[0], prefix[1] + 1))):
+                    sx, sy = stick_xy(int(rng.integers(25)))
+                    pad = int(prefix_masks @ rng.integers(2, size=len(prefix_masks))) & ~int(MASKS[BUTTONS.index("START")])
+                    self.sim._send(sx, sy, pad, self.sim.repeat)
+                    self.sim.get_frame()
             self.sock = self.sim.proc.sock
             self.sock.settimeout(10)
             self.sock.sendall(b"RTSTART\n")
@@ -252,7 +253,7 @@ class RtFleet:
         if self._closed:
             return None
         return RtGame(
-            self._dir / f"sim{i}", (self._seed + (i << 16) + int(self._restarts[i])) & 0xFFFFFFFF,
+            self._dir / f"sim{i}", body_seed(self._seed + int(self._restarts[i]), i, self._prefix is not None),
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,
             gpu=self._gpus[i % len(self._gpus)], exe=self._exe, start=start,
         )
@@ -349,6 +350,11 @@ class RtFleet:
 
     def recv(self):
         return self.step(None)
+
+    def initial_frames(self):
+        if self._epoch is None:
+            self._start()
+        return self.frames
 
     def latency_ms(self):
         return self._latency.copy()

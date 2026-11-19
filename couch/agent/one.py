@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 GRID, K = (15, 20), 64
-STICK, NB = 25, 7
+STICK, NB = 25, 9
 NA = STICK + NB
 NSC = 8
 EFF = 8
@@ -42,11 +42,13 @@ def view(x):
 
 def pad32(p):
     p = torch.as_tensor(p)
-    return torch.cat([F.one_hot(p[..., 0].long(), STICK).float(), (p[..., 1:1 + NB] > 0).float()], -1)
+    bits = p[..., 1:1 + NB]
+    return torch.cat([F.one_hot(p[..., 0].long(), STICK).float(), F.pad(((bits > 0) & (bits != 255)).float(), (0, NB - bits.shape[-1]))], -1)
 
 
 def eff_of(a):
-    b = F.pad((a[..., 1:1 + NB] > 0).float(), (0, 0, EFF - 1, 0))
+    bits = a[..., 1:1 + NB]
+    b = F.pad(((bits > 0) & (bits != 255)).float(), (0, NB - bits.shape[-1], EFF - 1, 0))
     return b.unfold(-2, EFF, 1).transpose(-1, -2).flatten(-2)
 
 
@@ -62,8 +64,10 @@ def probs(logits):
 
 
 def pad_logp(p, b, a):
-    s, bits = a[..., 0].long(), (a[..., 1:1 + NB] > 0).float()
-    return p.clamp(min=1e-6).log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + (bits * b.clamp(min=1e-6).log() + (1 - bits) * (1 - b).clamp(min=1e-6).log()).sum(-1)
+    s, bits = a[..., 0].long(), a[..., 1:1 + NB]
+    b = b[..., :bits.shape[-1]]
+    bit_lp = torch.where(bits > 0, b.clamp(min=1e-6).log(), (1 - b).clamp(min=1e-6).log())
+    return p.clamp(min=1e-6).log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + bit_lp.masked_fill(bits == 255, 0).sum(-1)
 
 
 def choice_logp(p, b, s, a, sw, repeat):
@@ -77,29 +81,35 @@ def logp(logits, a, sw, repeat=None):
 
 
 def switch_of(pp):
-    return (pp[..., NA].float() if pp.shape[-1] > NA else torch.full(pp.shape[:-1], 0.25, device=pp.device)).clamp(1e-6, 1 - 1e-6)
+    return (pp[..., -1].float() if pp.shape[-1] in (STICK + 8, NA + 1) else torch.full(pp.shape[:-1], 0.25, device=pp.device)).clamp(1e-6, 1 - 1e-6)
 
 
 def logp_probs(pp, a, sw, repeat=None):
-    return choice_logp(pp[..., :STICK].float(), pp[..., STICK:NA].float(), switch_of(pp), a, sw, repeat)
+    buttons = 7 if pp.shape[-1] in (STICK + 7, STICK + 8) else NB
+    return choice_logp(pp[..., :STICK].float(), pp[..., STICK:STICK + buttons].float(), switch_of(pp), a[..., :1 + buttons], sw, repeat)
 
 
-def sample(logits, gen=None):
+def sample(logits, gen=None, buttons=NB):
     p, b, s = policy(logits)
     stick = torch.multinomial(p.reshape(-1, STICK), 1, generator=gen).reshape(p.shape[:-1])
-    return torch.cat([stick.unsqueeze(-1), torch.bernoulli(b, generator=gen).long()], -1).to(torch.uint8), torch.bernoulli(s, generator=gen).bool()
+    bits = F.pad(torch.bernoulli(b[..., :buttons], generator=gen), (0, NB - buttons))
+    return torch.cat([stick.unsqueeze(-1), bits.long()], -1).to(torch.uint8), torch.bernoulli(s, generator=gen).bool()
 
 
-def entropy(logits):
+def entropy(logits, known=1):
     p, b, s = policy(logits)
-    hp = -(p * p.log()).sum(-1) - (b * b.log() + (1 - b) * (1 - b).log()).sum(-1)
+    hp = -(p * p.log()).sum(-1) - (known * (b * b.log() + (1 - b) * (1 - b).log())).sum(-1)
     return -(s * s.log() + (1 - s) * (1 - s).log()) + s * hp
 
 
-def kl_probs(pp, logits):
-    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), switch_of(pp)
+def kl_probs(pp, logits, known=1):
+    buttons = 7 if pp.shape[-1] in (STICK + 7, STICK + 8) else NB
+    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:STICK + buttons].float().clamp(1e-6, 1 - 1e-6), switch_of(pp)
     p1, b1, s1 = policy(logits)
-    kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+    b1 = b1[..., :buttons]
+    if torch.is_tensor(known):
+        known = known[..., :buttons]
+    kp = (p0 * (p0.log() - p1.log())).sum(-1) + (known * (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log()))).sum(-1)
     return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
 
 
@@ -292,6 +302,8 @@ class Net(nn.Module):
         return self.norm(z)
 
     def act(self, h, e, rs=None, res=None):
+        if e.shape[-1] == EFF * 7:
+            e = F.pad(e.unflatten(-1, (EFF, 7)), (0, NB - 7)).flatten(-2)
         x = self.pi[0](h) + self.eff(e.to(h.dtype))
         if rs is not None:
             x = x + self.rs_pi(rs_feat(rs).to(x.dtype))
@@ -316,16 +328,51 @@ def trunk_hash(net):
     m = hashlib.sha1()
     for k, v in sorted(net.state_dict().items()):
         if k.startswith(TRUNK):
+            if k == "inp_a.weight" and not v[:, STICK + 7:].count_nonzero():
+                v = v[:, :STICK + 7]
             m.update(k.encode())
             m.update(v.detach().float().cpu().numpy().tobytes())
     return m.hexdigest()[:12]
+
+
+def expand_buttons(name, old, shape, weight=False):
+    if old.shape == shape:
+        return old
+    added = NB - 7
+    if name in ("inp_a.weight", "flow.buttons.weight"):
+        out = F.pad(old, (0, added))
+    elif name == "eff.weight":
+        out = F.pad(old.unflatten(-1, (EFF, 7)), (0, added)).flatten(-2)
+    elif name in ("pi.2.weight", "pi.2.bias", "fast_w", "fast_b", "goal.pad.2.weight", "goal.pad.2.bias"):
+        end = len(old) - 1 if name.startswith("goal.") else len(old)
+        fill = -2.75 if weight and name == "pi.2.bias" else 0.0
+        out = torch.cat([old[:end], old.new_full((added, *old.shape[1:]), fill), old[end:]])
+    else:
+        return old
+    if out.shape != shape:
+        raise ValueError(f"incompatible {name} shape {old.shape} for {shape}")
+    return out
+
+
+def load_adam(opt, saved, net):
+    names = {id(p): n for n, p in net.named_parameters()}
+    for group, current in zip(saved["param_groups"], opt.param_groups):
+        for index, p in zip(group["params"], current["params"]):
+            state = saved["state"].get(index, {})
+            for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                if key in state:
+                    state[key] = expand_buttons(names[id(p)], state[key], p.shape)
+                    if state[key].shape != p.shape:
+                        raise ValueError(f"incompatible optimizer state for {names[id(p)]}")
+    opt.load_state_dict(saved)
 
 
 def load_net(path, dev):
     s = torch.load(path, map_location=dev, weights_only=False)
     net = Net(s["cfg"]["size"], ctx=s["cfg"]["ctx"]).to(dev)
     own = net.state_dict()
-    keep = {k: v for k, v in s["net"].items() if k in own and own[k].shape == v.shape}
+    keep = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in s["net"].items() if k in own}
+    keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
     if any(k.startswith(TRUNK + ("pi.", "fast_")) for k in missing):
@@ -523,15 +570,17 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.bool_), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
 NG = 2048
 
 
 class Tape:
     def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None, ct=0):
         self.path = path
+        self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
         if create:
             self.n, self.d, self.c, self.ct, self.meta = n, d, cap, ct, dict(meta or {})
+            self.meta["id"] = os.urandom(16).hex()
             os.makedirs(path, exist_ok=True)
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
@@ -546,7 +595,7 @@ class Tape:
             shape, dt = ((self.d,), np.float16) if spec is None else spec
             f = os.path.join(path, k + ".npy")
             if not create and not os.path.exists(f):
-                setattr(self, k, np.zeros((self.c, self.n) + shape, dt))
+                setattr(self, k, np.full((self.c, self.n) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dt))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
@@ -561,6 +610,10 @@ class Tape:
     def t(self):
         return int(self.head[0])
 
+    @property
+    def key(self):
+        return self.meta.get("id", os.path.realpath(self.path))
+
     def ready(self, lag):
         if len(self.head) == 1:
             return np.full(self.n, self.t - lag, np.int64)
@@ -572,12 +625,19 @@ class Tape:
     def open(self, t):
         k = t % self.c
         self.rew[k], self.cut[k], self.ok[k], self.gr[k], self.ga[k], self.gd[k] = 0.0, False, True, 0.0, -1, 255
+        self.won[k] = False
 
-    def pay(self, t, i, v):
+    def pay(self, t, i, v, objective=False):
         if self.live(t):
             self.rew[t % self.c, i] += v
+            if objective:
+                self.won[t % self.c, i] = True
             return True
         return False
+
+    def awards(self, rows, i, pay):
+        k = rows % self.c
+        return self.won[k, i] if self.marked else (pay > 0) & (self.rew[k, i] >= pay * 0.5)
 
     def end(self, a, t, i):
         if not self.live(a):
@@ -611,6 +671,28 @@ class Tape:
         self.head[0] = t + 1
 
 
+def replay_row(key, x):
+    if key in ("pad", "pads", "gd") and x.shape[-1] == 8:
+        return np.concatenate((x, np.full((*x.shape[:-1], NB - 7), 255, x.dtype)), -1)
+    if key == "mu" and x.shape[-1] < NA + 1:
+        n = x.shape[-1]
+        if n not in (STICK + 7, STICK + 8, NA):
+            raise ValueError(f"unknown behavior policy width {n}")
+        out = np.full((*x.shape[:-1], NA + 1), 0.5, x.dtype)
+        width = NA if n == NA else STICK + 7
+        out[..., :width] = x[..., :width]
+        out[..., -1] = x[..., -1] if n == STICK + 8 else 0.25
+        return out
+    if key == "ef" and x.shape[-1] == EFF * 7:
+        h = x.reshape(*x.shape[:-1], EFF, 7)
+        return np.concatenate((h, np.zeros((*h.shape[:-1], NB - 7), x.dtype)), -1).reshape(*x.shape[:-1], EFF * NB)
+    return x
+
+
+def stack_replay(out):
+    return {k: np.stack([replay_row(k, x) for x in rows]) for k, rows in out.items()}
+
+
 def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
     spans = []
     for tp in tapes:
@@ -630,7 +712,7 @@ def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
         rows = np.arange(s - P, s + T + 1) % tp.c
         for k in TAPE:
             out[k].append(getattr(tp, k)[rows, b])
-    return {k: np.stack(v) for k, v in out.items()}
+    return stack_replay(out)
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -649,25 +731,104 @@ class Vault:
         self.k, self.longest, self.lives = k, longest, []
 
     def offer(self, score, life, peak=0):
-        if self.k <= 0 or (len(self.lives) >= self.k and score <= self.lives[-1][0]):
+        award = "event" in life
+        slots = [i for i, (_, old) in enumerate(self.lives) if ("event" in old) == award]
+        if self.k <= 0:
             return False
         start = max(0, min(peak - self.longest // 2, len(life["h"]) - self.longest))
-        self.lives.append((float(score), {key: v[start:start + self.longest].copy() for key, v in life.items()}))
+        rows = slice(start, start + self.longest)
+        h, pad = life["h"][rows], life["pad"][rows]
+        if award:
+            priority = hashlib.blake2b(h[-2:].tobytes() + pad[-2:].tobytes(), digest_size=8).digest()
+        if not award and len(slots) >= self.k and score <= self.lives[slots[-1]][0]:
+            return False
+        for i, (old_score, old) in enumerate(self.lives):
+            if award or "event" in old:
+                if not (award and "event" in old):
+                    continue
+                if life["event"] is not None and old["event"] is not None:
+                    if life["event"] == old["event"]:
+                        return False
+                elif np.array_equal(old["h"][-2:], h[-2:]) and np.array_equal(old["pad"][-2:], pad[-2:]):
+                    if old["event"] is None:
+                        old["event"] = life["event"]
+                    return False
+                continue
+            if old["h"].shape == h.shape and np.array_equal(old["h"][:1], h[:1]) and np.array_equal(old["pad"], pad) and np.array_equal(old["h"], h):
+                if old_score >= score:
+                    return False
+                self.lives.pop(i)
+                break
+        else:
+            if len(slots) >= self.k:
+                worst = min(slots, key=lambda i: self.lives[i][1]["priority"]) if award else slots[-1]
+                if award and priority <= self.lives[worst][1]["priority"]:
+                    return False
+                self.lives.pop(worst)
+        clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key == "ret"}
+        if award:
+            clip["event"], clip["priority"] = life["event"], priority
+        self.lives.append((float(score), clip))
         self.lives.sort(key=lambda x: -x[0])
-        del self.lives[self.k:]
         return True
 
-    def windows(self, rng, B, T, P=EFF):
-        ok = [l for _, l in self.lives if len(l["h"]) >= P + T + 1]
+    def record(self, tape, body, lo, end, gamma, pay, award=False):
+        if award:
+            lo = max(lo, end - self.longest + 1)
+        rows = np.arange(lo, end + 1)
+        if award:
+            lids = tape.lid[rows % tape.c, body]
+            earlier = np.flatnonzero(lids != lids[-1])
+            if len(earlier):
+                rows = rows[max(0, earlier[-1] + 1 - EFF):]
+                lo = int(rows[0])
+        marked = tape.awards(rows, body, pay)
+        if not award and marked.any():
+            return False
+        k = rows % tape.c
+        life = {key: getattr(tape, key)[k, body] for key in TAPE}
+        oldest = max(0, tape.t - tape.c + 1)
+        if oldest > end:
+            return False
+        if lo < oldest:
+            life = {key: value[oldest - lo:] for key, value in life.items()}
+            marked, lo = marked[oldest - lo:], oldest
+        if award:
+            life["event"] = (tape.key, int(body), int(end))
+            before = life["lid"] != life["lid"][-1]
+            if lo > 0:
+                before[:EFF] = True
+            life["ok"][before], life["lit"][before] = False, False
+        life["won"] = marked
+        life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"])
+        peak = int(np.argmax(life["ret"]))
+        accepted = self.offer(float(life["ret"][peak]) + 100 * award, life, end - lo if award else peak)
+        return life.get("event", True) if accepted else False
+
+    def windows(self, rng, B, T, P=EFF, recent=()):
+        awards = [l for _, l in self.lives if "event" in l and len(l["h"]) >= 2]
+        ok = [l for _, l in self.lives if len(l["h"]) >= P + T + 1] + [l for l in awards if len(l["h"]) < P + T + 1]
         if not ok:
             return None
         out = {key: [] for key in tuple(TAPE) + ("ret",)}
-        for j in rng.integers(len(ok), size=B):
-            l = ok[j]
-            s = int(rng.integers(P, len(l["h"]) - T))
+        latest = [l for l in awards if l["event"] in recent]
+        for j in range(B):
+            target = j < len(latest) or (bool(awards) and rng.random() < 0.5)
+            pool = [latest[j]] if j < len(latest) else awards if target else ok
+            l = pool[rng.integers(len(pool))]
+            n = len(l["h"])
+            s = max(0, n - T - 1) if target or n < P + T + 1 else int(rng.integers(P, n - T))
+            rows = np.arange(s - P, s + T + 1)
+            idx = rows.clip(0, n - 1)
+            missing = (rows < 0) | (rows >= n)
             for key in out:
-                out[key].append(l[key][s - P:s + T + 1])
-        return {key: np.stack(v) for key, v in out.items()}
+                if s >= P and s + T < n:
+                    value = l[key][s - P:s + T + 1]
+                else:
+                    value = l[key][idx]
+                    value[missing] = {"lid": -1, "cut": True, "ga": -1, "gd": 255}.get(key, 0)
+                out[key].append(value)
+        return stack_replay(out)
 
 
 @torch.no_grad()
@@ -680,8 +841,10 @@ def vtrace(v, r, disc, rho, lam=0.95, rho_bar=1.0, c_bar=1.0):
 
 def parts(net, th, bt, P, gamma, executed_credit=False):
     h, pad = bt["h"].float(), bt["pad"]
+    if pad.shape[-1] == 8:
+        pad = F.pad(pad, (0, NB - 7), value=255)
     T = h.shape[1] - P - 1
-    bits = (pad[..., 1:1 + NB] > 0).float()
+    bits = ((pad[..., 1:] > 0) & (pad[..., 1:] != 255)).float()
     ef = bits.unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
     rs = bt["rs"].float() if "rs" in bt else torch.zeros(*h.shape[:2], 2, device=h.device)
     lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
@@ -694,27 +857,40 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     if executed_credit:
         prev = slice(P - 1, P + T - 1)
         repeat = (a == pad[:, prev]).all(-1) & (lid[:, P:P + T] == lid[:, prev]) & bt["ok"][:, prev] & ~cut[:, prev]
-        if bt["mu"].shape[-1] > NA:
-            s = bt["mu"][:, P:P + T, NA]
-            repeat &= (s > 0) & (s < 1)
+        if bt["mu"].shape[-1] in (STICK + 8, NA + 1):
+            s = bt["mu"][:, P:P + T, -1]
+            repeat &= torch.isnan(s) | ((s > 0) & (s < 1))
     return dict(ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=logp(lg, a, sw, repeat), f=bt["lit"][:, P:P + T],
                 valid=bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 disc=gamma * (same & ~cut[:, P + 1:P + T + 1]).float())
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False):
+def policy_credit(adv, mask, shuffle):
+    if shuffle:
+        adv = adv.clone()
+        values = adv[mask]
+        adv[mask] = values[torch.randperm(len(values), device=values.device)]
+    return adv
+
+
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False):
     q = parts(net, th, bt, P, gamma, executed_credit)
-    lmu = logp_probs(bt["mu"][:, P:P + q["lp"].shape[1]], q["a"], q["sw"], q["repeat"])
-    rho = (q["lp"].detach() - lmu).clamp(max=20).exp()
+    mu = bt["mu"][:, P:P + q["lp"].shape[1]]
+    logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
+    q["valid"] = q["valid"] & logged
+    lmu = logp_probs(mu, q["a"], q["sw"], q["repeat"])
+    rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * q["valid"], lam)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
     l_v = ((th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)) * vm).sum() / nv
-    l_pg = -(rho.clamp(max=1.0) * (adv / adv_sd) * q["lp"] * dm).sum() / nd
-    ent = entropy(q["lg"])
+    credit = policy_credit(adv, dm.bool(), shuffle)
+    l_pg = -(rho.clamp(max=1.0) * (credit / adv_sd) * q["lp"] * dm).sum() / nd
+    known = q["a"][..., 1:] != 255
+    ent = entropy(q["lg"], known)
     with torch.no_grad():
         p0 = probs(prior.act(bt["h"][:, P:P + q["lp"].shape[1]].float(), q["ef"], q["rs"]))
-    kl = kl_probs(p0, q["lg"])
+    kl = kl_probs(p0, q["lg"], known)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
     with torch.no_grad():
@@ -725,12 +901,13 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     return loss, st, vs.detach(), q["valid"]
 
 
-def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False):
+def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
     q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
-    dm, vm = (q["valid"] & q["f"] & (gap > 0)).float(), (q["valid"] & (gap > 0)).float()
-    l_pi = -(gap / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
+    credit = policy_credit(gap, q["valid"] & q["f"], shuffle)
+    dm, vm = (q["valid"] & q["f"] & (credit > 0)).float(), (q["valid"] & (gap > 0)).float()
+    l_pi = -(credit / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
     l_v = ((th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)) * vm).sum() / vm.sum().clamp(min=1.0)
     return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
@@ -752,6 +929,8 @@ def reach_loss(net, bt, lam, D=1000.0, S=100.0, eps2=0.01):
     dt = (z.gather(1, nxt[..., None].expand_as(z)) - z).norm(dim=-1)[near]
     viol = F.relu(dt - 1.0).pow(2).mean() if len(dt) else z.sum() * 0
     zf = z[lit]
+    if not len(zf):
+        return z.sum() * 0, 0.0, {"reach_pair": 0.0, "reach_step": 0.0, "reach_viol": 0.0}
     dr = (zf - zf[torch.randperm(len(zf), device=zf.device)]).norm(dim=-1)
     loss = S * F.softplus((D - dr) / S).mean() + lam * viol
     return loss, float(viol.detach()), {"reach_pair": float(dr.detach().median()), "reach_step": float(dt.detach().mean()) if len(dt) else 0.0, "reach_viol": float(viol.detach())}
@@ -777,6 +956,11 @@ def chunk_logp(logits, bt):
     return (pad_logp(p[:, None].expand(-1, H, -1), b[:, None].expand(-1, H, -1), bt["pads"]) * m).sum(1) / m.sum(1).clamp(min=1.0)
 
 
+def goal_action_logp(p, b, s, pad, fresh, clock):
+    timing = torch.where(fresh, s, 1 - s).clamp_min(1e-6).log()
+    return torch.where(fresh, pad_logp(p, b, pad), 0.0) + torch.where(clock, 0.0, timing)
+
+
 def goal_loss(net, bt, beta=1.0):
     z = net.goal.encode(bt["x"], bt["g"], bt["h"])
     tl, res = net.goal.time(z), net.goal.pad(z)
@@ -787,9 +971,11 @@ def goal_loss(net, bt, beta=1.0):
     w = bt["w"].float()
     l_t = (F.cross_entropy(tl.float(), y, reduction="none") * w).sum() / w.sum().clamp(min=1.0)
     pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
-    lp, lp0 = chunk_logp(base + res.float(), bt), chunk_logp(base, bt)
+    clock = bt.get("clock", torch.ones_like(bt["fresh"]))
+    choice = bt["pad"], bt["fresh"], clock
+    lp, lp0 = (goal_action_logp(*policy(lg), *choice) for lg in (base + res.float(), base))
     with torch.no_grad():
-        wt = torch.exp((beta * (time_quantile(tl) - j) / j.clamp(min=4.0)).clamp(-2.0, 2.0)) * pos.float()
+        wt = torch.exp((beta * (time_quantile(tl) - j) / j.clamp(min=4.0)).clamp(-2.0, 2.0)) * (pos & (bt["fresh"] | ~clock))
     l_p = -(wt * lp).sum() / wt.sum().clamp(min=1e-6)
     n = pos.float().sum().clamp(min=1.0)
     st = {"goal_time": float(l_t.detach()), "goal_pad": float(l_p.detach()), "goal_gain": float(((lp - lp0).detach() * pos).sum() / n), "goal_pos": float(pos.float().mean()),
@@ -801,19 +987,20 @@ def goal_loss(net, bt, beta=1.0):
 def goal_gain(net, bt):
     pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
     base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
-    lp0 = chunk_logp(base, bt)
+    choice = bt["pad"], bt["fresh"], bt.get("clock", torch.ones_like(bt["fresh"]))
+    lp0 = goal_action_logp(*policy(base), *choice)
     perm = torch.randperm(len(pos), device=pos.device)
     out = {}
     for name, g in (("real", bt["g"]), ("swapped", bt["g"][perm])):
         tl, res = net.goal(bt["x"], g, bt["h"])
-        out[name] = float(((chunk_logp(base + res.float(), bt) - lp0) * pos).sum() / pos.float().sum().clamp(min=1.0))
+        out[name] = float(((goal_action_logp(*policy(base + res.float()), *choice) - lp0) * pos).sum() / pos.float().sum().clamp(min=1.0))
         out[name + "_time"] = float(time_quantile(tl)[pos].mean()) if bool(pos.any()) else 0.0
     out["true_time"] = float(bt["j"].float()[pos].mean()) if bool(pos.any()) else 0.0
     return out
 
 
 def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "j", "w", "pads", "pm")
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "clock", "j", "w", "pads", "pm")
     out, tries = {k: [] for k in keys}, 0
     tapes = [tp for tp in tapes if tp.ct]
     while tapes and len(out["j"]) < B and tries < 30 * B:
@@ -855,16 +1042,17 @@ def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
         prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H)
         pm = np.cumprod((np.arange(H) < min(jj, len(rows))) & (nxt <= rows[-1])).astype(bool)
         item = (("x", np.array(tp.tok[t % tp.ct, b])), ("g", g), ("h", np.array(tp.h[k0, b])), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", np.array(tp.rs[k0, b])),
-                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("j", np.array(jj)), ("w", np.array(0.3 if j < 0 else 1.0)), ("pads", np.array(tp.pad[nxt % tp.c, b])), ("pm", pm))
+                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("clock", tp.mu.shape[-1] in (STICK + 8, NA + 1) and tp.mu[k0, b, -1] in (0, 1)),
+                ("j", np.array(jj)), ("w", np.array(0.3 if j < 0 else 1.0)), ("pads", np.array(tp.pad[nxt % tp.c, b])), ("pm", pm))
         if t - EFF <= tp.t - tp.ct:
             continue
         for key, v in item:
             out[key].append(v)
-    return {k: np.stack(v) for k, v in out.items()} if len(out["j"]) >= B // 2 else None
+    return stack_replay(out) if len(out["j"]) >= B // 2 else None
 
 
 def goal_windows(tapes, rng, B, T, lag=400):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut")
+    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut", "gd")
     out, tries = {k: [] for k in keys}, 0
     tapes = [tp for tp in tapes if tp.ct]
     while tapes and len(out["m"]) < B and tries < 8:
@@ -875,7 +1063,7 @@ def goal_windows(tapes, rng, B, T, lag=400):
             continue
         bs, ts = rng.integers(tp.n, size=256 * B), rng.integers(lo, hi, size=256 * B)
         ga0 = tp.ga[ts % tp.c, bs]
-        for i in np.flatnonzero((ga0 >= 0) & tp.fresh[ts % tp.c, bs])[:B - len(out["m"])]:
+        for i in np.flatnonzero((ga0 >= 0) & tp.ok[ts % tp.c, bs])[:B - len(out["m"])]:
             b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
             g = np.array(tp.gtok[gid % NG])
             if int(tp.gid[gid % NG]) != gid:
@@ -887,12 +1075,12 @@ def goal_windows(tapes, rng, B, T, lag=400):
             allp = (tp.pad[np.arange(t - EFF, t + T + 1) % tp.c, b, 1:1 + NB] > 0).astype(np.float32)
             ef = np.stack([allp[q:q + EFF].reshape(-1) for q in range(T + 1)])
             item = (("x", np.array(tp.tok[rows % tp.ct, b])), ("g", g), ("h", np.array(tp.h[rc, b])), ("ef", ef), ("rs", np.array(tp.rs[rc, b])), ("pad", np.array(tp.pad[rc, b])), ("fresh", np.array(tp.fresh[rc, b])),
-                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.array(tp.gr[rc, b])), ("m", m), ("cut", cut))
+                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.array(tp.gr[rc, b])), ("m", m), ("cut", cut), ("gd", np.array(tp.gd[rc, b])))
             if t - EFF <= tp.t - tp.ct:
                 continue
             for key, v in item:
                 out[key].append(v)
-    return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
+    return stack_replay(out) if len(out["m"]) >= max(2, B // 4) else None
 
 
 def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
@@ -915,6 +1103,8 @@ def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
                 continue
             every = np.arange(t, t + hold * D + 1) % tp.c
             on = np.cumprod((tp.ga[every, b] == gid) & tp.ok[every, b] & ~np.r_[False, tp.cut[every[:-1], b]]).astype(bool)
+            if tp.mu.shape[-1] not in (STICK + 8, NA + 1) or not (tp.mu[every[on], b, -1] == (np.flatnonzero(on) % hold == 0)).all():
+                continue
             rows = t + hold * np.arange(D + 1)
             rc = rows % tp.c
             m = np.cumprod(on[::hold] & tp.fresh[rc, b]).astype(bool)
@@ -926,7 +1116,7 @@ def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
                 continue
             for key, v in item:
                 out[key].append(v)
-    return {k: np.stack(v) for k, v in out.items()} if len(out["m"]) >= max(2, B // 4) else None
+    return stack_replay(out) if len(out["m"]) >= max(2, B // 4) else None
 
 
 def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0, pg_w=0.5, plan=0.0, donor=0.0):
@@ -945,15 +1135,18 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
         if donor and "gd" in bt:
             gd = bt["gd"].flatten(0, 1).long()
             has = (gd[:, 0] < STICK).float()[:, None]
-            bump = torch.cat([F.one_hot(gd[:, 0].clamp(max=STICK - 1), STICK).float(), 2.0 * (gd[:, 1:] > 0).float() - 1.0, torch.zeros(len(gd), 1, device=gd.device)], -1)
+            bits = (2.0 * (gd[:, 1:] > 0).float() - 1.0).masked_fill(gd[:, 1:] == 255, 0)
+            bump = torch.cat([F.one_hot(gd[:, 0].clamp(max=STICK - 1), STICK).float(), bits, torch.zeros(len(gd), 1, device=gd.device)], -1)
             base = base + donor * has * bump
     lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], 2.0 * torch.tanh(val.float()).view(B, T1)
     a, valid = bt["pad"][:, :T], bt["m"][:, :T]
-    draw = (bt["fresh"][:, :T] & valid).float()
-    p, b, _ = policy(lg)
-    lp = pad_logp(p, b, a)
-    lmu = pad_logp(bt["mu"][:, :T, :STICK].float().clamp(min=1e-6), bt["mu"][:, :T, STICK:NA].float().clamp(1e-6, 1 - 1e-6), a)
-    rho = torch.where(draw > 0, (lp.detach() - lmu).clamp(max=20).exp(), torch.ones_like(lp))
+    fresh, mu = bt["fresh"][:, :T], bt["mu"][:, :T].float()
+    clock = (mu[..., NA] == 0) | (mu[..., NA] == 1) if mu.shape[-1] > NA else torch.zeros_like(fresh)
+    draw, decision = (fresh & valid).float(), ((fresh | ~clock) & valid).float()
+    p, b, s = policy(lg)
+    lp = goal_action_logp(p, b, s, a, fresh, clock)
+    lmu = goal_action_logp(mu[..., :STICK], mu[..., STICK:NA], switch_of(mu), a, fresh, clock)
+    rho = (lp.detach() - lmu).clamp(max=20).exp()
     valid = valid.float()
     disc = gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float()
     r = bt["gr"][:, :T].float() * valid
@@ -962,11 +1155,11 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
             near = -(net.goal.time(z).float().softmax(-1) * torch.arange(NT, device=z.device)).sum(-1).view(B, T1) / (NT - 1)
             r = r + shape * (disc * near[:, 1:] - near[:, :T]) * valid
     vs, adv = vtrace(v.detach(), r, disc, rho * valid, lam)
-    n, nd = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0)
+    n, nd, choices = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0), decision.sum().clamp(min=1.0)
     l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
-    rms = (((adv ** 2) * draw).sum() / nd).sqrt()
+    rms = (((adv ** 2) * decision).sum() / choices).sqrt()
     sd = torch.as_tensor(adv_sd, device=adv.device).clamp(min=1e-3) if adv_sd else rms.clamp(min=1e-3)
-    l_pg = -pg_w * (rho.clamp(max=1.0) * (adv / sd).clamp(-5.0, 5.0) * lp * draw).sum() / nd
+    l_pg = -pg_w * (rho.clamp(max=1.0) * (adv / sd).clamp(-5.0, 5.0) * lp * decision).sum() / choices
     l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
     every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
     taken = every.gather(-1, a[..., :1].long()).squeeze(-1)
@@ -974,7 +1167,7 @@ def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0,
     with torch.no_grad():
         fit = 1.0 - (((taken - adv / sd) ** 2) * draw).sum() / (((adv / sd) ** 2) * draw).sum().clamp(min=1e-6)
     st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(n), "gr_draws": float(nd), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
-          "gr_rho": float((rho * draw).sum() / nd), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
+          "gr_rho": float((rho * decision).sum() / choices), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
     return l_v + l_pg + ent_w * l_ent + l_h, st
 
 
@@ -999,14 +1192,14 @@ def flow_pairs(tapes, rng, B, hold):
                 continue
             for key, v in zip(("x", "y", "h", "pad"), item):
                 out[key].append(v)
-    return {k: np.stack(v) for k, v in out.items()} if len(out["h"]) >= B // 4 else None
+    return stack_replay(out) if len(out["h"]) >= B // 4 else None
 
 
 def flow_loss(net, bt):
     x, y, h, pad = bt["x"], bt["y"], bt["h"], bt["pad"]
     seen, w = field(x, y, net.flow.where)
     z = net.flow.scene(x, h).float()
-    out = net.flow(z, pad[:, 0].long(), (pad[:, 1:1 + NB] > 0).float())
+    out = net.flow(z, pad[:, 0].long(), ((pad[:, 1:] > 0) & (pad[:, 1:] != 255)).float())
     loss = (F.smooth_l1_loss(out.float(), seen, reduction="none", beta=0.05).sum(-1) * w).sum() / w.sum().clamp(min=1.0)
     with torch.no_grad():
         fit = 1.0 - (((out.float() - seen) ** 2).sum(-1) * w).sum() / ((seen ** 2).sum(-1) * w).sum().clamp(min=1e-6)

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, NB, STICK, Tape, first_hit, load_net
+from couch.agent.one import EFF, NB, STICK, Tape, first_hit, load_net, replay_row
 from couch.adapter.sm64 import stick_xy
 from scripts.reach_exam import trajectories
 
@@ -105,7 +105,8 @@ def predict(net, tapes, pairs, device):
                     x.append(tp.tok[t % tp.ct,b])
                     goals.append(other.tok[q % other.ct,v % 32])
                     h.append(tp.h[t % tp.c,b])
-                    ef.append((tp.pad[np.arange(t-EFF,t) % tp.c,b,1:1+NB] > 0).astype(np.float32).reshape(-1))
+                    history = (tp.pad[np.arange(t-EFF,t) % tp.c,b,1:1+NB] > 0).astype(np.float32)
+                    ef.append(replay_row("ef", history.reshape(-1)))
                     rs.append(tp.rs[t % tp.c,b])
         x, goals, h, ef, rs = (torch.from_numpy(np.stack(g)).to(device) for g in (x,goals,h,ef,rs))
         with torch.autocast(device.type, torch.bfloat16):
