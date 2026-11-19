@@ -754,6 +754,55 @@ def returns(rew, cut, lid, gamma, ok=None):
     return R
 
 
+def bootstrap_panel(tapes, gamma, lag):
+    if not 0 <= gamma <= 1:
+        raise ValueError("adaptive bootstrap requires gamma in [0, 1]")
+    horizon = int(np.ceil(np.log(.01) / np.log(gamma))) if 0 < gamma < 1 else 1
+    rng = np.random.default_rng(492017)
+    bodies = []
+    for tp in sorted(tapes, key=lambda tape: tape.key):
+        lo = max(0, tp.t - tp.c + 1)
+        for b, hi in enumerate(tp.ready(0 if len(tp.head) > 1 else lag)):
+            if hi - lo > horizon and (len(tp.head) > 1 or lag > 0):
+                bodies.append((tp, b, lo, int(hi)))
+    if len(bodies) > 64:
+        bodies = [bodies[i] for i in sorted(rng.choice(len(bodies), 64, replace=False))]
+    samples = []
+    for tp, b, lo, hi in bodies:
+        rows = np.arange(lo, hi) % tp.c
+        cut, lid, ok = tp.cut[rows, b], tp.lid[rows, b], tp.ok[rows, b]
+        end = len(rows) - horizon
+        if gamma == 1:
+            closed = np.flatnonzero(cut | ~ok | np.r_[lid[:-1] != lid[1:], False])
+            end = int(closed[-1]) + 1 if len(closed) else 0
+        eligible = np.flatnonzero(tp.lit[rows[:end], b] & ok[:end] & ~cut[:end])
+        if len(eligible):
+            pick = rng.choice(eligible, min(96, len(eligible)), replace=False)
+            target = returns(tp.rew[rows, b], cut, lid, gamma, ok)[pick]
+            h, rs = tp.h[rows[pick], b], tp.rs[rows[pick], b]
+            kept = lo + pick >= tp.t - tp.c + 1
+            if kept.any():
+                samples.append((h[kept], rs[kept], target[kept]))
+    return tuple(np.concatenate(column) for column in zip(*samples, strict=True)) if samples else None
+
+
+@torch.no_grad()
+def fit_bootstrap(net, th, panel):
+    h, rs, target = panel
+    dev = next(net.parameters()).device
+    h, rs = (torch.as_tensor(v, device=dev).float() for v in (h, rs))
+    with torch.autocast(dev.type, enabled=False):
+        v = torch.cat([net.critic(x, th, z)[1] for x, z in zip(h.split(1024), rs.split(1024), strict=True)]).double().cpu().numpy()
+    y = target.astype(np.float64)
+    finite = np.isfinite(v) & np.isfinite(y)
+    if not finite.any():
+        return None
+    v, y = v[finite], y[finite]
+    centered = v - v.mean()
+    slope = float(np.clip(np.dot(centered, y - y.mean()) / max(1e-8, centered @ centered), 0., 1.))
+    return slope, float(y.mean() - slope * v.mean())
+
+
 class Vault:
     def __init__(self, k=32, longest=4000):
         self.k, self.longest, self.lives = k, longest, []
@@ -907,7 +956,7 @@ def policy_credit(adv, mask, shuffle):
     return adv
 
 
-def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False):
+def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None):
     q = parts(net, th, bt, P, gamma, executed_credit)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
@@ -918,7 +967,11 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
     l_v = ((th.loss(q["vlg"][:, :-1, 0], vs) + th.loss(q["vlg"][:, :-1, 1], vs)) * vm).sum() / nv
-    credit = policy_credit(adv, dm.bool(), shuffle)
+    actor_adv = adv
+    if bootstrap is not None:
+        v = bootstrap["slope"] * q["v"].detach() + bootstrap["intercept"]
+        _, actor_adv = vtrace(v, q["r"], q["disc"], rho * q["valid"], lam)
+    credit = policy_credit(actor_adv, dm.bool(), shuffle)
     l_pg = -(rho.clamp(max=1.0) * (credit / adv_sd) * q["lp"] * dm).sum() / nd
     known = q["a"][..., 1:] != 255
     ent = entropy(q["lg"], known)

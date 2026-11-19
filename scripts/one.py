@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, fit_bootstrap, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
                              mem_tick, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -780,6 +780,17 @@ def learn(a):
     anchor = {k: v for k, v in prior.state_dict().items() if k.startswith(POLICY)}
     reward = recipe(a)
     same_reward = s0.get("recipe") == reward
+    saved_bootstrap = s0.get("policy_bootstrap")
+    if a.adaptive_bootstrap is None:
+        a.adaptive_bootstrap = saved_bootstrap is not None
+    bootstrap, panel, panel_rows = None, None, -1
+    if a.adaptive_bootstrap:
+        bootstrap = dict(method="settled_affine_v1", gamma=a.gamma, slope=1.0, intercept=0.0, ordinary_updates=0)
+        if saved_bootstrap is not None:
+            if saved_bootstrap["method"] != bootstrap["method"]:
+                raise ValueError("unknown saved policy bootstrap")
+            if same_reward and saved_bootstrap["gamma"] == a.gamma and np.isfinite([saved_bootstrap["slope"], saved_bootstrap["intercept"]]).all():
+                bootstrap.update(saved_bootstrap)
     if same_reward and "policy_prior" in s0:
         if anchor.keys() != s0["policy_prior"].keys():
             raise ValueError("incomplete saved policy prior")
@@ -902,7 +913,8 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
-                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 **({"policy_bootstrap": bootstrap} if bootstrap is not None else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()
@@ -961,8 +973,16 @@ def learn(a):
         if bt is not None or vb is not None:
             total, st = 0.0, {}
             if bt is not None:
+                if bootstrap is not None and bootstrap["ordinary_updates"] % 32 == 0:
+                    if panel_rows != settled_rows:
+                        panel, panel_rows = bootstrap_panel(live, a.gamma, a.lag), settled_rows
+                    if panel is not None:
+                        fit = fit_bootstrap(net, th, panel)
+                        if fit is not None:
+                            bootstrap["slope"], bootstrap["intercept"] = fit
+                            jsonl(run / "learn.jsonl", {"policy_bootstrap": bootstrap, "samples": len(panel[2])})
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit)
+                loss, st, vs, valid = rl_loss(net, prior, th, bt, P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=a.shuffle_credit, bootstrap=bootstrap)
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
@@ -988,6 +1008,8 @@ def learn(a):
                     if a.reach_lr:
                         lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
                     credit -= B * T
+                    if bootstrap is not None:
+                        bootstrap["ordinary_updates"] += 1
                 updates += 1
                 cnt += 1
                 if bt is not None and valid.any():
@@ -1107,6 +1129,7 @@ def args(argv=None):
     g.add_argument("--kl", type=float, default=0.02)
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
+    g.add_argument("--adaptive-bootstrap", type=int, choices=(0, 1), help="calibrate the ordinary actor's value bootstrap on settled returns (default: checkpoint setting)")
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
     g.add_argument("--vault", type=int, default=32)
     g.add_argument("--clip", type=float, default=1.0)
