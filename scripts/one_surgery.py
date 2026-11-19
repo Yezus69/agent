@@ -9,7 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import EFF, POLICY, STILL, TRUNK, Tape, TwoHot, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, tape_windows
 
-PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "flow": ("flow.",), "goal": ("goal.",)}
+PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",)}
 
 
 def change(a, b, missing):

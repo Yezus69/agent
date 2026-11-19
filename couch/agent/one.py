@@ -19,25 +19,13 @@ STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.")
-HEADS = POLICY + ("v.", "rs_v.", "reach.", "goal.", "flow.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.")
 SW0 = -1.126
 NRS = 3
-TB = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 300)
-NT = len(TB) + 1
-GD = 192
 
 
 def tok(x):
     return (x.float() / 32.0).clamp(-4.0, 4.0)
-
-
-_VIEW = {}
-
-
-def view(x):
-    if x.device not in _VIEW:
-        _VIEW[x.device] = (torch.randn(GRID[0] * GRID[1] * K, 12 * K, generator=torch.Generator().manual_seed(7)) / (12 * K) ** 0.5).to(x.device)
-    return F.normalize(F.normalize(tok(x).flatten(-3), dim=-1) @ _VIEW[x.device], dim=-1)
 
 
 def pad32(p):
@@ -170,91 +158,6 @@ class Block(nn.Module):
         return x + self.mlp(self.n2(x))
 
 
-class Goal(nn.Module):
-    def __init__(self, d, width=GD, layers=4, heads=4):
-        super().__init__()
-        self.patch = nn.Linear(K, width)
-        self.pos = nn.Parameter(torch.randn(GRID[0] * GRID[1], width) * 0.02)
-        self.side = nn.Parameter(torch.randn(2, width) * 0.02)
-        self.cls = nn.Parameter(torch.randn(width) * 0.02)
-        self.state = nn.Linear(d, width)
-        self.blocks = nn.ModuleList(Block(width, heads) for _ in range(layers))
-        self.norm = nn.LayerNorm(width)
-        self.time = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NT))
-        self.pad = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, NA + 1))
-        self.value = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 1))
-        self.held = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, STICK))
-        self.shift = nn.Linear(3, width)
-        ys, xs = torch.meshgrid(torch.linspace(-1, 1, GRID[0]), torch.linspace(-1, 1, GRID[1]), indexing="ij")
-        self.register_buffer("where", torch.stack([xs, ys], -1).reshape(-1, 2), persistent=False)
-        for m in (self.pad[-1], self.value[-1], self.held[-1], self.shift):
-            nn.init.zeros_(m.weight)
-            nn.init.zeros_(m.bias)
-
-    def encode(self, x, g, h):
-        B = x.shape[0]
-        ta, tb = tok(x).reshape(B, -1, K), tok(g).reshape(B, -1, K)
-        c = F.normalize(ta, dim=-1) @ F.normalize(tb, dim=-1).transpose(1, 2)
-        a = self.patch(ta) + self.pos + self.side[0] + self.shift(torch.cat([(c * 20.0).softmax(-1) @ self.where - self.where, c.max(-1, keepdim=True).values], -1))
-        b = self.patch(tb) + self.pos + self.side[1]
-        z = torch.cat([(self.cls + self.state(h.float()))[:, None], a, b], 1)
-        for blk in self.blocks:
-            z = blk(z, None)
-        return self.norm(z[:, 0])
-
-    def steer(self, z, base):
-        sooner = self.held(z).float()
-        return sooner - (base[..., :STICK].float().softmax(-1) * sooner).sum(-1, keepdim=True)
-
-    def full(self, x, g, h):
-        z = self.encode(x, g, h)
-        return self.time(z), self.pad(z), self.value(z).squeeze(-1)
-
-    def forward(self, x, g, h):
-        return self.full(x, g, h)[:2]
-
-
-def field(a, b, where):
-    na, nb = F.normalize(tok(a).flatten(1, 2), dim=-1), F.normalize(tok(b).flatten(1, 2), dim=-1)
-    c = na @ nb.transpose(1, 2)
-    return ((c * 20.0).softmax(-1) - ((na @ na.transpose(1, 2)) * 20.0).softmax(-1)) @ where, (c.max(-1).values - 0.5).clamp(min=0.0)
-
-
-class Flow(nn.Module):
-    def __init__(self, d, width=128):
-        super().__init__()
-        self.patch, self.state = nn.Linear(K, width), nn.Linear(d, width)
-        self.pos = nn.Parameter(torch.randn(GRID[0] * GRID[1], width) * 0.02)
-        self.blocks = nn.ModuleList(Block(width, 4) for _ in range(2))
-        self.norm = nn.LayerNorm(width)
-        self.stick, self.buttons = nn.Embedding(STICK, width), nn.Linear(NB, width)
-        self.out = nn.Sequential(nn.Linear(width, 256), nn.GELU(), nn.Linear(256, 2))
-        ys, xs = torch.meshgrid(torch.linspace(-1, 1, GRID[0]), torch.linspace(-1, 1, GRID[1]), indexing="ij")
-        self.register_buffer("where", torch.stack([xs, ys], -1).reshape(-1, 2), persistent=False)
-        self.register_buffer("spread", torch.tensor(0.01))
-
-    def scene(self, x, h):
-        z = self.patch(tok(x).flatten(1, 2)) + self.pos + self.state(h.float())[:, None]
-        for blk in self.blocks:
-            z = blk(z, None)
-        return self.norm(z)
-
-    def forward(self, z, stick, buttons):
-        return self.out(z + (self.stick(stick) + self.buttons(buttons))[:, None])
-
-    def every(self, z, buttons):
-        return self.out(z[:, None] + (self.stick.weight[None] + self.buttons(buttons)[:, None])[:, :, None])
-
-    @torch.no_grad()
-    def plan(self, x, g, h, base):
-        want, w = field(x, g, self.where)
-        z = self.scene(x, h).float()
-        err = torch.cat([(((self.every(z[i:i + 32], torch.zeros(len(z[i:i + 32]), NB, device=x.device)) - want[i:i + 32, None]) ** 2).sum(-1) * w[i:i + 32, None]).sum(-1) for i in range(0, len(x), 32)])
-        good = -err / w.sum(-1, keepdim=True).clamp(min=1e-3)
-        good = good - (base[..., :STICK].float().softmax(-1) * good).sum(-1, keepdim=True)
-        return good / self.spread.clamp(min=1e-6) * (w.sum(-1, keepdim=True) > 1.0)
-
-
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256):
         super().__init__()
@@ -275,8 +178,6 @@ class Net(nn.Module):
         self.reach = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, ZD))
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
-        self.goal = Goal(d)
-        self.flow = Flow(d)
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v):
@@ -301,7 +202,7 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def act(self, h, e, rs=None, res=None):
+    def act(self, h, e, rs=None):
         if e.shape[-1] == EFF * 7:
             e = F.pad(e.unflatten(-1, (EFF, 7)), (0, NB - 7)).flatten(-2)
         x = self.pi[0](h) + self.eff(e.to(h.dtype))
@@ -310,7 +211,7 @@ class Net(nn.Module):
         y = self.pi[1](x)
         pad = self.pi[2](y).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
         out = torch.cat([pad, self.sw(y).float()], -1)
-        return out if res is None else out + res.float()
+        return out
 
     def critic(self, h, th, rs=None):
         if rs is not None:
@@ -348,14 +249,13 @@ def expand_buttons(name, old, shape, weight=False):
     if old.shape == shape:
         return old
     added = NB - 7
-    if name in ("inp_a.weight", "flow.buttons.weight"):
+    if name == "inp_a.weight":
         out = F.pad(old, (0, added))
     elif name == "eff.weight":
         out = F.pad(old.unflatten(-1, (EFF, 7)), (0, added)).flatten(-2)
-    elif name in ("pi.2.weight", "pi.2.bias", "fast_w", "fast_b", "goal.pad.2.weight", "goal.pad.2.bias"):
-        end = len(old) - 1 if name.startswith("goal.") else len(old)
+    elif name in ("pi.2.weight", "pi.2.bias", "fast_w", "fast_b"):
         fill = -2.75 if weight and name == "pi.2.bias" else 0.0
-        out = torch.cat([old[:end], old.new_full((added, *old.shape[1:]), fill), old[end:]])
+        out = torch.cat([old, old.new_full((added, *old.shape[1:]), fill)])
     else:
         return old
     if out.shape != shape:
@@ -589,23 +489,22 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "ga": ((), np.int32), "gr": ((), np.float32), "gd": ((1 + NB,), np.uint8)}
-NG = 2048
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 
 
 class Tape:
-    def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None, ct=0):
+    def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None):
         self.path = path
         self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
         if create:
-            self.n, self.d, self.c, self.ct, self.meta = n, d, cap, ct, dict(meta or {})
+            self.n, self.d, self.c, self.meta = n, d, cap, dict(meta or {})
             self.meta["id"] = os.urandom(16).hex()
             self.meta["objective_counts"] = True
             os.makedirs(path, exist_ok=True)
         else:
             m = json.load(open(os.path.join(path, "meta.json")))
-            self.n, self.d, self.c, self.ct, self.meta = m["n"], m["d"], m["cap"], m.get("ct", 0), m.get("meta", {})
+            self.n, self.d, self.c, self.meta = m["n"], m["d"], m["cap"], m.get("meta", {})
         self.screen = None
         if self.meta.get("screen_fields"):
             fields = tuple(self.meta["screen_fields"])
@@ -613,25 +512,18 @@ class Tape:
                 raise ValueError("unsupported screen observation fields")
             self.screen = np.lib.format.open_memmap(os.path.join(path, "screen.npy"), mode="w+" if create else "r",
                                                     dtype=np.int16, shape=(self.c, self.n, len(fields)) if create else None)
-        if self.ct:
-            mode = "w+" if create else "r"
-            for k, shape, dt in (("tok", (self.ct, self.n, *GRID, K), np.int8), ("vw", (self.ct, self.n, 12 * K), np.float16), ("gtok", (NG, *GRID, K), np.int8), ("gid", (NG,), np.int64)):
-                setattr(self, k, np.lib.format.open_memmap(os.path.join(path, k + ".npy"), mode=mode, dtype=dt, shape=shape if create else None))
-            if create:
-                self.gid[:] = -1
         for k, spec in TAPE.items():
             shape, dt = ((self.d,), np.float16) if spec is None else spec
             f = os.path.join(path, k + ".npy")
             if not create and not os.path.exists(f):
-                setattr(self, k, np.full((self.c, self.n) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dt))
+                setattr(self, k, np.full((self.c, self.n) + shape, {"mu": np.nan}.get(k, 0), dt))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
         if create:
             self.ok[:] = False
-            self.ga[:] = -1
             with open(os.path.join(path, "meta.tmp"), "w") as f:
-                json.dump({"n": n, "d": d, "cap": cap, "ct": ct, "meta": self.meta}, f)
+                json.dump({"n": n, "d": d, "cap": cap, "meta": self.meta}, f)
             os.replace(os.path.join(path, "meta.tmp"), os.path.join(path, "meta.json"))
 
     @property
@@ -652,7 +544,7 @@ class Tape:
 
     def open(self, t):
         k = t % self.c
-        self.rew[k], self.cut[k], self.ok[k], self.gr[k], self.ga[k], self.gd[k] = 0.0, False, True, 0.0, -1, 255
+        self.rew[k], self.cut[k], self.ok[k] = 0.0, False, True
         self.won[k] = False
         if self.screen is not None:
             self.screen[k] = -1
@@ -681,16 +573,7 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def arrive(self, t, i, v):
-        if self.live(t):
-            self.gr[t % self.c, i] += v
-
-    def assign(self, gid, tokens):
-        self.gid[gid % NG] = -1
-        self.gtok[gid % NG] = tokens
-        self.gid[gid % NG] = gid
-
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None, readings=None, pain_level=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
@@ -698,18 +581,12 @@ class Tape:
             self.screen[k, :, :4] = readings
             if pain_level is not None:
                 self.screen[k, :, 6] = pain_level
-        if ga is not None:
-            self.ga[k] = ga
-        if gd is not None:
-            self.gd[k] = gd
-        if self.ct and tok is not None:
-            self.tok[t % self.ct], self.vw[t % self.ct] = tok, vw
         self.head[1:] = t + 1 if settled is None else settled
         self.head[0] = t + 1
 
 
 def replay_row(key, x):
-    if key in ("pad", "pads", "gd") and x.shape[-1] == 8:
+    if key == "pad" and x.shape[-1] == 8:
         return np.concatenate((x, np.full((*x.shape[:-1], NB - 7), 255, x.dtype)), -1)
     if key == "mu" and x.shape[-1] < NA + 1:
         n = x.shape[-1]
@@ -918,7 +795,7 @@ class Vault:
                     value = l[key][s - P:s + T + 1]
                 else:
                     value = l[key][idx]
-                    value[missing] = {"lid": -1, "cut": True, "ga": -1, "gd": 255}.get(key, 0)
+                    value[missing] = {"lid": -1, "cut": True}.get(key, 0)
                 out[key].append(value)
         return stack_replay(out)
 
@@ -1032,275 +909,3 @@ def reach_loss(net, bt, lam, D=1000.0, S=100.0, eps2=0.01):
     return loss, float(viol.detach()), {"reach_pair": float(dr.detach().median()), "reach_step": float(dt.detach().mean()) if len(dt) else 0.0, "reach_viol": float(viol.detach())}
 
 
-def time_quantile(logits, q=0.5):
-    c = logits.float().softmax(-1)[..., :-1].cumsum(-1)
-    edges = torch.tensor(TB, device=logits.device, dtype=torch.float32)
-    return torch.where(c[..., -1] < q, torch.full(c.shape[:-1], 2.0 * TB[-1], device=logits.device), edges[(c >= q).float().argmax(-1)])
-
-
-def first_hit(vw, goal, theta):
-    c = np.asarray(vw, np.float32) @ np.asarray(goal, np.float32)
-    hit = np.flatnonzero(c >= theta)
-    return int(hit[0]) if len(hit) else -1
-
-
-def chunk_logp(logits, bt):
-    if "pads" not in bt:
-        return logp(logits, bt["pad"], bt["fresh"])
-    p, b, _ = policy(logits)
-    H, m = bt["pads"].shape[1], bt["pm"].float()
-    return (pad_logp(p[:, None].expand(-1, H, -1), b[:, None].expand(-1, H, -1), bt["pads"]) * m).sum(1) / m.sum(1).clamp(min=1.0)
-
-
-def goal_action_logp(p, b, s, pad, fresh, clock):
-    timing = torch.where(fresh, s, 1 - s).clamp_min(1e-6).log()
-    return torch.where(fresh, pad_logp(p, b, pad), 0.0) + torch.where(clock, 0.0, timing)
-
-
-def goal_loss(net, bt, beta=1.0):
-    z = net.goal.encode(bt["x"], bt["g"], bt["h"])
-    tl, res = net.goal.time(z), net.goal.pad(z)
-    with torch.no_grad():
-        base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
-    j = bt["j"].float()
-    y = torch.bucketize(j, torch.tensor(TB, device=j.device, dtype=torch.float32))
-    w = bt["w"].float()
-    l_t = (F.cross_entropy(tl.float(), y, reduction="none") * w).sum() / w.sum().clamp(min=1.0)
-    pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
-    clock = bt.get("clock", torch.ones_like(bt["fresh"]))
-    choice = bt["pad"], bt["fresh"], clock
-    lp, lp0 = (goal_action_logp(*policy(lg), *choice) for lg in (base + res.float(), base))
-    with torch.no_grad():
-        wt = torch.exp((beta * (time_quantile(tl) - j) / j.clamp(min=4.0)).clamp(-2.0, 2.0)) * (pos & (bt["fresh"] | ~clock))
-    l_p = -(wt * lp).sum() / wt.sum().clamp(min=1e-6)
-    n = pos.float().sum().clamp(min=1.0)
-    st = {"goal_time": float(l_t.detach()), "goal_pad": float(l_p.detach()), "goal_gain": float(((lp - lp0).detach() * pos).sum() / n), "goal_pos": float(pos.float().mean()),
-          "goal_acc": float(((tl.argmax(-1) - y).abs() <= 1).float().mean()), "goal_res": float(res.detach().float().abs().mean())}
-    return l_t + l_p, st
-
-
-@torch.no_grad()
-def goal_gain(net, bt):
-    pos = (bt["j"] >= 1) & (bt["j"] <= TB[-1])
-    base = net.act(bt["h"].float(), bt["ef"], bt["rs"])
-    choice = bt["pad"], bt["fresh"], bt.get("clock", torch.ones_like(bt["fresh"]))
-    lp0 = goal_action_logp(*policy(base), *choice)
-    perm = torch.randperm(len(pos), device=pos.device)
-    out = {}
-    for name, g in (("real", bt["g"]), ("swapped", bt["g"][perm])):
-        tl, res = net.goal(bt["x"], g, bt["h"])
-        out[name] = float(((goal_action_logp(*policy(base + res.float()), *choice) - lp0) * pos).sum() / pos.float().sum().clamp(min=1.0))
-        out[name + "_time"] = float(time_quantile(tl)[pos].mean()) if bool(pos.any()) else 0.0
-    out["true_time"] = float(bt["j"].float()[pos].mean()) if bool(pos.any()) else 0.0
-    return out
-
-
-def goal_pairs(tapes, rng, B, theta, lag=400, far=0.25, H=8):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "clock", "j", "w", "pads", "pm")
-    out, tries = {k: [] for k in keys}, 0
-    tapes = [tp for tp in tapes if tp.ct]
-    while tapes and len(out["j"]) < B and tries < 30 * B:
-        tries += 1
-        tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag
-        if hi - lo < 64:
-            continue
-        b, t = int(rng.integers(tp.n)), int(rng.integers(lo, hi - 2))
-        cross = rng.random() < far
-        k = TB[-1] if cross else int(rng.integers(1, 31)) if rng.random() < 0.5 else int(np.exp(rng.uniform(np.log(30.0), np.log(float(TB[-1])))))
-        rows = np.arange(t, min(t + k, hi - 1) + 1)
-        rc = rows % tp.c
-        life = tp.lid[rc, b]
-        bad = (life != life[0]) | ~tp.lit[rc, b] | ~tp.ok[rc, b] | np.r_[False, tp.cut[rc[:-1], b]]
-        if bad[0]:
-            continue
-        if bad.any():
-            rows = rows[:int(np.argmax(bad))]
-        if len(rows) < 2:
-            continue
-        vw = np.array(tp.vw[rows % tp.ct, b], np.float32)
-        if cross:
-            tq = tapes[int(rng.integers(len(tapes)))]
-            if tq.t - lag - max(tq.t - tq.ct + 128, 1) < 64:
-                continue
-            b2, t2 = int(rng.integers(tq.n)), int(rng.integers(max(tq.t - tq.ct + 128, 1), tq.t - lag))
-            if not tq.lit[t2 % tq.c, b2] or (tq is tp and b2 == b and tq.lid[t2 % tq.c, b2] == life[0]):
-                continue
-            gv, g = np.array(tq.vw[t2 % tq.ct, b2], np.float32), np.array(tq.tok[t2 % tq.ct, b2])
-            if t2 <= tq.t - tq.ct:
-                continue
-        else:
-            gv, g = vw[-1], np.array(tp.tok[rows[-1] % tp.ct, b])
-        j = first_hit(vw, gv, theta)
-        if j < 0 and len(rows) <= TB[-1]:
-            continue
-        k0, jj = t % tp.c, 999 if j < 0 else j
-        prev, nxt = np.arange(t - EFF, t) % tp.c, np.arange(t, t + H)
-        pm = np.cumprod((np.arange(H) < min(jj, len(rows))) & (nxt <= rows[-1])).astype(bool)
-        item = (("x", np.array(tp.tok[t % tp.ct, b])), ("g", g), ("h", np.array(tp.h[k0, b])), ("ef", (tp.pad[prev, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1)), ("rs", np.array(tp.rs[k0, b])),
-                ("pad", np.array(tp.pad[k0, b])), ("fresh", np.array(tp.fresh[k0, b])), ("clock", tp.mu.shape[-1] not in (STICK + 8, NA + 1) or not 0 < tp.mu[k0, b, -1] < 1),
-                ("j", np.array(jj)), ("w", np.array(0.3 if j < 0 else 1.0)), ("pads", np.array(tp.pad[nxt % tp.c, b])), ("pm", pm))
-        if t - EFF <= tp.t - tp.ct:
-            continue
-        for key, v in item:
-            out[key].append(v)
-    return stack_replay(out) if len(out["j"]) >= B // 2 else None
-
-
-def goal_windows(tapes, rng, B, T, lag=400):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut", "gd")
-    out, tries = {k: [] for k in keys}, 0
-    tapes = [tp for tp in tapes if tp.ct and tp.mu.shape[-1] in (STICK + 8, NA + 1)]
-    while tapes and len(out["m"]) < B and tries < 8:
-        tries += 1
-        tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag - T
-        if hi - lo < 64:
-            continue
-        bs, ts = rng.integers(tp.n, size=256 * B), rng.integers(lo, hi, size=256 * B)
-        ga0 = tp.ga[ts % tp.c, bs]
-        for i in np.flatnonzero((ga0 >= 0) & tp.ok[ts % tp.c, bs])[:B - len(out["m"])]:
-            b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
-            g = np.array(tp.gtok[gid % NG])
-            if int(tp.gid[gid % NG]) != gid:
-                continue
-            rows = np.arange(t, t + T + 1)
-            rc = rows % tp.c
-            cut = np.array(tp.cut[rc, b])
-            m = np.cumprod((tp.ga[rc, b] == gid) & tp.ok[rc, b] & ~np.r_[False, cut[:-1]]).astype(bool)
-            allp = (tp.pad[np.arange(t - EFF, t + T + 1) % tp.c, b, 1:1 + NB] > 0).astype(np.float32)
-            ef = np.stack([allp[q:q + EFF].reshape(-1) for q in range(T + 1)])
-            item = (("x", np.array(tp.tok[rows % tp.ct, b])), ("g", g), ("h", np.array(tp.h[rc, b])), ("ef", ef), ("rs", np.array(tp.rs[rc, b])), ("pad", np.array(tp.pad[rc, b])), ("fresh", np.array(tp.fresh[rc, b])),
-                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.array(tp.gr[rc, b])), ("m", m), ("cut", cut), ("gd", np.array(tp.gd[rc, b])))
-            if t - EFF <= tp.t - tp.ct:
-                continue
-            for key, v in item:
-                out[key].append(v)
-    return stack_replay(out) if len(out["m"]) >= max(2, B // 4) else None
-
-
-def goal_decisions(tapes, rng, B, D, hold, lag=400, gamma=0.98):
-    keys = ("x", "g", "h", "ef", "rs", "pad", "fresh", "mu", "gr", "m", "cut", "gd")
-    out, tries = {k: [] for k in keys}, 0
-    tapes = [tp for tp in tapes if tp.ct]
-    w = gamma ** np.arange(hold)
-    while tapes and len(out["m"]) < B and tries < 8:
-        tries += 1
-        tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 128, EFF + 1), tp.t - lag - hold * D
-        if hi - lo < 64:
-            continue
-        bs, ts = rng.integers(tp.n, size=256 * B), rng.integers(lo, hi, size=256 * B)
-        ga0 = tp.ga[ts % tp.c, bs]
-        for i in np.flatnonzero((ga0 >= 0) & tp.fresh[ts % tp.c, bs])[:B - len(out["m"])]:
-            b, t, gid = int(bs[i]), int(ts[i]), int(ga0[i])
-            g = np.array(tp.gtok[gid % NG])
-            if int(tp.gid[gid % NG]) != gid:
-                continue
-            every = np.arange(t, t + hold * D + 1) % tp.c
-            on = np.cumprod((tp.ga[every, b] == gid) & tp.ok[every, b] & ~np.r_[False, tp.cut[every[:-1], b]]).astype(bool)
-            if tp.mu.shape[-1] not in (STICK + 8, NA + 1) or not (tp.mu[every[on], b, -1] == (np.flatnonzero(on) % hold == 0)).all():
-                continue
-            rows = t + hold * np.arange(D + 1)
-            rc = rows % tp.c
-            m = np.cumprod(on[::hold] & tp.fresh[rc, b]).astype(bool)
-            pay = (np.array(tp.gr[every[:-1], b]) * on[:-1]).reshape(D, hold) @ w
-            ef = np.stack([(tp.pad[np.arange(q - EFF, q) % tp.c, b, 1:1 + NB] > 0).astype(np.float32).reshape(-1) for q in rows])
-            item = (("x", np.array(tp.tok[rows % tp.ct, b])), ("g", g), ("h", np.array(tp.h[rc, b])), ("ef", ef), ("rs", np.array(tp.rs[rc, b])), ("pad", np.array(tp.pad[rc, b])), ("fresh", m.copy()),
-                    ("mu", np.array(tp.mu[rc, b])), ("gr", np.r_[pay, 0.0].astype(np.float32)), ("m", m), ("cut", np.zeros(D + 1, bool)), ("gd", np.array(tp.gd[rc, b])))
-            if t - EFF <= tp.t - tp.ct:
-                continue
-            for key, v in item:
-                out[key].append(v)
-    return stack_replay(out) if len(out["m"]) >= max(2, B // 4) else None
-
-
-def goal_rl_loss(net, bt, gamma=0.98, lam=0.95, ent_w=1e-2, gain=1.0, steer=0.0, shrink=0.2, shape=0.0, adv_sd=0.0, pg_w=0.5, plan=0.0, donor=0.0):
-    B, T1 = bt["m"].shape
-    T = T1 - 1
-    g = bt["g"][:, None].expand(-1, T1, -1, -1, -1).flatten(0, 1)
-    z = net.goal.encode(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1))
-    res, val = net.goal.pad(z), net.goal.value(z).squeeze(-1)
-    with torch.no_grad():
-        base = net.act(bt["h"].flatten(0, 1).float(), bt["ef"].flatten(0, 1), bt["rs"].flatten(0, 1).float())
-        plain = base
-        if steer:
-            base = base + steer * F.pad(net.goal.steer(z, plain), (0, NB + 1))
-        if plan:
-            base = base + plan * F.pad(net.flow.plan(bt["x"].flatten(0, 1), g, bt["h"].flatten(0, 1), plain).float(), (0, NB + 1))
-        if donor and "gd" in bt:
-            gd = bt["gd"].flatten(0, 1).long()
-            has = (gd[:, 0] < STICK).float()[:, None]
-            bits = (2.0 * (gd[:, 1:] > 0).float() - 1.0).masked_fill(gd[:, 1:] == 255, 0)
-            bump = torch.cat([F.one_hot(gd[:, 0].clamp(max=STICK - 1), STICK).float(), bits, torch.zeros(len(gd), 1, device=gd.device)], -1)
-            base = base + donor * has * bump
-    lg, v = (base + gain * res.float()).view(B, T1, -1)[:, :T], 2.0 * torch.tanh(val.float()).view(B, T1)
-    a, valid = bt["pad"][:, :T], bt["m"][:, :T]
-    fresh, mu = bt["fresh"][:, :T], bt["mu"][:, :T].float()
-    logged = mu.isfinite().all(-1) & (mu[..., :STICK].sum(-1) > 0)
-    valid = valid & logged
-    clock = (mu[..., NA] == 0) | (mu[..., NA] == 1) if mu.shape[-1] > NA else torch.zeros_like(fresh)
-    draw, decision = (fresh & valid).float(), ((fresh | ~clock) & valid).float()
-    p, b, s = policy(lg)
-    lp = goal_action_logp(p, b, s, a, fresh, clock)
-    lmu = goal_action_logp(mu[..., :STICK], mu[..., STICK:NA], switch_of(mu), a, fresh, clock)
-    rho = torch.where(logged, (lp.detach() - lmu).clamp(max=20).exp(), 0.0)
-    valid = valid.float()
-    disc = gamma * (bt["m"][:, 1:] & ~bt["cut"][:, :T]).float()
-    r = bt["gr"][:, :T].float() * valid
-    if shape:
-        with torch.no_grad():
-            near = -(net.goal.time(z).float().softmax(-1) * torch.arange(NT, device=z.device)).sum(-1).view(B, T1) / (NT - 1)
-            r = r + shape * (disc * near[:, 1:] - near[:, :T]) * valid
-    vs, adv = vtrace(v.detach(), r, disc, rho * valid, lam)
-    n, nd, choices = valid.sum().clamp(min=1.0), draw.sum().clamp(min=1.0), decision.sum().clamp(min=1.0)
-    l_v = (((v[:, :T] - vs) ** 2) * valid).sum() / n
-    rms = (((adv ** 2) * decision).sum() / choices).sqrt()
-    sd = torch.as_tensor(adv_sd, device=adv.device).clamp(min=1e-3) if adv_sd else rms.clamp(min=1e-3)
-    l_pg = -pg_w * (rho.clamp(max=1.0) * (adv / sd).clamp(-5.0, 5.0) * lp * decision).sum() / choices
-    l_ent = ((p * p.log()).sum(-1) * draw).sum() / nd
-    every = net.goal.held(z).float().view(B, T1, STICK)[:, :T]
-    taken = every.gather(-1, a[..., :1].long()).squeeze(-1)
-    l_h = (F.smooth_l1_loss(taken, adv / sd, reduction="none") * draw).sum() / nd + shrink * ((every ** 2).mean(-1) * valid).sum() / n
-    with torch.no_grad():
-        fit = 1.0 - (((taken - adv / sd) ** 2) * draw).sum() / (((adv / sd) ** 2) * draw).sum().clamp(min=1e-6)
-    st = {"gr_v": float(l_v.detach()), "gr_pg": float(l_pg.detach()), "gr_rows": float(valid.sum()), "gr_draws": float(draw.sum()), "gr_pay": float(r.sum() / B), "gr_vmean": float((v[:, :T].detach() * valid).sum() / n),
-          "gr_rho": float((rho * decision).sum() / choices), "gr_adv": float(rms), "held_fit": float(fit), "held_spread": float((every.detach().std(-1) * valid).sum() / n)}
-    return l_v + l_pg + ent_w * l_ent + l_h, st
-
-
-def flow_pairs(tapes, rng, B, hold):
-    out = {k: [] for k in ("x", "y", "h", "pad")}
-    tapes = [tp for tp in tapes if tp.ct]
-    tries = 0
-    while tapes and len(out["h"]) < B and tries < 6:
-        tries += 1
-        tp = tapes[int(rng.integers(len(tapes)))]
-        lo, hi = max(tp.t - tp.ct + 128, 1), tp.t - 64 - hold
-        if hi - lo < 64:
-            continue
-        bs, ts = rng.integers(tp.n, size=8 * B), rng.integers(lo, hi, size=8 * B)
-        span = (ts[:, None] + np.arange(hold + 1)[None]) % tp.c
-        pads = tp.pad[span, bs[:, None]]
-        good = (pads[:, :hold] == pads[:, :1]).all((1, 2)) & tp.lit[span, bs[:, None]].all(1) & tp.ok[span, bs[:, None]].all(1) & (tp.lid[span, bs[:, None]] == tp.lid[span[:, :1], bs[:, None]]).all(1) & ~tp.cut[span[:, :-1], bs[:, None]].any(1)
-        for i in np.flatnonzero(good)[:B - len(out["h"])]:
-            b, t = int(bs[i]), int(ts[i])
-            item = (np.array(tp.tok[t % tp.ct, b]), np.array(tp.tok[(t + hold) % tp.ct, b]), np.array(tp.h[t % tp.c, b]), np.array(tp.pad[t % tp.c, b]))
-            if t <= tp.t - tp.ct:
-                continue
-            for key, v in zip(("x", "y", "h", "pad"), item):
-                out[key].append(v)
-    return stack_replay(out) if len(out["h"]) >= B // 4 else None
-
-
-def flow_loss(net, bt):
-    x, y, h, pad = bt["x"], bt["y"], bt["h"], bt["pad"]
-    seen, w = field(x, y, net.flow.where)
-    z = net.flow.scene(x, h).float()
-    out = net.flow(z, pad[:, 0].long(), ((pad[:, 1:] > 0) & (pad[:, 1:] != 255)).float())
-    loss = (F.smooth_l1_loss(out.float(), seen, reduction="none", beta=0.05).sum(-1) * w).sum() / w.sum().clamp(min=1.0)
-    with torch.no_grad():
-        fit = 1.0 - (((out.float() - seen) ** 2).sum(-1) * w).sum() / ((seen ** 2).sum(-1) * w).sum().clamp(min=1e-6)
-        err = (((net.flow.every(z[:32], torch.zeros(len(z[:32]), NB, device=x.device)) - seen[:32, None]) ** 2).sum(-1) * w[:32, None]).sum(-1) / w[:32].sum(-1, keepdim=True).clamp(min=1e-3)
-        net.flow.spread.mul_(0.99).add_(0.01 * err.std(-1).mean())
-    return loss, {"flow_loss": float(loss.detach()), "flow_fit": float(fit), "flow_rows": float(len(x)), "flow_spread": float(net.flow.spread)}

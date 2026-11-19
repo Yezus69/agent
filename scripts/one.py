@@ -17,8 +17,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, fit_bootstrap, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
-                             mem_tick, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view, weights_hash)
+from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, fit_bootstrap,
+                             mem_tick, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -32,7 +32,7 @@ def jsonl(path, row):
 
 
 def recipe(a, pain_weights=None):
-    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"cell_view": 1} if a.reach_tau > 0 else {})
     if a.pain_reader:
         reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
     return reward
@@ -112,7 +112,7 @@ class Telem:
         self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
         self.dir.mkdir(parents=True, exist_ok=True)
 
-    def add(self, t, tel, reach=None, deep=None):
+    def add(self, t, tel, reach=None):
         if not self.rows:
             self.k0 = t
         row = dict(level=tel["level"].astype(np.int16), pos=np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), health=tel["health"].astype(np.int16),
@@ -121,8 +121,6 @@ class Telem:
             row["cam_yaw"] = tel["cam_yaw"].astype(np.int16)
         if reach is not None:
             row["reach"] = reach.astype(np.float16)
-        if deep is not None:
-            row["deep"] = deep.astype(np.float32)
         self.rows.append(row)
         if len(self.rows) >= 600:
             self.flush()
@@ -271,10 +269,9 @@ def _play(a):
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
-    rng, gen = np.random.default_rng(a.seed), torch.Generator(device=dev).manual_seed(a.seed)
+    gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0, missing = load_net(a.ckpt, "cpu")
     start_updates = int(s0.get("rl_updates", 0))
-    theta = a.goal_theta or float(s0.get("theta", 0.85))
     old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
     del s0
     if any(k.startswith("reach.") for k in missing):
@@ -294,7 +291,7 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields}, ct=a.tok_cap)
+                    meta={"trunk": signature, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
@@ -312,7 +309,7 @@ def _play(a):
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
     return_sensors = senses.identity + [weights_hash(health.state_dict(), ("",))] if return_policy else None
-    if a.rt and a.frozen and a.goal_p == 0:
+    if a.rt and a.frozen:
         warm_player(net, senses, health, env.frame_hw, dev)
     pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, cap=36000 if pool is not None and not a.reach_tau else 0, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
     telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
@@ -325,34 +322,6 @@ def _play(a):
     acc = collections.Counter()
     total_pay = collections.Counter()
     screen_returns = np.zeros((n, 2), np.int64)
-    if a.goal_p > 0 and tape is not None and (not a.tok_cap or a.rt):
-        raise SystemExit("goal practice on a tape needs --tok-cap and lock-step play")
-    RL = a.goal_ring if a.goal_p > 0 else 1
-    gen2 = torch.Generator(device=dev).manual_seed(a.seed + 1)
-    proposer = None
-    if a.goal_propose:
-        from couch.agent.propose import Continuation, Proposer
-        proposer = Proposer.load(a.goal_propose, dev)
-    lag_lo, lag_hi = (int(v) for v in a.goal_lag.split(","))
-    arms = np.array([float(v) for v in a.goal_arms.split(",")]) / sum(float(v) for v in a.goal_arms.split(","))
-    fw_lo, fw_hi = (int(v) for v in a.goal_ahead.split(","))
-    ring_tok, ring_vw = torch.zeros(RL, n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(RL, n, 12 * K, device=dev, dtype=torch.float16)
-    ring_lid, ring_ok = np.full((RL, n), -1, np.int64), torch.zeros(RL, n, dtype=torch.bool, device=dev)
-    g_on, g_cmd, g_id, g_dead, g_lid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, -1, np.int64)
-    g_hit, g_don, g_gt, g_depth, chain = np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.full(n, -1, np.int64), np.zeros(n, np.int64), {}
-    g_hold, on, g_best, g_first = np.zeros(n, np.int64), np.zeros(0, np.int64), np.zeros(n), np.zeros(n)
-    ring_new, recent, cols = np.zeros((RL, n), bool), torch.arange(min(300, RL), device=dev), torch.arange(n, device=dev)
-    ring_deep, deep = torch.full((RL, n), 1e9, device=dev), np.zeros(n, np.float32)
-    ring_fut, deep_ok, deep_lid, behind = torch.full((RL, n), -1.0, device=dev), np.ones(n, bool), np.full(n, -1, np.int64), torch.arange(1, min(a.goal_far, RL - 1) + 1, device=dev)
-    ring_pad, g_did = torch.zeros(RL, n, 1 + NB, dtype=torch.long, device=dev), np.full((n, 1 + NB), 255, np.uint8)
-    g_tok, g_vw = torch.zeros(n, *GRID, K, dtype=torch.int8, device=dev), torch.zeros(n, 12 * K, device=dev)
-    g_info, g_seq = [None] * n, 0
-    atlas = None
-    if a.atlas:
-        from couch.agent.atlas import Atlas
-        atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap, area=a.goal_area)
-    at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
-    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
@@ -434,223 +403,9 @@ def _play(a):
                 h, mem = mem_tick(net, h, mem)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
-                res = None
-                g_did[:] = 255
-                solid = np.zeros(n, bool)
-                vw = view(tok) if a.goal_p > 0 or a.tok_cap or atlas is not None else None
-                if atlas is not None:
-                    born = np.asarray(first, bool) | (t == 0)
-                    at_ds[born], at_ok[born] = 0.0, True
-                    died = (lid != at_lid) & ~born & (at_lid >= 0)
-                    at_ok[died] = False
-                    at_best[born | died] = np.nan                                       # every life is paid from where it starts: its first read sets the record
-                    seen_now = lit & ~born
-                    free = seen_now & (~at_was | died)
-                    d_now = atlas.step(vw.float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, free, at_ds, at_ok, at_firm)
-                    has = np.isfinite(d_now)
-                    won = np.where(has & np.isfinite(at_best) & ~free, np.maximum(d_now - at_best, 0.0), 0.0)   # a depth read after darkness sets the record, it is never paid
-                    at_best = np.where(has, np.fmax(at_best, d_now), at_best)
-                    at_was, at_lid, at_deep = seen_now | born, lid.copy(), np.where(has, d_now, -1.0).astype(np.float32)
-                    acc["at_depth"] += float(d_now[has].sum())
-                    acc["at_n"] += int(has.sum())
-                    acc["at_lit"] += int(seen_now.sum())
-                    acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
-                    acc["at_views"], acc["at_refused"], acc["at_lost"] = atlas.n, atlas.full, atlas.lost
-                    if a.deep_pay:
-                        for i in np.flatnonzero(won > 0):
-                            pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
-                if a.goal_p > 0:
-                    near = (vw * g_vw).sum(-1).float().cpu().numpy()
-                    g_best = np.where(g_on & lit, np.maximum(g_best, near), g_best)
-                    for i in np.flatnonzero(g_on):
-                        why = "restart" if first[i] else "death" if lid[i] != g_lid[i] else "dark" if not lit[i] else None
-                        if why is None and near[i] >= theta and g_hit[i] < 0:
-                            g_hit[i] = t
-                            if g_cmd[i] and tape is not None:
-                                tape.arrive(t - 1, int(i), 1.0)
-                        if why is None and (t >= g_dead[i] or (g_hit[i] >= 0 and not a.goal_exam)):
-                            why = "arrived" if g_hit[i] >= 0 else "timeout"
-                        if why is None:
-                            continue
-                        acc["g_" + why] += 1
-                        acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_{'hit' if g_hit[i] >= 0 else 'miss'}"] += 1
-                        jsonl(run / "events.jsonl", g_info[i] | {"end": int(t), "why": why, "hit": int(g_hit[i]), "first": round(float(g_first[i]), 3), "best": round(float(g_best[i]), 3)})
-                        acc[f"g_{g_info[i]['source']}_{'on' if g_cmd[i] else 'off'}_gain"] += float(g_best[i] - g_first[i])
-                        if why == "arrived" and g_cmd[i] and a.goal_chain and not a.goal_exam and g_info[i]["source"] != "past":
-                            chain[int(i)] = (int(g_don[i]), int(g_gt[i]), int(g_depth[i]) + 1, g_info[i]["arm"])
-                        elif why == "timeout" and g_cmd[i] and a.goal_recover and not a.goal_exam and g_info[i]["source"] != "past":
-                            j = int(g_don[i])
-                            around = np.arange(max(g_gt[i] - a.goal_recover, t - RL + 1), min(g_gt[i] + a.goal_recover, t - 1))
-                            around = around[ring_lid[around % RL, j] == ring_lid[g_gt[i] % RL, j]]
-                            if len(around):
-                                cs = (ring_vw[torch.as_tensor(around % RL, device=dev), j].float() @ vw[i].float()).float()
-                                if float(cs.max()) >= a.goal_overlap:
-                                    chain[int(i)] = (j, int(around[int(cs.argmax())]), int(g_depth[i]) + 1, g_info[i]["arm"])
-                                    acc["g_recover"] += 1
-                        g_on[i], g_cmd[i], g_id[i] = False, False, -1
-                    k = t % RL
-                    stored = lit & ~np.asarray(first, bool)
-                    ring_tok[k], ring_vw[k], ring_lid[k], ring_ok[k] = tok, vw.half(), np.where(stored, lid, -1), torch.as_tensor(stored, device=dev)
-                    draw, match = np.flatnonzero(~g_on & stored & (rng.random(n) < a.goal_p)), None
-                    if a.goal_exam != 1 and (len(draw) or not a.goal_exam):
-                        match = (vw.half() @ ring_vw.view(RL * n, -1).T).float().masked_fill(~ring_ok.view(-1), -1.0)
-                        if not a.goal_exam:
-                            match.view(n, RL, n)[cols[:, None], ((t - recent) % RL)[None, :], cols[:, None]] = -1.0
-                            ring_new[k] = stored & ((match >= a.goal_place).sum(-1).cpu().numpy() < a.goal_new)
-                            acc["g_new"] += int(ring_new[k].sum())
-                            ring_deep[k], ring_fut[k], dflat = 1e9, -1.0, ring_deep.view(-1)
-                            others = match.view(n, RL, n).clone()
-                            others[cols, :, cols] = -1.0
-                            top = others.view(n, -1).topk(8, dim=1)
-                            seen, td = top.values >= a.goal_area, dflat[top.indices]
-                            exact = torch.where(match >= theta, dflat[None], torch.full_like(match, 1e9)).min(-1).values.cpu().numpy()
-                            mid = torch.where(seen & (td < 1e8), td, torch.full_like(td, float("nan"))).nanmedian(dim=1).values.nan_to_num(1e9).cpu().numpy()
-                            deep_ok = np.where(np.asarray(first, bool), True, np.where(lid != deep_lid, False, deep_ok))
-                            deep, deep_lid = np.where(np.asarray(first, bool), 0.0, deep), lid.copy()
-                            cand = np.minimum(np.where(deep_ok, deep + 1.0, 1e9), np.minimum(exact, mid))
-                            solid = stored & seen[:, 0].cpu().numpy() & (cand < 1e8)
-                            deep = np.where(solid, cand, deep).astype(np.float32)
-                            deep_ok |= solid
-                            ring_deep[k] = torch.as_tensor(np.where(solid, deep, 1e9), device=dev)
-                            for i in np.flatnonzero(solid):
-                                late = top.indices[i][seen[i]]
-                                dflat[late[dflat[late] >= 1e8]] = float(deep[i])
-                            rows = ((t - behind) % RL)[:, None].expand(-1, n)
-                            mine = torch.as_tensor(ring_lid[((t - behind.cpu().numpy()) % RL)] == lid[None, :], device=dev) & torch.as_tensor(solid, device=dev)[None]
-                            ring_fut[rows[mine], cols[None].expand_as(rows)[mine]] = torch.maximum(ring_fut[rows[mine], cols[None].expand_as(rows)[mine]], torch.as_tensor(deep, device=dev)[None].expand_as(rows)[mine])
-                            acc["g_deep"] += float(deep[solid].sum())
-                            acc["g_deep_n"] += int(solid.sum())
-                            acc["g_lit_n"] += int(stored.sum())
-                            acc["g_deepest"] = max(acc["g_deepest"], float(deep[solid].max()) if solid.any() else 0.0)
-
-                    def carrot(i, j, s_):
-                        span = np.arange(s_ + fw_lo, min(s_ + fw_hi, t - 1) + 1)
-                        if not len(span):
-                            return 0
-                        cs = (ring_vw[torch.as_tensor(span % RL, device=dev), j].float() @ vw[i].float()).float().cpu().numpy()
-                        seen_ = np.flatnonzero((cs < theta - 0.1) & (cs >= a.goal_overlap))
-                        far = np.flatnonzero(cs < theta - 0.1)
-                        acc["g_carrot_none"] += not len(far)
-                        return int(span[seen_[-1]] - s_) if len(seen_) else int(span[far[0]] - s_) if len(far) else 0
-
-                    def ahead(i, hits):
-                        found, led = [], bool(a.goal_deep) and not a.goal_exam and rng.random() < a.goal_lead
-                        some = hits[ring_fut.view(-1)[hits].topk(min(16, len(hits))).indices] if led and len(hits) else hits[torch.randperm(len(hits), device=dev, generator=gen2)[:16]]
-                        for c in some.tolist():
-                            ks, j = divmod(c, n)
-                            s_ = t - ((t - ks) % RL)
-                            fw = carrot(i, j, s_) if a.goal_carrot else min(int(rng.integers(fw_lo, fw_hi + 1)), t - 1 - s_)
-                            kg = (s_ + fw) % RL
-                            if fw < fw_lo or (j == i and ring_lid[ks, j] == lid[i]) or (ring_lid[np.arange(s_, s_ + fw + 1) % RL, j] != ring_lid[ks, j]).any() or float((vw[i] * ring_vw[kg, j]).sum()) >= theta - 0.1:
-                                continue
-                            on_ = np.arange(s_ + 1, min(s_ + a.goal_far, t)) % RL
-                            if a.goal_deep:
-                                later = ring_deep[torch.as_tensor(on_[ring_lid[on_, j] == ring_lid[ks, j]], device=dev), j]
-                                found.append((float(later[later < 1e8].max()) - float(deep[i]) if bool((later < 1e8).any()) else -1e9, s_ + fw, j, kg))
-                            else:
-                                found.append((bool((ring_new[on_, j] & (ring_lid[on_, j] == ring_lid[ks, j])).any()), s_ + fw, j, kg))
-                        if led and found:
-                            acc["g_lead"] += 1
-                            found = [max(found, key=lambda f: f[0])] + found
-                            return [f[1:] for f in found]
-                        lead = [f for f in found if f[0]]
-                        if proposer is not None and found and not a.goal_exam and rng.random() < a.goal_lead:
-                            best = proposer.choose(t, vw[i], [Continuation.from_ring(t, f[2], f[1], ring_tok, ring_vw, ring_lid, ring_new) for f in found])
-                            acc["g_proposed"] += 1
-                            found = [f for f in found if (f[1], f[2]) == (best.tick, best.body)] + found
-                        elif lead and not a.goal_exam and rng.random() < a.goal_lead:
-                            acc["g_lead"] += 1
-                            found = [lead[int(rng.integers(len(lead)))]] + found
-                        return [f[1:] for f in found]
-
-                    def assign(i, picks, source, depth=0, arm0=None):
-                        nonlocal g_seq
-                        arm, pick = arm0 or "a", 0
-                        info = {"kind": "reach", "body": i, "tick": int(t), "source": source, "goal_ticks": [int(q[0]) for q in picks] + [-1] * (2 - len(picks)), "goal_bodies": [int(q[1]) for q in picks] + [-1] * (2 - len(picks)),
-                                "deadline": int(t + a.goal_dead), "id": int(g_seq), "depth": depth}
-                        subs = [np.flatnonzero((ring_lid[q[2]] >= 0) & (np.arange(n) != q[1])) for q in picks] if a.goal_exam else []
-                        if a.goal_exam:
-                            if n > 1 and any(len(u) == 0 for u in subs):
-                                return
-                            arm = ("a", "b", "off", "swap")[int(rng.choice(4, p=(0.35, 0.35, 0.15, 0.15) if n > 1 else (0.4, 0.4, 0.2, 0.0)))]
-                            info["assigned"] = arm if arm in ("a", "b") else ("a", "b")[int(rng.integers(2))]
-                            pick = int(info["assigned"] == "b")
-                        elif not depth and rng.random() < a.goal_off:
-                            arm = "off"
-                        elif not depth and source != "past":
-                            arm = ("a", "d", "m")[int(rng.choice(3, p=arms))]
-                        g_t, j, kg = picks[pick]
-                        src = int(rng.choice(subs[pick])) if arm == "swap" else j
-                        g_on[i], g_cmd[i], g_id[i], g_dead[i], g_lid[i], g_hit[i], g_don[i], g_gt[i], g_depth[i], g_hold[i] = True, arm != "off", g_seq, t + a.goal_dead, lid[i], -1, j, g_t, depth, 0
-                        g_tok[i], g_vw[i] = ring_tok[kg, src], ring_vw[kg, j].float()
-                        g_first[i] = g_best[i] = float((vw[i] * g_vw[i]).sum())
-                        g_info[i] = info | {"arm": arm}
-                        if tape is not None and g_cmd[i]:
-                            tape.assign(int(g_seq), g_tok[i].cpu().numpy())
-                        g_seq += 1
-                        acc["g_start"] += 1
-
-                    for i, (j, g0, depth, arm0) in list(chain.items()):
-                        del chain[i]
-                        g1 = g0 + carrot(i, j, g0) if a.goal_carrot else min(g0 + int(rng.integers(fw_lo, fw_hi + 1)), t - 1)
-                        if g_on[i] or not stored[i] or g1 - g0 < fw_lo or g0 <= t - RL or (ring_lid[np.arange(g0, g1 + 1) % RL, j] != ring_lid[g0 % RL, j]).any() or ring_lid[g0 % RL, j] < 0:
-                            continue
-                        if float((vw[i] * ring_vw[g1 % RL, j]).sum()) < theta - 0.1:
-                            assign(i, [(g1, j, g1 % RL)], "chain", depth, arm0)
-                    for i in draw:
-                        i, picks, source = int(i), [], "fork"
-                        if g_on[i]:
-                            continue
-                        if match is not None:
-                            for g_t, j, kg in ahead(i, torch.nonzero(match[i] >= (a.goal_match or theta)).flatten()):
-                                if not picks or ((j, int(ring_lid[kg, j])) != (picks[0][1], int(ring_lid[picks[0][2], picks[0][1]])) and float((ring_vw[kg, j].float() * ring_vw[picks[0][2], picks[0][1]].float()).sum()) < (a.goal_apart or theta - 0.1)):
-                                    picks.append((g_t, j, kg))
-                                if len(picks) == (2 if a.goal_exam == 2 else 1):
-                                    break
-                        if not picks and a.goal_exam != 2 and (a.goal_exam == 1 or rng.random() < a.goal_past):
-                            source = "past"
-                            for la in rng.integers(lag_lo, lag_hi + 1, 2).tolist():
-                                kg = (t - la) % RL
-                                if (ring_lid[np.arange(t - la, t + 1) % RL, i] == lid[i]).all() and float((vw[i] * ring_vw[kg, i]).sum()) < theta - 0.1 and (not picks or (abs(t - la - picks[0][0]) >= 20 and float((ring_vw[kg, i].float() * ring_vw[picks[0][2], i].float()).sum()) < (a.goal_apart or theta - 0.1))):
-                                    picks.append((t - la, i, kg))
-                                if not a.goal_exam:
-                                    break
-                        if len(picks) == (2 if a.goal_exam else 1):
-                            assign(i, picks, source)
-                    on = np.flatnonzero(g_on & g_cmd)
-                    if len(on):
-                        idx = torch.as_tensor(on, device=dev)
-                        z = net.goal.encode(tok[idx], g_tok[idx], h[idx])
-                        res = torch.zeros(n, NA + 1, device=dev)
-                        res[idx] = a.goal_gain * net.goal.pad(z).float()
-                        if a.goal_steer:
-                            res[idx, :STICK] += a.goal_steer * net.goal.steer(z, net.act(h[idx], ef[idx], rs[idx]))
-                        if a.goal_plan:
-                            res[idx, :STICK] += a.goal_plan * net.flow.plan(tok[idx], g_tok[idx], h[idx], net.act(h[idx], ef[idx], rs[idx])).float()
-                        for i in on:
-                            if g_info[i]["arm"] == "d":
-                                res[i] = 0.0
-                        if a.goal_donor:
-                            for q, i in enumerate(on):
-                                if g_info[i]["source"] == "past" or g_info[i]["arm"] == "m":
-                                    continue
-                                j, back = int(g_don[i]), np.arange(max(g_gt[i] - fw_hi, t - RL + 1), g_gt[i])
-                                back = back[ring_lid[back % RL, j] == ring_lid[g_gt[i] % RL, j]]
-                                if not len(back):
-                                    continue
-                                rows_ = torch.as_tensor(back % RL, device=dev)
-                                u = rows_[int((ring_vw[rows_, j].float() @ vw[i].float()).float().argmax())]
-                                did = ring_pad[u, j]
-                                res[i, did[0]] += a.goal_donor
-                                res[i, STICK:NA] += a.goal_donor * (2.0 * (did[1:] > 0).float() - 1.0)
-                                g_did[i] = did.cpu().numpy().astype(np.uint8)
-                lg = net.act(h, ef, rs, res).float()
+                lg = net.act(h, ef, rs).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             fresh = sw.cpu().numpy()
-            clock = np.flatnonzero(g_on) if a.goal_hold and a.goal_p > 0 else on[:0]
-            if len(clock):
-                fresh[clock] = g_hold[clock] <= 0
-                g_hold[clock] = np.where(fresh[clock], a.goal_hold - 1, g_hold[clock] - 1)
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
             if stuck.any():
                 env.restart(stuck)
@@ -662,7 +417,7 @@ def _play(a):
                 pain_level = pain_reader(shown)
                 lost, back = charge(t, pain_level, first, dark)
             sent = env.submitted_sequences() if a.rt and tape is not None else None
-            tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 or (tape is not None and a.tok_cap) else None
+            tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 else None
             if keep is not None:
                 keep.add(t, tokens, prev_pad, sc, first, lit, lid)
             gain = reach.step(net, h, lit, tokens)
@@ -684,19 +439,15 @@ def _play(a):
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 if drawn_buttons < NB:
                     mu[:, STICK + drawn_buttons:NA] = 0
-                mu[clock, NA] = fresh[clock]
                 oldest = max(0, t - tape.c + 1)
                 settled = [min(u, max(0, t + 2 - pain.hold), senses.sense.sure(i, t, max(oldest, start[i])))
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
-                          tok=tokens if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did,
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
-            telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else np.where(solid, deep, -1.0))
+            telem.add(t, env.telem(), a.reach_pay * gain)
             prev_pad = applied
-            if a.goal_p > 0:
-                ring_pad[t % RL] = torch.as_tensor(applied.astype(np.int64), device=dev)
             acc["ticks"] += n
             acc["fresh"] += int(fresh.sum())
             t += 1
@@ -727,10 +478,8 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
-                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "deep_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
-                       "atlas": {k[3:]: round(acc[k], 1) for k in sorted(acc) if k.startswith("at_")},
-                       "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2),
-                       "goals": {k[2:]: acc[k] for k in sorted(acc) if k.startswith("g_")}}
+                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
+                       "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -739,8 +488,6 @@ def _play(a):
                 print(json.dumps(row), flush=True)
                 acc, t_log = collections.Counter(), now
     finally:
-        for i in np.flatnonzero(g_on):
-            jsonl(run / "events.jsonl", g_info[i] | {"end": int(min(t - 1, g_dead[i])), "why": "shutdown", "hit": int(g_hit[i])})
         telem.flush()
         if archive is not None:
             archive.close()
@@ -860,57 +607,6 @@ def learn(a):
     settled_rows = int(s0.get("settled_rows", 0))
     episode_credit = episode_history(s0)
     updates, base = 0, int(s0.get("rl_updates", 0))
-    theta = a.goal_theta or float(s0.get("theta", 0.85))
-    if a.flow_init:
-        flow = torch.load(a.flow_init, map_location=dev, weights_only=False)["net"]
-        net.flow.load_state_dict({k: expand_buttons("flow." + k, v, net.flow.state_dict()[k].shape) for k, v in flow.items()})
-    gparams = [p for name, p in net.named_parameters() if name.startswith(("goal.", "flow."))]
-    gopt = torch.optim.Adam(gparams, lr=a.goal_lr, eps=1e-6)
-    if "goal_opt" in s0:
-        try:
-            load_adam(gopt, s0["goal_opt"], net)
-        except ValueError as e_:
-            jsonl(run / "learn.jsonl", {"fresh_goal_optimizer": repr(e_)})
-        gopt.param_groups[0]["lr"] = a.goal_lr
-    gacc, gcnt, gupdates, gsd = collections.Counter(), 0, int(s0.get("goal_updates", 0)), 0.0
-    if a.goal_fresh_v:
-        with torch.no_grad():
-            for p_ in net.goal.value[-1].parameters():
-                p_.zero_()
-
-    def goal_step(live):
-        nonlocal gcnt, gupdates, gsd
-        gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
-        if gb is None:
-            return False
-        gb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gb.items()}
-        with torch.autocast("cuda", torch.bfloat16):
-            loss, st = goal_loss(net, gb, a.goal_beta)
-        gw = (goal_decisions(live, rng, a.goal_rl, a.goal_T, a.goal_hold, a.lag, a.goal_gamma) if a.goal_hold else goal_windows(live, rng, a.goal_rl, a.goal_T, a.lag)) if a.goal_rl else None
-        if gw is not None:
-            gw = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in gw.items()}
-            with torch.autocast("cuda", torch.bfloat16):
-                l2, st2 = goal_rl_loss(net, gw, a.goal_gamma ** max(a.goal_hold, 1), gain=a.goal_gain, steer=a.goal_steer, shrink=a.goal_shrink, shape=a.goal_shape, adv_sd=gsd, plan=a.goal_plan, donor=a.goal_donor)
-            loss, st = loss + a.goal_rl_w * l2, st | st2
-            gsd = st2["gr_adv"] if not gsd else 0.99 * gsd + 0.01 * st2["gr_adv"]
-        fb = flow_pairs(live, rng, 192, a.goal_hold) if a.goal_hold else None
-        if fb is not None:
-            fb = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in fb.items()}
-            with torch.autocast("cuda", torch.bfloat16):
-                l3, st3 = flow_loss(net, fb)
-            loss, st = loss + l3, st | st3
-        if not torch.isfinite(loss):
-            gopt.zero_grad(set_to_none=True)
-            return False
-        gopt.zero_grad(set_to_none=True)
-        loss.backward()
-        st["g_goal"] = float(torch.nn.utils.clip_grad_norm_(gparams, 1.0))
-        gopt.step()
-        for k, v in st.items():
-            gacc[k] += v
-        gacc["rl_batches"] += gw is not None
-        gcnt, gupdates = gcnt + 1, gupdates + 1
-        return True
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed, "reward": reward}, open(run / "config.json", "w"), indent=1)
 
     def pub():
@@ -926,9 +622,9 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
-                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
-                 **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()
@@ -980,7 +676,6 @@ def learn(a):
                 credit += added * a.ratio
                 np.maximum(hi, seen, out=seen)
         live = [tp for tp in tapes.values() if tp is not None]
-        gdid = goal_step(live) if a.goal_bs and live else False
         bt = tape_windows(live, rng, B, T, P, a.lag) if live and credit >= B * T and (a.lr > 0 or a.vlr > 0) else None
         rehearse = bt is not None or recent and (a.lr > 0 or a.vlr > 0)
         vb = vault.windows(rng, max(1, B // 4, min(len(recent), vault.k)), T, P, recent) if a.sil > 0 and rehearse else None
@@ -1034,7 +729,7 @@ def learn(a):
         elif a.drain:
             drained = True
             break
-        elif not gdid:
+        else:
             time.sleep(0.2)
         now = time.time()
         if now - t_pub >= a.pub_every:
@@ -1044,17 +739,12 @@ def learn(a):
             save()
             t_keep = now
         if now - t_log >= a.log_every:
-            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "goal_updates": gupdates, "goal_per_s": round(gcnt / (now - t_log), 2),
+            row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2),
                    "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault.lives),
-                   "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} | {k: round(v / max(gcnt, 1), 5) for k, v in gacc.items()}
-            if a.goal_bs and live:
-                gb = goal_pairs(live, rng, a.goal_bs, theta, a.lag)
-                if gb is not None:
-                    with torch.autocast("cuda", torch.bfloat16):
-                        row["goal_check"] = {k: round(v, 4) for k, v in goal_gain(net, {k: torch.as_tensor(v).to(dev) for k, v in gb.items()}).items()}
+                   "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
             jsonl(run / "learn.jsonl", row)
             print(json.dumps(row), flush=True)
-            acc, cnt, t_log, gacc, gcnt = collections.Counter(), 0, now, collections.Counter(), 0
+            acc, cnt, t_log = collections.Counter(), 0, now
     pub()
     save(final=True)
 
@@ -1077,14 +767,7 @@ def args(argv=None):
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
-    ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (needs --atlas 1)")
-    ap.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool and read every body's depth on it")
-    ap.add_argument("--atlas-cap", type=int, default=1 << 20, help="views the place memory holds")
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
-    ap.add_argument("--goal-theta", type=float, default=0.0, help="view cosine that counts as having reached a goal view (0: the checkpoint's, else 0.85)")
-    ap.add_argument("--goal-gain", type=float, default=1.0, help="how many times the goal's residual is added to the plain pad logits")
-    ap.add_argument("--goal-plan", type=float, default=0.0, help="weight on the stick logits of the plan: how well each held stick's predicted shift of the view closes the gap to the goal view")
-    ap.add_argument("--goal-steer", type=float, default=0.0, help="weight on the stick logits of how much sooner the goal is reached holding each stick (log2 of ticks, against the plain policy's average)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
@@ -1107,31 +790,6 @@ def args(argv=None):
     g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
     g.add_argument("--reach-rare", type=int, default=0, help="size of the lifelong archive of reach states that scales pay by rarity (0: off)")
     g.add_argument("--keep-ticks", type=int, default=3000, help="frame tokens kept per body; a life that sets a reach record or takes a star is written to kept/")
-    g.add_argument("--tok-cap", type=int, default=0, help="ticks of frame tokens per body on the tape, for the goal learner (0: none)")
-    g.add_argument("--goal-p", type=float, default=0.0, help="chance per tick that a body with no goal is handed one of its own earlier views to get back to")
-    g.add_argument("--goal-lag", default="30,100", help="how many ticks back the goal view is taken from")
-    g.add_argument("--goal-dead", type=int, default=100, help="ticks a body has to reach its goal")
-    g.add_argument("--goal-exam", type=int, default=0, help="two goals are drawn and one is commanded at random (arms a, b, off, swap): 1 two of the body's own earlier views, 2 two stored continuations from a matching start")
-    g.add_argument("--goal-ring", type=int, default=3000, help="ticks of every body's frames an actor keeps to draw goals from")
-    g.add_argument("--goal-ahead", default="20,60", help="how many ticks after a matching stored frame the goal view is taken from")
-    g.add_argument("--goal-past", type=float, default=0.3, help="chance of an own earlier view as the goal when no stored frame matches")
-    g.add_argument("--goal-arms", default="1,0,0", help="shares of commanded forks that get everything (a), only the stored life's own pads (d), only the goal module and the plan (m); a chain keeps its fork's arm")
-    g.add_argument("--goal-off", type=float, default=0.2, help="share of practice goals that are drawn and watched but not commanded (the uncommanded arrival rate)")
-    g.add_argument("--goal-hold", type=int, default=0, help="a commanded body draws a pad every this many ticks and holds it between (0: the policy's own switch)")
-    g.add_argument("--goal-deep", type=int, default=0, help="1: a stored frame that another body's frame resembles carries its depth, the count of such frames on the shortest stored way from power-on, and the stored life that goes deepest is preferred")
-    g.add_argument("--goal-area", type=float, default=0.80, help="view cosine at which a stored frame of another body counts as the same area (it recognises a second visit within about 1,000 units)")
-    g.add_argument("--goal-recover", type=int, default=0, help="after a missed goal, look this many ticks either side of it on the same stored life for the frame most like the body's view and carry on from there (0: drop the life)")
-    g.add_argument("--goal-donor", type=float, default=0.0, help="weight on the pad logits of the pad the stored life used at its frame most like the body's view")
-    g.add_argument("--goal-overlap", type=float, default=0.55, help="with --goal-carrot, the goal is the furthest view ahead that is still at least this alike")
-    g.add_argument("--goal-carrot", type=int, default=0, help="1: the goal on a stored life is its nearest view ahead (within --goal-ahead) that does not yet look like the body's own")
-    g.add_argument("--goal-chain", type=int, default=1, help="1: a body that reaches a stored life's view is handed that life's next view")
-    g.add_argument("--goal-new", type=int, default=3, help="a stored frame is a new place when fewer than this many stored frames of other lives match it")
-    g.add_argument("--goal-lead", type=float, default=0.7, help="chance of preferring a stored life that goes on to a new place")
-    g.add_argument("--goal-propose", default="", help="a fitted proposer (couch/agent/propose.py) that picks which stored continuation to command")
-    g.add_argument("--goal-far", type=int, default=600, help="how many ticks ahead on a stored life a new place is looked for")
-    g.add_argument("--goal-apart", type=float, default=0.0, help="in an exam, the two goal views must be less alike than this (0: the arrival threshold less 0.1)")
-    g.add_argument("--goal-match", type=float, default=0.0, help="view cosine at which a stored frame counts as a matching start (0: the arrival threshold)")
-    g.add_argument("--goal-place", type=float, default=0.75, help="view cosine at which two frames count as the same place when new places are counted")
     g = ap.add_argument_group("learner")
     g.add_argument("--T", type=int, default=80)
     g.add_argument("--bs", type=int, default=96)
@@ -1153,17 +811,6 @@ def args(argv=None):
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)
-    g.add_argument("--goal-lr", type=float, default=3e-4)
-    g.add_argument("--goal-bs", type=int, default=0, help="hindsight pairs per goal update (0: the goal module does not learn)")
-    g.add_argument("--goal-beta", type=float, default=1.0)
-    g.add_argument("--goal-shape", type=float, default=0.0, help="weight of the drop in the time head's forecast as potential-based shaping of the arrival pay")
-    g.add_argument("--goal-shrink", type=float, default=0.2, help="pull of every stick's advantage toward zero, so sticks that were not tried do not steer")
-    g.add_argument("--goal-rl", type=int, default=32, help="windows of assigned-goal attempts per goal update (0: none)")
-    g.add_argument("--goal-rl-w", type=float, default=1.0)
-    g.add_argument("--goal-T", type=int, default=24)
-    g.add_argument("--goal-gamma", type=float, default=0.98)
-    g.add_argument("--goal-fresh-v", type=int, default=0, help="1: the goal value head starts from zero (after a change of its readout or of the shaping)")
-    g.add_argument("--flow-init", default="", help="weights of the view-shift model fitted offline")
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     a = ap.parse_args(argv)
     if a.stuck is None:
