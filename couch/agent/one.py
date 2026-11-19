@@ -1031,7 +1031,7 @@ class Vault:
         self.lives.sort(key=lambda x: -x[0])
         return True
 
-    def record(self, tape, body, lo, end, gamma, pay, award=False):
+    def record(self, tape, body, lo, end, gamma, pay, award=False, bonus=None):
         if self.prices is not None and not tape.marked:
             raise ValueError("next-event rehearsal requires confirmed objective markers")
         if award and self.prices is None:
@@ -1066,6 +1066,8 @@ class Vault:
             life["objective_count"] = max(0, int(life["won"][-1]))
         life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"], life["won"], self.prices)
         scores = life["ret"] if self.prices is None else np.nansum(life["ret"], axis=-1)
+        if bonus is not None and not award:
+            scores = scores + bonus(life["e"], life["lit"])
         peak = int(np.argmax(scores))
         accepted = self.offer(float(scores[peak]) + 100 * award, life, end - lo if award else peak)
         return life.get("event", True) if accepted else False
@@ -1305,8 +1307,9 @@ def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
     vs, adv = vtrace(th.mean(vlg).detach(), r, cur["gamma"] * going.float(), rho * going, lam)
     l_v = (th.loss(vlg[:, :-1], vs) * going).sum() / going.sum().clamp(min=1)
     sd = float(adv[decided].std()) if int(decided.sum()) > 1 else 0.0
+    q05, q95 = torch.quantile(vs[going].float(), torch.tensor([0.05, 0.95], device=vs.device)).tolist() if going.any() else (0.0, 0.0)
     return adv / max(cur["sd"] or sd, 1e-6), fit + l_v, {"cur_err": float(fit.detach()), "cur_r": float(r.sum() / seen.sum().clamp(min=1)),
-                                                      "cur_r_max": float(r.max()), "cur_v": float(vs.mean()), "cur_adv_sd_batch": sd}
+                                                      "cur_r_max": float(r.max()), "cur_v": float(vs.mean()), "cur_adv_sd_batch": sd, "cur_spread": q95 - q05}
 
 
 def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0, cur=None):
@@ -1365,7 +1368,18 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     return loss, st, vs.detach(), q["valid"]
 
 
-def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
+@torch.no_grad()
+def novelty_gap(net, th, bt, q, P, cur):
+    T = q["lp"].shape[1]
+    e = bt["e"][:, P + 1:P + T + 1]
+    r = (net.nov(e) / cur["mean"] - 1.0).clamp(0.0, 10.0) * (bt["lit"][:, P + 1:P + T + 1] & e.ne(0).any(-1))
+    v = th.mean(net.nv(q["vin"].float()))
+    disc = cur["gamma"] * (~bt["first"][:, P + 1:P + T + 1] & (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T])).float()
+    r[:, -1] += disc[:, -1] * v[:, -1]
+    return (discounted_sum(r, disc) - v[:, :-1]).clamp(min=0.0) / cur["scale"]
+
+
+def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cur=None):
     q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     if getattr(net, "objective_first", False):
@@ -1380,9 +1394,12 @@ def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
         value_loss = th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)
         gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
         vm = (q["valid"] & (gap > 0)).float()
-    credit = policy_credit(gap, q["valid"] & q["f"], shuffle)
+    credit = gap / scale
+    if cur is not None and cur.get("scale"):
+        credit = credit + cur["w"] * novelty_gap(net, th, bt, q, P, cur)
+    credit = policy_credit(credit, q["valid"] & q["f"], shuffle)
     dm = (q["valid"] & q["f"] & (credit > 0)).float()
-    l_pi = -(credit / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
+    l_pi = -(credit * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
     l_v = (value_loss * vm).sum() / vm.sum().clamp(min=1.0)
     return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
