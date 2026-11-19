@@ -135,6 +135,52 @@ class Reader:
         return out
 
 
+class MeterReader:
+    def __init__(self, source):
+        with np.load(source, allow_pickle=False) as data:
+            self.box = data["box"].tolist()
+            self.template, self.mask = data["template"], data["mask"]
+            self.weight, self.bias = data["w"], data["bias"]
+            self.supported, self.margin = data["supported"], data["veto"]
+            self.floor, self.units = float(data["floor"]), int(data["units"])
+        if self.weight.shape != (self.units + 2, self.mask.size * 4):
+            raise ValueError("meter scale or feature dimensions do not match its weights")
+
+    def _observation(self, frame):
+        import cv2
+
+        h, w = frame.shape[:2]
+        x, y, size, width, height = self.box
+        side = max(8, round(size * w / width))
+        radius = side // 2
+        left, top = round(x * w / width) - radius, round(y * h / height) - radius
+        right, bottom = left + side + 2 * radius, top + side + 2 * radius
+        window = cv2.copyMakeBorder(frame[max(0, top):min(h, bottom), max(0, left):min(w, right)],
+                                    max(0, -top), max(0, bottom - h), max(0, -left), max(0, right - w), cv2.BORDER_CONSTANT)
+        grid = self.template.shape[0]
+        grey = cv2.resize(window, (2 * grid, 2 * grid), interpolation=cv2.INTER_AREA).astype(np.float32).mean(-1)
+        dx = cv2.Sobel(grey, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
+        dy = cv2.Sobel(grey, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
+        edges = np.stack((dx, dy), -1) / np.sqrt(dx * dx + dy * dy + 16)[..., None]
+        _, score, _, (u, v) = cv2.minMaxLoc(cv2.matchTemplate(edges, self.template, cv2.TM_CCORR))
+        col, row = round(u * side / grid), round(v * side / grid)
+        crop = cv2.resize(window[row:row + side, col:col + side], (size, size), interpolation=cv2.INTER_AREA)
+        rgb = cv2.resize(crop, self.mask.shape[::-1], interpolation=cv2.INTER_AREA).astype(np.float32)
+        light = rgb.mean(-1, keepdims=True)
+        color = rgb / np.maximum(1, np.linalg.norm(rgb, axis=-1, keepdims=True))
+        feature = (np.concatenate((color, light / (48 + light.mean())), -1) * self.mask[..., None]).ravel()
+        return score, feature / np.maximum(1, np.linalg.norm(feature))
+
+    def __call__(self, frames):
+        scores, features = zip(*(self._observation(frame) for frame in frames), strict=True)
+        logits = np.stack(features) @ self.weight.T + self.bias
+        order = np.argsort(logits, axis=1)[:, -2:]
+        top = order[:, 1]
+        values = np.take_along_axis(logits, order, axis=1)
+        known = (np.asarray(scores) > self.floor) & self.supported[top] & (values[:, 1] - values[:, 0] > self.margin[top])
+        return np.where(known, top, -1)
+
+
 def accuracy(out, T):
     p, res = split(out), {}
     for k in FIELDS:

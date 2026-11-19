@@ -599,10 +599,11 @@ class Tape:
             self.n, self.d, self.c, self.ct, self.meta = m["n"], m["d"], m["cap"], m.get("ct", 0), m.get("meta", {})
         self.screen = None
         if self.meta.get("screen_fields"):
-            if tuple(self.meta["screen_fields"]) != SCREEN_FIELDS:
+            fields = tuple(self.meta["screen_fields"])
+            if fields not in (SCREEN_FIELDS, SCREEN_FIELDS + ("pain_level",)):
                 raise ValueError("unsupported screen observation fields")
             self.screen = np.lib.format.open_memmap(os.path.join(path, "screen.npy"), mode="w+" if create else "r",
-                                                    dtype=np.int16, shape=(self.c, self.n, len(SCREEN_FIELDS)) if create else None)
+                                                    dtype=np.int16, shape=(self.c, self.n, len(fields)) if create else None)
         if self.ct:
             mode = "w+" if create else "r"
             for k, shape, dt in (("tok", (self.ct, self.n, *GRID, K), np.int8), ("vw", (self.ct, self.n, 12 * K), np.float16), ("gtok", (NG, *GRID, K), np.int8), ("gid", (NG,), np.int64)):
@@ -645,7 +646,8 @@ class Tape:
         self.rew[k], self.cut[k], self.ok[k], self.gr[k], self.ga[k], self.gd[k] = 0.0, False, True, 0.0, -1, 255
         self.won[k] = False
         if self.screen is not None:
-            self.screen[k, :, :4], self.screen[k, :, 4:] = -1, 0
+            self.screen[k] = -1
+            self.screen[k, :, 4:6] = 0
 
     def pay(self, t, i, v, objective=False, progress=0, lost=0):
         if self.live(t):
@@ -653,7 +655,7 @@ class Tape:
             if objective:
                 self.won[t % self.c, i] = -1 if isinstance(objective, (bool, np.bool_)) else int(objective)
             if self.screen is not None and (progress or lost):
-                self.screen[t % self.c, i, 4:] += (progress, lost)
+                self.screen[t % self.c, i, 4:6] += (progress, lost)
             return True
         return False
 
@@ -679,12 +681,14 @@ class Tape:
         self.gtok[gid % NG] = tokens
         self.gid[gid % NG] = gid
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None, readings=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, tok=None, vw=None, ga=None, gd=None, settled=None, readings=None, pain_level=None):
         k = t % self.c
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
         if self.screen is not None and readings is not None:
             self.screen[k, :, :4] = readings
+            if pain_level is not None:
+                self.screen[k, :, 6] = pain_level
         if ga is not None:
             self.ga[k] = ga
         if gd is not None:

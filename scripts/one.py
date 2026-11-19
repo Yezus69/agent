@@ -2,6 +2,8 @@ import argparse
 import collections
 import copy
 import fcntl
+import hashlib
+import io
 import json
 import os
 import signal
@@ -29,8 +31,11 @@ def jsonl(path, row):
         f.write(json.dumps(row) + "\n")
 
 
-def recipe(a):
-    return {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
+def recipe(a, pain_weights=None):
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    if a.pain_reader:
+        reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
+    return reward
 
 
 class Senses:
@@ -257,7 +262,7 @@ def play(a):
 
 def _play(a):
     from couch.adapter.fleet import SAVE, merge_saves
-    from couch.agent.hud import Ledger
+    from couch.agent.hud import Ledger, MeterReader
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run, n, dev = Path(a.run), a.envs, torch.device(a.device)
     run.mkdir(parents=True, exist_ok=True)
@@ -278,11 +283,15 @@ def _play(a):
     tape, pool = None, Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
+    pain_weights = Path(a.pain_reader).read_bytes() if a.pain_reader else None
+    pain_reader = MeterReader(io.BytesIO(pain_weights)) if pain_weights is not None else None
+    reward = recipe(a, pain_weights)
+    fields = SCREEN_FIELDS + ("pain_level",) if pain_reader is not None else SCREEN_FIELDS
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "reward": recipe(a), "session_counters": True, "fixed_weights": pool is None, "screen_fields": SCREEN_FIELDS}, ct=a.tok_cap)
-    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates}, open(run / "config.json", "w"), indent=1)
+                    meta={"trunk": signature, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields}, ct=a.tok_cap)
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
     buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
@@ -349,6 +358,13 @@ def _play(a):
             paid[i] += v
         return record_pay(tape, keep, row, i, v, objective, progress, lost)
 
+    def charge(t, level, first, dark):
+        lost, back = pain.step(level, first, dark)
+        for i in np.flatnonzero(lost):
+            acc["pain"] += int(lost[i])
+            pay(t - int(back[i]), i, -a.pain_cost * float(lost[i]), "pain_pay", lost=lost[i])
+        return lost, back
+
     def end(i, why):
         jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why, "paid": round(float(paid[i]), 4),
                                     "coins": int(coins[i]), "reach": round(float(reach.best[i]), 2)})
@@ -400,10 +416,9 @@ def _play(a):
                                                  **receipt})
             if archive is not None:
                 archive.counter(t, frames, before, counters.star_ref)
-            lost, back = pain.step(sensed, first, dark)
-            for i in np.flatnonzero(lost):
-                acc["pain"] += int(lost[i])
-                pay(t - int(back[i]), i, -a.pain_cost * float(lost[i]), "pain_pay", lost=lost[i])
+            pain_level = None
+            if pain_reader is None:
+                lost, back = charge(t, sensed, first, dark)
             ef = torch.as_tensor(hist.reshape(n, -1), device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
@@ -632,8 +647,11 @@ def _play(a):
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "lives unreadable"})
-            shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
+            shown = frames.copy() if pain_reader is not None or (archive is not None and t % archive.stride == 0) else None
             env.send(hp[:, :1 + len(buttons)])
+            if pain_reader is not None:
+                pain_level = pain_reader(shown)
+                lost, back = charge(t, pain_level, first, dark)
             sent = env.submitted_sequences() if a.rt and tape is not None else None
             tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 or (tape is not None and a.tok_cap) else None
             if keep is not None:
@@ -663,8 +681,8 @@ def _play(a):
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np,
                           tok=tokens if a.tok_cap else None, vw=vw.half().cpu().numpy() if a.tok_cap else None, ga=np.where(g_on & g_cmd, g_id, -1).astype(np.int32), gd=g_did,
-                          settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1))
-            if shown is not None:
+                          settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level)
+            if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else np.where(solid, deep, -1.0))
             prev_pad = applied
@@ -760,7 +778,8 @@ def learn(a):
     trunk = trunk_hash(net)
     prior = copy.deepcopy(net).eval().requires_grad_(False)
     anchor = {k: v for k, v in prior.state_dict().items() if k.startswith(POLICY)}
-    same_reward = s0.get("recipe") == recipe(a)
+    reward = recipe(a)
+    same_reward = s0.get("recipe") == reward
     if same_reward and "policy_prior" in s0:
         if anchor.keys() != s0["policy_prior"].keys():
             raise ValueError("incomplete saved policy prior")
@@ -870,7 +889,7 @@ def learn(a):
         gacc["rl_batches"] += gw is not None
         gcnt, gupdates = gcnt + 1, gupdates + 1
         return True
-    json.dump(vars(a) | {"trunk": trunk, "resumed": resumed}, open(run / "config.json", "w"), indent=1)
+    json.dump(vars(a) | {"trunk": trunk, "resumed": resumed, "reward": reward}, open(run / "config.json", "w"), indent=1)
 
     def pub():
         if a.no_pub:
@@ -883,7 +902,7 @@ def learn(a):
         publish(vault.lives, vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
-                 "recipe": recipe(a), "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()
@@ -898,7 +917,7 @@ def learn(a):
                 if name in tapes:
                     continue
                 tp = Tape(str(m.parent))
-                if tp.meta.get("trunk") != trunk or tp.meta.get("reward") != recipe(a) or (not a.legacy_boot and not tp.meta.get("session_counters")):
+                if tp.meta.get("trunk") != trunk or tp.meta.get("reward") != reward or (not a.legacy_boot and not tp.meta.get("session_counters")):
                     jsonl(run / "learn.jsonl", {"skipped_tape": name, "meta": tp.meta})
                     tapes[name] = None
                     continue
@@ -1039,6 +1058,7 @@ def args(argv=None):
     g.add_argument("--lineage", default="", help="save file whose stars every game starts with; new stars are merged back")
     g.add_argument("--save-every", type=float, default=15.0)
     g.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
+    g.add_argument("--pain-reader", default="", help="learned screen meter weights for the damage reward")
     g.add_argument("--tape-cap", type=int, default=16384)
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
