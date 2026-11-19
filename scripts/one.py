@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import (EFF, GRID, HEADS, K, NA, NB, NMEM, NSC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, fit_bootstrap, flow_loss, flow_pairs, goal_decisions, goal_gain, goal_loss, goal_pairs, goal_rl_loss, goal_windows,
-                             mem_tick, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view)
+                             mem_tick, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -50,6 +50,9 @@ class Senses:
         self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(CORE / "senses" / "tokens_start.pt", map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         self.lives = Reader(str(CORE / "senses" / "lives_head.pt"), dev)
         self.counters = Reader(reader, dev)
+        encoder = self.eyes.encoder.model.config
+        self.identity = [encoder.name_or_path, getattr(encoder, "_commit_hash", None),
+                         *[weights_hash(m.state_dict(), ("",)) for m in (self.tokens, self.lives.head, self.counters.head)]]
         self.sense = Sense(n, 0.1252)
         self.read = None
 
@@ -279,6 +282,7 @@ def _play(a):
             raise SystemExit(f"{a.ckpt} has no reach head; pass --reach-init")
         load_reach(net, a.reach_init)
     signature = trunk_hash(net)
+    return_policy = weights_hash(net.state_dict(), POLICY + ("reach.",)) if not a.pool else None
     net.to(dev)
     tape, pool = None, Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
@@ -291,7 +295,8 @@ def _play(a):
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
                     meta={"trunk": signature, "reward": reward, "session_counters": True, "fixed_weights": pool is None, "screen_fields": fields}, ct=a.tok_cap)
-    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward}, open(run / "config.json", "w"), indent=1)
+    trial_id = tape.key if tape is not None else os.urandom(16).hex()
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
     buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
@@ -306,6 +311,7 @@ def _play(a):
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
+    return_sensors = senses.identity + [weights_hash(health.state_dict(), ("",))] if return_policy else None
     if a.rt and a.frozen and a.goal_p == 0:
         warm_player(net, senses, health, env.frame_hw, dev)
     pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, cap=36000 if pool is not None and not a.reach_tau else 0, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
@@ -318,6 +324,7 @@ def _play(a):
     prev_pad, hist, blind = np.tile(NOPAD, (n, 1)), np.zeros((n, EFF, NB), np.float32), np.zeros(n, np.int64)
     acc = collections.Counter()
     total_pay = collections.Counter()
+    screen_returns = np.zeros((n, 2), np.int64)
     if a.goal_p > 0 and tape is not None and (not a.tok_cap or a.rt):
         raise SystemExit("goal practice on a tape needs --tok-cap and lock-step play")
     RL = a.goal_ring if a.goal_p > 0 else 1
@@ -354,6 +361,8 @@ def _play(a):
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
         total_pay[kind] += v
+        if progress or objective:
+            screen_returns[i] += (progress, bool(objective))
         if row >= start[i]:
             paid[i] += v
         return record_pay(tape, keep, row, i, v, objective, progress, lost)
@@ -740,7 +749,8 @@ def _play(a):
                 print(json.dumps({"lineage_stars": merge_saves([a.lineage] + sorted(sims.glob(f"sim*/{SAVE}")), a.lineage)}), flush=True)
             except Exception as e_:
                 print(json.dumps({"save_failed": repr(e_)}), flush=True)
-        out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "pay": dict(total_pay)}
+        out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "pay": dict(total_pay),
+               "screen_returns": {"id": trial_id, "progress": screen_returns[:, 0].tolist(), "objectives": screen_returns[:, 1].tolist(), "policy": return_policy, "sensors": return_sensors, "checkpoint": str(Path(a.ckpt).resolve())}}
         if any(counters.pending):
             out["unconfirmed_objectives"] = [{"body": i, "at": int(at), "count": int(v)} for i, pending in enumerate(counters.pending) for v, at in pending]
         if tape is not None:
@@ -848,6 +858,7 @@ def learn(a):
     progress = s0.get("tape_progress", {}) if same_reward else {}
     credit = float(s0.get("replay_credit", 0.0)) if same_reward else 0.0
     settled_rows = int(s0.get("settled_rows", 0))
+    episode_credit = episode_history(s0)
     updates, base = 0, int(s0.get("rl_updates", 0))
     theta = a.goal_theta or float(s0.get("theta", 0.85))
     if a.flow_init:
@@ -914,7 +925,7 @@ def learn(a):
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
                  "recipe": reward, "policy_prior": anchor, "vault": str(vf.resolve()), "theta": theta, "goal_opt": gopt.state_dict(), "goal_updates": gupdates, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
-                 **({"policy_bootstrap": bootstrap} if bootstrap is not None else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
+                 **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {})}, run / ("net.pt" if final else f"net_u{k}_g{gupdates}.pt"))
 
     pub()
     t0 = t_pub = t_log = t_keep = time.time()

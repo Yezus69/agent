@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, NB, STICK, expand_buttons, load_net, trunk_hash
+from couch.agent.one import EFF, NB, STICK, episode_history, expand_buttons, load_net, trunk_hash
 
 
 def familiarity(old, current):
@@ -91,6 +91,19 @@ def apply(net, data):
     net.pi[2].bias[rows] += shift
 
 
+def save_new(state, ckpt, out):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if state.get('vault') and ckpt.resolve().parent != out.resolve().parent:
+        reference = Path(state['vault'])
+        sibling = ckpt.parent / reference.name
+        if not reference.is_file() and sibling.is_file():
+            state['vault'] = str(sibling.resolve())
+    with tempfile.NamedTemporaryFile(dir=out.parent) as tmp:
+        torch.save(state, tmp)
+        tmp.flush()
+        os.link(tmp.name, out)
+
+
 def main():
     parser = argparse.ArgumentParser(description="One-time training adjustment for appended controls known to have stayed neutral in legacy play.")
     parser.add_argument('--ckpt', required=True, type=Path)
@@ -104,6 +117,8 @@ def main():
     data = torch.load(args.samples, map_location='cpu', weights_only=True)
     if trunk_hash(net) != data['trunk']:
         parser.error('sample and checkpoint trunks differ')
+    if 'episode_credit' in state:
+        state['episode_credit'] = episode_history(state)
     apply(net, data)
     edited = net.state_dict()
     rows = slice(STICK + data['old_buttons'], STICK + NB)
@@ -112,16 +127,7 @@ def main():
         replacement = original.clone()
         replacement[rows] = edited[key][rows]
         state['net'][key] = replacement
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    if state.get('vault') and args.ckpt.resolve().parent != args.out.resolve().parent:
-        reference = Path(state['vault'])
-        sibling = args.ckpt.parent / reference.name
-        if not reference.is_file() and sibling.is_file():
-            state['vault'] = str(sibling.resolve())
-    with tempfile.NamedTemporaryFile(dir=args.out.parent) as tmp:
-        torch.save(state, tmp)
-        tmp.flush()
-        os.link(tmp.name, args.out)
+    save_new(state, args.ckpt, args.out)
 
 
 if __name__ == '__main__':

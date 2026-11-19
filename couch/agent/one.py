@@ -324,15 +324,24 @@ def rs_feat(rs):
     return torch.stack([torch.log1p(rs[..., 0]), torch.log1p(rs[..., 1]), torch.log1p((rs[..., 1] - rs[..., 0]).clamp(min=0))], -1)
 
 
-def trunk_hash(net):
+def weights_hash(state, parts):
     m = hashlib.sha1()
-    for k, v in sorted(net.state_dict().items()):
-        if k.startswith(TRUNK):
+    for k, v in sorted(state.items()):
+        if k.startswith(parts):
             if k == "inp_a.weight" and not v[:, STICK + 7:].count_nonzero():
                 v = v[:, :STICK + 7]
             m.update(k.encode())
             m.update(v.detach().float().cpu().numpy().tobytes())
-    return m.hexdigest()[:12]
+    return m.hexdigest()
+
+
+def trunk_hash(net):
+    return weights_hash(net.state_dict(), TRUNK)[:12]
+
+
+def episode_history(state):
+    history = state.get("episode_credit", [])
+    return [history | {"result_policy": weights_hash(state["net"], POLICY)}] if isinstance(history, dict) else history
 
 
 def expand_buttons(name, old, shape, weight=False):
