@@ -1162,7 +1162,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     rs = bt["rs"].float() if "rs" in bt else torch.zeros(*h.shape[:2], 2, device=h.device)
     base_lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
     context = goal_context(net, bt, h, P)
-    lg = base_lg if context is None else base_lg + context["effect"][:, :-1]
+    lg = base_lg if context is None else base_lg + context["effect"][:, :-1].detach()
     vin = h[:, P:] if context is None else context["value"]
     vlg, v = net.critic(vin, th, rs[:, P:])
     a = pad[:, P:P + T]
@@ -1221,7 +1221,10 @@ def goal_practice(goals, bt, q, P, shuffle):
             rows = target[group]
             target[group] = permuted(rows, shuffle)
     score = lambda logits: logp(logits, q["a"], q["sw"], q["repeat"])
-    return goals.practice(bt["h"][:, P:-1], e[:, P:-1], target, q["base_lg"], score, valid, far), valid.sum()
+    mu = bt["mu"][:, P:P + q["base_lg"].shape[1]].float().clamp(1e-4, 1 - 1e-4)
+    played = torch.cat((mu[..., :STICK].log(), (mu[..., STICK:] / (1 - mu[..., STICK:])).log()), -1)
+    valid = valid & mu.isfinite().all(-1)
+    return goals.practice(bt["h"][:, P:-1], e[:, P:-1], target, played.nan_to_num(0.0), score, valid, far), valid.sum()
 
 
 def worker_check(goals, bt, q, P, shuffle):
