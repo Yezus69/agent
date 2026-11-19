@@ -14,7 +14,7 @@ One now begins at the actual title in both fleets and controls START and R. Use 
 
 The default raw learner accepts tapes from the corrected session-aware HUD reader. Screen-confirmed awards can enter rehearsal before the life ends. Checkpoints now record each tape’s settled position and unused update budget so reopening a recording cannot count it as new play. The first run from an older checkpoint starts this accounting. [Replay checks](../runs/lab/One-power/20261118/replay_meter/result.json)
 
-To retain a fixed policy’s play, pass `--frozen 1 --record-tape`. Its states, actual control probabilities and delivered pads go to the run’s `tapes/` directory. A real-time transition is eligible for credit only when the game acknowledges the corresponding command. Normal actors share a host lease during lockstep collection and take it exclusively during real-time play.
+To retain a fixed policy’s play, pass `--frozen 1 --record-tape`. Its states, actual control probabilities and delivered pads go to the run’s `tapes/` directory. A real-time transition is eligible for credit only when the game acknowledges the corresponding command. The archive keeps a native-resolution PNG when the objective reading changes. A confirmed gain also has an entry in `events.jsonl`. Normal actors share a host lease during lockstep collection and take it exclusively during real-time play. Run older archived actors in a separate time window.
 
 ## Earlier scripted-start measurements
 
