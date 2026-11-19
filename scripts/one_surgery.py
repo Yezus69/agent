@@ -46,7 +46,7 @@ def main():
     missing = set(missing) | set(end_missing)
     th, rng = TwoHot().to(dev), np.random.default_rng(0)
     tapes = [Tape(p) for p in a.tapes]
-    acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "ret", "step", "pair")}
+    acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "rehearsed_v", "ret", "step", "pair")}
     for _ in range(a.batches):
         bt = tape_windows(tapes, rng, 32, a.T, EFF, lag=400)
         if bt is None:
@@ -76,6 +76,7 @@ def main():
         acc["dlogp_unpaid"].append(dl[m & ~paid].cpu().numpy())
         vm = q1["valid"].cpu().numpy()
         acc["v"].append(q1["v"][:, :-1].cpu().numpy()[vm])
+        acc["rehearsed_v"].append(th.mean(q1["vlg"][:, :-1, 1]).cpu().numpy()[vm])
         acc["ret"].append(ret[vm])
         z = e.reach(bt["h"].float())
         lit = bt["lit"]
@@ -100,7 +101,8 @@ def main():
            "logp_change_unpaid_rows": round(float(unpaid.mean()), 5) if len(unpaid) else None,
            "executed_pad": {"positive_rows": len(ep), "other_rows": len(eu), "positive_logp_change": float(ep.mean()) if len(ep) else None,
                             "other_logp_change": float(eu.mean()) if len(eu) else None},
-           "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4)},
+           "critic_vs_return": {"corr": round(float(np.corrcoef(v, r)[0, 1]), 4), "v_mean": round(float(v.mean()), 4), "return_mean": round(float(r.mean()), 4),
+                                "rehearsed_v_mean": round(float(np.concatenate(acc["rehearsed_v"]).mean()), 4)},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
     print(json.dumps(out, indent=1))
     json.dump(out, open(a.out, "w"), indent=1)
