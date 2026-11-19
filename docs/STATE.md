@@ -1,5 +1,18 @@
 # One on SM64
 
+## November 19
+
+**No new star; 1/120 saved.** Two things were measured on the agent's own recorded play, with telemetry only as the
+yardstick ([R768-R770](../lab/results.jsonl)):
+- A teacher-taught progress read (gpt-6.2-astra ordering the agent's frames toward the star it names, distilled into a
+  per-frame net) repeats the 11-16 fault on play it never saw: near the mountain the lower slopes read below the ground-level
+  passage (6.4 against 7.8). Shelved on the owner's word; code in `runs/lab/One-progress/20261119/shelved/`.
+- A goal input on One's frozen trunk, fitted by hindsight on 2.87 M body-ticks, makes the acts the agent really took more
+  likely on 177 lives it never saw: +0.10 nats a draw at 1-4 s and +0.042 at 5-30 s, stick and buttons alike. At the barred
+  wall a past-the-wall goal does not prefer the bodies that went round (9 against 29 visits, unresolved), and a camera turn
+  in place still reads as 0.35 of a random move.
+
+
 **1/120 stars saved.** The saved Chain Chomp acquisition and an earlier Princess’s Secret Slide pickup are both in rehearsal. The slide player used an earlier steering aid and selected “Continue, Don’t Save.” The two records come from the agent’s own confirmed HUD gains. [Recovery evidence](../runs/lab/One-power/20261118/recovered/verification.json)
 
 **39/96 native starts entered a course after One assigned whole-run credit from its own outcomes, versus 10/96 for its parent and 2/96 with shuffled feedback.** The corresponding progress totals were 35, 5 and 0 in 105.73, 21.88 and 1.29 minutes of course exposure. This replicated on two independent game seed sets. The earlier policy that earned the most feedback still collected more units than the new policy on the second seed (24 versus 20). No additional star was saved. [Two-seed comparison](../runs/lab/One-act/20261118/intent/credit-source/replication/sealed/POOLED.md) · [Learning curve](../runs/lab/One-act/20261118/intent/credit-source/replication/sealed/episode-learning.png) · [Resumable outcome-updated controller](../runs/lab/One-act/20261118/intent/episode-credit/resumable/net.pt)
@@ -107,38 +120,23 @@ this document at commit 56761635 and in R709-R713.
   the frozen control drifted between its own sessions as the paid actor did. A course life costs about 1.3-1.5 (a death
   and hits) and at 0.03 a hop the walk to the wall paid 1.0-1.7: that pay could not hold the habit of going there.
 
-## The learner
+## The learner (as of commit e534a0ea, 11-19)
 
-Frames go through the frozen DINOv3 encoder and the frozen causal trunk with g6's recurrent memory; the plain policy is g6.
-- `Atlas` ([the place memory](../couch/agent/atlas.py)): every distinct view any body has seen is stored once (nothing
-  closer than a view cosine of 0.80 to a stored view is added). A stored view is reproduced once a frame of another life
-  resembles it, and only reproduced views carry a depth: the count of hops from power-on by the shortest reproduced way,
-  held within one hop of the body's own count so that a look-alike cannot be a wormhole. A view that never repeats is
-  never counted and is the first overwritten. One store for all actors of a pool.
-- `--deep-pay`: a body is paid for every hop deeper than the deepest its life has been, counted from the life's first
-  read; a depth read after darkness sets that record and is never paid. The learner treats a life as an episode, so
-  nothing after a death or a reset is credited to what came before. The plain learner (V-trace on g6, with its vault of
-  the 32 best-paid lives) learns from that, coins, stars, deaths and hits. Depth is written beside the telemetry (`deep`).
-  A full store keeps a tenth of its room for views waiting to be reproduced and otherwise drops the reproduced view
-  longest unseen, the deepest tenth excepted.
-- Kept in the code and off: `Goal` and `Flow` (the follower: reach a view from memory, plan with a model of what a held
-  pad does to the view), stored-life following with its arms, and reach (the morning's pay; its head is still an input of
-  the policy).
-
-## Not done
-
-No run has yet shown bodies getting further because of anything learned today. A policy at this learning rate makes about
-2,700 updates in 50 minutes on top of g6's 34,881, so the run that could move the course yardstick is hours long, and it
-is judged by frozen checkpoints against the frozen parent in one exam with several actors an arm, not by a control actor
-beside the learner. The store's eviction is coded and unit-tested, not yet seen at scale. Depth sees places, not the game's other progress: a hit, a
-grab, a counter. The slope and everything above it have almost no depth yet because almost no body has been there twice.
+Frames go through the frozen DINOv3 encoder and the frozen causal trunk with g6's recurrent memory. Only heads learn: the
+policy and critic by V-trace with self-imitation of a vault of the best-paid lives and every confirmed objective, paid by
+coins, stars, deaths, screen damage (`--pain-reader`) and per-life coverage of new cells (`--reach-tau`, `--reach-pay`).
+The reach head stays an input of the policy (`rs_pi`, `rs_v`). On 11-19 the follower (`Goal`, `Flow`, stored-life following),
+the proposer and the place memory (`Atlas`, `--atlas`, `--deep-pay`) left the tree with their flags, tape fields and the ten
+analysis scripts that served them; the stripped network reproduces the old one bit for bit (0.0 difference in logits,
+value and trunk state over a recorded life). They are at commit 53f81db5.
 
 ## Running One
 
-Latest launcher: [pilot11/launch.sh](../runs/lab/One-reach/20261118/pilot11/launch.sh) (segments: `MIN`, `SEG`, and `CK` to
-continue from its own checkpoint; learner on cuda:1, actors on cuda:0 and cuda:2, through `capped`). Reads of a paid run:
-`pilot10/sessions.py`, `pay_live.py`, `watch.py`. Offline reads of a place memory: `solid/atlas_replay.py`, `atlas_grade.py`, `atlas_pay.py`.
-Course yardstick: `scripts/summit.py`. Frozen exam of the follower: `exam4.sh`, read by `scripts/reach_exam.py`.
-Stop a run with `touch <run>/A*/STOP <run>/learn/STOP`. The checkpoint needs `--reach-init runs/lab/One-explore/20261118/psi_gated.pt`.
+Actors and learner share a pool: `scripts/one.py --pool <dir> ...` for each actor, `--learn 1 --pool <dir>` for the learner,
+both through `capped`, the learner with the same reward flags as the actors. A worked launcher of the current recipe is
+[r1/launch.sh](../runs/lab/One-progress/20261119/r1/launch.sh) (its `--prog-pay` flag belongs to the shelved progress read:
+drop it, and pass `--reach-lr 0`). Frozen exam of a checkpoint against its parent, two actors of 24 bodies an arm on
+matched seeds: [exam/exam.sh](../runs/lab/One-progress/20261119/exam/exam.sh). Course yardstick: `scripts/summit.py`.
+Stop a run with `touch <run>/A*/STOP <run>/learn/STOP`. `scripts/one_cycle.py` runs the matched-trial outer loop above.
 
 The append-only ledgers and prior evidence live under `lab/` and `runs/`.
