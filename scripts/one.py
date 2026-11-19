@@ -264,12 +264,17 @@ def _play(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     rng, gen = np.random.default_rng(a.seed), torch.Generator(device=dev).manual_seed(a.seed)
-    net, s0, missing = load_net(a.ckpt, dev)
+    net, s0, missing = load_net(a.ckpt, "cpu")
+    start_updates = int(s0.get("rl_updates", 0))
+    theta = a.goal_theta or float(s0.get("theta", 0.85))
+    old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
+    del s0
     if any(k.startswith("reach.") for k in missing):
         if not a.reach_init:
             raise SystemExit(f"{a.ckpt} has no reach head; pass --reach-init")
         load_reach(net, a.reach_init)
     signature = trunk_hash(net)
+    net.to(dev)
     tape, pool = None, Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
@@ -277,10 +282,9 @@ def _play(a):
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
                     meta={"trunk": signature, "reward": recipe(a), "session_counters": True, "fixed_weights": pool is None}, ct=a.tok_cap)
-    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": s0.get("rl_updates")}, open(run / "config.json", "w"), indent=1)
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
-    old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
     buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
     if a.lineage:
         print(json.dumps({"lineage_stars": [merge_saves([a.lineage, sims / f"sim{i}" / SAVE], sims / f"sim{i}" / SAVE) for i in range(n)]}), flush=True)
@@ -307,7 +311,7 @@ def _play(a):
     total_pay = collections.Counter()
     if a.goal_p > 0 and tape is not None and (not a.tok_cap or a.rt):
         raise SystemExit("goal practice on a tape needs --tok-cap and lock-step play")
-    theta, RL = a.goal_theta or float(s0.get("theta", 0.85)), a.goal_ring if a.goal_p > 0 else 1
+    RL = a.goal_ring if a.goal_p > 0 else 1
     gen2 = torch.Generator(device=dev).manual_seed(a.seed + 1)
     proposer = None
     if a.goal_propose:
@@ -336,7 +340,7 @@ def _play(a):
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
-    pol_mt, pol_up, delays = 0, s0.get("rl_updates", 0), collections.Counter()
+    pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
 
     def pay(row, i, v, kind, objective=False):
         acc[kind] += v
