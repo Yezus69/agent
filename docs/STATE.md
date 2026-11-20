@@ -1,5 +1,35 @@
 # One on SM64
 
+## November 20, evening: the credit bug, two drives, and a stop to fix how One learns
+
+**No star. No frozen exam of a new controller, so no new odds; the record's estimate stays under 1-2%.** Fleet used 3.25 of
+12 hours (`runs/lab/One-king/20261120/FLEET.md`). On the owner's order the last run was stopped at 16:35 to fix four gaps
+that keep One from compounding what it learns: a brain that does not learn new features, a drive that can be farmed, credit
+that reaches seconds not minutes, and successes that barely change behaviour.
+
+| Test (bar written first) | Result | Verdict |
+|---|---|---|
+| A pixel-only score that ranks the lives reaching the frontier (R842) | top 2% of 1,974 lives held 7% of the 15 crossing lives and none of 3 slope lives; 92% were camera-farmers; per row, retrieval novelty separates past-gate (median max-cosine 0.59) and slope (0.52) from field, moat and castle (0.76-0.83) | FAIL; vault ranking unchanged |
+| Credit under the king5 recipe vs Build A, on real replay windows (R843) | memory decisions (46%) carried rho about 0.02 and cut every V-trace trace: a reward moved 0.005 at 1 s back; with memory and babble as mixture components of the policy (true probabilities on tape) rho is 1.00 and the reward moves 0.74 / 0.48 / 0.18 at 1 / 2 / 4 s (lambda 0.99) | bug found and fixed |
+| Run A: Build A vs the king5 recipe, same session, 2 x 32 bodies each (stopped at minute 99 of 210) | minutes 30-99: 3 passes / 0 slope in 103.5 body-hours vs 3 / 2 in 102.5; menus 5% vs 11%; with credit flowing the familiarity drive was learned as a camera farm (C_RIGHT 0.14 -> 0.19 of decisions) | no frontier gain; bar not evaluated as written |
+| Run B: quiet-gated retrieval novelty as the drive (R844) | first launch blew up on my normalisation bug (fixed); the restart learned to stop camera presses (30% -> 5% of decisions in 10 minutes) and died 3.4x less, but sank into the start area (0.13 -> 0.38 -> 0.77 of course time; gate visits per course-hour 0.30 -> 0.07 -> 0.00) | FAIL: steady-camera views read as new against a camera-spinning bank, and a mean-centred reward pays half the rows anywhere |
+| Run B control (Build A + familiarity drive, all 128 bodies from 16:14) | gate visits per course-hour 0.82 -> 1.06 -> 1.34 in its first 45 minutes, but 2 passes, 0 slope, 0 summit in 108 body-hours | no frontier gain |
+
+Code (all default off unless a checkpoint's cfg asks; the old path is unchanged): Build A (`acecc33f`: memory and babble as
+mixture components with true probabilities, a switch head with an elapsed-hold bias, stick-only entropy, button floor 0.002;
+`load_net` keeps cfg onpolicy/button_floor), the discovery drive option (`e1321bb1`, `--discovery retrieval`), half-precision
+memory keys (`df4f5130`), fixes from an 11-agent adversarial review (`0622660a`: a deadlock that would have kept the drive
+from ever starting, executed-credit on held rows, fp32 heads at the actor, fp32 memory scoring, surgery floors), and a guard on
+the drive's normalisation at a cold start (`3fc3fb01`). The real-time exam path of exactly the trained controller works
+(`runs/lab/One-king/20261120/exam.sh`, `exam_check.py`: no controller-flag differences, frame-to-pad p95 71 ms, 24 late of
+28,146 decisions). Runs, rules and analyses: `runs/lab/One-king/20261120/` (RULE_*.txt, NOTE.txt in each run).
+
+What binds, measured: the frontier events a learner needs are rare (about 3 gate passes per 100 body-hours, slope about 1 per
+50, summit never); the trunk is frozen, and the state reads position to about 260 units on familiar ground but 2,350+ at the
+frontier; every novelty drive so far has found a sink (camera for RND, the start area for quiet-gated retrieval); credit now
+passes memory decisions but reaches seconds. Next: a design pass for the four gaps (four independent designs, two judges,
+one staged plan with offline gates), then build.
+
 ## November 20, afternoon: the map has to live in the weights; what that takes, measured
 
 **No star. Odds for Big Bob-omb on the Summit: under 1%, unchanged.** No exam and no learning run. One 4-minute frozen-weight sensor capture (owner-approved step) recorded the rendered camera; telemetry now keeps it (`scripts/one.py` Telem: `cam`, `focus`, evaluation only). Code: that telemetry writer only. The episodic memory's retrieval-novelty option was built and then reverted when its deciding test failed (R841).
