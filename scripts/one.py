@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.memory import Memory, Place, WILD, build as build_memory, pads_of
-from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
+from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -349,6 +349,7 @@ def _play(a):
     memory = Memory(dev, k=a.memory_k, seed=a.seed) if a.episodic > 0 and place_of is not None else None
     memory_file, memory_mt = (pool / "memory.pt" if pool is not None else Path(a.memory) if a.memory else None), 0
     recalled = np.zeros(n, bool)
+    seen = Seen(n, dev) if a.discovery == "retrieval" and pool is not None and place_of is not None else None
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
@@ -384,6 +385,8 @@ def _play(a):
         lid[i] += 1
         start[i], paid[i], coins[i] = t, 0.0, 0
         reach.reset(i)
+        if seen is not None:
+            seen.reset(i)
 
     frames = env.step(prev_pad[:, :1 + len(buttons)]) if a.legacy_boot else env.initial_frames()
     try:
@@ -496,6 +499,11 @@ def _play(a):
             if keep is not None:
                 keep.add(t, tokens, prev_pad, sc, first, lit, lid)
             gain = reach.step(net, h, lit, tokens)
+            discovery = {}
+            if seen is not None:
+                bank = memory.nearest(place, np.flatnonzero(lit)) if memory is not None else None
+                nov, quiet = seen.step(t, place, lit, prev_pad, bank)
+                discovery = dict(nov=nov.astype(np.float16), quiet=quiet & lit)
             for i in np.flatnonzero(gain > 0):
                 pay(t, i, a.reach_pay * float(gain[i]), "reach_pay")
             frames = env.recv()
@@ -529,7 +537,7 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8),
-                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}))
+                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -677,7 +685,13 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
-    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside, "discovery": a.discovery}
+    if s0.get("novelty", {}).get("discovery", "familiarity") == a.discovery:
+        cur |= {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
+    elif a.novelty:
+        with torch.no_grad():
+            for p in net.nv[-1].parameters():
+                p.zero_()
     if a.novelty and a.novelty_init and not s0.get("novelty"):
         sample = []
         for d in a.novelty_init:
@@ -690,10 +704,14 @@ def learn(a):
         net.nov.sd.copy_(x.std(0).clamp(min=1e-3))
 
     @torch.no_grad()
-    def bonus(e, lit):
-        x = torch.as_tensor(e, device=dev)
-        err = torch.cat([net.nov(x[i:i + 8192]) for i in range(0, len(x), 8192)]).cpu().numpy()
-        n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * (lit & np.any(e != 0, -1))
+    def bonus(life):
+        e, lit = life["e"], life["lit"]
+        if cur.get("discovery") == "retrieval":
+            err, ok = np.nan_to_num(life["nov"].astype(np.float32)), lit & life["quiet"] & np.isfinite(life["nov"])
+        else:
+            x = torch.as_tensor(e, device=dev)
+            err, ok = torch.cat([net.nov(x[i:i + 8192]) for i in range(0, len(x), 8192)]).cpu().numpy(), lit & np.any(e != 0, -1)
+        n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * ok
         return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
 
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
@@ -780,7 +798,7 @@ def learn(a):
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
-                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale")},
+                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale", "discovery")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
     pub()
@@ -1027,6 +1045,7 @@ def args(argv=None):
     g.add_argument("--novelty-outside", type=float, default=1.0, help="weight of the familiarity drive where the HUD shows no course coin counter (the brief: stars are inside the courses)")
     g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
     g.add_argument("--novelty-init", nargs="*", default=[], help="tapes whose frame embeddings set the predictor's input scale when the checkpoint has no drive yet")
+    ap.add_argument("--discovery", choices=("familiarity", "retrieval"), default="familiarity", help="what the drive pays: frames the lifelong predictor has not learned, or views unlike every remembered view of earlier lives and of this life more than 3 s ago, counted only 2 s after the last camera press")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")

@@ -622,9 +622,39 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16), "course": ((), np.uint8),
-        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16)}
+        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
+
+
+class Seen:
+    def __init__(self, n, dev, ring=300, every=4, recent=30, quiet=20):
+        self.every, self.recent, self.quiet = every, recent, quiet
+        self.v = torch.zeros(n, ring, 256, device=dev, dtype=torch.half)
+        self.t = torch.full((n, ring), 10 ** 12, device=dev, dtype=torch.long)
+        self.head = np.zeros(n, np.int64)
+        self.cam = np.full(n, 10 ** 6, np.int64)
+
+    def reset(self, i):
+        self.t[i] = 10 ** 12
+
+    @torch.no_grad()
+    def step(self, t, place, lit, pad, bank):
+        lit = np.asarray(lit, bool)
+        cam = ((pad[:, 4:8] > 0) & (pad[:, 4:8] != 255)).any(-1)
+        self.cam = np.where(cam, 0, self.cam + 1)
+        nov = np.full(len(lit), np.nan, np.float32)
+        if bank is not None and lit.any():
+            own = torch.einsum("nd,nrd->nr", place.half(), self.v).float()
+            own = own.masked_fill(self.t > t - self.recent, -1.0).max(-1).values.cpu().numpy()
+            nov = np.where(lit, 1.0 - np.maximum(bank, own), np.nan).astype(np.float32)
+        if t % self.every == 0:
+            idx = torch.as_tensor(np.flatnonzero(lit), device=self.v.device)
+            if len(idx):
+                slot = torch.as_tensor(self.head[lit] % self.v.shape[1], device=self.v.device)
+                self.v[idx, slot], self.t[idx, slot] = place[idx].half(), t
+                self.head[lit] += 1
+        return nov, self.cam >= self.quiet
 
 
 class Tape:
@@ -655,7 +685,7 @@ class Tape:
             if not create and not os.path.exists(f):
                 if self.meta.get("brain") and k in ("e", "m", "sc", "first"):
                     raise FileNotFoundError(f)
-                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
+                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
@@ -816,9 +846,9 @@ class Tape:
         return True
 
     def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None, course=None,
-             since=0, sug=-1, wmix=0.0, wbab=0.0):
+             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False):
         k = t % self.c
-        self.since[k], self.sug[k], self.wmix[k], self.wbab[k] = since, sug, wmix, wbab
+        self.since[k], self.sug[k], self.wmix[k], self.wbab[k], self.nov[k], self.quiet[k] = since, sug, wmix, wbab, nov, quiet
         if place is not None:
             self.place[k] = place
         if course is not None:
@@ -1169,7 +1199,7 @@ class Vault:
         life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"], life["won"], self.prices)
         scores = life["ret"] if self.prices is None else np.nansum(life["ret"], axis=-1)
         if bonus is not None and not award:
-            scores = scores + bonus(life["e"], life["lit"])
+            scores = scores + bonus(life)
         peak = int(np.argmax(scores))
         accepted = self.offer(float(scores[peak]) + 100 * award, life, end - lo if award else peak)
         return life.get("event", True) if accepted else False
@@ -1287,10 +1317,18 @@ def event_value_loss(net, logits, targets):
     return (F.binary_cross_entropy_with_logits(net.event_logits(logits), probability, reduction="none") * known).sum(-1)
 
 
+def discovery(net, bt, lo, hi, cur):
+    if cur.get("discovery") == "retrieval":
+        nov = bt["nov"][:, lo:hi].float()
+        seen = bt["lit"][:, lo:hi] & torch.isfinite(nov) & bt["quiet"][:, lo:hi]
+        return nov.nan_to_num(0.0), seen
+    e = bt["e"][:, lo:hi]
+    return net.nov(e), bt["lit"][:, lo:hi] & e.ne(0).any(-1)
+
+
 def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
     T = q["lp"].shape[1]
-    seen = bt["lit"][:, P + 1:P + T + 1] & bt["e"][:, P + 1:P + T + 1].ne(0).any(-1)
-    err = net.nov(bt["e"][:, P + 1:P + T + 1])
+    err, seen = discovery(net, bt, P + 1, P + T + 1, cur)
     fit = (err * seen).sum() / seen.sum().clamp(min=1)
     mean = max(cur["mean"] or float(fit.detach()), 1e-8)
     r = (err.detach() / mean - 1.0).clamp(0.0, 10.0) * seen
@@ -1309,8 +1347,8 @@ def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
 @torch.no_grad()
 def novelty_gap(net, th, bt, q, P, cur):
     T = q["lp"].shape[1]
-    e = bt["e"][:, P + 1:P + T + 1]
-    r = (net.nov(e) / cur["mean"] - 1.0).clamp(0.0, 10.0) * (bt["lit"][:, P + 1:P + T + 1] & e.ne(0).any(-1))
+    err, seen = discovery(net, bt, P + 1, P + T + 1, cur)
+    r = (err / cur["mean"] - 1.0).clamp(0.0, 10.0) * seen
     if "course" in bt and cur.get("outside", 1.0) != 1.0:
         r = r * torch.where(bt["course"][:, P + 1:P + T + 1] == 1, cur["outside"], 1.0)
     v = th.mean(net.nv(q["h"][:, P:].float()))

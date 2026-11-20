@@ -406,3 +406,28 @@ def test_load_keeps_the_decision_rule_and_floor_of_the_checkpoint(tmp_path):
     torch.save({"cfg": {"size": "S", "ctx": 256}, "net": net.state_dict()}, tmp_path / "d.pt")
     loaded, _, _ = one.load_net(tmp_path / "d.pt", "cpu")
     assert not loaded.cfg.get("onpolicy") and one.BUTTON_FLOOR[0] == 0.01
+
+
+def test_discovery_ignores_views_from_the_last_seconds_and_old_lives_and_waits_after_camera_presses():
+    from couch.agent.one import Seen
+    torch.manual_seed(2)
+    seen = Seen(2, "cpu", ring=8, every=1, recent=3, quiet=2)
+    a, b = torch.nn.functional.normalize(torch.randn(2, 256), dim=-1)
+    place = torch.stack([a, a])
+    lit = np.array([True, True])
+    still = np.array([[12] + [0] * NB] * 2, np.uint8)
+    cam = still.copy()
+    cam[1, 4] = 1
+    bank = np.zeros(2, np.float32)
+    nov, quiet = seen.step(0, place, lit, still, bank)
+    assert np.allclose(nov, 1.0) and quiet.all()
+    for t in range(1, 3):
+        nov, quiet = seen.step(t, place, lit, still, bank)
+    assert np.allclose(nov, 1.0)
+    nov, quiet = seen.step(4, place, lit, cam, bank)
+    assert np.allclose(nov, 0.0, atol=1e-3) and quiet.tolist() == [True, False]
+    seen.reset(0)
+    nov, _ = seen.step(5, torch.stack([a, b]), lit, still, bank)
+    assert abs(nov[0] - 1.0) < 1e-3 and abs(nov[1] - (1 - float(a @ b))) < 1e-2
+    nov, _ = seen.step(6, place, lit, still, np.array([0.9, 0.0], np.float32))
+    assert abs(nov[0] - 0.1) < 1e-3

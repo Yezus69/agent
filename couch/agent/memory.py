@@ -67,6 +67,15 @@ class Memory:
         self.used += int(ok.sum())
         return out
 
+    @torch.no_grad()
+    def nearest(self, place, rows):
+        out = np.zeros(len(place), np.float32)
+        if self.keys is None or not len(rows) or len(self.keys) < 4 * self.k:
+            return None
+        r = torch.as_tensor(rows, device=self.dev)
+        out[rows] = torch.cat([(place[r].float() @ self.keys[i:i + (1 << 20)].T).max(-1).values[:, None] for i in range(0, len(self.keys), 1 << 20)], 1).max(-1).values.cpu().numpy()
+        return out
+
     def wild(self, best):
         return np.where((best >= 0) & (self.rng.random(len(best)) < self.explore), self.rng.integers(ACTIONS, size=len(best)), best)
 
@@ -92,8 +101,11 @@ def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, h
         r = np.arange(lo, hi) % tp.c
         lit, ok, lid, fresh, cut = (np.asarray(getattr(tp, k)[r]) for k in ("lit", "ok", "lid", "fresh", "cut"))
         rew = np.asarray(tp.rew[r]).astype(np.float64)
-        e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
-        nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
+        if cur.get("discovery") == "retrieval":
+            nov = np.nan_to_num(np.asarray(tp.nov[r]).astype(np.float32)) * np.asarray(tp.quiet[r]) if isinstance(tp.nov, np.memmap) else np.zeros(lit.shape, np.float32)
+        else:
+            e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
+            nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
         n = np.clip(nov / mean - 1.0, 0.0, 10.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
         cont = (lid[1:] == lid[:-1]) & ~cut[:-1]
         R = np.zeros_like(n)
