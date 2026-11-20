@@ -2,6 +2,8 @@ import argparse
 import hashlib
 import json
 import math
+import re
+import tempfile
 import sys
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from couch.agent.one import BRAIN, EFF, EYES, NB, POLICY, Tape, TwoHot, brain, eff_of, episode_history, goal_context, kl_probs, load_net, parts, probs, tape_windows, trunk_hash, weights_hash
+from couch.adapter.fleet import SAVE, merge_saves
 from scripts.one_controls import save_new
 
 
@@ -23,14 +26,64 @@ def identity(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def native_start(path):
+    if not path.is_file():
+        return None
+    with tempfile.TemporaryDirectory() as directory:
+        merged = Path(directory) / SAVE
+        merge_saves([path], merged)
+        return hashlib.sha256(merged.read_bytes()).hexdigest() if merged.is_file() else None
+
+
+def starting_saves(run, config, receipt):
+    n = config['envs']
+    starts = config.get('starting_saves', receipt.get('starting_saves'))
+    if 'starting_saves' in config or 'starting_saves' in receipt:
+        if (not isinstance(starts, list) or len(starts) != n or starts != receipt.get('starting_saves', starts)
+                or any(x is not None and (not isinstance(x, str) or not re.fullmatch('[0-9a-f]{64}', x)) for x in starts)):
+            raise ValueError(f'{run}: inconsistent captured native starting saves')
+        return starts
+    sidecar = run / 'starting-save.sha256'
+    if sidecar.is_file():
+        rows = [line.split(maxsplit=1) for line in sidecar.read_text().splitlines() if line.strip()]
+        digests = {r[0] for r in rows}
+        if len(digests) != 1 or not re.fullmatch('[0-9a-f]{64}', rows[0][0]):
+            raise ValueError(f'{run}: inconsistent starting-save receipt')
+        digest = rows[0][0]
+        for r in rows:
+            if len(r) == 2:
+                path = Path(r[1].lstrip('*'))
+                for source in (path, run / path):
+                    if source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == digest:
+                        return [native_start(source)] * n
+        return [digest] * n
+    row = run.parent.parent
+    command = run / 'actor-command.json'
+    if command.is_file() and re.fullmatch(r'round-\d+', row.name) and re.fullmatch(r'attempt-\d+', run.name):
+        argv = read(command)
+        if '--lineage' in argv and argv[argv.index('--lineage') + 1] == config.get('lineage') and '--run' in argv and argv[argv.index('--run') + 1] == config.get('run'):
+            source = row / 'starting.sav'
+            if source.is_file() or (int(row.name[6:]) == 0 and (row.parent / 'settings.json').is_file() and not read(row.parent / 'settings.json').get('save')):
+                return [native_start(source)] * n
+    if not config.get('lineage') and all((run / 'sims' / f'sim{i}').is_dir() and not (run / 'sims' / f'sim{i}' / SAVE).exists() for i in range(n)):
+        return [None] * n
+    raise ValueError(f'{run}: missing evidence of the native starting saves')
+
+
 def trial(run, eyes, cfg):
     config, final = read(run / 'config.json'), read(run / 'meta.json')
     ticks, bodies = final['ticks'], config['envs']
     if ticks <= 0 or bodies <= 0 or not math.isclose(final['body_hours'], ticks * bodies / 36000, abs_tol=.000051):
         raise ValueError(f'{run}: inconsistent measured exposure')
-    if config['pool'] or config.get('goal_p', 0):
-        raise ValueError(f'{run}: need a completed fixed policy with no external goal')
     receipt = final.get('screen_returns')
+    frozen = config.get('frozen', (receipt or {}).get('frozen'))
+    if frozen is None and (run / 'actor-command.json').is_file():
+        command = read(run / 'actor-command.json')
+        frozen = '--frozen' in command and command[command.index('--frozen') + 1] == '1'
+    if (frozen != 1 or (receipt or {}).get('frozen', True) != 1 or config['pool'] or config.get('goal_p')
+            or config.get('coach') or config.get('coach_proposal') or final.get('training_proposals')):
+        raise ValueError(f'{run}: need a frozen trial without exploration or external guidance')
+    starts = starting_saves(run, config, receipt or {})
     checkpoint = Path((receipt or {}).get('checkpoint', config['ckpt']))
     if not checkpoint.is_file():
         checkpoint = ROOT / checkpoint
@@ -76,7 +129,9 @@ def trial(run, eyes, cfg):
             raise ValueError(f'{run}: the original objective counter history is missing')
     match = {k: config.get(k) for k in ('seed', 'envs', 'rt', 'legacy_boot', 'stuck', 'restart_every', 'reach_tau', 'reach_gap', 'reach_rare', 'reach_sub')}
     match.update(ticks_per_body=ticks, body_hours=ticks * bodies / 36000, saved_start=bool(config.get('lineage')), reach=weights_hash(net.state_dict(), ('reach.',)))
-    row = dict(id=capture or identity([match, trunk, signature, counts.tolist()]), run=str(run.resolve()), checkpoint=str(checkpoint), policy=signature, trunk=trunk,
+    capture = capture or identity([match, trunk, signature, counts.tolist()])
+    match.update(saved_start=any(s is not None for s in starts), starting_saves=starts)
+    row = dict(id=capture, run=str(run.resolve()), checkpoint=str(checkpoint), policy=signature, trunk=trunk,
                progress=counts[:, 0].tolist(), objectives=counts[:, 1].tolist(), reader=config.get('reader'), sensors=(receipt or {}).get('sensors'),
                capture_policy_verified=receipt is not None, pending_objectives=len(final.get('unconfirmed_objectives', [])),
                wall_seconds=final['wall_seconds'], controller_intervals=final.get('rt', {}).get('controller_intervals'))
@@ -96,7 +151,7 @@ def skill_readout(net, bt, P, keep, th):
     choices = [pick]
     if trace is not None:
         trace = trace[:, P:-1].float().nan_to_num()
-        if goals.dynamics is not None:
+        if goals.dynamics is not None and goals.patch_query is None:
             choices[0] = (pick.clamp_min(1e-12).log() + trace[redraw][:, :pick.shape[-1]]).softmax(-1)
         if goals.aim is not None:
             drawn = redraw & (trace[..., 26] == 1)
@@ -105,9 +160,13 @@ def skill_readout(net, bt, P, keep, th):
             comparison = None if 'comparison' not in bt else bt['comparison'][:, P:-1][drawn]
             choices.append(goals.patch_policy(h[drawn], pair, task, comparison))
         if goals.revision is not None:
-            decided = keep & (trace[..., 57] == 1) & (trace[..., 59] < 0)
-            native = goals.revision.prob(h[decided], trace[..., 60:65][decided])
-            choices.append(torch.stack((1-native, native), -1))
+            for version in range(1, goals.revision.version + 1):
+                decided = keep & (trace[..., 57] == version) & (trace[..., 59] < 0)
+                if decided.any():
+                    rows = trace[decided]
+                    direction = goals.revision.contrast(rows[..., 28:48].unflatten(-1, (2, 10)), rows[..., 27].long()) if version == 2 else None
+                    changed = goals.revision.prob(h[decided], rows[..., 60:65], version=version, contrast=direction)
+                    choices.append(torch.stack((1-changed, changed), -1))
     categorical = torch.cat([F.pad(x, (0, pick.shape[-1] - x.shape[-1])) for x in choices])
     return q['lg'][keep], None, categorical
 

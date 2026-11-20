@@ -323,12 +323,15 @@ def _play(a):
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
                     meta={"trunk": signature, "eyes": eyes, "brain": True, "goals": net.goals is not None, "aim": bool(net.cfg.get("aim")), "cue": bool(net.cfg.get("cue")), "patch_query": bool(net.cfg.get("patch_query")), "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
-    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "record_high_objectives": True, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
     buttons, drawn_buttons = (BUTTONS[:8], 7) if old_pad else (BUTTONS, NB)
     if a.lineage:
         print(json.dumps({"lineage_stars": [merge_saves([a.lineage, sims / f"sim{i}" / SAVE], sims / f"sim{i}" / SAVE) for i in range(n)]}), flush=True)
+    saves = (sims / f"sim{i}" / SAVE for i in range(n))
+    starts = [hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None for path in saves]
+    json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "record_high_objectives": True,
+                        "trial_id": trial_id, "starting_saves": starts}, open(run / "config.json", "w"), indent=1)
     if a.rt:
         from couch.adapter.sm64_rt import RtFleet
         env = RtFleet(n, sims, a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=buttons, prefix=prefix)
@@ -598,7 +601,8 @@ def _play(a):
             except Exception as e_:
                 print(json.dumps({"save_failed": repr(e_)}), flush=True)
         out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "pay": dict(total_pay),
-               "screen_returns": {"id": trial_id, "progress": screen_returns[:, 0].tolist(), "objectives": screen_returns[:, 1].tolist(), "policy": return_policy, "sensors": return_sensors, "checkpoint": str(Path(a.ckpt).resolve())}}
+               "screen_returns": {"id": trial_id, "progress": screen_returns[:, 0].tolist(), "objectives": screen_returns[:, 1].tolist(), "policy": return_policy, "sensors": return_sensors, "checkpoint": str(Path(a.ckpt).resolve()),
+                                  "frozen": bool(a.frozen), "starting_saves": starts}}
         if any(counters.pending):
             out["unconfirmed_objectives"] = [{"body": i, "at": int(at), "count": int(v)} for i, pending in enumerate(counters.pending) for v, at in pending]
         if tape is not None:
@@ -781,19 +785,23 @@ def learn(a):
     if net.goals is not None and net.goals.far is not None:
         P = max(P, net.goals.far_span)
     prices = net.objective_prices
-    vault = Vault(a.vault, prices=prices)
+    vault = Vault(a.vault, prices=prices, directory=run / "awards")
     source_vault = Path(s0["vault"]) if s0.get("vault") else None
     if source_vault is not None and not source_vault.is_file():
         source_vault = Path(a.ckpt).parent / source_vault.name
         if not source_vault.is_file():
-            jsonl(run / "learn.jsonl", {"missing_vault": s0["vault"]})
+            raise FileNotFoundError(f"missing inherited vault {s0['vault']}")
     if source_vault is not None and source_vault.is_file():
-        for score, life in torch.load(source_vault, weights_only=False):
+        for score, life in vault.restore(source_vault.resolve(), same_targets and same_reward):
             if "won" not in life:
-                if net.objective_first:
+                if life.get("event") is not None:
+                    life["won"] = np.zeros(len(life["h"]), np.int32)
+                    life["won"][-1] = life.get("objective_count") or -1
+                elif net.objective_first:
                     continue
-                old_price = s0.get("recipe", {}).get("star", a.star_pay)
-                life["won"] = (old_price > 0) & (life["rew"] >= 0.5 * old_price)
+                else:
+                    old_price = s0.get("recipe", {}).get("star", a.star_pay)
+                    life["won"] = (old_price > 0) & (life["rew"] >= 0.5 * old_price)
             old_ret = life.get("ret")
             unknown_progress = net.objective_first and life["won"].any() and (
                 not same_reward or old_ret is not None and old_ret.ndim == 2 and not np.isfinite(old_ret[:, 1]).any()
@@ -813,7 +821,7 @@ def learn(a):
                 life[k] = np.full((len(life["h"]),) + shape, {"ga": -1, "gd": 255, "mu": np.nan}.get(k, 0), dtype)
             if "event" not in life and life["won"].any():
                 for at in np.flatnonzero(life["won"]):
-                    clip = {k: v[:at + 1] for k, v in life.items()}
+                    clip = {k: v[:at + 1] for k, v in life.items() if k in TAPE or k in ("ret", "goal_trace")}
                     clip["ok"] = clip["ok"].copy()
                     clip["ok"][:EFF] = False
                     clip["ret"] = returns(clip["rew"], clip["cut"], clip["lid"], a.gamma, clip["ok"], won=clip["won"], prices=prices)
@@ -853,12 +861,12 @@ def learn(a):
     def save(final=False):
         k = base + updates
         vf = run / f"vault_u{k}.pt"
-        publish(vault.lives, vf)
+        award_index = vault.save(vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
-                 "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
                  "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd")},
                  **({"long_outcomes": a.long_outcomes, "progress_clock": progress_clock} if a.long_outcomes or progress_clock["seen"] else {}),
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
@@ -1032,8 +1040,8 @@ def learn(a):
             t_keep = now
         if now - t_log >= a.log_every:
             row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2),
-                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault.lives),
-                   "vault_top": [round(s, 2) for s, _ in vault.lives[:5]]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                   "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault),
+                   "vault_top": [round(s, 2) for s in vault.top(5)]} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
             if a.first_pass:
                 row.update(coverage_rows=covered_rows, coverage_inputs=coverage_inputs, coverage_decisions=coverage_decisions,
                            coverage_unavailable=int(coverage_unavailable))

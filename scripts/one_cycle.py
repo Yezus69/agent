@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from couch.adapter.fleet import SAVE, merge_saves
 from scripts.one import args as one_args
+from scripts.one_returns import identity, native_start, starting_saves
 
 
 def read(path):
@@ -73,15 +74,22 @@ def horizon_multiplier(round_number):
     return (end + 1) // 2
 
 
-def collect(folder, checkpoint, starting_save, seed, hours, a, reward):
+def collect(folder, checkpoint, starting_save, seed, hours, a, reward, frozen=True):
     ticks = int(np.ceil(hours * 36000 / a.envs))
+    starts = [native_start(starting_save)] * a.envs
 
     def complete(p):
         if not (p / 'meta.json').is_file() or not (p / 'config.json').is_file():
             return False
-        cfg = read(p / 'config.json')
-        return (read(p / 'meta.json')['ticks'] == ticks and cfg['seed'] == seed
-                and Path(cfg['ckpt']).resolve() == checkpoint and (receipt_tape(p) / 'meta.json').is_file())
+        cfg, final = read(p / 'config.json'), read(p / 'meta.json')
+        if (final['ticks'] != ticks or cfg['seed'] != seed or cfg.get('frozen') != int(frozen) or (final.get('screen_returns') or {}).get('frozen', frozen) != frozen or cfg['pool']
+                or cfg['envs'] != a.envs or cfg['rt'] != a.rt or Path(cfg['ckpt']).resolve() != checkpoint
+                or not (receipt_tape(p) / 'meta.json').is_file()):
+            return False
+        try:
+            return starts == starting_saves(p, cfg, final.get('screen_returns') or {})
+        except ValueError:
+            return False
 
     run, existing = attempt(folder, complete)
     if not existing:
@@ -90,7 +98,7 @@ def collect(folder, checkpoint, starting_save, seed, hours, a, reward):
             shutil.copyfile(starting_save, save)
         invoke(run, 'actor', 'one.py', ['--run', run, '--ckpt', checkpoint, '--lineage', save, '--envs', a.envs,
                '--body-hours', hours, '--device', a.actor_device, '--gpus', a.gpus, '--rt', a.rt, '--seed', seed,
-               '--frozen', 1, '--record-tape', '--tape-cap', ticks + 100, '--archive-stride', 10, '--keep-ticks', 1200, *reward])
+               '--frozen', int(frozen), '--record-tape', '--tape-cap', ticks + 100, '--archive-stride', 10, '--keep-ticks', 1200, *reward])
         if not complete(run):
             raise RuntimeError(f'incomplete trial in {run}')
     return run
@@ -123,13 +131,20 @@ def surgery(run, parent, result, tape, device):
         invoke(run, 'surgery', 'one_surgery.py', ['--start', parent, '--end', result, '--tapes', tape, '--device', device, '--out', run / 'surgery.json'])
 
 
-def propose(folder, parent, pool, tape, seed, a, reward, training):
+def propose(folder, parent, pool, tape, seed, a, reward, training, exploration=None):
     def complete(p):
         if not (p / 'net.pt').is_file() or not (p / 'config.json').is_file():
             return False
         cfg = read(p / 'config.json')
-        return (cfg['resumed'] and cfg['seed'] == seed and Path(cfg['ckpt']).resolve() == parent
-                and torch.load(p / 'net.pt', map_location='cpu', weights_only=False).get('drained', False))
+        if not cfg['resumed'] or cfg['seed'] != seed or Path(cfg['ckpt']).resolve() != parent:
+            return False
+        state = torch.load(p / 'net.pt', map_location='cpu', weights_only=False)
+        if exploration is not None:
+            key = read(exploration / 'meta.json')['meta']['id']
+            cursor = state.get('tape_progress', {}).get(key)
+            if cursor is None or not np.all(cursor[3] >= np.load(exploration / 'head.npy')[1:]):
+                return False
+        return state.get('drained', False)
 
     run, existing = attempt(folder, complete)
     result = run / 'net.pt'
@@ -143,8 +158,9 @@ def propose(folder, parent, pool, tape, seed, a, reward, training):
     return result
 
 
-def parameters(checkpoint, requested_meter):
-    state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+def parameters(checkpoint, requested_meter, state=None):
+    if state is None:
+        state = torch.load(checkpoint, map_location='cpu', weights_only=False)
     recipe = state.get('recipe')
     if 'learn_opt' not in state or not recipe or recipe.get('deep'):
         raise ValueError('this cycle needs a resumable learner and a self-contained screen/coverage reward')
@@ -196,7 +212,10 @@ def cycle(a):
 
 def rounds(a, root):
     checkpoint, save = a.ckpt.resolve(), a.lineage.resolve() if a.lineage else None
-    reward, training = parameters(checkpoint, a.pain_reader)
+    state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    revision = state['cfg'].get('revision', False)
+    reward, training = parameters(checkpoint, a.pain_reader, state)
+    del state
     settings = {'checkpoint': str(checkpoint), 'save': str(save) if save else None, 'seed': a.seed, 'hours_per_trial': a.hours,
                 'envs': a.envs, 'rt': a.rt, 'history': a.history, 'reward': reward, 'training': training}
     config = root / 'settings.json'
@@ -219,14 +238,28 @@ def rounds(a, root):
                 shutil.copyfile(save, temporary)
                 temporary.replace(start)
             reference = collect(row / 'reference', checkpoint, start, seed, hours, a, reward)
-            tape = receipt_tape(reference)
-            pool = replay_pool(row, [*previous, reference], checkpoint, seed, a.history)
-            proposals = [propose(row / f'proposal-{j}', checkpoint, pool, tape, seed + j, a, reward, training) for j in (1, 2)]
+            training_runs = [reference]
+            exploration = None
+            if revision:
+                exploration = collect(row / 'exploration', checkpoint, start, seed, hours, a, reward, frozen=False)
+                training_runs.append(exploration)
+            tape = receipt_tape(exploration or reference)
+            pool = replay_pool(row, [*previous, *training_runs], checkpoint, seed, a.history)
+            proposals = [propose(row / f'proposal-{j}', checkpoint, pool, tape, seed + j, a, reward, training,
+                                 tape if exploration else None) for j in (1, 2)]
             trials = [reference] + [collect(row / f'trial-{j}', c, start, seed, hours, a, reward) for j, c in enumerate(proposals, 1)]
+            receipts = [read(p / 'meta.json') for p in trials]
+            panel_id = identity(sorted(r['screen_returns']['id'] for r in receipts))
+            outputs = {}
             for name in ('outcome', 'permuted'):
                 run = row / name
+                if (run / 'net.pt').is_file():
+                    credit = torch.load(run / 'net.pt', map_location='cpu', weights_only=False).get('episode_credit', [])
+                    if not isinstance(credit, list) or not credit or credit[-1].get('feedback') != panel_id:
+                        run = run / panel_id
                 run.mkdir(exist_ok=True)
                 dest = run / 'net.pt'
+                outputs[name] = dest
                 with shared_lease():
                     if not dest.is_file():
                         extra = ['--shuffle'] if name == 'permuted' else []
@@ -234,10 +267,11 @@ def rounds(a, root):
                     surgery(run, proposals[0], dest, tape, a.learn_device)
             earned = row / 'earned.sav'
             merge_saves([start, *sorted(row.glob('*/attempt-*/lineage.sav')), *sorted(row.glob(f'*/attempt-*/sims/*/{SAVE}'))], earned)
-            receipts = [read(p / 'meta.json') for p in trials]
-            write(final, {'checkpoint': str(row / 'outcome/net.pt'), 'save': str(earned), 'trials': list(map(str, trials)), 'hours_per_trial': hours,
+            exploration_hours = read(exploration / 'meta.json')['body_hours'] if exploration else 0.
+            write(final, {'checkpoint': str(outputs['outcome']), 'save': str(earned), 'trials': list(map(str, trials)), 'hours_per_trial': hours,
                           'reference_checkpoint': str(checkpoint), 'first_proposal': str(proposals[0]), 'alternative_proposal': str(proposals[1]),
-                          'permuted': str(row / 'permuted/net.pt'), 'new_play_body_hours': sum(r['body_hours'] for r in receipts),
+                          'permuted': str(outputs['permuted']), 'calibration': str(tape), 'exploration': str(exploration) if exploration else None,
+                          'exploration_body_hours': exploration_hours, 'new_play_body_hours': exploration_hours + sum(r['body_hours'] for r in receipts),
                           'screen_progress': [sum(r['screen_returns']['progress']) for r in receipts],
                           'confirmed_objectives': [sum(r['screen_returns']['objectives']) for r in receipts]})
         result = read(final)
@@ -245,6 +279,8 @@ def rounds(a, root):
         if not checkpoint.is_file():
             raise FileNotFoundError(checkpoint)
         previous.extend(map(Path, result['trials']))
+        if result.get('exploration'):
+            previous.append(Path(result['exploration']))
         i += 1
         latest = root / 'latest.json'
         if not latest.is_file() or read(latest)['rounds'] < i:

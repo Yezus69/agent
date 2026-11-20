@@ -1,6 +1,10 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
 
 import numpy as np
 import torch
@@ -411,7 +415,8 @@ def load_adam(opt, saved, net):
     old_groups = saved["param_groups"]
     if all("param_names" in g for g in old_groups):
         current = opt.state_dict()
-        for old, group in zip(old_groups, current["param_groups"]):
+        for old, group, actual in zip(old_groups, current["param_groups"], opt.param_groups):
+            group["param_names"] = [names[id(p)] for p in actual["params"]]
             ids = dict(zip(group["param_names"], group["params"], strict=True))
             for name, index in zip(old["param_names"], old["params"], strict=True):
                 if name in ids and index in saved["state"]:
@@ -1133,73 +1138,137 @@ def fit_bootstrap(net, th, panel):
 
 
 class Vault:
-    def __init__(self, k=32, longest=4000, prices=None):
+    def __init__(self, k=32, longest=4000, prices=None, directory=None):
         self.k, self.longest, self.prices, self.lives = k, longest, prices, []
+        self.temp = tempfile.TemporaryDirectory() if directory is None else None
+        self.directory = Path(self.temp.name if directory is None else directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect("")
+        self.db.execute("CREATE TABLE awards(event TEXT UNIQUE, signature TEXT, file TEXT, length INTEGER, traced INTEGER, score REAL, count INTEGER, sample INTEGER UNIQUE)")
+        self.db.execute("CREATE INDEX award_signature ON awards(signature)")
+        self.available, self.traced = 0, False
+
+    def __len__(self):
+        return len(self.lives) + self.db.execute("SELECT count(*) FROM awards").fetchone()[0]
+
+    def top(self, n):
+        scores = [v for v, _ in self.lives[:n]] + [row[0] for row in self.db.execute("SELECT score FROM awards ORDER BY score DESC LIMIT ?", (n,))]
+        return sorted(scores, reverse=True)[:n]
+
+    def _insert(self, record):
+        length, traced = record[3:5]
+        sample = self.available + 1 if length >= 2 else None
+        self.db.execute("INSERT INTO awards VALUES (?,?,?,?,?,?,?,?)", (*record, sample))
+        self.available += int(sample is not None)
+        self.traced |= bool(traced and sample is not None)
+
+    @staticmethod
+    def _open(directory, record):
+        event, _, name, _, _, _, count = record[:7]
+        tensors = torch.load(directory / name, map_location="cpu", weights_only=True, mmap=True)
+        life = {k: v.numpy() for k, v in tensors.items()}
+        receipt = json.loads(event) if event is not None else None
+        life["event"] = tuple(receipt) if isinstance(receipt, list) else receipt
+        if count:
+            life["objective_count"] = count
+        return life
+
+    def restore(self, path, compatible=True):
+        saved = torch.load(path, map_location="cpu", weights_only=False)
+        if isinstance(saved, (list, tuple)):
+            yield from saved
+            return
+        archive = (Path(path).parent / saved["award_index"]).resolve()
+        source = sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True)
+        try:
+            for record in source.execute("SELECT event,signature,file,length,traced,score,count FROM awards ORDER BY rowid"):
+                if not compatible:
+                    yield record[5], self._open(archive.parent, record)
+                    continue
+                origin, dest = archive.parent / record[2], self.directory / record[2]
+                if not origin.is_file():
+                    raise FileNotFoundError(origin)
+                if not dest.exists():
+                    try:
+                        os.link(origin, dest)
+                    except OSError:
+                        temp = dest.with_suffix(".tmp-" + os.urandom(8).hex())
+                        shutil.copyfile(origin, temp)
+                        os.replace(temp, dest)
+                self._insert(record)
+        finally:
+            source.close()
+        yield from saved["ordinary"]
+
+    def save(self, path):
+        path = Path(path)
+        index = self.directory / ("index-" + os.urandom(12).hex() + ".sqlite")
+        self.db.commit()
+        snapshot = sqlite3.connect(index)
+        try:
+            self.db.backup(snapshot)
+        finally:
+            snapshot.close()
+        reference = os.path.relpath(index, path.parent)
+        publish({"ordinary": self.lives, "award_index": reference}, path)
+        return reference
 
     def offer(self, score, life, peak=0):
         award = "event" in life
-        count = life.get("objective_count", 0) if award else 0
-        limit = 1 if count else self.k
-        slots = [i for i, (_, old) in enumerate(self.lives) if ("event" in old) == award and old.get("objective_count", 0) == count]
-        if self.k <= 0:
+        if not award and self.k <= 0:
             return False
-        limit_rows = len(life["h"]) if award and self.prices is not None else self.longest
-        start = max(0, min(peak - limit_rows // 2, len(life["h"]) - limit_rows))
-        rows = slice(start, start + limit_rows)
+        length = len(life["h"])
+        size = length if award and self.prices is not None else self.longest
+        start = max(0, min(peak - size // 2, length - size))
+        rows = slice(start, start + size)
         h, pad = life["h"][rows], life["pad"][rows]
-        if not award and len(slots) >= self.k and score < self.lives[slots[-1]][0]:
-            return False
-
-        def ordinary_priority(item, view=slice(None)):
-            actions = item["pad"][view]
-            eyes = item.get("e", item["h"])[view]
-            stride = max(1, (len(actions) + 15) // 16)
-            return hashlib.blake2b(actions.tobytes() + eyes[::stride].tobytes(), digest_size=8).digest()
-
         if award:
-            priority = hashlib.blake2b(h[-2:].tobytes() + pad[-2:].tobytes(), digest_size=8).digest()
+            event = None if life["event"] is None else json.dumps(life["event"], separators=(",", ":"))
+            if event is not None and self.db.execute("SELECT 1 FROM awards WHERE event=?", (event,)).fetchone():
+                return False
+            digest = hashlib.sha256()
+            for array in (h, pad):
+                digest.update(str((array.shape, array.dtype.str)).encode())
+                digest.update(np.ascontiguousarray(array).data)
+            signature = digest.hexdigest()
+            old = self.db.execute("SELECT rowid FROM awards WHERE signature=? AND (event IS NULL OR ? IS NULL) LIMIT 1", (signature, event)).fetchone()
+            if old is not None:
+                if event is not None:
+                    self.db.execute("UPDATE awards SET event=? WHERE rowid=?", (event, old[0]))
+                return False
         else:
-            priority = ordinary_priority(life, rows)
-        for i in slots:
-            old_score, old = self.lives[i]
-            if award:
-                if life["event"] is not None and old["event"] is not None:
-                    if life["event"] == old["event"]:
+            if len(self.lives) >= self.k and score < self.lives[-1][0]:
+                return False
+            eyes = life.get("e", life["h"])[rows]
+            stride = max(1, (len(pad) + 15) // 16)
+            priority = hashlib.blake2b(pad.tobytes() + eyes[::stride].tobytes(), digest_size=8).digest()
+            for i, (old_score, old) in enumerate(self.lives):
+                if np.array_equal(old["pad"], pad) and np.array_equal(old["h"], h):
+                    if old_score >= score:
                         return False
-                elif np.array_equal(old["h"][-2:], h[-2:]) and np.array_equal(old["pad"][-2:], pad[-2:]):
-                    if old["event"] is None:
-                        old["event"] = life["event"]
-                    return False
-                continue
-            if old["h"].shape == h.shape and np.array_equal(old["h"][:1], h[:1]) and np.array_equal(old["pad"], pad) and np.array_equal(old["h"], h):
-                if old_score >= score:
-                    return False
-                self.lives.pop(i)
-                break
-        else:
-            if len(slots) >= limit:
-                if not award:
-                    low = self.lives[slots[-1]][0]
-                    slots = [i for i in slots if self.lives[i][0] == low]
-                    for i in slots:
-                        old = self.lives[i][1]
-                        if "priority" not in old:
-                            old["priority"] = ordinary_priority(old)
-                worst = min(slots, key=lambda i: self.lives[i][1]["priority"])
-                if (award or score == self.lives[worst][0]) and priority <= self.lives[worst][1]["priority"]:
-                    return False
-                self.lives.pop(worst)
-        clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key in ("ret", "goal_trace")}
+                    self.lives.pop(i)
+                    break
+            else:
+                if len(self.lives) >= self.k:
+                    low = self.lives[-1][0]
+                    worst = min((i for i, (v, _) in enumerate(self.lives) if v == low), key=lambda i: self.lives[i][1]["priority"])
+                    if score == low and priority <= self.lives[worst][1]["priority"]:
+                        return False
+                    self.lives.pop(worst)
+        clip = {key: v[rows] for key, v in life.items() if key in TAPE or key in ("ret", "goal_trace")}
+        if not award:
+            clip = {key: v.copy() for key, v in clip.items()}
         if "comparison" in clip:
+            if award:
+                clip["comparison"] = clip["comparison"].copy()
             clip["comparison"][..., -1] = 0
         if award:
-            clip["event"], clip["priority"] = life["event"], priority
-            if count:
-                clip["objective_count"] = count
+            name = os.urandom(16).hex() + ".pt"
+            publish({k: torch.from_numpy(v) for k, v in clip.items()}, self.directory / name)
+            self._insert((event, signature, name, len(h), int("goal_trace" in clip), float(score), int(life.get("objective_count", 0))))
         else:
-            clip["priority"] = priority
-        self.lives.append((float(score), clip))
-        self.lives.sort(key=lambda x: -x[0])
+            self.lives.append((float(score), clip | {"priority": priority}))
+            self.lives.sort(key=lambda x: -x[0])
         return True
 
     def record(self, tape, body, lo, end, gamma, pay, award=False):
@@ -1244,18 +1313,34 @@ class Vault:
         return life.get("event", True) if accepted else False
 
     def windows(self, rng, B, T, P=EFF, recent=()):
-        awards = [l for _, l in self.lives if "event" in l and len(l["h"]) >= 2]
-        ok = [l for _, l in self.lives if len(l["h"]) >= P + T + 1] + [l for l in awards if len(l["h"]) < P + T + 1]
-        if not ok:
+        if self.k <= 0:
+            return None
+        ordinary = [life for _, life in self.lives if len(life["h"]) >= P + T + 1]
+        if not ordinary and not self.available:
             return None
         out = {key: [] for key in tuple(TAPE) + ("ret",)}
-        if any("goal_trace" in life for life in ok):
+        if self.traced or any("goal_trace" in life for life in ordinary):
             out["goal_trace"] = []
-        latest = [l for l in awards if l["event"] in recent]
+        latest = []
+        for event in recent:
+            row = self.db.execute("SELECT sample FROM awards WHERE event=?", (json.dumps(event, separators=(",", ":")),)).fetchone()
+            if row and row[0] is not None:
+                latest.append(row[0])
+                if len(latest) == B:
+                    break
         for j in range(B):
-            target = j < len(latest) or (bool(awards) and rng.random() < 0.5)
-            pool = [latest[j]] if j < len(latest) else awards if target else ok
-            l = pool[rng.integers(len(pool))]
+            target = j < len(latest) or (self.available and rng.random() < .5)
+            if j < len(latest):
+                index = len(ordinary) + latest[j] - 1
+            elif target:
+                index = len(ordinary) + rng.integers(self.available)
+            else:
+                index = rng.integers(len(ordinary) + self.available)
+            if index < len(ordinary):
+                l = ordinary[index]
+            else:
+                record = self.db.execute("SELECT * FROM awards WHERE sample=?", (int(index - len(ordinary) + 1),)).fetchone()
+                l = self._open(self.directory, record)
             n = len(l["h"])
             if target and self.prices is not None and j >= len(latest):
                 target = rng.random() < .5
@@ -1267,7 +1352,7 @@ class Vault:
                 if key == "goal_trace" and key not in l:
                     value = np.zeros((len(rows), Goals.width + 1), np.float16)
                 elif s >= P and s + T < n:
-                    value = l[key][s - P:s + T + 1]
+                    value = l[key][s - P:s + T + 1].copy()
                 else:
                     value = l[key][idx]
                     value[missing] = {"lid": -1, "cut": True}.get(key, 0)
