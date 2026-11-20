@@ -343,7 +343,7 @@ def _play(a):
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
     received = np.zeros(n, bool)
     place_of = Place(a.place_vocab, dev) if a.place_vocab else None
-    memory = Memory(dev, seed=a.seed) if a.episodic > 0 and place_of is not None else None
+    memory = Memory(dev, k=a.memory_k, seed=a.seed) if a.episodic > 0 and place_of is not None else None
     memory_file, memory_mt = (pool / "memory.pt" if pool is not None else Path(a.memory) if a.memory else None), 0
     recalled = np.zeros(n, bool)
     since = np.full(n, a.hold, np.int64)
@@ -500,7 +500,7 @@ def _play(a):
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
-                          place=None if place is None else place.half().cpu().numpy())
+                          place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8))
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -648,7 +648,7 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
-    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
     if a.novelty and a.novelty_init and not s0.get("novelty"):
         sample = []
         for d in a.novelty_init:
@@ -966,6 +966,7 @@ def args(argv=None):
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
     g.add_argument("--place-vocab", default="", help="patch-token place code (VLAD vocabulary and whitening fitted on the agent's own frames); stored on tape as 'place'")
     g.add_argument("--episodic", type=float, default=0.0, help="share of decisions taken from episodic memory: at a remembered place, the held direction that led to the most discovery")
+    g.add_argument("--memory-k", type=int, default=32, help="remembered decisions compared at each choice (the best outcome among them wins)")
     g.add_argument("--memory", default="", help="frozen play: the episodic memory file to act from (training actors read memory.pt from the pool)")
     g.add_argument("--hold", type=int, default=1, help="ticks each drawn pad is held: the agent decides every N ticks (1: every tick, with the learned hold)")
     g.add_argument("--babble", type=float, default=0.0, help="share of decisions that are a fair random held direction (motor babbling), with their probabilities on tape")
@@ -993,6 +994,7 @@ def args(argv=None):
     g.add_argument("--novelty", type=float, default=0.0, help="weight of the familiarity drive in the policy's credit: frames its lifelong predictor has not yet learned pay (0: off)")
     g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the familiarity value, carried across deaths; only a game restart ends it")
     g.add_argument("--novelty-lr", type=float, default=1e-4)
+    g.add_argument("--novelty-outside", type=float, default=1.0, help="weight of the familiarity drive where the HUD shows no course coin counter (the brief: stars are inside the courses)")
     g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
     g.add_argument("--novelty-init", nargs="*", default=[], help="tapes whose frame embeddings set the predictor's input scale when the checkpoint has no drive yet")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")

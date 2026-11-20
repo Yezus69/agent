@@ -31,8 +31,8 @@ class Place:
 
 
 class Memory:
-    def __init__(self, device, k=32, near=0.5, explore=0.1, seed=0):
-        self.dev, self.k, self.near, self.explore = torch.device(device), k, near, explore
+    def __init__(self, device, k=32, near=0.5, explore=0.1, seed=0, best=True):
+        self.dev, self.k, self.near, self.explore, self.best = torch.device(device), k, near, explore, best
         self.keys = None
         self.rng = np.random.default_rng(seed)
         self.used = self.asked = 0
@@ -53,10 +53,15 @@ class Memory:
         act, ret = self.act[idx], self.ret[idx]
         one = F.one_hot(act, ACTIONS).float() * (sim > self.near)[..., None].float()
         count = one.sum(1)
-        q = (one * ret[..., None]).sum(1) / count.clamp(min=1)
-        q = torch.where(count >= 2, q, torch.full_like(q, -1e9))
+        if self.best:
+            q = torch.where(one > 0, ret[..., None], torch.full_like(one, -1e9)).max(1).values
+            need = 1
+        else:
+            q = (one * ret[..., None]).sum(1) / count.clamp(min=1)
+            need = 2
+        q = torch.where(count >= need, q, torch.full_like(q, -1e9))
         best = q.argmax(-1).cpu().numpy()
-        ok = (count >= 2).any(-1).cpu().numpy()
+        ok = (count >= need).any(-1).cpu().numpy()
         wild = self.rng.random(len(rows)) < self.explore
         best = np.where(wild, self.rng.integers(ACTIONS, size=len(rows)), best)
         out[rows[ok]] = best[ok]
@@ -72,7 +77,7 @@ def pads_of(choice, nb):
 
 
 @torch.no_grad()
-def build(net, tapes, cur, device, horizon=300, gamma=0.99, per_tape=400000):
+def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, hurt_window=30, hurt_price=2.0):
     keys, acts, rets = [], [], []
     mean = max(cur.get("mean") or 1e-8, 1e-8)
     for tp in tapes:
@@ -87,13 +92,20 @@ def build(net, tapes, cur, device, horizon=300, gamma=0.99, per_tape=400000):
         rew = np.asarray(tp.rew[r]).astype(np.float64)
         e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
         nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
-        n = np.clip(nov / mean - 1.0, 0.0, 10.0) * lit + rew
+        n = np.clip(nov / mean - 1.0, 0.0, 10.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
         cont = (lid[1:] == lid[:-1]) & ~cut[:-1]
         R = np.zeros_like(n)
         acc = np.zeros(tp.n)
         for t in range(len(n) - 2, -1, -1):
-            acc = np.where(cont[t], n[t + 1] + gamma * acc, 0.0)
+            acc = np.where(cont[t], np.maximum(n[t + 1], gamma * acc), 0.0)
             R[t] = acc
+        hurt = (np.asarray(tp.screen[r, :, 5]).astype(np.float64) if tp.screen is not None else np.zeros_like(n)) + 3.0 * cut
+        pen = np.zeros_like(n)
+        acc = np.zeros(tp.n)
+        for t in range(len(n) - 2, -1, -1):
+            acc = np.where(cont[t] | cut[t], hurt[t + 1] + np.where(cont[t], acc * (1 - 1 / hurt_window), 0.0), 0.0)
+            pen[t] = acc
+        R = R - hurt_price * pen
         R[-horizon:] = np.nan
         pad = np.asarray(tp.pad[r])
         cls = cell_class(pad[..., 0].astype(np.int64))

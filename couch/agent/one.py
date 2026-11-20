@@ -582,7 +582,7 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16), "course": ((), np.uint8)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -775,10 +775,12 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None, course=None):
         k = t % self.c
         if place is not None:
             self.place[k] = place
+        if course is not None:
+            self.course[k] = course
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
         if e is not None:
@@ -1165,7 +1167,10 @@ class Vault:
             idx = rows.clip(0, n - 1)
             missing = (rows < 0) | (rows >= n)
             for key in out:
-                if s >= P and s + T < n:
+                if key not in l:
+                    shape, dt = TAPE[key] or ((l["h"].shape[-1],), np.float16)
+                    value = np.zeros((len(rows),) + shape, dt)
+                elif s >= P and s + T < n:
                     value = l[key][s - P:s + T + 1].copy()
                 else:
                     value = l[key][idx]
@@ -1244,6 +1249,8 @@ def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
     fit = (err * seen).sum() / seen.sum().clamp(min=1)
     mean = max(cur["mean"] or float(fit.detach()), 1e-8)
     r = (err.detach() / mean - 1.0).clamp(0.0, 10.0) * seen
+    if "course" in bt and cur.get("outside", 1.0) != 1.0:
+        r = r * torch.where(bt["course"][:, P + 1:P + T + 1] == 1, cur["outside"], 1.0)
     vlg = net.nv(q["h"][:, P:].float())
     going = ~bt["first"][:, P + 1:P + T + 1]
     vs, adv = vtrace(th.mean(vlg).detach(), r, cur["gamma"] * going.float(), rho * going, lam)
@@ -1259,6 +1266,8 @@ def novelty_gap(net, th, bt, q, P, cur):
     T = q["lp"].shape[1]
     e = bt["e"][:, P + 1:P + T + 1]
     r = (net.nov(e) / cur["mean"] - 1.0).clamp(0.0, 10.0) * (bt["lit"][:, P + 1:P + T + 1] & e.ne(0).any(-1))
+    if "course" in bt and cur.get("outside", 1.0) != 1.0:
+        r = r * torch.where(bt["course"][:, P + 1:P + T + 1] == 1, cur["outside"], 1.0)
     v = th.mean(net.nv(q["h"][:, P:].float()))
     disc = cur["gamma"] * (~bt["first"][:, P + 1:P + T + 1] & (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T])).float()
     r[:, -1] += disc[:, -1] * v[:, -1]
