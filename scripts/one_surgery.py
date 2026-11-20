@@ -46,8 +46,7 @@ def main():
     reward = state.get("recipe")
     del state
     missing = set(missing) | set(end_missing) | (s.state_dict().keys() ^ e.state_dict().keys())
-    goals = s.goals is not None or e.goals is not None
-    history = max([EFF] + [m.goals.far_span for m in (s, e) if m.goals is not None and m.goals.far is not None])
+    history = EFF
     th, rng = TwoHot().to(dev), np.random.default_rng(0)
     tapes = [Tape(p) for p in a.tapes]
     eyes = weights_hash(s.state_dict(), EYES)[:12]
@@ -56,14 +55,11 @@ def main():
     trunks = {trunk_hash(s), trunk_hash(e)}
     groups = {}
     for tp in tapes:
-        if goals and not tp.meta.get("goals"):
-            continue
         if reward and not any(reward.get(k) for k in INTRINSIC) and not tp.use_reward(reward, events=e.objective_first):
             raise ValueError(f"{tp.path}: missing compatible native reward observations")
         groups.setdefault(tp.replay_burn(trunks, eyes), []).append(tp)
     burns = list(groups)
     widths = np.array([sum(np.maximum(tp.ready(400) - max(0, tp.t - tp.c + 1) - max(history, b) - a.T - 1, 0).sum() for tp in groups[b]) for b in burns])
-    pick_rows, pick_gain = 0, 0.
     acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "ret", "step", "pair")}
     for _ in range(a.batches):
         if not widths.sum():
@@ -78,8 +74,6 @@ def main():
         if e.objective_first:
             ret = ret.sum(-1)
         bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
-        if goals and not bt["intent"][:, P:-1].any():
-            continue
         qs = []
         for net in (s, e):
             if burn:
@@ -94,11 +88,7 @@ def main():
         prev = slice(P - 1, P + a.T - 1)
         natural = eligible & mu.isfinite().all(-1) & (mu[..., -1] > 0) & (mu[..., -1] < 1)
         natural &= bt["ok"][:, prev] & ~bt["cut"][:, prev] & (bt["lid"][:, prev] == bt["lid"][:, P:P + a.T])
-        executed = (q1["lp"] - q1["pick_lp"]) - (q0["lp"] - q0["pick_lp"])
-        if s.goals is not None and e.goals is not None:
-            picked = eligible & (q0["pick_mu"] < 0)
-            pick_rows += int(picked.sum())
-            pick_gain += float((q1["pick_lp"] - q0["pick_lp"])[picked].sum())
+        executed = q1["lp"] - q0["lp"]
         acc["executed_paid"].append(executed[natural & (q0["r"] > 0)].cpu().numpy())
         acc["executed_unpaid"].append(executed[natural & (q0["r"] <= 0)].cpu().numpy())
         m = eligible & q0["sw"]
@@ -124,8 +114,6 @@ def main():
         acc["pair"].append(float((zf - zf[torch.randperm(len(zf), device=dev)]).norm(dim=-1).median()))
     if not acc["v"]:
         out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "sampled_windows": 0}
-        if goals:
-            out["policy_comparison"] = "No sampled decisions had a recorded intention supported by both policies"
         print(json.dumps(out, indent=1))
         json.dump(out, open(a.out, "w"), indent=1)
         return
@@ -144,10 +132,6 @@ def main():
                             "other_logp_change": float(eu.mean()) if len(eu) else None},
            "critic_vs_return": {"rows": len(v), "corr": corr, "v_mean": round(float(v.mean()), 4) if len(v) else None, "return_mean": round(float(r.mean()), 4) if len(r) else None},
            "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
-    if goals:
-        out["policy_comparison"] = "Pad conditional on recorded goal choices"
-        out["captured_redraws_compared"] = pick_rows
-        out["selector_logp_change"] = pick_gain / pick_rows if pick_rows else None
     print(json.dumps(out, indent=1))
     json.dump(out, open(a.out, "w"), indent=1)
 

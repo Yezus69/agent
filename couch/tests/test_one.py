@@ -42,8 +42,6 @@ def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
     rows = np.arange(EFF + T + 1)
     outcome = tp.outcomes(rows, 0)
     assert (outcome[:hit] == 1).all() and np.isnan(outcome[hit:]).all()
-    delay = tp.outcomes(rows, 0, delay=True)
-    assert np.array_equal(delay[:hit], hit - rows[:hit] - 1) and np.isnan(delay[hit:]).all()
     bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "rs")}
     q = parts(Net("S"), TwoHot(), bt, EFF, 0.99)
     assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1]
