@@ -328,3 +328,81 @@ def test_counter_and_death_sources_stay_unsettled_across_darkness():
     assert awards == [(0, 7, "star", 1)]
     assert [(e["kind"], e["a"]) for e in events] == [("death", 10)]
     assert death.sure(0, 84) == 85
+
+
+def all_pads():
+    from couch.agent.one import STICK
+    grid = torch.cartesian_prod(torch.arange(STICK), *[torch.arange(2)] * NB)
+    return grid.to(torch.uint8)
+
+
+def test_mixture_of_net_babble_and_memory_is_a_distribution_that_favours_the_suggestion():
+    from couch.agent.memory import ACTIONS, WILD, pads_of
+    from couch.agent.one import mix_logp, pad_logp, policy
+    torch.manual_seed(0)
+    pads = all_pads()
+    lg = torch.randn(NA + 1)
+    p, b, _ = policy(lg)
+    lp = pad_logp(p.expand(len(pads), -1), b.expand(len(pads), -1), pads)
+    assert abs(float(lp.logsumexp(0))) < 1e-4
+    for sug in (0, 7, 13, ACTIONS - 1):
+        for wm, wb in ((0.475, 0.05), (0.0, 0.05), (0.0, 0.0)):
+            n = len(pads)
+            mix = (torch.full((n,), sug), torch.full((n,), wm), torch.full((n,), wb))
+            m = mix_logp(lp, pads, mix)
+            assert abs(float(m.logsumexp(0))) < 1e-4
+            target = torch.as_tensor(pads_of(np.array([sug]), NB)[0])
+            hit = (pads == target).all(-1)
+            assert float(m[hit].exp()) >= wm * (1 - WILD) - 1e-6
+            if wm == wb == 0:
+                assert torch.allclose(m, lp)
+
+
+def test_importance_ratio_is_one_on_every_source_when_learner_equals_actor():
+    from couch.agent.one import logp, logp_probs, probs, sample
+    torch.manual_seed(1)
+    net = Net("S")
+    with torch.no_grad():
+        net.hold_b.copy_(torch.tensor([-8.0] * 3 + [8.0] * 29))
+    B, T = 4, 24
+    h = torch.randn(B, T, net.d)
+    since = torch.randint(1, 9, (B, T))
+    ef = torch.zeros(B, T, EFF * NB)
+    lg = net.act(h, ef, None, since)
+    pad, sw = sample(lg)
+    sug = torch.randint(-1, 18, (B, T))
+    wm = torch.where(sug >= 0, 0.475, 0.0)
+    wb = torch.full((B, T), 0.05)
+    from couch.agent.memory import pads_of
+    take = torch.rand(B, T) < 0.5
+    mem_pad = torch.as_tensor(pads_of(sug.clamp(min=0).flatten().numpy(), NB)).view(B, T, -1)
+    pad = torch.where((take & (sug >= 0))[..., None], mem_pad, pad)
+    mix = (sug, wm, wb)
+    lp = logp(lg, pad, sw, None, mix)
+    lmu = logp_probs(probs(lg), pad, sw, None, mix)
+    assert torch.allclose(lp, lmu, atol=1e-3)
+    assert ((lp - logp_probs(probs(lg), pad, sw)).abs() > 1e-2).any()
+
+
+def test_hold_bias_reproduces_the_four_tick_clock_and_ignores_unknown_holds():
+    from couch.agent.one import policy
+    net = Net("S")
+    with torch.no_grad():
+        net.hold_b.copy_(torch.tensor([-8.0] * 3 + [8.0] * 29))
+        net.sw.weight.zero_()
+        net.sw.bias.zero_()
+    h = torch.randn(6, net.d)
+    s = policy(net.act(h, torch.zeros(6, EFF * NB), None, torch.tensor([1, 2, 3, 4, 9, 0])))[2]
+    assert (s[:3] < 0.011).all() and (s[3:5] > 0.989).all() and abs(float(s[5]) - 0.5) < 1e-3
+
+
+def test_load_keeps_the_decision_rule_and_floor_of_the_checkpoint(tmp_path):
+    from couch.agent import one
+    net = Net("S")
+    net.cfg.update(onpolicy=True, button_floor=0.002)
+    torch.save({"cfg": net.cfg, "net": net.state_dict()}, tmp_path / "c.pt")
+    loaded, _, _ = one.load_net(tmp_path / "c.pt", "cpu")
+    assert loaded.cfg.get("onpolicy") is True and one.BUTTON_FLOOR[0] == 0.002
+    torch.save({"cfg": {"size": "S", "ctx": 256}, "net": net.state_dict()}, tmp_path / "d.pt")
+    loaded, _, _ = one.load_net(tmp_path / "d.pt", "cpu")
+    assert not loaded.cfg.get("onpolicy") and one.BUTTON_FLOOR[0] == 0.01

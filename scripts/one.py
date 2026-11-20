@@ -16,8 +16,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.memory import Memory, Place, build as build_memory, pads_of
-from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
+from couch.agent.memory import Memory, Place, WILD, build as build_memory, pads_of
+from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -349,10 +349,14 @@ def _play(a):
     memory = Memory(dev, k=a.memory_k, seed=a.seed) if a.episodic > 0 and place_of is not None else None
     memory_file, memory_mt = (pool / "memory.pt" if pool is not None else Path(a.memory) if a.memory else None), 0
     recalled = np.zeros(n, bool)
+    onpolicy = bool(net.cfg.get("onpolicy"))
+    if onpolicy and memory is not None and memory.explore != WILD:
+        raise SystemExit("the on-policy memory share needs the recorded explore rate")
     since = np.full(n, a.hold, np.int64)
+    sug, wmix, wbab = np.full(n, -1, np.int64), np.zeros(n, np.float32), np.zeros(n, np.float32)
     babble_rng = np.random.default_rng([a.seed, 13])
-    babble_cells = np.array([12, 2, 4, 14, 24, 22, 20, 10, 0])
-    babble_press = np.array([0.3, 0.1, 0.05] + [0.0] * (NB - 3))
+    babble_cells = np.array(BABBLE_CELLS)
+    babble_press = np.array(BABBLE_PRESS)
     rng_episodic = np.random.default_rng([a.seed, 17])
 
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
@@ -434,11 +438,32 @@ def _play(a):
                 h, mem = mem_tick(net, h, mem)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
-                lg = net.act(h, ef, rs).float()
+                held_for = torch.as_tensor(np.minimum(since, 255), device=dev) if onpolicy else None
+                lg = net.act(h, ef, rs, held_for).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             place = place_of(tok) if place_of is not None else None
             babbled = np.zeros(n, bool)
-            if a.hold > 1 or a.babble > 0:
+            since_now = since.copy()
+            if onpolicy:
+                decide = sw.cpu().numpy()
+                best = memory.choose(place, decide & lit) if memory is not None else np.full(n, -1, np.int64)
+                wbab = np.where(decide, a.babble, 0.0).astype(np.float32)
+                wmix = np.where(decide & (best >= 0), (1 - a.babble) * a.episodic, 0.0).astype(np.float32)
+                sug = np.where(decide, best, -1)
+                u = babble_rng.random(n)
+                babbled = decide & (u < wbab)
+                recalled = decide & ~babbled & (u < wbab + wmix)
+                if babbled.any():
+                    k = int(babbled.sum())
+                    drawn = np.zeros((k, 1 + NB), np.uint8)
+                    drawn[:, 0] = babble_rng.choice(babble_cells, k)
+                    drawn[:, 1:] = babble_rng.random((k, NB)) < babble_press
+                    pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
+                if recalled.any():
+                    pick = memory.wild(best)
+                    pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
+                since = np.where(decide, 1, since + 1)
+            elif a.hold > 1 or a.babble > 0:
                 decide = (since >= a.hold) | (t == start)
                 sw = torch.as_tensor(decide, device=dev)
                 babbled = decide & (babble_rng.random(n) < a.babble)
@@ -450,7 +475,7 @@ def _play(a):
                     pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
                 recalled[:] = False
                 if memory is not None:
-                    pick = memory.choose(place, decide & ~babbled & lit & (rng_episodic.random(n) < a.episodic))
+                    pick = memory.wild(memory.choose(place, decide & ~babbled & lit & (rng_episodic.random(n) < a.episodic)))
                     recalled = pick >= 0
                     if recalled.any():
                         pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
@@ -485,7 +510,7 @@ def _play(a):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
                 mu = probs(lg).cpu().numpy().astype(np.float16)
-                if a.hold > 1 or a.babble > 0:
+                if not onpolicy and (a.hold > 1 or a.babble > 0):
                     mu[:, NA] = np.where(fresh, 0.995, 0.005)
                     mu[babbled, :STICK] = 0
                     mu[np.ix_(babbled, babble_cells)] = 1 / len(babble_cells)
@@ -503,7 +528,8 @@ def _play(a):
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
-                          place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8))
+                          place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8),
+                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}))
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -722,6 +748,7 @@ def learn(a):
                 at = int(np.flatnonzero(life["won"])[-1]) if life["won"].any() else int(value.argmax())
                 vault.offer(score, life, at)
     tapes = {}
+    memory_tapes = [Tape(d) for d in a.memory_tapes]
     a.first_pass = a.first_pass or s0.get("first_pass", False)
     covered = s0.get("coverage_cursors", {})
     covered_rows = int(s0.get("coverage_rows", 0))
@@ -844,7 +871,7 @@ def learn(a):
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
                 loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap,
-                                                 cur=cur if a.novelty else None)
+                                                 cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")))
                 st = st | st_rl
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
@@ -911,7 +938,7 @@ def learn(a):
             t_keep = now
         if a.memory_every and now - t_mem >= a.memory_every and cur.get("mean"):
             t_mem = now
-            mem = build_memory(net, [tp for tp in tapes.values() if tp is not None], cur, dev)
+            mem = build_memory(net, [tp for tp in tapes.values() if tp is not None] + memory_tapes, cur, dev)
             if mem is not None:
                 publish(mem, pool / "memory.pt")
                 jsonl(run / "learn.jsonl", {"memory_entries": int(len(mem["keys"])), "memory_ret_mean": float(mem["ret"].float().mean()), "memory_ret_p90": float(mem["ret"].float().quantile(0.9))})
@@ -1007,6 +1034,7 @@ def args(argv=None):
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
     g.add_argument("--vault", type=int, default=32)
     g.add_argument("--memory-every", type=float, default=0.0, help="seconds between rebuilding the episodic memory from the actors' recent decisions (0: off)")
+    g.add_argument("--memory-tapes", nargs="*", default=[], help="earlier tapes the episodic memory is built from as well; never replayed")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)

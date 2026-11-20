@@ -5,6 +5,7 @@ import torch.nn.functional as F
 CELLS = np.array([12, 22, 24, 14, 4, 2, 0, 10, 20])
 ACTIONS = len(CELLS) * 2
 PD = 256
+WILD = 0.1
 
 
 def cell_class(stick):
@@ -31,7 +32,7 @@ class Place:
 
 
 class Memory:
-    def __init__(self, device, k=32, near=0.5, explore=0.1, seed=0, best=True):
+    def __init__(self, device, k=32, near=0.5, explore=WILD, seed=0, best=True):
         self.dev, self.k, self.near, self.explore, self.best = torch.device(device), k, near, explore, best
         self.keys = None
         self.rng = np.random.default_rng(seed)
@@ -62,11 +63,12 @@ class Memory:
         q = torch.where(count >= need, q, torch.full_like(q, -1e9))
         best = q.argmax(-1).cpu().numpy()
         ok = (count >= need).any(-1).cpu().numpy()
-        wild = self.rng.random(len(rows)) < self.explore
-        best = np.where(wild, self.rng.integers(ACTIONS, size=len(rows)), best)
         out[rows[ok]] = best[ok]
         self.used += int(ok.sum())
         return out
+
+    def wild(self, best):
+        return np.where((best >= 0) & (self.rng.random(len(best)) < self.explore), self.rng.integers(ACTIONS, size=len(best)), best)
 
 
 def pads_of(choice, nb):
