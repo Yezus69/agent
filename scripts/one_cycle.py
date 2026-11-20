@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from couch.adapter.fleet import SAVE, merge_saves
 from scripts.one import args as one_args
-from scripts.one_returns import identity, native_start, starting_saves
+from scripts.one_returns import identity, native_start, recorded_mode, starting_saves
 
 
 def read(path):
@@ -82,12 +82,13 @@ def collect(folder, checkpoint, starting_save, seed, hours, a, reward, frozen=Tr
         if not (p / 'meta.json').is_file() or not (p / 'config.json').is_file():
             return False
         cfg, final = read(p / 'config.json'), read(p / 'meta.json')
-        if (final['ticks'] != ticks or cfg['seed'] != seed or cfg.get('frozen') != int(frozen) or (final.get('screen_returns') or {}).get('frozen', frozen) != frozen or cfg['pool']
-                or cfg['envs'] != a.envs or cfg['rt'] != a.rt or Path(cfg['ckpt']).resolve() != checkpoint
-                or not (receipt_tape(p) / 'meta.json').is_file()):
+        receipt = final.get('screen_returns') or {}
+        if (final['ticks'] != ticks or cfg['seed'] != seed or recorded_mode(p, cfg, receipt) != int(frozen)
+                or cfg['pool'] or cfg['envs'] != a.envs or cfg['rt'] != a.rt or Path(cfg['ckpt']).resolve() != checkpoint
+                or not final.get('tape') or not (receipt_tape(p) / 'meta.json').is_file()):
             return False
         try:
-            return starts == starting_saves(p, cfg, final.get('screen_returns') or {})
+            return starts == starting_saves(p, cfg, receipt)
         except ValueError:
             return False
 

@@ -50,6 +50,11 @@ def starting_saves(run, config, receipt):
         if len(digests) != 1 or not re.fullmatch('[0-9a-f]{64}', rows[0][0]):
             raise ValueError(f'{run}: inconsistent starting-save receipt')
         digest = rows[0][0]
+        names = [Path(r[1].lstrip('*')) for r in rows if len(r) == 2]
+        if len(names) > 1 and config.get('lineage'):
+            lineage = Path(config['lineage']).resolve()
+            if not any(lineage in (p.resolve(), (run / p).resolve()) for p in names):
+                raise ValueError(f'{run}: starting-save receipt names a different lineage')
         for r in rows:
             if len(r) == 2:
                 path = Path(r[1].lstrip('*'))
@@ -61,7 +66,8 @@ def starting_saves(run, config, receipt):
     command = run / 'actor-command.json'
     if command.is_file() and re.fullmatch(r'round-\d+', row.name) and re.fullmatch(r'attempt-\d+', run.name):
         argv = read(command)
-        if '--lineage' in argv and argv[argv.index('--lineage') + 1] == config.get('lineage') and '--run' in argv and argv[argv.index('--run') + 1] == config.get('run'):
+        flags = dict(zip(argv, argv[1:]))
+        if config.get('lineage') and flags.get('--lineage') == config['lineage'] and flags.get('--run') == config.get('run'):
             source = row / 'starting.sav'
             if source.is_file() or (int(row.name[6:]) == 0 and (row.parent / 'settings.json').is_file() and not read(row.parent / 'settings.json').get('save')):
                 return [native_start(source)] * n
@@ -70,17 +76,21 @@ def starting_saves(run, config, receipt):
     raise ValueError(f'{run}: missing evidence of the native starting saves')
 
 
+def recorded_mode(run, config, receipt):
+    mode = config.get('frozen', receipt.get('frozen'))
+    if mode is None and (run / 'actor-command.json').is_file():
+        argv = read(run / 'actor-command.json')
+        mode = {'0': 0, '1': 1}.get(str(dict(zip(argv, argv[1:])).get('--frozen')))
+    return mode if mode in (0, 1) and receipt.get('frozen', mode) == mode else None
+
+
 def trial(run, eyes, cfg):
     config, final = read(run / 'config.json'), read(run / 'meta.json')
     ticks, bodies = final['ticks'], config['envs']
     if ticks <= 0 or bodies <= 0 or not math.isclose(final['body_hours'], ticks * bodies / 36000, abs_tol=.000051):
         raise ValueError(f'{run}: inconsistent measured exposure')
     receipt = final.get('screen_returns')
-    frozen = config.get('frozen', (receipt or {}).get('frozen'))
-    if frozen is None and (run / 'actor-command.json').is_file():
-        command = read(run / 'actor-command.json')
-        frozen = '--frozen' in command and command[command.index('--frozen') + 1] == '1'
-    if (frozen != 1 or (receipt or {}).get('frozen', True) != 1 or config['pool'] or config.get('goal_p')
+    if (recorded_mode(run, config, receipt or {}) != 1 or config['pool'] or config.get('goal_p')
             or config.get('coach') or config.get('coach_proposal') or final.get('training_proposals')):
         raise ValueError(f'{run}: need a frozen trial without exploration or external guidance')
     starts = starting_saves(run, config, receipt or {})
