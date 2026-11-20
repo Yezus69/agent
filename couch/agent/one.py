@@ -365,7 +365,7 @@ def load_net(path, dev):
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) and not k.startswith("goals.act.") for k in missing):
+    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) for k in missing):
         raise SystemExit(f"{path} does not hold the One trunk and policy: missing {missing}")
     return net.eval(), s, missing
 
@@ -1244,8 +1244,7 @@ def worker_check(goals, bt, q, P, shuffle):
         return q["lg"].new_zeros(()), {}
     b, t, j, delta, distance, mu = body[keep], t[keep], j[keep], delta[keep], distance[keep, None], mu[keep]
     used, duration = used[keep], duration[keep]
-    current = goals.goal(bt["e"][b, t]).detach()
-    logits = q["base_lg"][b, j].detach() + goals.effect(bt["h"][b, t].detach(), current, current + delta)
+    logits = q["base_lg"][b, j].detach() + goals.effect(bt["h"][b, t].detach(), 0., delta)
     repeats = repeated_pads(bt, bt["pad"], P, q["lp"].shape[1])[b, j]
     a, sw = q["a"][b, j], q["sw"][b, j]
     lp = logp(logits, a, sw, repeats)
