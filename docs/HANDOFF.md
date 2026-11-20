@@ -54,7 +54,7 @@ earned by measurements, never asserted; a negative is said plainly (charter, Hon
    `scripts/summit.py`, `scripts/film.py`, `scripts/one_surgery.py`. Base checkpoint u39504:
    `runs/lab/One-act/20261118/cycle/first/round-0001/outcome/net.pt`; latest learner `runs/lab/One-map/20261120/king5/learn2/net.pt`.
 
-## Measured later on 11-20 (R813–R835, `runs/lab/One-bee/20261120/`; read before building on the facts above)
+## Measured later on 11-20 (R813–R836, `runs/lab/One-bee/20261120/`; read before building on the facts above)
 - **Fact 1 is unproven, not established.** Its test (`sim/test.py`) and my re-check (R814) both lacked power: MLPs, no permuted-action arm, a loose fair filter, and a death target whose positives mostly already had health 0. An independent red team (R823) used gradient-boosted trees and a cross-fit randomization test. It found that a fair 0.4 s move carries a small, real signal about pain within 3 s (z ≈ 5 per fold; riskiest vs safest choice 1.07×) and about death within 3 s (1.8×), mostly in the water. On the trunk state `h` the signal is marginal. My claim that the target had no action signal was wrong.
 - Sustained holds show a weak direction effect: holding a direction for 2 s improves the death-within-5 s fit by 0.7–5.7% over 3 seeds (permuted directions always worse, −4.5% to −28%; R824), but on only 27 held deaths and the same degenerate death target; pain +0.6–1.6%.
 - The patch tokens do not carry a held stick's effect better than `e` (38.7% vs 41.9% balanced; true displacement 44.7%). The input is not the bottleneck at 0.4 s; momentum is.
@@ -62,7 +62,7 @@ earned by measurements, never asserted; a negative is said plainly (charter, Hon
 - A sparse one-shot memory ("mushroom body", code in the run folder) kept what it learned within one stream (0.95–1.06× across runs; one variant missed its 1.05 bar). One-shot learning itself was not measured. Nothing at the 0.4 s decision scale gave it an action signal, and it is not wired into play.
 - Audit survivors (code lines in STATE.md; refuters ran): the brain is identical in u39504 and king5 (frozen since 11-05; `wm` is zero); a star's credit reaches about 3 s back, mostly reinforces the last ~0.4 s, and the two kept star clips give zero policy credit (one-sided self-imitation); memory decisions (46%) carry about 1/60 of the credit and never press B; the memory drops each tape's last 1,200 ticks, so frontier progress never enters it; the familiarity value favours staying at the barred gate; a hard-coded 1% floor keeps START and every camera button pressed.
 
-## Store the map in the weights: the design and its gates (11-20 afternoon, R825–R835; untested as a whole)
+## Store the map in the weights: the design and its gates (11-20 afternoon, R825–R836; untested as a whole)
 The owner (11-20): an 8-year-old has no SLAM; he builds the 3D map in his head as he plays and remembers it, so the map must live in the agent's world model or weights. Geometry priors and SLAM fail on this rendering (10-24), and even with oracle poses the explorer never approached the summit (09-24). What today measured (STATE.md):
 1. **One's own state already carries a compass and its motion.** The frozen trunk state reads absolute camera heading to a median 3.6° in Bob-omb (two body splits), and 0.6 s camera-relative displacement at R² 0.9. Dead reckoning with them erred 0.50–0.54× of the true displacement after 30 s; without the compass it was 1.08–1.83× (R833, oracle probes).
 2. **Places past the gate are recognisable by retrieval, not by fitted models.** Leave-one-life-out nearest-neighbour retrieval on the VLAD code placed past-gate views from 15 lives at a median 509 units, 66% within 1,000 (R835, a pass). Fitted probes and k-means cells fail there (R826, R830, R833).
@@ -71,6 +71,7 @@ The owner (11-20): an 8-year-old has no SLAM; he builds the 3D map in his head a
 The design (one architecture, no reward pile):
 - **Fast map, one-shot (hippocampus).** An episodic store of views (VLAD keys), each tagged with the agent's own dead-reckoned position and heading (compass plus step displacement from its state), linked by the moves actually taken, expressed in the world frame by rotating the stick with the compass. Recognition is retrieval plus context. A new place is a view that nothing retrieves within the dead-reckoned neighbourhood.
 - **Slow map, in the weights (cortex).** A recurrent world model trained continuously by replaying the store and the agent's own experiments. The compass and the displacement heads must be trained without telemetry: the life's start is a known origin, and recognised returns are loop closures whose dead-reckoned difference must be zero.
+- **The pull.** Episodic retrieval novelty, i.e. the distance of the current view to every earlier remembered view, as the episodic memory's value instead of frame familiarity. It ranks passing above turning back (AUC 0.68 vs 0.44) and makes the moat the least interesting place (R836). It is a curiosity term, so it needs the owner's yes; the charter lists novelty among general rewards.
 - **Use (Go-Explore with a map).** The frontier is the set of stored places with untried world-frame moves. Return by heading toward the frontier's dead-reckoned position with sustained moves. Explore by experimenting there.
 
 Gates (bars written before each runs):
@@ -78,7 +79,7 @@ Gates (bars written before each runs):
 - M0b, offline: calibrated novelty, i.e. retrieval abstains on views of places no other life visited, with a false-new rate under 10% at the gate strip.
 - M1, offline: compass and displacement heads trained without telemetry (origin and loop-closure consistency) reach R833's oracle numbers within 2×.
 - M2, offline: the one-shot store built online with dead-reckoned positions places held past-gate views within 1,000 units for at least half of them, on at least 10 lives.
-- M3, live 40-minute learning test against a same-session control: gate passes per visit rise over the session, and the furthest stored place advances.
+- M3, live 40-minute learning test against a same-session control: the king4 configuration with `memory.py`'s value built on retrieval novelty instead of frame familiarity (one change). Bar: gate passes per visit rise over the session, and the furthest stored place advances.
 - M4: slope and summit visits, then grab-and-throw experiments on Bob-ombs and the King.
 
 Odds (guesses until M0–M3 run): under 1% for the King's star now; perhaps 5–10% within about two weeks of fleet time if M0–M2 pass.
