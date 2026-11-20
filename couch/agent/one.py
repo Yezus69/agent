@@ -628,7 +628,7 @@ INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
 
 class Seen:
-    def __init__(self, n, dev, ring=300, every=4, recent=30, quiet=20):
+    def __init__(self, n, dev, ring=900, every=4, recent=30, quiet=20):
         self.every, self.recent, self.quiet = every, recent, quiet
         self.v = torch.zeros(n, ring, 256, device=dev, dtype=torch.half)
         self.t = torch.full((n, ring), 10 ** 12, device=dev, dtype=torch.long)
