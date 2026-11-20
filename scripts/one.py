@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.memory import Memory, Place, WILD, build as build_memory, pads_of
-from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
+from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, WARM, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
@@ -686,8 +686,9 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
-    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside, "discovery": a.discovery}
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside, "discovery": a.discovery, "n": 0}
     if s0.get("novelty", {}).get("discovery", "familiarity") == a.discovery:
+        cur["n"] = s0["novelty"].get("n", WARM)
         cur |= {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
     elif a.novelty:
         with torch.no_grad():
@@ -799,7 +800,7 @@ def learn(a):
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
-                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale", "discovery")},
+                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale", "discovery", "n")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
     pub()
@@ -895,6 +896,7 @@ def learn(a):
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
+                cur["n"] += int(st.get("cur_err", 0.0) > 0)
                 for k, x in (("mean", st.get("cur_err", 0.0)), ("sd", st.get("cur_adv_sd_batch", 0.0)), ("scale", st.get("cur_spread", 0.0))):
                     if x > 0:
                         cur[k] = x if cur[k] is None else 0.99 * cur[k] + 0.01 * x

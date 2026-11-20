@@ -33,6 +33,7 @@ EYES = ("enc.",)
 SW0 = -1.126
 NRS = 3
 HK = 32
+WARM = 300
 BUTTON_FLOOR = [0.01]
 BABBLE_CELLS = (12, 2, 4, 14, 24, 22, 20, 10, 0)
 BABBLE_PRESS = (0.3, 0.1, 0.05) + (0.0,) * (NB - 3)
@@ -1340,7 +1341,7 @@ def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
     l_v = (th.loss(vlg[:, :-1], vs) * going).sum() / going.sum().clamp(min=1)
     sd = float(adv[decided].std()) if int(decided.sum()) > 1 else 0.0
     q05, q95 = torch.quantile(vs[going].float(), torch.tensor([0.05, 0.95], device=vs.device)).tolist() if going.any() else (0.0, 0.0)
-    return adv / max(cur["sd"] or sd, 1e-6), fit + l_v, {"cur_err": float(fit.detach()), "cur_r": float(r.sum() / seen.sum().clamp(min=1)), "cur_r_max": float(r.max()),
+    return adv / max(cur["sd"] or 0.0, sd, 1e-6), fit + l_v, {"cur_err": float(fit.detach()), "cur_r": float(r.sum() / seen.sum().clamp(min=1)), "cur_r_max": float(r.max()),
                                                       "cur_v": float(vs.mean()), "cur_adv_sd_batch": sd, "cur_spread": q95 - q05}
 
 
@@ -1398,7 +1399,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     credit, l_cur, st = actor_adv / adv_sd, 0.0, {}
     if cur is not None:
         adv_i, l_cur, st = curiosity(net, th, bt, q, rho, P, lam, cur, dm.bool())
-        credit = credit + cur["w"] * adv_i
+        credit = credit + cur["w"] * min(1.0, cur.get("n", WARM) / WARM) * adv_i
     credit = policy_credit(credit, dm.bool(), shuffle)
     l_pg = -(rho.clamp(max=1.0) * credit * q["lp"] * dm).sum() / nd
     ent = entropy(q["lg"], q["a"][..., 1:] != 255, stick_only)
@@ -1438,7 +1439,7 @@ def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cu
         gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
         vm = (q["valid"] & (gap > 0)).float()
     credit = gap / scale
-    if cur is not None and cur.get("scale") and cur.get("mean"):
+    if cur is not None and cur.get("scale") and cur.get("mean") and cur.get("n", WARM) >= WARM:
         credit = credit + cur["w"] * novelty_gap(net, th, bt, q, P, cur)
     credit = policy_credit(credit, q["valid"] & q["f"], shuffle)
     dm = (q["valid"] & q["f"] & (credit > 0)).float()
