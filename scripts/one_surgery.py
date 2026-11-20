@@ -88,6 +88,8 @@ def main():
             qs.append(parts(net, th, bt, P, a.gamma, executed_credit=True))
         q0, q1 = qs
         eligible = q0["valid"] & q1["valid"] & q0["f"]
+        if not eligible.any():
+            continue
         mu = bt["mu"][:, P:P + a.T]
         prev = slice(P - 1, P + a.T - 1)
         natural = eligible & mu.isfinite().all(-1) & (mu[..., -1] > 0) & (mu[..., -1] < 1)
@@ -123,7 +125,7 @@ def main():
     if not acc["v"]:
         out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "sampled_windows": 0}
         if goals:
-            out["policy_comparison"] = "No settled windows with recorded goal choices"
+            out["policy_comparison"] = "No sampled decisions had a recorded intention supported by both policies"
         print(json.dumps(out, indent=1))
         json.dump(out, open(a.out, "w"), indent=1)
         return

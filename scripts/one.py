@@ -91,7 +91,7 @@ def warm_player(net, senses, health, frame_hw, dev):
         logits = net.act(h, torch.zeros(n, EFF * NB, device=dev), torch.zeros(n, 2, device=dev, dtype=torch.float16))
     gen = torch.Generator(device=dev)
     if net.goals is not None:
-        logits = logits + GoalState(net.goals, n, dev).tick(h, e, np.ones(n, bool), gen)
+        logits = logits + GoalState(net.goals, n, dev).tick(h, e, np.ones(n, bool), gen, base=logits)
     sample(logits.float(), gen)
     Reach(n, dev, cap=0).step(net, h, ~dark)
     torch.cuda.synchronize(dev)
@@ -326,7 +326,7 @@ def _play(a):
     if a.rt and a.frozen:
         warm_player(net, senses, health, env.frame_hw, dev)
     pain, counters, scal, reach = Pain(n), Ledger(n), Scalars(n), Reach(n, dev, cap=36000 if pool is not None and not a.reach_tau else 0, gap=a.reach_gap, rare=a.reach_rare, tau=a.reach_tau, sub=a.reach_sub)
-    telem, archive = Telem(run), Archive(run, stride=a.archive_stride) if a.archive else None
+    telem, archive = Telem(run), Archive(run, size=a.archive_width, stride=a.archive_stride) if a.archive else None
     keep = Keep(run, n, a.keep_ticks) if a.keep_ticks else None
     cache = Cache(net, n, dev)
     mem = torch.zeros(n, NMEM, device=dev)
@@ -342,7 +342,7 @@ def _play(a):
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
     recent_e = collections.deque(maxlen=3)
     lit_hist, ema = np.zeros((n, 3), bool), None
-    goal = GoalState(net.goals, n, dev) if net.goals is not None else None
+    goal = GoalState(net.goals, n, dev, explore=not a.frozen) if net.goals is not None else None
     goal_reset = False
     received = np.zeros(n, bool)
 
@@ -438,7 +438,8 @@ def _play(a):
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()
             if goal is not None:
-                lg = lg + goal.tick(h, e_now, (t == start) | ~received | goal_reset, gen, record=tape is not None)
+                lg = lg + goal.tick(h, e_now, (t == start) | ~received | goal_reset, gen, record=tape is not None, base=lg, new_life=(t == start),
+                                    previous_pad=torch.as_tensor(prev_pad, device=dev), lit=lit)
                 goal_reset = False
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             fresh = sw.cpu().numpy()
@@ -481,7 +482,7 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           intent=0 if goal is None else goal.intent.cpu().numpy(), age=0 if goal is None else goal.age, intent_lp=0 if goal is None else goal.logp.cpu().numpy(),
-                          goal_trace=None if goal is None else goal.trace.cpu().numpy())
+                          goal_trace=None if goal is None or goal.trace is None else goal.trace.cpu().numpy())
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -503,6 +504,10 @@ def _play(a):
                             net.enable_goals()
                         if net.goals is not None and net.goals.far is None and "goals.far.weight" in got["heads"]:
                             net.extend_goals()
+                        if "goals.skills.codes" in got["heads"] and net.goals.skills is None:
+                            net.enable_skills()
+                        if "goals.dynamics.gate" in got["heads"] and net.goals.dynamics is None:
+                            net.enable_planning()
                         own = net.state_dict()
                         heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS + BRAIN)}
                         if any(v.shape != own[k].shape for k, v in heads.items()):
@@ -511,7 +516,7 @@ def _play(a):
                         net.load_state_dict(heads, strict=False)
                         goal_reset = True
                         if net.goals is not None and goal is None:
-                            goal = GoalState(net.goals, n, dev)
+                            goal = GoalState(net.goals, n, dev, explore=not a.frozen)
                             tape.meta["goals"] = True
                             tape.write_meta()
                         if refit:
@@ -602,6 +607,25 @@ def learn(a):
                 net.goals.far.load_state_dict(torch.load(a.long_goals, map_location=dev, weights_only=True))
         elif a.long_goals != "learn":
             raise ValueError("a resumed controller already has its longer goals")
+    if a.skills:
+        if net.cfg.get("skills"):
+            raise ValueError("a resumed controller already has its learned skills")
+        net.enable_skills()
+        net.goals.skills.load_state_dict(torch.load(a.skills, map_location=dev, weights_only=True))
+    if a.skill_value:
+        if net.goals is None or net.goals.skills is None:
+            raise ValueError("option values require learned skills")
+        net.goals.skill_value.load_state_dict(torch.load(a.skill_value, map_location=dev, weights_only=True))
+    if a.planning:
+        if net.cfg.get("planning"):
+            raise ValueError("a resumed controller already has its learned dynamics")
+        if not net.cfg.get("skills"):
+            raise ValueError("planning requires trained motor skills")
+        net.enable_planning()
+        weights = torch.load(a.planning, map_location=dev, weights_only=True)
+        missing, extra = net.goals.dynamics.load_state_dict(weights, strict=False)
+        if set(missing) - {"objective_price", "readout.weight", "readout.bias"} or extra:
+            raise ValueError("incomplete visual dynamics weights")
     reward = recipe(a)
     same_reward = s0.get("recipe") == reward
     same_targets = same_reward and s0["cfg"].get("objective_prices") == net.cfg.get("objective_prices")
@@ -630,7 +654,8 @@ def learn(a):
             raise ValueError("incomplete saved brain anchor")
         prior.load_state_dict({k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in stored.items()}, strict=False)
     keel = {k: v for k, v in prior.state_dict().items() if k.startswith(BRAIN)}
-    replay_brain = a.brain_lr > 0 or bool(a.kl and trunk_hash(prior) != trunk)
+    parent_kl = a.kl and not net.cfg.get("skills")
+    replay_brain = a.brain_lr > 0 or bool(parent_kl and trunk_hash(prior) != trunk)
     learning = HEADS + (BRAIN if a.brain_lr > 0 else ())
     net.mem.train()
     for name, p in net.named_parameters():
@@ -833,8 +858,9 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
-                        with torch.no_grad():
-                            hp = brain(prior, bt, native_left)
+                        if parent_kl:
+                            with torch.no_grad():
+                                hp = brain(prior, bt, native_left)
                 loss, st, vs, valid = rl_loss(net, prior, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap, hp=hp,
                                               practice_w=.1 if net.goals is not None else 0., cur=cur if a.novelty else None)
                 b_sd = st["adv_sd_batch"]
@@ -847,7 +873,7 @@ def learn(a):
                 if a.brain_lr > 0 or a.cur_pay:
                     l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P)
                     total, st = total + a.wm * l_wm, st | st_wm
-                if a.brain_lr > 0:
+                if a.brain_lr > 0 and a.anchor:
                     drift = sum(((named[k] - v) ** 2).sum() for k, v in keel.items())
                     total, st = total + a.anchor * drift, st | {"brain_drift": float(drift.detach())}
                 if a.reach_lr:
@@ -955,6 +981,7 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=16384)
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
+    g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
     g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
     g.add_argument("--reach-tau", type=float, default=0.0, help="pay a new place, one more than tau reach steps from every place of this life, instead of distance from the life's start")
     g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
@@ -973,11 +1000,14 @@ def args(argv=None):
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
-    g.add_argument("--kl", type=float, default=0.02)
+    g.add_argument("--kl", type=float, default=0.02, help="policy drift cost against the logged behavior for motor skills, or the saved prior for legacy goals")
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
     g.add_argument("--goals", nargs="?", const="learn", help="learn short visual goals; optionally initialize from a fit to the agent's own replay")
     g.add_argument("--long-goals", nargs="?", const="learn", help="learn to choose between short and longer visual goals using the same controller")
+    g.add_argument("--skills", help="initialize temporal skills fitted to this controller's own play")
+    g.add_argument("--skill-value", help="initialize option values fitted to the same temporal skills")
+    g.add_argument("--planning", help="initialize visual dynamics learned from own play for lookahead over motor skills")
     g.add_argument("--novelty", type=float, default=0.0, help="weight of curiosity in the policy's credit: pay for frames its lifelong novelty predictor has not yet learned (0: off)")
     g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the curiosity value, carried across deaths; only a game restart ends it")
     g.add_argument("--novelty-lr", type=float, default=1e-4)

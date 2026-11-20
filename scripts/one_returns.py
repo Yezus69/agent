@@ -123,6 +123,11 @@ def panel(path, trunks, eyes, lag, goal_net=None):
             ctx = goal_context(net, bt, h, P)
             draw = (bt['age'][:, scored][keep] == 0) & (bt['intent'][:, scored][keep] != 0)
             held = (base + ctx['effect'][:, :-1][keep])[~draw]
+            if net.goals.skills is not None:
+                hd, logits = state[draw], base[draw]
+                offset = net.goals.skills.offsets(hd, hd.new_zeros(len(hd)), logits)
+                pick = net.goals.skill_value.choose(hd, net.goals.skills).unflatten(-1, (2, net.goals.skills.choices)).sum(-2)
+                return held, logits[:, None] + offset, pick
             e = net.goals.goal(bt['e'][:, scored][keep][draw])
             hd = state[draw]
             options = net.goals.candidates(hd, e)

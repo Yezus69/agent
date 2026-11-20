@@ -20,6 +20,8 @@ class Goals(nn.Module):
         self.pick = nn.Linear(d, self.choices)
         self.value = nn.Linear(self.width, d, bias=False)
         self.far = self.far_pick = None
+        self.skills = self.skill_value = None
+        self.dynamics = None
         nn.init.zeros_(self.pad.weight)
         nn.init.zeros_(self.value.weight)
 
@@ -30,6 +32,14 @@ class Goals(nn.Module):
         with torch.no_grad():
             self.far_pick.bias.sub_(math.log(self.far_span / self.span))
         self.choices = 2 * self.pick.out_features
+
+    def enable_skills(self, d, actions):
+        if self.skills is None:
+            from couch.agent.skills import Skills
+            from couch.agent.skill_value import SkillValue
+            self.skills = Skills(d, actions)
+            self.skill_value = SkillValue(d)
+            self.to(self.pick.weight.device)
 
     def goal(self, e):
         return self.key(F.layer_norm(e.float(), (e.shape[-1],)))
@@ -77,17 +87,65 @@ class Goals(nn.Module):
 
 
 class GoalState:
-    def __init__(self, goals, n, device):
+    def __init__(self, goals, n, device, explore=False):
         self.net = goals
         self.age = np.full(n, goals.span - 1, np.uint8)
         self.hold = np.full(n, goals.span, np.uint8)
         self.intent = torch.zeros(n, dtype=torch.long, device=device)
         self.desired = torch.zeros(n, goals.width, device=device)
         self.logp = torch.zeros(n, device=device)
+        self.explore = explore
+        self.hypothesis = torch.zeros_like(self.intent)
+        self.history = None
+        self.contiguous = np.zeros(n, np.int32)
+        self.tick_number = 0
 
     @torch.no_grad()
-    def tick(self, h, e, reset, generator, record=False):
+    def tick(self, h, e, reset, generator, record=False, base=None, new_life=None, previous_pad=None, lit=None):
         self.age = np.where(reset | (self.age + 1 >= self.hold), 0, self.age + 1).astype(np.uint8)
+        if self.net.skills is not None:
+            self.trace = None
+            model = self.net.dynamics
+            if model is not None:
+                if self.history is None:
+                    self.history = torch.zeros(len(h), 2 * model.span + 1, model.width, device=h.device)
+                slot = self.tick_number % self.history.shape[1]
+                self.history[:, slot] = model.encode(e)
+                self.contiguous = np.where(reset, 1, self.contiguous + 1)
+                if lit is not None:
+                    self.contiguous[~lit] = 0
+                self.tick_number += 1
+                if record:
+                    self.trace = torch.zeros(len(h), self.net.width + 1, device=h.device, dtype=torch.float16)
+            self.logp.zero_()
+            idx = np.flatnonzero(self.age == 0)
+            if len(idx):
+                head = None
+                if self.explore:
+                    changed = np.flatnonzero(new_life if new_life is not None else reset)
+                    if len(changed):
+                        self.hypothesis[changed] = torch.randint(self.net.skill_value.hypotheses, (len(changed),), generator=generator, device=h.device)
+                    head = self.hypothesis[idx]
+                p = self.net.skill_value.choose(h[idx], self.net.skills, head)
+                if model is not None:
+                    from couch.agent.planning import plan_scores
+                    ready = np.flatnonzero(self.contiguous[idx] >= self.history.shape[1])
+                    if len(ready):
+                        i = idx[ready]
+                        times = (slot + torch.arange(-2, 1, device=h.device) * model.span) % self.history.shape[1]
+                        past = self.history[i][:, times]
+                        bonus = plan_scores(model, self.net.skills, h[i], base[i], previous_pad[i], past,
+                                            None if head is None else head[ready], generator)
+                        bonus = (bonus / self.net.skill_value.prices[1].clamp_min(.1)).clamp(-12, 12)
+                        p[ready] = (p[ready].clamp_min(1e-12).log() + bonus).softmax(-1)
+                        if record:
+                            self.trace[i, :bonus.shape[-1]] = bonus.half()
+                k = torch.multinomial(p, 1, generator=generator)
+                self.intent[idx] = self.net.choices + 1 + k[:, 0]
+                self.hold[idx] = np.where(k[:, 0].cpu().numpy() >= self.net.skills.choices, self.net.far_span, self.net.span)
+                self.logp[idx] = p.gather(1, k)[:, 0].float().log()
+            choice = (self.intent - self.net.choices - 1) % self.net.skills.choices
+            return self.net.skills.effect(h, choice, torch.as_tensor(self.age, device=h.device), base)
         current = self.net.goal(e)
         if record:
             end_distance = (self.desired - current).norm(dim=-1).masked_fill(torch.as_tensor(reset, device=e.device), torch.nan)

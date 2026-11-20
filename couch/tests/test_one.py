@@ -24,8 +24,10 @@ def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
         tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
                 np.zeros(n, np.int32), np.ones(n, bool), np.zeros((n, 2), np.float16))
     hit = EFF + 3
-    tp.pay(hit, 0, 1.0)
+    tp.pay(hit, 0, 1.0, objective=2)
     rows = np.arange(EFF + T + 1)
+    outcome = tp.outcomes(rows, 0)
+    assert (outcome[:hit] == 1).all() and np.isnan(outcome[hit:]).all()
     bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "rs")}
     q = parts(Net("S"), TwoHot(), bt, EFF, 0.99)
     assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1]
@@ -40,6 +42,8 @@ def test_end_cuts_the_death_row_and_drops_the_rest_of_that_life(tmp_path):
     tp.end(4, 9, 0)
     assert np.asarray(tp.cut)[:, 0].nonzero()[0].tolist() == [4]
     assert np.asarray(tp.ok)[:10, 0].tolist() == [True] * 5 + [False] * 4 + [True]
+    outcome = tp.outcomes(np.arange(10), 0)
+    assert (outcome[:4] == 0).all() and np.isnan(outcome[4:]).all()
 
 
 def test_reach_pays_only_new_ground_and_refit_keeps_the_best():

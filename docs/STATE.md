@@ -1,5 +1,15 @@
 # One on SM64
 
+## November 19, continuing from u56974
+
+**1/120 stars saved.** The latest training collection produced zero new objectives and 106 visible progress units in 16.532 body-hours. The continuing learner reached u58596 from u56974, including updates to the shared trunk and recurrent memory. Its 24-body real-time summit exam is in progress.
+
+Eight closed-loop motor skills learn from whole pad sequences. One learns which skill to try from the results of its own complete attempts. The acting model can look ahead over the learned skills in a trainable visual space. In the first replay check, lookahead changed the most likely short skill on 5 of 2,935 choices. The current evidence supports some control over what One sees. Task-directed choice remains under test.
+
+Confirmed deaths and awards now resolve the native win target on the actions preceding them. An unresolved life stays censored. A vault selected for successful play rehearses the actions while ordinary replay supplies the probability estimate. Both historical award clips remain in the vault. Teacher comparisons were collected from actual game screens and excluded from training after the held comparisons failed to distinguish the mission.
+
+[Continuing weights](../runs/lab/One-agency/20261119/planned-1/net.pt) · [Weight changes](../runs/lab/One-agency/20261119/planned-1/surgery.json) · [Outcome calibration](../runs/lab/One-agency/20261119/outcome-calibration.json) · [Recorded mission and play](../runs/lab/One-agency/20261119/preferences/context/body16-native-sequence.jpg) · [Experiment commands](../runs/lab/One-agency/20261119/run.sh)
+
 ## November 19, evening: a drive to understand, and what the brain still lacks
 
 **1/120 stars saved. No new star.** The weights of record are still u52391. The curious learner's u56680 is unexamined.
