@@ -1180,6 +1180,10 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     rs = bt["rs"].float() if "rs" in bt else torch.zeros(*h.shape[:2], 2, device=h.device)
     lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
     sw = bt["fresh"][:, P:P + T]
+    if "mu" in bt:
+        s = bt["mu"][:, P:P + T, NA].float()
+        held = ((s - 0.995).abs() < 1e-3) | ((s - 0.005).abs() < 1e-3)
+        lg = torch.cat((lg[..., :NA], torch.where(held, torch.where(sw, 10.0, -10.0), lg[..., NA].float())[..., None]), -1)
     vlg, v = net.critic(h[:, P:], th, rs[:, P:])
     a = pad[:, P:P + T]
     lid, cut = bt["lid"], bt["cut"]

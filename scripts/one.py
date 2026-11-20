@@ -301,7 +301,8 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "eyes": eyes, "brain": True, "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields})
+                    meta={"trunk": signature, "eyes": eyes, "brain": True, "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields,
+                          "hold": a.hold, "babble": a.babble})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
@@ -340,6 +341,10 @@ def _play(a):
     t_log = t_load = t_save = t_wall
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
     received = np.zeros(n, bool)
+    since = np.full(n, a.hold, np.int64)
+    babble_rng = np.random.default_rng([a.seed, 13])
+    babble_cells = np.array([12, 2, 4, 14, 24, 22, 20, 10, 0])
+    babble_press = np.array([0.3, 0.1, 0.05] + [0.0] * (NB - 3))
 
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
@@ -422,6 +427,18 @@ def _play(a):
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
+            babbled = np.zeros(n, bool)
+            if a.hold > 1 or a.babble > 0:
+                decide = (since >= a.hold) | (t == start)
+                sw = torch.as_tensor(decide, device=dev)
+                babbled = decide & (babble_rng.random(n) < a.babble)
+                if babbled.any():
+                    k = int(babbled.sum())
+                    drawn = np.zeros((k, 1 + NB), np.uint8)
+                    drawn[:, 0] = babble_rng.choice(babble_cells, k)
+                    drawn[:, 1:] = babble_rng.random((k, NB)) < babble_press
+                    pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
+                since = np.where(decide, 1, since + 1)
             fresh = sw.cpu().numpy()
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
             if stuck.any():
@@ -452,6 +469,11 @@ def _play(a):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
                 mu = probs(lg).cpu().numpy().astype(np.float16)
+                if a.hold > 1 or a.babble > 0:
+                    mu[:, NA] = np.where(fresh, 0.995, 0.005)
+                    mu[babbled, :STICK] = 0
+                    mu[np.ix_(babbled, babble_cells)] = 1 / len(babble_cells)
+                    mu[babbled, STICK:NA] = babble_press
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 if drawn_buttons < NB:
@@ -888,6 +910,8 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
+    g.add_argument("--hold", type=int, default=1, help="ticks each drawn pad is held: the agent decides every N ticks (1: every tick, with the learned hold)")
+    g.add_argument("--babble", type=float, default=0.0, help="share of decisions that are a fair random held direction (motor babbling), with their probabilities on tape")
     g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
     g.add_argument("--reach-tau", type=float, default=0.0, help="pay a new place, one more than tau reach steps from every place of this life, instead of distance from the life's start")
     g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
