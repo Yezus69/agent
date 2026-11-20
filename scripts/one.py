@@ -438,7 +438,6 @@ def _play(a):
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()
             if goal is not None:
-                goal.aim(t, t == start, gen)
                 lg = lg + goal.tick(h, e_now, (t == start) | ~received | goal_reset, gen, record=tape is not None)
                 goal_reset = False
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
@@ -482,7 +481,7 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           intent=0 if goal is None else goal.intent.cpu().numpy(), age=0 if goal is None else goal.age, intent_lp=0 if goal is None else goal.logp.cpu().numpy(),
-                          goal_trace=None if goal is None else goal.trace.cpu().numpy(), aim=0 if goal is None else (goal.target * goal.held[:, None]).half().cpu().numpy())
+                          goal_trace=None if goal is None else goal.trace.cpu().numpy())
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -734,28 +733,9 @@ def learn(a):
     shuffle = torch.Generator(device=dev).manual_seed(a.seed + base + 17) if a.shuffle_credit else False
     json.dump(vars(a) | {"trunk": trunk, "resumed": resumed, "reward": reward}, open(run / "config.json", "w"), indent=1)
 
-    @torch.no_grad()
-    def frontier():
-        es = []
-        for tp in (t_ for t_ in tapes.values() if t_ is not None):
-            lo, hi = max(0, tp.t - tp.c + 1), int(tp.ready(0).min())
-            if hi - lo > 100:
-                rows, bodies = rng.integers(lo, hi, 4096) % tp.c, rng.integers(0, tp.n, 4096)
-                keep = tp.lit[rows, bodies]
-                es.append(np.asarray(tp.e[rows[keep], bodies[keep]]))
-        e = torch.as_tensor(np.concatenate(es), device=dev) if es else None
-        if e is None or len(e) < 64:
-            return
-        e = e[e.abs().sum(-1) > 0]
-        top = torch.cat([net.nov(e[i:i + 8192]) for i in range(0, len(e), 8192)]).topk(min(64, len(e))).indices
-        net.goals.frontier[:len(top)] = net.goals.goal(e[top])
-        net.goals.frontier_n.fill_(len(top))
-
     def pub():
         if a.no_pub:
             return
-        if a.aim and net.goals is not None:
-            frontier()
         publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes}, pool / "policy.pt")
 
     drained = False
@@ -1008,7 +988,6 @@ def args(argv=None):
     g.add_argument("--novelty", type=float, default=0.0, help="weight of curiosity in the policy's credit: pay for frames its lifelong novelty predictor has not yet learned (0: off)")
     g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the curiosity value, carried across deaths; only a game restart ends it")
     g.add_argument("--novelty-lr", type=float, default=1e-4)
-    g.add_argument("--aim", type=int, default=0, help="1: keep a bank of the most novel places One has reached; its actors hold one as a goal and pick intentions that led there before")
     g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
     g.add_argument("--anchor", type=float, default=0.1, help="pull of the brain toward the weights it started from (keeps what it knew)")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")

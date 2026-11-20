@@ -28,11 +28,6 @@ class Goals(nn.Module):
         self.recall = nn.Linear(2 * self.choices + 1, 2 * self.choices)
         nn.init.zeros_(self.recall.weight)
         nn.init.zeros_(self.recall.bias)
-        self.aim = nn.Sequential(nn.Linear(3 * self.width, 256), nn.GELU(), nn.Linear(256, 2 * self.choices))
-        nn.init.zeros_(self.aim[-1].weight)
-        nn.init.zeros_(self.aim[-1].bias)
-        self.register_buffer("frontier", torch.zeros(64, self.width))
-        self.register_buffer("frontier_n", torch.zeros((), dtype=torch.long))
 
     def extend(self):
         if self.far is not None:
@@ -56,22 +51,13 @@ class Goals(nn.Module):
             delta = torch.cat((delta, self.far(x)), -1)
         return current[..., None, :] + delta.unflatten(-1, (self.choices, self.width))
 
-    def aim_term(self, h, current, target, held):
-        s, current, delta = torch.broadcast_tensors(F.gelu(self.state(h.float())), current.float(), target.float() - current.float())
-        return self.aim(torch.cat((s, current, delta), -1))[..., :self.choices] * held[..., None]
-
-    def pick_logits(self, h, last=None, aim=None):
+    def choose(self, h, last=None):
         logits = self.pick(h.float())
         if self.far is not None:
             logits = torch.cat((logits, self.far_pick(h.float())), -1)
         if last is not None:
             logits = logits + self.recall(last.float())[..., :logits.shape[-1]]
-        if aim is not None:
-            logits = logits + self.aim_term(h, *aim)
-        return logits
-
-    def choose(self, h, last=None, aim=None):
-        return .99 * self.pick_logits(h, last, aim).float().softmax(-1) + .01 / self.choices
+        return .99 * logits.float().softmax(-1) + .01 / self.choices
 
     def target(self, h, current, choice):
         possible = self.candidates(h, current)
@@ -115,17 +101,6 @@ class GoalState:
         self.desired = torch.zeros(n, goals.width, device=device)
         self.logp = torch.zeros(n, device=device)
         self.start = torch.zeros(n, device=device)
-        self.target = torch.zeros(n, goals.width, device=device)
-        self.held = torch.zeros(n, dtype=torch.bool, device=device)
-        self.until = np.zeros(n, np.int64)
-
-    def aim(self, t, fresh, generator):
-        n = int(self.net.frontier_n)
-        due = np.flatnonzero(np.asarray(fresh, bool) | (t >= self.until))
-        if not n or not len(due):
-            return
-        pick = torch.randint(n, (len(due),), device=self.target.device, generator=generator)
-        self.target[due], self.held[due], self.until[due] = self.net.frontier[pick], True, t + 300
 
     @torch.no_grad()
     def tick(self, h, e, reset, generator, record=False):
@@ -137,7 +112,7 @@ class GoalState:
         idx = np.flatnonzero(self.age == 0)
         if len(idx):
             last = recall_input(self.net, self.intent[idx], self.start[idx], (self.desired[idx] - current[idx]).norm(dim=-1), torch.as_tensor(~reset[idx], device=e.device))
-            p = self.net.choose(h[idx], last, (current[idx], self.target[idx], self.held[idx]))
+            p = self.net.choose(h[idx], last)
             k = torch.multinomial(p, 1, generator=generator)
             self.intent[idx] = k[:, 0] + 1
             if self.net.far is not None:
