@@ -16,11 +16,18 @@
 - What it cannot do is achieve its own intentions. In every minute of the curious run its intention worker ended farther from its target than it started (`worker_progress` -0.24 to -0.10), and u52391 brought that with it. Its goal space keeps only part of the motion its eyes see (horizontal 0.23-0.26 of the view's 0.36-0.41, camera swing half). The intention picker sees only the current state, so a miss cannot change its next pick within a life.
 - So One cannot do what it means to do, cannot chain skills and has nothing to plan with. The next build is in the heads, not the frozen trunk (thawing the trunk cost course entry 17/24 to 5/24 before): intend in a space One controls, let the worker learn from every attempt, and let a miss change the next pick. `worker_progress` turning positive is the first read.
 
-**Intentions that can steer (built the same evening).** On recorded play u52391's worker was goal-blind. Given the future One actually reached, it raised the odds of the action that got there by 0.0575 nats; given a wrong future, by 0.0563. Its push was a twelfth of the policy's own preferences. Three changes followed, each zero-initialised, so older weights play bit for bit:
-- The worker gained a nonlinear branch over state, current goal and intended change. Offline it separates true from wrong futures by 0.12-0.15 nats a decision; the linear form scored -0.43 and +0.25.
-- The picker sees its last choice and how far that choice missed (`goals.recall`).
-- The worker's job was narrowed. Reward and curiosity credit train only the base policy and the picker. The worker learns from hindsight on the probabilities the actor actually played, and from its own progress credit. In r3 it had grown a goal-independent push of 3.6 nats that the retention anchor, which reads only the base policy, could not see. On r3's first minutes that push drove fresh bodies into the moat: 51% of time under water.
-- Live weight reads (`read_weights.py`, held-out r1 decisions): the worker's goal gap rose from 0.001 to 0.04 at minute 3 and 0.25 at minute 8 of r2, then fell to 0.14 in r3 while the generic push grew. r3 continues from 17:57 with the narrowed worker, discovery rehearsal and replay ratio 24, until 21:13.
+**Intentions, measured the same evening (R792-R793).** On recorded play u52391's intention worker was goal-blind. Given the future One actually reached, it raised the odds of the action that got there by 0.0575 nats; given a wrong future, by 0.0563. Its push was a twelfth of the policy's own preferences. What was built, all zero-initialised, so older weights play bit for bit:
+- A nonlinear worker branch over state, current goal and intended change. Offline it separates true from wrong futures by 0.12-0.15 nats a decision.
+- A picker that sees its last choice and how far that choice missed (`goals.recall`).
+- A narrower worker. Reward and curiosity credit train only the base policy and picker, and the worker learns from hindsight on the probabilities the actor played.
+
+None of this has shown intentions steering in closed loop. `worker_progress` rose the same way with the goal-blind worker (r1: -0.24 to -0.16 by minute 8; r2: -0.24 to -0.16), so it is not a read of steering.
+
+r3 combined everything with discovery rehearsal and replay ratio 24. Its first 3,000 ticks spent 51% of time under water, because the worker had grown a 3.6-nat goal-independent push that the retention anchor cannot see. It recovered to 40-43% in Bob-omb. After the worker was narrowed, the base policy drifted 3.0 nats from the parent and actor A1 went back into the moat (43-51%), so I stopped r3 at 18:20. The collapse followed the narrowing paired with rehearsal; it is not pinned on either alone. Gate encounters that got round: r3 3 of 23, r1 3 of 73. No run reached the slope or the summit.
+
+Held frontier goals with a hindsight-trained picker aim failed offline: goal gap 0.033 and 0.0022 nats a pick against a 0.1 line. They are reverted.
+
+The curiosity drive does not pay much for the jumping and zoom the owner criticised. Within the same place, airborne frames earn 1.12x and the second after a zoom press 0.93x. Nothing is running.
 
 **Run it.** [launch.sh](../runs/lab/One-curious/20261119/launch.sh) runs the learner and two 48-body actors from [start.pt](../runs/lab/One-curious/20261119/start.pt), which is u52391 with the fitted predictor and the prior set to u52391. [launch2.sh](../runs/lab/One-curious/20261119/launch2.sh) adds discovery rehearsal. [exam.sh](../runs/lab/One-curious/20261119/exam.sh) is one real-time frozen arm. The run's replay is copied to [r1/pool](../runs/lab/One-curious/20261119/r1/pool).
 
