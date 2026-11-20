@@ -365,7 +365,7 @@ def load_net(path, dev):
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
     net.load_state_dict(keep, strict=False)
     missing = [k for k in own if k not in keep]
-    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) and not k.startswith(("goals.act.", "goals.recall.")) for k in missing):
+    if any(k.startswith(TRUNK + ("pi.", "fast_", "goals.")) and not k.startswith(("goals.act.", "goals.recall.", "goals.aim.", "goals.frontier")) for k in missing):
         raise SystemExit(f"{path} does not hold the One trunk and policy: missing {missing}")
     return net.eval(), s, missing
 
@@ -606,7 +606,7 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_),
-        "intent": ((), np.uint8), "age": ((), np.uint8), "intent_lp": ((), np.float16)}
+        "intent": ((), np.uint8), "age": ((), np.uint8), "intent_lp": ((), np.float16), "aim": ((Goals.width,), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -775,8 +775,9 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, intent=0, age=0, intent_lp=0, goal_trace=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, intent=0, age=0, intent_lp=0, goal_trace=None, aim=0):
         k = t % self.c
+        self.aim[k] = aim
         if goal_trace is not None:
             self.goal_trace[k] = goal_trace
         self.ok[k] &= received
@@ -1135,10 +1136,17 @@ def goal_context(net, bt, h, P):
         prev_at, trace = prev.clamp(min=0), bt["goal_trace"].float()
         last = recall_input(goals, bt["intent"][:, P - 1:-1].long(), trace[bodies, prev_at, :-1].norm(dim=-1), trace[:, P:, -1],
                             (prev >= 0) & (breaks[:, P:] == breaks[bodies, prev_at]))
-    pick = goals.choose(h[:, P:], last)
+    target = bt["aim"][:, P:].float()
+    pick = goals.choose(h[:, P:], last, (current, target, target.abs().sum(-1) > 0))
     redraw = active & found & (age == 0)
     pick_lp = pick.gather(-1, choice[..., None]).squeeze(-1).log()
-    return {"effect": effect, "value": value, "valid": ~active | found,
+    T = h.shape[1] - P
+    ahead = torch.randint(10, 80, (h.shape[0], T), device=h.device)
+    later = (ticks[:, P:] + ahead).clamp(max=h.shape[1] - 1)
+    reached = redraw & (ticks[:, P:] + ahead < h.shape[1]) & bt["lit"][bodies, later] & (breaks[bodies, later] == breaks[:, P:])
+    hind = goals.pick_logits(h[:, P:], last).detach() + goals.aim_term(h[:, P:], current.detach(), goals.goal(bt["e"][bodies, later]).detach(), reached)
+    hind_lp = (.99 * hind.float().softmax(-1) + .01 / goals.choices).gather(-1, choice[..., None]).squeeze(-1).log()
+    return {"effect": effect, "value": value, "valid": ~active | found, "aim_loss": -(hind_lp * reached).sum() / reached.sum().clamp(min=1),
             "pick_lp": torch.where(redraw, pick_lp, 0.0), "pick_mu": torch.where(redraw, bt["intent_lp"][:, P:].float(), 0.0),
             "pick_ent": -(pick * pick.log()).sum(-1) * redraw}
 
@@ -1178,7 +1186,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
         valid &= context["valid"][:, :-1] & torch.isfinite(pick_mu)
         lp = lp + pick_lp
     continuing = same & ~cut[:, P + 1:P + T + 1]
-    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
+    return dict(context=context, ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
                 valid=valid, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 continuing=continuing, disc=gamma * continuing.float())
 
@@ -1370,7 +1378,9 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
     if practice_w and getattr(net, "goals", None) is not None:
         aux, samples = goal_practice(net.goals, bt, q, P, shuffle)
         worker, stats = worker_check(net.goals, bt, q, P, shuffle)
-        loss = loss + practice_w * (aux + worker)
+        aim = q["context"]["aim_loss"] if q.get("context") is not None else 0.0
+        loss = loss + practice_w * (aux + worker + aim)
+        stats["aim_loss"] = float(aim)
         st.update(stats)
         st.update(goal_practice=float(aux.detach()), goal_pairs=int(samples))
     if getattr(net, "objective_first", False):
