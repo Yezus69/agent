@@ -2,7 +2,7 @@
 
 ## November 20, afternoon: the map has to live in the weights; what that takes, measured
 
-**No star. Odds for Big Bob-omb on the Summit: under 1%, unchanged.** No exam and no learning run. One 4-minute frozen-weight sensor capture (owner-approved step) recorded the rendered camera; telemetry now keeps it (`scripts/one.py` Telem: `cam`, `focus`, evaluation only).
+**No star. Odds for Big Bob-omb on the Summit: under 1%, unchanged.** No exam and no learning run. One 4-minute frozen-weight sensor capture (owner-approved step) recorded the rendered camera; telemetry now keeps it (`scripts/one.py` Telem: `cam`, `focus`, evaluation only). Code: that telemetry writer, and the episodic memory's retrieval-novelty option (`--memory-novelty retrieval`, off by default).
 
 The owner's direction (11-20): an 8-year-old has no SLAM; he builds the 3D map in his head as he plays and remembers it, so the map must be stored in the agent's world model or weights.
 
@@ -20,6 +20,7 @@ The owner's direction (11-20): an 8-year-old has no SLAM; he builds the 3D map i
 | Gate M0: moves stored in the world frame (stick rotated by the compass) predict the next cell better (R834) | 51.0% vs 49.3% stick frame vs 48.6% cell alone | missed its +5-point bar; not decisive at 500-unit cells and 1 s |
 | One-shot retrieval recognises places past the gate across lives (R835) | 2,642 past-gate views from 15 lives matched to another life's view at a median 509 units (66% within 1,000); gate strip 113 units (176 lives) | **PASS**: One's eyes, used as an episodic memory, recognise the frontier |
 | The memory's value built on retrieval novelty (distance to every earlier remembered view) instead of frame familiarity (R836) | ranks decisions that pass the gate above turn-backs at AUC 0.68 (present value 0.44); novelty past the gate 0.45 vs moat and castle 0.25 | missed its 0.75 bar; the first pull today that points at the frontier |
+| The same, built into `memory.py` (`--memory-novelty retrieval`) and checked on king5 tapes (R837) | the real build ranks passing above turning back at AUC 0.633 vs 0.421 for familiarity; default path bit-identical | built; the live test M3 is ready (`runs/lab/One-bee/20261120/m3/launch.sh`) and has not run |
 
 **What it means.** Storing the map in the weights needs four things, and today measured each of them.
 - **What actions do:** the world model used its actions only when trained on experiments (R831; suggestive, one seed).

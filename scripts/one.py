@@ -911,7 +911,7 @@ def learn(a):
             t_keep = now
         if a.memory_every and now - t_mem >= a.memory_every and cur.get("mean"):
             t_mem = now
-            mem = build_memory(net, [tp for tp in tapes.values() if tp is not None], cur, dev)
+            mem = build_memory(net, [tp for tp in tapes.values() if tp is not None], cur, dev, novelty=a.memory_novelty)
             if mem is not None:
                 publish(mem, pool / "memory.pt")
                 jsonl(run / "learn.jsonl", {"memory_entries": int(len(mem["keys"])), "memory_ret_mean": float(mem["ret"].float().mean()), "memory_ret_p90": float(mem["ret"].float().quantile(0.9))})
@@ -1007,6 +1007,7 @@ def args(argv=None):
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
     g.add_argument("--vault", type=int, default=32)
     g.add_argument("--memory-every", type=float, default=0.0, help="seconds between rebuilding the episodic memory from the actors' recent decisions (0: off)")
+    g.add_argument("--memory-novelty", choices=("familiarity", "retrieval"), default="familiarity", help="what the episodic memory values: frames its predictor has not learned, or distance to every earlier remembered view of other lives")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)
