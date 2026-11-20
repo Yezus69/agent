@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from couch.agent.one import BRAIN, EFF, EYES, NB, POLICY, Tape, brain, eff_of, episode_history, goal_context, kl_probs, load_net, probs, tape_windows, trunk_hash, weights_hash
+from couch.agent.one import BRAIN, EFF, EYES, NB, POLICY, Tape, TwoHot, brain, eff_of, episode_history, goal_context, kl_probs, load_net, parts, probs, tape_windows, trunk_hash, weights_hash
 from scripts.one_controls import save_new
 
 
@@ -84,6 +85,33 @@ def trial(run, eyes, cfg):
     return row, match, {k: v for k, v in net.state_dict().items() if k.startswith(BRAIN + POLICY)}
 
 
+def skill_readout(net, bt, P, keep, th):
+    q = parts(net, th, bt, P, 1.)
+    goals = net.goals
+    h = q['h'][:, P:-1]
+    intent = bt['intent'][:, P:-1]
+    redraw = keep & (intent > goals.choices) & (bt['age'][:, P:-1] == 0)
+    pick = goals.skill_value.choose(h[redraw], goals.skills)
+    trace = bt.get('goal_trace')
+    choices = [pick]
+    if trace is not None:
+        trace = trace[:, P:-1].float().nan_to_num()
+        if goals.dynamics is not None:
+            choices[0] = (pick.clamp_min(1e-12).log() + trace[redraw][:, :pick.shape[-1]]).softmax(-1)
+        if goals.aim is not None:
+            drawn = redraw & (trace[..., 26] == 1)
+            pair = trace[..., 28:48][drawn].unflatten(-1, (2, 10))
+            task = None if 'task' not in bt else bt['task'][:, P:-1][drawn]
+            comparison = None if 'comparison' not in bt else bt['comparison'][:, P:-1][drawn]
+            choices.append(goals.patch_policy(h[drawn], pair, task, comparison))
+        if goals.revision is not None:
+            decided = keep & (trace[..., 57] == 1) & (trace[..., 59] < 0)
+            native = goals.revision.prob(h[decided], trace[..., 60:65][decided])
+            choices.append(torch.stack((1-native, native), -1))
+    categorical = torch.cat([F.pad(x, (0, pick.shape[-1] - x.shape[-1])) for x in choices])
+    return q['lg'][keep], None, categorical
+
+
 def panel(path, trunks, eyes, lag, goal_net=None):
     tp = Tape(str(path))
     rng = np.random.default_rng(38713)
@@ -101,13 +129,17 @@ def panel(path, trunks, eyes, lag, goal_net=None):
         bt = {k: torch.from_numpy(v) for k, v in sample.items()}
         scored = slice(P, -1)
         keep = torch.from_numpy((sample['ok'] & sample['lit'])[:, scored])
-        if goal_net is not None:
+        skills = goal_net is not None and goal_net.goals.skills is not None
+        th = TwoHot() if skills else None
+        if skills:
+            keep &= parts(goal_net, th, bt, P, 1.)['valid']
+        elif goal_net is not None:
             ctx = goal_context(goal_net, bt, bt['h'].float(), P)
             if ctx is None:
                 raise ValueError('no captured goal choices in the calibration windows')
             keep &= ctx['valid'][:, :-1] & ctx['pick_mu'][:, :-1].isfinite()
-            if not (keep & (bt['intent'][:, scored] != 0) & (bt['age'][:, scored] == 0)).any():
-                raise ValueError('no eligible goal redraw in the calibration windows')
+        if goal_net is not None and not (keep & (bt['intent'][:, scored] != 0) & (bt['age'][:, scored] == 0)).any():
+            raise ValueError('no eligible goal redraw in the calibration windows')
         if not keep.any():
             raise ValueError('no settled, visible calibration states')
         rs = torch.from_numpy(sample['rs'][:, scored])[keep].float()
@@ -116,6 +148,8 @@ def panel(path, trunks, eyes, lag, goal_net=None):
 
         def readout(net):
             h = brain(net, bt) if burn else bt['h'].float()
+            if skills:
+                return skill_readout(net, bt | {'h': h}, P, keep, th)
             state = h[:, scored][keep]
             base = net.act(state, ef, rs)
             if goal_net is None:
@@ -123,11 +157,6 @@ def panel(path, trunks, eyes, lag, goal_net=None):
             ctx = goal_context(net, bt, h, P)
             draw = (bt['age'][:, scored][keep] == 0) & (bt['intent'][:, scored][keep] != 0)
             held = (base + ctx['effect'][:, :-1][keep])[~draw]
-            if net.goals.skills is not None:
-                hd, logits = state[draw], base[draw]
-                offset = net.goals.skills.offsets(hd, hd.new_zeros(len(hd)), logits)
-                pick = net.goals.skill_value.choose(hd, net.goals.skills).unflatten(-1, (2, net.goals.skills.choices)).sum(-2)
-                return held, logits[:, None] + offset, pick
             e = net.goals.goal(bt['e'][:, scored][keep][draw])
             hd = state[draw]
             options = net.goals.candidates(hd, e)
@@ -194,7 +223,8 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
     null = np.stack([rng.permutation(column) for column in scores.T], axis=1)
     weights = coefficients(null if shuffle else scores)
     trained = BRAIN + POLICY if len(trunks) > 1 else POLICY
-    base = {k: v.clone() for k, v in net.state_dict().items() if k.startswith(trained)}
+    original = {k: v.clone() for k, v in net.state_dict().items() if k.startswith(trained)}
+    base = {k: original[k] for k, p in net.named_parameters() if k in original and p.requires_grad and p.is_floating_point()}
     ref = {k: policies[0][k] for k in base}
     delta = {k: torch.stack([p[k] - ref[k] for p in policies]) for k in base}
     def mix(w):
@@ -211,7 +241,7 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
             old = torch.load(parent_path, map_location='cpu', weights_only=False)['net']
             if any(k not in old or old[k].shape != v.shape[1:] for k, v in delta.items()):
                 continue
-            recovered = {k: old[k] + prior['functional_scale'] * v for k, v in mix(w).items()}
+            recovered = old | {k: old[k] + prior['functional_scale'] * v for k, v in mix(w).items()}
             if weights_hash(recovered, POLICY) == prior.get('result_policy'):
                 raise ValueError('these trial returns reproduce the previously applied historical update')
     direction = mix(weights)
@@ -223,15 +253,18 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
             return probs(held), None if draws is None else probs(draws), pick
         total = kl_probs(prior[0], held).sum()
         if pick is not None:
-            total += (prior[2] * (prior[2].log() - pick.log() + kl_probs(prior[1], draws))).sum()
+            choice_kl = prior[2].clamp_min(1e-12).log() - pick.clamp_min(1e-12).log()
+            if draws is not None:
+                choice_kl = choice_kl + kl_probs(prior[1], draws)
+            total += (prior[2] * choice_kl).sum()
         return float(total / calibration_rows)
 
-    prior = evaluate(ref)
-    doses = [evaluate({k: ref[k] + v[i] for k, v in delta.items()}, prior) for i in range(1, len(rows))]
+    prior = evaluate(policies[0])
+    doses = [evaluate(p, prior) for p in policies[1:]]
     if not np.isfinite(doses).all():
         raise ValueError('nonfinite candidate policy divergence')
     target = max(0., float(np.median(doses))) if doses else 0.
-    prior = evaluate(base)
+    prior = evaluate(original)
 
     def proposal(scale):
         return {k: v + scale * direction[k] for k, v in base.items()}
@@ -257,7 +290,7 @@ def update(ckpt, trials, calibration, out, shuffle=False, lag=None):
             raise ValueError('calibration dose not reproduced')
         state['net'].update(updated)
     status = 'applied' if scale else 'no direction or dose'
-    record = dict(feedback=feedback, parent=str(ckpt.resolve()), parent_policy=weights_hash(base, POLICY), calibration=str(calibration.resolve()), trials=rows, matched_exposure=exposures[0],
+    record = dict(feedback=feedback, parent=str(ckpt.resolve()), parent_policy=weights_hash(original, POLICY), calibration=str(calibration.resolve()), trials=rows, matched_exposure=exposures[0],
                   new_trials=new, reused_trials=reused, new_body_hours=len(new) * exposures[0]['body_hours'], shuffle=shuffle, price=price.tolist(),
                   candidate_weights=weights.tolist(), candidate_kl=doses, target_kl=target, functional_scale=scale, fitting_kl=measured, calibration_rows=calibration_rows, calibration_hash=panel_hash, lag=lag,
                   auxiliary_updates=int(bool(scale)), status=status)

@@ -84,10 +84,16 @@ class Skills(nn.Module):
                 b, t = b.gather(0, order), t.gather(0, order)
             repeat = None if q["repeat"] is None else q["repeat"][b, t]
             steer = None
-            if q.get("aim") is not None:
-                goals, trace = q["aim"]
-                inputs = trace[b, t]
-                steer = lambda logits: goals.aimed(logits, inputs[..., None, :9], inputs[..., 9:10])
+            if q.get("aim") is not None or q.get("cue") is not None:
+                def steer(logits):
+                    if q.get("aim") is not None:
+                        goals, trace = q["aim"]
+                        inputs = trace[b, t]
+                        logits = goals.aimed(logits, inputs[..., None, :9], inputs[..., 9:10])
+                    if q.get("cue") is not None:
+                        cue, previous, status, view = q["cue"]
+                        logits = cue.tilt(logits, previous[b, t].unsqueeze(-2), status[b, t].unsqueeze(-2), view[b, t].unsqueeze(-2))
+                    return logits
             loss, _ = self.loss(h[b, t].detach(), q["base_lg"][b, t].detach(), q["a"][b, t], q["sw"][b, t], repeat, steer)
             losses.append(loss)
         return torch.stack(losses).mean() if losses else h.new_zeros(())

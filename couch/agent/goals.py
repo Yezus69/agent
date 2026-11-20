@@ -23,6 +23,10 @@ class Goals(nn.Module):
         self.skills = self.skill_value = None
         self.dynamics = None
         self.aim = self.avatar = self.landmarks = None
+        self.revision = None
+        self.cue = self.task_in = None
+        self.patch_query = self.affordance = None
+        self.best_proposal = False
         nn.init.zeros_(self.pad.weight)
         nn.init.zeros_(self.value.weight)
 
@@ -56,7 +60,16 @@ class Goals(nn.Module):
 
     def choose_patch(self, h, pair):
         score = (self.landmarks(h.float()).unsqueeze(-2) * pair.float()).sum(-1)
+        if self.affordance is not None:
+            score = score + F.logsigmoid(self.affordance(h, pair).detach())
         return .99 * score.softmax(-1) + .005
+
+    def patch_policy(self, h, pair, task=None, comparison=None):
+        p = self.choose_patch(h, pair)
+        if self.patch_query is not None and comparison is not None:
+            key = None if task is None else task[..., :16]
+            p = (p.log() + self.patch_query.pair_logits(h, key, comparison[..., :-1])).softmax(-1)
+        return p
 
     def propose_patch(self, h, features):
         return ((self.patch_prior + self.landmarks(h.float())).unsqueeze(-2) * features).sum(-1)
@@ -114,8 +127,11 @@ class Goals(nn.Module):
         return (imitation * local).sum() / local.sum().clamp_min(1) + ((best - .1 * likelihood) * valid).sum() / denom
 
 
+TASK_WIDTH = 20
+
+
 class GoalState:
-    def __init__(self, goals, n, device, explore=False):
+    def __init__(self, goals, n, device, explore=False, coach=None):
         self.net = goals
         self.age = np.full(n, goals.span - 1, np.uint8)
         self.hold = np.full(n, goals.span, np.uint8)
@@ -128,13 +144,15 @@ class GoalState:
         self.contiguous = np.zeros(n, np.int32)
         self.tick_number = 0
         self.visual = None
+        self.revision = None
+        self.coach, self.comparison = coach, None
 
     @torch.no_grad()
-    def tick(self, h, e, reset, generator, record=False, base=None, new_life=None, previous_pad=None, lit=None, tokens=None, frame_hw=None):
+    def tick(self, h, e, reset, generator, record=False, base=None, new_life=None, previous_pad=None, lit=None, tokens=None, frame_hw=None, task=None):
         self.age = np.where(reset | (self.age + 1 >= self.hold), 0, self.age + 1).astype(np.uint8)
         if self.net.skills is not None:
             self.trace = None
-            model = self.net.dynamics
+            model = self.net.dynamics if self.net.patch_query is None else None
             if model is not None:
                 if self.history is None:
                     self.history = torch.zeros(len(h), 2 * model.span + 1, model.width, device=h.device)
@@ -182,12 +200,47 @@ class GoalState:
                 self.visual = VisualGoal(len(h), h.device, self.net.overlay)
             avatar, presence, posterior = self.net.avatar(tokens)
             long = self.hold == self.net.far_span
+            ground = None
+            if self.net.patch_query is not None:
+                def ground(b, features):
+                    key = None if task is None else task[b, :16]
+                    score = self.net.patch_query(h[b], key, features)
+                    hint = self.coach.scores(e[b], task[b], tokens[b]) if self.coach is not None else torch.zeros_like(score)
+                    return score, hint
+            alternative = None
+            if self.net.revision is not None and self.net.revision.version == 2:
+                def alternative(b, xy):
+                    size = h.new_tensor(frame_hw[::-1], dtype=torch.float32)
+                    phi = self.net.aim.features(xy[None] * size, avatar[b, None] * size, frame_hw=frame_hw)
+                    return self.net.aim.from_features(phi).softmax(-1) @ self.net.aim.actions
+            nominate = None
+            if self.net.best_proposal or self.coach is not None and self.coach.query is not None:
+                def nominate(b, x, ok, score):
+                    top, cell = score.masked_fill(~ok, -torch.inf).max(-1)
+                    low = score.masked_fill(~ok, torch.inf).amin(-1)
+                    use = self.net.best_proposal & (task[b, 19] > .5) & (task[b, 16] < .5) & (top > low) if task is not None else torch.zeros_like(cell, dtype=torch.bool)
+                    choice = torch.where(use, cell, -1)
+                    if self.coach is not None and self.coach.query is not None:
+                        guided, shift = self.coach.nominate(h[b], task[b], x, ok)
+                        return torch.where(guided >= 0, guided, choice), shift
+                    return choice, torch.zeros_like(score)
             target = self.visual.tick(tokens, avatar, presence > .5, long & (self.age == 0), long, reset, lit, h,
-                                      self.net.choose_patch, generator, proposal=self.net.propose_patch)
+                                      self.net.choose_patch, generator, proposal=self.net.propose_patch, ground=ground, alternative=alternative, nominate=nominate)
+            self.comparison = target["comparison"]
             wh = h.new_tensor(frame_hw[::-1], dtype=torch.float32)
-            phi = self.net.aim.features(target["goal"][:, None] * wh, self.visual.xy[None] * wh, frame_hw=frame_hw)
-            phi = (phi * posterior[..., None]).sum(1) * target["active"][:, None]
+            destination = target["goal"]
             self.logp += target["logp"]
+            gate = None
+            strength = presence
+            if self.net.revision is not None:
+                if self.revision is None:
+                    from couch.agent.revision import RevisionState
+                    self.revision = RevisionState(len(h), h.device)
+                gate = self.revision.tick(self.net.revision, h, self.age, long, reset, lit, target, avatar, presence, generator, self.explore)
+                strength = presence * ~gate["native"]
+                destination = torch.where((gate["detour"] & target["other_valid"])[:, None], target["other"], destination)
+            phi = self.net.aim.features(destination[:, None] * wh, self.visual.xy[None] * wh, frame_hw=frame_hw)
+            phi = (phi * posterior[..., None]).sum(1) * target["active"][:, None]
             if record:
                 if self.trace is None:
                     self.trace = torch.zeros(len(h), self.net.width + 1, device=h.device, dtype=torch.float16)
@@ -200,7 +253,12 @@ class GoalState:
                 self.trace[:, 54] = target["started"]
                 self.trace[:, 55] = target["other_valid"]
                 self.trace[:, 56] = target["logp"]
-            return self.net.aimed(base + effect, phi, presence) - base
+                if gate is not None:
+                    self.trace[:, 57] = gate["marker"]
+                    self.trace[:, 58] = gate["mode"]
+                    self.trace[:, 59] = gate["logp"]
+                    self.trace[:, 60:65] = gate["evidence"]
+            return self.net.aimed(base + effect, phi, strength) - base
         current = self.net.goal(e)
         if record:
             end_distance = (self.desired - current).norm(dim=-1).masked_fill(torch.as_tensor(reset, device=e.device), torch.nan)

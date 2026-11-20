@@ -18,6 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.goals import GoalState
+from couch.agent.cue import CueState
 from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_feat, wm_input, wm_loss, Vault, episode_history, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
@@ -90,9 +91,16 @@ def warm_player(net, senses, health, frame_hw, dev):
         h, _ = mem_tick(net, h, torch.zeros(n, NMEM, device=dev))
         logits = net.act(h, torch.zeros(n, EFF * NB, device=dev), torch.zeros(n, 2, device=dev, dtype=torch.float16))
     gen = torch.Generator(device=dev)
+    task = None
+    if net.cfg.get("cue"):
+        task = CueState(n, dev).tick(net.goals.cue, e, np.ones(n, bool))
+        h = net.with_task(h, task)
+        logits = net.act(h.float(), torch.zeros(n, EFF * NB, device=dev), torch.zeros(n, 2, device=dev))
     if net.goals is not None:
         logits = logits + GoalState(net.goals, n, dev).tick(h, e, np.ones(n, bool), gen, base=logits,
                                                            previous_pad=pad, lit=~dark, tokens=tok, frame_hw=frame_hw)
+    if task is not None:
+        logits = net.goals.cue.tilt(logits, pad, task[:, 16:18], e)
     sample(logits.float(), gen)
     Reach(n, dev, cap=0).step(net, h, ~dark)
     torch.cuda.synchronize(dev)
@@ -285,6 +293,13 @@ def _play(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     gen = torch.Generator(device=dev).manual_seed(a.seed)
     net, s0, missing = load_net(a.ckpt, "cpu")
+    coach = None
+    if a.coach or a.coach_proposal:
+        if a.frozen or not a.pool or not net.cfg.get("patch_query"):
+            raise ValueError("a visual coach is only supported in a training fleet with learned task-conditioned patch queries")
+        from couch.agent.coach import VisualCoach
+        model, support = a.coach_proposal if a.coach_proposal else (None, None)
+        coach = VisualCoach(a.coach, dev, model, support)
     task_rewards(net, a)
     start_updates = int(s0.get("rl_updates", 0))
     old_pad = a.frozen and a.legacy_boot and s0["net"]["pi.2.bias"].numel() == STICK + 7
@@ -306,7 +321,7 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
-                    meta={"trunk": signature, "eyes": eyes, "brain": True, "goals": net.goals is not None, "aim": bool(net.cfg.get("aim")), "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields})
+                    meta={"trunk": signature, "eyes": eyes, "brain": True, "goals": net.goals is not None, "aim": bool(net.cfg.get("aim")), "cue": bool(net.cfg.get("cue")), "patch_query": bool(net.cfg.get("patch_query")), "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     json.dump(vars(a) | {"trunk": signature, "start_rl_updates": start_updates, "reward": reward, "record_high_objectives": True, "trial_id": trial_id}, open(run / "config.json", "w"), indent=1)
     sims = run / "sims"
@@ -343,7 +358,8 @@ def _play(a):
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
     recent_e = collections.deque(maxlen=3)
     lit_hist, ema = np.zeros((n, 3), bool), None
-    goal = GoalState(net.goals, n, dev, explore=not a.frozen) if net.goals is not None else None
+    goal = GoalState(net.goals, n, dev, explore=not a.frozen, coach=coach) if net.goals is not None else None
+    task_memory = CueState(n, dev) if net.cfg.get("cue") else None
     goal_reset = False
     received = np.zeros(n, bool)
 
@@ -400,6 +416,7 @@ def _play(a):
                         tape.end(int(e["a"]), t, int(e["body"]))
                     end(e["body"], "death")
             rd = senses.read
+            awarded_now = np.zeros(n, bool)
             before = counters.star_ref.copy() if archive is not None else None
             for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark, with_levels=True):
                 if kind == "coin":
@@ -409,6 +426,7 @@ def _play(a):
                     pay(tick, i, a.coin_pay * c, "coin_pay", progress=c)
                 else:
                     acc["stars"] += 1
+                    awarded_now[i] = True
                     receipt = pay(tick, i, a.star_pay, "star_pay", objective=int(c))
                     jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(c),
                                                  **receipt})
@@ -437,11 +455,16 @@ def _play(a):
                 lit_hist = np.concatenate([lit_hist[:, 1:], lit[:, None]], 1)
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
-                lg = net.act(h, ef, rs).float()
+                task = task_memory.tick(net.goals.cue, e_now, np.asarray(first, bool) | awarded_now) if task_memory is not None else None
+                controller_h = net.with_task(h, task)
+                lg = net.act(controller_h, ef, rs).float()
             if goal is not None:
-                lg = lg + goal.tick(h, e_now, (t == start) | ~received | goal_reset, gen, record=tape is not None, base=lg, new_life=(t == start),
-                                    previous_pad=torch.as_tensor(prev_pad, device=dev), lit=lit, tokens=tok, frame_hw=env.frame_hw)
+                lg = lg + goal.tick(controller_h, e_now, (t == start) | ~received | goal_reset, gen, record=tape is not None, base=lg, new_life=(t == start),
+                                    previous_pad=torch.as_tensor(prev_pad, device=dev), lit=lit, tokens=tok, frame_hw=env.frame_hw, task=task)
                 goal_reset = False
+            if task is not None:
+                with torch.no_grad():
+                    lg = net.goals.cue.tilt(lg, torch.as_tensor(prev_pad, device=dev), task[:, 16:18], e_now)
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             fresh = sw.cpu().numpy()
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
@@ -483,7 +506,9 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           intent=0 if goal is None else goal.intent.cpu().numpy(), age=0 if goal is None else goal.age, intent_lp=0 if goal is None else goal.logp.cpu().numpy(),
-                          goal_trace=None if goal is None or goal.trace is None else goal.trace.cpu().numpy())
+                          goal_trace=None if goal is None or goal.trace is None else goal.trace.cpu().numpy(),
+                          task=None if task is None else task.half().cpu().numpy(),
+                          comparison=None if goal is None or goal.comparison is None else goal.comparison.cpu().numpy())
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -513,6 +538,25 @@ def _play(a):
                             net.enable_aim()
                             tape.meta["aim"] = True
                             tape.write_meta()
+                        if "goals.revision.score.weight" in got["heads"] and net.goals.revision is None:
+                            net.enable_revision()
+                        if "goals.revision.detour_score.weight" in got["heads"] and not net.cfg.get("detour"):
+                            net.enable_detour()
+                        if "goals.cue.transition" in got["heads"] and net.goals.cue is None:
+                            net.enable_cue()
+                            task_memory = CueState(n, dev)
+                            tape.meta["cue"] = True
+                            tape.write_meta()
+                        if "goals.cue.access.transition" in got["heads"] and net.goals.cue.access is None:
+                            net.enable_access()
+                        if any(k.startswith("goals.patch_query.") for k in got["heads"]) and net.goals.patch_query is None:
+                            net.enable_patch_query()
+                            tape.meta["patch_query"] = True
+                            tape.write_meta()
+                        if got.get("best_proposal") and net.goals.patch_query is not None:
+                            net.cfg["best_proposal"] = net.goals.best_proposal = True
+                        if any(k.startswith("goals.affordance.") for k in got["heads"]) and net.goals.affordance is None:
+                            net.enable_affordance()
                         own = net.state_dict()
                         heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS + BRAIN)}
                         if any(v.shape != own[k].shape for k, v in heads.items()):
@@ -521,7 +565,7 @@ def _play(a):
                         net.load_state_dict(heads, strict=False)
                         goal_reset = True
                         if net.goals is not None and goal is None:
-                            goal = GoalState(net.goals, n, dev, explore=not a.frozen)
+                            goal = GoalState(net.goals, n, dev, explore=not a.frozen, coach=coach)
                             tape.meta["goals"] = True
                             tape.write_meta()
                         if refit:
@@ -564,6 +608,8 @@ def _play(a):
         if a.rt:
             out["latency_samples"] = sum(delays.values())
             out["rt"] = env.deadline_stats()
+        if coach is not None:
+            out["training_proposals"] = {"eligible_batches_rows": coach.considered, "nominated": coach.nominated, "hints": coach.count}
         if delays:
             ms = np.array(sorted(delays), np.int64)
             cum = np.cumsum([delays[k] for k in ms])
@@ -641,6 +687,34 @@ def learn(a):
         if not net.cfg.get("skills") or net.cfg.get("aim"):
             raise ValueError("visual aiming requires a continuing motor controller without an existing aim")
         net.load_aim(a.aim)
+    if a.revision:
+        net.enable_revision()
+    if a.detour:
+        net.enable_detour()
+    if a.cue:
+        if net.cfg.get("cue"):
+            raise ValueError("a resumed controller already has its learned task reader")
+        net.enable_cue()
+        net.goals.cue.load_state_dict(torch.load(a.cue, map_location=dev, weights_only=True))
+    if a.access:
+        if net.cfg.get("access"):
+            raise ValueError("a resumed controller already has its learned native control transitions")
+        net.enable_access()
+        net.goals.cue.access.load_state_dict(torch.load(a.access, map_location=dev, weights_only=True))
+    if a.patch_query:
+        net.enable_patch_query()
+        if a.patch_query != "learn":
+            if any(p.detach().count_nonzero() for p in net.goals.patch_query.parameters()):
+                raise ValueError("an existing learned task query must be resumed")
+            net.goals.patch_query.load_state_dict(torch.load(a.patch_query, map_location=dev, weights_only=True))
+    if a.affordance:
+        if net.cfg.get("affordance"):
+            raise ValueError("a resumed controller already has a learned reachability estimate for its patches")
+        net.enable_affordance()
+        net.goals.affordance.load_state_dict(torch.load(a.affordance, map_location=dev, weights_only=True))
+    if a.best_proposal:
+        net.enable_patch_query()
+        net.cfg["best_proposal"] = net.goals.best_proposal = True
     reward = recipe(a)
     same_reward = s0.get("recipe") == reward
     same_targets = same_reward and s0["cfg"].get("objective_prices") == net.cfg.get("objective_prices")
@@ -682,8 +756,9 @@ def learn(a):
         if lr == 0:
             for p in group:
                 p.requires_grad_(False)
-    opt = torch.optim.Adam([{"params": g_, "lr": lr} for g_, lr in zip(groups, rates)], eps=1e-6)
     named = dict(net.named_parameters())
+    names = {id(p): name for name, p in named.items()}
+    opt = torch.optim.Adam([{"params": g_, "param_names": [names[id(p)] for p in g_], "lr": lr} for g_, lr in zip(groups, rates)], eps=1e-6)
     resumed = "learn_opt" in s0 and (same_reward or not a.fresh_v and (previous_reward == reward or not (a.cur_pay or a.reach_pay)))
     if resumed:
         try:
@@ -693,6 +768,7 @@ def learn(a):
             jsonl(run / "learn.jsonl", {"fresh_optimizer": repr(e_)})
         for group, lr in zip(opt.param_groups, rates, strict=True):
             group["lr"] = lr
+            group["param_names"] = [names[id(p)] for p in group["params"]]
     if a.fresh_v and not same_reward:
         with torch.no_grad():
             for p in net.v[-1].parameters():
@@ -769,7 +845,8 @@ def learn(a):
     def pub():
         if a.no_pub:
             return
-        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes}, pool / "policy.pt")
+        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes,
+                 "best_proposal": bool(net.cfg.get("best_proposal"))}, pool / "policy.pt")
 
     drained = False
 
@@ -875,6 +952,7 @@ def learn(a):
                             bootstrap["slope"], bootstrap["intercept"] = fit
                             jsonl(run / "learn.jsonl", {"policy_bootstrap": bootstrap, "samples": len(panel[2])})
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
+                bt["teach_once"] = bool(acknowledgements)
                 if a.long_outcomes and progress_clock["events"]:
                     bt["progress_scale"] = progress_clock["decisions"] / progress_clock["events"]
                 hp = None
@@ -1007,6 +1085,8 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
+    g.add_argument("--coach", help="training-only visual proposals fitted to the agent's own task instructions and play")
+    g.add_argument("--coach-proposal", nargs=2, metavar=("QUERY", "SUPPORT"), help="test one grounded instruction candidate in training, alongside an ordinary alternative")
     g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
     g.add_argument("--reach-tau", type=float, default=0.0, help="pay a new place, one more than tau reach steps from every place of this life, instead of distance from the life's start")
     g.add_argument("--reach-sub", type=float, default=0.0, help="subtract this from the rarity scale (1: places no rarer than typical pay nothing)")
@@ -1035,6 +1115,13 @@ def args(argv=None):
     g.add_argument("--skill-value", help="initialize option values fitted to the same temporal skills")
     g.add_argument("--planning", help="initialize visual dynamics learned from own play for lookahead over motor skills")
     g.add_argument("--aim", help="initialize a learned visual reaching worker, locator and target chooser")
+    g.add_argument("--revision", action="store_true", help="learn when to change the movement while keeping its visual target")
+    g.add_argument("--detour", action="store_true", help="learn when a temporary waypoint helps after returning to the intended goal")
+    g.add_argument("--cue", help="initialize a native task reader and a control prior for committing to unfinished objectives")
+    g.add_argument("--access", help="initialize learned physical control effects for native choice screens")
+    g.add_argument("--patch-query", nargs="?", const="learn", help="learn which visual targets advance the retained task; optionally initialize from a fitted query")
+    g.add_argument("--best-proposal", action="store_true", help="test the best predicted visible target for a pending task alongside a distinct alternative")
+    g.add_argument("--affordance", help="initialize the probability of a measurable movement toward each candidate")
     g.add_argument("--novelty", type=float, default=0.0, help="weight of curiosity in the policy's credit: pay for frames its lifelong novelty predictor has not yet learned (0: off)")
     g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the curiosity value, carried across deaths; only a game restart ends it")
     g.add_argument("--novelty-lr", type=float, default=1e-4)
@@ -1050,6 +1137,8 @@ def args(argv=None):
     g.add_argument("--keep-min", type=float, default=30.0)
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     a = ap.parse_args(argv)
+    if (a.coach or a.coach_proposal) and (a.learn or a.frozen or not a.pool):
+        ap.error("--coach is restricted to actors collecting training experience in a pool")
     if a.stuck is None:
         a.stuck = 250 if a.legacy_boot else 0
     return a

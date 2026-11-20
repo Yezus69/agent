@@ -32,7 +32,7 @@ class VisualGoal:
         self.body = torch.arange(n, device=device)
 
     @torch.no_grad()
-    def tick(self, tokens, avatar_xy, present, new_long, long, reset, valid, h, scorer, generator, proposal=None):
+    def tick(self, tokens, avatar_xy, present, new_long, long, reset, valid, h, scorer, generator, proposal=None, ground=None, alternative=None, nominate=None):
         raw = tokens.float().permute(0, 3, 1, 2)
         smooth = raw + F.avg_pool2d(raw, 3, stride=1, padding=1, count_include_pad=False)
         here = F.normalize(smooth.permute(0, 2, 3, 1).reshape_as(self.previous), dim=-1)
@@ -70,6 +70,7 @@ class VisualGoal:
         picked = torch.zeros_like(self.active)
         started = torch.zeros_like(self.active)
         logp = torch.zeros_like(self.active, dtype=torch.float32)
+        lesson = None if ground is None else h.new_zeros((len(h), tokens.shape[-1] + 1), dtype=torch.float16)
         b = (continuous & localized & new_long).nonzero().flatten()
         if len(b):
             sim = self.previous[b] @ here[b].transpose(-1, -2)
@@ -91,26 +92,52 @@ class VisualGoal:
                 world = (world | unique) & ~self.overlay
             eligible = matched & world & (distance > 3)
             weight = best * margin * (1 + motion.clamp(0, 1)) / distance.clamp_min(1).square()
-            features = F.normalize(tokens.flatten(1, 2)[b].float(), dim=-1)[..., :8]
-            candidates = torch.cat((features, relative), -1)
+            features = F.normalize(tokens.flatten(1, 2)[b].float(), dim=-1)
+            candidates = torch.cat((features[..., :8], relative), -1)
             log_weight = weight.clamp_min(1e-8).log()
             if proposal is not None:
                 bonus = proposal(h[b], candidates)
                 if bonus.shape != log_weight.shape:
                     raise ValueError("proposal must return one score per screen patch")
                 log_weight = log_weight + bonus.float()
-            def draw(mask):
+            if ground is not None:
+                semantic, hint = ground(b, features)
+                extra = semantic + hint
+                log_weight = log_weight + extra
+            def draw(mask, scores):
                 noise = torch.rand(weight.shape, generator=generator, device=h.device).clamp_min(1e-7)
-                return (log_weight - (-noise.log()).clamp_min(1e-7).log()).masked_fill(~mask, -torch.inf).argmax(-1)
-            first = draw(eligible)
-            other = eligible & ((relative * relative[torch.arange(len(b), device=h.device), first, None]).sum(-1) < 0)
+                return (scores - (-noise.log()).clamp_min(1e-7).log()).masked_fill(~mask, -torch.inf).argmax(-1)
+            first = draw(eligible, log_weight)
+            if nominate is not None:
+                candidate = nominate(b, features, eligible, semantic)
+                if candidate is not None:
+                    cell, instruction = candidate
+                    first = torch.where(cell >= 0, cell, first)
+                    hint = hint + instruction
+                    extra = extra + instruction
+            batch = torch.arange(len(b), device=h.device)
+            if alternative is None:
+                other = eligible & ((relative * relative[batch, first, None]).sum(-1) < 0)
+                second_weight = log_weight
+            else:
+                motor = alternative(b, self.xy)
+                difference = (motor - motor[batch, first, None]).square().sum(-1)
+                other = eligible & (difference > 1e-8)
+                second_weight = log_weight + difference.clamp_min(1e-8).log()
             two, have = other.any(-1), eligible.any(-1)
-            points = torch.stack((first, torch.where(two, draw(other), first)), -1)
+            points = torch.stack((first, torch.where(two, draw(other, second_weight), first)), -1)
             b, points, two = b[have], points[have], two[have]
             if len(b):
                 xy = self.xy[points]
                 pair = candidates[have].gather(1, points[..., None].expand(-1, -1, candidates.shape[-1]))
                 p = scorer(h[b], pair)
+                if ground is not None:
+                    shifts = extra[have].gather(1, points)
+                    p = (p.log() + shifts).softmax(-1)
+                    source = features[have].gather(1, points[..., None].expand(-1, -1, features.shape[-1]))
+                    hint_pair = hint[have].gather(1, points)
+                    lesson[b, :-1] = (source[:, 0] - source[:, 1]).half()
+                    lesson[b, -1] = (hint_pair[:, 0] - hint_pair[:, 1]).half()
                 p = torch.where(two[:, None], p, p.new_tensor([1., 0.]))
                 choice = torch.multinomial(p, 1, generator=generator)
                 self.points[b], self.source[b], self.pair[b] = xy, here[b[:, None], points], pair
@@ -123,4 +150,4 @@ class VisualGoal:
         other = 1 - self.choice
         return {"goal": points[self.body, self.choice], "other": points[self.body, other] * self.distinct[:, None], "active": active,
                 "tracked": self.active, "other_valid": self.live[self.body, other] & active, "started": started, "singleton": active & ~self.distinct,
-                "picked": picked, "index": self.choice * active, "pair": self.pair * active[:, None, None], "logp": logp}
+                "picked": picked, "index": self.choice * active, "pair": self.pair * active[:, None, None], "logp": logp, "comparison": lesson}

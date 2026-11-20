@@ -170,7 +170,7 @@ def parameters(checkpoint, requested_meter):
     elif assets.is_file():
         defaults.update(vars(one_args(['--run', '.', '--ckpt', str(checkpoint), *read(assets)['learner_args']])))
     groups = state['learn_opt']['param_groups']
-    rate_keys = ('lr', 'vlr', 'reach_lr') if len(groups) == 3 else ('lr', 'vlr', 'reach_lr', 'brain_lr')
+    rate_keys = ('lr', 'vlr', 'reach_lr', 'brain_lr', 'novelty_lr')[:len(groups)]
     for key, group in zip(rate_keys, groups, strict=True):
         defaults[key] = group['lr']
     keys = ('lr', 'vlr', 'reach_lr', 'bs', 'T', 'ratio', 'gamma', 'lam', 'kl', 'ent', 'sil', 'clip', 'vault')
@@ -180,6 +180,9 @@ def parameters(checkpoint, requested_meter):
     training = [e for k in keys for e in ('--' + k.replace('_', '-'), defaults[k])]
     if state['cfg'].get('goals'):
         training.extend(['--goals', 'learn'])
+    if state.get('novelty', {}).get('w', 0):
+        training.extend(['--novelty', state['novelty']['w'], '--novelty-lr', defaults['novelty_lr'],
+                         '--novelty-gamma', state['novelty'].get('gamma', defaults['novelty_gamma'])])
     return list(map(str, reward)), list(map(str, training))
 
 

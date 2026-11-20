@@ -1,5 +1,15 @@
 # One on SM64
 
+## November 19, continued task learning
+
+**1/120 saved. King 0/24 for u69081 and 0/24 for the matched u67423 parent.** Both played 20 minutes per body from the same one-star save on seed 946133. Neither reached the summit. Both earned three visible progress units and all 576,000 decisions met the deadline. [Learned arm](../runs/lab/One-agency/20261119/frozen/detour/result.json) · [Parent](../runs/lab/One-agency/20261119/frozen/ground-parent/result.json)
+
+The shared controller now reads and retains an unfinished objective from the game’s own screens. In 93 recorded entries it had accepted an already-earned choice 20 times. Later pause screens independently verified 42 of the accepted choices. One also encountered native NPC instructions. A training-only visual prior derived from those screens can put a relevant visible candidate alongside an ordinary alternative. A frozen actor rejects external coaching. [Native choices](../runs/lab/One-agency/20261119/commitment/switch-witness.jpg) · [Recorded dialogue](../runs/lab/One-agency/20261119/dialogue/dialog-sequence-b20.jpg) · [Visual proposals](../runs/lab/One-agency/20261119/native-grounding/proposal-peaks.jpg)
+
+The learner distinguishes the intended destination from the movement it is testing. At a measured failure it can keep going, or temporarily pursue a different waypoint and return to the original. The original visual target remained identifiable for only 22% of the +17-tick outcomes. An overall detour benefit has not been established. Feasibility is learned from the controller’s actual attempts; it estimates observable screen-relative progress. [Randomized detour test](../runs/lab/One-agency/20261119/revision/detour-final.json) · [Feasibility estimates](../runs/lab/One-agency/20261119/affordance/tilt.json)
+
+The final learning comparison uses one naturally playing 64-body fleet. The learner and shuffled control independently consume identical settled recordings in three batches; only the learner publishes to the bodies. The training save and the original frozen comparison save are separate. [Training wave](../runs/lab/One-agency/20261119/instruction-practice)
+
 ## November 19, visual goals and the King's star
 
 **1/120 saved. King's star 0/24.** On fresh seed 944237, both u59622 and the same weights with a learned visual reaching prior played 20 minutes per body. Neither reached the summit. Native progress was 3 units for u59622 and 10 with reaching. The guided controller selected targets from the live screen and used no teacher at play.
@@ -8,7 +18,7 @@ One chose between two visible landmarks by a fair draw on 3,992 occasions. Physi
 
 At 505.2–507.0 seconds in the frozen parent, one 24-tick option persisted while Mario traveled 758 vertical units and finished within 0.004 horizontal units of his starting position. Over the longer filmed interval, model lookahead changed the preferred option at zero of 18 redraws. [Wall footage](../runs/lab/One-agency/20261119/frozen/long/closest-b14-t5108.png) · [Weights and controls on that visit](../runs/lab/One-agency/20261119/sealed-wall/receipt.json)
 
-The active training wave continues the same network on 64 natural starts with a persistent game save, native objective and long-hold progress credit, and rehearsal. Target choice and stick guidance can update from the learner's own outcomes. The training process uses zero LLM calls per body-hour. [Starting weights](../runs/lab/One-agency/20261119/aim/instructed-net.pt) · [Training wave](../runs/lab/One-agency/20261119/continuance-1)
+The 64-body wave completed with zero new objectives and 154 visible progress units in 63.527 body-hours. It continued the trunk, recurrent memory, native save and optimizer. Both historical award clips remain in rehearsal. The training process used zero LLM calls per body-hour. [Starting weights](../runs/lab/One-agency/20261119/aim/instructed-net.pt) · [Training wave](../runs/lab/One-agency/20261119/continuance-1)
 
 ## November 19, continuing from u56974
 

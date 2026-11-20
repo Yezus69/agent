@@ -147,8 +147,11 @@ class SkillValue(nn.Module):
                 picked = (row[:, 26] == 1) & data["long_progress"].isfinite()
                 if picked.any():
                     row, h = row[picked], data["h"][picked]
-                    p = goals.choose_patch(h, row[:, 28:48].unflatten(-1, (2, 10)))
-                    lp = p.gather(1, row[:, 27:28].long()).squeeze(-1).log()
+                    b, t = data["body"][picked], data["start"][picked]
+                    p = goals.patch_policy(h, row[:, 28:48].unflatten(-1, (2, 10)),
+                                           bt["task"][b, t] if "task" in bt else None,
+                                           bt["comparison"][b, t] if "comparison" in bt else None)
+                    lp = p.gather(1, row[:, 27:28].long()).squeeze(-1).clamp_min(1e-12).log()
                     with torch.no_grad():
                         _, local = self.components(h)
                         baseline = (local.mean(-2) * data["posterior"][picked]).sum(-1)

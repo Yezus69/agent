@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.goals import Goals
+from couch.agent.goals import Goals, TASK_WIDTH
 from couch.agent.hud import OBJECTIVE_HOLD, OBJECTIVE_STABLE
 
 GRID, K = (15, 20), 64
@@ -254,6 +254,55 @@ class Net(nn.Module):
             raise ValueError("visual reaching needs the matching worker, locator, overlay and target chooser")
         self.goals.load_state_dict(weights, strict=False)
 
+    def enable_revision(self):
+        from couch.agent.revision import Revision
+        if not self.cfg.get("aim"):
+            raise ValueError("movement revision requires a visually directed controller")
+        if self.goals.revision is None:
+            self.goals.revision = Revision(self.d).to(self.inp_a.weight.device)
+        self.cfg["revision"] = True
+
+    def enable_detour(self):
+        self.enable_revision()
+        self.goals.revision.enable_detour()
+        self.cfg["detour"] = True
+
+    def enable_cue(self):
+        from couch.agent.cue import Cue
+        self.enable_goals()
+        if self.goals.cue is None:
+            self.goals.cue = Cue(self.d).to(self.inp_a.weight.device)
+            self.goals.task_in = nn.Linear(TASK_WIDTH, self.d, bias=False).to(self.inp_a.weight.device)
+            nn.init.zeros_(self.goals.task_in.weight)
+        self.cfg["cue"] = True
+
+    def enable_access(self):
+        if not self.cfg.get("cue"):
+            raise ValueError("learning native choice transitions requires the task reader")
+        self.goals.cue.enable_access()
+        self.cfg["access"] = True
+
+    def with_task(self, h, task):
+        if not self.cfg.get("cue") or task is None:
+            return h
+        return h + self.goals.task_in(task.float()).to(h.dtype)
+
+    def enable_patch_query(self):
+        from couch.agent.patch_query import PatchQuery
+        if not self.cfg.get("cue") or not self.cfg.get("aim"):
+            raise ValueError("a task-conditioned patch query needs visual goals and a task reader")
+        if self.goals.patch_query is None:
+            self.goals.patch_query = PatchQuery(self.d).to(self.inp_a.weight.device)
+        self.cfg["patch_query"] = True
+
+    def enable_affordance(self):
+        from couch.agent.affordance import Affordance
+        if not self.cfg.get("aim"):
+            raise ValueError("patch attainability requires visual reaching")
+        if self.goals.affordance is None:
+            self.goals.affordance = Affordance(self.d).to(self.inp_a.weight.device)
+        self.cfg["affordance"] = True
+
     def set_objective_prices(self, prices):
         objective, progress = map(float, prices)
         if not np.isfinite([objective, progress]).all() or not 0 <= progress < objective:
@@ -360,14 +409,23 @@ def expand_buttons(name, old, shape, weight=False):
 def load_adam(opt, saved, net):
     names = {id(p): n for n, p in net.named_parameters()}
     old_groups = saved["param_groups"]
-    if len(old_groups) != len(opt.param_groups) or len(old_groups[0]["params"]) != len(opt.param_groups[0]["params"]):
+    if all("param_names" in g for g in old_groups):
+        current = opt.state_dict()
+        for old, group in zip(old_groups, current["param_groups"]):
+            ids = dict(zip(group["param_names"], group["params"], strict=True))
+            for name, index in zip(old["param_names"], old["params"], strict=True):
+                if name in ids and index in saved["state"]:
+                    current["state"][ids[name]] = saved["state"][index]
+            group.update({k: v for k, v in old.items() if k not in ("params", "param_names")})
+        saved = current
+    elif len(old_groups) != len(opt.param_groups) or len(old_groups[0]["params"]) != len(opt.param_groups[0]["params"]):
         current = opt.state_dict()
         for i, group in enumerate(old_groups):
             ids = current["param_groups"][i]["params"]
             if i == 0 and len(group["params"]) != len(ids):
                 pairs = list(zip(ids, opt.param_groups[i]["params"], strict=True))
                 inherited = pairs
-                for prefix in (("goals.aim.", "goals.avatar.", "goals.landmarks."), ("goals.dynamics.",), ("goals.skills.", "goals.skill_value."), ("goals.far",), ("goals.",)):
+                for prefix in (("goals.cue.access.",), ("goals.revision.detour_score.",), ("goals.patch_query.", "goals.affordance."), ("goals.cue.", "goals.task_in."), ("goals.revision.",), ("goals.aim.", "goals.avatar.", "goals.landmarks."), ("goals.dynamics.",), ("goals.skills.", "goals.skill_value."), ("goals.far",), ("goals.",)):
                     inherited = [(j, p) for j, p in inherited if not names[id(p)].startswith(prefix)]
                     ids = [j for j, p in inherited]
                     if len(group["params"]) == len(ids):
@@ -400,6 +458,20 @@ def load_net(path, dev):
         net.enable_planning()
     if cfg.get("aim"):
         net.enable_aim()
+    if cfg.get("revision"):
+        net.enable_revision()
+    if cfg.get("detour"):
+        net.enable_detour()
+    if cfg.get("cue"):
+        net.enable_cue()
+    if cfg.get("access"):
+        net.enable_access()
+    if cfg.get("patch_query"):
+        net.enable_patch_query()
+        if cfg.get("best_proposal"):
+            net.cfg["best_proposal"] = net.goals.best_proposal = True
+    if cfg.get("affordance"):
+        net.enable_affordance()
     own = net.state_dict()
     keep = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in s["net"].items() if k in own}
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
@@ -646,7 +718,7 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_),
-        "intent": ((), np.uint8), "age": ((), np.uint8), "intent_lp": ((), np.float16)}
+        "intent": ((), np.uint8), "age": ((), np.uint8), "intent_lp": ((), np.float16), "task": ((TASK_WIDTH,), np.float16), "comparison": ((K + 1,), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -684,7 +756,8 @@ class Tape:
             shape, dt = ((self.d,), np.float16) if spec is None else spec
             f = os.path.join(path, k + ".npy")
             if not create and not os.path.exists(f):
-                if self.meta.get("brain") and k in ("e", "m", "sc", "first") or self.meta.get("goals") and k in ("intent", "age", "intent_lp"):
+                if (self.meta.get("brain") and k in ("e", "m", "sc", "first") or self.meta.get("goals") and k in ("intent", "age", "intent_lp")
+                        or self.meta.get("cue") and k == "task" or self.meta.get("patch_query") and k == "comparison"):
                     raise FileNotFoundError(f)
                 setattr(self, k, np.broadcast_to(np.array(np.nan if k == "mu" else 0, dtype=dt), (self.c, self.n) + shape))
                 continue
@@ -799,6 +872,8 @@ class Tape:
             ring[rows] = unknown
             won, cut, ok = self.objective_marks(rows, body) != 0, self.cut[rows, body], self.ok[rows, body]
             arrived = self.screen[rows, body, 4] > 0 if delay else won
+            if delay and self.meta.get("cue"):
+                arrived |= (self.task[rows, body, -1] > .5) & (self.task[(rows - 1) % self.c, body, -1] <= .5)
             boundary = self.first[rows, body] | (self.lid[rows, body] != self.lid[(rows - 1) % self.c, body])
             for j in np.flatnonzero(boundary | ~ok | cut | won | arrived):
                 tick = seen + j
@@ -861,10 +936,14 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, intent=0, age=0, intent_lp=0, goal_trace=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, intent=0, age=0, intent_lp=0, goal_trace=None, task=None, comparison=None):
         k = t % self.c
         if goal_trace is not None:
             self.goal_trace[k] = goal_trace
+        if task is not None:
+            self.task[k] = task
+        if comparison is not None:
+            self.comparison[k] = comparison
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
         self.intent[k], self.age[k], self.intent_lp[k] = intent, age, intent_lp
@@ -1111,6 +1190,8 @@ class Vault:
                     return False
                 self.lives.pop(worst)
         clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key in ("ret", "goal_trace")}
+        if "comparison" in clip:
+            clip["comparison"][..., -1] = 0
         if award:
             clip["event"], clip["priority"] = life["event"], priority
             if count:
@@ -1231,7 +1312,7 @@ def goal_context(net, bt, h, P, base=None):
         trace = bt.get("goal_trace")
         if trace is not None:
             trace = trace[:, P:].detach().float().nan_to_num()
-        if goals.dynamics is not None and trace is not None:
+        if goals.dynamics is not None and goals.patch_query is None and trace is not None:
             bonus = trace[..., :2 * count]
             bonus = torch.where((found & (age == 0))[..., None] & bonus.isfinite(), bonus, 0.)
             pick = (pick.clamp_min(1e-12).log() + bonus).softmax(-1)
@@ -1241,17 +1322,34 @@ def goal_context(net, bt, h, P, base=None):
         aim = None
         if goals.aim is not None and trace is not None:
             inputs = torch.where(found[:, :-1, None], trace[:, :-1, 16:26], 0.)
+            if goals.revision is not None:
+                inputs[..., 9] *= trace[:, :-1, 58] != 1
             aim = (goals, inputs)
             guided = goals.aimed(base + effect, inputs[..., :9], inputs[..., 9])
             effect = torch.where(found[:, :-1, None], guided - base, 0.)
             selected = (trace[..., 26] == 1) & redraw
-            patch = goals.choose_patch(local, trace[..., 28:48].unflatten(-1, (2, 10)))
+            patch = goals.patch_policy(local, trace[..., 28:48].unflatten(-1, (2, 10)),
+                                       None if "task" not in bt else bt["task"][:, P:],
+                                       None if "comparison" not in bt else bt["comparison"][:, P:])
             index = trace[..., 27].long().clamp(0, 1)
-            pick_lp = pick_lp + patch.gather(-1, index[..., None]).squeeze(-1).log() * selected
-            pick_ent = pick_ent - (patch * patch.log()).sum(-1) * selected
+            patch_log = patch.clamp_min(1e-12).log()
+            pick_lp = pick_lp + patch_log.gather(-1, index[..., None]).squeeze(-1) * selected
+            pick_ent = pick_ent - (patch * patch_log).sum(-1) * selected
+        pick_lp = torch.where(redraw, pick_lp, 0.)
+        pick_mu = torch.where(redraw, bt["intent_lp"][:, P:].float(), 0.)
+        pick_ent = pick_ent * redraw
+        if goals.revision is not None and trace is not None:
+            for version in range(1, goals.revision.version + 1):
+                compared = found & (trace[..., 57] == version) & (trace[..., 59] < 0)
+                if compared.any():
+                    events = trace[compared]
+                    contrast = goals.revision.contrast(events[..., 28:48].unflatten(-1, (2, 10)), events[..., 27].long()) if version == 2 else None
+                    p = goals.revision.prob(local[compared], events[..., 60:65], version=version, contrast=contrast)
+                    pick_lp[compared] += torch.where(events[..., 58] == version, p.log(), torch.log1p(-p))
+                    pick_mu[compared] += events[..., 59]
+                    pick_ent[compared] -= p * p.log() + (1 - p) * torch.log1p(-p)
         return {"effect": F.pad(effect, (0, 0, 0, 1)), "value": local, "valid": ~active | found, "aim": aim,
-                "pick_lp": torch.where(redraw, pick_lp, 0.), "pick_mu": torch.where(redraw, bt["intent_lp"][:, P:].float(), 0.0),
-                "pick_ent": pick_ent * redraw}
+                "pick_lp": pick_lp, "pick_mu": pick_mu, "pick_ent": pick_ent}
     found &= intent <= goals.choices
     current = goals.goal(bt["e"][:, P:])
     desired = goals.target(h[bodies, at], goals.goal(bt["e"][bodies, at]), choice)
@@ -1277,6 +1375,10 @@ def repeated_pads(bt, pad, P, T):
 
 def parts(net, th, bt, P, gamma, executed_credit=False):
     h, pad = bt["h"].float(), bt["pad"]
+    cue = getattr(getattr(net, "goals", None), "cue", None)
+    task = bt.get("task")
+    if cue is not None and task is not None:
+        h = net.with_task(h, task)
     if pad.shape[-1] == 8:
         pad = F.pad(pad, (0, NB - 7), value=255)
     T = h.shape[1] - P - 1
@@ -1286,6 +1388,12 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     base_lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T])
     context = goal_context(net, bt, h, P, base_lg)
     lg = base_lg if context is None else base_lg + context["effect"][:, :-1]
+    prompt = None
+    if cue is not None and task is not None:
+        incoming, status = pad[:, P - 1:P + T - 1], task[:, P:P + T, 16:18]
+        view = bt["e"][:, P:P + T]
+        lg = cue.tilt(lg, incoming, status, view)
+        prompt = (cue, incoming, status, view)
     vin = h[:, P:] if context is None else context["value"]
     vlg, v = net.critic(vin, th, rs[:, P:])
     a = pad[:, P:P + T]
@@ -1302,7 +1410,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
         valid = valid & context["valid"][:, :-1] & torch.isfinite(pick_mu)
         lp = lp + pick_lp
     continuing = same & ~cut[:, P + 1:P + T + 1]
-    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T], aim=None if context is None else context.get("aim"),
+    return dict(h=h, cue=prompt, ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T], aim=None if context is None else context.get("aim"),
                 valid=valid, physical=physical, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 continuing=continuing, disc=gamma * continuing.float())
 
@@ -1444,6 +1552,7 @@ def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
 
 def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, hp=None, practice_w=0.0, cur=None):
     q = parts(net, th, bt, P, gamma, executed_credit)
+    bt = bt | {"h": q["h"]}
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0) & torch.isfinite(q["pick_mu"])
     q["valid"] = q["valid"] & logged
@@ -1482,7 +1591,10 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
             behavior = torch.where(logged[..., None], mu, probs(q["lg"]).detach())
             kl = kl_probs(behavior, q["lg"], q["a"][..., 1:] != 255)
             ratio = torch.where(logged, q["pick_lp"] - q["pick_mu"], 0.)
-            kl = kl + ratio.clamp(max=15).expm1() - ratio
+            choice_kl = ratio.clamp(max=15).expm1() - ratio
+            if "comparison" in bt:
+                choice_kl = choice_kl.masked_fill(bt["comparison"][:, P:-1, -1] != 0, 0.)
+            kl = kl + choice_kl
         else:
             with torch.no_grad():
                 prior_logits = prior.act((bt["h"] if hp is None else hp)[:, P:-1].float(), q["ef"], q["rs"])
@@ -1506,7 +1618,28 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
         motor = net.goals.skills.rehearse(bt["h"][:, P:-1], q, (net.goals.span, net.goals.far_span), shuffle)
         loss = loss + option_loss + practice_w * motor
         st.update(stats, motor_loss=float(motor.detach()))
-        if net.goals.dynamics is not None:
+        if net.goals.revision is not None:
+            revision, stats = net.goals.revision.experience(bt, P, q, shuffle)
+            loss = loss + revision
+            st.update(stats)
+        if net.goals.affordance is not None:
+            approach, stats = net.goals.affordance.experience(bt, P, q, shuffle)
+            loss = loss + approach
+            st.update(stats)
+        if net.goals.patch_query is not None and bt.get("teach_once") and "goal_trace" in bt:
+            trace, pairs = bt["goal_trace"][:, P:-1], bt["comparison"][:, P:-1]
+            taught = (pairs[..., -1] != 0) & (trace[..., 26] == 1) & q["valid"]
+            if taught.any():
+                row = trace[taught].float()
+                pred = net.goals.patch_policy(q["h"][:, P:-1][taught], row[:, 28:48].unflatten(-1, (2, 10)),
+                                              bt["task"][:, P:-1][taught], pairs[taught])[:, 1]
+                chosen = row[:, 56].exp().clamp(0, 1)
+                target = torch.where(row[:, 27] == 1, chosen, 1 - chosen)
+                if shuffle:
+                    target = permuted(target, shuffle)
+                loss = loss + F.binary_cross_entropy(pred.clamp(1e-6, 1 - 1e-6), target)
+                st["teacher_pairs"] = int(taught.sum())
+        if net.goals.dynamics is not None and net.goals.patch_query is None:
             dynamics, stats = net.goals.dynamics.experience(bt, P, shuffle)
             utility = net.goals.dynamics.value_loss(net.goals, bt, P, q)
             loss = loss + practice_w * dynamics + utility
@@ -1526,6 +1659,7 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
 
 def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
     q = parts(net, th, bt, P, 1.0, executed_credit)
+    bt = bt | {"h": q["h"]}
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     if getattr(net, "objective_first", False):
         if R.ndim != 3 or R.shape[-1] != 2:
