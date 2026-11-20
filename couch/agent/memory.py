@@ -39,7 +39,8 @@ class Memory:
         self.used = self.asked = 0
 
     def load(self, s):
-        self.keys = s["keys"].to(self.dev).float()
+        self.keys = None
+        self.keys = s["keys"].to(self.dev).half()
         self.act = s["act"].to(self.dev).long()
         self.ret = s["ret"].to(self.dev).float()
 
@@ -50,7 +51,7 @@ class Memory:
         if self.keys is None or not len(rows) or len(self.keys) < 4 * self.k:
             return out
         self.asked += len(rows)
-        sim, idx = (place[torch.as_tensor(rows, device=self.dev)] @ self.keys.T).topk(self.k, dim=-1)
+        sim, idx = (place[torch.as_tensor(rows, device=self.dev)].half() @ self.keys.T).float().topk(self.k, dim=-1)
         act, ret = self.act[idx], self.ret[idx]
         one = F.one_hot(act, ACTIONS).float() * (sim > self.near)[..., None].float()
         count = one.sum(1)
@@ -73,7 +74,7 @@ class Memory:
         if self.keys is None or not len(rows) or len(self.keys) < 4 * self.k:
             return None
         r = torch.as_tensor(rows, device=self.dev)
-        out[rows] = torch.cat([(place[r].float() @ self.keys[i:i + (1 << 20)].T).max(-1).values[:, None] for i in range(0, len(self.keys), 1 << 20)], 1).max(-1).values.cpu().numpy()
+        out[rows] = torch.cat([(place[r].half() @ self.keys[i:i + (1 << 20)].T).max(-1).values[:, None] for i in range(0, len(self.keys), 1 << 20)], 1).max(-1).values.float().cpu().numpy()
         return out
 
     def wild(self, best):

@@ -431,3 +431,16 @@ def test_discovery_ignores_views_from_the_last_seconds_and_old_lives_and_waits_a
     assert abs(nov[0] - 1.0) < 1e-3 and abs(nov[1] - (1 - float(a @ b))) < 1e-2
     nov, _ = seen.step(6, place, lit, still, np.array([0.9, 0.0], np.float32))
     assert abs(nov[0] - 0.1) < 1e-3
+
+
+def test_half_precision_memory_picks_and_nearest_match_full_precision():
+    from couch.agent.memory import Memory
+    torch.manual_seed(3)
+    keys = torch.nn.functional.normalize(torch.randn(4000, 256), dim=-1)
+    m = Memory("cpu", k=32)
+    m.load({"keys": keys.half(), "act": torch.randint(0, 18, (4000,)), "ret": torch.rand(4000)})
+    place = torch.nn.functional.normalize(keys[:16] + 0.05 * torch.randn(16, 256), dim=-1)
+    near = m.nearest(place, np.arange(16))
+    full = (place @ keys.T).max(-1).values.numpy()
+    assert np.abs(near - full).max() < 5e-3 and m.keys.dtype == torch.float16
+    assert (m.choose(place, np.ones(16, bool)) >= 0).all()
