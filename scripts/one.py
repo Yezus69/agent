@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from couch.agent.memory import Memory, Place, build as build_memory, pads_of
 from couch.agent.one import (BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, Cache, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
                              mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
 
@@ -341,10 +342,15 @@ def _play(a):
     t_log = t_load = t_save = t_wall
     pol_mt, pol_up, delays = 0, start_updates, collections.Counter()
     received = np.zeros(n, bool)
+    place_of = Place(a.place_vocab, dev) if a.place_vocab else None
+    memory = Memory(dev, seed=a.seed) if a.episodic > 0 and place_of is not None else None
+    memory_file, memory_mt = (pool / "memory.pt" if pool is not None else Path(a.memory) if a.memory else None), 0
+    recalled = np.zeros(n, bool)
     since = np.full(n, a.hold, np.int64)
     babble_rng = np.random.default_rng([a.seed, 13])
     babble_cells = np.array([12, 2, 4, 14, 24, 22, 20, 10, 0])
     babble_press = np.array([0.3, 0.1, 0.05] + [0.0] * (NB - 3))
+    rng_episodic = np.random.default_rng([a.seed, 17])
 
     def pay(row, i, v, kind, objective=False, progress=0, lost=0):
         acc[kind] += v
@@ -427,6 +433,7 @@ def _play(a):
                 rs = torch.as_tensor(rs_np, device=dev)
                 lg = net.act(h, ef, rs).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
+            place = place_of(tok) if place_of is not None else None
             babbled = np.zeros(n, bool)
             if a.hold > 1 or a.babble > 0:
                 decide = (since >= a.hold) | (t == start)
@@ -438,6 +445,12 @@ def _play(a):
                     drawn[:, 0] = babble_rng.choice(babble_cells, k)
                     drawn[:, 1:] = babble_rng.random((k, NB)) < babble_press
                     pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
+                recalled[:] = False
+                if memory is not None:
+                    pick = memory.choose(place, decide & ~babbled & lit & (rng_episodic.random(n) < a.episodic))
+                    recalled = pick >= 0
+                    if recalled.any():
+                        pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
                 since = np.where(decide, 1, since + 1)
             fresh = sw.cpu().numpy()
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
@@ -474,6 +487,10 @@ def _play(a):
                     mu[babbled, :STICK] = 0
                     mu[np.ix_(babbled, babble_cells)] = 1 / len(babble_cells)
                     mu[babbled, STICK:NA] = babble_press
+                    if recalled.any():
+                        mu[recalled, :NA] = 0.001
+                        mu[recalled, applied[recalled, 0]] = 0.976
+                        mu[recalled, STICK] = np.where(applied[recalled, 1] == 1, 0.999, 0.001)
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 if drawn_buttons < NB:
@@ -482,7 +499,8 @@ def _play(a):
                 settled = [min(u, max(0, t + 2 - pain.hold), senses.sense.sure(i, t, max(oldest, start[i])))
                            for i, u in enumerate(counters.settled(t, oldest))]
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
-                          settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level)
+                          settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
+                          place=None if place is None else place.half().cpu().numpy())
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain)
@@ -491,6 +509,10 @@ def _play(a):
             acc["fresh"] += int(fresh.sum())
             t += 1
             now = time.time()
+            if memory is not None and (t == 1 or now - t_load >= a.pub_every) and memory_file is not None and memory_file.exists() and memory_file.stat().st_mtime_ns != memory_mt:
+                memory_mt = memory_file.stat().st_mtime_ns
+                memory.load(torch.load(memory_file, map_location="cpu", weights_only=False))
+                jsonl(run / "events.jsonl", {"kind": "memory", "tick": int(t), "entries": int(len(memory.keys))})
             if pool is not None and now - t_load >= a.pub_every:
                 t_load = now
                 f = pool / "policy.pt"
@@ -519,6 +541,8 @@ def _play(a):
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
                        "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
                        "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
+                if memory is not None:
+                    row.update(recalled=memory.used, asked=memory.asked)
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -599,8 +623,8 @@ def learn(a):
     for name, p in net.named_parameters():
         p.requires_grad_(name.startswith(learning))
     eyes = weights_hash(net.state_dict(), EYES)[:12]
-    rates = (a.lr, a.vlr, a.reach_lr, a.brain_lr)
-    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN)]
+    rates = (a.lr, a.vlr, a.reach_lr, a.brain_lr, a.novelty_lr if a.novelty else 0.0)
+    groups = [[p for name, p in net.named_parameters() if name.startswith(pre)] for pre in (POLICY, ("v.", "rs_v.", "wm."), ("reach.",), BRAIN, ("nv.", "nov."))]
     for group, lr in zip(groups, rates, strict=True):
         if lr == 0:
             for p in group:
@@ -624,6 +648,25 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
+    if a.novelty and a.novelty_init and not s0.get("novelty"):
+        sample = []
+        for d in a.novelty_init:
+            tp = Tape(d)
+            rows = np.random.default_rng(0).choice(min(tp.t, tp.c), size=min(20000, min(tp.t, tp.c)), replace=False)
+            e = np.asarray(tp.e[rows]).reshape(-1, net.d).astype(np.float32)
+            sample.append(e[np.abs(e).sum(-1) > 0])
+        x = torch.as_tensor(np.concatenate(sample), device=dev)
+        net.nov.mu.copy_(x.mean(0))
+        net.nov.sd.copy_(x.std(0).clamp(min=1e-3))
+
+    @torch.no_grad()
+    def bonus(e, lit):
+        x = torch.as_tensor(e, device=dev)
+        err = torch.cat([net.nov(x[i:i + 8192]) for i in range(0, len(x), 8192)]).cpu().numpy()
+        n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * (lit & np.any(e != 0, -1))
+        return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
+
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
     prices = net.objective_prices
@@ -707,10 +750,11 @@ def learn(a):
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
     pub()
-    t0 = t_pub = t_log = t_keep = time.time()
+    t0 = t_pub = t_log = t_keep = t_mem = time.time()
     t_scan = t0 - 20
     acc, cnt = collections.Counter(), 0
     while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60):
@@ -759,7 +803,7 @@ def learn(a):
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay):
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=bonus if a.novelty_sil and cur["mean"] else None):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
@@ -796,11 +840,15 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
-                loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap)
+                loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap,
+                                                 cur=cur if a.novelty else None)
                 st = st | st_rl
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
+                for k, x in (("mean", st.get("cur_err", 0.0)), ("sd", st.get("cur_adv_sd_batch", 0.0)), ("scale", st.get("cur_spread", 0.0))):
+                    if x > 0:
+                        cur[k] = x if cur[k] is None else 0.99 * cur[k] + 0.01 * x
                 total = total + loss
                 if a.brain_lr > 0:
                     l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P)
@@ -813,7 +861,7 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         vb["h"] = torch.where((vb["e"].float().abs().sum(-1) > 0)[..., None], brain(net, vb).float(), vb["h"].float())
-                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle)
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle, cur=cur if a.novelty_sil else None)
                 total = total + a.sil * l_sil
                 if a.reach_lr and bt is not None and vb["lit"].any():
                     total = total + 0.25 * reach_loss(net, vb, lam)[0]
@@ -823,7 +871,7 @@ def learn(a):
                 acc["skipped"] += 1
             else:
                 total.backward()
-                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip), strict=True)]
+                g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip, a.clip), strict=True)]
                 opt.step()
                 if bt is not None:
                     if a.reach_lr:
@@ -858,6 +906,12 @@ def learn(a):
         if now - t_keep >= a.keep_min * 60:
             save()
             t_keep = now
+        if a.memory_every and now - t_mem >= a.memory_every and cur.get("mean"):
+            t_mem = now
+            mem = build_memory(net, [tp for tp in tapes.values() if tp is not None], cur, dev)
+            if mem is not None:
+                publish(mem, pool / "memory.pt")
+                jsonl(run / "learn.jsonl", {"memory_entries": int(len(mem["keys"])), "memory_ret_mean": float(mem["ret"].float().mean()), "memory_ret_p90": float(mem["ret"].float().quantile(0.9))})
         if now - t_log >= a.log_every:
             row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2),
                    "scale": round(scale, 3), "adv_sd": round(adv_sd or 0.0, 5), "lam": round(lam, 2), "tapes": len(live), "settled_rows": settled_rows, "replay_credit": credit, "vault": len(vault),
@@ -910,6 +964,9 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
+    g.add_argument("--place-vocab", default="", help="patch-token place code (VLAD vocabulary and whitening fitted on the agent's own frames); stored on tape as 'place'")
+    g.add_argument("--episodic", type=float, default=0.0, help="share of decisions taken from episodic memory: at a remembered place, the held direction that led to the most discovery")
+    g.add_argument("--memory", default="", help="frozen play: the episodic memory file to act from (training actors read memory.pt from the pool)")
     g.add_argument("--hold", type=int, default=1, help="ticks each drawn pad is held: the agent decides every N ticks (1: every tick, with the learned hold)")
     g.add_argument("--babble", type=float, default=0.0, help="share of decisions that are a fair random held direction (motor babbling), with their probabilities on tape")
     g.add_argument("--reach-gap", type=int, default=0, help="dark ticks that start a new reach segment (0: one segment per life)")
@@ -933,12 +990,18 @@ def args(argv=None):
     g.add_argument("--kl", type=float, default=0.02, help="policy drift cost against the behavior policy that played the replayed decisions")
     g.add_argument("--sil", type=float, default=0.5)
     g.add_argument("--brain-lr", type=float, default=0.0, help="learning rate of the brain (trunk and memory); 0 keeps it fixed")
+    g.add_argument("--novelty", type=float, default=0.0, help="weight of the familiarity drive in the policy's credit: frames its lifelong predictor has not yet learned pay (0: off)")
+    g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the familiarity value, carried across deaths; only a game restart ends it")
+    g.add_argument("--novelty-lr", type=float, default=1e-4)
+    g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
+    g.add_argument("--novelty-init", nargs="*", default=[], help="tapes whose frame embeddings set the predictor's input scale when the checkpoint has no drive yet")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
     g.add_argument("--adaptive-bootstrap", type=int, choices=(0, 1), help="calibrate the ordinary actor's value bootstrap on settled returns (default: checkpoint setting)")
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
     g.add_argument("--vault", type=int, default=32)
+    g.add_argument("--memory-every", type=float, default=0.0, help="seconds between rebuilding the episodic memory from the actors' recent decisions (0: off)")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)

@@ -26,7 +26,7 @@ STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.")
-HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.", "nv.", "nov.")
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 EYES = ("enc.",)
 SW0 = -1.126
@@ -167,6 +167,22 @@ class Block(nn.Module):
         return x + self.mlp(self.n2(x))
 
 
+class Novelty(nn.Module):
+    def __init__(self, d, k=128):
+        super().__init__()
+        g = torch.Generator().manual_seed(1)
+        self.register_buffer("w1", torch.randn(d, 512, generator=g) / d ** 0.5)
+        self.register_buffer("w2", torch.randn(512, k, generator=g) / 512 ** 0.5)
+        self.register_buffer("mu", torch.zeros(d))
+        self.register_buffer("sd", torch.ones(d))
+        self.pred = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, k))
+
+    def forward(self, e):
+        x = ((e.float() - self.mu) / self.sd).clamp(-5.0, 5.0)
+        with torch.autocast(x.device.type, enabled=False):
+            return (self.pred(x) - F.gelu(x @ self.w1) @ self.w2).square().mean(-1)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, objective_prices=None):
         super().__init__()
@@ -188,9 +204,10 @@ class Net(nn.Module):
         self.rs_pi, self.rs_v = nn.Linear(NRS, 512), nn.Linear(NRS, d)
         self.sw = nn.Linear(512, 1)
         self.wm = nn.Sequential(nn.Linear(4 * d + NA, 512), nn.GELU(), nn.Linear(512, d))
+        self.nov, self.nv = Novelty(d), nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1]):
+        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1], self.nv[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         self.objective_prices, self.objective_first = None, False
@@ -565,7 +582,7 @@ class Reach:
 
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
-        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_)}
+        "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -758,8 +775,10 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None):
+    def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None):
         k = t % self.c
+        if place is not None:
+            self.place[k] = place
         self.ok[k] &= received
         self.h[k], self.pad[k], self.mu[k], self.fresh[k], self.lit[k], self.lid[k], self.rs[k] = h, pad, mu, fresh, lit, lid, rs
         if e is not None:
@@ -1070,7 +1089,7 @@ class Vault:
             self.lives.sort(key=lambda x: -x[0])
         return True
 
-    def record(self, tape, body, lo, end, gamma, pay, award=False):
+    def record(self, tape, body, lo, end, gamma, pay, award=False, bonus=None):
         if self.prices is not None and not tape.marked:
             raise ValueError("next-event rehearsal requires confirmed objective markers")
         if award and self.prices is None:
@@ -1105,6 +1124,8 @@ class Vault:
             life["objective_count"] = max(0, int(life["won"][-1]))
         life["ret"] = returns(life["rew"], life["cut"], life["lid"], gamma, life["ok"], life["won"], self.prices)
         scores = life["ret"] if self.prices is None else np.nansum(life["ret"], axis=-1)
+        if bonus is not None and not award:
+            scores = scores + bonus(life["e"], life["lit"])
         peak = int(np.argmax(scores))
         accepted = self.offer(float(scores[peak]) + 100 * award, life, end - lo if award else peak)
         return life.get("event", True) if accepted else False
@@ -1216,7 +1237,35 @@ def event_value_loss(net, logits, targets):
     return (F.binary_cross_entropy_with_logits(net.event_logits(logits), probability, reduction="none") * known).sum(-1)
 
 
-def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None):
+def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
+    T = q["lp"].shape[1]
+    seen = bt["lit"][:, P + 1:P + T + 1] & bt["e"][:, P + 1:P + T + 1].ne(0).any(-1)
+    err = net.nov(bt["e"][:, P + 1:P + T + 1])
+    fit = (err * seen).sum() / seen.sum().clamp(min=1)
+    mean = max(cur["mean"] or float(fit.detach()), 1e-8)
+    r = (err.detach() / mean - 1.0).clamp(0.0, 10.0) * seen
+    vlg = net.nv(q["h"][:, P:].float())
+    going = ~bt["first"][:, P + 1:P + T + 1]
+    vs, adv = vtrace(th.mean(vlg).detach(), r, cur["gamma"] * going.float(), rho * going, lam)
+    l_v = (th.loss(vlg[:, :-1], vs) * going).sum() / going.sum().clamp(min=1)
+    sd = float(adv[decided].std()) if int(decided.sum()) > 1 else 0.0
+    q05, q95 = torch.quantile(vs[going].float(), torch.tensor([0.05, 0.95], device=vs.device)).tolist() if going.any() else (0.0, 0.0)
+    return adv / max(cur["sd"] or sd, 1e-6), fit + l_v, {"cur_err": float(fit.detach()), "cur_r": float(r.sum() / seen.sum().clamp(min=1)), "cur_r_max": float(r.max()),
+                                                      "cur_v": float(vs.mean()), "cur_adv_sd_batch": sd, "cur_spread": q95 - q05}
+
+
+@torch.no_grad()
+def novelty_gap(net, th, bt, q, P, cur):
+    T = q["lp"].shape[1]
+    e = bt["e"][:, P + 1:P + T + 1]
+    r = (net.nov(e) / cur["mean"] - 1.0).clamp(0.0, 10.0) * (bt["lit"][:, P + 1:P + T + 1] & e.ne(0).any(-1))
+    v = th.mean(net.nv(q["h"][:, P:].float()))
+    disc = cur["gamma"] * (~bt["first"][:, P + 1:P + T + 1] & (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T])).float()
+    r[:, -1] += disc[:, -1] * v[:, -1]
+    return (discounted_sum(r, disc) - v[:, :-1]).clamp(min=0.0) / cur["scale"]
+
+
+def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None):
     q = parts(net, th, bt, P, gamma, executed_credit)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
@@ -1254,14 +1303,18 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     if kl_w:
         behavior = torch.where(logged[..., None], mu, probs(q["lg"]).detach())
         kl = kl_probs(behavior, q["lg"], q["a"][..., 1:] != 255)
-    credit = policy_credit(actor_adv / adv_sd, dm.bool(), shuffle)
+    credit, l_cur, st = actor_adv / adv_sd, 0.0, {}
+    if cur is not None:
+        adv_i, l_cur, st = curiosity(net, th, bt, q, rho, P, lam, cur, dm.bool())
+        credit = credit + cur["w"] * adv_i
+    credit = policy_credit(credit, dm.bool(), shuffle)
     l_pg = -(rho.clamp(max=1.0) * credit * q["lp"] * dm).sum() / nd
     ent = entropy(q["lg"], q["a"][..., 1:] != 255)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
+    loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl + l_cur
     with torch.no_grad():
         ps = policy(q["lg"])[0]
-        st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
+        st = st | {"v_loss": float(l_v), "pg": float(l_pg), "ent": float((ent * dm).sum() / nd), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd),
               "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
               "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()), "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
     if getattr(net, "objective_first", False):
@@ -1271,7 +1324,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     return loss, st, vs.detach(), q["valid"]
 
 
-def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
+def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cur=None):
     q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     if getattr(net, "objective_first", False):
@@ -1286,9 +1339,12 @@ def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False):
         value_loss = th.loss(q["vlg"][:, :-1, 0], R) + th.loss(q["vlg"][:, :-1, 1], R)
         gap = (R - q["v"][:, :-1].detach()).clamp(min=0.0)
         vm = (q["valid"] & (gap > 0)).float()
-    credit = policy_credit(gap, q["valid"] & q["f"], shuffle)
+    credit = gap / scale
+    if cur is not None and cur.get("scale") and cur.get("mean"):
+        credit = credit + cur["w"] * novelty_gap(net, th, bt, q, P, cur)
+    credit = policy_credit(credit, q["valid"] & q["f"], shuffle)
     dm = (q["valid"] & q["f"] & (credit > 0)).float()
-    l_pi = -(credit / scale * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
+    l_pi = -(credit * q["lp"] * dm).sum() / dm.sum().clamp(min=1.0)
     l_v = (value_loss * vm).sum() / vm.sum().clamp(min=1.0)
     return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
