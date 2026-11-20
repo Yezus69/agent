@@ -659,14 +659,7 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
-    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
-
-    @torch.no_grad()
-    def bonus(e, lit):
-        x = torch.as_tensor(e, device=dev)
-        err = torch.cat([net.nov(x[i:i + 8192]) for i in range(0, len(x), 8192)]).cpu().numpy()
-        n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * (lit & np.any(e != 0, -1))
-        return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None} | {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd")}
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
     if net.goals is not None and net.goals.far is not None:
@@ -749,7 +742,7 @@ def learn(a):
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": reward, "policy_prior": anchor, "brain_anchor": {k: v.cpu() for k, v in keel.items()}, "vault": str(vf.resolve()), "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
-                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale")},
+                 "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"episode_credit": episode_credit} if episode_credit else {}),
                  **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
@@ -802,7 +795,7 @@ def learn(a):
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=bonus if a.novelty_sil else None):
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
@@ -847,7 +840,7 @@ def learn(a):
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
                     adv_sd = b_sd if adv_sd is None else 0.99 * adv_sd + 0.01 * b_sd
-                for k, x in (("mean", st.get("cur_err", 0.0)), ("sd", st.get("cur_adv_sd_batch", 0.0)), ("scale", st.get("cur_spread", 0.0))):
+                for k, x in (("mean", st.get("cur_err", 0.0)), ("sd", st.get("cur_adv_sd_batch", 0.0))):
                     if x > 0:
                         cur[k] = x if cur[k] is None else 0.99 * cur[k] + 0.01 * x
                 total = loss
@@ -865,7 +858,7 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         vb["h"] = torch.where((vb["e"].float().abs().sum(-1) > 0)[..., None], brain(net, vb).float(), vb["h"].float())
-                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle, cur=cur if a.novelty_sil else None)
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle)
                 total = total + a.sil * l_sil
                 if a.reach_lr and bt is not None and vb["lit"].any():
                     total = total + 0.25 * reach_loss(net, vb, lam)[0]
@@ -988,7 +981,6 @@ def args(argv=None):
     g.add_argument("--novelty", type=float, default=0.0, help="weight of curiosity in the policy's credit: pay for frames its lifelong novelty predictor has not yet learned (0: off)")
     g.add_argument("--novelty-gamma", type=float, default=0.995, help="discount of the curiosity value, carried across deaths; only a game restart ends it")
     g.add_argument("--novelty-lr", type=float, default=1e-4)
-    g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
     g.add_argument("--anchor", type=float, default=0.1, help="pull of the brain toward the weights it started from (keeps what it knew)")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
