@@ -25,9 +25,6 @@ class Goals(nn.Module):
         self.act = nn.Sequential(nn.Linear(3 * self.width, 256), nn.GELU(), nn.Linear(256, actions))
         nn.init.zeros_(self.act[-1].weight)
         nn.init.zeros_(self.act[-1].bias)
-        self.recall = nn.Linear(2 * self.choices + 1, 2 * self.choices)
-        nn.init.zeros_(self.recall.weight)
-        nn.init.zeros_(self.recall.bias)
 
     def extend(self):
         if self.far is not None:
@@ -51,12 +48,10 @@ class Goals(nn.Module):
             delta = torch.cat((delta, self.far(x)), -1)
         return current[..., None, :] + delta.unflatten(-1, (self.choices, self.width))
 
-    def choose(self, h, last=None):
+    def choose(self, h):
         logits = self.pick(h.float())
         if self.far is not None:
             logits = torch.cat((logits, self.far_pick(h.float())), -1)
-        if last is not None:
-            logits = logits + self.recall(last.float())[..., :logits.shape[-1]]
         return .99 * logits.float().softmax(-1) + .01 / self.choices
 
     def target(self, h, current, choice):
@@ -85,13 +80,6 @@ class Goals(nn.Module):
         return (imitation * local).sum() / local.sum().clamp_min(1) + ((best - .1 * likelihood) * valid).sum() / denom
 
 
-def recall_input(goals, intent, start, end, known):
-    known = known & (intent > 0) & start.isfinite() & end.isfinite()
-    onehot = F.one_hot((intent - 1).clamp(min=0), goals.recall.out_features).float() * known[..., None]
-    miss = ((end - start) / (end + start).clamp_min(1e-6)).nan_to_num(0.0) * known
-    return torch.cat((onehot, miss[..., None]), -1)
-
-
 class GoalState:
     def __init__(self, goals, n, device):
         self.net = goals
@@ -100,7 +88,6 @@ class GoalState:
         self.intent = torch.zeros(n, dtype=torch.long, device=device)
         self.desired = torch.zeros(n, goals.width, device=device)
         self.logp = torch.zeros(n, device=device)
-        self.start = torch.zeros(n, device=device)
 
     @torch.no_grad()
     def tick(self, h, e, reset, generator, record=False):
@@ -111,15 +98,13 @@ class GoalState:
         self.logp.zero_()
         idx = np.flatnonzero(self.age == 0)
         if len(idx):
-            last = recall_input(self.net, self.intent[idx], self.start[idx], (self.desired[idx] - current[idx]).norm(dim=-1), torch.as_tensor(~reset[idx], device=e.device))
-            p = self.net.choose(h[idx], last)
+            p = self.net.choose(h[idx])
             k = torch.multinomial(p, 1, generator=generator)
             self.intent[idx] = k[:, 0] + 1
             if self.net.far is not None:
                 self.hold[idx] = np.where(k[:, 0].cpu().numpy() >= self.net.pick.out_features, self.net.far_span, self.net.span)
             self.logp[idx] = p.gather(1, k)[:, 0].float().log()
             self.desired[idx] = self.net.target(h[idx], current[idx], k[:, 0]).float()
-            self.start[idx] = (self.desired[idx] - current[idx]).norm(dim=-1)
         if record:
             self.trace = torch.cat((self.desired - current, end_distance[:, None]), -1).half()
         return self.net.effect(h, current, self.desired)
