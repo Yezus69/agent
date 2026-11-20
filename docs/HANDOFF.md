@@ -79,7 +79,7 @@ Gates (bars written before each runs):
 - M0b, offline: calibrated novelty, i.e. retrieval abstains on views of places no other life visited, with a false-new rate under 10% at the gate strip.
 - M1, offline: compass and displacement heads trained without telemetry (origin and loop-closure consistency) reach R833's oracle numbers within 2×.
 - M2, offline: the one-shot store built online with dead-reckoned positions places held past-gate views within 1,000 units for at least half of them, on at least 10 lives.
-- M3, live 40-minute learning test against a same-session control, READY TO RUN: `runs/lab/One-bee/20261120/m3/launch.sh` (bar in `m3/RULE.txt`). It is the king4 configuration with one change, `--memory-novelty retrieval` (built, default path bit-identical, offline gate AUC 0.633 vs 0.421; R837). Bar: arm B's passes per gate visit at least 1.5× arm A's with at least 6 passes, and rising across the session.
+- M3, live learning test against a same-session control (about 3.5 hours at 2 x 64 bodies for a doubling to be visible; needs the owner's yes), READY TO RUN: `runs/lab/One-bee/20261120/m3/launch.sh` (bar in `m3/RULE.txt`). It is the king4 configuration with one change, `--memory-novelty retrieval` (built, default path bit-identical, offline gate AUC 0.633 vs 0.421; R837). Bar: arm B's passes per gate visit at least 1.5× arm A's with at least 6 passes, and rising across the session.
 - M4: slope and summit visits, then grab-and-throw experiments on Bob-ombs and the King.
 
 Odds (guesses until M0–M3 run): under 1% for the King's star now; perhaps 5–10% within about two weeks of fleet time if M0–M2 pass.
