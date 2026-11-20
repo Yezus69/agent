@@ -76,71 +76,23 @@ def pads_of(choice, nb):
     return pad
 
 
-class Bank:
-    def __init__(self, parts, device, every=8, chunk=1024):
-        self.dev, self.chunk = device, chunk
-        bt, bl, bk = [], [], []
-        for ticks, life, place in parts:
-            sel = np.arange(0, len(ticks), every)
-            bt.append(np.repeat(ticks[sel], place.shape[1]))
-            bl.append(life[sel].reshape(-1))
-            bk.append(place[sel].reshape(-1, place.shape[-1]))
-        o = np.argsort(np.concatenate(bt), kind="stable")
-        self.t = torch.as_tensor(np.concatenate(bt)[o], device=device)
-        self.l = torch.as_tensor(np.concatenate(bl)[o], device=device)
-        self.k = F.normalize(torch.as_tensor(np.concatenate(bk)[o], device=device).float(), dim=-1).half()
-
-    @torch.no_grad()
-    def novelty(self, ticks, life, place):
-        q = F.normalize(torch.as_tensor(place.reshape(-1, place.shape[-1]), device=self.dev).float(), dim=-1).half()
-        qt, ql = np.repeat(ticks, place.shape[1]), torch.as_tensor(life.reshape(-1), device=self.dev)
-        out = np.ones(len(q), np.float32)
-        for i in range(0, len(q), self.chunk):
-            nb = int(torch.searchsorted(self.t, int(qt[i:i + self.chunk].min())))
-            if nb:
-                sim = (q[i:i + self.chunk] @ self.k[:nb].T).masked_fill(ql[i:i + self.chunk, None] == self.l[None, :nb], -1)
-                out[i:i + self.chunk] = (1 - sim.max(1).values.float()).clamp(min=0).cpu().numpy()
-        return out.reshape(place.shape[:2])
-
-
-def spans(tapes, horizon, per_tape):
-    out = []
-    for tp in tapes:
-        lo, hi = max(0, tp.t - tp.c + 1), int(tp.ready(0).min())
-        lo = max(lo, hi - per_tape // max(tp.n, 1) * 4)
-        out.append((lo, hi) if isinstance(tp.place, np.memmap) and hi - lo > horizon else None)
-    return out
-
-
-def lives(ti, tp, lid):
-    return ti * 10 ** 9 + np.arange(tp.n)[None] * 10 ** 6 + lid.astype(np.int64)
-
-
 @torch.no_grad()
-def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, hurt_window=30, hurt_price=2.0, novelty="familiarity"):
+def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, hurt_window=30, hurt_price=2.0):
     keys, acts, rets = [], [], []
     mean = max(cur.get("mean") or 1e-8, 1e-8)
-    sp = spans(tapes, horizon, per_tape)
-    bank = None
-    if novelty == "retrieval":
-        parts = [(np.arange(lo, hi), lives(ti, tp, np.asarray(tp.lid[np.arange(lo, hi) % tp.c])), np.asarray(tp.place[np.arange(lo, hi) % tp.c]))
-                 for ti, (tp, s) in enumerate(zip(tapes, sp)) if s is not None for lo, hi in [s]]
-        bank = Bank(parts, device) if parts else None
-    for ti, (tp, s) in enumerate(zip(tapes, sp)):
-        if s is None:
+    for tp in tapes:
+        if not isinstance(tp.place, np.memmap):
             continue
-        lo, hi = s
+        lo, hi = max(0, tp.t - tp.c + 1), int(tp.ready(0).min())
+        lo = max(lo, hi - per_tape // max(tp.n, 1) * 4)
+        if hi - lo <= horizon:
+            continue
         r = np.arange(lo, hi) % tp.c
         lit, ok, lid, fresh, cut = (np.asarray(getattr(tp, k)[r]) for k in ("lit", "ok", "lid", "fresh", "cut"))
         rew = np.asarray(tp.rew[r]).astype(np.float64)
-        if bank is None:
-            e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
-            nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
-            scale = mean
-        else:
-            nov = bank.novelty(np.arange(lo, hi), lives(ti, tp, lid), np.asarray(tp.place[r]))
-            scale = max(float(nov[lit].mean()) if lit.any() else 1.0, 1e-6)
-        n = np.clip(nov / scale - 1.0, 0.0, 10.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
+        e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
+        nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
+        n = np.clip(nov / mean - 1.0, 0.0, 10.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
         cont = (lid[1:] == lid[:-1]) & ~cut[:-1]
         R = np.zeros_like(n)
         acc = np.zeros(tp.n)
