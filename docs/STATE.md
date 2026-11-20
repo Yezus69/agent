@@ -27,7 +27,9 @@ r3 combined everything with discovery rehearsal and replay ratio 24. Its first 3
 
 Held frontier goals with a hindsight-trained picker aim failed offline: goal gap 0.033 and 0.0022 nats a pick against a 0.1 line. They are reverted.
 
-The curiosity drive does not pay much for the jumping and zoom the owner criticised. Within the same place, airborne frames earn 1.12x and the second after a zoom press 0.93x. Nothing is running.
+The curiosity drive does not pay much for the jumping and zoom the owner criticised. Within the same place, airborne frames earn 1.12x and the second after a zoom press 0.93x.
+
+**Code and run now.** The intention worker branch, the picker's recall, the worker narrowing and discovery rehearsal are all reverted (commits 131210e7-5c70c99e). With the aim already reverted, the code equals the curiosity commit 2c97977c exactly. r5 continues r1's learner u56680 with that code: `--novelty 1 --ratio 8`, 96 bodies, seeds 61/62, from 18:27 to 21:57 ([launch_r5.sh](../runs/lab/One-curious/20261119/launch_r5.sh)). Fleet use reaches about 4.9 of the 6 hours. A 24-body, 30-minute exam cannot read passage beyond the gate (about 7 gate encounters and 0.3 passes an arm), so none is planned.
 
 **Run it.** [launch.sh](../runs/lab/One-curious/20261119/launch.sh) runs the learner and two 48-body actors from [start.pt](../runs/lab/One-curious/20261119/start.pt), which is u52391 with the fitted predictor and the prior set to u52391. [launch2.sh](../runs/lab/One-curious/20261119/launch2.sh) adds discovery rehearsal. [exam.sh](../runs/lab/One-curious/20261119/exam.sh) is one real-time frozen arm. The run's replay is copied to [r1/pool](../runs/lab/One-curious/20261119/r1/pool).
 
