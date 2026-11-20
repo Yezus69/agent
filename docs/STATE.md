@@ -23,6 +23,7 @@ The owner's direction (11-20): an 8-year-old has no SLAM; he builds the 3D map i
 | The same, built into `memory.py` (`--memory-novelty retrieval`) and checked on king5 tapes (R837) | the real build ranks passing above turning back at AUC 0.633 vs 0.421 for familiarity (hindsight); default path bit-identical | built, checked on one window only; M3 not ready (bank covers one window, learner path never ran, one actor per arm) |
 | The memory's actual pick at the gate (neighbours from other lives, earlier in time) prefers the moves that crossed within 4 s (R838) | max rule: familiarity −2.0 points, retrieval −0.7; advantage rule: +2.2 and −0.3 (265 crossings, SE about 2.5 points) | missed: no value steers the pick; the choice rule binds |
 | The same with moves in the world frame, stick rotated by the heading (R839) | advantage rule familiarity +1.6 points, retrieval −0.8; max rule −4.9 | missed: going round the bars is a sequence of seconds, which a single pick cannot hold |
+| A consistent world-frame route exists through the gate to store (R840) | push directions before 25 crossings as scattered as before 588 turn-backs (0.31 vs 0.31); per-crossing means consistent (0.67) | missed: the policy dithers when it crosses too; crossings are luck along one heading |
 
 **What it means.** Storing the map in the weights needs four things, and today measured each of them.
 - **What actions do:** the world model used its actions only when trained on experiments (R831; suggestive, one seed).
