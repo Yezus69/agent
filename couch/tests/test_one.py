@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.one import EFF, NA, NB, Net, Reach, Tape, TwoHot, parts, reach_path, vtrace
+from couch.agent.one import EFF, NA, NB, SCREEN_FIELDS, Net, Reach, Tape, TwoHot, parts, reach_path, vtrace
 
 
 def test_vtrace_on_policy_equals_lambda_return_and_stops_at_terminal():
@@ -18,16 +18,18 @@ def test_vtrace_on_policy_equals_lambda_return_and_stops_at_terminal():
 
 def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
     n, d, T = 1, 384, 6
-    tp = Tape(str(tmp_path / "t"), n, d, 64, create=True)
+    tp = Tape(str(tmp_path / "t"), n, d, 64, create=True, meta={"screen_fields": SCREEN_FIELDS})
     for t in range(EFF + T + 1):
         tp.open(t)
         tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
                 np.zeros(n, np.int32), np.ones(n, bool), np.zeros((n, 2), np.float16))
     hit = EFF + 3
-    tp.pay(hit, 0, 1.0, objective=2)
+    tp.pay(hit, 0, 1.0, objective=2, progress=1)
     rows = np.arange(EFF + T + 1)
     outcome = tp.outcomes(rows, 0)
     assert (outcome[:hit] == 1).all() and np.isnan(outcome[hit:]).all()
+    delay = tp.outcomes(rows, 0, delay=True)
+    assert np.array_equal(delay[:hit], hit - rows[:hit] - 1) and np.isnan(delay[hit:]).all()
     bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "rs")}
     q = parts(Net("S"), TwoHot(), bt, EFF, 0.99)
     assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1]

@@ -102,8 +102,14 @@ class SkillValue(nn.Module):
         native = bt["rew"][j, t + 1].float() - awarded * self.prices[0]
         native = (native.clamp(max=self.prices[1]) * used * .995 ** step).sum(-1)
         shaped = native + discount * self.potential(bt["e"][b, last]) - self.potential(bt["e"][b, s])
-        return dict(h=h[b,s], next_h=h[b,last], posterior=p, reward=torch.stack((won.float(), shaped), -1),
+        data = dict(h=h[b,s], next_h=h[b,last], posterior=p, reward=torch.stack((won.float(), shaped), -1),
                     continuation=torch.stack((going.float(), discount), -1), outcome=outcome, members=self.membership(bt["e"][b, s]), native=native, duration=end + 1, body=b, start=s)
+        if "progress_scale" in bt and "progress_delay" in bt:
+            delay = bt["progress_delay"][b, s]
+            observed = (pick >= skills.choices) & delay.isfinite()
+            price = self.prices[1] * (delay >= 0) / (1 + delay.clamp_min(0) / bt["progress_scale"])
+            data["long_progress"] = (price - self.potential(bt["e"][b, s])).masked_fill(~observed, torch.nan)
+        return data
 
     def loss(self, skills, data, shuffle=False):
         with torch.no_grad():
@@ -112,6 +118,9 @@ class SkillValue(nn.Module):
             future_scores = self.prices[0] * win.clamp(0, 1)[:, None] + progress
             future_p = (behavior.clamp_min(1e-8).log()[:, None] + future_scores / self.prices[1].clamp_min(.1)).softmax(-1)
             local_target = data["reward"][:, 1:2] + data["continuation"][:, 1:2] * (future_p * progress).sum(-1)
+            if "long_progress" in data:
+                observed = data["long_progress"][:, None]
+                local_target = torch.where(observed.isfinite(), observed, local_target)
             p = data["posterior"]
             if shuffle:
                 p = p.clone()
@@ -129,4 +138,25 @@ class SkillValue(nn.Module):
         if data is None:
             return bt["h"].new_zeros(()), {}
         loss = self.loss(goals.skills, data, shuffle)
-        return loss, {"skill_attempts": len(data["h"]), "skill_td": float(loss.detach())}
+        stats = {"skill_attempts": len(data["h"]), "skill_td": float(loss.detach())}
+        if "long_progress" in data:
+            stats["resolved_long_choices"] = int(data["long_progress"].isfinite().sum())
+            trace = bt.get("goal_trace")
+            if goals.aim is not None and trace is not None:
+                row = trace[data["body"], data["start"]].float()
+                picked = (row[:, 26] == 1) & data["long_progress"].isfinite()
+                if picked.any():
+                    row, h = row[picked], data["h"][picked]
+                    p = goals.choose_patch(h, row[:, 28:48].unflatten(-1, (2, 10)))
+                    lp = p.gather(1, row[:, 27:28].long()).squeeze(-1).log()
+                    with torch.no_grad():
+                        _, local = self.components(h)
+                        baseline = (local.mean(-2) * data["posterior"][picked]).sum(-1)
+                        advantage = (data["long_progress"][picked] - baseline) / self.prices[1].clamp_min(1e-6)
+                        if shuffle:
+                            order = torch.randperm(len(h), device=h.device, generator=shuffle if isinstance(shuffle, torch.Generator) else None)
+                            advantage = advantage[order]
+                        ratio = (lp - row[:, 56]).clamp(max=0).exp()
+                    loss = loss - (lp * ratio * advantage).mean()
+                    stats["resolved_patch_choices"] = int(picked.sum())
+        return loss, stats

@@ -241,6 +241,19 @@ class Net(nn.Module):
         self.goals.dynamics.objective_price.copy_(self.goals.skill_value.prices[0])
         self.cfg["planning"] = True
 
+    def enable_aim(self):
+        self.enable_skills()
+        self.goals.enable_aim(self.d)
+        self.cfg["aim"] = True
+
+    def load_aim(self, path):
+        self.enable_aim()
+        weights = torch.load(path, weights_only=True, map_location=self.inp_a.weight.device)
+        keys = {key for key in self.goals.state_dict() if key in ("overlay", "patch_prior") or key.startswith(("aim.", "avatar.", "landmarks."))}
+        if set(weights) != keys:
+            raise ValueError("visual reaching needs the matching worker, locator, overlay and target chooser")
+        self.goals.load_state_dict(weights, strict=False)
+
     def set_objective_prices(self, prices):
         objective, progress = map(float, prices)
         if not np.isfinite([objective, progress]).all() or not 0 <= progress < objective:
@@ -353,15 +366,12 @@ def load_adam(opt, saved, net):
             ids = current["param_groups"][i]["params"]
             if i == 0 and len(group["params"]) != len(ids):
                 pairs = list(zip(ids, opt.param_groups[i]["params"], strict=True))
-                inherited = [(j, p) for j, p in pairs if not names[id(p)].startswith("goals.dynamics.")]
-                ids = [j for j, p in inherited]
-                if len(group["params"]) != len(ids):
-                    inherited = [(j, p) for j, p in inherited if not names[id(p)].startswith(("goals.skills.", "goals.skill_value."))]
+                inherited = pairs
+                for prefix in (("goals.aim.", "goals.avatar.", "goals.landmarks."), ("goals.dynamics.",), ("goals.skills.", "goals.skill_value."), ("goals.far",), ("goals.",)):
+                    inherited = [(j, p) for j, p in inherited if not names[id(p)].startswith(prefix)]
                     ids = [j for j, p in inherited]
-                if len(group["params"]) != len(ids):
-                    ids = [j for j, p in inherited if not names[id(p)].startswith("goals.far")]
-                if len(group["params"]) != len(ids):
-                    ids = [j for j, p in pairs if not names[id(p)].startswith("goals.")]
+                    if len(group["params"]) == len(ids):
+                        break
             if i == 1 and len(group["params"]) != len(ids):
                 ids = [j for j, p in zip(ids, opt.param_groups[i]["params"], strict=True) if not names[id(p)].startswith("wm.")]
             for old, new in zip(group["params"], ids, strict=True):
@@ -388,6 +398,8 @@ def load_net(path, dev):
         net.enable_skills()
     if cfg.get("planning"):
         net.enable_planning()
+    if cfg.get("aim"):
+        net.enable_aim()
     own = net.state_dict()
     keep = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in s["net"].items() if k in own}
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
@@ -645,6 +657,7 @@ class Tape:
         self.native_prices = None
         self.reviewed_awards = {}
         self.outcome_cache = {}
+        self.long_outcomes = False
         self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
         if create:
             self.n, self.d, self.c, self.meta = n, d, cap, dict(meta or {})
@@ -758,29 +771,48 @@ class Tape:
                 out.flat[j] = 0
         return out
 
-    def outcomes(self, ticks, body):
+    def count_progress(self, clock):
+        if self.screen is None:
+            return
+        lo, hi = max(1, self.t - self.c + 2), self.ready(0)
+        seen = clock["seen"].setdefault(self.key, np.full(self.n, lo, dtype=np.int64))
+        for body in np.flatnonzero(hi > np.maximum(seen, lo)):
+            rows = np.arange(max(seen[body], lo), hi[body]) % self.c
+            prev = (rows - 1) % self.c
+            eligible = self.ok[prev, body] & ~self.cut[prev, body] & ~self.first[rows, body] & (self.lid[prev, body] == self.lid[rows, body])
+            clock["decisions"] += int(eligible.sum())
+            clock["events"] += int((eligible & (self.screen[rows, body, 4] > 0)).sum())
+        np.maximum(seen, hi, out=seen)
+
+    def outcomes(self, ticks, body, delay=False):
         labels = np.full(len(ticks), np.nan, np.float32)
-        if not self.marked or len(self.head) == 1 and not self.meta.get("closed"):
+        if not self.marked or delay and self.screen is None or len(self.head) == 1 and not self.meta.get("closed"):
             return labels
         lo, hi = max(0, self.t - self.c + 1), int(self.ready(0)[body])
-        if body not in self.outcome_cache:
-            self.outcome_cache[body] = np.full(self.c, -1, np.int8), lo, lo
-        ring, seen, pending = self.outcome_cache[body]
+        key, unknown = (body, delay), -2 if delay else -1
+        if key not in self.outcome_cache:
+            self.outcome_cache[key] = np.full(self.c, unknown, np.int32 if delay else np.int8), lo, lo
+        ring, seen, pending = self.outcome_cache[key]
         seen, pending = max(lo, seen), max(lo, pending)
         if hi > seen:
             rows = np.arange(seen, hi) % self.c
-            ring[rows] = -1
+            ring[rows] = unknown
             won, cut, ok = self.objective_marks(rows, body) != 0, self.cut[rows, body], self.ok[rows, body]
+            arrived = self.screen[rows, body, 4] > 0 if delay else won
             boundary = self.first[rows, body] | (self.lid[rows, body] != self.lid[(rows - 1) % self.c, body])
-            for j in np.flatnonzero(boundary | ~ok | cut | won):
+            for j in np.flatnonzero(boundary | ~ok | cut | won | arrived):
                 tick = seen + j
-                if not boundary[j] and (won[j] or cut[j]):
-                    ring[np.arange(pending, tick) % self.c] = int(won[j])
+                if not boundary[j] and (won[j] or cut[j] or arrived[j]):
+                    start = np.arange(pending, tick)
+                    value = int(won[j])
+                    if delay:
+                        value = tick - start - 1 if arrived[j] else -1
+                    ring[start % self.c] = value
                 pending = tick + int(cut[j] or not ok[j])
-            self.outcome_cache[body] = ring, hi, pending
+            self.outcome_cache[key] = ring, hi, pending
         held = (ticks >= max(lo, self.t - self.c + 1)) & (ticks < hi)
         value = ring[ticks[held] % self.c]
-        labels[held] = np.where(value >= 0, value, np.nan)
+        labels[held] = np.where(value != unknown, value, np.nan)
         return labels
 
     def read(self, key, rows, body):
@@ -890,10 +922,13 @@ def tape_windows(tapes, rng, B, T, P=EFF, lag=400):
 
 def read_windows(batch, T, P):
     out, traces = {k: [] for k in TAPE}, []
+    long_outcomes = any(tp.long_outcomes for tp, _, _ in batch)
     for tp, b, s in batch:
         ticks = np.arange(s - P, s + T + 1)
         rows = ticks.clip(min=0) % tp.c
         out.setdefault("win_before_end", []).append(tp.outcomes(ticks, b))
+        if long_outcomes:
+            out.setdefault("progress_delay", []).append(tp.outcomes(ticks, b, delay=True))
         for k in TAPE:
             values = tp.read(k, rows, b)
             if s < P:
@@ -1075,7 +1110,7 @@ class Vault:
                 if (award or score == self.lives[worst][0]) and priority <= self.lives[worst][1]["priority"]:
                     return False
                 self.lives.pop(worst)
-        clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key == "ret"}
+        clip = {key: v[rows].copy() for key, v in life.items() if key in TAPE or key in ("ret", "goal_trace")}
         if award:
             clip["event"], clip["priority"] = life["event"], priority
             if count:
@@ -1103,6 +1138,8 @@ class Vault:
             return False
         k = rows % tape.c
         life = {key: tape.read(key, k, body) for key in TAPE}
+        if tape.meta.get("aim") and tape.goal_trace is not None:
+            life["goal_trace"] = tape.goal_trace[k, body]
         oldest = max(0, tape.t - tape.c + 1)
         if oldest > end:
             return False
@@ -1131,6 +1168,8 @@ class Vault:
         if not ok:
             return None
         out = {key: [] for key in tuple(TAPE) + ("ret",)}
+        if any("goal_trace" in life for life in ok):
+            out["goal_trace"] = []
         latest = [l for l in awards if l["event"] in recent]
         for j in range(B):
             target = j < len(latest) or (bool(awards) and rng.random() < 0.5)
@@ -1144,7 +1183,9 @@ class Vault:
             idx = rows.clip(0, n - 1)
             missing = (rows < 0) | (rows >= n)
             for key in out:
-                if s >= P and s + T < n:
+                if key == "goal_trace" and key not in l:
+                    value = np.zeros((len(rows), Goals.width + 1), np.float16)
+                elif s >= P and s + T < n:
                     value = l[key][s - P:s + T + 1]
                 else:
                     value = l[key][idx]
@@ -1187,15 +1228,30 @@ def goal_context(net, bt, h, P, base=None):
             base = net.act(local[:, :-1], eff_of(bt["pad"])[:, P - 1:-2], bt["rs"][:, P:-1])
         effect = goals.skills.effect(local[:, :-1], option[:, :-1].remainder(count), age[:, :-1], base) * found[:, :-1, None]
         pick = goals.skill_value.choose(local, goals.skills)
-        if goals.dynamics is not None and bt.get("goal_trace") is not None:
-            bonus = bt["goal_trace"][:, P:, :2 * count].detach().float()
+        trace = bt.get("goal_trace")
+        if trace is not None:
+            trace = trace[:, P:].detach().float().nan_to_num()
+        if goals.dynamics is not None and trace is not None:
+            bonus = trace[..., :2 * count]
             bonus = torch.where((found & (age == 0))[..., None] & bonus.isfinite(), bonus, 0.)
             pick = (pick.clamp_min(1e-12).log() + bonus).softmax(-1)
         pick_lp = pick.gather(-1, option.clamp(0, 2 * count - 1)[..., None]).squeeze(-1).clamp_min(1e-12).log()
         redraw = found & (age == 0)
-        return {"effect": F.pad(effect, (0, 0, 0, 1)), "value": local, "valid": ~active | found,
-                "pick_lp": pick_lp.detach() * redraw, "pick_mu": torch.where(redraw, bt["intent_lp"][:, P:].float(), 0.0),
-                "pick_ent": -(pick * pick.clamp_min(1e-12).log()).sum(-1).detach() * redraw}
+        pick_ent = -(pick * pick.clamp_min(1e-12).log()).sum(-1)
+        aim = None
+        if goals.aim is not None and trace is not None:
+            inputs = torch.where(found[:, :-1, None], trace[:, :-1, 16:26], 0.)
+            aim = (goals, inputs)
+            guided = goals.aimed(base + effect, inputs[..., :9], inputs[..., 9])
+            effect = torch.where(found[:, :-1, None], guided - base, 0.)
+            selected = (trace[..., 26] == 1) & redraw
+            patch = goals.choose_patch(local, trace[..., 28:48].unflatten(-1, (2, 10)))
+            index = trace[..., 27].long().clamp(0, 1)
+            pick_lp = pick_lp + patch.gather(-1, index[..., None]).squeeze(-1).log() * selected
+            pick_ent = pick_ent - (patch * patch.log()).sum(-1) * selected
+        return {"effect": F.pad(effect, (0, 0, 0, 1)), "value": local, "valid": ~active | found, "aim": aim,
+                "pick_lp": torch.where(redraw, pick_lp, 0.), "pick_mu": torch.where(redraw, bt["intent_lp"][:, P:].float(), 0.0),
+                "pick_ent": pick_ent * redraw}
     found &= intent <= goals.choices
     current = goals.goal(bt["e"][:, P:])
     desired = goals.target(h[bodies, at], goals.goal(bt["e"][bodies, at]), choice)
@@ -1246,7 +1302,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
         valid = valid & context["valid"][:, :-1] & torch.isfinite(pick_mu)
         lp = lp + pick_lp
     continuing = same & ~cut[:, P + 1:P + T + 1]
-    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T],
+    return dict(ef=ef, rs=rs[:, P:P + T], base_lg=base_lg, lg=lg, vin=vin, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, pick_lp=pick_lp, pick_mu=pick_mu, pick_ent=pick_ent, f=bt["lit"][:, P:P + T], aim=None if context is None else context.get("aim"),
                 valid=valid, physical=physical, r=bt["rew"][:, P + 1:P + T + 1].float() * same,
                 continuing=continuing, disc=gamma * continuing.float())
 
@@ -1425,6 +1481,8 @@ def rl_loss(net, prior, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3,
         if getattr(getattr(net, "goals", None), "skills", None) is not None:
             behavior = torch.where(logged[..., None], mu, probs(q["lg"]).detach())
             kl = kl_probs(behavior, q["lg"], q["a"][..., 1:] != 255)
+            ratio = torch.where(logged, q["pick_lp"] - q["pick_mu"], 0.)
+            kl = kl + ratio.clamp(max=15).expm1() - ratio
         else:
             with torch.no_grad():
                 prior_logits = prior.act((bt["h"] if hp is None else hp)[:, P:-1].float(), q["ef"], q["rs"])

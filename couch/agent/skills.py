@@ -48,15 +48,17 @@ class Skills(nn.Module):
         offsets = self.offsets(h, age, base)
         return offsets.gather(-2, choice[..., None, None].expand(*choice.shape, 1, offsets.shape[-1])).squeeze(-2)
 
-    def component_logp(self, h, base, pad, fresh, repeat):
+    def component_logp(self, h, base, pad, fresh, repeat, steer=None):
         from couch.agent.one import logp
         age = torch.arange(h.shape[1], device=h.device)
         logits = base[..., None, :] + self.offsets(h, age, base)
+        if steer is not None:
+            logits = steer(logits)
         applied = pad[..., None, :].expand(*logits.shape[:-1], pad.shape[-1])
         return logp(logits, applied, fresh[..., None], None if repeat is None else repeat[..., None])
 
-    def loss(self, h, base, pad, fresh, repeat):
-        joint = self.component_logp(h, base, pad, fresh, repeat).sum(1) + self.choose(h[:, 0]).log()
+    def loss(self, h, base, pad, fresh, repeat, steer=None):
+        joint = self.component_logp(h, base, pad, fresh, repeat, steer).sum(1) + self.choose(h[:, 0]).log()
         assignment = joint.detach() / h.shape[1] ** 0.5
         for _ in range(4):
             assignment = (assignment - assignment.logsumexp(0, keepdim=True)).log_softmax(-1)
@@ -81,6 +83,11 @@ class Skills(nn.Module):
                 order = torch.rand(t.shape, generator=gen, device=h.device).argsort(0)
                 b, t = b.gather(0, order), t.gather(0, order)
             repeat = None if q["repeat"] is None else q["repeat"][b, t]
-            loss, _ = self.loss(h[b, t].detach(), q["base_lg"][b, t].detach(), q["a"][b, t], q["sw"][b, t], repeat)
+            steer = None
+            if q.get("aim") is not None:
+                goals, trace = q["aim"]
+                inputs = trace[b, t]
+                steer = lambda logits: goals.aimed(logits, inputs[..., None, :9], inputs[..., 9:10])
+            loss, _ = self.loss(h[b, t].detach(), q["base_lg"][b, t].detach(), q["a"][b, t], q["sw"][b, t], repeat, steer)
             losses.append(loss)
         return torch.stack(losses).mean() if losses else h.new_zeros(())

@@ -1,8 +1,18 @@
 # One on SM64
 
+## November 19, visual goals and the King's star
+
+**1/120 saved. King's star 0/24.** On fresh seed 944237, both u59622 and the same weights with a learned visual reaching prior played 20 minutes per body. Neither reached the summit. Native progress was 3 units for u59622 and 10 with reaching. The guided controller selected targets from the live screen and used no teacher at play.
+
+One chose between two visible landmarks by a fair draw on 3,992 occasions. Physical movement toward the chosen side averaged 5.29% of distance traveled [2.93%, 7.67%]. The preceding-motion comparison was 0.32% [−1.53%, 2.12%]. The camera also turned. Some choices landed on the player or a display element. This establishes directional control over movement. The 24 guided bodies had 60.3 ms p95 frame-to-pad latency and 24 late decisions in 288,000. [Sealed read](../runs/lab/One-agency/20261119/frozen/reach/aim-read/sealing-audit.json) · [Actual target choices](../runs/lab/One-agency/20261119/frozen/reach/aim-read/actual-attempts.jpg)
+
+At 505.2–507.0 seconds in the frozen parent, one 24-tick option persisted while Mario traveled 758 vertical units and finished within 0.004 horizontal units of his starting position. Over the longer filmed interval, model lookahead changed the preferred option at zero of 18 redraws. [Wall footage](../runs/lab/One-agency/20261119/frozen/long/closest-b14-t5108.png) · [Weights and controls on that visit](../runs/lab/One-agency/20261119/sealed-wall/receipt.json)
+
+The active training wave continues the same network on 64 natural starts with a persistent game save, native objective and long-hold progress credit, and rehearsal. Target choice and stick guidance can update from the learner's own outcomes. The training process uses zero LLM calls per body-hour. [Starting weights](../runs/lab/One-agency/20261119/aim/instructed-net.pt) · [Training wave](../runs/lab/One-agency/20261119/continuance-1)
+
 ## November 19, continuing from u56974
 
-**1/120 stars saved.** The latest training collection produced zero new objectives and 106 visible progress units in 16.532 body-hours. The continuing learner reached u58596 from u56974, including updates to the shared trunk and recurrent memory. Its 24-body real-time summit exam is in progress.
+**1/120 stars saved.** The latest training collection produced zero new objectives and 106 visible progress units in 16.532 body-hours. The continuing learner reached u58596 from u56974, including updates to the shared trunk and recurrent memory. In its 24-body real-time exam, 0/24 saved the King’s star over 20 minutes per body. Eleven reached the course, none reached the summit, and all 288,000 actions met the 100 ms deadline. Frame-to-pad p95 was 59.3 ms. The matched u56974 parent also earned 0/24 King stars. Each arm collected 16 visible progress units. Only one u58596 body crossed the measured wall boundary. Neither arm reached the later slope.
 
 Eight closed-loop motor skills learn from whole pad sequences. One learns which skill to try from the results of its own complete attempts. The acting model can look ahead over the learned skills in a trainable visual space. In the first replay check, lookahead changed the most likely short skill on 5 of 2,935 choices. The current evidence supports some control over what One sees. Task-directed choice remains under test.
 

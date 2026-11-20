@@ -22,6 +22,7 @@ class Goals(nn.Module):
         self.far = self.far_pick = None
         self.skills = self.skill_value = None
         self.dynamics = None
+        self.aim = self.avatar = self.landmarks = None
         nn.init.zeros_(self.pad.weight)
         nn.init.zeros_(self.value.weight)
 
@@ -40,6 +41,33 @@ class Goals(nn.Module):
             self.skills = Skills(d, actions)
             self.skill_value = SkillValue(d)
             self.to(self.pick.weight.device)
+
+    def enable_aim(self, d):
+        if self.aim is None:
+            from couch.agent.aim import Aim
+            from couch.agent.avatar import Avatar
+            from couch.agent.one import GRID
+            self.aim, self.avatar, self.landmarks = Aim(), Avatar(), nn.Linear(d, 10)
+            self.register_buffer("overlay", torch.zeros(GRID, dtype=torch.bool))
+            self.register_buffer("patch_prior", torch.zeros(10))
+            nn.init.zeros_(self.landmarks.weight)
+            nn.init.zeros_(self.landmarks.bias)
+            self.to(self.pick.weight.device)
+
+    def choose_patch(self, h, pair):
+        score = (self.landmarks(h.float()).unsqueeze(-2) * pair.float()).sum(-1)
+        return .99 * score.softmax(-1) + .005
+
+    def propose_patch(self, h, features):
+        return ((self.patch_prior + self.landmarks(h.float())).unsqueeze(-2) * features).sum(-1)
+
+    def aimed(self, logits, features, presence):
+        width = len(self.aim.actions)
+        source = logits[..., :width]
+        destination = self.aim.from_features(features)
+        weight = (presence * features[..., 0]).clamp(0, 1).unsqueeze(-1)
+        stick = torch.lerp(source.softmax(-1), destination.softmax(-1), weight).clamp_min(1e-12).log()
+        return torch.cat((torch.where(weight > 0, stick, source), logits[..., width:]), -1)
 
     def goal(self, e):
         return self.key(F.layer_norm(e.float(), (e.shape[-1],)))
@@ -99,9 +127,10 @@ class GoalState:
         self.history = None
         self.contiguous = np.zeros(n, np.int32)
         self.tick_number = 0
+        self.visual = None
 
     @torch.no_grad()
-    def tick(self, h, e, reset, generator, record=False, base=None, new_life=None, previous_pad=None, lit=None):
+    def tick(self, h, e, reset, generator, record=False, base=None, new_life=None, previous_pad=None, lit=None, tokens=None, frame_hw=None):
         self.age = np.where(reset | (self.age + 1 >= self.hold), 0, self.age + 1).astype(np.uint8)
         if self.net.skills is not None:
             self.trace = None
@@ -145,7 +174,33 @@ class GoalState:
                 self.hold[idx] = np.where(k[:, 0].cpu().numpy() >= self.net.skills.choices, self.net.far_span, self.net.span)
                 self.logp[idx] = p.gather(1, k)[:, 0].float().log()
             choice = (self.intent - self.net.choices - 1) % self.net.skills.choices
-            return self.net.skills.effect(h, choice, torch.as_tensor(self.age, device=h.device), base)
+            effect = self.net.skills.effect(h, choice, torch.as_tensor(self.age, device=h.device), base)
+            if self.net.aim is None:
+                return effect
+            if self.visual is None:
+                from couch.agent.visual_goal import VisualGoal
+                self.visual = VisualGoal(len(h), h.device, self.net.overlay)
+            avatar, presence, posterior = self.net.avatar(tokens)
+            long = self.hold == self.net.far_span
+            target = self.visual.tick(tokens, avatar, presence > .5, long & (self.age == 0), long, reset, lit, h,
+                                      self.net.choose_patch, generator, proposal=self.net.propose_patch)
+            wh = h.new_tensor(frame_hw[::-1], dtype=torch.float32)
+            phi = self.net.aim.features(target["goal"][:, None] * wh, self.visual.xy[None] * wh, frame_hw=frame_hw)
+            phi = (phi * posterior[..., None]).sum(1) * target["active"][:, None]
+            self.logp += target["logp"]
+            if record:
+                if self.trace is None:
+                    self.trace = torch.zeros(len(h), self.net.width + 1, device=h.device, dtype=torch.float16)
+                self.trace[:, 16:25] = phi
+                self.trace[:, 25] = presence
+                self.trace[:, 26] = target["picked"]
+                self.trace[:, 27] = target["index"]
+                self.trace[:, 28:48] = target["pair"].flatten(1)
+                self.trace[:, 48:54] = torch.cat((target["goal"], target["other"], avatar), -1)
+                self.trace[:, 54] = target["started"]
+                self.trace[:, 55] = target["other_valid"]
+                self.trace[:, 56] = target["logp"]
+            return self.net.aimed(base + effect, phi, presence) - base
         current = self.net.goal(e)
         if record:
             end_distance = (self.desired - current).norm(dim=-1).masked_fill(torch.as_tensor(reset, device=e.device), torch.nan)
