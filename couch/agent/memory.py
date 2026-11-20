@@ -51,7 +51,8 @@ class Memory:
         if self.keys is None or not len(rows) or len(self.keys) < 4 * self.k:
             return out
         self.asked += len(rows)
-        sim, idx = (place[torch.as_tensor(rows, device=self.dev)].half() @ self.keys.T).float().topk(self.k, dim=-1)
+        q = place[torch.as_tensor(rows, device=self.dev)].float()
+        sim, idx = torch.cat([q @ self.keys[i:i + (1 << 18)].float().T for i in range(0, len(self.keys), 1 << 18)], 1).topk(self.k, dim=-1)
         act, ret = self.act[idx], self.ret[idx]
         one = F.one_hot(act, ACTIONS).float() * (sim > self.near)[..., None].float()
         count = one.sum(1)
@@ -107,7 +108,7 @@ def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, h
         else:
             e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
             nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
-        n = np.clip(nov / mean - 1.0, 0.0, 10.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
+        n = (np.clip(nov / mean - 1.0, 0.0, 10.0) if cur.get("mean") else 0.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
         cont = (lid[1:] == lid[:-1]) & ~cut[:-1]
         R = np.zeros_like(n)
         acc = np.zeros(tp.n)

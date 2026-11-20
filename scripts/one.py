@@ -442,7 +442,8 @@ def _play(a):
                 rs_np = np.stack([reach.d, reach.best], 1).astype(np.float16)
                 rs = torch.as_tensor(rs_np, device=dev)
                 held_for = torch.as_tensor(np.minimum(since, 255), device=dev) if onpolicy else None
-                lg = net.act(h, ef, rs, held_for).float()
+                with torch.autocast("cuda", torch.bfloat16, enabled=not onpolicy):
+                    lg = net.act(h.float(), ef, rs, held_for).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             place = place_of(tok) if place_of is not None else None
             babbled = np.zeros(n, bool)
@@ -888,7 +889,7 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
-                loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit, shuffle=shuffle, bootstrap=bootstrap,
+                loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit and not net.cfg.get("onpolicy"), shuffle=shuffle, bootstrap=bootstrap,
                                                  cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")))
                 st = st | st_rl
                 b_sd = st["adv_sd_batch"]
@@ -954,7 +955,7 @@ def learn(a):
         if now - t_keep >= a.keep_min * 60:
             save()
             t_keep = now
-        if a.memory_every and now - t_mem >= a.memory_every and cur.get("mean"):
+        if a.memory_every and now - t_mem >= a.memory_every and (cur.get("mean") or cur.get("discovery") == "retrieval"):
             t_mem = now
             mem = build_memory(net, [tp for tp in tapes.values() if tp is not None] + memory_tapes, cur, dev)
             if mem is not None:

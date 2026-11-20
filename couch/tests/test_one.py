@@ -401,8 +401,11 @@ def test_load_keeps_the_decision_rule_and_floor_of_the_checkpoint(tmp_path):
     net = Net("S")
     net.cfg.update(onpolicy=True, button_floor=0.002)
     torch.save({"cfg": net.cfg, "net": net.state_dict()}, tmp_path / "c.pt")
-    loaded, _, _ = one.load_net(tmp_path / "c.pt", "cpu")
-    assert loaded.cfg.get("onpolicy") is True and one.BUTTON_FLOOR[0] == 0.002
+    try:
+        loaded, _, _ = one.load_net(tmp_path / "c.pt", "cpu")
+        assert loaded.cfg.get("onpolicy") is True and one.BUTTON_FLOOR[0] == 0.002
+    finally:
+        one.set_button_floor(0.01)
     torch.save({"cfg": {"size": "S", "ctx": 256}, "net": net.state_dict()}, tmp_path / "d.pt")
     loaded, _, _ = one.load_net(tmp_path / "d.pt", "cpu")
     assert not loaded.cfg.get("onpolicy") and one.BUTTON_FLOOR[0] == 0.01
@@ -444,3 +447,11 @@ def test_half_precision_memory_picks_and_nearest_match_full_precision():
     full = (place @ keys.T).max(-1).values.numpy()
     assert np.abs(near - full).max() < 5e-3 and m.keys.dtype == torch.float16
     assert (m.choose(place, np.ones(16, bool)) >= 0).all()
+    base = torch.nn.functional.normalize(torch.randn(50, 256), dim=-1)
+    dup = torch.nn.functional.normalize(base.repeat_interleave(80, 0) + 2e-4 * torch.randn(4000, 256), dim=-1).half()
+    act, ret = torch.randint(0, 18, (4000,)), torch.rand(4000)
+    m.load({"keys": dup, "act": act, "ret": ret})
+    q = torch.nn.functional.normalize(base[:8] + 0.01 * torch.randn(8, 256), dim=-1)
+    ref = Memory("cpu", k=32)
+    ref.keys, ref.act, ref.ret = dup.float(), act, ret
+    assert (m.choose(q, np.ones(8, bool)) == ref.choose(q, np.ones(8, bool))).all()

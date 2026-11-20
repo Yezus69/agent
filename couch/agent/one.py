@@ -92,7 +92,7 @@ def mix_logp(lp, a, mix):
     pm = (1 - WILD) * ((cell + len(CELLS) * bits[..., 0].long()) == sug.long()).float() + WILD / (2 * len(CELLS))
     lm = torch.where((cell >= 0) & ~bits[..., 1:].any(-1), pm.log(), -torch.inf)
     wm, wb = wm.float(), wb.float()
-    return torch.logsumexp(torch.stack([(1 - wm - wb).log() + lp, wb.log() + lb, wm.log() + lm]), 0)
+    return torch.logsumexp(torch.stack([(1 - wm - wb).clamp(min=1e-6).log() + lp, wb.log() + lb, wm.log() + lm]), 0)
 
 
 def choice_logp(p, b, s, a, sw, repeat, mix=None):
@@ -628,7 +628,7 @@ INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
 
 class Seen:
-    def __init__(self, n, dev, ring=900, every=4, recent=30, quiet=20):
+    def __init__(self, n, dev, ring=1536, every=4, recent=30, quiet=20):
         self.every, self.recent, self.quiet = every, recent, quiet
         self.v = torch.zeros(n, ring, 256, device=dev, dtype=torch.half)
         self.t = torch.full((n, ring), 10 ** 12, device=dev, dtype=torch.long)

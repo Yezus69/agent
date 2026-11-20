@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, tape_windows, trunk_hash, weights_hash
+from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, set_button_floor, tape_windows, trunk_hash, weights_hash
 
 PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "world_model": ("wm.",)}
 
@@ -76,10 +76,13 @@ def main():
         bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
         qs = []
         for net in (s, e):
+            set_button_floor(net.cfg.get("button_floor", 0.01))
             if burn:
                 with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
                     bt["h"] = brain(net, bt)
-            qs.append(parts(net, th, bt, P, a.gamma, executed_credit=True))
+            q = parts(net, th, bt, P, a.gamma, executed_credit=True)
+            q.update(pol=policy(q["lg"]), pp=probs(q["lg"]), ent=entropy(q["lg"]), lpp=logp(q["lg"], q["a"], q["sw"]))
+            qs.append(q)
         q0, q1 = qs
         eligible = q0["valid"] & q1["valid"] & q0["f"]
         if not eligible.any():
@@ -93,14 +96,14 @@ def main():
         acc["executed_unpaid"].append(executed[natural & (q0["r"] <= 0)].cpu().numpy())
         m = eligible & q0["sw"]
         paid = m & (q0["r"] > 0)
-        acc["kl"].append(float(kl_probs(probs(q0["lg"]), q1["lg"])[m].mean()))
+        acc["kl"].append(float(kl_probs(q0["pp"], q1["lg"])[m].mean()))
         for j, q in ((0, q0), (1, q1)):
-            p, b, sw = policy(q["lg"])
+            p, b, sw = q["pol"]
             acc[f"still{j}"].append(float(p[..., STILL][m].mean()))
             acc.setdefault(f"switch{j}", []).append(float(sw[m].mean()))
-            acc[f"ent{j}"].append(float(entropy(q["lg"])[m].mean()))
+            acc[f"ent{j}"].append(float(q["ent"][m].mean()))
             acc[f"press{j}"].append(b[m].mean(0).cpu().numpy())
-        dl = logp(q1["lg"], q1["a"], q1["sw"]) - logp(q0["lg"], q0["a"], q0["sw"])
+        dl = q1["lpp"] - q0["lpp"]
         acc["dlogp_paid"].append(dl[paid].cpu().numpy())
         acc["dlogp_unpaid"].append(dl[m & ~paid].cpu().numpy())
         vm = q1["valid"].cpu().numpy() & np.isfinite(ret)
