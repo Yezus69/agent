@@ -1,5 +1,25 @@
 # One on SM64
 
+## November 20, afternoon: the map has to live in the weights; what that takes, measured
+
+**No star. Odds for Big Bob-omb on the Summit: under 1%, unchanged.** No exam and no learning run. One 4-minute frozen-weight sensor capture (owner-approved step) recorded the rendered camera; telemetry now keeps it (`scripts/one.py` Telem: `cam`, `focus`, evaluation only).
+
+The owner's direction (11-20): an 8-year-old has no SLAM; he builds the 3D map in his head as he plays and remembers it, so the map must be stored in the agent's world model or weights.
+
+| Test (bar written first) | Result | Verdict |
+|---|---|---|
+| Rotation and path integration against the rendered camera (R825) | tokens read displacement at R² 0.78–0.80 and rotation 0.53 (stick-reference label 0.39); integration 1.08× after 30 s | FAIL: the label cost some rotation accuracy, but heading still drifts too fast to integrate |
+| Count novelty over the existing place cells as the memory's pull (R826) | separates passes from turn-backs at AUC 0.47–0.48 (present value 0.44, which prefers turning back) | FAIL: the place code files the frontier under old cells |
+| A 2 s held direction recovered from One's own view (R827) | 72% balanced vs 60% from the state alone (0.4 s: 43% vs 23%) | FAIL |
+| Efference copy: the pads One sent predict the camera turn (R828) | pads alone 6%; view plus pads 0.54 vs 0.46 | FAIL: most turning is the camera following Mario |
+| A recurrent world model trained on One's habits stores a map (R829) | predicts the future view (0.63× copying at 2 s), but the pads add 0.0% and its state localizes no better than the frozen trunk (265 vs 260 units) | FAIL |
+| A clone-structured cognitive graph (the hippocampus model) stores a map (R830) | context places Mario 11% better than one glance (460 vs 518 units); past the gate both are lost (≈6,800) | FAIL: a statistically learned map is weakest where the agent has rarely been |
+| The same world model trained on One's own experiments (fair random moves) (R831) | real vs shuffled pads 0.974 at 0.5 s and 0.949 at 2 s (habits: 1.001, 0.996) | FAIL by its bar at 0.5 s; what actions do is learnable only from experiments, and more for sustained moves |
+
+**What it means.** Storing the map in the weights needs four things, and each was measured today. First, what the agent's actions do, learnable only from its own experiments (R831). Second, telling a new place from a known one, which One's place code cannot do at the frontier (R826). Third, remembering a place after one visit, where models fitted by EM or gradients over many samples fail (R829, R830). Fourth, knowing where it is from where it came from: context helps (R830), and the frozen trunk's 25-second context already places Mario within about 260 units in Bob-omb.
+
+**The design that follows** (in HANDOFF.md, with its gates): a two-system map learned from play. A fast one-shot graph gets a new node the first time a view is not explained in context, and its edges are the moves actually taken. A slow world model is trained by replaying that graph's episodes and the agent's own experiments, so the map moves into the weights. Return to the frontier by planning through the graph with sustained moves; explore by experimenting there.
+
 ## November 20, late morning: what One can sense and decide, measured
 
 **No star. Odds for Big Bob-omb on the Summit: under 1%, unchanged by this session; no frontier number moved and no agent code changed.** No exam and no learning run were made (owner, 11-20: no frozen runs; no premise below passed its bar, so no live probe). The only fleet time was one 4-minute capture of 16 bodies with frozen weights (frames and telemetry only, nothing judged), run despite the owner's instruction because the motion test needed per-tick frames with camera yaw. Seven premise tests on recorded play, each with its bar written before it ran (`runs/lab/One-bee/20261120/RULE*.txt`), and a five-part read-only audit of the code and weights by Opus agents with refuters.

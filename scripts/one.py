@@ -127,8 +127,11 @@ class Telem:
             self.k0 = t
         row = dict(level=tel["level"].astype(np.int16), pos=np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), health=tel["health"].astype(np.int16),
                    action=tel["action"].astype(np.uint32), stars=tel["stars"].astype(np.int16))
-        if "cam_yaw" in (tel.keys() if isinstance(tel, dict) else tel.dtype.names):
+        names = tel.keys() if isinstance(tel, dict) else tel.dtype.names
+        if "cam_yaw" in names:
             row["cam_yaw"] = tel["cam_yaw"].astype(np.int16)
+        if "cam" in names and "focus" in names:
+            row["cam"], row["focus"] = tel["cam"].astype(np.float32), tel["focus"].astype(np.float32)
         if reach is not None:
             row["reach"] = reach.astype(np.float16)
         self.rows.append(row)

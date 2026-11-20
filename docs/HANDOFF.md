@@ -54,7 +54,7 @@ earned by measurements, never asserted; a negative is said plainly (charter, Hon
    `scripts/summit.py`, `scripts/film.py`, `scripts/one_surgery.py`. Base checkpoint u39504:
    `runs/lab/One-act/20261118/cycle/first/round-0001/outcome/net.pt`; latest learner `runs/lab/One-map/20261120/king5/learn2/net.pt`.
 
-## Measured later on 11-20 (R813–R824, `runs/lab/One-bee/20261120/`; read before building on the facts above)
+## Measured later on 11-20 (R813–R831, `runs/lab/One-bee/20261120/`; read before building on the facts above)
 - **Fact 1 is unproven, not established.** Its test (`sim/test.py`) and my re-check (R814) both lacked power: MLPs, no permuted-action arm, a loose fair filter, and a death target whose positives mostly already had health 0. An independent red team (R823) used gradient-boosted trees and a cross-fit randomization test. It found that a fair 0.4 s move carries a small, real signal about pain within 3 s (z ≈ 5 per fold; riskiest vs safest choice 1.07×) and about death within 3 s (1.8×), mostly in the water. On the trunk state `h` the signal is marginal. My claim that the target had no action signal was wrong.
 - Sustained holds show a weak direction effect: holding a direction for 2 s improves the death-within-5 s fit by 0.7–5.7% over 3 seeds (permuted directions always worse, −4.5% to −28%; R824), but on only 27 held deaths and the same degenerate death target; pain +0.6–1.6%.
 - The patch tokens do not carry a held stick's effect better than `e` (38.7% vs 41.9% balanced; true displacement 44.7%). The input is not the bottleneck at 0.4 s; momentum is.
@@ -62,8 +62,25 @@ earned by measurements, never asserted; a negative is said plainly (charter, Hon
 - A sparse one-shot memory ("mushroom body", code in the run folder) kept what it learned within one stream (0.95–1.06× across runs; one variant missed its 1.05 bar). One-shot learning itself was not measured. Nothing at the 0.4 s decision scale gave it an action signal, and it is not wired into play.
 - Audit survivors (code lines in STATE.md; refuters ran): the brain is identical in u39504 and king5 (frozen since 11-05; `wm` is zero); a star's credit reaches about 3 s back, mostly reinforces the last ~0.4 s, and the two kept star clips give zero policy credit (one-sided self-imitation); memory decisions (46%) carry about 1/60 of the credit and never press B; the memory drops each tape's last 1,200 ticks, so frontier progress never enters it; the familiarity value favours staying at the barred gate; a hard-coded 1% floor keeps START and every camera button pressed.
 
-## The next measurable step (not yet a bet)
-Add the rendered camera's yaw (Lakitu's actual position and focus) to telemetry, capture again, and re-grade R817, R820 and R822 against what the image shows. If One's senses then carry its heading and motion, the core build is a brain that keeps learning its own self-motion and what its sustained actions do, by predicting its future views: a learning column beside the frozen trunk, so present skills are not overwritten. If they do not, the eyes are the bottleneck. What pulls a body past the gate is the owner's decision (a drive to cover unvisited space is a curiosity term).
+## Store the map in the weights: the design and its gates (11-20 afternoon, R825–R831)
+The owner (11-20): an 8-year-old has no SLAM; he builds the 3D map in his head as he plays and remembers it, so the map must live in the agent's world model or weights. The record agrees on the negative side. Geometry priors and SLAM fail on this rendering (10-24), and even with oracle poses the explorer never approached the summit (09-24). Today's tests (STATE.md) split the problem into four measured parts:
+1. **What actions do** is learnable only from the agent's own experiments. A world model trained on habits ignores the pads (0.0% gain); trained on fair random moves it uses them (2.6% at 0.5 s, 5.1% at 2 s; R829, R831).
+2. **New versus known place:** the eyes' place code files the region past the gate under old cells (R826). Single glances alias (R811).
+3. **One visit must suffice:** maps fitted by EM or gradients over many samples are lost exactly at the frontier (R829, R830: about 6,800 units past the gate).
+4. **Where am I from where I came from:** context helps (clones 11%, R830), and the trunk's 25 s context places Mario within about 260 units in Bob-omb (R829).
+
+The design (one architecture, no reward pile):
+- **Fast map, one-shot (hippocampus).** A node is created the first time a view is not explained in context: the current node plus the move taken predict which views come next, and a mismatch means a new place. Edges are the moves actually taken (the record: "revisit graphs only with traversal-measured edges"), with their duration and outcome. Recognition is context filtering plus view similarity, not a single glance.
+- **Slow map, in the weights (cortex).** The recurrent world model is trained continuously by replaying the fast map's episodes and the agent's own experiments, so what the graph knows moves into the weights and generalises.
+- **Use (Go-Explore with a map).** The frontier is the set of nodes with untried moves. Return means planning a path through the graph and following it with sustained moves (2 s, where moves measurably matter). Explore means experimenting at the frontier, which also trains the world model.
+
+Gates, each with its bar written before it runs:
+- M1, offline on recorded tapes: a one-shot graph built online makes distinct nodes past the gate (new-node rate there at least 3× the castle grounds at equal visits), and its context-filtered node places Mario past the gate within 1,000 units (today about 6,800).
+- M2, offline: graph paths are walkable (planned length at most 1.5× the travelled length).
+- M3, live 40-minute learning test against a same-session control: gate passes per visit rise over the session, and the furthest node advances.
+- M4: slope and summit visits in training, then grab-and-throw experiments on Bob-ombs and the King.
+
+Odds stay under 1% until M1–M3 pass. Worked roughly: M1 40%, M2 given M1 60%, M3 given those 50%, star given M3 within about two weeks of fleet time 30–40%, so about 4–5% for the program.
 
 ## The previous session's mistakes — do not repeat them
 - It **built before measuring** (2 hours on a map/navigator/controller whose premises then died offline). Measure each
