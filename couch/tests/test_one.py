@@ -4,6 +4,20 @@ import torch
 from couch.agent.one import EFF, NA, NB, SCREEN_FIELDS, Net, Reach, Tape, TwoHot, parts, reach_path, vtrace
 
 
+def test_independent_awards_at_the_same_count_survive_resume(tmp_path):
+    from couch.agent.one import Vault
+
+    vault = Vault(k=1, directory=tmp_path / "awards")
+    life = dict(h=np.zeros((3, 1), np.float16), pad=np.zeros((3, NB + 1), np.uint8), objective_count=2)
+    for body in (0, 1):
+        assert vault.offer(150., life | {"event": ("tape", body, 3)})
+    path = tmp_path / "vault.pt"
+    vault.save(path)
+    resumed = Vault(k=1, directory=tmp_path / "continued")
+    assert list(resumed.restore(path)) == [] and len(resumed) == 2
+    assert not resumed.offer(150., life | {"event": ("tape", 0, 3)})
+
+
 def test_vtrace_on_policy_equals_lambda_return_and_stops_at_terminal():
     r = torch.tensor([[1.0, 0.0, 2.0, 0.0]])
     v = torch.tensor([[0.5, 0.4, 0.3, 0.2, 9.0]])

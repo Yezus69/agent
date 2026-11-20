@@ -1,5 +1,21 @@
 # One on SM64
 
+## November 20, final King exam
+
+**0/24 King stars for the trained agent. The native save remains at 1/120, Behind Chain Chomp’s Gate.** The learner, its previous weights and the shuffled-feedback control each played 13 minutes 30 seconds per body from power-on, on fresh seed 948337 with the same one-star save. All three used the same learned file-selection weights and played without a teacher. No body reached the summit or grabbed the King. No arm earned a new star. [Matched results](../runs/lab/One-agency/20261119/final/result.json)
+
+| Frozen controller | King stars | Battlefield entrants | Summit visits | Progress units per 5.4 body-hours | Frame-to-pad p95 | Late decisions per 194,400 |
+|---|---:|---:|---:|---:|---:|---:|
+| Trained u70893 | 0/24 | 2 | 0 | 13 | 61.8 ms | 0 |
+| Previous u69081 | 0/24 | 4 | 0 | 9 | 62.7 ms | 24 |
+| Shuffled u70893 | 0/24 | 3 | 0 | 12 | 62.8 ms | 0 |
+
+All 13 of the trained agent’s progress units came from one body. Its estimated gain was 0.74 units per body-hour over the previous weights (paired 95% interval −3.89 to 6.67) and 0.19 over shuffled feedback (−4.81 to 6.30). All three loaded the existing save into gameplay on 23/24 starts. Of the trained agent’s six confirmed mission selections, only one was an unfinished Battlefield objective. [Native mission pages](../runs/lab/One-agency/20261119/final/learned/native-task-pages.jpg)
+
+In its closest attempt, One retained the unfinished mission for all 221 decisions. It detected Mario on 187, steered toward a tracked visual target on 15, and chose to continue on its one opportunity to detour. Removing only the remembered mission features changed the preferred destination on 0 of the 48 two-way choices from that course visit. The mean probability change was 0.29 percentage points. Earlier randomized trials showed that choosing a visible target affected physical movement. These final weights showed little use of the mission when selecting among visible destinations. [22 seconds of play](../runs/lab/One-agency/20261119/final/learned/approach-643s-664s.gif) · [Recorded decisions](../runs/lab/One-agency/20261119/final/learned/closest-decisions.json) · [Weight intervention](../runs/lab/One-agency/20261119/final/learned/task-sensitivity.json)
+
+The session collected 277.4249 training body-hours and zero new stars. All fleet jobs finished after **5 h 57 min 58 s** charged against the six-hour cap, including startup and simultaneous actor groups charged separately. u70893 is the latest tested checkpoint. Its play-only export has identical controller tensors. A separate copy resumed the optimizer for two updates on pre-exam recordings and preserved both inherited award episodes. [Playable weights](../runs/lab/One-agency/20261119/final/player.pt) · [Resumable weights](../runs/lab/One-agency/20261119/final/learned.pt) · [Native save](../runs/lab/One-agency/20261119/training.sav) · [Resume check](../runs/lab/One-agency/20261119/final/resume-check/result.json) · [Fleet accounting](../runs/lab/One-agency/20261119/final/fleet.json)
+
 ## November 19, continued task learning
 
 **1/120 saved. King 0/24 for u69081 and 0/24 for the matched u67423 parent.** Both played 20 minutes per body from the same one-star save on seed 946133. Neither reached the summit. Both earned three visible progress units and all 576,000 decisions met the deadline. [Learned arm](../runs/lab/One-agency/20261119/frozen/detour/result.json) · [Parent](../runs/lab/One-agency/20261119/frozen/ground-parent/result.json)
@@ -8,7 +24,11 @@ The shared controller now reads and retains an unfinished objective from the gam
 
 The learner distinguishes the intended destination from the movement it is testing. At a measured failure it can keep going, or temporarily pursue a different waypoint and return to the original. The original visual target remained identifiable for only 22% of the +17-tick outcomes. An overall detour benefit has not been established. Feasibility is learned from the controller’s actual attempts; it estimates observable screen-relative progress. [Randomized detour test](../runs/lab/One-agency/20261119/revision/detour-final.json) · [Feasibility estimates](../runs/lab/One-agency/20261119/affordance/tilt.json)
 
-The final learning comparison uses one naturally playing 64-body fleet. The learner and shuffled control independently consume identical settled recordings in three batches; only the learner publishes to the bodies. The training save and the original frozen comparison save are separate. [Training wave](../runs/lab/One-agency/20261119/instruction-practice)
+The final 64-body collection added 41.5964 body-hours and 50 visible progress units. It earned zero new stars. The learner and shuffled control each took 1,812 updates on the same three snapshots, from u69081 to u70893. Only the learner updated the actors. The training-only visual coach nominated 51 targets. The training actors and frozen players made zero LLM calls per body-hour. Earlier offline calls supplied the visual instruction prior. [Training wave](../runs/lab/One-agency/20261119/instruction-practice/finished.json) · [Weight changes](../runs/lab/One-agency/20261119/instruction-practice/learned-3/surgery.json)
+
+One now preserves each distinct confirmed award episode on disk, even when two bodies reach the same displayed star count. The two inherited pickup clips both survived a same-count migration, save, move and resume check. New vault snapshots travel with their sibling `awards/` folder. The continuous learning cycle collects randomized attempts for the revision head, and the outcome comparison checks the native starting saves and frozen status. [Retention check](../runs/lab/One-agency/20261119/award-retention/result.json)
+
+Replay corrects action probabilities for the selected motor skill, pad, revision and final target choice conditional on the recorded candidates. The probabilities that originally proposed those candidates are absent from tape. The correction therefore covers only those conditional decisions.
 
 ## November 19, visual goals and the King's star
 
