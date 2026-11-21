@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.memory import ACTIONS, Memory, Place, WILD, build as build_memory, pads_of
 from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, WARM, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
-                             mem_tick, outcomes, q_loss, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, spent, step, tape_windows, trunk_hash, view, weights_hash)
+                             mem_tick, outcomes, pack_proposal, unpack_proposal, q_loss, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, spent, step, tape_windows, trunk_hash, view, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -297,6 +297,15 @@ def _play(a):
     signature, eyes = trunk_hash(net), weights_hash(net.state_dict(), EYES)[:12]
     return_policy = weights_hash(net.state_dict(), POLICY + ("reach.",)) if not a.pool else None
     net.to(dev)
+    moves = None
+    if a.plan_examples:
+        from couch.agent.reviewed_moves import ReviewedMoves
+        if not net.cfg.get("onpolicy") or not net.cfg.get("wm_horizon"):
+            raise ValueError("reviewed moves need a timed visual forecaster and learned switch")
+        moves = ReviewedMoves(a.plan_examples, eyes, dev)
+        history = collections.deque(maxlen=2)
+        history_age = np.zeros(n, np.int64)
+        next_offer = np.zeros(n, np.int64)
     tape, pool = None, Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
@@ -483,12 +492,24 @@ def _play(a):
             babbled = np.zeros(n, bool)
             since_now = since.copy()
             if onpolicy:
+                committed[t == start] = 0
                 bound = committed > 0
                 decide = sw.cpu().numpy() & ~bound
                 committed = np.maximum(committed - 1, 0)
                 sw = torch.as_tensor(decide, device=dev)
                 lead = memory.choose(place, decide & lit) if memory is not None else np.full(n, -1, np.int64)
-                if a.plan > 0:
+                duration = a.commit
+                if moves is not None:
+                    history_age = np.where(lit & received & (t != start), history_age + 1, 0)
+                    next_offer[t == start] = t
+                    if len(history) == 2:
+                        eligible = decide & (history_age >= 2) & (t >= next_offer)
+                        offer, duration, sure = moves.choose(net, h, e_now, history[1], history[0], eligible)
+                        lead[sure] = pack_proposal(offer[sure]).cpu().numpy()
+                        next_offer[sure] = t + duration[sure]
+                        acc["plan_sure"] += int(sure.sum())
+                    history.append(e_now.detach())
+                elif a.plan > 0:
                     with torch.no_grad():
                         foreseen = outcomes(net.q, h, torch.as_tensor(at_deep, device=dev), torch.as_tensor(np.nan_to_num(at_best, nan=-1.0), device=dev))
                     sure = (foreseen.max(-1).values - foreseen.mean(-1) >= a.plan_min).cpu().numpy()
@@ -507,11 +528,19 @@ def _play(a):
                     drawn[:, 1:] = babble_rng.random((k, NB)) < babble_press
                     pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
                 if recalled.any():
-                    pick = np.where(babble_rng.random(n) < WILD, babble_rng.integers(ACTIONS, size=n), lead)
-                    pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
+                    if moves is None:
+                        pick = np.where(babble_rng.random(n) < WILD, babble_rng.integers(ACTIONS, size=n), lead)
+                        chosen = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
+                    else:
+                        chosen = unpack_proposal(lead[recalled]).to(dev)
+                    pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = chosen
                 since = np.where(decide, 1, since + 1)
-                committed = np.where(babbled | recalled, a.commit - 1, committed)
+                committed = np.where(recalled, duration - 1, np.where(babbled, a.commit - 1, committed))
                 acc["plan_led"] += int(recalled.sum())
+                if moves is not None and (sug >= ACTIONS).any():
+                    trial = np.flatnonzero(sug >= ACTIONS)
+                    jsonl(run / "move_trials.jsonl", {"tick": t, "bodies": trial.tolist(), "offered": sug[trial].tolist(),
+                                                      "goals": moves.last_goal[trial].tolist(), "ticks": duration[trial].tolist(), "selected": recalled[trial].tolist()})
             elif a.hold > 1 or a.babble > 0:
                 decide = (since >= a.hold) | (t == start)
                 sw = torch.as_tensor(decide, device=dev)
@@ -1193,6 +1222,7 @@ def args(argv=None):
     g.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool (every distinct view, and how many hops from power-on the reproduced ones lie) and read every body's depth on it")
     g.add_argument("--atlas-cap", type=int, default=1 << 21, help="views the place memory holds")
     g.add_argument("--atlas-dir", default="", help="place memory folder (default: atlas in the pool); a frozen run reads it and never writes")
+    g.add_argument("--plan-examples", default="", help="training-only bank of achieved visual targets and held moves for the timed forecaster")
     g.add_argument("--plan-min", type=float, default=0.02, help="the forecast takes a decision only where its best move beats the average move by this much")
     g.add_argument("--commit", type=int, default=15, help="ticks a move chosen by the forecast, or a fair random move, is held; the policy's own moves keep its learned hold")
     g.add_argument("--plan", type=float, default=0.0, help="share of decisions that take the move whose foreseen outcome is best: the network's own forecast, for each held move, of what it will bring (coins, hits, death, stars, progress)")
@@ -1258,6 +1288,8 @@ def args(argv=None):
     a = ap.parse_args(argv)
     if a.wm_horizon is not None and a.wm_horizon < 0:
         ap.error("the visual forecast horizon must be nonnegative")
+    if a.plan_examples and (a.learn or a.frozen or not a.pool or not 0 < a.plan <= 1 or a.episodic):
+        ap.error("reviewed move trials require a training actor, a pool and a planner share in (0, 1]")
     if a.practice_examples and (not a.learn or a.practice_hours <= 0 or a.practice_replay <= 0):
         ap.error("practice examples require a learner and positive practice hours and replay")
     if a.stuck is None:
