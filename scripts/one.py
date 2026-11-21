@@ -951,7 +951,7 @@ def learn(a):
                     seen = oldest.copy() if cursor is None else cursor[3]
                     if cursor is not None and (not same_targets or tp.native_prices is not None and not a.first_pass):
                         relabelled = int(np.maximum(0, np.minimum(seen, tp.ready(a.lag)) - oldest).sum())
-                        balances[tp.key] = float(relabelled) if a.ratio else 0.
+                        balances[tp.key] = float(relabelled)
                         jsonl(run / "learn.jsonl", {"tape": name, "relabelled_rows": relabelled})
                     progress[tp.key] = [oldest, np.full(tp.n, -1, np.int64), np.full(tp.n, -1, np.int64), seen]
             for name, tp in tapes.items():
@@ -981,7 +981,7 @@ def learn(a):
                 added = int(np.maximum(0, hi - np.maximum(oldest, seen)).sum())
                 settled_rows += added
                 retained = int(np.maximum(0, hi - oldest).sum())
-                balances[tp.key] = min(retained, balances.get(tp.key, 0.) + (added if a.ratio else 0))
+                balances[tp.key] = min(retained, balances.get(tp.key, 0.) + added)
                 if np.any(tp.ready(a.lag) - T - 1 > oldest + P):
                     paying.add(tp.key)
                 else:
