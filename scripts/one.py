@@ -688,7 +688,7 @@ def learn(a):
         lam = load_reach(net, a.reach_init)
     trunk = trunk_hash(net)
     reward = recipe(a)
-    learned = reward | ({"effort": a.effort_cost} if a.effort_cost else {})
+    learned = reward | ({"effort": a.effort_cost} if a.effort_cost else {}) | ({"still": a.still_cost} if a.still_cost else {})
     same_reward = s0.get("recipe") == learned
     same_targets = same_reward and s0["cfg"].get("objective_prices") == net.cfg.get("objective_prices")
     previous_reward = dict(s0.get("recipe") or {})
@@ -949,10 +949,10 @@ def learn(a):
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
                 loss, st_rl, vs, valid, v_end = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit and not net.cfg.get("onpolicy"), shuffle=shuffle, bootstrap=bootstrap,
-                                                 cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")), effort=a.effort_cost, absorb=bool(a.absorb))
+                                                 cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")), effort=a.effort_cost, absorb=bool(a.absorb), still=a.still_cost)
                 st = st | st_rl
                 if a.q_w > 0:
-                    l_q, st_q = q_loss(net, bt, batch_P, a.gamma, torch.cat([vs, v_end], 1), a.effort_cost)
+                    l_q, st_q = q_loss(net, bt, batch_P, a.gamma, torch.cat([vs, v_end], 1), a.effort_cost, a.still_cost)
                     loss, st = loss + a.q_w * l_q, st | st_q
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
@@ -1137,6 +1137,7 @@ def args(argv=None):
     g.add_argument("--absorb", type=int, default=0, help="1: where a decision turned out better than expected, the network learns the executed move itself, whoever chose it (its forecast, a fair random move or the policy)")
     g.add_argument("--q-w", type=float, default=0.0, help="weight of the move forecast's loss: for every held move on tape, the pay it brought until the next decision plus the critic's value there (0: off)")
     g.add_argument("--effort-cost", type=float, default=0.0, help="cost per pressed button per tick of the executed pad, charged by the learner")
+    g.add_argument("--still-cost", type=float, default=0.0, help="cost per tick whose picture equals the one before (a paused or waiting screen), charged by the learner")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)

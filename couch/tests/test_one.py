@@ -277,6 +277,11 @@ def test_move_forecast_target_is_pay_to_the_next_decision_plus_the_value_there()
     assert st["q_rows"] == 3 and abs(st["q_target"] - sum(want) / 3) < 1e-5 and abs(st["q_hold"] - (3 + 2 + 1) / 3) < 1e-6
     loss.backward()
     assert q.bias.grad[3] != 0 and q.bias.grad[4] == 0
+    bt["e"] = torch.arange(N, dtype=torch.float16)[None, :, None].repeat(B, 1, d)
+    bt["e"][0, 4] = bt["e"][0, 3]
+    assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - (sum(want) - .5) / 3) < 1e-5
+    bt["lit"][0, 4] = False
+    assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - sum(want) / 3) < 1e-5
 
 
 def test_new_event_prices_keep_recorded_depth_pay(tmp_path):

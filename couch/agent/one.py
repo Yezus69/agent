@@ -1291,7 +1291,11 @@ def repeated_pads(bt, pad, P, T):
     return repeat
 
 
-def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0):
+def frozen(bt):
+    return (bt["e"][:, 1:] == bt["e"][:, :-1]).all(-1) & bt["lit"][:, 1:] & bt["lit"][:, :-1]
+
+
+def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0, still=0.0):
     h, pad = bt["h"].float(), bt["pad"]
     if pad.shape[-1] == 8:
         pad = F.pad(pad, (0, NB - 7), value=255)
@@ -1317,7 +1321,8 @@ def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0):
     valid = bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same
     continuing = same & ~cut[:, P + 1:P + T + 1]
     return dict(h=h, ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, lp_net=lp_net, mix=mix, f=bt["lit"][:, P:P + T],
-                valid=valid, r=(bt["rew"][:, P + 1:P + T + 1].float() - effort * bits[:, P:P + T].sum(-1)) * same, continuing=continuing, disc=gamma * continuing.float())
+                valid=valid, r=(bt["rew"][:, P + 1:P + T + 1].float() - effort * bits[:, P:P + T].sum(-1) - (still * frozen(bt)[:, P:P + T] if still else 0.0)) * same,
+                continuing=continuing, disc=gamma * continuing.float())
 
 
 def permuted(rows, shuffle):
@@ -1383,8 +1388,8 @@ def novelty_gap(net, th, bt, q, P, cur):
     return (discounted_sum(r, disc) - v[:, :-1]).clamp(min=0.0) / cur["scale"]
 
 
-def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False, effort=0.0, absorb=False):
-    q = parts(net, th, bt, P, gamma, executed_credit, effort)
+def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False, effort=0.0, absorb=False, still=0.0):
+    q = parts(net, th, bt, P, gamma, executed_credit, effort, still)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
     q["valid"] = q["valid"] & logged
@@ -1454,7 +1459,7 @@ def outcomes(q, h, deep, rec):
     return q(torch.cat([h.float(), known.float()[..., None], below.float()[..., None], (rec.float().clamp(min=0.0) / 100.0)[..., None]], -1)).float()
 
 
-def q_loss(net, bt, P, gamma, ahead, effort=0.0):
+def q_loss(net, bt, P, gamma, ahead, effort=0.0, still=0.0):
     h, pad = bt["h"][:, P:].float(), bt["pad"][:, P:]
     B, N = h.shape[:2]
     bits = (pad[..., 1:] > 0) & (pad[..., 1:] != 255)
@@ -1472,7 +1477,7 @@ def q_loss(net, bt, P, gamma, ahead, effort=0.0):
     end = torch.minimum(decision, ending)
     use = fresh & ok & ~cut & bt["lit"][:, P:] & ~bits[..., 1:].any(-1) & (end < N)
     move = MOVE_OF.to(pad.device)[pad[..., 0].long()] + len(CELLS) * bits[..., 0].long()
-    r = bt["rew"][:, P + 1:].float() - effort * bits[:, :-1].sum(-1)
+    r = bt["rew"][:, P + 1:].float() - effort * bits[:, :-1].sum(-1) - (still * frozen(bt)[:, P:] if still else 0.0)
     pw = gamma ** torch.arange(N, device=h.device, dtype=torch.float32)
     S = torch.cat([torch.zeros(B, 1, device=h.device), torch.cumsum(r * pw[:-1], 1)], 1)
     e = end.clamp(max=N - 1)
