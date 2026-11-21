@@ -156,6 +156,14 @@ def test_executed_credit_needs_a_known_previous_pad_and_a_free_switch():
     assert (q["lp"][q["repeat"]] > old[q["repeat"]]).all()
     assert torch.equal(q["lp"][~q["repeat"]], old[~q["repeat"]])
 
+    net.cfg["onpolicy"] = True
+    bt["since"] = torch.ones(1, L)
+    bt["mu"][:, EFF, NA] = .005
+    committed = parts(net, th, bt, EFF, .99)
+    assert committed["lp"][0, 0] == 0
+    clock, = torch.autograd.grad(committed["lp_net"][0, 0], net.hold_b)
+    assert clock[0] < 0
+
 
 def test_reach_restarts_after_a_dark_run_and_rare_places_pay_more():
     torch.manual_seed(0)

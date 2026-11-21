@@ -1334,8 +1334,12 @@ def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0, still=0.0):
     sw = bt["fresh"][:, P:P + T]
     since = bt["since"][:, P:P + T] if "since" in bt else None
     lg = net.act(h[:, P:P + T], ef, rs[:, P:P + T], since)
+    native_switch = lg[..., NA]
+    committed = torch.zeros_like(sw)
     if "mu" in bt:
         s = bt["mu"][:, P:P + T, NA].float()
+        if net.cfg.get("onpolicy") and since is not None:
+            committed = (since > 0) & ~sw & ((s - 0.005).abs() < 1e-3)
         held = ((s - 0.995).abs() < 1e-3) | ((s - 0.005).abs() < 1e-3)
         lg = torch.cat((lg[..., :NA], torch.where(held, torch.where(sw, 10.0, -10.0), lg[..., NA].float())[..., None]), -1)
     vlg, v = net.critic(h[:, P:], th, rs[:, P:])
@@ -1346,9 +1350,11 @@ def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0, still=0.0):
     mix = (bt["sug"][:, P:P + T], bt["wmix"][:, P:P + T], bt["wbab"][:, P:P + T]) if "wmix" in bt else None
     lp = logp(lg, a, sw, repeat, mix)
     lp_net = logp(lg, a, sw, repeat) if mix is not None else lp
+    lp_net = torch.where(committed, F.logsigmoid(-native_switch), lp_net)
+    lp = lp.masked_fill(committed, 0.0)
     valid = bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same
     continuing = same & ~cut[:, P + 1:P + T + 1]
-    return dict(h=h, ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, lp_net=lp_net, mix=mix, f=bt["lit"][:, P:P + T],
+    return dict(h=h, ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, lp_net=lp_net, committed=committed, mix=mix, f=bt["lit"][:, P:P + T],
                 valid=valid, r=(bt["rew"][:, P + 1:P + T + 1].float() - effort * bits[:, P:P + T].sum(-1) - (still * frozen(bt)[:, P:P + T] if still else 0.0)) * same,
                 continuing=continuing, disc=gamma * continuing.float())
 
@@ -1421,7 +1427,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
     q["valid"] = q["valid"] & logged
-    lmu = logp_probs(mu, q["a"], q["sw"], q["repeat"], q["mix"])
+    lmu = logp_probs(mu, q["a"], q["sw"], q["repeat"], q["mix"]).masked_fill(q["committed"], 0.0)
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
