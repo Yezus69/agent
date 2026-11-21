@@ -53,11 +53,11 @@ nothing hurts (11-21, runs p4 and p5). Both prices exist as flags and default to
 | New play path against the old code | states identical, logits within 1e-5 | R878 |
 | Dropping the reach inputs the old policy read | 0.17 to 0.24 nats on u151196 (0.02 to 0.04 on u76012) | R878 |
 | Learner's copy of the policy the actor played | 0.002 nats with 448 ticks of warm-up; 2 nats with under 64 | R878 |
-| Frozen real-time play | 0 late decisions, frame-to-pad p95 12 to 15 ms at 8 bodies | R878 |
+| Frozen real-time play | 0 late of 288,000 decisions at 24 bodies, frame-to-pad p95 57 ms (12 to 44 ms at 8 bodies) | R882 |
 | Forecast on tapes not trained on, after 15 minutes | 0.93, 0.73, 0.63 of the copy-last-frame error at 4, 8, 16 ticks | R879 |
 | What the pads tell the forecast | 1% of its error at 1 tick, 11% at 16 | R879 |
 | Hindsight on the network's own play | 0.11 to 0.15 nats a drawn pad; no on/off control was run | R879 |
-| Course position read from the state (linear, half the bodies) | R2 0.05 to 0.11 in 15 minutes; height 0.13 to 0.50 | R879 |
+| Course position read from the state (linear, half the bodies) | head: R2 0.07 (grounds 0.78). The 11-20 network: 0.05 to 0.11 after 15 minutes of forecast; height 0.13 to 0.50 | R879 |
 | Policy moved in five joint minutes on the head | 0.40 nats at body rate 1e-4, 0.11 at 3e-5, same forecast | R883 |
 | Novelty from disagreeing forecast heads | fails: camera turns standing still read 1.25 to 1.38x | R881 |
 
@@ -66,8 +66,9 @@ nothing hurts (11-21, runs p4 and p5). Both prices exist as flags and default to
 - Crossings are luck along one heading: the pushes before the 25 recorded crossings are as scattered as before turn-backs
   (R840). Holding a direction for half a second does give control: 47 to 56% land in the stick's sector, chance 12.5%.
 - Nothing marks a crossing when it happens. No counter moves, so there is no reward, no kept clip and no credit.
-- Tapes that hold frame tokens (about 190 body-hours: `runs/lab/One-depth/20261120/cap{1,2}/pool` and the runs of 11-21)
-  hold 71 gate contacts and 2 passes; both passes are on the tape of the head's exam, `runs/lab/One-unified/20261121/exam-head`.
+- Tapes that hold frame tokens (about 175 body-hours: `runs/lab/One-depth/20261120/cap{1,2}/pool` and the runs of 11-21)
+  hold at most 71 gate contacts and 2 passes; both passes are on the tape of the head's exam,
+  `runs/lab/One-unified/20261121/exam-head`. The 25 crossings of R840 are on tapes without tokens.
 - No code told a turned camera from new ground (R845), so every novelty pay found a sink: camera turns, the start area, the
   moat, re-entering the course (R842, R844, R881). The frozen state did hold heading (3.6 degrees) and position on familiar
   ground (260 units), and lost both past the gate (R833, R841).
@@ -86,8 +87,8 @@ nothing hurts (11-21, runs p4 and p5). Both prices exist as flags and default to
 ## Next
 
 1. **The map, for hours.** `scripts/train.sh` from the head. It decides whether the state comes to hold the course the way it
-   holds the grounds (position R2 0.78 there, 0.11 in the course; `scripts/state_read.py`). Stop rules: `kl_from_start` in
-   `surgery.json`, and the head's rate on the first two rungs in one exam beside the head.
+   holds the grounds (the head's position R2 is 0.78 there and 0.07 in the course; `scripts/state_read.py`). Stop rules:
+   `kl_from_start` in `surgery.json`, and the first two rungs in one exam beside the head's (R882).
 2. **A mark the agent gives itself for new ground, which a camera turn cannot collect.** It has to be read from the learned
    state, not from the view. Bars before building, on a tape the network did not train on, graded against telemetry: rank
    correlation with the rarity of the body's place at least 0.3 inside the course; a camera button held standing still in a
