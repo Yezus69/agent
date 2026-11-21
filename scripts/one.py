@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.memory import ACTIONS, Memory, Place, WILD, build as build_memory, pads_of
 from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, WARM, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
-                             mem_tick, outcomes, q_loss, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view, weights_hash)
+                             mem_tick, outcomes, q_loss, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, spent, step, tape_windows, trunk_hash, view, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -359,6 +359,7 @@ def _play(a):
         atlas = Atlas(a.atlas_dir or str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap, frozen=bool(a.frozen))
     at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
     at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
+    last_tok = None
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
@@ -402,6 +403,8 @@ def _play(a):
         while not stop(t, time.time() - t_wall):
             first = env.dones()
             tok, lives_seen, dark, events = senses(t, frames, first)
+            same_picture = np.zeros(n, bool) if last_tok is None else (tok == last_tok).flatten(1).all(1).cpu().numpy()
+            last_tok = tok
             lit = ~np.asarray(dark, bool)
             for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
@@ -426,7 +429,7 @@ def _play(a):
             rd = senses.read
             awarded_now = np.zeros(n, bool)
             before = counters.star_ref.copy() if archive is not None else None
-            for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark, with_levels=True):
+            for i, tick, kind, c in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & lit, dark | same_picture, with_levels=True):
                 if kind == "coin":
                     if tick >= start[i]:
                         coins[i] += c
@@ -776,6 +779,7 @@ def learn(a):
     prices = net.objective_prices
     vault = Vault(a.vault, prices=prices, directory=run / "awards")
     vault.uniform = bool(a.vault_uniform)
+    vault.spend = (lambda life: spent(life, a.effort_cost, a.still_cost)) if a.effort_cost or a.still_cost else None
     source_vault = Path(s0["vault"]) if s0.get("vault") else None
     if source_vault is not None and not source_vault.is_file():
         source_vault = Path(a.ckpt).parent / source_vault.name

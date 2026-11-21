@@ -284,6 +284,18 @@ def test_move_forecast_target_is_pay_to_the_next_decision_plus_the_value_there()
     assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - sum(want) / 3) < 1e-5
 
 
+def test_a_life_is_charged_for_buttons_and_for_pictures_that_did_not_change():
+    from couch.agent.one import spent
+
+    pad = np.zeros((5, 1 + NB), np.uint8)
+    pad[1, 1], pad[1, 3], pad[2, 2], pad[3, 4] = 1, 1, 255, 1
+    e = np.arange(5, dtype=np.float16)[:, None].repeat(3, 1)
+    e[3] = e[2]
+    e[4] = e[2]
+    life = dict(pad=pad, e=e, lit=np.array([True, True, True, True, False]))
+    np.testing.assert_allclose(spent(life, .1, 1.), [0., 0., .2, 1., .1])
+
+
 def test_new_event_prices_keep_recorded_depth_pay(tmp_path):
     from couch.agent.one import SCREEN_FIELDS
 

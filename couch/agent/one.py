@@ -1058,6 +1058,7 @@ def fit_bootstrap(net, th, panel):
 class Vault:
     def __init__(self, k=32, longest=4000, prices=None, directory=None):
         self.k, self.longest, self.prices, self.lives = k, longest, prices, []
+        self.spend = None
         self.temp = tempfile.TemporaryDirectory() if directory is None else None
         self.directory = Path(self.temp.name if directory is None else directory)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -1202,6 +1203,8 @@ class Vault:
             return False
         k = rows % tape.c
         life = {key: tape.read(key, k, body) for key in TAPE}
+        if self.spend is not None:
+            life["rew"] = life["rew"] - self.spend(life)
         oldest = max(0, tape.t - tape.c + 1)
         if oldest > end:
             return False
@@ -1289,6 +1292,13 @@ def repeated_pads(bt, pad, P, T):
         s = bt["mu"][:, now, -1]
         repeat &= torch.isnan(s) | ((s > 0) & (s < 1))
     return repeat
+
+
+def spent(life, effort, still):
+    pad, out = life["pad"], np.zeros(len(life["pad"]), np.float32)
+    same = (life["e"][1:] == life["e"][:-1]).all(-1) & life["lit"][1:] & life["lit"][:-1]
+    out[1:] = effort * ((pad[:-1, 1:] > 0) & (pad[:-1, 1:] != 255)).sum(-1) + still * same
+    return out
 
 
 def frozen(bt):
