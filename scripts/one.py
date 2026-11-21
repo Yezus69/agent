@@ -308,7 +308,7 @@ def _play(a):
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
                     meta={"trunk": signature, "eyes": eyes, "brain": True, "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields,
-                          "hold": a.hold, "babble": a.babble, "tokens": bool(a.tape_tokens)})
+                          "hold": a.hold, "babble": a.babble, "onpolicy": bool(net.cfg.get("onpolicy")), "tokens": bool(a.tape_tokens)})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None

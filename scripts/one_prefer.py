@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, NB, POLICY, STICK, Tape, kl_probs, load_adam, load_net, pad_logp, policy, probs, publish, replay_row, trunk_hash
+from couch.agent.one import EFF, NB, POLICY, Tape, kl_probs, load_adam, load_net, pad_logp, policy, probs, publish, replay_row, trunk_hash
 
 
 def read_states(tapes, rows, device):
@@ -20,10 +20,16 @@ def read_states(tapes, rows, device):
         previous = replay_row("pad", tp.pad[history.clip(min=0) % tp.c, b[:, None]])[..., 1:]
         ef = ((previous > 0) & (previous != 255) & (history >= 0)[..., None]).reshape(len(t), EFF * NB)
         k = t % tp.c
-        parts.append((tp.h[k, b], ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b])))
+        parts.append((tp.h[k, b], ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b]), tp.fresh[k, b]))
         order.extend(idx)
     order = np.argsort(order)
     return [torch.as_tensor(np.concatenate(x)[order], device=device) for x in zip(*parts, strict=True)]
+
+
+def observed_logp(logits, pad, fresh, timed, physical=False):
+    p, b, s = policy(logits)
+    clock = torch.where(fresh, s.log(), torch.log1p(-s)) if physical else F.logsigmoid(torch.where(fresh, logits[:, -1], -logits[:, -1]))
+    return torch.where(timed, clock, 0.) + torch.where(timed & ~fresh, 0., pad_logp(p, b, pad))
 
 
 def main():
@@ -54,6 +60,14 @@ def main():
     signature = trunk_hash(net)
     if any(tp.meta.get("trunk") != signature for tp in tapes):
         raise ValueError("recorded policy inputs belong to a different trunk")
+    timing = []
+    for tp in tapes:
+        age_recorded = isinstance(tp.since, np.memmap) and isinstance(tp.fresh, np.memmap)
+        first = max(0, tp.t - tp.c + 1) % tp.c
+        native = tp.meta.get("onpolicy", age_recorded and np.any(tp.since[first] > 0))
+        if native and not age_recorded:
+            raise ValueError(f"{tp.path}: missing the recorded age or switch decisions")
+        timing.append(bool(net.cfg.get("onpolicy") and native))
     clips, weights = [], []
     for sides, widths, w in zip(starts, ticks, adv, strict=True):
         rows = []
@@ -66,11 +80,11 @@ def main():
             k = np.arange(t, t + width) % tp.c
             if not tp.ok[k, b].all() or tp.cut[k, b].any() or (tp.lid[k, b] != tp.lid[k[0], b]).any():
                 break
-            fresh = t + np.flatnonzero(tp.fresh[k, b])
-            if not len(fresh):
+            ticks_used = t + (np.arange(width) if timing[j] else np.flatnonzero(tp.fresh[k, b]))
+            if not len(ticks_used):
                 break
-            rows.append(np.column_stack((np.full_like(fresh, j), fresh, np.full_like(fresh, b))))
-        if len(rows) == 2 and np.isfinite(w) and w:
+            rows.append(np.column_stack((np.full_like(ticks_used, j), ticks_used, np.full_like(ticks_used, b))))
+        if len(rows) == 2 and timing[sides[0, 0]] == timing[sides[1, 0]] and np.isfinite(w) and w:
             clips.extend(rows)
             weights.append(w)
     if not weights:
@@ -84,13 +98,15 @@ def main():
     rows, inverse = np.unique(np.concatenate(clips + anchors), axis=0, return_inverse=True)
     idx = np.split(inverse, np.cumsum([len(c) for c in clips]))
     clips, anchors = idx[:-1], idx[-1]
-    h, ef, rs, since, pad = read_states(tapes, rows, a.device)
+    h, ef, rs, since, pad, fresh = read_states(tapes, rows, a.device)
+    timed = torch.as_tensor(np.array(timing)[rows[:, 0]], device=a.device)
 
     def logits(i):
         return net.act(h[i].float(), ef[i], rs[i], since[i] if net.cfg.get("onpolicy") else None)
     with torch.no_grad():
-        ref = torch.cat([probs(logits(i)) for i in torch.arange(len(h), device=a.device).split(2048)])
-        ref_lp = pad_logp(ref[:, :STICK], ref[:, STICK:-1], pad)
+        ref = torch.cat([logits(i) for i in torch.arange(len(h), device=a.device).split(2048)])
+        ref_lp = [observed_logp(ref, pad, fresh, timed, physical) for physical in (False, True)]
+        ref = probs(ref)
     weights = np.array(weights)
     if a.shuffle:
         weights *= np.random.default_rng([a.seed, 49]).choice([-1., 1.], size=len(weights))
@@ -104,12 +120,12 @@ def main():
     for g in opt.param_groups:
         g["lr"] = a.lr
 
-    def margins(pair):
+    def margins(pair, physical=False):
         selected, inverse = np.unique(pair, return_inverse=True)
         sides = [clips[i] for i in (2 * selected[:, None] + [0, 1]).ravel()]
         k = np.concatenate(sides)
         current = logits(k)
-        delta = pad_logp(*policy(current)[:2], pad[k]) - ref_lp[k]
+        delta = observed_logp(current, pad[k], fresh[k], timed[k], physical) - ref_lp[physical][k]
         lengths = torch.tensor([len(s) for s in sides], device=a.device)
         means = torch.segment_reduce(delta, "mean", lengths=lengths).reshape(-1, 2)
         return (means[:, 0] - means[:, 1])[inverse]
@@ -128,12 +144,14 @@ def main():
     for g, lr in zip(opt.param_groups, original_lrs, strict=True):
         g["lr"] = lr
     with torch.no_grad():
-        final = torch.cat([margins(part) for part in np.array_split(np.arange(len(weights)), (len(weights) + a.batch - 1) // a.batch)])
+        batches = np.array_split(np.arange(len(weights)), (len(weights) + a.batch - 1) // a.batch)
+        gains = [float((weights * torch.cat([margins(part, physical) for part in batches])).mean()) for physical in (False, True)]
         ordinary_kl = torch.cat([kl_probs(ref[i], logits(i)) for i in np.array_split(anchors, (len(anchors) + 2047) // 2048)]).mean()
     state.update(net=net.state_dict(), learn_opt=opt.state_dict(), rl_updates=state.get("rl_updates", 0) + a.steps)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     publish(state, a.out)
-    print(json.dumps(dict(pairs=len(weights), excluded=len(adv) - len(weights), fresh_draws=sum(map(len, clips)), steps=a.steps, shuffle=a.shuffle, fitted_signed_gain=float((weights * final).mean()), ordinary_kl=float(ordinary_kl))))
+    observed = fresh[np.concatenate(clips)]
+    print(json.dumps(dict(pairs=len(weights), excluded=len(adv) - len(weights), fresh_draws=int(observed.sum()), held_ticks=int((~observed).sum()), steps=a.steps, shuffle=a.shuffle, fitted_signed_gain=gains[0], physical_signed_gain=gains[1], ordinary_kl=float(ordinary_kl))))
 
 
 if __name__ == "__main__":
