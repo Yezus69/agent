@@ -238,6 +238,8 @@ class Ledger:
             if len(s) == self.star_hold and s[0] >= 0 and all(v == s[0] for v in s):
                 v = s[0]
                 source = list(h)[-self.star_hold][0]
+                if self.calibrating[i]:
+                    self.star_high[i] = max(self.star_high[i], v)
                 if self.calibrating[i] and (v != self.star_ref[i] or source - self.last_read[i] > self.gap):
                     self.star_for[i] = 0
                     self.star_ref[i] = v

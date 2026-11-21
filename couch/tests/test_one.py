@@ -324,6 +324,17 @@ def test_first_pass_covers_each_settled_transition_once_and_resumes(tmp_path):
     assert first_windows([tape], cursor, rng, 2, 11, 16, 400, True)[-1] == [(tape.key, 0, 32, 34)]
 
 
+def test_a_count_read_before_the_session_settled_is_not_a_gain_later():
+    from couch.agent.hud import Ledger
+
+    hud = Ledger(1, star_hold=2, star_sure=8)
+    hud.reset([True])
+    awards = []
+    for t, count in enumerate(np.r_[np.repeat(1, 5), np.repeat(0, 20), np.repeat(1, 20), np.repeat(2, 20)]):
+        awards.extend(hud.step(t, [0], [count], [False], [False], with_levels=True))
+    assert awards == [(0, 45, "star", 2)]
+
+
 def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
     from couch.agent.hud import Ledger
     from couch.agent.one import tape_windows
