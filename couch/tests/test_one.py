@@ -282,6 +282,16 @@ def test_move_forecast_target_is_pay_to_the_next_decision_plus_the_value_there()
     assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - (sum(want) - .5) / 3) < 1e-5
     bt["lit"][0, 4] = False
     assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - sum(want) / 3) < 1e-5
+    bt["pad"][0, 3:5, 0] = 13
+    _, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
+    assert st["q_rows"] == 2 and abs(st["q_target"] - (want[0] + want[2]) / 2) < 1e-5
+    bt["pad"][0, 3:5, 0] = int(CELLS[3])
+    bt["ok"][0, 1] = False
+    bt["lid"][0, 6] = 1
+    bt["rew"][0, 6] = 50.
+    _, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
+    assert st["q_rows"] == 1 and abs(st["q_target"] - want[1]) < 1e-5
+    assert q_loss(SimpleNamespace(q=q), bt, 0, 0., ahead)[1]["q_target"] == 2.
 
 
 def test_a_life_is_charged_for_buttons_and_for_pictures_that_did_not_change():
@@ -294,6 +304,28 @@ def test_a_life_is_charged_for_buttons_and_for_pictures_that_did_not_change():
     e[4] = e[2]
     life = dict(pad=pad, e=e, lit=np.array([True, True, True, True, False]))
     np.testing.assert_allclose(spent(life, .1, 1.), [0., 0., .2, 1., .1])
+
+
+def test_bootstrap_credits_the_button_and_its_next_picture_when_tape_wraps(tmp_path):
+    from couch.agent.one import bootstrap_panel
+
+    tape = Tape(str(tmp_path), 2, 1, 10, create=True)
+    for t in range(17):
+        row = t % tape.c
+        tape.h[row, :, 0] = t
+        tape.pad[row] = 0
+        tape.pad[row, 0, 1] = t % 2
+        tape.pad[row, 1, 1] = 255
+        tape.e[row, :, 0] = t // 3
+        tape.lit[row] = tape.ok[row] = True
+        tape.head[:] = t + 1
+        if t in (6, 16):
+            h, _, y = bootstrap_panel([tape], 0., 0, .25, 1.)
+            ticks = h[:, 0].astype(int).reshape(2, -1)
+            repeat = (ticks + 1) // 3 == ticks // 3
+            expected = -repeat.astype(float)
+            expected[0] -= .25 * (ticks[0] % 2)
+            np.testing.assert_array_equal(y.reshape(2, -1), expected)
 
 
 def test_new_event_prices_keep_recorded_depth_pay(tmp_path):

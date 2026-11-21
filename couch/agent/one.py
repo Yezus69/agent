@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.hud import OBJECTIVE_HOLD, OBJECTIVE_STABLE
-from couch.agent.memory import ACTIONS, CELLS, WILD, cell_class
+from couch.agent.memory import ACTIONS, CELLS, WILD
 
 GRID, K = (15, 20), 64
 STICK, NB = 25, 9
@@ -41,7 +41,6 @@ IN_BABBLE = torch.zeros(STICK, dtype=torch.bool)
 IN_BABBLE[list(BABBLE_CELLS)] = True
 MEMORY_CELL = torch.full((STICK,), -1, dtype=torch.long)
 MEMORY_CELL[list(CELLS)] = torch.arange(len(CELLS))
-MOVE_OF = torch.as_tensor(cell_class(np.arange(STICK)))
 
 
 def set_button_floor(f):
@@ -675,6 +674,7 @@ class Tape:
         self.native_prices, self.kept = None, False
         self.reviewed_awards = {}
         self.outcome_cache = {}
+        self.cost_cache = None
         self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
         if create:
             self.n, self.d, self.c, self.meta = n, d, cap, dict(meta or {})
@@ -725,6 +725,17 @@ class Tape:
         if len(self.head) == 1:
             return np.full(self.n, self.t - lag, np.int64)
         return np.minimum(self.t - lag, self.head[1:])
+
+    def costs(self, hi, effort, still):
+        if self.cost_cache is None or self.cost_cache[:2] != (effort, still):
+            self.cost_cache = (effort, still, 1, np.zeros((self.c, self.n), np.float32))
+        _, _, seen, ring = self.cost_cache
+        for start in range(max(seen, self.t - self.c + 2), hi, 256):
+            rows = np.arange(start - 1, min(start + 256, hi)) % self.c
+            life = {k: getattr(self, k)[rows] for k in (("pad", "e", "lit") if still else ("pad",))}
+            ring[rows[1:]] = spent(life, effort, still)[1:]
+        self.cost_cache = (effort, still, max(hi, seen), ring)
+        return ring
 
     def replay_burn(self, trunks, eyes):
         if self.meta.get("eyes", eyes) != eyes:
@@ -1006,7 +1017,7 @@ def returns(rew, cut, lid, gamma, ok=None, won=None, prices=None, closed=True):
     return R
 
 
-def bootstrap_panel(tapes, gamma, lag):
+def bootstrap_panel(tapes, gamma, lag, effort=0.0, still=0.0):
     if not 0 <= gamma <= 1:
         raise ValueError("adaptive bootstrap requires gamma in [0, 1]")
     horizon = int(np.ceil(np.log(.01) / np.log(gamma))) if 0 < gamma < 1 else 1
@@ -1030,7 +1041,10 @@ def bootstrap_panel(tapes, gamma, lag):
         eligible = np.flatnonzero(tp.lit[rows[:end], b] & ok[:end] & ~cut[:end])
         if len(eligible):
             pick = rng.choice(eligible, min(96, len(eligible)), replace=False)
-            target = returns(tp.read("rew", rows, b), cut, lid, gamma, ok)[pick]
+            rew = tp.read("rew", rows, b)
+            if effort or still:
+                rew = rew - tp.costs(hi, effort, still)[rows, b]
+            target = returns(rew, cut, lid, gamma, ok)[pick]
             h, rs = tp.h[rows[pick], b], tp.rs[rows[pick], b]
             kept = lo + pick >= tp.t - tp.c + 1
             if kept.any():
@@ -1295,9 +1309,13 @@ def repeated_pads(bt, pad, P, T):
 
 
 def spent(life, effort, still):
-    pad, out = life["pad"], np.zeros(len(life["pad"]), np.float32)
-    same = (life["e"][1:] == life["e"][:-1]).all(-1) & life["lit"][1:] & life["lit"][:-1]
-    out[1:] = effort * ((pad[:-1, 1:] > 0) & (pad[:-1, 1:] != 255)).sum(-1) + still * same
+    pad = life["pad"][..., 1:]
+    out = np.zeros(pad.shape[:-1], np.float32)
+    if effort:
+        out[1:] = effort * ((pad[:-1] > 0) & (pad[:-1] != 255)).sum(-1)
+    if still:
+        same = (life["e"][1:] == life["e"][:-1]).all(-1) & life["lit"][1:] & life["lit"][:-1]
+        out[1:] += still * same
     return out
 
 
@@ -1476,30 +1494,28 @@ def q_loss(net, bt, P, gamma, ahead, effort=0.0, still=0.0):
     deep, rec = bt["deep"][:, P:].float(), bt["rec"][:, P:].float()
     fresh, ok, cut, lid = bt["fresh"][:, P:], bt["ok"][:, P:], bt["cut"][:, P:], bt["lid"][:, P:]
     idx = torch.arange(N, device=h.device).expand(B, N)
-    brk = cut.clone()
-    brk[:, 1:] |= lid[:, 1:] != lid[:, :-1]
+    broken = torch.zeros_like(cut)
+    broken[:, 1:] = ~ok[:, :-1] | (lid[:, 1:] != lid[:, :-1])
 
     def after(cond):
         at = torch.flip(torch.cummin(torch.flip(torch.where(cond, idx, torch.full_like(idx, N)), [1]), 1).values, [1])
         return torch.cat([at[:, 1:], torch.full_like(at[:, :1], N)], 1)
 
-    decision, ending = after(fresh), after(brk)
-    end = torch.minimum(decision, ending)
-    use = fresh & ok & ~cut & bt["lit"][:, P:] & ~bits[..., 1:].any(-1) & (end < N)
-    move = MOVE_OF.to(pad.device)[pad[..., 0].long()] + len(CELLS) * bits[..., 0].long()
+    end = after(fresh | cut)
+    cell = MEMORY_CELL.to(pad.device)[pad[..., 0].long()]
+    use = fresh & ok & ~cut & bt["lit"][:, P:] & ~bits[..., 1:].any(-1) & (cell >= 0) & (end < after(broken))
+    move = cell.clamp_min(0) + len(CELLS) * bits[..., 0].long()
     r = bt["rew"][:, P + 1:].float() - effort * bits[:, :-1].sum(-1) - (still * frozen(bt)[:, P:] if still else 0.0)
-    pw = gamma ** torch.arange(N, device=h.device, dtype=torch.float32)
-    S = torch.cat([torch.zeros(B, 1, device=h.device), torch.cumsum(r * pw[:-1], 1)], 1)
-    e = end.clamp(max=N - 1)
+    r = r + gamma * torch.where(fresh[:, 1:] & ~cut[:, 1:], ahead[:, 1:], 0.)
+    G = F.pad(discounted_sum(r, gamma * ~(fresh[:, 1:] | cut[:, 1:])), (0, 1))
     q = outcomes(net.q, h, deep, rec)
-    G = (S.gather(1, e) - S) / pw + torch.where(ending <= decision, 0.0, gamma ** (e - idx).float() * ahead.gather(1, e))
     qa = q.gather(2, move.unsqueeze(-1)).squeeze(-1)
     n = use.sum().clamp(min=1)
     loss = (F.smooth_l1_loss(qa, G, reduction="none") * use).sum() / n
     with torch.no_grad():
         spread = (q.max(-1).values - q.min(-1).values)[use]
         st = {"q_loss": float(loss), "q_rows": float(use.sum()), "q_mean": float((qa * use).sum() / n), "q_target": float((G * use).sum() / n), "q_spread": float(spread.mean()) if len(spread) else 0.0,
-              "q_agree": float(((q.argmax(-1) == move) & use).sum() / n), "q_hold": float(((e - idx) * use).sum() / n)}
+              "q_agree": float(((q.argmax(-1) == move) & use).sum() / n), "q_hold": float(((end - idx) * use).sum() / n)}
     return loss, st
 
 

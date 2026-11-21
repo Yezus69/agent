@@ -702,11 +702,12 @@ def learn(a):
         a.adaptive_bootstrap = False
     bootstrap, panel, panel_rows = None, None, -1
     if a.adaptive_bootstrap:
-        bootstrap = dict(method="settled_affine_v1", gamma=a.gamma, slope=1.0, intercept=0.0, ordinary_updates=0)
+        costs = [a.effort_cost, a.still_cost]
+        bootstrap = dict(method="settled_affine_v1", gamma=a.gamma, costs=costs, slope=1.0, intercept=0.0, ordinary_updates=0)
         if saved_bootstrap is not None:
             if saved_bootstrap["method"] != bootstrap["method"]:
                 raise ValueError("unknown saved policy bootstrap")
-            if same_reward and saved_bootstrap["gamma"] == a.gamma and np.isfinite([saved_bootstrap["slope"], saved_bootstrap["intercept"]]).all():
+            if same_reward and saved_bootstrap.get("costs", [0., 0.]) == costs and saved_bootstrap["gamma"] == a.gamma and np.isfinite([saved_bootstrap["slope"], saved_bootstrap["intercept"]]).all():
                 bootstrap.update(saved_bootstrap)
     replay_brain = a.brain_lr > 0
     learning = HEADS + (BRAIN if a.brain_lr > 0 else ())
@@ -942,7 +943,7 @@ def learn(a):
             if bt is not None:
                 if bootstrap is not None and bootstrap["ordinary_updates"] % 32 == 0:
                     if panel_rows != settled_rows:
-                        panel, panel_rows = bootstrap_panel(live, a.gamma, a.lag), settled_rows
+                        panel, panel_rows = bootstrap_panel(live, a.gamma, a.lag, a.effort_cost, a.still_cost), settled_rows
                     if panel is not None:
                         fit = fit_bootstrap(net, th, panel)
                         if fit is not None:
