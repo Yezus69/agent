@@ -672,7 +672,7 @@ class Seen:
 class Tape:
     def __init__(self, path, n=0, d=0, cap=0, create=False, meta=None):
         self.path = path
-        self.native_prices = None
+        self.native_prices, self.kept = None, False
         self.reviewed_awards = {}
         self.outcome_cache = {}
         self.marked = create or os.path.isfile(os.path.join(path, "won.npy"))
@@ -743,6 +743,9 @@ class Tape:
         if not source or any(reward.get(k) for k in INTRINSIC) or self.screen is None or not self.marked or not isinstance(self.cut, np.memmap):
             return False
         if any(source.get(k) != reward.get(k) for k in (source.keys() | reward.keys()) - INTRINSIC - {"coin", "star", "pain", "death"}):
+            return False
+        self.kept = bool(source.get("deep"))
+        if self.kept and any(source.get(k) for k in INTRINSIC):
             return False
         self.native_prices = tuple(reward[k] for k in ("coin", "star", "pain", "death"))
         return True
@@ -817,9 +820,11 @@ class Tape:
         if key == "won":
             return self.objective_marks(rows, body)
         if key == "rew" and self.native_prices is not None:
-            coin, star, pain, death = self.native_prices
-            events = self.screen[rows, body, 4:6].astype(np.float32)
-            return (coin * events[..., 0] + star * (self.objective_marks(rows, body) != 0) - pain * events[..., 1] - death * self.cut[rows, body]).astype(np.float32)
+            source = self.meta["reward"] if self.kept else {}
+            coin, star, pain, death = (v - source.get(k, 0.0) for v, k in zip(self.native_prices, ("coin", "star", "pain", "death")))
+            events, marks = self.screen[rows, body, 4:6].astype(np.float32), self.objective_marks(rows, body) != 0
+            other = self.rew[rows, body] - source["star"] * ((self.won[rows, body] > 0) & ~marks) if self.kept else 0.0
+            return (other + coin * events[..., 0] + star * marks - pain * events[..., 1] - death * self.cut[rows, body]).astype(np.float32)
         if key == "rew" and self.marked and not self.meta.get("record_high_objectives") and np.any(self.won[rows, body] > 0):
             rejected = (self.won[rows, body] > 0) & (self.objective_marks(rows, body) == 0)
             return self.rew[rows, body] - np.float32((self.meta.get("reward") or {}).get("star", 0)) * rejected

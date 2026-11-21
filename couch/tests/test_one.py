@@ -254,6 +254,30 @@ def test_legacy_rebound_preserves_raw_evidence_and_independent_progress(tmp_path
     np.testing.assert_allclose(tape.read("rew", rows, 0), [.2, 50.])
 
 
+def test_new_event_prices_keep_recorded_depth_pay(tmp_path):
+    from couch.agent.one import SCREEN_FIELDS
+
+    old = dict(coin=.1, star=50., pain=.2, death=1., reach=0., deep=.1)
+    tape = Tape(str(tmp_path), 1, 1, 64, create=True, meta=dict(reward=old, screen_fields=SCREEN_FIELDS))
+    tape.head[:] = 40
+    for t in range(40):
+        tape.open(t)
+    tape.pay(3, 0, .2, progress=2)
+    tape.pay(3, 0, .3)
+    tape.pay(5, 0, -.4, lost=2)
+    tape.pay(7, 0, -1.)
+    tape.end(7, 9, 0)
+    tape.pay(11, 0, .7)
+    rows = np.array([3, 5, 7, 11, 12])
+    assert tape.use_reward(old) and tape.native_prices is None
+    assert tape.use_reward(old | dict(coin=1.))
+    np.testing.assert_allclose(tape.read("rew", rows, 0), [2.3, -.4, -1., .7, 0.], atol=1e-6)
+    assert tape.use_reward(old | dict(coin=1., pain=.5, death=3.))
+    np.testing.assert_allclose(tape.read("rew", rows, 0), [2.3, -1., -3., .7, 0.], atol=1e-6)
+    assert not tape.use_reward(old | dict(coin=1., deep=.2))
+    assert not Tape(str(tmp_path / "r"), 1, 1, 8, create=True, meta=dict(reward=old | dict(reach=.5), screen_fields=SCREEN_FIELDS)).use_reward(old | dict(coin=1.))
+
+
 def test_first_pass_covers_each_settled_transition_once_and_resumes(tmp_path):
     from couch.agent.one import first_windows
 
