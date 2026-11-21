@@ -1,34 +1,41 @@
 # One on SM64
 
-## November 20, evening: the credit bug, two drives, and a stop to fix how One learns
+## November 20, evening: the credit bug, two drives, a stop to fix how One learns, and the place code it lacks
 
-**No star. No frozen exam of a new controller, so no new odds; the record's estimate stays under 1-2%.** Fleet used 3.25 of
-12 hours (`runs/lab/One-king/20261120/FLEET.md`). On the owner's order the last run was stopped at 16:35 to fix four gaps
-that keep One from compounding what it learns: a brain that does not learn new features, a drive that can be farmed, credit
-that reaches seconds not minutes, and successes that barely change behaviour.
+**No star, and no measured odds: the frozen two-seed exam of Run B's control was started at 20:57 and stopped on the owner's order after 2 minutes; the record's estimate stays under 1%.** Fleet used 3.3 of 12 hours (`runs/lab/One-king/20261120/FLEET.md`). On the owner's order
+(D076) the training run was stopped at 16:35 to fix four gaps that keep One from compounding what it learns; he allowed depth
+pay (D077). By the end of the session one gap's plumbing is fixed and the gap the other three hang on is measured, not fixed.
 
 | Test (bar written first) | Result | Verdict |
 |---|---|---|
-| A pixel-only score that ranks the lives reaching the frontier (R842) | top 2% of 1,974 lives held 7% of the 15 crossing lives and none of 3 slope lives; 92% were camera-farmers; per row, retrieval novelty separates past-gate (median max-cosine 0.59) and slope (0.52) from field, moat and castle (0.76-0.83) | FAIL; vault ranking unchanged |
-| Credit under the king5 recipe vs Build A, on real replay windows (R843) | memory decisions (46%) carried rho about 0.02 and cut every V-trace trace: a reward moved 0.005 at 1 s back; with memory and babble as mixture components of the policy (true probabilities on tape) rho is 1.00 and the reward moves 0.74 / 0.48 / 0.18 at 1 / 2 / 4 s (lambda 0.99) | bug found and fixed |
-| Run A: Build A vs the king5 recipe, same session, 2 x 32 bodies each (stopped at minute 99 of 210) | minutes 30-99: 3 passes / 0 slope in 103.5 body-hours vs 3 / 2 in 102.5; menus 5% vs 11%; with credit flowing the familiarity drive was learned as a camera farm (C_RIGHT 0.14 -> 0.19 of decisions) | no frontier gain; bar not evaluated as written |
-| Run B: quiet-gated retrieval novelty as the drive (R844) | first launch blew up on my normalisation bug (fixed); the restart learned to stop camera presses (30% -> 5% of decisions in 10 minutes) and died 3.4x less, but sank into the start area (0.13 -> 0.38 -> 0.77 of course time; gate visits per course-hour 0.30 -> 0.07 -> 0.00) | FAIL: steady-camera views read as new against a camera-spinning bank, and a mean-centred reward pays half the rows anywhere |
-| Run B control (Build A + familiarity drive, all 128 bodies from 16:14) | gate visits per course-hour 0.82 -> 1.06 -> 1.34 in its first 45 minutes, but 2 passes, 0 slope, 0 summit in 108 body-hours | no frontier gain |
+| A pixel-only score that ranks the lives reaching the frontier (R842, R848) | three variants failed; a fourth (sustained retrieval novelty on camera-quiet rows) put 6 of 15 crossing lives and 2 of 3 slope lives in the top 2% of 1,974, but 90% of the top were camera-heavy | FAIL (B2); provisional on the same lives |
+| Credit under the king5 recipe vs Build A, on real replay windows (R843) | memory decisions (46%) carried rho about 0.02 and cut every V-trace trace (a reward moved 0.005 at 1 s back); with memory and babble as mixture components of the policy, rho 1.00 and the reward moves 0.74 / 0.48 / 0.18 at 1 / 2 / 4 s (lambda 0.99) | bug found and fixed |
+| Run A: Build A vs the king5 recipe, same session (stopped at minute 99 of 210) | minutes 30-99: 3 passes / 0 slope in 103.5 body-hours vs 3 / 2 in 102.5; camera presses rose in the new arm (C_RIGHT 0.14 -> 0.19); the familiarity drive pays only 1.07-1.15x more after camera presses (R848), so the cause is open | no frontier gain |
+| Run B: quiet-gated retrieval novelty as the drive (R844) | learned to stop camera presses (30% -> 5% of decisions in 10 minutes) and died 3.4x less, but sank into the start area (0.13 -> 0.77 of course time; gate visits per course-hour 0.30 -> 0.00) | FAIL |
+| Run B control (Build A + familiarity, all 128 bodies from 16:14) | 2 passes, 0 slope, 0 summit in 108 body-hours | no frontier gain |
+| Reproduction of the design pass's diagnosis (R845) | raw codes rank a same-spot, camera-turned (>90 deg) cross-life pair above an 800-1,500-unit pair 0.43-0.57 of the time; an oracle position probe on the same codes 0.74-0.91; the vault admitted 3 new lives in about 6 learner-hours; the claim that reach pay favours camera presses did not reproduce (0.98-1.05x) | reproduced, one claim corrected |
+| Retention fixes, offline learner replay (R846) | fresh vault admits 144 lives in 4,000 updates and keeps both star clips, but the admitted lives reach the gate 7.6% (all lives 6.9%) and pass it 0.7% (0.3%) | plumbing fixed; ranking by game reward and cells does not keep frontier lives |
+| A label-free camera-invariant place column (R847, R848) | G0 passed (turning changes the embedding 2.3x faster than travelling); ceiling passed (oracle probe on the column's input 0.973); G1 0.536 / 0.536 against 0.80, no better than an untrained column, because the positives were near-trivial (overlapping windows; camera-press pairs turn a median 12.7 deg). Recorded play does hold about 5 stand-still turns past 90 deg per course-hour, which G1 did not use | G1 FALSIFIED for this build |
 
-Code (all default off unless a checkpoint's cfg asks; the old path is unchanged): Build A (`acecc33f`: memory and babble as
-mixture components with true probabilities, a switch head with an elapsed-hold bias, stick-only entropy, button floor 0.002;
-`load_net` keeps cfg onpolicy/button_floor), the discovery drive option (`e1321bb1`, `--discovery retrieval`), half-precision
-memory keys (`df4f5130`), fixes from an 11-agent adversarial review (`0622660a`: a deadlock that would have kept the drive
-from ever starting, executed-credit on held rows, fp32 heads at the actor, fp32 memory scoring, surgery floors), and a guard on
-the drive's normalisation at a cold start (`3fc3fb01`). The real-time exam path of exactly the trained controller works
-(`runs/lab/One-king/20261120/exam.sh`, `exam_check.py`: no controller-flag differences, frame-to-pad p95 71 ms, 24 late of
-28,146 decisions). Runs, rules and analyses: `runs/lab/One-king/20261120/` (RULE_*.txt, NOTE.txt in each run).
+Code this session (all flags default off; the old path is unchanged): Build A (`acecc33f`), the discovery option (`e1321bb1`),
+half-precision memory keys (`df4f5130`), review fixes (`0622660a`), the drive's cold-start guard (`3fc3fb01`), retention fixes
+(`5116842a`: `--vault-fresh`, `--vault-uniform`, `--sil-value 0`, `--pg-warm`, memory keeps ended lives' last ticks), the camera
+gate for the familiarity drive (`291e1bf1`, `--quiet-gate`, not yet run live). Exam path of exactly the trained controller:
+`runs/lab/One-king/20261120/exam.sh`, `exam_check.py`, `exam_read.py`.
 
-What binds, measured: the frontier events a learner needs are rare (about 3 gate passes per 100 body-hours, slope about 1 per
-50, summit never); the trunk is frozen, and the state reads position to about 260 units on familiar ground but 2,350+ at the
-frontier; every novelty drive so far has found a sink (camera for RND, the start area for quiet-gated retrieval); credit now
-passes memory decisions but reaches seconds. Next: a design pass for the four gaps (four independent designs, two judges,
-one staged plan with offline gates), then build.
+What binds, measured: no code One uses tells a turned camera from new ground, although its frozen state holds that information
+(oracle 0.88-0.91); so every novelty drive found a sink, depth cannot be computed reliably, and no ranking of lives keeps the
+frontier ones. Frontier events stay rare (about 3 gate passes per 100 body-hours, slope about 1 per 50, summit never). The
+learner sits idle over 95% of the time live (it can run 10-28 updates per second on stored play, against about 1 live).
+
+Next, in order (each with its bar written first):
+1. The camera gate on the familiarity drive, live, 45 minutes, two arms from runB/control's final weights (bars in the commit
+   message of `291e1bf1`).
+2. One declared, repaired rerun of the place column: positives from stand-still turns past 90 degrees (about 5 per
+   course-hour) and temporal pairs whose windows do not overlap; score the turned and the same-view halves separately.
+3. If it passes: depth on the place code (D077) with its gate C1, then a depth drive and a depth-ranked vault, live.
+4. If it misses: a teacher ranks whole recorded lives for the vault (graded offline against R842's bar before any spend).
+5. A higher replay ratio, once a recipe is worth learning faster.
 
 ## November 20, afternoon: the map has to live in the weights; what that takes, measured
 

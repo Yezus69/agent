@@ -1,4 +1,4 @@
-# Next session: take Big Bob-omb on the Summit, and earn over 50% odds
+# Next session: take Big Bob-omb on the Summit, and earn over 50% odds (updated 11-20 evening)
 
 You are the lead ML engineer on **One**, the single architecture in `/home/yezus/agent` (branch `core`). Read `AGENTS.md` first (H1–H7 are binding), then this file to the end (the appendices hold the measured facts, ledger R809–R841). Think like David Silver or Ilya Sutskever: first principles, the number first, and no giving up.
 
@@ -17,39 +17,40 @@ You are the lead ML engineer on **One**, the single architecture in `/home/yezus
 - **Curiosity:** the frontier pull of step 4, episodic retrieval novelty, is allowed. Strike this line to forbid it.
 - **No LLM teacher** unless the session shows why one would teach what the agent's own play cannot, and how its calls fall.
 
-## Where One stands (details and evidence in the appendices)
-- **Frontier.** The best configuration (`runs/lab/One-map/20261120/king4.sh`: held decisions, episodic memory, familiarity drive) makes 8 gate passes per 40 minutes on 128 bodies. It has made 2 slope visits and never reached the summit. The nearest approach to the King is 4,221 units.
-- **What its frozen state already knows** on familiar ground: absolute heading to 3.6° (not explained by position), position to about 260 units, and its step motion at R² 0.9. Episodic retrieval on the VLAD place code recognises places past the barred gate (median 509 units over 15 lives; 60% same side). Fitted probes fail there.
-- **Why it stalls.**
-  - It never commits. Push directions before the 25 gate crossings are as scattered as before turn-backs (0.31 vs 0.31), so crossings are luck along one heading.
-  - The episodic memory's pick at the gate is no better than chance under any value, rule or frame, and memory decisions carry about 1/60 of the learning credit and never press B.
-  - A star's credit reaches about 3 s back, and the two kept star clips give zero policy credit (one-sided self-imitation).
-  - The trunk has been frozen since 11-05: 1.6M of 18M weights learn.
-  - The familiarity drive favours staying at the bars. The policy presses camera buttons on about 40% of ticks, and a hard 1% floor keeps START and every camera button pressed.
-- **Dead ends; do not rebuild:** SLAM or geometry priors; path integration from the senses; optical flow; count novelty over k-means place cells; the frame-familiarity pull; changing only the memory's value.
+## Where One stands after 11-20 (evidence: docs/STATE.md top section, ledger R842-R848, runs/lab/One-king/20261120/)
+- **Frontier, unchanged:** about 3 gate passes per 100 body-hours, slope about 1 per 50, summit never; no frozen exam was completed on 11-20 (the last was stopped by the owner after 2 minutes).
+- **Fixed on 11-20 (flags; the old path is unchanged):**
+  - Credit: memory and babble are mixture components of the policy with true probabilities (Build A), so V-trace traces pass
+    memory decisions; credit reaches 0.74 / 0.48 / 0.18 at 1 / 2 / 4 s with lambda 0.99 (R843). Checkpoints carry it in cfg.
+  - Retention plumbing: `--vault-fresh`, `--vault-uniform`, `--sil-value 0`, `--pg-warm`, memory keeps ended lives' last
+    ticks (R846). The vault had admitted 3 new lives in 6 learner-hours; it now admits them, but by game reward it keeps
+    ordinary lives, not frontier ones.
+  - A learnable hold (initialise hold_b at -3/+3, not +-8, which is saturated), stick-only entropy, button floor 0.002.
+- **What binds, measured:** no code One uses tells a turned camera from new ground (raw cosine 0.43-0.57 on cross-life
+  same-spot pairs with the view turned past 90 degrees), although the frozen state holds it (oracle probe 0.88-0.91; R845).
+  So every novelty drive found a sink (camera views; the start area under steady-camera views, R844), depth cannot be computed
+  reliably (the moat read deep, R842), and no score ranks frontier lives (R842, R846, R848).
+- **The label-free place column failed G1** (0.536 against 0.80; R847): its positives were near-trivial (overlapping 3-s
+  windows; camera-press pairs turn a median 12.7 deg). Recorded play holds about 5 stand-still turns past 90 degrees per
+  course-hour (R848), unused so far. The column's input carries the answer (oracle 0.973), so the input is not what failed.
+- **Learned in 10 minutes under the quiet gate:** camera presses 30% -> 5% of decisions, deaths 3.4x fewer (R844). The camera
+  gate on the familiarity drive (`--quiet-gate`, commit 291e1bf1) is built but not run.
+- **Unused lever:** the learner idles over 95% of the time live (10-28 updates per second possible on stored play vs about 1).
+- **Owner's word on file:** depth pay allowed (D077); an LLM may teach in training only, never pointing (11-11, AUC 0.46 on
+  11-17); the one teacher use the evidence supports is ranking whole recorded lives for the vault.
 
-## The plan: each step is a build and a run, and ends in a measured gate with its bar written first
-1. **Make every success count (credit).** No exploration gain survives a learner that cannot keep it.
-   - Turn on the life-length objective target (`--objective-first`).
-   - Make self-imitation two-sided on kept lives, with windows across the whole kept life (`couch/agent/one.py` `sil_loss`, `Vault.windows`).
-   - Put the memory's and babble's choices on-policy: the memory's suggestion becomes a prior inside π with its true probability on tape, or memory-led successes are distilled at full weight. Let every decision source press any button.
-   - Gate, offline on king4/king5 tapes, then live: after training, the policy's probability of the moves on the crossing windows rises on held lives, and the value rises along kept lives before the success, not only in its last 0.4 s.
-2. **Commit to a move (own the controls).**
-   - The policy chooses how long to hold, as a learned duration or a trained switch with the elapsed hold as an input, with true probabilities on tape. The launcher's `--hold` clock goes.
-   - Replace the hard 1% button floor with an entropy target, so useless buttons can be learned away.
-   - Gate, live against the parent in the same session with at least 2 actors per arm: holds of 2 s or more become common, 10 s straightness rises from about 0.55, and passes per gate visit rise.
-3. **A brain that keeps learning (the map in the weights).**
-   - Add a learning column beside the frozen trunk, zero-initialised into the heads, trained online on the agent's own play. It predicts the next views and the game's verdicts from the pads it sends, with 10–20% fair experiments so it learns what moves do (R831).
-   - Gate: its state recognises frontier places better than `h` (R835's same-side yardstick), and a policy reading it learns the gate crossing faster.
-4. **Pull toward the frontier.**
-   - Episodic retrieval novelty, the distance of a view to every earlier life's remembered views, becomes the life's progress value (R836: it points past the gate). It only works on top of steps 1–2, because today's pick ignores values (R838–R839).
-   - Gate: slope and summit visits per body-hour rise across a run against a same-session control.
-5. **The fight.**
-   - At the summit the King must be grabbed from behind with B and thrown three times. Use commitment, B available in every decision, and one-shot learning from the first throw and the first star.
-   - Gate: grabs (`scripts/summit.py`, evaluation only) and King stars in training.
-6. **Exam and odds.**
-   - Frozen real-time exams of exactly the trained controller (decision rule and memory as a frozen artifact, checked by a config diff), 24 bodies × 20 minutes, on two seeds.
-   - Report stars, the per-body rate with its interval, the implied probability of at least one star in a 24-body exam, and frame-to-pad latency.
+## The plan: each step is a build or a run with its bar written first
+1. **The camera gate on the familiarity drive, live** (45 minutes, two arms from runB/control's final weights; bars in commit
+   291e1bf1). Decides whether a dense drive that pays nothing after camera presses keeps the camera discipline without a sink.
+2. **One declared, repaired place-column run, offline:** positives from stand-still turns past 90 degrees and temporal pairs
+   whose windows do not overlap; same G1 bar; score the turned and the same-view halves separately.
+3. **If it passes: depth on the place code** (gate C1: deeper past the gate than at it, the moat not deep, a permuted control
+   fails), then a depth drive and a depth-ranked vault, live, with the fast stop rules of RULE_runB.
+4. **If it misses:** a teacher ranks whole recorded lives (graded offline against R842's bar: the top 2% must hold 40% of the
+   crossing lives) and its distilled ranker chooses what the vault keeps; teacher calls must fall.
+5. **A higher replay ratio** once a recipe deserves faster learning.
+6. **Exam:** `runs/lab/One-king/20261120/exam.sh` (exactly the trained controller; `exam_check.py` diffs it against training),
+   two seeds, 24 bodies x 20 minutes; `exam_read.py` gives the per-body rate, its interval and the 24-body odds.
 
 ## How to work
 - Before each build, one line on which gap for the King's star it removes. After each run, the frontier numbers from `runs/lab/One-map/20261120/frontier.py` (gate visits, passes per visit, slope, summit, nearest King, grabs) beside the control.
