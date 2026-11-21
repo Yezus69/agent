@@ -76,25 +76,34 @@ def main():
         if native and not age_recorded:
             raise ValueError(f"{tp.path}: missing the recorded age or switch decisions")
         timing.append(bool(net.cfg.get("onpolicy") and native))
-    clips, weights = [], []
+    clips, weights, objective_pairs = [], [], []
     for sides, widths, w in zip(starts, ticks, adv, strict=True):
-        rows = []
+        rows, earned = [], []
         for (j, t, b), width in zip(sides, widths, strict=True):
             if not 0 <= j < len(tapes) or not 0 <= b < tapes[j].n:
                 raise ValueError("unknown tape or body")
             tp = tapes[j]
-            if width <= 0 or not tp.live(max(0, int(t) - EFF)) or t < 0 or t + width > min(tp.ready(0)[b], tp.meta.get("trunk_changed_at", tp.t)):
+            if width <= 0 or not tp.live(max(0, int(t) - EFF)) or t < 0 or t + width >= tp.ready(0)[b] or t + width > tp.meta.get("trunk_changed_at", tp.t):
                 break
             k = np.arange(t, t + width) % tp.c
             if not tp.ok[k, b].all() or tp.cut[k, b].any() or (tp.lid[k, b] != tp.lid[k[0], b]).any():
                 break
+            after = (k + 1) % tp.c
+            if tp.lid[after[-1], b] != tp.lid[k[0], b]:
+                break
+            earned.append(np.count_nonzero(tp.read("won", after, b)))
             ticks_used = t + (np.arange(width) if timing[j] else np.flatnonzero(tp.fresh[k, b]))
             if not len(ticks_used):
                 break
             rows.append(np.column_stack((np.full_like(ticks_used, j), ticks_used, np.full_like(ticks_used, b))))
-        if len(rows) == 2 and timing[sides[0, 0]] == timing[sides[1, 0]] and np.isfinite(w) and w:
+        if len(rows) != 2 or timing[sides[0, 0]] != timing[sides[1, 0]]:
+            continue
+        native = np.sign(earned[0] - earned[1])
+        w = native if native else w
+        if np.isfinite(w) and w:
             clips.extend(rows)
             weights.append(w)
+            objective_pairs.append(bool(native))
     if not weights:
         raise ValueError("no pairs with two complete, received continuations and a nonzero preference")
     anchors = []
@@ -116,9 +125,9 @@ def main():
         ref = torch.cat([logits(i) for i in torch.arange(len(h), device=a.device).split(2048)])
         ref_lp = [observed_logp(ref, pad, fresh, timed, physical) for physical in (False, True)]
         ref = probs(ref)
-    weights = np.array(weights)
+    weights = np.asarray(weights, dtype=np.float32)
     if a.shuffle:
-        weights *= np.random.default_rng([a.seed, 49]).choice([-1., 1.], size=len(weights))
+        weights *= np.where(objective_pairs, 1., np.random.default_rng([a.seed, 49]).choice([-1., 1.], size=len(weights)))
     weights = torch.as_tensor(weights / np.mean(np.abs(weights)), device=a.device)
     params = dict(net.named_parameters())
     opt = torch.optim.Adam([{"params": [params[n] for n in g["param_names"]]} for g in state["learn_opt"]["param_groups"]])
@@ -160,7 +169,7 @@ def main():
     a.out.parent.mkdir(parents=True, exist_ok=True)
     publish(state, a.out)
     observed = fresh[np.concatenate(clips)]
-    print(json.dumps(dict(pairs=len(weights), excluded=len(adv) - len(weights), fresh_draws=int(observed.sum()), held_ticks=int((~observed).sum()), steps=a.steps, shuffle=a.shuffle, fitted_signed_gain=gains[0], physical_signed_gain=gains[1], ordinary_kl=float(ordinary_kl))))
+    print(json.dumps(dict(pairs=len(weights), native_objective_pairs=sum(objective_pairs), excluded=len(adv) - len(weights), fresh_draws=int(observed.sum()), held_ticks=int((~observed).sum()), steps=a.steps, shuffle=a.shuffle, fitted_signed_gain=gains[0], physical_signed_gain=gains[1], ordinary_kl=float(ordinary_kl))))
 
 
 if __name__ == "__main__":
