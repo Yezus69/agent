@@ -51,9 +51,12 @@ if __name__ == "__main__":
     p.add_argument("--out", required=True)
     a = p.parse_args()
     shots = frames(a.run, a.body, a.lo, a.hi)
+    if not shots:
+        p.error("no archived frames in the requested interval")
     if a.out.endswith(".gif"):
         ims = [Image.fromarray(f).resize((f.shape[1] * a.scale, f.shape[0] * a.scale), Image.NEAREST) for _, f in shots]
-        ims[0].save(a.out, save_all=True, append_images=ims[1:], duration=100, loop=0)
+        durations = [100 * (right[0] - left[0]) for left, right in zip(shots, shots[1:])]
+        ims[0].save(a.out, save_all=True, append_images=ims[1:], duration=durations + [durations[-1] if durations else 100], loop=0)
     else:
         idx = np.linspace(0, len(shots) - 1, min(a.frames, len(shots))).astype(int)
         sheet([shots[i] for i in idx], a.out)
