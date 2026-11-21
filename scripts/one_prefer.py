@@ -8,23 +8,86 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, NB, POLICY, Tape, kl_probs, load_adam, load_net, pad_logp, policy, probs, publish, replay_row, trunk_hash
+from couch.agent.one import EFF, EYES, NB, POLICY, Tape, brain, kl_probs, load_adam, load_net, pad_logp, policy, probs, publish, read_windows, replay_row, trunk_hash, weights_hash
 
 
-def read_states(tapes, rows, device):
+def replay_starts(tapes, net):
+    signature, eyes = trunk_hash(net), weights_hash(net.state_dict(), EYES)[:12]
+    out = []
+    for tp in tapes:
+        same = tp.meta.get("trunk") == signature
+        if tp.meta.get("eyes", eyes if same else None) != eyes:
+            raise ValueError(f"{tp.path}: policy inputs were recorded by different eyes")
+        out.append(tp.meta.get("trunk_changed_at", np.iinfo(np.int64).max) if same else 0)
+    return out
+
+
+def warm_start(tp, body, burn):
+    oldest = max(0, tp.t - tp.c + 1)
+    return 0 if oldest == 0 and tp.first[0, body] else oldest + burn
+
+
+@torch.no_grad()
+def rebuild(net, tp, h, t, b, wanted, burn, device):
+    keys = ("pad", "e", "sc", "first", "m", "h")
+    if not tp.meta.get("brain") or any(not isinstance(getattr(tp, key), np.memmap) for key in keys):
+        raise ValueError(f"{tp.path}: missing recorded inputs for recurrent replay")
+    width = min(net.ctx, 128)
+    order = wanted[np.lexsort((t[wanted], b[wanted]))]
+    cuts = np.flatnonzero((np.diff(b[order]) != 0) | (np.diff(t[order] // width) != 0)) + 1
+    groups = {}
+    ready = tp.ready(0)
+    for idx in np.split(order, cuts):
+        body, tick = int(b[idx[0]]), int(t[idx[0]])
+        low = int(warm_start(tp, body, burn))
+        if tick < low or t[idx[-1]] >= ready[body]:
+            raise ValueError(f"{tp.path}: insufficient settled history for recurrent replay")
+        start = max(tick // width * width, low)
+        end = min((tick // width + 1) * width, ready[body])
+        native = low == 0 and start <= burn
+        prefix = start if native else burn
+        groups.setdefault((prefix, 0 if native else None, end - start), []).append((body, start, idx))
+    for (prefix, native, size), windows in groups.items():
+        for i in range(0, len(windows), 8):
+            batch = windows[i:i + 8]
+            states = read_windows([(tp, body, start) for body, start, _ in batch], size - 1, prefix, keys)
+            if not tp.live(min(start - prefix for _, start, _ in batch)):
+                raise ValueError(f"{tp.path}: burn-in overwritten during recurrent replay")
+            states = {key: torch.as_tensor(value, device=device) for key, value in states.items()}
+            with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                out = brain(net, states, native)
+            for j, (_, start, idx) in enumerate(batch):
+                h[idx] = out[j, prefix + t[idx] - start].float().cpu().numpy()
+
+
+def read_states(tapes, rows, device, net=None, burn=512, replay_from=None):
+    device = torch.device(device)
+    if net is not None and replay_from is None:
+        replay_from = replay_starts(tapes, net)
     parts, order = [], []
     for j, tp in enumerate(tapes):
         idx = np.flatnonzero(rows[:, 0] == j)
         t, b = rows[idx, 1:].T
+        if (t < 0).any() or (t >= tp.ready(0)[b]).any():
+            raise ValueError(f"{tp.path}: unsettled or missing replay row")
         history = t[:, None] + np.arange(-EFF, 0)
         previous = replay_row("pad", tp.pad[history.clip(min=0) % tp.c, b[:, None]])[..., 1:]
         ef = ((previous > 0) & (previous != 255) & (history >= 0)[..., None]).reshape(len(t), EFF * NB)
         k = t % tp.c
-        parts.append((tp.h[k, b], ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b]), tp.fresh[k, b]))
+        h = tp.h[k, b]
+        meta = json.loads((Path(tp.path) / "meta.json").read_text())["meta"]
+        changed = meta.get("trunk_changed_at", np.iinfo(np.int64).max)
+        if net is not None:
+            wanted = np.flatnonzero(t >= min(changed, replay_from[j]))
+            if len(wanted):
+                h = h.astype(np.float32)
+                rebuild(net, tp, h, t, b, wanted, burn, device)
+        elif np.any(t >= changed):
+            raise ValueError(f"{tp.path}: hidden-state encoder changed")
+        parts.append((h, ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b]), tp.fresh[k, b]))
         if len(t) and not tp.live(max(0, int(t.min()) - EFF)):
             raise ValueError(f"{tp.path}: replay history overwritten during the read")
-        meta = json.loads((Path(tp.path) / "meta.json").read_text())["meta"]
-        if meta.get("id") != tp.meta.get("id") or np.any(t >= meta.get("trunk_changed_at", tp.t)):
+        if meta.get("id") != tp.meta.get("id") or json.loads((Path(tp.path) / "meta.json").read_text())["meta"].get("id") != meta.get("id"):
             raise ValueError(f"{tp.path}: recording identity or hidden-state encoder changed")
         order.extend(idx)
     order = np.argsort(order)
@@ -38,7 +101,7 @@ def observed_logp(logits, pad, fresh, timed, physical=False):
 
 
 @torch.enable_grad()
-def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle):
+def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle, burn=512):
     if steps < 1 or batch < 1:
         raise ValueError("preference steps and batch size must be positive")
     if not np.isfinite([lr, kl]).all() or min(lr, kl) < 0:
@@ -61,9 +124,8 @@ def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle):
     if adv.ndim != 1 or starts.shape != (len(adv), 2, 3) or not np.issubdtype(starts.dtype, np.integer) or not np.issubdtype(ticks.dtype, np.integer):
         raise ValueError("expected integer (tape,tick,body) pairs, integer durations and scalar advantages")
     ticks = np.broadcast_to(ticks[:, None] if ticks.ndim == 1 else ticks, starts.shape[:2])
-    signature = trunk_hash(net)
-    if any(tp.meta.get("trunk") != signature for tp in tapes):
-        raise ValueError("recorded policy inputs belong to a different trunk")
+    burn = max(EFF, burn)
+    replay_from = replay_starts(tapes, net)
     timing = []
     for tp in tapes:
         age_recorded = isinstance(tp.since, np.memmap) and isinstance(tp.fresh, np.memmap)
@@ -79,7 +141,9 @@ def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle):
             if not 0 <= j < len(tapes) or not 0 <= b < tapes[j].n:
                 raise ValueError("unknown tape or body")
             tp = tapes[j]
-            if width <= 0 or not tp.live(max(0, int(t) - EFF)) or t < 0 or t + width >= tp.ready(0)[b] or t + width > tp.meta.get("trunk_changed_at", tp.t):
+            if width <= 0 or not tp.live(max(0, int(t) - EFF)) or t < 0 or t + width >= tp.ready(0)[b]:
+                break
+            if t + width > replay_from[j] and max(t, replay_from[j]) < warm_start(tp, b, burn):
                 break
             k = np.arange(t, t + width) % tp.c
             if not tp.ok[k, b].all() or tp.cut[k, b].any() or (tp.lid[k, b] != tp.lid[k[0], b]).any():
@@ -105,14 +169,25 @@ def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle):
     anchors = []
     for j, tp in enumerate(tapes):
         lo = tp.t - tp.c + 1 + EFF if tp.t >= tp.c else 0
-        hi = np.minimum(tp.ready(0), tp.meta.get("trunk_changed_at", tp.t))
+        hi = tp.ready(0)
         for b in np.flatnonzero(hi > lo):
-            t = rng.integers(lo, hi[b], size=max(1, 8192 // (len(tapes) * tp.n)))
+            count = max(1, 8192 // (len(tapes) * tp.n))
+            if hi[b] > replay_from[j]:
+                gap = max(lo, replay_from[j])
+                skip = max(0, min(hi[b], warm_start(tp, b, burn)) - gap)
+                available = hi[b] - lo - skip
+                if not available:
+                    continue
+                blocks = rng.integers(available, size=((count + 15) // 16, 1))
+                t = lo + ((blocks + np.arange(16)) % available).ravel()[:count]
+                t += (t >= gap) * skip
+            else:
+                t = rng.integers(lo, hi[b], size=count)
             anchors.append(np.column_stack((np.full_like(t, j), t, np.full_like(t, b))))
     rows, inverse = np.unique(np.concatenate(clips + anchors), axis=0, return_inverse=True)
     idx = np.split(inverse, np.cumsum([len(c) for c in clips]))
     clips, anchors = idx[:-1], idx[-1]
-    h, ef, rs, since, pad, fresh = read_states(tapes, rows, device)
+    h, ef, rs, since, pad, fresh = read_states(tapes, rows, device, net, burn, replay_from)
     timed = torch.as_tensor(np.array(timing)[rows[:, 0]], device=device)
 
     def logits(i):
@@ -182,7 +257,7 @@ def main():
     torch.manual_seed(a.seed)
     net, state, _ = load_net(a.ckpt, a.device)
     params = dict(net.named_parameters())
-    opt = torch.optim.Adam([{"params": [params[n] for n in g["param_names"]]} for g in state["learn_opt"]["param_groups"]])
+    opt = torch.optim.Adam([{"params": [params[n] for n in g["param_names"] if n in params]} for g in state["learn_opt"]["param_groups"]])
     load_adam(opt, state["learn_opt"], net)
     original_lrs = [g["lr"] for g in opt.param_groups]
     for g in opt.param_groups:

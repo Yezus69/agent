@@ -26,6 +26,27 @@ def test_continuation_history_cannot_alias_an_overwritten_or_replaced_recording(
         read_states([tp], row, "cpu")
 
 
+def test_continuation_rebuild_requires_matching_eyes_real_inputs_and_burn_in(tmp_path):
+    from couch.agent.one import EYES, weights_hash
+    from scripts.one_prefer import read_states
+
+    net = torch.nn.Module()
+    net.enc = torch.nn.Linear(2, 2)
+    net.ctx = 8
+    tp = Tape(str(tmp_path), 1, 2, 32, create=True, meta={"eyes": "different", "trunk": "older", "brain": True})
+    tp.head[:] = 20
+    rows = np.array([[0, 10, 0]])
+    with np.testing.assert_raises_regex(ValueError, "different eyes"):
+        read_states([tp], rows, "cpu", net)
+    tp.meta["eyes"] = weights_hash(net.state_dict(), EYES)[:12]
+    tp.write_meta()
+    with np.testing.assert_raises_regex(ValueError, "insufficient settled history"):
+        read_states([tp], rows, "cpu", net)
+    tp.sc = np.asarray(tp.sc)
+    with np.testing.assert_raises_regex(ValueError, "missing recorded inputs"):
+        read_states([tp], rows, "cpu", net)
+
+
 def test_independent_awards_at_the_same_count_survive_resume(tmp_path):
     from couch.agent.one import Vault
 
