@@ -1279,7 +1279,7 @@ def repeated_pads(bt, pad, P, T):
     return repeat
 
 
-def parts(net, th, bt, P, gamma, executed_credit=False):
+def parts(net, th, bt, P, gamma, executed_credit=False, effort=0.0):
     h, pad = bt["h"].float(), bt["pad"]
     if pad.shape[-1] == 8:
         pad = F.pad(pad, (0, NB - 7), value=255)
@@ -1305,7 +1305,7 @@ def parts(net, th, bt, P, gamma, executed_credit=False):
     valid = bt["ok"][:, P:P + T] & ~cut[:, P:P + T] & same
     continuing = same & ~cut[:, P + 1:P + T + 1]
     return dict(h=h, ef=ef, rs=rs[:, P:P + T], lg=lg, vlg=vlg, v=v, a=a, sw=sw, repeat=repeat, lp=lp, lp_net=lp_net, mix=mix, f=bt["lit"][:, P:P + T],
-                valid=valid, r=bt["rew"][:, P + 1:P + T + 1].float() * same, continuing=continuing, disc=gamma * continuing.float())
+                valid=valid, r=(bt["rew"][:, P + 1:P + T + 1].float() - effort * bits[:, P:P + T].sum(-1)) * same, continuing=continuing, disc=gamma * continuing.float())
 
 
 def permuted(rows, shuffle):
@@ -1371,8 +1371,8 @@ def novelty_gap(net, th, bt, q, P, cur):
     return (discounted_sum(r, disc) - v[:, :-1]).clamp(min=0.0) / cur["scale"]
 
 
-def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False):
-    q = parts(net, th, bt, P, gamma, executed_credit)
+def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False, effort=0.0):
+    q = parts(net, th, bt, P, gamma, executed_credit, effort)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
     q["valid"] = q["valid"] & logged

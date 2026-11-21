@@ -673,7 +673,8 @@ def learn(a):
         lam = load_reach(net, a.reach_init)
     trunk = trunk_hash(net)
     reward = recipe(a)
-    same_reward = s0.get("recipe") == reward
+    learned = reward | ({"effort": a.effort_cost} if a.effort_cost else {})
+    same_reward = s0.get("recipe") == learned
     same_targets = same_reward and s0["cfg"].get("objective_prices") == net.cfg.get("objective_prices")
     previous_reward = dict(s0.get("recipe") or {})
     saved_bootstrap = s0.get("policy_bootstrap")
@@ -841,7 +842,7 @@ def learn(a):
                  "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
-                 "recipe": reward, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 "recipe": learned, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
                  "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale", "discovery", "n")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
@@ -933,7 +934,7 @@ def learn(a):
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
                 loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit and not net.cfg.get("onpolicy"), shuffle=shuffle, bootstrap=bootstrap,
-                                                 cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")))
+                                                 cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")), effort=a.effort_cost)
                 st = st | st_rl
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
@@ -1109,6 +1110,7 @@ def args(argv=None):
     g.add_argument("--vault-uniform", type=int, default=0, help="1: rehearse windows from anywhere in a kept clip, objective clips included, not only their last seconds")
     g.add_argument("--sil-value", type=int, default=1, help="0: self-imitation trains the policy only, not the critic, on kept lives")
     g.add_argument("--pg-warm", type=int, default=0, help="updates of this run during which only critics learn (the policy's learning rate is held at zero)")
+    g.add_argument("--effort-cost", type=float, default=0.0, help="cost per pressed button per tick of the executed pad, charged by the learner")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)
