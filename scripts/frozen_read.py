@@ -38,7 +38,7 @@ def read(run, lo=0):
     ends = {}
     for L in lives:
         ends.setdefault(L["body"], []).append(L)
-    rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"], L.get("plan"), L.get("coins", 0)) for L in lives]
+    rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"], L.get("plan"), L.get("progress", L.get("coins", 0))) for L in lives]
     for b in range(B):
         last = max((L["end"] for L in ends.get(b, [])), default=0)
         if last < T - 1:
@@ -67,7 +67,7 @@ def read(run, lo=0):
     out = {"run": str(run), "bodies": int(B), "ticks": int(T), "body_hours": round(bh, 2), "lives": len(rows),
            "lives_reaching": dict(zip(STAGES, reach.tolist())), "per_body_hour": {k: round(v / bh, 3) for k, v in zip(STAGES, reach.tolist())},
            "first_life_from_power_on": dict(zip(STAGES, first_reach.tolist())), "pounds_on_post": int(pounds), "pounds_per_body_hour": round(pounds / bh, 3),
-           "star_events": sum(1 for x in open(run / "events.jsonl") if '"kind": "star"' in x), "telemetry_star_increases": int((np.diff(stars.astype(np.int64), axis=0) > 0).sum()),
+           "star_events": sum(1 for x in open(run / "events.jsonl") if '"kind": "star"' in x or '"kind": "objective"' in x), "telemetry_star_increases": int((np.diff(stars.astype(np.int64), axis=0) > 0).sum()),
            "first_lives": firsts}
     out["by_mode"] = {k: {"lives": m["lives"], "life_hours": round(m["ticks"] / 36000, 2), "course_hours": round(m["course_ticks"] / 36000, 2), "median_life_s": float(np.median(m["secs"])),
                           "coins": m["coins"], "coins_per_life_hour": round(m["coins"] / max(m["ticks"] / 36000, 1e-9), 2), "coins_per_course_hour": round(m["coins"] / max(m["course_ticks"] / 36000, 1e-9), 2),

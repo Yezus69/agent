@@ -1,64 +1,45 @@
+import json
+
 import numpy as np
+import pytest
 import torch
+import torch.nn.functional as F
 
-from couch.agent.one import EFF, NA, NB, SCREEN_FIELDS, Net, Reach, Tape, TwoHot, parts, reach_path, vtrace
+from couch.agent.one import (BINS, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, STICK, WORLD, Cache, Kept, Net, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs,
+                             load_net, logp, logp_probs, mem_tick, parts, pick_windows, policy, probs, read_window, returns, rewards, rl_loss, sample, stack_windows, step, unroll,
+                             vtrace)
 
-
-def test_continuation_history_cannot_alias_an_overwritten_or_replaced_recording(tmp_path):
-    from scripts.one_prefer import ReplayOverwritten, read_states
-
-    tp = Tape(str(tmp_path), 1, 2, EFF * 2, create=True)
-    tp.head[:] = tp.c + 4
-    t = tp.t - tp.c + 1 + EFF
-    row = np.array([[0, t, 0]])
-    tp.h[t % tp.c, 0] = [10, 20]
-    assert read_states([tp], row, "cpu")[0].tolist() == [[10, 20]]
-    tp.head[:] += 1
-    with np.testing.assert_raises_regex(ReplayOverwritten, "overwritten"):
-        read_states([tp], row, "cpu")
-    row[0, 1] += 1
-    tp.meta["trunk_changed_at"] = int(row[0, 1])
-    tp.write_meta()
-    with np.testing.assert_raises_regex(ValueError, "encoder changed"):
-        read_states([tp], row, "cpu")
-    Tape(str(tmp_path), 1, 2, tp.c, create=True).head[:] = t + 2
-    with np.testing.assert_raises_regex(ValueError, "recording identity"):
-        read_states([tp], row, "cpu")
+PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
+STILL_PAD = np.array([12] + [0] * NB, np.uint8)
 
 
-def test_continuation_rebuild_requires_matching_eyes_real_inputs_and_burn_in(tmp_path):
-    from couch.agent.one import EYES, weights_hash
-    from scripts.one_prefer import read_states
-
-    net = torch.nn.Module()
-    net.enc = torch.nn.Linear(2, 2)
-    net.ctx = 8
-    tp = Tape(str(tmp_path), 1, 2, 32, create=True, meta={"eyes": "different", "trunk": "older", "brain": True})
-    tp.head[:] = 20
-    rows = np.array([[0, 10, 0]])
-    with np.testing.assert_raises_regex(ValueError, "different eyes"):
-        read_states([tp], rows, "cpu", net)
-    tp.meta["eyes"] = weights_hash(net.state_dict(), EYES)[:12]
-    tp.write_meta()
-    with np.testing.assert_raises_regex(ValueError, "insufficient settled history"):
-        read_states([tp], rows, "cpu", net)
-    tp.sc = np.asarray(tp.sc)
-    with np.testing.assert_raises_regex(ValueError, "missing recorded inputs"):
-        read_states([tp], rows, "cpu", net)
+def tick(tp, t, pad=None, lid=0, lit=True, fresh=True, received=True, settled=None, first=False, tok=None, since=0):
+    n = tp.n
+    tp.open(t)
+    tp.fill(t, np.zeros((n, *GRID, K), np.int8) if tok is None else tok, np.tile(STILL_PAD, (n, 1)) if pad is None else pad, np.full((n, NA + 1), 0.5, np.float16),
+            np.zeros((n, NMEM), np.float16), np.zeros((n, NSC), np.float16), np.full(n, first), np.full(n, lit), np.full(n, fresh), np.full(n, lid, np.int32),
+            np.full(n, since, np.uint8), np.full(n, received), settled)
 
 
-def test_independent_awards_at_the_same_count_survive_resume(tmp_path):
-    from couch.agent.one import Vault
+def window(tp, body, s, T, P):
+    return {k: torch.as_tensor(v) for k, v in stack_windows([read_window(tp, body, s, T, P)]).items()}
 
-    vault = Vault(k=1, directory=tmp_path / "awards")
-    life = dict(h=np.zeros((3, 1), np.float16), pad=np.zeros((3, NB + 1), np.uint8), objective_count=2)
-    for body in (0, 1):
-        assert vault.offer(150., life | {"event": ("tape", body, 3)})
-    path = tmp_path / "vault.pt"
-    vault.save(path)
-    resumed = Vault(k=1, directory=tmp_path / "continued")
-    assert list(resumed.restore(path)) == [] and len(resumed) == 2
-    assert not resumed.offer(150., life | {"event": ("tape", 0, 3)})
+
+def random_window(B, L, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    pad = torch.cat([torch.randint(0, STICK, (B, L, 1), generator=g), torch.randint(0, 2, (B, L, NB), generator=g)], -1).to(torch.uint8)
+    return dict(tok=torch.randint(-127, 128, (B, L, *GRID, K), generator=g, dtype=torch.int8), pad=pad, sc=torch.rand(B, L, NSC, generator=g), first=torch.zeros(B, L, dtype=torch.bool),
+                m0=0.1 * torch.randn(B, NMEM, generator=g), lit=torch.ones(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), cut=torch.zeros(B, L, dtype=torch.bool),
+                lid=torch.zeros(B, L, dtype=torch.long), fresh=torch.rand(B, L, generator=g) < 0.4, since=torch.randint(0, 9, (B, L), generator=g), mu=torch.full((B, L, NA + 1), 0.25),
+                ev=torch.zeros(B, L, len(EVENTS)), pg=torch.ones(B, dtype=torch.bool))
+
+
+def lively(net):
+    """A fresh network starts with a silent memory and button history; give them weight so a test can see them."""
+    torch.manual_seed(1)
+    for p in (net.mem_out.weight, net.eff.weight, net.hold_b, net.fast_w, net.v[-1].weight):
+        torch.nn.init.normal_(p, std=0.1)
+    return net
 
 
 def test_vtrace_on_policy_equals_lambda_return_and_stops_at_terminal():
@@ -73,212 +54,118 @@ def test_vtrace_on_policy_equals_lambda_return_and_stops_at_terminal():
     assert torch.allclose(vs, torch.tensor([[g0, g1, g2, g3]]))
 
 
+def test_the_actor_one_tick_at_a_time_and_the_learner_over_a_window_compute_the_same_state():
+    net = lively(Net("S", ctx=16)).eval()
+    n, L = 2, 40
+    bt = random_window(n, L)
+    bt["first"][0, 23] = True
+    cache, m, states = Cache(net, n, "cpu", dtype=torch.float32), bt["m0"].clone(), []
+    for t in range(1, L):
+        h, m = mem_tick(net, step(net, cache, bt["tok"][:, t], bt["pad"][:, t - 1], bt["sc"][:, t], bt["first"][:, t]), m)
+        states.append(h)
+    with torch.no_grad():
+        trained = unroll(net, bt)
+    played = torch.stack(states, 1)
+    assert trained.shape == (n, L, net.d) and not trained[:, 0].any()
+    assert torch.allclose(trained[:, 1:], played, atol=2e-4)
+    assert not torch.allclose(played[:, -1], played[:, -2], atol=1e-2)
+    ef, since = torch.rand(n, EFF * NB), torch.tensor([3, 0])
+    assert torch.allclose(net.act(trained[:, -1], ef, since), net.act(played[:, -1], ef, since), atol=2e-3)
+
+
+def test_a_checkpoint_from_before_the_unification_plays_as_it_did_at_a_lifes_start(tmp_path):
+    net = lively(Net("S", floor=0.002))
+    old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(WORLD)}
+    old.update({"rs_pi.weight": torch.randn(512, 3), "rs_pi.bias": torch.randn(512), "rs_v.weight": torch.randn(net.d, 3), "rs_v.bias": 0.1 * torch.randn(net.d),
+                "v.2.weight": 0.1 * torch.randn(2 * BINS, 512), "v.2.bias": torch.randn(2 * BINS), "reach.0.weight": torch.randn(4, 4), "wm.0.weight": torch.randn(4, 4),
+                "q.0.weight": torch.randn(4, 4), "nov.w1": torch.randn(4, 4)})
+    cfg = {"size": "S", "ctx": 256, "onpolicy": True, "button_floor": 0.002}
+    torch.save({"cfg": cfg, "net": old, "rl_updates": 7}, tmp_path / "old.pt")
+    new, state, fresh = load_net(tmp_path / "old.pt", "cpu")
+    assert new.floor == 0.002 and state["rl_updates"] == 7 and fresh and all(k.startswith(WORLD) for k in fresh)
+    h, ef, since = torch.randn(5, net.d), torch.rand(5, EFF * NB), torch.tensor([0, 1, 4, 9, 40])
+    y = F.gelu(F.linear(h, old["pi.0.weight"], old["pi.0.bias"]) + F.linear(ef, old["eff.weight"], old["eff.bias"]) + old["rs_pi.bias"])
+    pad = F.linear(y, old["pi.2.weight"], old["pi.2.bias"]) + 4 * torch.tanh((h @ old["fast_w"].T + old["fast_b"]) / 4)
+    sw = F.linear(y, old["sw.weight"], old["sw.bias"]) + torch.where(since > 0, old["hold_b"][since.clamp(1, 32) - 1], 0.0)[:, None]
+    assert torch.allclose(new.act(h, ef, since), torch.cat([pad, sw], -1), atol=1e-4)
+    value = F.linear(F.gelu(F.linear(h + old["rs_v.bias"], old["v.0.weight"], old["v.0.bias"])), old["v.2.weight"][:BINS], old["v.2.bias"][:BINS])
+    assert torch.allclose(new.v(h), value, atol=1e-4)
+    torch.save({"cfg": cfg | {"objective_prices": [50.0, 0.0]}, "net": old}, tmp_path / "events.pt")
+    two_heads, _, fresh = load_net(tmp_path / "events.pt", "cpu")
+    assert "v.2.weight" in fresh and not two_heads.v[-1].weight.any()
+    torch.save({"cfg": {"size": "S", "ctx": 256}, "net": old}, tmp_path / "fixed.pt")
+    with pytest.raises(SystemExit, match="learned hold"):
+        load_net(tmp_path / "fixed.pt", "cpu")
+    torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 3}, tmp_path / "new.pt")
+    again, state, fresh = load_net(tmp_path / "new.pt", "cpu")
+    assert not fresh and again.floor == 0.002 and all(torch.equal(v, again.state_dict()[k]) for k, v in net.state_dict().items())
+
+
 def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
-    n, d, T = 1, 384, 6
-    tp = Tape(str(tmp_path / "t"), n, d, 64, create=True, meta={"screen_fields": SCREEN_FIELDS})
+    T = 6
+    tp = Tape(tmp_path / "t", 1, 64, create=True)
     for t in range(EFF + T + 1):
-        tp.open(t)
-        tp.fill(t, np.zeros((n, d), np.float16), np.array([[12] + [0] * NB], np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
-                np.zeros(n, np.int32), np.ones(n, bool), np.zeros((n, 2), np.float16))
+        tick(tp, t)
     hit = EFF + 3
-    tp.pay(hit, 0, 1.0, objective=2, progress=1)
-    rows = np.arange(EFF + T + 1)
-    outcome = tp.outcomes(rows, 0)
-    assert (outcome[:hit] == 1).all() and np.isnan(outcome[hit:]).all()
-    bt = {k: torch.as_tensor(np.asarray(getattr(tp, k))[rows][None, :, 0]) for k in ("h", "pad", "mu", "rew", "lid", "fresh", "lit", "cut", "ok", "rs")}
-    q = parts(Net("S"), TwoHot(), bt, EFF, 0.99)
-    assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1]
+    assert tp.pay(hit, 0, EVENTS.index("objective")) and tp.pay(hit, 0, EVENTS.index("progress"), 2)
+    bt = window(tp, 0, EFF, T, EFF)
+    net = Net("S")
+    q = parts(net, TwoHot(), bt, torch.zeros(1, EFF + T + 1, net.d), EFF, PRICES, 0.99)
+    assert q["r"][0].nonzero().flatten().tolist() == [hit - EFF - 1] and abs(float(q["r"][0, hit - EFF - 1]) - 50.2) < 1e-4
+    assert q["valid"].all() and (q["disc"] == 0.99).all()
 
 
 def test_end_cuts_the_death_row_and_drops_the_rest_of_that_life(tmp_path):
-    tp = Tape(str(tmp_path / "t"), 1, 8, 64, create=True)
-    for t in range(10):
-        tp.open(t)
-        tp.fill(t, np.zeros((1, 8), np.float16), np.zeros((1, 1 + NB), np.uint8), np.zeros((1, NA + 1), np.float16), np.ones(1, bool), np.ones(1, bool),
-                np.full(1, 0 if t < 9 else 1, np.int32), np.ones(1, bool), np.zeros((1, 2), np.float16))
-    tp.end(4, 9, 0)
-    assert np.asarray(tp.cut)[:, 0].nonzero()[0].tolist() == [4]
-    assert np.asarray(tp.ok)[:10, 0].tolist() == [True] * 5 + [False] * 4 + [True]
-    outcome = tp.outcomes(np.arange(10), 0)
-    assert (outcome[:4] == 0).all() and np.isnan(outcome[4:]).all()
+    tp = Tape(tmp_path / "t", 1, 64, create=True)
+    for t in range(EFF + 10):
+        tick(tp, t, lid=0 if t < EFF + 9 else 1)
+    tp.end(EFF + 4, EFF + 9, 0)
+    assert np.asarray(tp.cut)[:, 0].nonzero()[0].tolist() == [EFF + 4]
+    assert np.asarray(tp.ok)[EFF:EFF + 10, 0].tolist() == [True] * 5 + [False] * 4 + [True]
+    bt = window(tp, 0, EFF, 9, EFF)
+    net = Net("S")
+    q = parts(net, TwoHot(), bt, torch.zeros(1, EFF + 10, net.d), EFF, PRICES, 0.9)
+    assert q["r"][0].tolist() == [0, 0, 0, -1.0, 0, 0, 0, 0, 0]
+    assert q["valid"][0].tolist() == [True] * 4 + [False] * 5 and q["disc"][0, 3] == 0 and q["disc"][0, 2] == 0.9
 
 
-def test_reach_pays_only_new_ground_and_refit_keeps_the_best():
-    torch.manual_seed(0)
-    net = Net("S").eval()
-    H = torch.randn(40, net.d)
-    path = torch.cat([H[:20], H[:20].flip(0)])
-    rc = Reach(1, torch.device("cpu"))
-    gains = [float(rc.step(net, path[t:t + 1], np.ones(1, bool))[0]) for t in range(len(path))]
-    d = reach_path(net.reach(path).detach())
-    assert abs(sum(gains) - float(d.max())) < 1e-4
-    assert abs(float(rc.best[0]) - float(d.max())) < 1e-4
-    best = float(rc.best[0])
-    rc.refit(net)
-    assert abs(float(rc.best[0]) - best) < 1e-4
-
-
-def test_reach_pairs_skip_dark_frames_but_not_life_changes():
-    from couch.agent.one import next_lit
-    lit = torch.tensor([[1, 0, 0, 1, 1, 0, 1]], dtype=torch.bool)
-    lid = torch.tensor([[0, 0, 0, 0, 1, 1, 1]])
-    nxt, near = next_lit(lit, lid)
-    assert near[0].tolist() == [True, False, False, False, True, False, False]
-    assert nxt[0, 0] == 3 and nxt[0, 4] == 6
-
-
-def test_switch_choice_matches_its_recorded_probabilities_and_starts_at_a_quarter():
-    from couch.agent.one import logp, logp_probs, probs, sample
-    torch.manual_seed(1)
-    net = Net("S").eval()
-    h, e = torch.randn(4000, net.d), torch.zeros(4000, EFF * NB)
-    with torch.no_grad():
-        lg = net.act(h, e)
-        pad, sw = sample(lg)
-        assert abs(float(sw.float().mean()) - 0.25) < 0.03
-        assert torch.allclose(logp(lg, pad, sw), logp_probs(probs(lg), pad, sw), atol=1e-4)
-        assert torch.allclose(logp(lg[:1], pad[:1], torch.tensor([False])), torch.log(torch.tensor([0.75])), atol=1e-3)
-
-
-def test_repeated_pad_sums_the_two_physical_choices_for_both_policies():
-    from couch.agent.one import STICK, logp, logp_probs, probs
-    pad = torch.tensor([[2, 0, 1, 0, 0, 1, 0, 0]])
-    draw, hold = torch.tensor([True]), torch.tensor([False])
-    lg = torch.linspace(-1.0, 1.0, NA + 1)[None].requires_grad_()
-    pp = probs(lg)
-    joint = torch.stack([logp(lg, pad, hold), logp(lg, pad, draw)])
-    expected = joint.exp().sum(0)
-    for flag in (draw, hold):
-        assert torch.allclose(logp(lg, pad, flag, repeat=draw).exp(), expected)
-        assert torch.allclose(logp_probs(pp, pad, flag, repeat=draw).exp(), expected)
-    g, = torch.autograd.grad(logp(lg, pad, hold, repeat=draw).sum(), lg, retain_graph=True)
-    ref, = torch.autograd.grad(expected.log().sum(), lg)
-    assert torch.allclose(g, ref, atol=1e-7)
-    assert g[0, :STICK].abs().sum() > 0
-    assert torch.allclose(logp(lg, pad, draw, repeat=hold), joint[1])
-
-
-def test_executed_credit_needs_a_known_previous_pad_and_a_free_switch():
-    T = 8
-    L = EFF + T + 1
-    bt = dict(h=torch.zeros(1, L, 384), pad=torch.zeros(1, L, 1 + NB, dtype=torch.uint8), lid=torch.zeros(1, L, dtype=torch.long),
-              fresh=torch.zeros(1, L, dtype=torch.bool), cut=torch.zeros(1, L, dtype=torch.bool), ok=torch.ones(1, L, dtype=torch.bool),
-              mu=torch.full((1, L, NA + 1), .25), rew=torch.zeros(1, L), lit=torch.ones(1, L, dtype=torch.bool))
-    bt["pad"][:, EFF + 1:, 1] = 1
-    bt["ok"][:, EFF + 1] = False
-    bt["cut"][:, EFF + 2] = True
-    bt["lid"][:, EFF + 4:] = 1
-    bt["mu"][:, EFF + 5, NA] = 0
-    bt["mu"][:, EFF + 6, NA] = 1
-    net, th = Net("S"), TwoHot()
-    q = parts(net, th, bt, EFF, .99, executed_credit=True)
-    assert q["repeat"].tolist() == [[True, False, False, False, False, False, False, True]]
-    old = parts(net, th, bt, EFF, .99)["lp"]
-    assert (q["lp"][q["repeat"]] > old[q["repeat"]]).all()
-    assert torch.equal(q["lp"][~q["repeat"]], old[~q["repeat"]])
-
-    net.cfg["onpolicy"] = True
-    bt["since"] = torch.ones(1, L)
-    bt["mu"][:, EFF, NA] = .005
-    committed = parts(net, th, bt, EFF, .99)
-    assert committed["lp"][0, 0] == 0
-    clock, = torch.autograd.grad(committed["lp_net"][0, 0], net.hold_b)
-    assert clock[0] < 0
-    from couch.agent.one import pack_proposal, rl_loss
-    bt["sug"] = pack_proposal(torch.tensor([13] + [0] * NB)).expand(1, L)
-    bt["wmix"] = torch.zeros(1, L)
-    bt["wbab"] = torch.zeros(1, L)
-    bt["wmix"][0, EFF + 1] = 1.
-    bt["fresh"][0, EFF + 1] = bt["ok"][0, EFF + 1] = True
-    loss, _, _, valid, _ = rl_loss(net, th, bt, EFF)
-    assert not valid[0, 1] and loss.isfinite()
-    grad, = torch.autograd.grad(loss, net.fast_b)
-    assert grad.isfinite().all()
-
-
-def test_reach_restarts_after_a_dark_run_and_rare_places_pay_more():
-    torch.manual_seed(0)
-    net = Net("S").eval()
-    H = torch.randn(30, net.d)
-    rc = Reach(1, torch.device("cpu"), gap=3)
-    lit = [True] * 10 + [False] * 3 + [True] * 17
-    for t in range(30):
-        rc.step(net, H[t:t + 1], np.array([lit[t]]))
-    seg = reach_path(net.reach(H[13:]).detach())
-    assert abs(float(rc.best[0]) - float(seg.max())) < 1e-4
-    rr = Reach(1, torch.device("cpu"), rare=5000)
-    rr.remember(net.reach(H[:1].repeat(2000, 1) + 0.01 * torch.randn(2000, net.d)).detach())
-    assert float(rr.rarity(net.reach(H[:1]).detach())[0]) < float(rr.rarity(net.reach(H[5:6]).detach())[0])
-
-
-def test_new_places_pay_once_and_not_on_the_way_back():
-    torch.manual_seed(0)
-    net = Net("S").eval()
-    H = torch.randn(20, net.d) * 3
-    rc = Reach(1, torch.device("cpu"), tau=1e-3, smooth=1)
-    gains = [float(rc.step(net, H[t:t + 1], np.ones(1, bool), [t])[0]) for t in range(20)]
-    back = [float(rc.step(net, -H[t:t + 1], np.ones(1, bool), [t])[0]) for t in range(19, -1, -1)]
-    assert sum(gains) == 19 and sum(back) == 0
-
-
-def test_rarity_stays_finite_when_the_screen_freezes():
-    torch.manual_seed(0)
-    net = Net("S").eval()
-    rr = Reach(1, torch.device("cpu"), rare=5000, sub=1.0)
-    still = net.reach(torch.randn(1, net.d)).detach()
-    rr.remember(net.reach(torch.randn(1200, net.d)).detach())
-    for _ in range(300):
-        rr.remember(still.repeat(8, 1))
-    assert rr.med > 0 and torch.isfinite(rr.rarity(still)).all() and torch.isfinite(rr.rarity(net.reach(torch.randn(4, net.d)).detach())).all()
+def test_the_one_reward_is_the_tapes_screen_events_at_the_learners_prices():
+    ev = torch.tensor([[[1.0, 0, 0], [0, 3, 0], [0, 0, 2], [0, 0, 0]]])
+    cut = torch.tensor([[False, False, False, True]])
+    assert torch.allclose(rewards(ev, cut, PRICES), torch.tensor([[50.0, 0.3, -0.4, -1.0]]))
+    assert not rewards(ev, cut, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0)).any()
+    r = returns(np.array([0.0, 0.0, 5.0, 0.0, 7.0]), np.array([False, False, False, True, False]), np.zeros(5, int), 1.0)
+    assert r.tolist() == [5.0, 5.0, 0.0, 0.0, 0.0]
 
 
 def test_delayed_counter_credit_keeps_play_between_award_and_confirmation(tmp_path):
     from couch.agent.hud import Ledger
-    from couch.agent.one import returns
-    from scripts.one import Keep, record_pay
 
-    tape = Tape(str(tmp_path / "t"), 1, 1, 64, create=True)
-    keep = Keep(tmp_path, 1, 32)
+    tape = Tape(tmp_path / "t", 1, 64, create=True)
     hud = Ledger(1, star_hold=2, star_sure=12)
-    received = np.ones(1, bool)
-    pad = np.zeros((1, NB + 1), np.uint8)
-    first = np.zeros(1, bool)
-    amounts, receipts, readiness = [], [], []
+    amounts, readiness = [], []
+    pad = np.tile(STILL_PAD, (1, 1))
     for t in range(26):
         tape.open(t)
-        first[0] = t == 12
-        lid = np.array([int(t >= 12)], np.int32)
         total = int(t >= 3) + int(t >= 7)
         dark = 10 <= t < 12
         for i, row, kind, amount in hud.step(t, [0], [total], [False], [dark]):
             assert kind == "star"
             amounts.append((row, amount))
-            receipts.append(record_pay(tape, keep, row, i, 50.0, objective=True))
-        if t == 9:
-            pad[0, 1] = 1
-        elif t == 10:
-            pad[0, 1] = 0
-        keep.add(t, np.zeros_like(keep.tok[0]), pad, np.zeros_like(keep.sc[0]), first, ~np.array([dark]), lid)
-        tape.fill(t, np.zeros((1, 1)), pad, np.zeros((1, NA + 1)), received, ~np.array([dark]), lid, received,
-                  np.zeros((1, 2)), settled=hud.settled(t, 0))
-        readiness.append(tape.ready(0))
+            assert tape.pay(row, i, EVENTS.index("objective"))
+        pad[0, 1] = t == 9
+        tape.fill(t, np.zeros((1, *GRID, K), np.int8), pad, np.zeros((1, NA + 1)), np.zeros((1, NMEM)), np.zeros((1, NSC)), [t == 12], [not dark], [True], [int(t >= 12)], [0], [True],
+                  settled=hud.settled(t, 0))
+        readiness.append(tape.ready().copy())
     assert amounts == [(3, 1), (7, 1)]
-    assert receipts == [{"clip_queued": True, "taped": True, "source_life": 0}] * 2
     assert readiness[18] == 3 and readiness[-1] > 12
     assert tape.ok[:tape.t, 0].all() and not tape.cut[:tape.t, 0].any()
-    assert tape.pad[9, 0, 1] and tape.lid[9, 0] == 0
-    assert tape.lid[12, 0] == 1 and tape.rew[12:tape.t, 0].sum() == 0
-    r = returns(tape.rew[:tape.t, 0], tape.cut[:tape.t, 0], tape.lid[:tape.t, 0], 1.0, tape.ok[:tape.t, 0])
+    assert tape.pad[9, 0, 1] and tape.lid[9, 0] == 0 and tape.lid[12, 0] == 1
+    assert tape.ev[:tape.t, 0, 0].nonzero()[0].tolist() == [3, 7] and not tape.ev[12:tape.t].any()
+    r = returns(50.0 * np.asarray(tape.ev[:tape.t, 0, 0], np.float32), tape.cut[:tape.t, 0], tape.lid[:tape.t, 0], 1.0, tape.ok[:tape.t, 0])
     assert r[2] == 100 and r[6] == 50 and r[7] == 0
-    keep.close()
-    for award in (3, 7):
-        with np.load(next(keep.dir.glob(f"*_award{award}.npz"))) as clip:
-            assert int(clip["end"]) == 12
-            assert clip["star"] and clip["rew"][award - int(clip["start"])] == 50
-    reopened = Tape(str(tmp_path / "t"))
-    assert reopened.ready(0) == readiness[-1]
-    np.save(tmp_path / "t" / "head.npy", np.array([tape.t], np.int64))
-    assert Tape(str(tmp_path / "t")).ready(5) == tape.t - 5
+    reopened = Tape(tmp_path / "t")
+    assert reopened.native and reopened.ready() == readiness[-1]
 
 
 def test_objective_rebound_needs_a_new_session_record():
@@ -297,143 +184,6 @@ def test_objective_rebound_needs_a_new_session_record():
     assert awards == [(0, 18, "star", 2), (0, 30, "star", 1)]
 
 
-def test_legacy_rebound_preserves_raw_evidence_and_independent_progress(tmp_path):
-    from couch.agent.one import OBJECTIVE_SC, SCREEN_FIELDS
-
-    prices = dict(coin=.1, star=50., pain=0., death=0.)
-    tape = Tape(str(tmp_path), 1, 1, 501, create=True, meta=dict(brain=True, reward=prices, screen_fields=SCREEN_FIELDS))
-    tape.head[:] = 500
-    tape.first[0] = True
-    tape.sc[:, 0, OBJECTIVE_SC] = .25
-    tape.sc[310:330, 0, OBJECTIVE_SC] = 0.
-    tape.sc[405:, 0, OBJECTIVE_SC] = .5
-    rows = np.array([325, 400])
-    tape.won[rows, 0], tape.rew[rows, 0], tape.screen[325, 0, 4] = [1, 2], [50.2, 50.], 2
-    assert tape.use_reward(prices, events=True)
-    assert tape.awards(rows, 0, 50.).tolist() == [False, True]
-    assert tape.read("won", rows, 0).tolist() == [0, 2] and tape.won[325, 0] == 1
-    np.testing.assert_allclose(tape.read("rew", rows, 0), [.2, 50.])
-
-
-def test_move_forecast_target_is_pay_to_the_next_decision_plus_the_value_there():
-    import torch
-    from types import SimpleNamespace
-    from couch.agent.memory import ACTIONS, CELLS
-    from couch.agent.one import NB, q_loss
-
-    B, N, d, g = 1, 7, 4, .9
-    q = torch.nn.Linear(d + 3, ACTIONS)
-    torch.nn.init.zeros_(q.weight)
-    torch.nn.init.zeros_(q.bias)
-    z = lambda *shape, dtype=torch.float32: torch.zeros(B, N, *shape, dtype=dtype)
-    bt = dict(h=z(d), pad=z(1 + NB, dtype=torch.uint8), deep=z(), rec=z(), fresh=z(dtype=torch.bool), ok=torch.ones(B, N, dtype=torch.bool), cut=z(dtype=torch.bool),
-              lid=z(dtype=torch.int32), lit=torch.ones(B, N, dtype=torch.bool), rew=z())
-    bt["pad"][..., 0] = int(CELLS[3])
-    bt["fresh"][0, [0, 3, 5]] = True
-    bt["rew"][0, 2], bt["rew"][0, 4] = 1., 2.
-    bt["cut"][0, 6] = True
-    ahead = torch.tensor([[0., 0., 0., 10., 0., 20., 0.]])
-    loss, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
-    want = [g * 1. + g ** 3 * 10., 2. + g ** 2 * 20., 0.]
-    assert st["q_rows"] == 3 and abs(st["q_target"] - sum(want) / 3) < 1e-5 and abs(st["q_hold"] - (3 + 2 + 1) / 3) < 1e-6
-    loss.backward()
-    assert q.bias.grad[3] != 0 and q.bias.grad[4] == 0
-    bt["e"] = torch.arange(N, dtype=torch.float16)[None, :, None].repeat(B, 1, d)
-    bt["e"][0, 4] = bt["e"][0, 3]
-    assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - (sum(want) - .5) / 3) < 1e-5
-    bt["lit"][0, 4] = False
-    assert abs(q_loss(SimpleNamespace(q=q), bt, 0, g, ahead, still=.5)[1]["q_target"] - sum(want) / 3) < 1e-5
-    bt["pad"][0, 3:5, 0] = 13
-    _, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
-    assert st["q_rows"] == 2 and abs(st["q_target"] - (want[0] + want[2]) / 2) < 1e-5
-    bt["pad"][0, 3:5, 0] = int(CELLS[3])
-    bt["ok"][0, 1] = False
-    bt["lid"][0, 6] = 1
-    bt["rew"][0, 6] = 50.
-    _, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
-    assert st["q_rows"] == 1 and abs(st["q_target"] - want[1]) < 1e-5
-    assert q_loss(SimpleNamespace(q=q), bt, 0, 0., ahead)[1]["q_target"] == 2.
-
-
-def test_a_life_is_charged_for_buttons_and_for_pictures_that_did_not_change():
-    from couch.agent.one import spent
-
-    pad = np.zeros((5, 1 + NB), np.uint8)
-    pad[1, 1], pad[1, 3], pad[2, 2], pad[3, 4] = 1, 1, 255, 1
-    e = np.arange(5, dtype=np.float16)[:, None].repeat(3, 1)
-    e[3] = e[2]
-    e[4] = e[2]
-    life = dict(pad=pad, e=e, lit=np.array([True, True, True, True, False]))
-    np.testing.assert_allclose(spent(life, .1, 1.), [0., 0., .2, 1., .1])
-
-
-def test_bootstrap_credits_the_button_and_its_next_picture_when_tape_wraps(tmp_path):
-    from couch.agent.one import bootstrap_panel
-
-    tape = Tape(str(tmp_path), 2, 1, 10, create=True)
-    for t in range(17):
-        row = t % tape.c
-        tape.h[row, :, 0] = t
-        tape.pad[row] = 0
-        tape.pad[row, 0, 1] = t % 2
-        tape.pad[row, 1, 1] = 255
-        tape.e[row, :, 0] = t // 3
-        tape.lit[row] = tape.ok[row] = True
-        tape.head[:] = t + 1
-        if t in (6, 16):
-            h, _, y = bootstrap_panel([tape], 0., 0, .25, 1.)
-            ticks = h[:, 0].astype(int).reshape(2, -1)
-            repeat = (ticks + 1) // 3 == ticks // 3
-            expected = -repeat.astype(float)
-            expected[0] -= .25 * (ticks[0] % 2)
-            np.testing.assert_array_equal(y.reshape(2, -1), expected)
-
-
-def test_new_event_prices_keep_recorded_depth_pay(tmp_path):
-    from couch.agent.one import SCREEN_FIELDS
-
-    old = dict(coin=.1, star=50., pain=.2, death=1., reach=0., deep=.1)
-    tape = Tape(str(tmp_path), 1, 1, 64, create=True, meta=dict(reward=old, screen_fields=SCREEN_FIELDS))
-    tape.head[:] = 40
-    for t in range(40):
-        tape.open(t)
-    tape.pay(3, 0, .2, progress=2)
-    tape.pay(3, 0, .3)
-    tape.pay(5, 0, -.4, lost=2)
-    tape.pay(7, 0, -1.)
-    tape.end(7, 9, 0)
-    tape.pay(11, 0, .7)
-    rows = np.array([3, 5, 7, 11, 12])
-    assert tape.use_reward(old) and tape.native_prices is None
-    assert tape.use_reward(old | dict(coin=1.))
-    np.testing.assert_allclose(tape.read("rew", rows, 0), [2.3, -.4, -1., .7, 0.], atol=1e-6)
-    assert tape.use_reward(old | dict(coin=1., pain=.5, death=3.))
-    np.testing.assert_allclose(tape.read("rew", rows, 0), [2.3, -1., -3., .7, 0.], atol=1e-6)
-    assert not tape.use_reward(old | dict(coin=1., deep=.2))
-    assert not Tape(str(tmp_path / "r"), 1, 1, 8, create=True, meta=dict(reward=old | dict(reach=.5), screen_fields=SCREEN_FIELDS)).use_reward(old | dict(coin=1.))
-
-
-def test_first_pass_covers_each_settled_transition_once_and_resumes(tmp_path):
-    from couch.agent.one import first_windows
-
-    tape = Tape(str(tmp_path), 2, 1, 40, create=True)
-    tape.h[:, :, 0] = np.arange(40)[:, None]
-    tape.head[:] = [33, 33, 27]
-    tape.first[0] = True
-    cursor, rng = {}, np.random.default_rng(1)
-    while batch := first_windows([tape], cursor, rng, 2, 11, 16, 400, True):
-        rows, burn, left, updates = batch
-        for i, (key, body, start, end) in enumerate(updates):
-            assert cursor[key][body] == start
-            np.testing.assert_array_equal(rows["h"][i, burn:-1, 0], np.arange(start, end))
-            if start == 0:
-                assert left == EFF and not rows["lit"][i, :left].any()
-            cursor[key][body] = end
-    np.testing.assert_array_equal(cursor[tape.key], [32, 26])
-    tape.head[:] = [35, 35, 27]
-    assert first_windows([tape], cursor, rng, 2, 11, 16, 400, True)[-1] == [(tape.key, 0, 32, 34)]
-
-
 def test_a_count_read_before_the_session_settled_is_not_a_gain_later():
     from couch.agent.hud import Ledger
 
@@ -447,38 +197,20 @@ def test_a_count_read_before_the_session_settled_is_not_a_gain_later():
 
 def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
     from couch.agent.hud import Ledger
-    from couch.agent.one import tape_windows
 
     hud = Ledger(2, star_hold=2, star_sure=300)
-    tape = Tape(str(tmp_path), 2, 1, 64, create=True)
-    for t in range(50):
+    tape = Tape(tmp_path / "t", 2, 256, create=True)
+    for t in range(200):
         tape.open(t)
         hud.step(t, [0, 0], [int(t >= 4), 0], [True, True], [False, False])
-        tape.fill(t, [[0], [1]], np.zeros((2, NB + 1)), np.zeros((2, NA + 1)), [True, True], [True, True],
-                  [0, 0], [True, True], [[0, 0], [0, 0]], settled=hud.settled(t, t - tape.c + 1))
-    assert np.array_equal(tape.ready(0), [4, 48])
-    batch = tape_windows([tape], np.random.default_rng(41), 32, 8, lag=0)
-    assert (batch["h"] == 1).all()
-    assert hud.settled(69, 6) == [68, 68]
-
-
-def test_incomplete_clip_is_never_published(tmp_path, monkeypatch):
-    import pytest
-    from scripts.one import Keep, record_pay
-
-    def fail(file, **data):
-        file.write(b"partial")
-        raise OSError("out of space")
-
-    monkeypatch.setattr(np, "savez", fail)
-    keep = Keep(tmp_path, 1, 1)
-    keep.t = 60
-    assert keep.save(0, 99, 0, 10) is None and keep.record == 0
-    keep.add(0, keep.tok[0], keep.pad[0], keep.sc[0], [True], [True], [2])
-    assert record_pay(None, keep, 0, 0, 50, objective=True) == {"clip_queued": True, "taped": None, "source_life": 2}
-    with pytest.raises(OSError, match="out of space"):
-        keep.close()
-    assert not list(keep.dir.glob("*.npz"))
+        tape.fill(t, np.zeros((2, *GRID, K), np.int8), np.tile(STILL_PAD, (2, 1)), np.zeros((2, NA + 1)), np.zeros((2, NMEM)), np.array([[0] * NSC, [1] * NSC]), [False] * 2, [True] * 2,
+                  [True] * 2, [0, 0], [0, 0], [True, True], settled=hud.settled(t, t - tape.c + 1))
+    assert np.array_equal(tape.ready(), [4, 198])
+    picks = pick_windows([tape], np.random.default_rng(41), 32, 8, EFF)
+    assert {b for _, b, _ in picks} == {1} and all(s - EFF >= 64 and s + 8 < 198 for _, _, s in picks)
+    batch = stack_windows([read_window(tp, b, s, 8, EFF) for tp, b, s in picks])
+    assert (batch["sc"] == 1).all() and batch["tok"].shape == (32, EFF + 9, *GRID, K) and batch["m0"].shape == (32, NMEM)
+    assert hud.settled(469, 206) == [468, 468]
 
 
 def test_counter_and_death_sources_stay_unsettled_across_darkness():
@@ -500,204 +232,229 @@ def test_counter_and_death_sources_stay_unsettled_across_darkness():
     assert death.sure(0, 84) == 85
 
 
-def all_pads():
-    from couch.agent.one import STICK
-    grid = torch.cartesian_prod(torch.arange(STICK), *[torch.arange(2)] * NB)
-    return grid.to(torch.uint8)
-
-
-def test_mixture_of_net_babble_and_memory_is_a_distribution_that_favours_the_suggestion():
-    from couch.agent.memory import ACTIONS, WILD, pads_of
-    from couch.agent.one import mix_logp, pad_logp, policy
-    torch.manual_seed(0)
-    pads = all_pads()
-    lg = torch.randn(NA + 1)
-    p, b, _ = policy(lg)
-    lp = pad_logp(p.expand(len(pads), -1), b.expand(len(pads), -1), pads)
-    assert abs(float(lp.logsumexp(0))) < 1e-4
-    for sug in (0, 7, 13, ACTIONS - 1):
-        for wm, wb in ((0.475, 0.05), (0.0, 0.05), (0.0, 0.0)):
-            n = len(pads)
-            mix = (torch.full((n,), sug), torch.full((n,), wm), torch.full((n,), wb))
-            m = mix_logp(lp, pads, mix)
-            assert abs(float(m.logsumexp(0))) < 1e-4
-            target = torch.as_tensor(pads_of(np.array([sug]), NB)[0])
-            hit = (pads == target).all(-1)
-            assert float(m[hit].exp()) >= wm * (1 - WILD) - 1e-6
-            if wm == wb == 0:
-                assert torch.allclose(m, lp)
-
-
-def test_full_pad_probabilities_match_actor_draws_and_marginalize_unobserved_buttons(tmp_path):
-    from couch.agent.memory import ACTIONS, WILD, pads_of
-    from couch.agent.one import BABBLE_CELLS, BABBLE_PRESS, STICK, mix_logp, pack_proposal, pad_logp, policy, unpack_proposal
-
-    pads = all_pads()
-    codes = pack_proposal(pads)
-    assert codes.unique().numel() == STICK * 2 ** NB and torch.equal(unpack_proposal(codes), pads)
-    proposal = torch.tensor([13, 1, 1, 1, 0, 0, 0, 0, 0, 1], dtype=torch.uint8)
-    tag = pack_proposal(proposal)
-    lp_params = policy(torch.linspace(-1., 1., NA + 1))[:2]
-    def likelihood(a, code, wm, wb):
-        lp = pad_logp(*[x.expand(len(a), -1) for x in lp_params], a)
-        return mix_logp(lp, a, (torch.full_like(lp, int(code), dtype=torch.long), lp.new_tensor(wm), lp.new_tensor(wb))).exp()
-
-    base = likelihood(pads, -1, 0., 0.)
-    pressed = pads[:, 1:].bool()
-    babble = torch.where(pressed, torch.tensor(BABBLE_PRESS), 1 - torch.tensor(BABBLE_PRESS)).prod(-1)
-    babble *= torch.isin(pads[:, 0].long(), torch.tensor(BABBLE_CELLS)) / len(BABBLE_CELLS)
-    for code in (tag, ACTIONS - 1):
-        if code == tag:
-            component = (pads == proposal).all(-1).float()
-        else:
-            memory = torch.as_tensor(pads_of(np.arange(ACTIONS), NB))
-            component = ((pads[:, None] == memory).all(-1).sum(-1) * (WILD / ACTIONS)
-                         + (pads == memory[code]).all(-1) * (1 - WILD))
-        for wm, wb in ((1., 0.), (.45, .1)):
-            prob = likelihood(pads, code, wm, wb)
-            expected = (1 - wm - wb) * base + wb * babble + wm * component
-            torch.testing.assert_close(prob, expected, atol=2e-7, rtol=1e-5)
-            torch.testing.assert_close(prob.sum(), torch.tensor(1.))
-            partial = proposal.clone()
-            partial[[1, 2, NB]] = 255
-            compatible = ((pads == partial) | (partial == 255)).all(-1)
-            torch.testing.assert_close(likelihood(partial[None], code, wm, wb)[0], expected[compatible].sum())
-            by_stick = expected.reshape(STICK, -1).sum(-1)
-            torch.testing.assert_close(likelihood(torch.arange(STICK)[:, None], code, wm, wb), by_stick)
-
-    rng = np.random.default_rng(3782)
-    n = 60000
-    u = rng.random(n)
-    chosen = torch.from_numpy(rng.choice(len(pads), size=n, p=(base.double() / base.double().sum()).numpy()))
-    draw = pads[chosen].clone()
-    count = int((u < .1).sum())
-    draw[u < .1, 0] = torch.as_tensor(rng.choice(BABBLE_CELLS, count), dtype=draw.dtype)
-    draw[u < .1, 1:] = torch.as_tensor(rng.random((count, NB)) < BABBLE_PRESS, dtype=draw.dtype)
-    draw[(u >= .1) & (u < .55)] = unpack_proposal(tag)
-    expected = likelihood(pads, tag, .45, .1)
-    assert abs((draw == proposal).all(-1).float().mean() - expected[(pads == proposal).all(-1)][0]) < .007
-    torch.testing.assert_close(draw[:, 1:].float().mean(0), (expected[:, None] * pressed).sum(0), atol=.008, rtol=0)
-    net_lp = torch.tensor([-70.], requires_grad=True)
-    impossible = mix_logp(net_lp, pads[:1], (tag, torch.tensor(1.), torch.tensor(0.)))
-    assert impossible.isneginf().all()
-    impossible.exp().sum().backward()
-    assert net_lp.grad.item() == 0.
-
-    tape = Tape(str(tmp_path), 1, 8, 3, create=True)
-    tape.sug[0, 0] = int(tag)
-    assert int(Tape(str(tmp_path)).sug[0, 0]) == tag
-    np.save(tmp_path / "sug.npy", np.array([[ACTIONS - 1], [-1], [0]], np.int8))
-    assert Tape(str(tmp_path)).sug[:, 0].tolist() == [ACTIONS - 1, -1, 0]
-
-
-def test_importance_ratio_is_one_on_every_source_when_learner_equals_actor():
-    from couch.agent.one import logp, logp_probs, probs, sample
+def test_switch_choice_matches_its_recorded_probabilities_and_starts_at_a_quarter():
     torch.manual_seed(1)
-    net = Net("S")
+    net = Net("S").eval()
+    h, e = torch.randn(4000, net.d), torch.zeros(4000, EFF * NB)
     with torch.no_grad():
-        net.hold_b.copy_(torch.tensor([-8.0] * 3 + [8.0] * 29))
-    B, T = 4, 24
-    h = torch.randn(B, T, net.d)
-    since = torch.randint(1, 9, (B, T))
-    ef = torch.zeros(B, T, EFF * NB)
-    lg = net.act(h, ef, None, since)
-    pad, sw = sample(lg)
-    sug = torch.randint(-1, 18, (B, T))
-    wm = torch.where(sug >= 0, 0.475, 0.0)
-    wb = torch.full((B, T), 0.05)
-    from couch.agent.memory import pads_of
-    take = torch.rand(B, T) < 0.5
-    mem_pad = torch.as_tensor(pads_of(sug.clamp(min=0).flatten().numpy(), NB)).view(B, T, -1)
-    pad = torch.where((take & (sug >= 0))[..., None], mem_pad, pad)
-    mix = (sug, wm, wb)
-    lp = logp(lg, pad, sw, None, mix)
-    lmu = logp_probs(probs(lg), pad, sw, None, mix)
-    assert torch.allclose(lp, lmu, atol=1e-3)
-    assert ((lp - logp_probs(probs(lg), pad, sw)).abs() > 1e-2).any()
+        lg = net.act(h, e)
+        pad, sw = sample(lg)
+        assert abs(float(sw.float().mean()) - 0.25) < 0.03
+        assert torch.allclose(logp(lg, pad, sw), logp_probs(probs(lg), pad, sw), atol=1e-4)
+        assert torch.allclose(logp(lg[:1], pad[:1], torch.tensor([False])), torch.log(torch.tensor([0.75])), atol=1e-3)
+        assert (kl_probs(probs(lg), lg).abs() < 1e-5).all()
+        loose = policy(lg, 0.2)[1]
+        assert loose.min() >= 0.2 and loose.max() <= 0.8
 
 
 def test_hold_bias_reproduces_the_four_tick_clock_and_ignores_unknown_holds():
-    from couch.agent.one import policy
     net = Net("S")
     with torch.no_grad():
         net.hold_b.copy_(torch.tensor([-8.0] * 3 + [8.0] * 29))
         net.sw.weight.zero_()
         net.sw.bias.zero_()
-    h = torch.randn(6, net.d)
-    s = policy(net.act(h, torch.zeros(6, EFF * NB), None, torch.tensor([1, 2, 3, 4, 9, 0])))[2]
+        h = torch.randn(6, net.d)
+        s = policy(net.act(h, torch.zeros(6, EFF * NB), torch.tensor([1, 2, 3, 4, 9, 0])))[2]
     assert (s[:3] < 0.011).all() and (s[3:5] > 0.989).all() and abs(float(s[5]) - 0.5) < 1e-3
 
 
-def test_load_keeps_the_decision_rule_and_floor_of_the_checkpoint(tmp_path):
-    from couch.agent import one
-    net = Net("S")
-    net.cfg.update(onpolicy=True, button_floor=0.002)
-    torch.save({"cfg": net.cfg, "net": net.state_dict()}, tmp_path / "c.pt")
-    try:
-        loaded, _, _ = one.load_net(tmp_path / "c.pt", "cpu")
-        assert loaded.cfg.get("onpolicy") is True and one.BUTTON_FLOOR[0] == 0.002
-    finally:
-        one.set_button_floor(0.01)
-    torch.save({"cfg": {"size": "S", "ctx": 256}, "net": net.state_dict()}, tmp_path / "d.pt")
-    loaded, _, _ = one.load_net(tmp_path / "d.pt", "cpu")
-    assert not loaded.cfg.get("onpolicy") and one.BUTTON_FLOOR[0] == 0.01
-
-
-def test_discovery_ignores_views_from_the_last_seconds_and_old_lives_and_waits_after_camera_presses():
-    from couch.agent.one import Seen
-    torch.manual_seed(2)
-    seen = Seen(2, "cpu", ring=8, every=1, recent=3, quiet=2)
-    a, b = torch.nn.functional.normalize(torch.randn(2, 256), dim=-1)
-    place = torch.stack([a, a])
-    lit = np.array([True, True])
-    still = np.array([[12] + [0] * NB] * 2, np.uint8)
-    cam = still.copy()
-    cam[1, 4] = 1
-    bank = np.zeros(2, np.float32)
-    nov, quiet = seen.step(0, place, lit, still, bank)
-    assert np.allclose(nov, 1.0) and quiet.all()
-    for t in range(1, 3):
-        nov, quiet = seen.step(t, place, lit, still, bank)
-    assert np.allclose(nov, 1.0)
-    nov, quiet = seen.step(4, place, lit, cam, bank)
-    assert np.allclose(nov, 0.0, atol=1e-3) and quiet.tolist() == [True, False]
-    seen.reset(0)
-    nov, _ = seen.step(5, torch.stack([a, b]), lit, still, bank)
-    assert abs(nov[0] - 1.0) < 1e-3 and abs(nov[1] - (1 - float(a @ b))) < 1e-2
-    nov, _ = seen.step(6, place, lit, still, np.array([0.9, 0.0], np.float32))
-    assert abs(nov[0] - 0.1) < 1e-3
-
-
-def test_half_precision_memory_picks_and_nearest_match_full_precision():
-    from couch.agent.memory import Memory
+def test_a_pad_something_else_held_or_drew_teaches_the_switch_nothing():
     torch.manual_seed(3)
-    keys = torch.nn.functional.normalize(torch.randn(4000, 256), dim=-1)
-    m = Memory("cpu", k=32)
-    m.load({"keys": keys.half(), "act": torch.randint(0, 18, (4000,)), "ret": torch.rand(4000)})
-    place = torch.nn.functional.normalize(keys[:16] + 0.05 * torch.randn(16, 256), dim=-1)
-    near = m.nearest(place, np.arange(16))
-    full = (place @ keys.T).max(-1).values.numpy()
-    assert np.abs(near - full).max() < 5e-3 and m.keys.dtype == torch.float16
-    assert (m.choose(place, np.ones(16, bool)) >= 0).all()
-    base = torch.nn.functional.normalize(torch.randn(50, 256), dim=-1)
-    dup = torch.nn.functional.normalize(base.repeat_interleave(80, 0) + 2e-4 * torch.randn(4000, 256), dim=-1).half()
-    act, ret = torch.randint(0, 18, (4000,)), torch.rand(4000)
-    m.load({"keys": dup, "act": act, "ret": ret})
-    q = torch.nn.functional.normalize(base[:8] + 0.01 * torch.randn(8, 256), dim=-1)
-    ref = Memory("cpu", k=32)
-    ref.keys, ref.act, ref.ret = dup.float(), act, ret
-    assert (m.choose(q, np.ones(8, bool)) == ref.choose(q, np.ones(8, bool))).all()
+    L, P = EFF + 5, EFF
+    bt = random_window(1, L)
+    bt["fresh"][:] = False
+    bt["mu"][0, P, NA] = 0.005
+    net, th = lively(Net("S")), TwoHot()
+    h = torch.randn(1, L, net.d)
+    q = parts(net, th, bt, h, P, PRICES, 0.99)
+    assert abs(float(q["lp"][0, 0]) - float(torch.log(torch.tensor(0.99)))) < 1e-3
+    assert abs(float(q["lp"][0, 1]) - float(torch.log(1 - policy(q["lg"][0, 1])[2]))) < 1e-5 and float(q["lp"][0, 1]) < -0.02
+    grad, = torch.autograd.grad(q["lp"][0, 0], net.sw.bias, retain_graph=True)
+    assert grad.abs().sum() == 0
+    held = probs(q["lg"]).detach()
+    held[0, 0, NA] = 0.005
+    assert float(kl_probs(held, q["lg"])[0, 0].abs()) < 1e-5 and float(kl_probs(held, q["lg"] + 1.0)[0, 0]) > 0
 
 
-def test_memory_keeps_the_last_ticks_of_lives_that_ended_and_drops_only_open_ones(tmp_path):
-    from couch.agent.memory import build
-    n, T, horizon = 2, 40, 10
-    tp = Tape(str(tmp_path / "t"), n, 8, 64, create=True, meta={"screen_fields": SCREEN_FIELDS})
-    for t in range(T):
-        tp.open(t)
-        lid = np.array([0 if t < 35 else 1, 0], np.int32)
-        tp.fill(t, np.zeros((n, 8), np.float16), np.array([[22] + [0] * NB] * n, np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
-                lid, np.ones(n, bool), np.zeros((n, 2), np.float16), place=np.ones((n, 256), np.float16), course=np.full(n, 2, np.uint8))
-    tp.pay(20, 0, 1.0)
-    mem = build(None, [tp], {"discovery": "retrieval", "mean": None}, "cpu", horizon=horizon)
-    assert len(mem["keys"]) == 35 + 30
+def test_forecast_pairs_never_cross_a_death_a_restart_a_dropped_pad_or_a_dark_end():
+    B, P, T = 7, 2, 20
+    L = P + T + 1
+    bt = dict(lid=torch.zeros(B, L, dtype=torch.long), cut=torch.zeros(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), first=torch.zeros(B, L, dtype=torch.bool),
+              lit=torch.ones(B, L, dtype=torch.bool))
+    bt["cut"][1, 6] = True
+    bt["lid"][2, 7:] = 1
+    bt["ok"][3, 5] = False
+    bt["first"][4, 7] = True
+    bt["lit"][5, 6] = False
+    bt["lit"][6, 4] = False
+    rows = torch.full((B, 1), 4)
+    at, valid = forecast_pairs(bt, P, rows)
+    assert at[0, 0].tolist() == [4 + k for k in HORIZONS] and HORIZONS == (1, 2, 4, 8, 16)
+    assert valid[:, 0].tolist() == [[True] * 5, [True, True, False, False, False], [True, True, False, False, False], [True, False, False, False, False],
+                                    [True, True, False, False, False], [True, False, True, True, True], [False] * 5]
+    late = forecast_pairs(bt, P, torch.full((B, 1), L - 3))[1]
+    assert late[0, 0].tolist() == [True, True, False, False, False]
+
+
+def test_the_forecast_teaches_the_body_the_reward_teaches_only_the_policy_and_critic_and_the_anchor_alone_ties_them():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 20
+    bt = random_window(2, P + T + 1)
+    bt["ev"][0, P + 5, 0] = 1
+    h = unroll(net, bt)
+    loss, st = forecast_loss(net, h, bt, P, anchors=6)
+    body = dict(eyes=net.enc[0].weight, brain=net.blocks[0].qkv.weight, memory=net.mem.weight_hh_l0, action_in=net.inp_a.weight, forecaster=net.roll.weight_ih, decoder=net.dec.c3.weight)
+    heads = dict(policy=net.pi[2].weight, critic=net.v[2].weight)
+    grads = torch.autograd.grad(loss, list(body.values()) + list(heads.values()), allow_unused=True, retain_graph=True)
+    assert st["f_pairs"] > 0 and all(g is not None and float(g.abs().sum()) > 0 for g in grads[:len(body)]), st
+    assert all(g is None for g in grads[len(body):])
+    assert all(f"f{k}" in st and f"c{k}" in st for k in HORIZONS[:4]) and st["f_var"] > 0
+    loss, st = rl_loss(net, th, bt, h, P, PRICES)
+    grads = torch.autograd.grad(loss, list(body.values())[:4] + list(heads.values()), allow_unused=True, retain_graph=True)
+    assert all(g is not None and float(g.abs().sum()) > 0 for g in grads) and st["r_sum"] == 50.0
+    unanchored = rl_loss(net, th, bt, h, P, PRICES, kl_w=0.0)[0]
+    grads = torch.autograd.grad(unanchored, list(body.values())[:4] + list(heads.values()), allow_unused=True)
+    assert all(g is None or not g.any() for g in grads[:4]) and all(g is not None and float(g.abs().sum()) > 0 for g in grads[4:])
+    bt["pg"][:] = False
+    assert rl_loss(net, th, bt, unroll(net, bt), P, PRICES, ent_w=0.0, kl_w=0.0)[1]["pg"] == 0
+
+
+def test_a_shuffled_pad_is_another_anchors_pad():
+    torch.manual_seed(0)
+    net = lively(Net("S", ctx=32)).eval()
+    P, T = EFF, 20
+    bt = random_window(2, P + T + 1)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        a = forecast_loss(net, h, bt, P, anchors=6, gen=torch.Generator().manual_seed(5))[0]
+        b = forecast_loss(net, h, bt, P, anchors=6, gen=torch.Generator().manual_seed(5))[0]
+        c = forecast_loss(net, h, bt, P, anchors=6, gen=torch.Generator().manual_seed(5), shuffle=True)[0]
+    assert a == b and a != c
+
+
+def old_tape(path, cap=96, tokens=True, review=True):
+    path.mkdir()
+    shapes = {k: v for k, v in FIELDS.items() if k != "ev" and (tokens or k != "tok")}
+    arrays = {k: np.zeros((cap, 1) + shape, dt) for k, (shape, dt) in shapes.items()} | {"won": np.zeros((cap, 1), np.int32), "screen": np.zeros((cap, 1, 7), np.int16),
+                                                                                         "head": np.array([cap - 1, cap - 1], np.int64), "h": np.zeros((cap, 1, 4), np.float16)}
+    arrays["ok"][:], arrays["lit"][:] = True, True
+    arrays["won"][70, 0], arrays["screen"][71, 0, 4], arrays["screen"][72, 0, 5] = 3, 2, 1
+    for k, v in arrays.items():
+        np.save(path / f"{k}.npy", v)
+    (path / "meta.json").write_text(json.dumps({"n": 1, "d": 4, "cap": cap, "meta": {"id": "before", "brain": True, "tokens": tokens} | ({"record_high_objectives": True} if review else {})}))
+    return path
+
+
+def test_a_tape_from_before_the_unification_gives_the_same_fields_and_no_policy_credit(tmp_path):
+    tp = Tape(old_tape(tmp_path / "old"))
+    assert not tp.native and tp.key == "before" and tp.ready().tolist() == [95]
+    win = read_window(tp, 0, 70, 8, 4)
+    assert win["ev"].tolist() == [[0, 0, 0]] * 4 + [[1, 0, 0], [0, 2, 0], [0, 0, 1]] + [[0, 0, 0]] * 6 and not win["pg"]
+    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg"}
+    with pytest.raises(ValueError, match="frame tokens"):
+        Tape(old_tape(tmp_path / "blind", tokens=False))
+    with pytest.raises(ValueError, match="review"):
+        Tape(old_tape(tmp_path / "unreviewed", review=False))
+
+
+def test_an_objective_outlives_the_ring_and_its_rehearsal_ends_at_the_award(tmp_path):
+    tp = Tape(tmp_path / "t", 2, 128, create=True)
+    T, P, at = 8, EFF, 100
+    for t in range(120):
+        tick(tp, t, tok=np.full((2, *GRID, K), t % 100, np.int8), lid=int(t >= 60))
+    tp.pay(at, 1, EVENTS.index("objective"))
+    kept = Kept(tmp_path / "kept")
+    assert kept.offer(tp, 1, at, span=3 * (P + T)) and not kept.offer(tp, 1, at, span=3 * (P + T)) and len(kept) == 1
+    assert not kept.offer(tp, 0, 120, span=40) and not kept.offer(tp, 0, 121, span=40)
+    for t in range(120, 400):
+        tick(tp, t, lid=1)
+    assert not tp.live(at)
+    kept = Kept(tmp_path / "kept")
+    rng, ends = np.random.default_rng(0), set()
+    for _ in range(40):
+        win = kept.window(rng, T, P)
+        assert win["tok"].shape == (P + T + 1, *GRID, K) and win["m0"].shape == (NMEM,) and win["pg"]
+        ends.add(int(win["tok"][-1, 0, 0, 0]))
+        if ends and win["ev"][-1, 0] == 1:
+            assert win["tok"][-1, 0, 0, 0] == 0
+    assert 0 in ends and len(ends) > 3
+    short = Kept(tmp_path / "short")
+    assert short.offer(tp, 0, 399, span=4)
+    win = short.window(rng, T, P)
+    assert len(win["lit"]) == P + T + 1 and not win["lit"][:P + T - 4].any() and win["lit"][-5:].all() and (win["lid"][:P + T - 4] == -1).all() and not win["m0"].any()
+    bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, win]).items()}
+    net = Net("S")
+    assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, PRICES)[0].isfinite()
+
+
+def test_hindsight_names_the_drawn_pad_from_a_later_frame_and_teaches_the_eyes_through_that_frame():
+    torch.manual_seed(0)
+    net = lively(Net("S", ctx=32))
+    P, T = EFF, 20
+    bt = random_window(2, P + T + 1)
+    h, views = unroll(net, bt, P, views=True)
+    assert views.shape == h.shape and not views[:, 0].any()
+    assert not net.hind[-1].weight.any()
+    torch.nn.init.normal_(net.hind[-1].weight, std=0.05)
+    plain = forecast_loss(net, h, bt, P, anchors=T, gen=torch.Generator().manual_seed(3))
+    loss, st = forecast_loss(net, h, bt, P, anchors=T, gen=torch.Generator().manual_seed(3), views=views)
+    assert "hind" not in plain[1] and st["hind_pairs"] > 0 and st["hind"] > 0 and st["hind_prior"] > 0 and st["f_loss"] == plain[1]["f_loss"]
+    assert abs(float(loss - plain[0]) - st["hind"]) < 1e-4
+    later, head = torch.autograd.grad(loss - plain[0], [views, net.hind[0].weight], retain_graph=True)
+    assert float(later[:, P + 1:].abs().sum()) > 0 and not later[:, :P].any() and float(head.abs().sum()) > 0
+    bt["fresh"][:] = False
+    assert "hind" not in forecast_loss(net, h, bt, P, anchors=T, views=views)[1]
+    bt["fresh"][:] = True
+    with torch.no_grad():
+        true = forecast_loss(net, h, bt, P, anchors=T, gen=torch.Generator().manual_seed(4), views=views)[1]
+        mixed = forecast_loss(net, h, bt, P, anchors=T, gen=torch.Generator().manual_seed(4), views=views, shuffle=True)[1]
+    assert true["hind_pairs"] == mixed["hind_pairs"] and true["hind_prior"] == mixed["hind_prior"] and true["hind"] != mixed["hind"]
+
+
+def test_when_nothing_is_paid_the_policy_is_not_credited_with_the_critics_noise():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 20
+    bt = random_window(2, P + T + 1)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0)
+        st = rl_loss(net, th, bt, h, P, nothing, ent_w=0.0, kl_w=0.0, adv_sd=1e-6)[1]
+        assert st["r_sum"] == 0 and st["adv_sd_batch"] > 0 and st["pg"] == 0
+        quiet = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, kl_w=0.0, adv_sd=1e-6)[1]
+        assert quiet["r_sum"] == 0 and abs(quiet["pg"]) < 40 * quiet["adv_sd_batch"] / (0.05 * 0.1)
+        bt["ev"][0, P + 5, 0] = 1
+        paid = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, kl_w=0.0, adv_sd=5.0)[1]
+        assert paid["r_sum"] == 50.0 and abs(paid["pg"]) > 1e-3
+
+
+def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resumes_with_the_replay_it_was_owed(tmp_path):
+    from couch.agent.one import PARTS
+    from scripts.one import args, learn
+
+    torch.manual_seed(0)
+    net = Net("S")
+    torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "start.pt")
+    pool, rng = tmp_path / "pool", np.random.default_rng(0)
+    tp = Tape(pool / "A0", 2, 512, create=True)
+    for t in range(260):
+        tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0)
+    tp.pay(200, 1, EVENTS.index("objective"))
+    tp.meta["closed"] = True
+    tp.write_meta()
+    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "16", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0"]
+    learn(args(["--run", str(tmp_path / "learn"), "--ckpt", str(tmp_path / "start.pt"), "--updates", "3", *common]))
+    rows = [json.loads(x) for x in (tmp_path / "learn" / "learn.jsonl").read_text().splitlines()]
+    assert [r for r in rows if "kept_objective" in r] == [{"kept_objective": "A0", "body": 1, "at": 200}] and len(list((pool / "kept").glob("*.npz"))) == 1
+    trained, state, fresh = load_net(tmp_path / "learn" / "net.pt", "cpu")
+    assert state["updates"] == 3 and not fresh and state["rows"] == 520 and state["budget"] == 100 * 520 - 3 * 64 and state["prices"]["objective"] == 50.0
+    before, after = net.state_dict(), trained.state_dict()
+    assert all(sum(float((after[k] - before[k]).abs().sum()) for k in after if k.startswith(pre)) > 0 for pre in PARTS.values())
+    published = torch.load(pool / "policy.pt", weights_only=False)
+    assert published["updates"] == 3 and all(torch.equal(v, after[k]) for k, v in published["net"].items())
+    assert any(r.get("r_sum", 0) >= 50 for r in rows) and all(k in rows[-1] for k in ("f1", "c1", "f4", "hind", "kl", "g_body", "g_pi", "g_v"))
+    learn(args(["--run", str(tmp_path / "again"), "--ckpt", str(tmp_path / "learn" / "net.pt"), "--updates", "2", "--objective-pay", "5", *common]))
+    again = torch.load(tmp_path / "again" / "net.pt", weights_only=False)
+    assert again["updates"] == 5 and again["rows"] == 520 and again["budget"] == state["budget"] - 2 * 64
+    assert "v.2 (other prices)" in json.loads((tmp_path / "again" / "config.json").read_text())["newly_initialised"] and len(list((pool / "kept").glob("*.npz"))) == 1

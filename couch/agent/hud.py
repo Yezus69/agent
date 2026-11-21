@@ -137,6 +137,43 @@ class Reader:
         return out
 
 
+class Health(nn.Module):
+    def __init__(self, units=8, grid=(15, 20), k=64):
+        super().__init__()
+        self.units, self.grid, self.k = units, tuple(grid), k
+        self.register_buffer("gate", torch.zeros(()))
+        self.net = nn.Sequential(nn.Conv2d(k, 32, 1), nn.SiLU(), nn.Conv2d(32, 32, 3, 1, 1), nn.SiLU(), nn.Flatten(), nn.Linear(grid[0] * grid[1] * 32, 128), nn.LayerNorm(128), nn.SiLU(),
+                                 nn.Linear(128, units + 2))
+
+    @torch.no_grad()
+    def read(self, x):
+        p = self.net((x.float() / 127.0).reshape(-1, *self.grid, self.k).permute(0, 3, 1, 2)).float().softmax(-1)
+        conf, lv = p[..., :-1].max(-1)
+        return torch.where((p[..., -1] < 0.5) & (conf >= self.gate), lv, torch.full_like(lv, -1))
+
+
+class Pain:
+    def __init__(self, n, hold=3, need=3):
+        self.hold, self.need = hold, need
+        self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
+
+    def step(self, lv, first, dark):
+        first = np.asarray(first, bool)
+        self.ring[:, first], self.ref[first] = -1, -1
+        self.ring = np.roll(self.ring, 1, 0)
+        self.ring[0] = np.where(np.asarray(dark, bool), -1, lv)
+        known = self.ring >= 0
+        lvl = self.ring[known.argmax(0), np.arange(self.ring.shape[1])]
+        same = self.ring == lvl
+        stable = known.any(0) & (known.sum(0) >= self.need) & (same | ~known).all(0)
+        self.ref = np.where(stable & (self.ref < 0), lvl, self.ref).astype(np.int16)
+        drop, up = stable & (lvl < self.ref), stable & (lvl > self.ref)
+        lost = np.where(drop, self.ref - lvl, 0).astype(np.int16)
+        back = np.where(drop, self.hold - 1 - same[::-1].argmax(0), 0)
+        self.ref = np.where(drop | up, lvl, self.ref).astype(np.int16)
+        return lost, back
+
+
 class MeterReader:
     def __init__(self, source):
         with np.load(source, allow_pickle=False) as data:

@@ -736,7 +736,7 @@ def test_lineage_save_keeps_every_star_any_body_saved_in_a_file_the_game_accepts
 
 def test_telem_keeps_optional_signed_camera_yaw_in_eval_archive(tmp_path):
     from couch.adapter.sm64_rt import TELEM
-    from scripts.one import Telem
+    from couch.adapter.sm64_senses import Judge as Telem
 
     packet = np.zeros(2, dtype=TELEM)
     packet["cam_yaw"] = [16384, -32768]

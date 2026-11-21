@@ -1,0 +1,20 @@
+#!/bin/bash
+# The King exam: frozen weights, 24 bodies, 20 minutes each from power-on with the one-star save, real time at 10 Hz, no learner.
+# One exam at a time on this host. Usage: scripts/exam.sh RUN CKPT SEED [DEVICE=cuda:1] [GAME_GPU=2]
+set -eu
+cd "$(dirname "$0")/.."
+run=$1; ck=$2; seed=$3
+[ ! -e "$run/play" ]
+mkdir -p "$run"
+cp runs/core/saves/one-star.sav "$run/start.sav"
+echo "$(date +%F_%T) exam.sh ckpt=$ck seed=$seed commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+capped --max 24G --name "exam-$(basename "$run")" ~/venvs/gpu/bin/python scripts/one.py --run "$run/play" --ckpt "$ck" --frozen 1 --rt 1 --envs 24 --gpus "${5:-2}" --device "${4:-cuda:1}" \
+  --body-hours 8 --seed "$seed" --lineage "$run/start.sav" --record-tape --tape-cap 13000 --log-every 60 > "$run/log" 2>&1
+~/venvs/gpu/bin/python scripts/summit.py --exam --initial-save runs/core/saves/one-star.sav "$run/play" > "$run/result.json"
+~/venvs/gpu/bin/python -c "
+import json, sys
+r = json.load(open('$run/result.json')); e = r['frozen_exam']
+print(json.dumps({'king_stars': f\"{len(e['king_star_saved_bodies'])}/{e['power_ons']}\", 'wilson95': e['king_star_saved_wilson95'], 'entered_the_course': f\"{e['bodies_playing_bob']}/{e['power_ons']}\",
+                  'gate_passes_over_contacts': f\"{r['past_wall']}/{r['wall_visits']}\", 'slope_after_a_pass': r['slope_after_pass'], 'summit_visits': r['summit_visits'], 'king_grabs': r['grabs'],
+                  'nearest_king': r['nearest_king'], 'frame_to_pad_ms': e['frame_to_pad_ms'], 'late_decisions': f\"{e['rt']['late_decisions']}/{e['rt']['decisions']}\", 'seed': e['seed']}))" | tee "$run/row.json"

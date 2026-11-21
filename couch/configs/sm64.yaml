@@ -91,7 +91,14 @@ counters:
   stars: objective
   coins: progress
   lives: loss
-  health: ignore
+  health: hurt
+senses:
+  dir: runs/core/senses
+  tokens: tokens_start.pt
+  reader: reader.pt
+  lives: lives_head.pt
+  health: health.pt
+  meter: runs/lab/One-act/20261118/health/widget/pain-reader.npz
 hud_prompt: >-
   The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame.
   For EVERY frame read the heads-up display and the scene. In this game the HUD shows the lives count next to Mario's head at the

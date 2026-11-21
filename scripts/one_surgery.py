@@ -7,16 +7,16 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, set_button_floor, spent, tape_windows, trunk_hash, weights_hash
+from couch.agent.one import HORIZONS, PARTS, STICK, Tape, TwoHot, entropy, forecast_loss, kl_probs, load_net, parts, pick_windows, policy, probs, read_window, stack_windows, unroll
 
-PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "world_model": ("wm.",)}
+PRICES = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
 
 
-def change(a, b, missing):
+def moved(a, b):
     a, b = a.state_dict(), b.state_dict()
     out = {}
     for name, pre in PARTS.items():
-        keys = [k for k in b if k.startswith(pre) and k not in missing]
+        keys = [k for k in b if k.startswith(pre) and k in a and a[k].shape == b[k].shape]
         num = sum(float((b[k].float() - a[k].float()).square().sum()) for k in keys)
         den = sum(float(a[k].float().square().sum()) for k in keys)
         out[name] = round((num / max(den, 1e-12)) ** 0.5, 6) if keys else None
@@ -24,123 +24,91 @@ def change(a, b, missing):
 
 
 @torch.no_grad()
+def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRICES, gamma=0.995, seed=0):
+    th, rng = TwoHot().to(dev), np.random.default_rng(seed)
+    f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
+    back = {arm: [0.0, 0.0, 0] for arm in f}
+    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret")}
+    n = 0
+    for i in range(batches):
+        picks = pick_windows(tapes, rng, B, T, P)
+        if picks is None:
+            break
+        bt = {k: torch.as_tensor(x).to(dev) for k, x in stack_windows([read_window(*p, T, P) for p in picks]).items()}
+        with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+            h, views = unroll(end, bt, P, views=True)
+            for arm in f:
+                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views)[1]
+                for k, x in st.items():
+                    if k in f[arm]:
+                        f[arm][k][0] += x * st["f_pairs"]
+                        f[arm][k][1] += st["f_pairs"]
+                if "hind" in st:
+                    back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
+            h0 = unroll(start, bt, P) if start is not None else None
+        q = parts(end, th, bt, h.float(), P, prices, gamma)
+        mu = bt["mu"][:, P:P + T].float()
+        m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
+        acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor)[m].cpu())
+        acc["ent"].append(entropy(q["lg"], end.floor)[m].cpu())
+        acc["sw"].append(policy(q["lg"], end.floor)[2][m].cpu())
+        if start is not None:
+            q0 = parts(start, th, bt, h0.float(), P, prices, gamma)
+            acc["drift"].append(kl_probs(probs(q0["lg"], start.floor), q["lg"], end.floor)[m].cpu())
+            acc["ent0"].append(entropy(q0["lg"], start.floor)[m].cpu())
+            acc["sw0"].append(policy(q0["lg"], start.floor)[2][m].cpu())
+        r, disc, vals = q["r"].cpu().numpy(), q["disc"].cpu().numpy(), q["v"].cpu().numpy()
+        g, run = np.zeros_like(r), vals[:, -1]
+        for t in range(T - 1, -1, -1):
+            run = r[:, t] + disc[:, t] * run
+            g[:, t] = run
+        ok = q["valid"].cpu().numpy()
+        acc["v"].append(vals[:, :-1][ok])
+        acc["ret"].append(g[ok])
+        n += len(picks)
+    out = {"windows": n, "forecast": {}}
+    var = f["true"]["f_var"][0] / max(f["true"]["f_var"][1], 1)
+    for hz in HORIZONS:
+        e, c, s = (a[0] / max(a[1], 1) for a in (f["true"][f"f{hz}"], f["true"][f"c{hz}"], f["shuffled"][f"f{hz}"]))
+        out["forecast"][str(hz)] = {"error": round(e, 4), "copy": round(c, 4), "var": round(var, 4), "shuffled_pads": round(s, 4), "error_over_copy": round(e / max(c, 1e-9), 3),
+                                    "error_over_var": round(e / max(var, 1e-9), 3), "pads_explain": round(1 - e / max(s, 1e-9), 4)}
+    out["hindsight"] = {"drawn_pads": back["true"][2], "policy_alone_nats": round(back["true"][1] / max(back["true"][2], 1), 4),
+                        "later_frame_tells": round((back["true"][1] - back["true"][0]) / max(back["true"][2], 1), 4),
+                        "another_decisions_frame_tells": round((back["shuffled"][1] - back["shuffled"][0]) / max(back["shuffled"][2], 1), 4)}
+    cat = {k: torch.cat(v) for k, v in acc.items() if v and torch.is_tensor(v[0])}
+    out["policy"] = {"decisions": len(cat["taped"]), "kl_from_taped": round(float(cat["taped"].mean()), 5), "kl_from_taped_p95": round(float(cat["taped"].quantile(0.95)), 5),
+                     "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4)}
+    if start is not None:
+        out["policy"] |= {"kl_from_start": round(float(cat["drift"].mean()), 5), "kl_from_start_p95": round(float(cat["drift"].quantile(0.95)), 5),
+                          "start_stick_entropy": round(float(cat["ent0"].mean()), 4), "start_switch": round(float(cat["sw0"].mean()), 4)}
+    v, ret = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
+    out["critic"] = {"rows": len(v), "corr": round(float(np.corrcoef(v, ret)[0, 1]), 4) if len(v) > 1 and np.ptp(v) > 0 and np.ptp(ret) > 0 else None, "v_mean": round(float(v.mean()), 4),
+                     "return_mean": round(float(ret.mean()), 4)}
+    return out
+
+
 def main():
-    ap = argparse.ArgumentParser(description="what a training run changed in One: weights per part, the policy on recorded decisions, the critic against real returns, and the reach head")
-    ap.add_argument("--start", required=True)
+    ap = argparse.ArgumentParser(description="what a training run changed in One, read on tapes (evaluation only): how far each part's weights moved from --start; the policy's "
+                                             "distance from the start policy and from the policy that played the tape, in nats per decision; the critic against the return that followed; "
+                                             "the forecast's error on the frames 1 to 16 ticks ahead beside repeating the last frame (copy), the mean frame (var) and its own forecast "
+                                             "with another anchor's pads (shuffled); and what a later frame tells hindsight about the drawn pad, beside another decision's frame")
     ap.add_argument("--end", required=True)
-    ap.add_argument("--tapes", nargs="+", required=True, help="tape folders written by actors (pool/<actor>)")
+    ap.add_argument("--start", default="", help="the checkpoint the run started from")
+    ap.add_argument("--tapes", nargs="+", required=True, help="tape folders; for a claim about what was learned, tapes the run did not train on")
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--batches", type=int, default=8)
-    ap.add_argument("--T", type=int, default=200)
-    ap.add_argument("--gamma", type=float, default=0.995)
-    ap.add_argument("--reach-init", default="", help="reach weights for a start checkpoint that has none")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--batches", type=int, default=16)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default="")
     a = ap.parse_args()
-    torch.manual_seed(0)
     dev = torch.device(a.device)
-    s, _, missing = load_net(a.start, dev)
-    if a.reach_init and any(k.startswith("reach.") for k in missing):
-        s.reach.load_state_dict(torch.load(a.reach_init, map_location=dev, weights_only=False)["reach"])
-        missing = [k for k in missing if not k.startswith("reach.")]
-    e, state, end_missing = load_net(a.end, dev)
-    reward = dict(state.get("recipe") or {})
-    effort, still = reward.pop("effort", 0.), reward.pop("still", 0.)
-    del state
-    missing = set(missing) | set(end_missing) | (s.state_dict().keys() ^ e.state_dict().keys())
-    history = EFF
-    th, rng = TwoHot().to(dev), np.random.default_rng(0)
-    tapes = [Tape(p) for p in a.tapes]
-    eyes = weights_hash(s.state_dict(), EYES)[:12]
-    if weights_hash(e.state_dict(), EYES)[:12] != eyes:
-        raise ValueError("surgery requires the same frozen eyes")
-    trunks = {trunk_hash(s), trunk_hash(e)}
-    groups = {}
-    for tp in tapes:
-        if reward and not any(reward.get(k) for k in INTRINSIC) and not tp.use_reward(reward, events=e.objective_first):
-            raise ValueError(f"{tp.path}: missing compatible native reward observations")
-        groups.setdefault(tp.replay_burn(trunks, eyes), []).append(tp)
-    burns = list(groups)
-    widths = np.array([sum(np.maximum(tp.ready(400) - max(0, tp.t - tp.c + 1) - max(history, b) - a.T - 1, 0).sum() for tp in groups[b]) for b in burns])
-    acc = {k: [] for k in ("kl", "still0", "still1", "ent0", "ent1", "press0", "press1", "dlogp_paid", "dlogp_unpaid", "executed_paid", "executed_unpaid", "v", "ret", "step", "pair")}
-    for _ in range(a.batches):
-        if not widths.sum():
-            break
-        burn = burns[0] if len(burns) == 1 else rng.choice(burns, p=widths / widths.sum())
-        P = max(history, burn)
-        bt = tape_windows(groups[burn], rng, 32, a.T, P, lag=400)
-        if bt is None:
-            break
-        if effort or still:
-            for i, rew in enumerate(bt["rew"]):
-                rew -= spent({k: bt[k][i] for k in ("pad", "lit", "e")}, effort, still)
-        ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i],
-                                won=bt["won"][i], prices=e.objective_prices, closed=False) for i in range(len(bt["rew"]))])[:, P:P + a.T]
-        if e.objective_first:
-            ret = ret.sum(-1)
-        bt = {k: torch.as_tensor(v).to(dev) for k, v in bt.items()}
-        qs = []
-        for net in (s, e):
-            set_button_floor(net.cfg.get("button_floor", 0.01))
-            if burn:
-                with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-                    bt["h"] = brain(net, bt)
-            q = parts(net, th, bt, P, a.gamma, executed_credit=True)
-            q.update(pol=policy(q["lg"]), pp=probs(q["lg"]), ent=entropy(q["lg"]), lpp=logp(q["lg"], q["a"], q["sw"]))
-            qs.append(q)
-        q0, q1 = qs
-        eligible = q0["valid"] & q1["valid"] & q0["f"]
-        if not eligible.any():
-            continue
-        mu = bt["mu"][:, P:P + a.T]
-        prev = slice(P - 1, P + a.T - 1)
-        natural = eligible & mu.isfinite().all(-1) & (mu[..., -1] > 0) & (mu[..., -1] < 1)
-        natural &= bt["ok"][:, prev] & ~bt["cut"][:, prev] & (bt["lid"][:, prev] == bt["lid"][:, P:P + a.T])
-        executed = q1["lp"] - q0["lp"]
-        acc["executed_paid"].append(executed[natural & (q0["r"] > 0)].cpu().numpy())
-        acc["executed_unpaid"].append(executed[natural & (q0["r"] <= 0)].cpu().numpy())
-        m = eligible & q0["sw"]
-        paid = m & (q0["r"] > 0)
-        acc["kl"].append(float(kl_probs(q0["pp"], q1["lg"])[m].mean()))
-        for j, q in ((0, q0), (1, q1)):
-            p, b, sw = q["pol"]
-            acc[f"still{j}"].append(float(p[..., STILL][m].mean()))
-            acc.setdefault(f"switch{j}", []).append(float(sw[m].mean()))
-            acc[f"ent{j}"].append(float(q["ent"][m].mean()))
-            acc[f"press{j}"].append(b[m].mean(0).cpu().numpy())
-        dl = q1["lpp"] - q0["lpp"]
-        acc["dlogp_paid"].append(dl[paid].cpu().numpy())
-        acc["dlogp_unpaid"].append(dl[m & ~paid].cpu().numpy())
-        vm = q1["valid"].cpu().numpy() & np.isfinite(ret)
-        acc["v"].append(q1["v"][:, :-1].cpu().numpy()[vm])
-        acc["ret"].append(ret[vm])
-        z = e.reach(bt["h"][:, P:].float())
-        lit = bt["lit"][:, P:]
-        near = lit[:, 1:] & lit[:, :-1] & (bt["lid"][:, P + 1:] == bt["lid"][:, P:-1]) & ~bt["cut"][:, P:-1]
-        acc["step"].append(float((z[:, 1:] - z[:, :-1]).norm(dim=-1)[near].mean()))
-        zf = z[lit]
-        acc["pair"].append(float((zf - zf[torch.randperm(len(zf), device=dev)]).norm(dim=-1).median()))
-    if not acc["v"]:
-        out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "sampled_windows": 0}
-        print(json.dumps(out, indent=1))
-        json.dump(out, open(a.out, "w"), indent=1)
-        return
-    v, r = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
-    corr = round(float(np.corrcoef(v, r)[0, 1]), 4) if v.size > 1 and np.ptp(v) and np.ptp(r) else None
-    paid, unpaid = np.concatenate(acc["dlogp_paid"]), np.concatenate(acc["dlogp_unpaid"])
-    ep, eu = np.concatenate(acc["executed_paid"]), np.concatenate(acc["executed_unpaid"])
-    out = {"weights": change(s, e, missing), "uncompared_weights": sorted(missing), "policy_kl": round(float(np.mean(acc["kl"])), 5),
-           "still": [round(float(np.mean(acc["still0"])), 4), round(float(np.mean(acc["still1"])), 4)],
-           "entropy": [round(float(np.mean(acc["ent0"])), 4), round(float(np.mean(acc["ent1"])), 4)],
-           "press_start": np.mean(acc["press0"], 0).round(4).tolist(), "press_end": np.mean(acc["press1"], 0).round(4).tolist(),
-           "switch": [round(float(np.mean(acc["switch0"])), 4), round(float(np.mean(acc["switch1"])), 4)],
-           "paid_rows": len(paid), "unpaid_rows": len(unpaid), "logp_change_paid_rows": round(float(paid.mean()), 5) if len(paid) else None,
-           "logp_change_unpaid_rows": round(float(unpaid.mean()), 5) if len(unpaid) else None,
-           "executed_pad": {"positive_rows": len(ep), "other_rows": len(eu), "positive_logp_change": float(ep.mean()) if len(ep) else None,
-                            "other_logp_change": float(eu.mean()) if len(eu) else None},
-           "critic_vs_return": {"rows": len(v), "corr": corr, "v_mean": round(float(v.mean()), 4) if len(v) else None, "return_mean": round(float(r.mean()), 4) if len(r) else None},
-           "reach": {"step_mean": round(float(np.mean(acc["step"])), 4), "pair_median": round(float(np.mean(acc["pair"])), 2)}}
+    end, state, _ = load_net(a.end, dev)
+    start = load_net(a.start, dev)[0] if a.start else None
+    out = {"end": a.end, "start": a.start, "updates": state.get("updates", state.get("rl_updates", 0)), "tapes": a.tapes} | read(end, [Tape(p) for p in a.tapes], dev, start, a.batches, seed=a.seed)
+    if start is not None:
+        out["weights_moved"] = moved(start, end)
     print(json.dumps(out, indent=1))
-    json.dump(out, open(a.out, "w"), indent=1)
+    if a.out:
+        Path(a.out).write_text(json.dumps(out, indent=1))
 
 
 if __name__ == "__main__":
