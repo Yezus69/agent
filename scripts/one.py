@@ -33,7 +33,7 @@ def jsonl(path, row):
 
 
 def recipe(a, pain_weights=None):
-    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} | ({"deep_outside": a.deep_outside} if a.deep_outside != 1 else {}) if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
     if a.pain_reader:
         reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
     return reward
@@ -474,6 +474,8 @@ def _play(a):
                 acc["at_lit"] += int(seen_now.sum())
                 acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
                 acc["at_views"], acc["at_dropped"], acc["at_lost"] = atlas.n, atlas.full, atlas.lost
+                if a.deep_outside != 1:
+                    won = won * np.where(rd["shown"][:, 1] > 0, 1.0, a.deep_outside)
                 for i in np.flatnonzero(won > 0) if a.deep_pay else ():
                     pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
             babbled = np.zeros(n, bool)
@@ -1061,6 +1063,7 @@ def args(argv=None):
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
+    ap.add_argument("--deep-outside", type=float, default=1.0, help="weight of the depth pay where the HUD shows no course coin counter (the brief: stars are inside the courses)")
     ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (actors need --atlas 1)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
