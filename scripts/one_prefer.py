@@ -37,33 +37,29 @@ def observed_logp(logits, pad, fresh, timed, physical=False):
     return torch.where(timed, clock, 0.) + torch.where(timed & ~fresh, 0., pad_logp(p, b, pad))
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Fit One on preferences between its own executed continuations")
-    for name in ("ckpt", "pairs", "out"):
-        ap.add_argument("--" + name, required=True, type=Path)
-    ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--steps", type=int, default=200)
-    ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=3e-5)
-    ap.add_argument("--kl", type=float, default=1.)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--shuffle", action="store_true")
-    a = ap.parse_args()
-    if a.out.exists() or a.steps < 1 or a.batch < 1:
-        ap.error("provide a new output file and positive steps and batch size")
-    rng = np.random.default_rng(a.seed)
-    torch.manual_seed(a.seed)
-    net, state, _ = load_net(a.ckpt, a.device)
-    with np.load(a.pairs, allow_pickle=False) as pairs:
-        tapes = [Tape(str(p)) for p in pairs["tapes"]]
-        ids = [tp.meta.get("id") for tp in tapes]
-        if "tape_ids" in pairs and not np.array_equal(pairs["tape_ids"], ids):
-            raise ValueError("preference coordinates belong to different recordings")
-        starts = np.stack((pairs["left"], pairs["right"]), 1)
-        adv = pairs["adv"].astype(np.float32)
-        ticks = pairs["ticks"] if "ticks" in pairs else np.array(1)
-    if starts.shape != (len(adv), 2, 3) or adv.ndim != 1 or not np.issubdtype(starts.dtype, np.integer) or not np.issubdtype(ticks.dtype, np.integer):
-        ap.error("expected integer (tape,tick,body) pairs, integer durations and scalar advantages")
+@torch.enable_grad()
+def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle):
+    if steps < 1 or batch < 1:
+        raise ValueError("preference steps and batch size must be positive")
+    if not np.isfinite([lr, kl]).all() or min(lr, kl) < 0:
+        raise ValueError("preference learning rate and KL weight must be finite and nonnegative")
+    adv = np.asarray(data["adv"], dtype=np.float32)
+    if not adv.size:
+        raise ValueError("no recorded preference pairs")
+    policy_ids = {id(p) for name, p in net.named_parameters() if name.startswith(POLICY) and p.requires_grad}
+    active = [(g, g["lr"]) for g in opt.param_groups if g["lr"] > 0 and any(id(p) in policy_ids for p in g["params"])]
+    trainable = [p for group, _ in active for p in group["params"] if id(p) in policy_ids]
+    if not trainable:
+        raise ValueError("optimizer has no enabled policy parameters for preference training")
+    device = next(net.parameters()).device
+    rng = np.random.default_rng(seed)
+    tapes = [Tape(str(p)) for p in data["tapes"]]
+    if "tape_ids" in data and not np.array_equal(data["tape_ids"], [tp.meta.get("id") for tp in tapes]):
+        raise ValueError("preference coordinates belong to different recordings")
+    starts = np.stack((data["left"], data["right"]), 1)
+    ticks = np.asarray(data["ticks"]) if "ticks" in data else np.array(1)
+    if adv.ndim != 1 or starts.shape != (len(adv), 2, 3) or not np.issubdtype(starts.dtype, np.integer) or not np.issubdtype(ticks.dtype, np.integer):
+        raise ValueError("expected integer (tape,tick,body) pairs, integer durations and scalar advantages")
     ticks = np.broadcast_to(ticks[:, None] if ticks.ndim == 1 else ticks, starts.shape[:2])
     signature = trunk_hash(net)
     if any(tp.meta.get("trunk") != signature for tp in tapes):
@@ -116,60 +112,90 @@ def main():
     rows, inverse = np.unique(np.concatenate(clips + anchors), axis=0, return_inverse=True)
     idx = np.split(inverse, np.cumsum([len(c) for c in clips]))
     clips, anchors = idx[:-1], idx[-1]
-    h, ef, rs, since, pad, fresh = read_states(tapes, rows, a.device)
-    timed = torch.as_tensor(np.array(timing)[rows[:, 0]], device=a.device)
+    h, ef, rs, since, pad, fresh = read_states(tapes, rows, device)
+    timed = torch.as_tensor(np.array(timing)[rows[:, 0]], device=device)
 
     def logits(i):
         return net.act(h[i].float(), ef[i], rs[i], since[i] if net.cfg.get("onpolicy") else None)
     with torch.no_grad():
-        ref = torch.cat([logits(i) for i in torch.arange(len(h), device=a.device).split(2048)])
+        ref = torch.cat([logits(i) for i in torch.arange(len(h), device=device).split(2048)])
         ref_lp = [observed_logp(ref, pad, fresh, timed, physical) for physical in (False, True)]
         ref = probs(ref)
     weights = np.asarray(weights, dtype=np.float32)
-    if a.shuffle:
-        weights *= np.where(objective_pairs, 1., np.random.default_rng([a.seed, 49]).choice([-1., 1.], size=len(weights)))
-    weights = torch.as_tensor(weights / np.mean(np.abs(weights)), device=a.device)
-    params = dict(net.named_parameters())
-    opt = torch.optim.Adam([{"params": [params[n] for n in g["param_names"]]} for g in state["learn_opt"]["param_groups"]])
-    load_adam(opt, state["learn_opt"], net)
-    for n, p in params.items():
-        p.requires_grad_(n.startswith(POLICY))
-    original_lrs = [g["lr"] for g in opt.param_groups]
-    for g in opt.param_groups:
-        g["lr"] = a.lr
-
+    if shuffle:
+        weights *= np.where(objective_pairs, 1., np.random.default_rng([seed, 49]).choice([-1., 1.], size=len(weights)))
+    weights = torch.as_tensor(weights / np.mean(np.abs(weights)), device=device)
     def margins(pair, physical=False):
         selected, inverse = np.unique(pair, return_inverse=True)
         sides = [clips[i] for i in (2 * selected[:, None] + [0, 1]).ravel()]
         k = np.concatenate(sides)
         current = logits(k)
         delta = observed_logp(current, pad[k], fresh[k], timed[k], physical) - ref_lp[physical][k]
-        lengths = torch.tensor([len(s) for s in sides], device=a.device)
+        lengths = torch.tensor([len(s) for s in sides], device=device)
         means = torch.segment_reduce(delta, "mean", lengths=lengths).reshape(-1, 2)
         return (means[:, 0] - means[:, 1])[inverse]
 
-    for _ in range(a.steps):
-        pair = rng.integers(len(weights), size=a.batch)
-        gain = margins(pair)
-        keep = rng.choice(anchors, size=2 * a.batch)
-        kl = kl_probs(ref[keep], logits(keep)).mean()
-        w = weights[pair]
-        loss = (w.abs() * F.softplus(-w.sign() * gain)).mean() + a.kl * kl
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
-        opt.step()
-    for g, lr in zip(opt.param_groups, original_lrs, strict=True):
-        g["lr"] = lr
+    old_grads = [(p, p.grad) for group in opt.param_groups for p in group["params"]]
+    try:
+        for group, _ in active:
+            group["lr"] = lr
+        for _ in range(steps):
+            pair = rng.integers(len(weights), size=batch)
+            gain = margins(pair)
+            keep = rng.choice(anchors, size=2 * batch)
+            distance = kl_probs(ref[keep], logits(keep)).mean()
+            w = weights[pair]
+            loss = (w.abs() * F.softplus(-w.sign() * gain)).mean() + kl * distance
+            opt.zero_grad(set_to_none=True)
+            loss.backward(inputs=trainable)
+            torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
+            opt.step()
+    finally:
+        for group, previous_lr in active:
+            group["lr"] = previous_lr
+        for p, grad in old_grads:
+            p.grad = grad
     with torch.no_grad():
-        batches = np.array_split(np.arange(len(weights)), (len(weights) + a.batch - 1) // a.batch)
+        batches = np.array_split(np.arange(len(weights)), (len(weights) + batch - 1) // batch)
         gains = [float((weights * torch.cat([margins(part, physical) for part in batches])).mean()) for physical in (False, True)]
         ordinary_kl = torch.cat([kl_probs(ref[i], logits(i)) for i in np.array_split(anchors, (len(anchors) + 2047) // 2048)]).mean()
+    observed = fresh[np.concatenate(clips)]
+    return dict(pairs=len(weights), native_objective_pairs=sum(objective_pairs), excluded=len(adv) - len(weights),
+                fresh_draws=int(observed.sum()), held_ticks=int((~observed).sum()), steps=steps, shuffle=shuffle,
+                fitted_signed_gain=gains[0], physical_signed_gain=gains[1], ordinary_kl=float(ordinary_kl))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Fit One on preferences between its own executed continuations")
+    for name in ("ckpt", "pairs", "out"):
+        ap.add_argument("--" + name, required=True, type=Path)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--steps", type=int, default=200)
+    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--kl", type=float, default=1.)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--shuffle", action="store_true")
+    a = ap.parse_args()
+    if a.out.exists() or a.steps < 1 or a.batch < 1:
+        ap.error("provide a new output file and positive steps and batch size")
+    torch.manual_seed(a.seed)
+    net, state, _ = load_net(a.ckpt, a.device)
+    params = dict(net.named_parameters())
+    opt = torch.optim.Adam([{"params": [params[n] for n in g["param_names"]]} for g in state["learn_opt"]["param_groups"]])
+    load_adam(opt, state["learn_opt"], net)
+    original_lrs = [g["lr"] for g in opt.param_groups]
+    for g in opt.param_groups:
+        if any(n.startswith(POLICY) for n in g["param_names"]):
+            g["lr"] = a.lr or 1.
+    with np.load(a.pairs, allow_pickle=False) as pairs:
+        stats = fit_pairs(net, opt, pairs, steps=a.steps, batch=a.batch, lr=a.lr, kl=a.kl, seed=a.seed, shuffle=a.shuffle)
+    for group, old_lr in zip(opt.param_groups, original_lrs, strict=True):
+        group["lr"] = old_lr
     state.update(net=net.state_dict(), learn_opt=opt.state_dict(), rl_updates=state.get("rl_updates", 0) + a.steps)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     publish(state, a.out)
-    observed = fresh[np.concatenate(clips)]
-    print(json.dumps(dict(pairs=len(weights), native_objective_pairs=sum(objective_pairs), excluded=len(adv) - len(weights), fresh_draws=int(observed.sum()), held_ticks=int((~observed).sum()), steps=a.steps, shuffle=a.shuffle, fitted_signed_gain=gains[0], physical_signed_gain=gains[1], ordinary_kl=float(ordinary_kl))))
+    print(json.dumps(stats))
 
 
 if __name__ == "__main__":
