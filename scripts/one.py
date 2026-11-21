@@ -674,6 +674,49 @@ def _play(a):
         json.dump(out, open(run / "meta.json", "w"), indent=1)
 
 
+def replay_balances(state, checkpoint):
+    if "replay_rows" in state:
+        return dict(state["replay_rows"])
+    credit = float(state.get("replay_credit", 0.0))
+    if credit <= 0:
+        return {}
+    config = Path(state.get("vault") or checkpoint).with_name("config.json")
+    if not config.is_file():
+        config = Path(checkpoint).with_name("config.json")
+    if not config.is_file():
+        return {}
+    cfg = json.loads(config.read_text())
+    ratio = cfg.get("ratio", 0.)
+    if ratio <= 0 or not cfg.get("pool"):
+        return {}
+    sizes = {}
+    for m in Path(cfg["pool"]).glob("*/meta.json"):
+        meta = json.loads(m.read_text())
+        key = meta.get("meta", {}).get("id", str(m.parent.resolve()))
+        if key in state.get("tape_progress", {}):
+            seen = state["tape_progress"][key][3]
+            head = np.load(m.with_name("head.npy"), mmap_mode="r")
+            oldest = max(0, int(head[0]) - meta["cap"] + 1)
+            sizes[key] = int(np.maximum(0, np.minimum(seen, head[0]) - oldest).sum())
+    total = sum(sizes.values())
+    if not total:
+        return {}
+    parent = Path(cfg.get("ckpt") or ".")
+    if parent.is_file() and parent.resolve() != Path(checkpoint).resolve():
+        prior = torch.load(parent, map_location="cpu", weights_only=False, mmap=True)
+        same = prior.get("recipe") == state.get("recipe")
+        incoming = float(prior.get("replay_credit", 0.0))
+        if incoming and (same or not cfg.get("reach_pay")):
+            credit -= incoming
+            if same and prior["cfg"].get("objective_prices") == state["cfg"].get("objective_prices") and sizes.keys() & prior.get("tape_progress", {}).keys():
+                carried = replay_balances(prior, parent)
+                credit += ratio * sum(carried.get(key, 0.) for key in sizes)
+    elif set(state.get("tape_progress", {})) - sizes.keys():
+        return {}
+    fraction = np.clip(credit / (total * ratio), 0., 1.)
+    return {key: float(fraction * n) for key, n in sizes.items() if fraction and n}
+
+
 def learn(a):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
@@ -833,6 +876,13 @@ def learn(a):
                 value = np.nansum(life["ret"], axis=-1) if net.objective_first else life["ret"]
                 at = int(np.flatnonzero(life["won"])[-1]) if life["won"].any() else int(value.argmax())
                 vault.offer(score, life, at)
+    practice_history = dict(s0.get("practice_history", {}))
+    bank = None
+    if a.practice_examples:
+        from scripts.one_prefer import fit_pairs
+        from scripts.one_transfer import ReviewedBank
+        bank = ReviewedBank(a.practice_examples)
+        practice_cursor = practice_history.setdefault(bank.examples_sha256, {})
     tapes = {}
     memory_tapes = [Tape(d) for d in a.memory_tapes]
     a.first_pass = a.first_pass or s0.get("first_pass", False)
@@ -844,7 +894,10 @@ def learn(a):
     progress = s0.get("tape_progress", {})
     if not same_targets or (a.first_pass and not s0.get("first_pass")):
         progress = {key: [None, None, None, cursor[3]] for key, cursor in progress.items()}
-    credit = float(s0.get("replay_credit", 0.0)) if same_reward or not a.reach_pay else 0.0
+    if not np.isfinite(a.ratio) or a.ratio < 0:
+        raise ValueError("replay ratio must be finite and nonnegative")
+    balances = replay_balances(s0, a.ckpt) if same_targets else {}
+    credit, paying = 0., set()
     settled_rows = int(s0.get("settled_rows", 0))
     updates, base = 0, int(s0.get("rl_updates", 0))
     shuffle = torch.Generator(device=dev).manual_seed(a.seed + base + 17) if a.shuffle_credit else False
@@ -862,10 +915,11 @@ def learn(a):
         vf = run / f"vault_u{k}.pt"
         award_index = vault.save(vf)
         publish({"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "rl_updates": k, "learn_opt": opt.state_dict(), "scale": scale, "adv_sd": adv_sd or 0.0, "reach_lam": lam,
-                 "tape_progress": progress, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
+                 "tape_progress": progress, "replay_rows": balances, "replay_credit": credit, "settled_rows": settled_rows, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0,
                  **({"first_pass": True, "coverage_cursors": covered, "coverage_rows": covered_rows,
                      "coverage_inputs": coverage_inputs, "coverage_decisions": coverage_decisions, "coverage_unavailable": coverage_unavailable} if a.first_pass else {}),
                  "recipe": learned, "vault": str(vf.resolve()), "award_index": award_index, "executed_credit": a.executed_credit, "shuffle_credit": a.shuffle_credit,
+                 **({"practice_history": practice_history} if practice_history else {}),
                  "novelty": {k: cur[k] for k in ("w", "gamma", "mean", "sd", "scale", "discovery", "n")},
                  **({"policy_bootstrap": bootstrap} if bootstrap is not None else {}), **({"drained": drained} if final and a.drain else {})}, run / ("net.pt" if final else f"net_u{k}.pt"))
 
@@ -897,7 +951,7 @@ def learn(a):
                     seen = oldest.copy() if cursor is None else cursor[3]
                     if cursor is not None and (not same_targets or tp.native_prices is not None and not a.first_pass):
                         relabelled = int(np.maximum(0, np.minimum(seen, tp.ready(a.lag)) - oldest).sum())
-                        credit += relabelled * a.ratio
+                        balances[tp.key] = float(relabelled) if a.ratio else 0.
                         jsonl(run / "learn.jsonl", {"tape": name, "relabelled_rows": relabelled})
                     progress[tp.key] = [oldest, np.full(tp.n, -1, np.int64), np.full(tp.n, -1, np.int64), seen]
             for name, tp in tapes.items():
@@ -926,8 +980,35 @@ def learn(a):
                 hi = tp.ready(0 if a.first_pass and len(tp.head) > 1 else a.lag)
                 added = int(np.maximum(0, hi - np.maximum(oldest, seen)).sum())
                 settled_rows += added
-                credit += added * a.ratio
+                retained = int(np.maximum(0, hi - oldest).sum())
+                balances[tp.key] = min(retained, balances.get(tp.key, 0.) + (added if a.ratio else 0))
+                if np.any(tp.ready(a.lag) - T - 1 > oldest + P):
+                    paying.add(tp.key)
+                else:
+                    paying.discard(tp.key)
                 np.maximum(hi, seen, out=seen)
+            credit = a.ratio * sum(balances[key] for key in sorted(paying))
+            if bank is not None and a.lr > 0 and updates >= a.pg_warm:
+                sources = [tp for tp in tapes.values() if tp is not None]
+                high = {tp.key: tp.ready(0).copy() for tp in sources}
+                low = {tp.key: np.maximum(max(0, tp.t - tp.c + 1), practice_cursor.get(tp.key, np.zeros(tp.n, np.int64))) for tp in sources}
+                available = sum(int(np.maximum(0, high[k] - low[k]).sum()) for k in high)
+                if available and (available >= a.practice_hours * 36000 or a.drain):
+                    pairs = bank.from_tapes(sources, minimum=low, settled=high)
+                    count = len(pairs["adv"])
+                    stats = {"pairs": count}
+                    if count:
+                        steps = max(1, round(count * a.practice_replay / B))
+                        opt.param_groups[0]["lr"] = a.lr
+                        stats = fit_pairs(net, opt, pairs, steps=steps, batch=B, lr=a.lr, kl=1.0,
+                                          seed=a.seed + base + updates, shuffle=a.shuffle_credit, burn=a.burn)
+                        updates += stats["steps"]
+                        np.savez_compressed(run / f"practice_u{base + updates}.npz", **pairs)
+                        pub()
+                    for k in high:
+                        practice_cursor[k] = np.maximum(low[k], high[k]).tolist()
+                    jsonl(run / "practice.jsonl", {"updates": base + updates, "settled_rows": available, "examples": bank.examples_sha256,
+                                                   "teacher_calls": 0, **stats})
         live = [tp for tp in tapes.values() if tp is not None]
         training = bool(live) and (a.lr > 0 or a.vlr > 0)
         can_replay = training and credit >= B * T
@@ -1005,7 +1086,10 @@ def learn(a):
                             coverage_unavailable += max(0, start_row - covered[tape_id][body])
                             covered[tape_id][body] = stop
                     else:
-                        credit -= B * T
+                        remaining = max(0., credit - B * T)
+                        for key in paying:
+                            balances[key] *= remaining / credit
+                        credit = a.ratio * sum(balances[key] for key in sorted(paying))
                     if bootstrap is not None:
                         bootstrap["ordinary_updates"] += 1
                 updates += 1
@@ -1141,6 +1225,9 @@ def args(argv=None):
     g.add_argument("--vault-fresh", type=int, default=0, help="1: keep only the inherited objective clips; ordinary lives scored on an older scale are dropped so new lives can enter")
     g.add_argument("--vault-uniform", type=int, default=0, help="1: rehearse windows from anywhere in a kept clip, objective clips included, not only their last seconds")
     g.add_argument("--sil-value", type=int, default=1, help="0: self-imitation trains the policy only, not the critic, on kept lives")
+    g.add_argument("--practice-examples", default="", help="reviewed comparisons of own play, used by the learner to grade new continuations")
+    g.add_argument("--practice-hours", type=float, default=8., help="new settled body-hours between rounds of practice")
+    g.add_argument("--practice-replay", type=float, default=100., help="training samples per newly graded comparison")
     g.add_argument("--pg-warm", type=int, default=0, help="updates of this run during which only critics learn (the policy's learning rate is held at zero)")
     g.add_argument("--absorb", type=int, default=0, help="1: where a decision turned out better than expected, the network learns the executed move itself, whoever chose it (its forecast, a fair random move or the policy)")
     g.add_argument("--q-w", type=float, default=0.0, help="weight of the move forecast's loss: for every held move on tape, the pay it brought until the next decision plus the critic's value there (0: off)")
@@ -1151,6 +1238,8 @@ def args(argv=None):
     g.add_argument("--keep-min", type=float, default=30.0)
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     a = ap.parse_args(argv)
+    if a.practice_examples and (not a.learn or a.practice_hours <= 0 or a.practice_replay <= 0):
+        ap.error("practice examples require a learner and positive practice hours and replay")
     if a.stuck is None:
         a.stuck = 250 if a.legacy_boot else 0
     return a
