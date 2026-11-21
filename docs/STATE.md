@@ -1,5 +1,54 @@
 # One on SM64
 
+## November 20-21, night: One learns to choose by what a move will bring; three pays found sinks on the way
+
+**No star, no summit visit, no frozen exam.** RUN_LINE Everything below is lock-step training-time reading on 192 bodies with
+no control arm (the owner's order: no runs on self-made bars); the claim of record is still a frozen real-time exam, not run.
+Ledger R849-R858, runs and scripts in `runs/lab/One-depth/20261120/`.
+
+What One has now that it did not have yesterday (all in `couch/agent/one.py`, `scripts/one.py`, `couch/agent/atlas.py`):
+- **A forecast of each move's outcome** (`--q-w`, `--plan`): for 18 held moves (nine stick directions, with or without A) a
+  head predicts the return until the next decision plus the best forecast there, learned from every move on tape, off-policy,
+  with a slow copy as its target. A share of decisions takes the best-forecast move, only where the forecast sees a difference
+  (`--plan-min`), and holds it 1.5 s (`--commit`). On recorded committed moves the forecast's best move gained +1.29 hops of
+  depth in the course against -0.47 for its worst and +0.18 for all moves (R856).
+- **A horizon of 100 s** for critic and forecast (`--gamma 0.999 --q-gamma 0.999`): with 20 s nothing held the walk from
+  power-on once it was unpaid (run p3).
+- **Teaching from stored tapes offline** at about 55 updates a second with the policy frozen (`--no-pub 1 --lr 0`), against
+  about 5-12 live.
+- **An effort cost** per pressed button, charged in the learner (`--effort-cost`): camera-button share of decisions 0.54 ->
+  0.09 in twenty minutes, deaths threefold fewer. At 0.002 with nothing paying the commute it also removed A (3%); 0.0005 now.
+- **The 11-18 place memory back in the actor** (`--atlas`, hop depth over reproduced views), once-per-life depth pay
+  (`--deep-pay`), weighted outside courses (`--deep-outside`), each body's depth and record on tape.
+- **Twice the experience per hour**: one 64-body actor per GPU, 2,500-2,600 steps a second (the image encoder is the limit).
+- `--absorb` (the policy learns an executed move that turned out better than expected, whoever chose it), patch tokens on
+  tape (`--tape-tokens`), a frozen-read place memory (`--atlas-dir`).
+
+| What was tried (in order) | Result | Verdict |
+|---|---|---|
+| Depth as a fitted head on the tape's frame and place codes, twice (R849) | order of regions right, but a gate pass paid 0.69x and 0.54x a turn-back, 0 of 25 crossing lives in the top 2% | missed its bars; dropped |
+| d1: place memory restored, 0.1 a hop of a new record once per life, the network alone (R850) | map ordered in six minutes (menus 7, grounds 13-20, castle 21-24, field 40-44, gate strip 76, past 80); bodies reach the gate and run back, because nothing pays after the first trip | no sink, no outward gain |
+| d2: depth paid every tick while there (R851) | moat share 0.28 -> 0.39 in eight minutes | sink; removed |
+| Committed moves: same view and same held stick against a different stick (R853) | end points 27 units apart against 159; the held stick read back from start and end 70% (tokens), 62% (frame code), 26% from the start | a move seen once can be repeated |
+| A return-then-explore loop on the place memory, replayed offline (R854) | no usable closeness signal (tree distance: a bush; matching the way's views: about 0 beyond 500 units) | failed offline; removed before any fleet time |
+| Patch tokens against the old state for a coming coin or hit (R855) | AUC 0.94 / 0.88 against 0.92 / 0.89 | seeing does not bind; no space-time brain built on this |
+| p1: a blank forecast taking 45% of decisions in fixed holds (R857) | course share 0.03, moat 0.53 in ten minutes | stopped |
+| p2: forecast taught offline, gated, depth paid everywhere (R858) | moat 0.57 in eight minutes: the forecast went where hop depth pays soonest | stopped: the pay, not the forecast |
+| p3: depth paid only inside courses, 20 s horizon (R858) | menus 0.33, moat 0.41, A on 3% of decisions | stopped: nothing held the commute |
+| p4: the same with a 100 s horizon and effort 0.0005 (R858) | P4_LINE | P4_VERDICT |
+
+**What binds, measured tonight.**
+- The learner follows whatever it is told to value within ten minutes (camera, moat twice). What it is told to value is the
+  problem: hop depth from power-on pays a dead-end branch next to the start.
+- The castle moat is a physical trap for this agent, not only a pay sink: a decision in the grounds ends in the water 13-16%
+  of the time six seconds later, and a body in the water is out six seconds later 4% of the time, whoever chose the move.
+- The state One already has knows when a coin or a hit is coming; nothing acted on it. The forecast is the first part that can.
+- Still frozen: the trunk (since 11-05). Still absent: any use of a teacher, any forecast for B, a way to return to a
+  remembered place, a pay that keeps a body trying at its frontier after its first trip.
+
+**Run it.** `runs/lab/One-depth/20261120/play.sh` (learner and three actors; `NAME`, `CK`, `GAMMA`, `EFFORT`, `PLAN`),
+`watch.py <run> A <ticks>` for the reads, `relabel.py` to re-pay stored tapes, `pre3/learn.log` for the offline teaching command.
+
 ## November 20, evening: the credit bug, two drives, a stop to fix how One learns, and the place code it lacks
 
 **No star, and no measured odds: the frozen two-seed exam of Run B's control was started at 20:57 and stopped on the owner's order after 2 minutes; the record's estimate stays under 1%.** Fleet used 3.3 of 12 hours (`runs/lab/One-king/20261120/FLEET.md`). On the owner's order
