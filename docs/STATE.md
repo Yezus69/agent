@@ -1,18 +1,23 @@
 # One on SM64
 
-## November 20-21, night: One learns to choose by what a move will bring; three pays found sinks on the way
+## November 20-21, night: the fleet reaches the barred gate in five minutes and stops there; two sinks closed
 
-**No star, no summit visit, no frozen exam.** RUN_LINE Everything below is lock-step training-time reading on 192 bodies with
+**No star, no summit visit, no frozen exam.** The fleet walks from power-on to the barred gate of 11-17 in five minutes and goes no
+further (run p4: 35 of 307 gate visits crossed, 5 reached the slope, nearest 4,904 units from the King; run p5 from a fresh start:
+31 of 353). Nothing general marks a crossing when it happens: depth pay is flat across the gate. Whether the learner could use
+such a mark is untested. The owner stopped the session at 03:41; nothing is running. Everything below is lock-step training-time reading on 192 bodies with
 no control arm (the owner's order: no runs on self-made bars); the claim of record is still a frozen real-time exam, not run.
-Ledger R849-R858, runs and scripts in `runs/lab/One-depth/20261120/`.
+Ledger R849-R866, runs and scripts in `runs/lab/One-depth/20261120/`.
 
 What One has now that it did not have yesterday (all in `couch/agent/one.py`, `scripts/one.py`, `couch/agent/atlas.py`):
 - **A forecast of each move's outcome** (`--q-w`, `--plan`): for 18 held moves (nine stick directions, with or without A) a
-  head predicts the return until the next decision plus the best forecast there, learned from every move on tape, off-policy,
-  with a slow copy as its target. A share of decisions takes the best-forecast move, only where the forecast sees a difference
+  head predicts the pay until the next decision plus the critic's value there, learned from every move on tape. (Its first
+  target backed up from a slow copy of itself, about half a second an update: level +1.09 against the critic's -0.15, and 0.50
+  at telling the crossing move at the gate. Changed 11-21, commit 7572cecd.) **It does not act now:** with the new target its
+  led moves broke the walk from power-on (run p6, R865), and the launcher's planner share defaults to 0. A share of decisions takes the best-forecast move, only where the forecast sees a difference
   (`--plan-min`), and holds it 1.5 s (`--commit`). On recorded committed moves the forecast's best move gained +1.29 hops of
   depth in the course against -0.47 for its worst and +0.18 for all moves (R856).
-- **A horizon of 100 s** for critic and forecast (`--gamma 0.999 --q-gamma 0.999`): with 20 s nothing held the walk from
+- **A horizon of 100 s** for critic and forecast (`--gamma 0.999`; the forecast's own `--q-gamma` is gone): with 20 s nothing held the walk from
   power-on once it was unpaid (run p3).
 - **Teaching from stored tapes offline** at about 55 updates a second with the policy frozen (`--no-pub 1 --lr 0`), against
   about 5-12 live.
@@ -35,18 +40,38 @@ What One has now that it did not have yesterday (all in `couch/agent/one.py`, `s
 | p1: a blank forecast taking 45% of decisions in fixed holds (R857) | course share 0.03, moat 0.53 in ten minutes | stopped |
 | p2: forecast taught offline, gated, depth paid everywhere (R858) | moat 0.57 in eight minutes: the forecast went where hop depth pays soonest | stopped: the pay, not the forecast |
 | p3: depth paid only inside courses, 20 s horizon (R858) | menus 0.33, moat 0.41, A on 3% of decisions | stopped: nothing held the commute |
-| p4: the same with a 100 s horizon and effort 0.0005 (R858) | P4_LINE | P4_VERDICT |
+| p4: the same with a 100 s horizon and effort 0.0005, 60 min (R858) | course share 0.12 -> 0.66; 307 course visits reached the gate (137 of 192 bodies), 35 crossed (11.4%), 5 went on to the slope, no summit; plateau from minute 28 | reaches the gate about five times as often as d1 and stops at it |
+| Reads on p4's tapes (R859-R861) | a crossing was paid in 33 of 96 contacts, median 0 hops; 98% of depth pay is earned before the gate (224 hops an hour in the field, 200 past the gate); a steadier record does not change it; the forecast's led moves beat the policy's by +0.002 pay over 6 s and nothing over 30 s | the depth signal is flat at the frontier |
+| p5: p4 continued unchanged from a fresh start, 51 min (R862) | p4's plateau within one window; 31 of 353 gate visits crossed (8.8%); moat 0.20-0.30 against p4's 0.38-0.46 at the same windows | the front does not move by itself; the moat is being unlearned |
+| Four offline fits (old or new forecast target, coin at 0.1 or 1.0) and the whole learner offline, scored on a tape they never saw (R863) | picking the move that crosses: 0.50-0.51 each; a directly supervised single-move probe 0.49; only the state ranks an imminent crossing (0.74 supervised, 0.58 for the critic) | the single-move measures had no headroom; these fits do not show the learner fails |
+| p6: coin at 1.0, new forecast target leading, frozen-picture cost (R865) | moat 0.58 of all ticks at minute 9, castle entry 0.9% against 6.5-8.0% in p5: the forecast's led moves made +165 units toward the castle in 6 s against +380 for the old forecast | stopped at minute 12; my offline check had covered course decisions only |
+| p7: p6 without the forecast in the decisions (R866) | none | stopped at minute 2: the owner rules out a coin counter as the drive (one game's signal) |
 
 **What binds, measured tonight.**
 - The learner follows whatever it is told to value within ten minutes (camera, moat twice). What it is told to value is the
   problem: hop depth from power-on pays a dead-end branch next to the start.
-- The castle moat is a physical trap for this agent, not only a pay sink: a decision in the grounds ends in the water 13-16%
-  of the time six seconds later, and a body in the water is out six seconds later 4% of the time, whoever chose the move.
-- The state One already has knows when a coin or a hit is coming; nothing acted on it. The forecast is the first part that can.
+- The moat is partly a learned pause, not only a trap: bodies learned to pause where play only hurts. By the end of p5 a frozen
+  picture was 38% of moat ticks (1.5% at the start of p4), Start presses had risen sixfold, and no hit lands on a frozen picture
+  (0 an hour against 20-33). `--still-cost` charges a tick whose picture did not change (committed, not read live). From a fresh
+  start the trained policy already loses fewer bodies to the moat (0.20-0.30 of ticks against 0.38-0.46).
+- A star was paid for pausing: in p5 one body paused 15 s after its HUD appeared, the pause page read as 0 stars for long
+  enough to become the session's count, and unpausing was paid 50. Counters now read only a picture that changed, and a count
+  read while the session's count is settling bounds later awards (committed, not read live). p5's weights and its actor A2
+  tape hold that clip and are not to be used.
+- Nothing general marks a gate crossing when it happens. The place memory ranks the crossing lives afterwards (deepest reading
+  0.84) but its median depth is 90-99 at the gate strip against 99-115 beyond, inside the 99th percentile of single readings
+  in the field (103-108), so a life's record is already set before the gate. Whether the learner could use a mark at the
+  crossing was about to be tested offline (`orc/NOTE.txt`) and was not run.
+- The state One already has knows when a coin or a hit is coming; nothing acts on it (the forecast is out of the decisions).
 - Still frozen: the trunk (since 11-05). Still absent: any use of a teacher, any forecast for B, a way to return to a
   remembered place, a pay that keeps a body trying at its frontier after its first trip.
 
-**Run it.** `runs/lab/One-depth/20261120/play.sh` (learner and three actors; `NAME`, `CK`, `GAMMA`, `EFFORT`, `PLAN`),
+**Committed tonight and not read live:** the forecast out of the decisions, the frozen-picture cost, counters that ignore a
+frozen picture, the vault ranked by a life's whole pay net of costs (checked on p4 only with a coin at 1.0; rerun `rank.py` at 0.1
+before a run). A live learner with re-priced old tapes in its pool fell from 17 to 3 updates a second in p6; cause not found, so
+keep re-priced tapes out of a live pool.
+
+**Run it.** `runs/lab/One-depth/20261120/play.sh` (learner and three actors; `NAME`, `CK`, `GAMMA`, `EFFORT`, `PLAN`, default 0),
 `watch.py <run> A <ticks>` for the reads, `relabel.py` to re-pay stored tapes, `pre3/learn.log` for the offline teaching command.
 
 ## November 20, evening: the credit bug, two drives, a stop to fix how One learns, and the place code it lacks
