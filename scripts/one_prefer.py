@@ -21,6 +21,11 @@ def read_states(tapes, rows, device):
         ef = ((previous > 0) & (previous != 255) & (history >= 0)[..., None]).reshape(len(t), EFF * NB)
         k = t % tp.c
         parts.append((tp.h[k, b], ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b]), tp.fresh[k, b]))
+        if len(t) and not tp.live(max(0, int(t.min()) - EFF)):
+            raise ValueError(f"{tp.path}: replay history overwritten during the read")
+        meta = json.loads((Path(tp.path) / "meta.json").read_text())["meta"]
+        if meta.get("id") != tp.meta.get("id") or np.any(t >= meta.get("trunk_changed_at", tp.t)):
+            raise ValueError(f"{tp.path}: recording identity or hidden-state encoder changed")
         order.extend(idx)
     order = np.argsort(order)
     return [torch.as_tensor(np.concatenate(x)[order], device=device) for x in zip(*parts, strict=True)]
@@ -51,6 +56,9 @@ def main():
     net, state, _ = load_net(a.ckpt, a.device)
     with np.load(a.pairs, allow_pickle=False) as pairs:
         tapes = [Tape(str(p)) for p in pairs["tapes"]]
+        ids = [tp.meta.get("id") for tp in tapes]
+        if "tape_ids" in pairs and not np.array_equal(pairs["tape_ids"], ids):
+            raise ValueError("preference coordinates belong to different recordings")
         starts = np.stack((pairs["left"], pairs["right"]), 1)
         adv = pairs["adv"].astype(np.float32)
         ticks = pairs["ticks"] if "ticks" in pairs else np.array(1)
@@ -75,7 +83,7 @@ def main():
             if not 0 <= j < len(tapes) or not 0 <= b < tapes[j].n:
                 raise ValueError("unknown tape or body")
             tp = tapes[j]
-            if width <= 0 or t < (0 if tp.t < tp.c else tp.t - tp.c + 1 + EFF) or t + width > tp.ready(0)[b]:
+            if width <= 0 or not tp.live(max(0, int(t) - EFF)) or t < 0 or t + width > min(tp.ready(0)[b], tp.meta.get("trunk_changed_at", tp.t)):
                 break
             k = np.arange(t, t + width) % tp.c
             if not tp.ok[k, b].all() or tp.cut[k, b].any() or (tp.lid[k, b] != tp.lid[k[0], b]).any():
@@ -91,7 +99,8 @@ def main():
         raise ValueError("no pairs with two complete, received continuations and a nonzero preference")
     anchors = []
     for j, tp in enumerate(tapes):
-        lo, hi = max(0, tp.t - tp.c + 1 + EFF), tp.ready(0)
+        lo = tp.t - tp.c + 1 + EFF if tp.t >= tp.c else 0
+        hi = np.minimum(tp.ready(0), tp.meta.get("trunk_changed_at", tp.t))
         for b in np.flatnonzero(hi > lo):
             t = rng.integers(lo, hi[b], size=max(1, 8192 // (len(tapes) * tp.n)))
             anchors.append(np.column_stack((np.full_like(t, j), t, np.full_like(t, b))))

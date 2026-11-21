@@ -614,6 +614,9 @@ def _play(a):
                         heads = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in got["heads"].items() if k in own and k.startswith(HEADS + BRAIN)}
                         if any(v.shape != own[k].shape for k, v in heads.items()):
                             raise ValueError("published head shapes differ from the actor")
+                        if tape is not None and "trunk_changed_at" not in tape.meta and any(k.startswith(BRAIN) and not torch.equal(own[k], v) for k, v in heads.items()):
+                            tape.meta["trunk_changed_at"] = t
+                            tape.write_meta()
                         refit = any(k.startswith("reach.") and not torch.equal(own[k], v) for k, v in heads.items())
                         net.load_state_dict(heads, strict=False)
                         if refit:

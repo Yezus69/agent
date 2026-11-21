@@ -21,12 +21,13 @@ def read_clips(data, stride):
         raise ValueError("unknown tape")
     views, bodies = None, np.empty(arrays.shape[:2], object)
     valid = np.zeros(arrays.shape[:2], bool)
-    signatures = set()
+    signatures, tape_ids = set(), []
     for j, name in enumerate(data["tapes"]):
         path = Path(name)
         meta = json.loads((path / "meta.json").read_text())["meta"]
-        if "tape_ids" in data and meta["id"] != data["tape_ids"][j]:
+        if "tape_ids" in data and (len(data["tape_ids"]) != len(data["tapes"]) or meta["id"] != data["tape_ids"][j]):
             raise ValueError(f"recording identity changed at {path}")
+        tape_ids.append(meta["id"])
         signatures.add((meta["eyes"], meta["trunk"]))
         load = lambda k: np.load(path / (k + ".npy"), mmap_mode="r")
         e, head, lid, fresh, ok, cut = (load(k) for k in ("e", "head", "lid", "fresh", "ok", "cut"))
@@ -41,7 +42,8 @@ def read_clips(data, stride):
         stop = t + widths[idx, side]
         last = stop // stride * stride
         sample = first[:, None] + np.rint((last - first)[:, None] / stride * np.array([0, .25, .625, 1])).astype(np.int64) * stride
-        bounds = (first >= max(0, int(head[0]) - len(e) + 1)) & (stop < head[1:][b]) & (last > t)
+        ready = np.minimum(head[0], head[1:][b]) if len(head) > 1 else head[0]
+        bounds = (first >= max(0, int(head[0]) - len(e) + 1)) & (stop < ready) & (last > t)
         for k in np.flatnonzero(bounds & fresh[t % len(e), b]):
             rows = np.arange(first[k], stop[k] + 1) % len(e)
             person = b[k]
@@ -49,7 +51,9 @@ def read_clips(data, stride):
                 views[idx[k], side[k]] = e[sample[k] % len(e), person]
                 valid[idx[k], side[k]] = True
         valid[idx, side] &= first >= max(0, int(head[0]) - len(e) + 1)
-    return views, bodies, valid.all(1), signatures
+        if json.loads((path / "meta.json").read_text())["meta"]["id"] != meta["id"]:
+            raise ValueError(f"recording replaced while reading {path}")
+    return views, bodies, valid.all(1), signatures, tape_ids
 
 
 def features(clips):
@@ -84,13 +88,16 @@ def mine(tapes, reference, scenes, signature, seconds, stride):
     labels = np.repeat(scenes, 2)
     samples, starts, ends, groups = [], [], [], []
     paths = list(dict.fromkeys(str(p.resolve()) for p in tapes))
+    tape_ids = []
     for j, path in enumerate(map(Path, paths)):
         meta = json.loads((path / "meta.json").read_text())["meta"]
+        tape_ids.append(meta["id"])
         if (meta["eyes"], meta["trunk"]) != signature:
             raise ValueError(f"visual encoder mismatch in {path}")
         read = lambda k: np.load(path / (k + ".npy"), mmap_mode="r")
         head, e, fresh = read("head").copy(), read("e"), read("fresh")
-        lo, hi = max(0, int(head[0]) - len(e) + stride), head[1:] - seconds * 10 - 1
+        ready = np.minimum(head[0], head[1:]) if len(head) > 1 else np.full(e.shape[1], head[0])
+        lo, hi = max(0, int(head[0]) - len(e) + stride), ready - seconds * 10
         if hi.max() <= lo:
             continue
         t = rng.integers(lo, hi.max(), size=100000)
@@ -130,7 +137,7 @@ def mine(tapes, reference, scenes, signature, seconds, stride):
         left.extend(ix[keep])
         right.extend(ix[best[keep]])
     left, right = np.asarray(left, dtype=int), np.asarray(right, dtype=int)
-    return dict(tapes=np.asarray(paths), left=rows[left], right=rows[right], ticks=np.full(len(left), seconds * 10), cluster=group[left])
+    return dict(tapes=np.asarray(paths), tape_ids=tape_ids, left=rows[left], right=rows[right], ticks=np.full(len(left), seconds * 10), cluster=group[left])
 
 
 def main():
@@ -149,7 +156,7 @@ def main():
         ap.error("supply a new output path, a positive pair limit and capture stride, and a confidence quantile between zero and one")
     with np.load(a.examples, allow_pickle=False) as f:
         source = dict(f)
-    ref, bodies, good, sig = read_clips(source, a.stride)
+    ref, bodies, good, sig, _ = read_clips(source, a.stride)
     labels = np.asarray(source["adv"])
     if len(sig) != 1 or not np.isfinite(labels).all() or not np.any(good & (labels != 0)):
         raise ValueError("need checked preferences from one encoder on valid continuations")
@@ -158,7 +165,7 @@ def main():
             target = dict(f)
     else:
         target = mine(a.tapes, ref[good], source["cluster"][good], next(iter(sig)), a.seconds, a.stride)
-    trial, play, allowed, target_sig = read_clips(target, a.stride)
+    trial, play, allowed, target_sig, tape_ids = read_clips(target, a.stride)
     if sig != target_sig:
         raise ValueError("the recordings use different visual encoders")
     labels = np.sign(labels[good])
@@ -212,9 +219,8 @@ def main():
                 examples.extend(ids[mask][np.argmax(np.abs(evidence[keep]), axis=1)])
     idx = np.array(rows, dtype=int)
     scores, prior, context, examples = map(np.asarray, (scores, prior, context, examples))
-    widths = np.asarray(target["ticks"])[idx]
-    if widths.ndim == 1:
-        widths = np.broadcast_to(widths[:, None], (len(widths), 2))
+    widths = np.asarray(target["ticks"])
+    widths = np.broadcast_to(widths[:, None] if widths.ndim == 1 else widths, (len(allowed), 2))[idx]
     starts = np.stack((target["left"][idx, 1], target["right"][idx, 1]), 1)
     widths = widths - (starts + widths) % a.stride
     keep, used = [], {}
@@ -237,7 +243,6 @@ def main():
             break
     kept = np.array(keep, dtype=int)
     idx, widths = idx[kept], widths[kept]
-    tape_ids = [json.loads((Path(path) / "meta.json").read_text())["meta"]["id"] for path in target["tapes"]]
     with a.out.open("xb") as f:
         np.savez(f, tapes=target["tapes"], tape_ids=tape_ids, left=target["left"][idx], right=target["right"][idx], ticks=widths,
                  adv=scores[kept], start_score=prior[kept], context=context[kept], strongest_example_id=examples[kept], candidate_id=idx,

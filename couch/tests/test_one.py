@@ -4,6 +4,28 @@ import torch
 from couch.agent.one import EFF, NA, NB, SCREEN_FIELDS, Net, Reach, Tape, TwoHot, parts, reach_path, vtrace
 
 
+def test_continuation_history_cannot_alias_an_overwritten_or_replaced_recording(tmp_path):
+    from scripts.one_prefer import read_states
+
+    tp = Tape(str(tmp_path), 1, 2, EFF * 2, create=True)
+    tp.head[:] = tp.c + 4
+    t = tp.t - tp.c + 1 + EFF
+    row = np.array([[0, t, 0]])
+    tp.h[t % tp.c, 0] = [10, 20]
+    assert read_states([tp], row, "cpu")[0].tolist() == [[10, 20]]
+    tp.head[:] += 1
+    with np.testing.assert_raises_regex(ValueError, "overwritten"):
+        read_states([tp], row, "cpu")
+    row[0, 1] += 1
+    tp.meta["trunk_changed_at"] = int(row[0, 1])
+    tp.write_meta()
+    with np.testing.assert_raises_regex(ValueError, "encoder changed"):
+        read_states([tp], row, "cpu")
+    Tape(str(tmp_path), 1, 2, tp.c, create=True).head[:] = t + 2
+    with np.testing.assert_raises_regex(ValueError, "recording identity"):
+        read_states([tp], row, "cpu")
+
+
 def test_independent_awards_at_the_same_count_survive_resume(tmp_path):
     from couch.agent.one import Vault
 
