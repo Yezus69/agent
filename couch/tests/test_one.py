@@ -184,6 +184,16 @@ def test_executed_credit_needs_a_known_previous_pad_and_a_free_switch():
     assert committed["lp"][0, 0] == 0
     clock, = torch.autograd.grad(committed["lp_net"][0, 0], net.hold_b)
     assert clock[0] < 0
+    from couch.agent.one import pack_proposal, rl_loss
+    bt["sug"] = pack_proposal(torch.tensor([13] + [0] * NB)).expand(1, L)
+    bt["wmix"] = torch.zeros(1, L)
+    bt["wbab"] = torch.zeros(1, L)
+    bt["wmix"][0, EFF + 1] = 1.
+    bt["fresh"][0, EFF + 1] = bt["ok"][0, EFF + 1] = True
+    loss, _, _, valid, _ = rl_loss(net, th, bt, EFF)
+    assert not valid[0, 1] and loss.isfinite()
+    grad, = torch.autograd.grad(loss, net.fast_b)
+    assert grad.isfinite().all()
 
 
 def test_reach_restarts_after_a_dark_run_and_rare_places_pay_more():
@@ -516,6 +526,68 @@ def test_mixture_of_net_babble_and_memory_is_a_distribution_that_favours_the_sug
             assert float(m[hit].exp()) >= wm * (1 - WILD) - 1e-6
             if wm == wb == 0:
                 assert torch.allclose(m, lp)
+
+
+def test_full_pad_probabilities_match_actor_draws_and_marginalize_unobserved_buttons(tmp_path):
+    from couch.agent.memory import ACTIONS, WILD, pads_of
+    from couch.agent.one import BABBLE_CELLS, BABBLE_PRESS, STICK, mix_logp, pack_proposal, pad_logp, policy, unpack_proposal
+
+    pads = all_pads()
+    codes = pack_proposal(pads)
+    assert codes.unique().numel() == STICK * 2 ** NB and torch.equal(unpack_proposal(codes), pads)
+    proposal = torch.tensor([13, 1, 1, 1, 0, 0, 0, 0, 0, 1], dtype=torch.uint8)
+    tag = pack_proposal(proposal)
+    lp_params = policy(torch.linspace(-1., 1., NA + 1))[:2]
+    def likelihood(a, code, wm, wb):
+        lp = pad_logp(*[x.expand(len(a), -1) for x in lp_params], a)
+        return mix_logp(lp, a, (torch.full_like(lp, int(code), dtype=torch.long), lp.new_tensor(wm), lp.new_tensor(wb))).exp()
+
+    base = likelihood(pads, -1, 0., 0.)
+    pressed = pads[:, 1:].bool()
+    babble = torch.where(pressed, torch.tensor(BABBLE_PRESS), 1 - torch.tensor(BABBLE_PRESS)).prod(-1)
+    babble *= torch.isin(pads[:, 0].long(), torch.tensor(BABBLE_CELLS)) / len(BABBLE_CELLS)
+    for code in (tag, ACTIONS - 1):
+        if code == tag:
+            component = (pads == proposal).all(-1).float()
+        else:
+            memory = torch.as_tensor(pads_of(np.arange(ACTIONS), NB))
+            component = ((pads[:, None] == memory).all(-1).sum(-1) * (WILD / ACTIONS)
+                         + (pads == memory[code]).all(-1) * (1 - WILD))
+        for wm, wb in ((1., 0.), (.45, .1)):
+            prob = likelihood(pads, code, wm, wb)
+            expected = (1 - wm - wb) * base + wb * babble + wm * component
+            torch.testing.assert_close(prob, expected, atol=2e-7, rtol=1e-5)
+            torch.testing.assert_close(prob.sum(), torch.tensor(1.))
+            partial = proposal.clone()
+            partial[[1, 2, NB]] = 255
+            compatible = ((pads == partial) | (partial == 255)).all(-1)
+            torch.testing.assert_close(likelihood(partial[None], code, wm, wb)[0], expected[compatible].sum())
+            by_stick = expected.reshape(STICK, -1).sum(-1)
+            torch.testing.assert_close(likelihood(torch.arange(STICK)[:, None], code, wm, wb), by_stick)
+
+    rng = np.random.default_rng(3782)
+    n = 60000
+    u = rng.random(n)
+    chosen = torch.from_numpy(rng.choice(len(pads), size=n, p=(base.double() / base.double().sum()).numpy()))
+    draw = pads[chosen].clone()
+    count = int((u < .1).sum())
+    draw[u < .1, 0] = torch.as_tensor(rng.choice(BABBLE_CELLS, count), dtype=draw.dtype)
+    draw[u < .1, 1:] = torch.as_tensor(rng.random((count, NB)) < BABBLE_PRESS, dtype=draw.dtype)
+    draw[(u >= .1) & (u < .55)] = unpack_proposal(tag)
+    expected = likelihood(pads, tag, .45, .1)
+    assert abs((draw == proposal).all(-1).float().mean() - expected[(pads == proposal).all(-1)][0]) < .007
+    torch.testing.assert_close(draw[:, 1:].float().mean(0), (expected[:, None] * pressed).sum(0), atol=.008, rtol=0)
+    net_lp = torch.tensor([-70.], requires_grad=True)
+    impossible = mix_logp(net_lp, pads[:1], (tag, torch.tensor(1.), torch.tensor(0.)))
+    assert impossible.isneginf().all()
+    impossible.exp().sum().backward()
+    assert net_lp.grad.item() == 0.
+
+    tape = Tape(str(tmp_path), 1, 8, 3, create=True)
+    tape.sug[0, 0] = int(tag)
+    assert int(Tape(str(tmp_path)).sug[0, 0]) == tag
+    np.save(tmp_path / "sug.npy", np.array([[ACTIONS - 1], [-1], [0]], np.int8))
+    assert Tape(str(tmp_path)).sug[:, 0].tolist() == [ACTIONS - 1, -1, 0]
 
 
 def test_importance_ratio_is_one_on_every_source_when_learner_equals_actor():

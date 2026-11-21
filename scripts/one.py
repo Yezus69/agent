@@ -588,7 +588,7 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8),
-                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery, deep=at_deep, rec=np.nan_to_num(at_best, nan=-1.0), tok=tokens if a.tape_tokens else None)
+                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug, wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery, deep=at_deep, rec=np.nan_to_num(at_best, nan=-1.0), tok=tokens if a.tape_tokens else None)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else None)

@@ -91,18 +91,44 @@ def pad_logp(p, b, a):
     return p.clamp(min=1e-6).log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + bit_lp.masked_fill(bits == 255, 0).sum(-1)
 
 
+def pack_proposal(pad):
+    p = torch.as_tensor(pad)
+    if p.ndim == 0 or p.shape[-1] != 1 + NB:
+        raise ValueError("a full proposal requires a stick and every button")
+    stick, buttons = p[..., 0], p[..., 1:]
+    if not ((stick >= 0) & (stick < STICK) & (stick == stick.long())).all() or not ((buttons == 0) | (buttons == 1)).all():
+        raise ValueError("a full proposal requires a valid stick and every button")
+    return ACTIONS + (stick.long() << NB) + (buttons.long() << torch.arange(NB, device=p.device)).sum(-1)
+
+
+def unpack_proposal(code):
+    code = torch.as_tensor(code)
+    v = code.long() - ACTIONS
+    if not ((code == code.long()) & (v >= 0) & (v < (STICK << NB))).all():
+        raise ValueError("expected a tagged full-pad proposal")
+    return torch.cat([(v >> NB)[..., None], (v[..., None] >> torch.arange(NB, device=v.device)) & 1], -1).to(torch.uint8)
+
+
 def mix_logp(lp, a, mix):
     sug, wm, wb = mix
+    sug = sug.long()
     s = a[..., 0].long()
-    bits = (a[..., 1:1 + NB] > 0) & (a[..., 1:1 + NB] != 255)
-    press = lp.new_tensor(BABBLE_PRESS[:bits.shape[-1]])
-    lb = torch.where(bits, press.log(), (1 - press).log()).sum(-1) - float(np.log(len(BABBLE_CELLS)))
-    lb = torch.where(IN_BABBLE.to(s.device)[s], lb, -torch.inf)
+    raw = F.pad(a[..., 1:1 + NB], (0, max(0, 1 + NB - a.shape[-1])), value=255)
+    known, bits = raw != 255, (raw > 0) & (raw != 255)
+    press = lp.new_tensor(BABBLE_PRESS)
+    pb = torch.where(bits, press, 1 - press).masked_fill(~known, 1.).prod(-1) * IN_BABBLE.to(s.device)[s] / len(BABBLE_CELLS)
     cell = MEMORY_CELL.to(s.device)[s]
-    pm = (1 - WILD) * ((cell + len(CELLS) * bits[..., 0].long()) == sug.long()).float() + WILD / (2 * len(CELLS))
-    lm = torch.where((cell >= 0) & ~bits[..., 1:].any(-1), pm.log(), -torch.inf)
-    wm, wb = wm.float(), wb.float()
-    return torch.logsumexp(torch.stack([(1 - wm - wb).clamp(min=1e-6).log() + lp, wb.log() + lb, wm.log() + lm]), 0)
+    match = (cell == sug % len(CELLS)) & (~known[..., 0] | (bits[..., 0] == (sug >= len(CELLS))))
+    pm = ((1 - WILD) * match.float() + WILD / ACTIONS * (1 + (~known[..., 0]).float())) * ((cell >= 0) & ~bits[..., 1:].any(-1))
+    full = sug - ACTIONS
+    buttons = ((full[..., None] >> torch.arange(NB, device=s.device)) & 1).bool()
+    exact = ((full >> NB) == s) & ((buttons == bits) | ~known).all(-1)
+    pm = torch.where(sug >= ACTIONS, exact.float(), pm)
+    wb = wb.float().clamp(0, 1)
+    cutoff = (wb + wm.float().clamp_min(0) * ((sug >= 0) & (sug < ACTIONS + (STICK << NB)))).clamp_max(1)
+    net, other = (1 - cutoff).log() + lp, (wb * pb + (cutoff - wb) * pm).log()
+    absent = torch.isneginf(net) & torch.isneginf(other)
+    return torch.logaddexp(net.masked_fill(absent, 0.), other).masked_fill(absent, -torch.inf)
 
 
 def choice_logp(p, b, s, a, sw, repeat, mix=None):
@@ -633,7 +659,7 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16), "course": ((), np.uint8),
-        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_), "deep": ((), np.float16), "rec": ((), np.float16)}
+        "since": ((), np.uint8), "sug": ((), np.int16), "wmix": ((), np.float32), "wbab": ((), np.float32), "nov": ((), np.float16), "quiet": ((), np.bool_), "deep": ((), np.float16), "rec": ((), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -1426,8 +1452,9 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     q = parts(net, th, bt, P, gamma, executed_credit, effort, still)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
-    q["valid"] = q["valid"] & logged
     lmu = logp_probs(mu, q["a"], q["sw"], q["repeat"], q["mix"]).masked_fill(q["committed"], 0.0)
+    logged &= lmu.isfinite() & q["lp"].isfinite()
+    q["valid"] = q["valid"] & logged
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = q["valid"].float(), (q["valid"] & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
@@ -1465,7 +1492,8 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
         adv_i, l_cur, st = curiosity(net, th, bt, q, rho, P, lam, cur, dm.bool())
         credit = credit + cur["w"] * min(1.0, cur.get("n", WARM) / WARM) * adv_i
     credit = policy_credit(credit, dm.bool(), shuffle)
-    l_pg = -(rho.clamp(max=1.0) * credit * (torch.where(credit > 0, q["lp_net"], q["lp"]) if absorb else q["lp"]) * dm).sum() / nd
+    score = torch.where(credit > 0, q["lp_net"], q["lp"]) if absorb else q["lp"]
+    l_pg = -(rho.clamp(max=1.0) * credit * score.masked_fill(~dm.bool(), 0.) * dm).sum() / nd
     ent = entropy(q["lg"], q["a"][..., 1:] != 255, stick_only)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl + l_cur
