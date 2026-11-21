@@ -8,6 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .summit import load
+else:
+    from summit import load
+
 SRC = Path("/home/yezus/agent/extern/sm64-port/levels")
 LEVELS = {6: "castle_inside", 9: "bob", 16: "castle_grounds", 26: "castle_courtyard"}
 AIR, GROUP, KNOCK = 0x080, 0x1C0, 0x20000
@@ -151,15 +156,7 @@ def mesh_floor(mesh, x, z, y):
 
 
 def telemetry(run):
-    zs, nxt = [], None
-    for f in sorted(glob.glob(str(Path(run) / "telem" / "t*.npz"))):
-        k = int(Path(f).stem[1:])
-        if nxt is not None and k != nxt:
-            break
-        with np.load(f) as z:
-            zs.append({c: z[c] for c in ("level", "pos", "health", "action")})
-        nxt = k + len(zs[-1]["level"])
-    return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]} if zs else None
+    return load(run, ("level", "pos", "health", "action"))
 
 
 def planned(run, n):

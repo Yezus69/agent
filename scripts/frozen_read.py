@@ -1,4 +1,3 @@
-import glob
 import math
 import json
 import sys
@@ -8,21 +7,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ladder import POST
+from summit import load
 
 GP_LAND = 0x0080023C
 STAGES = ("castle", "course", "chomp_1200", "post_300", "post_top", "pound", "release", "star")
-
-
-def load(run):
-    zs, nxt = [], None
-    for f in sorted(glob.glob(str(Path(run) / "telem" / "t*.npz"))):
-        k = int(Path(f).stem[1:])
-        if nxt is not None and k != nxt:
-            break
-        with np.load(f) as z:
-            zs.append({c: z[c] for c in ("level", "pos", "action", "stars")})
-        nxt = k + len(zs[-1]["level"])
-    return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]}
 
 
 def stage(lv, pos, act, stars, b, s, e):

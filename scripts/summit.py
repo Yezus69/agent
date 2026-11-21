@@ -1,5 +1,4 @@
 import argparse
-import glob
 import hashlib
 import json
 from pathlib import Path
@@ -13,14 +12,14 @@ BOB = 9
 BARS = (1600, 2000, 2500, 3000, 3500, 4000)
 
 
-def load(run):
+def load(run, fields=("level", "pos", "action", "stars")):
     zs, nxt = [], None
-    for f in sorted(glob.glob(str(Path(run) / "telem" / "t*.npz"))):
-        k = int(Path(f).stem[1:])
+    for f in sorted(Path(run).glob("telem/t*.npz")):
+        k = int(f.stem[1:])
         if nxt is not None and k != nxt:
             break
         with np.load(f) as z:
-            zs.append({c: z[c] for c in ("level", "pos", "action", "stars")})
+            zs.append({c: z[c] for c in fields})
         nxt = k + len(zs[-1]["level"])
     return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]} if zs else None
 

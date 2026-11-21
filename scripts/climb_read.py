@@ -4,21 +4,14 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .summit import load as telemetry
+else:
+    from summit import load as telemetry
+
 SUMMIT = np.array([3702.0, 4193.0, -3956.0])
 CELL = 200.0
 HOLD, EAST, BANDS = 50, 7000.0, (1200, 1400, 1600, 2000, 2600, 3000, 3800)
-
-
-def telemetry(run):
-    zs, nxt = [], None
-    for f in sorted(Path(run).glob("telem/t*.npz")):
-        k = int(f.stem[1:])
-        if nxt is not None and k != nxt:
-            break
-        with np.load(f) as z:
-            zs.append({c: z[c] for c in ("level", "pos", "stars", "action")})
-        nxt = k + len(zs[-1]["level"])
-    return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]}
 
 
 def read(run, win_min=15):
