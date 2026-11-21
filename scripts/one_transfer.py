@@ -25,6 +25,8 @@ def read_clips(data, stride):
     for j, name in enumerate(data["tapes"]):
         path = Path(name)
         meta = json.loads((path / "meta.json").read_text())["meta"]
+        if "tape_ids" in data and meta["id"] != data["tape_ids"][j]:
+            raise ValueError(f"recording identity changed at {path}")
         signatures.add((meta["eyes"], meta["trunk"]))
         load = lambda k: np.load(path / (k + ".npy"), mmap_mode="r")
         e, head, lid, fresh, ok, cut = (load(k) for k in ("e", "head", "lid", "fresh", "ok", "cut"))
@@ -76,27 +78,89 @@ def comparison(ref, query):
     return parts[0] - parts[1], support
 
 
+def mine(tapes, reference, scenes, signature, seconds, stride):
+    rng = np.random.default_rng(4109)
+    bank = normalized(reference[:, :, 0]).reshape(-1, reference.shape[-1])
+    labels = np.repeat(scenes, 2)
+    samples, starts, ends, groups = [], [], [], []
+    paths = list(dict.fromkeys(str(p.resolve()) for p in tapes))
+    for j, path in enumerate(map(Path, paths)):
+        meta = json.loads((path / "meta.json").read_text())["meta"]
+        if (meta["eyes"], meta["trunk"]) != signature:
+            raise ValueError(f"visual encoder mismatch in {path}")
+        read = lambda k: np.load(path / (k + ".npy"), mmap_mode="r")
+        head, e, fresh = read("head").copy(), read("e"), read("fresh")
+        lo, hi = max(0, int(head[0]) - len(e) + stride), head[1:] - seconds * 10 - 1
+        if hi.max() <= lo:
+            continue
+        t = rng.integers(lo, hi.max(), size=100000)
+        b = rng.integers(e.shape[1], size=len(t))
+        t, b = np.divmod(np.unique(t * e.shape[1] + b), e.shape[1])
+        good = np.flatnonzero((t < hi[b]) & fresh[t % len(e), b])
+        for chunk in np.array_split(good, max(1, (len(good) + 1023) // 1024)):
+            u, v = t[chunk], b[chunk]
+            if not len(u):
+                continue
+            first = u // stride * stride
+            x = normalized(e[first % len(e), v].astype(np.float32))
+            place = labels[(x @ bank.T).argmax(1)]
+            samples.append(np.column_stack((np.full_like(u, j), u, v)))
+            starts.append(x.astype(np.float16))
+            ends.append(normalized(e[((u + seconds * 10) // stride * stride) % len(e), v].astype(np.float32)).astype(np.float16))
+            groups.append(place)
+    if not samples:
+        raise ValueError("no settled fresh decisions in the supplied tapes")
+    rows, start, end, group = map(np.concatenate, (samples, starts, ends, groups))
+    left, right = [], []
+    for g in np.unique(group):
+        ix = np.flatnonzero(group == g)
+        ix = rng.choice(ix, min(1500, len(ix)), replace=False)
+        x, y = start[ix].astype(np.float32), end[ix].astype(np.float32)
+        sim = x @ x.T
+        j, t, b = rows[ix].T
+        overlap = (j[:, None] == j) & (b[:, None] == b) & (abs(t[:, None] - t) <= seconds * 10)
+        sim[overlap] = -1
+        k = min(8, len(ix))
+        nn = np.argpartition(sim, -k, axis=1)[:, -k:]
+        v = np.arange(len(ix))
+        score = sim[v[:, None], nn].clip(0) ** 4 * (1 - (y[:, None] * y[nn]).sum(-1))
+        best = nn[v, score.argmax(1)]
+        keep = np.argsort(-score.max(1))[:128]
+        keep = keep[score[keep].max(1) > 0]
+        left.extend(ix[keep])
+        right.extend(ix[best[keep]])
+    left, right = np.asarray(left, dtype=int), np.asarray(right, dtype=int)
+    return dict(tapes=np.asarray(paths), left=rows[left], right=rows[right], ticks=np.full(len(left), seconds * 10), cluster=group[left])
+
+
 def main():
     ap = argparse.ArgumentParser(description="Transfer reviewed preferences between recorded continuations of One's own play")
-    for k in ("examples", "candidates", "out"):
+    for k in ("examples", "out"):
         ap.add_argument("--" + k, type=Path, required=True)
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--candidates", type=Path)
+    group.add_argument("--tapes", nargs="+", type=Path)
+    ap.add_argument("--seconds", type=int, default=8)
     ap.add_argument("--stride", type=int, default=10)
     ap.add_argument("--confidence", type=float, default=.9)
     ap.add_argument("--limit", type=int, default=1000)
     a = ap.parse_args()
-    if a.out.exists() or not 0 < a.confidence < 1 or a.stride <= 0 or a.limit <= 0:
+    if a.out.exists() or not 0 < a.confidence < 1 or a.stride <= 0 or a.limit <= 0 or a.seconds <= 0:
         ap.error("supply a new output path, a positive pair limit and capture stride, and a confidence quantile between zero and one")
     with np.load(a.examples, allow_pickle=False) as f:
         source = dict(f)
-    with np.load(a.candidates, allow_pickle=False) as f:
-        target = dict(f)
     ref, bodies, good, sig = read_clips(source, a.stride)
-    trial, play, allowed, target_sig = read_clips(target, a.stride)
-    if len(sig | target_sig) != 1:
-        raise ValueError("the recordings use different visual encoders")
     labels = np.asarray(source["adv"])
-    if not np.isfinite(labels).all() or not np.any(good & (labels != 0)):
-        raise ValueError("need checked preferences on valid continuations")
+    if len(sig) != 1 or not np.isfinite(labels).all() or not np.any(good & (labels != 0)):
+        raise ValueError("need checked preferences from one encoder on valid continuations")
+    if a.candidates:
+        with np.load(a.candidates, allow_pickle=False) as f:
+            target = dict(f)
+    else:
+        target = mine(a.tapes, ref[good], source["cluster"][good], next(iter(sig)), a.seconds, a.stride)
+    trial, play, allowed, target_sig = read_clips(target, a.stride)
+    if sig != target_sig:
+        raise ValueError("the recordings use different visual encoders")
     labels = np.sign(labels[good])
     ids = np.asarray(source.get("id", np.arange(len(good))))[good]
     bodies = bodies[good]
@@ -164,7 +228,8 @@ def main():
             if (at and taken[at - 1][1] > start) or (at < len(taken) and taken[at][0] < stop):
                 break
             intervals.append((taken, (start, stop)))
-        if len(intervals) == 2 and play[idx[k], 0] != play[idx[k], 1]:
+        if len(intervals) == 2 and (play[idx[k], 0] != play[idx[k], 1] or
+                                    intervals[0][1][1] <= intervals[1][1][0] or intervals[1][1][1] <= intervals[0][1][0]):
             for taken, interval in intervals:
                 bisect.insort(taken, interval)
             keep.append(k)
@@ -172,10 +237,12 @@ def main():
             break
     kept = np.array(keep, dtype=int)
     idx, widths = idx[kept], widths[kept]
+    tape_ids = [json.loads((Path(path) / "meta.json").read_text())["meta"]["id"] for path in target["tapes"]]
     with a.out.open("xb") as f:
-        np.savez(f, tapes=target["tapes"], left=target["left"][idx], right=target["right"][idx], ticks=widths,
+        np.savez(f, tapes=target["tapes"], tape_ids=tape_ids, left=target["left"][idx], right=target["right"][idx], ticks=widths,
                  adv=scores[kept], start_score=prior[kept], context=context[kept], strongest_example_id=examples[kept], candidate_id=idx,
-                 examples_sha256=hashlib.sha256(a.examples.read_bytes()).hexdigest(), candidates_sha256=hashlib.sha256(a.candidates.read_bytes()).hexdigest(),
+                 examples_sha256=hashlib.sha256(a.examples.read_bytes()).hexdigest(), candidates_sha256=hashlib.sha256(a.candidates.read_bytes() if a.candidates else
+                     np.column_stack((target["left"], target["right"], target["cluster"], target["ticks"])).tobytes()).hexdigest(),
                  confidence_cutoff=cutoff, context_cutoff=nearest, pair_cutoff=matched,
                  **({"cluster": target["cluster"][idx]} if "cluster" in target else {}))
     print(json.dumps(dict(examples=len(labels), valid_candidates=int(allowed.sum()), transferred=len(idx), cutoff=float(cutoff),
