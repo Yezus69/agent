@@ -358,7 +358,7 @@ def _play(a):
         from couch.agent.atlas import Atlas
         atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap)
     at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
-    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
+    at_was, at_lid, at_deep, at_tok = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32), None
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
@@ -476,7 +476,9 @@ def _play(a):
                 for i in np.flatnonzero(won > 0) if a.deep_pay else ():
                     pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
                 if a.deep_stay:
-                    stay = a.deep_stay * np.where(at_ok & seen_now, at_ds, 0.0)
+                    moving = np.ones(n, bool) if at_tok is None else (tok != at_tok).flatten(1).any(1).cpu().numpy()
+                    at_tok = tok.clone()
+                    stay = a.deep_stay * np.where(at_ok & seen_now & moving, at_ds, 0.0)
                     acc["deep_pay"] += float(stay.sum())
                     total_pay["deep_pay"] += float(stay.sum())
                     paid += stay
@@ -1049,7 +1051,7 @@ def args(argv=None):
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
     ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (actors need --atlas 1)")
-    ap.add_argument("--deep-stay", type=float, default=0.0, help="pay per tick for each hop of the body's own depth on the place memory: depth pays while the body is there (actors need --atlas 1)")
+    ap.add_argument("--deep-stay", type=float, default=0.0, help="pay per tick for each hop of the body's own depth on the place memory: depth pays while the body is there, never on a frame identical to the last (a paused or frozen screen); actors need --atlas 1")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
