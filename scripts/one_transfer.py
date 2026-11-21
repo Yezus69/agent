@@ -1,0 +1,186 @@
+import argparse
+import bisect
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+
+def normalized(x):
+    return x / np.linalg.norm(x, axis=-1, keepdims=True).clip(1e-6)
+
+
+def read_clips(data, stride):
+    arrays = np.stack((data["left"], data["right"]), axis=1)
+    widths = np.asarray(data["ticks"])
+    widths = np.broadcast_to(widths[:, None] if widths.ndim == 1 else widths, arrays.shape[:2])
+    if arrays.ndim != 3 or arrays.shape[1:] != (2, 3) or not np.issubdtype(arrays.dtype, np.integer) or not np.issubdtype(widths.dtype, np.integer):
+        raise ValueError("expected two integer (tape, tick, body) coordinates and integer durations per pair")
+    if np.any(arrays[..., 0] < 0) or np.any(arrays[..., 0] >= len(data["tapes"])):
+        raise ValueError("unknown tape")
+    views, bodies = None, np.empty(arrays.shape[:2], object)
+    valid = np.zeros(arrays.shape[:2], bool)
+    signatures = set()
+    for j, name in enumerate(data["tapes"]):
+        path = Path(name)
+        meta = json.loads((path / "meta.json").read_text())["meta"]
+        signatures.add((meta["eyes"], meta["trunk"]))
+        load = lambda k: np.load(path / (k + ".npy"), mmap_mode="r")
+        e, head, lid, fresh, ok, cut = (load(k) for k in ("e", "head", "lid", "fresh", "ok", "cut"))
+        if views is None:
+            views = np.zeros((*arrays.shape[:2], 4, e.shape[-1]), np.float32)
+        idx, side = np.where(arrays[..., 0] == j)
+        t, b = arrays[idx, side, 1:].T
+        if np.any(b < 0) or np.any(b >= e.shape[1]):
+            raise ValueError("unknown replay body")
+        bodies[idx, side] = [f"{meta['id']}/{v}" for v in b]
+        first = t // stride * stride
+        stop = t + widths[idx, side]
+        last = stop // stride * stride
+        sample = first[:, None] + np.rint((last - first)[:, None] / stride * np.array([0, .25, .625, 1])).astype(np.int64) * stride
+        bounds = (first >= max(0, int(head[0]) - len(e) + 1)) & (stop < head[1:][b]) & (last > t)
+        for k in np.flatnonzero(bounds & fresh[t % len(e), b]):
+            rows = np.arange(first[k], stop[k] + 1) % len(e)
+            person = b[k]
+            if ok[rows[:-1], person].all() and not cut[rows[:-1], person].any() and np.all(lid[rows, person] == lid[rows[0], person]):
+                views[idx[k], side[k]] = e[sample[k] % len(e), person]
+                valid[idx[k], side[k]] = True
+        valid[idx, side] &= first >= max(0, int(head[0]) - len(e) + 1)
+    return views, bodies, valid.all(1), signatures
+
+
+def features(clips):
+    baseline = clips[:, :, :1]
+    return normalized(clips), normalized(clips[:, :, 1:] - baseline)
+
+
+def comparison(ref, query):
+    x, dx = ref
+    y, dy = query
+    parts = []
+    support = []
+    for side in range(2):
+        branch = []
+        near = []
+        for other in range(2):
+            start = y[:, side, 0] @ x[:, other, 0].T
+            near.append(start)
+            sim = 2 * start
+            for i, weight in enumerate((.6, 1., 1.4)):
+                sim += weight * (y[:, side, i + 1] @ x[:, other, i + 1].T)
+                sim += (weight / 3) * (dy[:, side, i] @ dx[:, other, i].T)
+            branch.append(np.exp(sim - 6))
+        parts.append(branch[0] - branch[1])
+        support.append(np.maximum(near[0], near[1]))
+    return parts[0] - parts[1], support
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Transfer reviewed preferences between recorded continuations of One's own play")
+    for k in ("examples", "candidates", "out"):
+        ap.add_argument("--" + k, type=Path, required=True)
+    ap.add_argument("--stride", type=int, default=10)
+    ap.add_argument("--confidence", type=float, default=.9)
+    ap.add_argument("--limit", type=int, default=1000)
+    a = ap.parse_args()
+    if a.out.exists() or not 0 < a.confidence < 1 or a.stride <= 0 or a.limit <= 0:
+        ap.error("supply a new output path, a positive pair limit and capture stride, and a confidence quantile between zero and one")
+    with np.load(a.examples, allow_pickle=False) as f:
+        source = dict(f)
+    with np.load(a.candidates, allow_pickle=False) as f:
+        target = dict(f)
+    ref, bodies, good, sig = read_clips(source, a.stride)
+    trial, play, allowed, target_sig = read_clips(target, a.stride)
+    if len(sig | target_sig) != 1:
+        raise ValueError("the recordings use different visual encoders")
+    labels = np.asarray(source["adv"])
+    if not np.isfinite(labels).all() or not np.any(good & (labels != 0)):
+        raise ValueError("need checked preferences on valid continuations")
+    labels = np.sign(labels[good])
+    ids = np.asarray(source.get("id", np.arange(len(good))))[good]
+    bodies = bodies[good]
+    scenes = source["cluster"][good]
+    ref = features(ref[good])
+    K, supports = comparison(ref, ref)
+    same_body = (bodies[:, None, :, None] == bodies[None, :, None, :]).any((2, 3))
+    cv = np.zeros(len(labels))
+    distance = np.zeros(len(labels))
+    def solution(mask):
+        rows = np.flatnonzero(mask)
+        m = K[np.ix_(rows, rows)].astype(np.float64)
+        m.flat[::len(rows) + 1] += 1
+        return np.linalg.solve(m, labels[rows])
+    for i in range(len(labels)):
+        mask = ~same_body[i] & (scenes != scenes[i])
+        if np.any(mask):
+            cv[i] = K[i, mask] @ solution(mask)
+            distance[i] = min(s[i, mask].max() for s in supports)
+    cutoff = np.quantile(np.abs(cv), a.confidence)
+    nearest = np.quantile(distance, .10)
+    similarity = (ref[0][:, 0, 0] * ref[0][:, 1, 0]).sum(-1)
+    matched = np.quantile(similarity, .1)
+    rows, scores, context, examples, prior = [], [], [], [], []
+    for part in np.array_split(np.flatnonzero(allowed), max(1, (allowed.sum() + 255) // 256)):
+        if not len(part):
+            continue
+        query = features(trial[part])
+        pred, sims = comparison(ref, query)
+        clamp = np.repeat(trial[part, :, :1], 4, axis=2)
+        initial, _ = comparison(ref, features(clamp))
+        pair_sim = (query[0][:, 0, 0] * query[0][:, 1, 0]).sum(-1)
+        masks = ~(bodies[None, :, :, None] == play[part, None, None, :]).any((2, 3))
+        for mask in np.unique(masks, axis=0):
+            if not mask.any():
+                continue
+            loc = np.flatnonzero((masks == mask).all(1))
+            fitted = solution(mask)
+            evidence = pred[np.ix_(loc, mask)] * fitted
+            before = initial[np.ix_(loc, mask)] @ fitted
+            score = evidence.sum(1)
+            close = np.minimum(*(s[np.ix_(loc, mask)].max(1) for s in sims))
+            keep = (np.abs(score) >= cutoff) & (np.abs(before) < cutoff) & (close >= nearest) & (pair_sim[loc] >= matched)
+            if keep.any():
+                rows.extend(part[loc[keep]])
+                scores.extend(score[keep])
+                prior.extend(before[keep])
+                context.extend(close[keep])
+                examples.extend(ids[mask][np.argmax(np.abs(evidence[keep]), axis=1)])
+    idx = np.array(rows, dtype=int)
+    scores, prior, context, examples = map(np.asarray, (scores, prior, context, examples))
+    widths = np.asarray(target["ticks"])[idx]
+    if widths.ndim == 1:
+        widths = np.broadcast_to(widths[:, None], (len(widths), 2))
+    starts = np.stack((target["left"][idx, 1], target["right"][idx, 1]), 1)
+    widths = widths - (starts + widths) % a.stride
+    keep, used = [], {}
+    for k in np.argsort(-abs(scores), kind="stable"):
+        intervals = []
+        for side, who in enumerate(play[idx[k]]):
+            start = starts[k, side]
+            stop = start + widths[k, side]
+            taken = used.setdefault(who, [])
+            at = bisect.bisect_left(taken, (start, stop))
+            if (at and taken[at - 1][1] > start) or (at < len(taken) and taken[at][0] < stop):
+                break
+            intervals.append((taken, (start, stop)))
+        if len(intervals) == 2 and play[idx[k], 0] != play[idx[k], 1]:
+            for taken, interval in intervals:
+                bisect.insort(taken, interval)
+            keep.append(k)
+        if len(keep) == a.limit:
+            break
+    kept = np.array(keep, dtype=int)
+    idx, widths = idx[kept], widths[kept]
+    with a.out.open("xb") as f:
+        np.savez(f, tapes=target["tapes"], left=target["left"][idx], right=target["right"][idx], ticks=widths,
+                 adv=scores[kept], start_score=prior[kept], context=context[kept], strongest_example_id=examples[kept], candidate_id=idx,
+                 examples_sha256=hashlib.sha256(a.examples.read_bytes()).hexdigest(), candidates_sha256=hashlib.sha256(a.candidates.read_bytes()).hexdigest(),
+                 confidence_cutoff=cutoff, context_cutoff=nearest, pair_cutoff=matched,
+                 **({"cluster": target["cluster"][idx]} if "cluster" in target else {}))
+    print(json.dumps(dict(examples=len(labels), valid_candidates=int(allowed.sum()), transferred=len(idx), cutoff=float(cutoff),
+                          context=float(nearest), matched=float(matched))))
+
+
+if __name__ == "__main__":
+    main()
