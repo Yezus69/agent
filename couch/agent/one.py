@@ -1445,7 +1445,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
         observed = known & q["valid"]
         st.update(objective_rows=int(observed.sum()), objective_targets=float(obj_vs.nan_to_num()[observed].sum() / observed.sum().clamp_min(1)),
                   progress_targets=float((prog_vs * vm).sum() / nv))
-    return loss, st, vs.detach(), q["valid"]
+    return loss, st, vs.detach(), q["valid"], q["v"][:, -1:].detach()
 
 
 def outcomes(q, h, deep, rec):
@@ -1454,7 +1454,7 @@ def outcomes(q, h, deep, rec):
     return q(torch.cat([h.float(), known.float()[..., None], below.float()[..., None], (rec.float().clamp(min=0.0) / 100.0)[..., None]], -1)).float()
 
 
-def q_loss(net, target, bt, P, gamma, effort=0.0):
+def q_loss(net, bt, P, gamma, ahead, effort=0.0):
     h, pad = bt["h"][:, P:].float(), bt["pad"][:, P:]
     B, N = h.shape[:2]
     bits = (pad[..., 1:] > 0) & (pad[..., 1:] != 255)
@@ -1477,9 +1477,7 @@ def q_loss(net, target, bt, P, gamma, effort=0.0):
     S = torch.cat([torch.zeros(B, 1, device=h.device), torch.cumsum(r * pw[:-1], 1)], 1)
     e = end.clamp(max=N - 1)
     q = outcomes(net.q, h, deep, rec)
-    with torch.no_grad():
-        later = outcomes(target, h, deep, rec).gather(2, q.argmax(-1, keepdim=True)).squeeze(-1).gather(1, e)
-        G = (S.gather(1, e) - S) / pw + torch.where(ending <= decision, 0.0, gamma ** (e - idx).float() * later)
+    G = (S.gather(1, e) - S) / pw + torch.where(ending <= decision, 0.0, gamma ** (e - idx).float() * ahead.gather(1, e))
     qa = q.gather(2, move.unsqueeze(-1)).squeeze(-1)
     n = use.sum().clamp(min=1)
     loss = (F.smooth_l1_loss(qa, G, reduction="none") * use).sum() / n

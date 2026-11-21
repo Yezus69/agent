@@ -1,6 +1,5 @@
 import argparse
 import collections
-import copy
 import fcntl
 import hashlib
 import io
@@ -769,10 +768,9 @@ def learn(a):
         n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * ok
         return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
 
-    def deepest(life):
-        return 0.1 * np.maximum.accumulate(np.clip(life["deep"].astype(np.float32), 0, None))
+    def earned(life):
+        return np.concatenate([[0.0], np.cumsum(life["rew"], dtype=np.float64)[:-1]]).astype(np.float32)
 
-    foresight = copy.deepcopy(net.q).requires_grad_(False)
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
     prices = net.objective_prices
@@ -913,7 +911,7 @@ def learn(a):
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=deepest if a.deep_pay else bonus if a.novelty_sil and cur["mean"] else None):
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=earned if a.deep_pay else bonus if a.novelty_sil and cur["mean"] else None):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
@@ -950,11 +948,11 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         bt["h"] = brain(net, bt, native_left)
-                loss, st_rl, vs, valid = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit and not net.cfg.get("onpolicy"), shuffle=shuffle, bootstrap=bootstrap,
+                loss, st_rl, vs, valid, v_end = rl_loss(net, th, bt, batch_P, a.gamma, a.lam, scale, a.ent, a.kl, adv_sd or 1.0, executed_credit=a.executed_credit and not net.cfg.get("onpolicy"), shuffle=shuffle, bootstrap=bootstrap,
                                                  cur=cur if a.novelty else None, stick_only=bool(net.cfg.get("onpolicy")), effort=a.effort_cost, absorb=bool(a.absorb))
                 st = st | st_rl
                 if a.q_w > 0:
-                    l_q, st_q = q_loss(net, foresight, bt, batch_P, a.q_gamma, a.effort_cost)
+                    l_q, st_q = q_loss(net, bt, batch_P, a.gamma, torch.cat([vs, v_end], 1), a.effort_cost)
                     loss, st = loss + a.q_w * l_q, st | st_q
                 b_sd = st["adv_sd_batch"]
                 if b_sd > 0:
@@ -1004,8 +1002,6 @@ def learn(a):
                         bootstrap["ordinary_updates"] += 1
                 updates += 1
                 cnt += 1
-                if updates % 250 == 0:
-                    foresight.load_state_dict(net.q.state_dict())
                 if bt is not None and valid.any():
                     q = torch.quantile(vs[valid].float(), torch.tensor([0.05, 0.95], device=dev))
                     scale = max(1.0, 0.99 * scale + 0.01 * float(q[1] - q[0]))
@@ -1139,8 +1135,7 @@ def args(argv=None):
     g.add_argument("--sil-value", type=int, default=1, help="0: self-imitation trains the policy only, not the critic, on kept lives")
     g.add_argument("--pg-warm", type=int, default=0, help="updates of this run during which only critics learn (the policy's learning rate is held at zero)")
     g.add_argument("--absorb", type=int, default=0, help="1: where a decision turned out better than expected, the network learns the executed move itself, whoever chose it (its forecast, a fair random move or the policy)")
-    g.add_argument("--q-w", type=float, default=0.0, help="weight of the move forecast's loss: for every held move on tape, the return it brought until the next decision plus the best forecast there (0: off)")
-    g.add_argument("--q-gamma", type=float, default=0.998, help="discount per tick of the move forecast")
+    g.add_argument("--q-w", type=float, default=0.0, help="weight of the move forecast's loss: for every held move on tape, the pay it brought until the next decision plus the critic's value there (0: off)")
     g.add_argument("--effort-cost", type=float, default=0.0, help="cost per pressed button per tick of the executed pad, charged by the learner")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)

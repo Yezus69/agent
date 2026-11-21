@@ -254,6 +254,31 @@ def test_legacy_rebound_preserves_raw_evidence_and_independent_progress(tmp_path
     np.testing.assert_allclose(tape.read("rew", rows, 0), [.2, 50.])
 
 
+def test_move_forecast_target_is_pay_to_the_next_decision_plus_the_value_there():
+    import torch
+    from types import SimpleNamespace
+    from couch.agent.memory import ACTIONS, CELLS
+    from couch.agent.one import NB, q_loss
+
+    B, N, d, g = 1, 7, 4, .9
+    q = torch.nn.Linear(d + 3, ACTIONS)
+    torch.nn.init.zeros_(q.weight)
+    torch.nn.init.zeros_(q.bias)
+    z = lambda *shape, dtype=torch.float32: torch.zeros(B, N, *shape, dtype=dtype)
+    bt = dict(h=z(d), pad=z(1 + NB, dtype=torch.uint8), deep=z(), rec=z(), fresh=z(dtype=torch.bool), ok=torch.ones(B, N, dtype=torch.bool), cut=z(dtype=torch.bool),
+              lid=z(dtype=torch.int32), lit=torch.ones(B, N, dtype=torch.bool), rew=z())
+    bt["pad"][..., 0] = int(CELLS[3])
+    bt["fresh"][0, [0, 3, 5]] = True
+    bt["rew"][0, 2], bt["rew"][0, 4] = 1., 2.
+    bt["cut"][0, 6] = True
+    ahead = torch.tensor([[0., 0., 0., 10., 0., 20., 0.]])
+    loss, st = q_loss(SimpleNamespace(q=q), bt, 0, g, ahead)
+    want = [g * 1. + g ** 3 * 10., 2. + g ** 2 * 20., 0.]
+    assert st["q_rows"] == 3 and abs(st["q_target"] - sum(want) / 3) < 1e-5 and abs(st["q_hold"] - (3 + 2 + 1) / 3) < 1e-6
+    loss.backward()
+    assert q.bias.grad[3] != 0 and q.bias.grad[4] == 0
+
+
 def test_new_event_prices_keep_recorded_depth_pay(tmp_path):
     from couch.agent.one import SCREEN_FIELDS
 
