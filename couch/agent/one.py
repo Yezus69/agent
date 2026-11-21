@@ -411,7 +411,7 @@ def load_net(path, dev):
     s = torch.load(path, map_location=dev, weights_only=False)
     cfg = s["cfg"]
     net = Net(cfg["size"], cfg["ctx"], cfg.get("objective_prices")).to(dev)
-    net.cfg.update({k: v for k, v in cfg.items() if k in ("onpolicy", "button_floor")})
+    net.cfg.update({k: v for k, v in cfg.items() if k in ("onpolicy", "button_floor", "wm_horizon", "wm_train_horizon")})
     own = net.state_dict()
     keep = {k: expand_buttons(k, v, own[k].shape, weight=True) for k, v in s["net"].items() if k in own}
     keep = {k: v for k, v in keep.items() if own[k].shape == v.shape}
@@ -479,7 +479,46 @@ def wm_input(h, pad, e, prev, older):
     return torch.cat((h.float(), pad32(pad), e, e - prev, prev - older), -1)
 
 
-def wm_loss(net, h, bt, P):
+def wm_scale(e):
+    return e.float().std(-1, keepdim=True).clamp_min(.1).half().float()
+
+
+def wm_forecast(net, h, pad, e, prev, older, ticks):
+    now, last, past = (wm_feat(v).half() for v in (e, prev, older))
+    elapsed = torch.as_tensor(ticks, device=e.device, dtype=torch.float32)[..., None] / 15
+    parts = (h.float(), 4 * pad32(pad), now + elapsed, now - last, last - past)
+    shape = torch.broadcast_shapes(*(x.shape[:-1] for x in parts))
+    delta = net.wm(torch.cat([x.expand(*shape, -1) for x in parts], -1)).float()
+    return e.float() + wm_scale(e) * elapsed.sqrt() * delta
+
+
+def held_spans(bt, P, horizon):
+    pad, lid = bt["pad"], bt["lid"]
+    seen = bt["lit"] & (bt["e"] != 0).any(-1)
+    edge = seen[:, :-1] & seen[:, 1:] & (lid[:, :-1] == lid[:, 1:]) & ~bt["first"][:, 1:]
+    edge &= bt["ok"][:, :-1] & ~bt["cut"][:, :-1] & (pad[:, :-1] != 255).all(-1)
+    stop = ~edge[:, P:]
+    stop[:, 1:] |= (pad[:, P + 1:-1] != pad[:, P:-2]).any(-1)
+    n = stop.shape[1]
+    idx = torch.arange(n, device=pad.device)
+    end = torch.where(stop, idx, n).flip([1]).cummin(1).values.flip([1])
+    end = torch.cat((end[:, 1:], torch.full_like(end[:, :1], n)), 1)
+    start = edge[:, P - 2:-2] & edge[:, P - 1:-1] & edge[:, P:] & bt["fresh"][:, P:-1]
+    return torch.where(start, (end - idx).clamp_max(horizon), 0)
+
+
+def wm_loss(net, h, bt, P, horizon=0):
+    if horizon:
+        span = held_spans(bt, P, horizon)
+        b, i = torch.where(span > 0)
+        if not len(i):
+            return h.new_zeros(()), {"wm_loss": 0., "wm_rows": 0, "wm_ticks": 0., "wm_max_ticks": 0}
+        ticks = 1 + (torch.rand(i.shape, device=i.device) * span[b, i]).long()
+        t, e = P + i, bt["e"]
+        start = e[b, t].float()
+        pred = wm_forecast(net, h[b, t], bt["pad"][b, t], start, e[b, t - 1], e[b, t - 2], ticks)
+        loss = ((pred - e[b, t + ticks].float()) / wm_scale(start)).square().mean()
+        return loss, {"wm_loss": float(loss.detach()), "wm_rows": len(i), "wm_ticks": float(ticks.float().mean()), "wm_max_ticks": int(ticks.max())}
     e = wm_feat(bt["e"][:, P - 2:])
     x = wm_input(h[:, P:-1], bt["pad"][:, P:-1], e[:, 2:-1], e[:, 1:-2], e[:, :-3])
     err = (net.wm(x) - (e[:, 3:] - e[:, 2:-1])).square().mean(-1)

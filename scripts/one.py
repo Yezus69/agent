@@ -619,6 +619,8 @@ def _play(a):
                             tape.write_meta()
                         refit = any(k.startswith("reach.") and not torch.equal(own[k], v) for k, v in heads.items())
                         net.load_state_dict(heads, strict=False)
+                        if "wm.0.weight" in heads:
+                            net.cfg["wm_horizon"] = got.get("wm_horizon", 0)
                         if refit:
                             reach.refit(net)
                         pol_mt, pol_up = modified, got["updates"]
@@ -730,6 +732,15 @@ def learn(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, missing = load_net(a.ckpt, dev)
     task_rewards(net, a)
+    trained_horizon = net.cfg.get("wm_horizon", 0)
+    if a.wm_horizon is None:
+        a.wm_horizon = net.cfg.get("wm_train_horizon", trained_horizon)
+    if a.wm_horizon:
+        net.cfg["wm_train_horizon"] = a.wm_horizon
+    else:
+        net.cfg.pop("wm_train_horizon", None)
+    if trained_horizon:
+        net.cfg["wm_horizon"] = min(a.wm_horizon, trained_horizon)
     lam = float(s0.get("reach_lam", 1.0))
     if a.executed_credit is None:
         a.executed_credit = s0.get("executed_credit", False)
@@ -780,6 +791,9 @@ def learn(a):
         for group, lr in zip(opt.param_groups, rates, strict=True):
             group["lr"] = lr
             group["param_names"] = [names[id(p)] for p in group["params"]]
+        if bool(trained_horizon) != bool(a.wm_horizon):
+            for param in net.wm.parameters():
+                opt.state.pop(param, None)
     if a.fresh_v and not same_reward:
         with torch.no_grad():
             for p in net.v[-1].parameters():
@@ -906,7 +920,8 @@ def learn(a):
     def pub():
         if a.no_pub:
             return
-        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes}, pool / "policy.pt")
+        publish({"heads": {k: v.detach().cpu() for k, v in net.state_dict().items() if k.startswith(learning)}, "updates": base + updates, "trunk": trunk, "eyes": eyes,
+                 "wm_horizon": net.cfg.get("wm_horizon", 0)}, pool / "policy.pt")
 
     drained = False
 
@@ -1051,8 +1066,8 @@ def learn(a):
                     if x > 0:
                         cur[k] = x if cur[k] is None else 0.99 * cur[k] + 0.01 * x
                 total = total + loss
-                if a.brain_lr > 0:
-                    l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P)
+                if a.wm and (a.brain_lr > 0 or a.wm_horizon and a.vlr > 0):
+                    l_wm, st_wm = wm_loss(net, bt["h"], bt, batch_P, a.wm_horizon)
                     total, st = total + a.wm * l_wm, st | st_wm
                 if a.reach_lr:
                     r_loss, viol, st_r = reach_loss(net, bt, lam)
@@ -1075,6 +1090,8 @@ def learn(a):
                 total.backward()
                 g = [float(torch.nn.utils.clip_grad_norm_(grp, c)) for grp, c in zip(groups, (a.clip, a.clip, 10.0, a.clip, a.clip), strict=True)]
                 opt.step()
+                if a.vlr > 0 and st.get("wm_max_ticks", 0):
+                    net.cfg["wm_horizon"] = max(net.cfg.get("wm_horizon", 0), st["wm_max_ticks"])
                 if bt is not None:
                     if a.reach_lr:
                         lam = max(0.0, lam + a.reach_eta * (viol - 0.01))
@@ -1216,6 +1233,7 @@ def args(argv=None):
     ap.add_argument("--discovery", choices=("familiarity", "retrieval"), default="familiarity", help="what the drive pays: frames the lifelong predictor has not learned, or views unlike every remembered view of earlier lives and of this life more than 3 s ago, counted only 2 s after the last camera press")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")
+    g.add_argument("--wm-horizon", type=int, help="train the held-pad visual forecast up to this many ticks (0: one-step objective; default: checkpoint setting)")
     g.add_argument("--executed-credit", type=int, choices=(0, 1), help="use the total probability of a repeated executed pad for policy credit (default: checkpoint setting)")
     g.add_argument("--adaptive-bootstrap", type=int, choices=(0, 1), help="calibrate the ordinary actor's value bootstrap on settled returns (default: checkpoint setting)")
     g.add_argument("--shuffle-credit", action="store_true", help="control that permutes credit across valid policy decisions in each training batch")
@@ -1238,6 +1256,8 @@ def args(argv=None):
     g.add_argument("--keep-min", type=float, default=30.0)
     g.add_argument("--no-pub", type=int, default=0, help="1: a learner that reads the pool's tapes and publishes nothing to its actors")
     a = ap.parse_args(argv)
+    if a.wm_horizon is not None and a.wm_horizon < 0:
+        ap.error("the visual forecast horizon must be nonnegative")
     if a.practice_examples and (not a.learn or a.practice_hours <= 0 or a.practice_replay <= 0):
         ap.error("practice examples require a learner and positive practice hours and replay")
     if a.stuck is None:
