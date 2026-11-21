@@ -1,6 +1,7 @@
 #!/bin/bash
 # One training run on the real game: a learner on cuda:0 and lock-step actors of 64 bodies, then the surgery read of what the run changed
-# and where each actor's bodies got to. Stop early with: touch RUN/A*/STOP RUN/learn/STOP
+# and where each actor's bodies got to. Objectives the learner keeps go to the lineage's folder, runs/core/one/kept, and every run
+# rehearses them. Stop early with: touch RUN/A*/STOP RUN/learn/STOP
 # Usage: scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
 set -eu
 cd "$(dirname "$0")/.."
@@ -8,13 +9,15 @@ run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
 devices=(cuda:1 cuda:2 cuda:0)
 [ ! -e "$run/learn" ]
-mkdir -p "$run/pool"
+mkdir -p "$run/pool" runs/core/one/kept
+ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
 cp runs/core/saves/one-star.sav "$run/lineage.sav"
 echo "$(date +%F_%T) train.sh ckpt=$ck minutes=$minutes actors=$actors learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device cuda:0 --keep-min 15 "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
+trap 'touch "$run"/A*/STOP "$run/learn/STOP" 2>/dev/null || true' EXIT
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus 1,2 --device "${devices[$i]}" \
@@ -23,7 +26,6 @@ for i in $(seq 0 $((actors - 1))); do
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
-trap 'touch "$run"/A*/STOP "$run/learn/STOP" 2>/dev/null || true' EXIT
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 touch "$run/learn/STOP"

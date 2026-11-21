@@ -81,8 +81,9 @@ nothing hurts (11-21, runs p4 and p5). Both prices exist as flags and default to
 1. A representation that keeps learning from own play. *Built on 11-21; measured over minutes, not hours.*
 2. A drive that cannot be farmed. *Missing. The one tried on 11-21 failed the camera test.*
 3. Credit over minutes. *Unchanged: a few seconds.*
-4. One success must change behaviour. *An objective is kept and rehearsed in every batch, untested on a real one. A gate
-   crossing is not kept, because nothing marks it.*
+4. One success must change behaviour. *An objective is kept in `runs/core/one/kept` and rehearsed in every batch of every
+   run, untested on a real one. The folder is empty: the old vault held the brain's activations, not frames, so the
+   Chain Chomp clips are no longer rehearsed. A gate crossing is not kept, because nothing marks it.*
 
 ## Next
 
@@ -105,7 +106,8 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
   behaviour, no teacher that points.
 - Offline on recorded play first. Then live against a same-session control with several actors an arm: the same frozen
   checkpoint read 18 and 26 course visits in two 10 body-hour sessions. A claim comes only from frozen real-time play.
-- Tests run on SM64 (`COUCH_LIVE=1 pytest couch/tests/test_one_sm64.py`, five minutes), never on a toy game.
+- Tests run on SM64 (`COUCH_LIVE=1 ~/venvs/gpu/bin/python -m pytest couch/tests/test_one_sm64.py`, six minutes), never on a
+  toy game.
 - Nothing under `runs/` is deleted. Results go to `lab/results.jsonl`, failed ideas to `docs/FAILED.md`, and this file stays
   short and true. Earlier history is at the tag `pre-unify-2026-11-21`.
 
@@ -119,7 +121,7 @@ scripts/exam.sh RUN CKPT SEED                                                   
 ~/venvs/gpu/bin/python scripts/summit.py RUN                                     # where the bodies of a run got to
 ```
 
-A run's pool holds its tapes (19 KB a tick: 17 GB an actor at the default ring), its kept objectives and the published
-network; it lives on disk under the run, not in `/dev/shm`. Stop a run with `touch RUN/A*/STOP RUN/learn/STOP`. A tape
+A run's pool holds its tapes (19 KB a tick: 17 GB an actor at the default ring), the published network and a link to the
+lineage's kept objectives; it lives on disk under the run, not in `/dev/shm`. Stop a run with `touch RUN/A*/STOP RUN/learn/STOP`. A tape
 from before 11-21 that kept its frame tokens can be linked into a pool: it teaches the forecast, anchors the policy to the
 network as loaded and gives no policy credit.

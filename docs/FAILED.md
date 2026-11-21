@@ -570,7 +570,8 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   the policy flowing in, the forecast alone: 2.2 nats in 1000 updates (the head cannot follow); the anchor to the policy that
   played, at weight 1, flowing in and the reward on the heads only: 0.04. Not helped: anchor x10, policy lr x6, letting new heads
   settle before the body moves, re-fitting the head afterwards (stuck at 0.05). The lineage head u151196 still moved 0.40 nats in
-  its first five joint minutes (R883): the anchor follows the tape, so nothing ties the policy to its start.
+  its first five joint minutes at body rate 1e-4 and 0.11 at 3e-5, now the default (R883): the anchor follows the tape, so
+  nothing ties the policy to its start.
 - **Advantages divided by their own spread when nothing is paid (R880, 11-21)** - the spread is then the critic's rounding noise,
   the normalised credit is full-size (policy-gradient term 0.11-0.16 at zero reward) and it moves the policy. The 11-21 star-only
   learners ran this way. The divisor is now floored at a twentieth of the smallest price.
