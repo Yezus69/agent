@@ -122,7 +122,11 @@ def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, h
             acc = np.where(cont[t] | cut[t], hurt[t + 1] + np.where(cont[t], acc * (1 - 1 / hurt_window), 0.0), 0.0)
             pen[t] = acc
         R = R - hurt_price * pen
-        R[-horizon:] = np.nan
+        ended = np.zeros(lid.shape, bool)
+        ended[:-1] = (lid[1:] != lid[:-1]) | cut[:-1]
+        idx = np.arange(len(lid))[:, None]
+        last_end = np.where(ended, idx, -1).max(0)
+        R[(idx >= len(lid) - horizon) & (idx > last_end[None, :])] = np.nan
         pad = np.asarray(tp.pad[r])
         cls = cell_class(pad[..., 0].astype(np.int64))
         a = cls + len(CELLS) * (pad[..., 1] == 1)

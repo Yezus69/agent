@@ -720,6 +720,7 @@ def learn(a):
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
     prices = net.objective_prices
     vault = Vault(a.vault, prices=prices, directory=run / "awards")
+    vault.uniform = bool(a.vault_uniform)
     source_vault = Path(s0["vault"]) if s0.get("vault") else None
     if source_vault is not None and not source_vault.is_file():
         source_vault = Path(a.ckpt).parent / source_vault.name
@@ -727,6 +728,8 @@ def learn(a):
             raise FileNotFoundError(f"missing inherited vault {s0['vault']}")
     if source_vault is not None and source_vault.is_file():
         for score, life in vault.restore(source_vault.resolve(), same_targets and same_reward):
+            if a.vault_fresh and life.get("event") is None and not np.any(np.asarray(life.get("won", 0)) != 0):
+                continue
             if "won" not in life:
                 if life.get("event") is not None:
                     life["won"] = np.zeros(len(life["h"]), np.int32)
@@ -912,11 +915,12 @@ def learn(a):
                 if replay_brain:
                     with torch.autocast("cuda", torch.bfloat16):
                         vb["h"] = torch.where((vb["e"].float().abs().sum(-1) > 0)[..., None], brain(net, vb).float(), vb["h"].float())
-                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle, cur=cur if a.novelty_sil else None)
+                l_sil, s_sil = sil_loss(net, th, vb, P, scale, executed_credit=a.executed_credit, shuffle=shuffle, cur=cur if a.novelty_sil else None, value_w=0.5 if a.sil_value else 0.0)
                 total = total + a.sil * l_sil
                 if a.reach_lr and bt is not None and vb["lit"].any():
                     total = total + 0.25 * reach_loss(net, vb, lam)[0]
                 st |= s_sil
+            opt.param_groups[0]["lr"] = 0.0 if updates < a.pg_warm else rates[0]
             opt.zero_grad(set_to_none=True)
             if not torch.isfinite(total):
                 acc["skipped"] += 1
@@ -1057,6 +1061,10 @@ def args(argv=None):
     g.add_argument("--vault", type=int, default=32)
     g.add_argument("--memory-every", type=float, default=0.0, help="seconds between rebuilding the episodic memory from the actors' recent decisions (0: off)")
     g.add_argument("--memory-tapes", nargs="*", default=[], help="earlier tapes the episodic memory is built from as well; never replayed")
+    g.add_argument("--vault-fresh", type=int, default=0, help="1: keep only the inherited objective clips; ordinary lives scored on an older scale are dropped so new lives can enter")
+    g.add_argument("--vault-uniform", type=int, default=0, help="1: rehearse windows from anywhere in a kept clip, objective clips included, not only their last seconds")
+    g.add_argument("--sil-value", type=int, default=1, help="0: self-imitation trains the policy only, not the critic, on kept lives")
+    g.add_argument("--pg-warm", type=int, default=0, help="updates of this run during which only critics learn (the policy's learning rate is held at zero)")
     g.add_argument("--clip", type=float, default=1.0)
     g.add_argument("--fresh-v", type=int, default=0)
     g.add_argument("--keep-min", type=float, default=30.0)

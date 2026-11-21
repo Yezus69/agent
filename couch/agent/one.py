@@ -1043,7 +1043,7 @@ class Vault:
         self.db = sqlite3.connect("")
         self.db.execute("CREATE TABLE awards(event TEXT UNIQUE, signature TEXT, file TEXT, length INTEGER, traced INTEGER, score REAL, count INTEGER, sample INTEGER UNIQUE)")
         self.db.execute("CREATE INDEX award_signature ON awards(signature)")
-        self.available, self.traced = 0, False
+        self.available, self.traced, self.uniform = 0, False, False
 
     def __len__(self):
         return len(self.lives) + self.db.execute("SELECT count(*) FROM awards").fetchone()[0]
@@ -1235,7 +1235,8 @@ class Vault:
             n = len(l["h"])
             if target and self.prices is not None and j >= len(latest):
                 target = rng.random() < .5
-            s = max(0, n - T - 1) if target or n < P + T + 1 else int(rng.integers(P, n - T))
+            end = (target and not self.uniform) or j < len(latest)
+            s = max(0, n - T - 1) if end or n < P + T + 1 else int(rng.integers(P, n - T))
             rows = np.arange(s - P, s + T + 1)
             idx = rows.clip(0, n - 1)
             missing = (rows < 0) | (rows >= n)
@@ -1423,7 +1424,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
     return loss, st, vs.detach(), q["valid"]
 
 
-def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cur=None):
+def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cur=None, value_w=0.5):
     q = parts(net, th, bt, P, 1.0, executed_credit)
     R = bt["ret"][:, P:P + q["lp"].shape[1]].float()
     if getattr(net, "objective_first", False):
@@ -1445,7 +1446,7 @@ def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cu
     dm = (q["valid"] & q["f"] & (credit > 0)).float()
     l_pi = -(credit * q["lp_net"] * dm).sum() / dm.sum().clamp(min=1.0)
     l_v = (value_loss * vm).sum() / vm.sum().clamp(min=1.0)
-    return l_pi + 0.5 * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
+    return l_pi + value_w * l_v, {"sil_pi": float(l_pi.detach()), "sil_v": float(l_v.detach()), "sil_rows": float(dm.sum())}
 
 
 def next_lit(lit, lid):

@@ -455,3 +455,17 @@ def test_half_precision_memory_picks_and_nearest_match_full_precision():
     ref = Memory("cpu", k=32)
     ref.keys, ref.act, ref.ret = dup.float(), act, ret
     assert (m.choose(q, np.ones(8, bool)) == ref.choose(q, np.ones(8, bool))).all()
+
+
+def test_memory_keeps_the_last_ticks_of_lives_that_ended_and_drops_only_open_ones(tmp_path):
+    from couch.agent.memory import build
+    n, T, horizon = 2, 40, 10
+    tp = Tape(str(tmp_path / "t"), n, 8, 64, create=True, meta={"screen_fields": SCREEN_FIELDS})
+    for t in range(T):
+        tp.open(t)
+        lid = np.array([0 if t < 35 else 1, 0], np.int32)
+        tp.fill(t, np.zeros((n, 8), np.float16), np.array([[22] + [0] * NB] * n, np.uint8), np.full((n, NA + 1), 0.5, np.float16), np.ones(n, bool), np.ones(n, bool),
+                lid, np.ones(n, bool), np.zeros((n, 2), np.float16), place=np.ones((n, 256), np.float16), course=np.full(n, 2, np.uint8))
+    tp.pay(20, 0, 1.0)
+    mem = build(None, [tp], {"discovery": "retrieval", "mean": None}, "cpu", horizon=horizon)
+    assert len(mem["keys"]) == 35 + 30
