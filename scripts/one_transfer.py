@@ -175,7 +175,9 @@ class ReviewedBank:
         self.examples_sha256 = hashlib.sha256(raw).hexdigest()
         with np.load(io.BytesIO(raw), allow_pickle=False) as f:
             source = dict(f)
-        ref, bodies, good, sig, _ = read_clips(source, stride)
+        ref, bodies, good, sig, source_ids = read_clips(source, stride)
+        self.anchor_tapes = {key: str(Path(path).resolve()) for key, path in zip(source_ids, source["tapes"], strict=True)
+                             if all((Path(path) / f"{field}.npy").is_file() for field in ("h", "pad", "e", "sc", "first", "m"))}
         labels = np.asarray(source["adv"])
         if len(sig) != 1 or not np.isfinite(labels).all() or not np.any(good & (labels != 0)):
             raise ValueError("need checked preferences from one encoder on valid continuations")
@@ -208,12 +210,17 @@ class ReviewedBank:
         m.flat[::len(rows) + 1] += 1
         return np.linalg.solve(m, self.labels[rows])
 
-    def from_tapes(self, tapes, *, minimum=None, settled=None, seconds=8, limit=1000):
+    def from_tapes(self, tapes, *, minimum=None, settled=None, seconds=8, limit=1000, retain_source=False):
         if seconds <= 0:
             raise ValueError("expected a positive continuation duration")
         target = mine(tapes, self.starts, self.scenes, self.signature, seconds, self.stride, minimum, settled)
         fingerprint = hashlib.sha256(np.column_stack((target["left"], target["right"], target["cluster"], target["ticks"])).tobytes()).hexdigest()
-        return self.score(target, limit, fingerprint)
+        pairs = self.score(target, limit, fingerprint)
+        if retain_source:
+            extra = [k for k in self.anchor_tapes if k not in pairs["tape_ids"]]
+            pairs["tapes"] = [*pairs["tapes"], *(self.anchor_tapes[k] for k in extra)]
+            pairs["tape_ids"] = [*pairs["tape_ids"], *extra]
+        return pairs
 
     def score(self, target, limit, fingerprint):
         if limit <= 0:

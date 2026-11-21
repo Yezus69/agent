@@ -1038,7 +1038,7 @@ def learn(a):
                 low = {tp.key: np.maximum(max(0, tp.t - tp.c + 1), practice_cursor.get(tp.key, np.zeros(tp.n, np.int64))) for tp in sources}
                 available = sum(int(np.maximum(0, high[k] - low[k]).sum()) for k in high)
                 if available and (available >= a.practice_hours * 36000 or a.drain):
-                    pairs = bank.from_tapes(sources, minimum=low, settled=high)
+                    pairs = bank.from_tapes(sources, minimum=low, settled=high, retain_source=True)
                     count = len(pairs["adv"])
                     stats = {"pairs": count}
                     if count:
