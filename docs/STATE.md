@@ -1,34 +1,124 @@
 # One on SM64
 
-## November 21 — King exam
+## The objective
 
-**0/24 Big Bob-omb on the Summit with the final network, u151196. The save holds 1/120, Behind Chain Chomp’s Gate.** Each body played 20 minutes from power-on with the original one-star save in the 10 Hz real-time fleet. A total of 192 starts across the eight exams produced zero summit visits, boss grabs and new saved stars. For the final weights the per-start Wilson 95% interval is 0–13.8%. The trained controller ran without a teacher, planner bank, restored states or placed starts. [Final exam](../runs/lab/One-continuation/20261121/guided20/result.json) · [12 seconds of body 6’s closest approach](../runs/lab/One-continuation/20261121/guided20/attempt.gif) · [Per-arm results](../runs/lab/One-continuation/20261121/results.json)
+**Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
+Then the next star for less. Today: **0/24** on the exam, 0 of 216 starts over nine exams (R877, R882). The save holds
+1/120, Behind Chain Chomp's Gate.
 
-| Frozen controller | Updates | Seed | Battlefield entrants | Gate passes / contacts | King stars / starts | Frame-to-pad p95 (ms) | Late decisions / 288,000 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Frozen parent | 149617 | 951123 | 8/24 | 1/24 | 0/24 | 55.6 | 0 |
-| Reviewed attempts | 149797 | 951123 | 7/24 | 0/48 | 0/24 | 55.1 | 72 |
-| Shuffled review | 149797 | 951123 | 5/24 | 0/6 | 0/24 | 56.2 | 72 |
-| Frozen preceding policy | 149797 | 958159 | 5/24 | 0/18 | 0/24 | 56.6 | 24 |
-| After 8 new body-hours | 149885 | 958159 | 4/24 | 0/7 | 0/24 | 57.4 | 24 |
-| Shuffled feedback on those 8 hours | 149885 | 958159 | 3/24 | 0/21 | 0/24 | 56.8 | 0 |
-| After 16 more body-hours | 150397 | 958159 | 4/24 | 0/3 | 0/24 | 55.7 | 0 |
-| Final, after 24 more body-hours | 151196 | 984151 | 5/24 | 0/9 | 0/24 | 57.6 | 0 |
+The exam is `scripts/exam.sh RUN CKPT SEED`: 24 bodies, 20 minutes each from power-on with the one-star save, 10 Hz, one
+exam at a time on this host.
 
-The first two seed groups contain matched controls. The last row uses its own fresh seed. The first interrupted parent run is excluded. Native game files and ambiguous pickup events were checked per body. The initial parent exam ran without tape recording. Subsequent exams retained applied controls. [Course access and time from power-on](../runs/lab/One-continuation/20261121/retention.json)
+## The ladder
 
-**What changed in One.** The same shared network learns from executed full-pad choices and the time they were held. Its visual world-model head forecasts the effect of holding a pad for a specified duration. The training learner can compare similar attempts from new play, incorporate the observed outcomes, publish updated weights to ongoing games and resume without replaying already processed intervals. Confirmed native gains take precedence over instructional preferences. The source recordings also anchor later practice to reduce forgetting. On identical old states that reduced policy drift by 61%. The frozen exams above measure retention in play. [Retention comparison](../runs/lab/One-continuation/20261121/next-retention/comparison.json) · [Live learning and surgery](../runs/lab/One-continuation/20261121/guided/learn/surgery.json)
+The star is the last rung. Work on the first rung that fails, name it before building, and judge the work on that rung.
 
-**What bound progress.** Of 218 prospectively assigned short-goal opportunities, the forecast crossed its visual target threshold on 54/106 and the ordinary policy on 49/112. The difference was +7.2 percentage points, with a body-bootstrap 95% interval from −6.0 to +20.1. The continuous visual match improved. In the 136 same-level trials with valid positions, both groups ended farther from the physical target on average. One visually similar target accounted for 82 requests in a different level. The selected moves changed what the player saw. None of the tested approaches produced a climb to the summit or a King fight. [Randomized trials](../runs/lab/One-continuation/20261121/guided/randomized.json) · [Physical read](../runs/lab/One-continuation/20261121/guided/physical.json) · [Random sample of play](../runs/lab/One-continuation/20261121/guided/random-trials.jpg)
+| Rung | Frozen exam, 24 starts x 20 min | In lock-step play | Read in `scripts/summit.py` |
+|---|---|---|---|
+| Enters Bob-omb Battlefield | 3 to 8 of 24 over eight exams (R877); 6 of 24 on the unified code (R882) | 1.1 to 1.7 visits a body-hour | `bodies_playing_bob`, `bob_visits_per_bh` |
+| Reaches the barred gate | 3 to 48 contacts an exam; 17 on the unified code | 0 to 6 contacts in 8 body-hours | `wall_visits` |
+| **Passes it** | **3 passes in 216 starts** (1 in the eight old exams, 2 of 17 contacts in R882) | about 3 per 100 body-hours (R842) | `past_wall` |
+| On the slope beyond | 0 | about 1 per 50 body-hours | `slope_after_pass` |
+| Stands on the summit | never | never | `summit_visits` |
+| Grabs the King | never | never | `grabs` |
+| Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Continuing state.** After the initial reviews on historical play, One trained on 48 further body-hours and made zero new teacher requests during those updates. Ordinary replay allowances belong to their source recordings. P4 had carried 5.49 billion replay draw credits into a different recording pool. The corrected learner preserves valid credit on resume and cannot spend that old balance on unrelated play. The final play-only export contains just network configuration, parameters and the update count. [Resumable checkpoint](../runs/lab/One-continuation/20261121/guided/learn/net.pt) · [Play-only weights](../runs/lab/One-continuation/20261121/guided/player.pt) · [Replay accounting](../runs/lab/One-continuation/20261121/../../One-purpose/20261121/replay-balance/ratio-resume/result.json)
+**Odds of the King star in the next session: under 2%.** The gate is the one rung a session can move. The slope, the summit
+and three throws have never happened once, and between the gate and the King the game shows nothing a sense can read.
 
-## Run One
+## What One is now
 
-The checked learner and actor commands, starting save, seeds and GPU placement are in the [16-body-hour training run](../runs/lab/One-continuation/20261121/live/train.sh) and its [learner arguments](../runs/lab/One-continuation/20261121/native/plastic-args.sh). The actors publish acknowledged play to a shared pool and receive new policy weights while the game continues. The learner can run continuously, or drain settled play with `--drain`. Point `--ckpt` at a full resumable checkpoint to carry the model, Adam state, star vault and recording cursors forward. Start each run in a fresh directory.
+One network of 20 million weights (`couch/agent/one.py`), resumed from the lineage head u151196 at
+`runs/core/one/head.pt`. Frozen DINOv3 eyes turn each frame into tokens. The network's own eyes, a brain that reads 256
+ticks back, a memory, a policy (stick, nine buttons, hold or redraw), a critic and a world model sit on top. The head's
+world model is untrained: every checkpoint fitted on 11-21 under `runs/lab/One-unified/20261121` started from the 11-20
+network u76012 and is evidence, not the lineage.
 
-Use `--practice-examples` only on the training learner. A reviewed comparison file names two intervals of the agent's own recorded play, their lengths and the preferred outcome. The learner uses its visual scorer to label new matched attempts, trains the shared controller on the pads and holds actually received, and writes the admitted pairs and cursor position. The scorer abstains on unsupported comparisons. A learned world-model head can be trained on the effects of a full pad for variable durations with `--wm-horizon 15`. Its short-horizon accuracy is recorded in R873.
+- Actors play the game through its adapter and write tapes of what was seen and done: frame tokens, pads, screen events.
+- The learner trains every part from the tapes and publishes the network to the actors every 30 seconds.
+- **The eyes and brain learn from the forecast:** from the state and the pads that were executed, predict the frame tokens 1
+  to 16 ticks ahead; and from a later frame, say which pad was drawn. Every tick is a target; no reward is needed.
+- **The policy and critic learn from the reward:** screen events at the learner's prices. The prices are the lineage's last
+  recipe: an objective pays 50, nothing else pays or costs. Until a star is taken nothing is paid, and the policy only holds.
+- **The anchor ties the two:** the policy must stay near the policy that played each tape (weight 1), and that pull reaches the
+  eyes and brain. Without it the forecast reshapes the state and the policy is lost (R880).
 
-The [frozen exam command](../runs/lab/One-continuation/20261121/exam.sh) runs the weights from power-on for 20 minutes per body at 10 Hz. It makes a private working copy of the original one-star save. Score each body with `scripts/summit.py --exam --initial-save ORIGINAL_SAVE RUN`. The reader distinguishes the King's saved star from a different pickup and identifies ambiguous pickups for film inspection. The host runs one real-time exam at a time. Lock-step training performance is diagnostic.
+Counters are not a drive (owner, 11-21). A cost for deaths or hits with no positive pay beside it teaches waiting where
+nothing hurts (11-21, runs p4 and p5). Both prices exist as flags and default to zero.
 
-Keep recordings, saves, checkpoints and ledgers. The [dated history](ONE-HISTORY.md) preserves earlier measurements and launch instructions, including experiments whose code has since been retired.
+## Measured on 11-21 (diagnostics: none of this is better play)
+
+| What | Result | Record |
+|---|---|---|
+| New play path against the old code | states identical, logits within 1e-5 | R878 |
+| Dropping the reach inputs the old policy read | 0.17 to 0.24 nats on u151196 (0.02 to 0.04 on u76012) | R878 |
+| Learner's copy of the policy the actor played | 0.002 nats with 448 ticks of warm-up; 2 nats with under 64 | R878 |
+| Frozen real-time play | 0 late decisions, frame-to-pad p95 12 to 15 ms at 8 bodies | R878 |
+| Forecast on tapes not trained on, after 15 minutes | 0.93, 0.73, 0.63 of the copy-last-frame error at 4, 8, 16 ticks | R879 |
+| What the pads tell the forecast | 1% of its error at 1 tick, 11% at 16 | R879 |
+| Hindsight on the network's own play | 0.11 to 0.15 nats a drawn pad; no on/off control was run | R879 |
+| Course position read from the state (linear, half the bodies) | R2 0.05 to 0.11 in 15 minutes; height 0.13 to 0.50 | R879 |
+| Policy moved in five joint minutes on the head | 0.40 nats at body rate 1e-4, 0.11 at 3e-5, same forecast | R883 |
+| Novelty from disagreeing forecast heads | fails: camera turns standing still read 1.25 to 1.38x | R881 |
+
+## What is known about the gate and beyond
+
+- Crossings are luck along one heading: the pushes before the 25 recorded crossings are as scattered as before turn-backs
+  (R840). Holding a direction for half a second does give control: 47 to 56% land in the stick's sector, chance 12.5%.
+- Nothing marks a crossing when it happens. No counter moves, so there is no reward, no kept clip and no credit.
+- Tapes that hold frame tokens (about 190 body-hours: `runs/lab/One-depth/20261120/cap{1,2}/pool` and the runs of 11-21)
+  hold 71 gate contacts and 2 passes; both passes are on the tape of the head's exam, `runs/lab/One-unified/20261121/exam-head`.
+- No code told a turned camera from new ground (R845), so every novelty pay found a sink: camera turns, the start area, the
+  moat, re-entering the course (R842, R844, R881). The frozen state did hold heading (3.6 degrees) and position on familiar
+  ground (260 units), and lost both past the gate (R833, R841).
+- Paying rarity of place moved bodies to the mountain's foot and they did not climb; the effect lived only while paid
+  (R510 to R513).
+- Steering to a remembered view moved what the body saw and not where it stood (R874 to R876).
+
+## What is missing, in the owner's order (D076)
+
+1. A representation that keeps learning from own play. *Built on 11-21; measured over minutes, not hours.*
+2. A drive that cannot be farmed. *Missing. The one tried on 11-21 failed the camera test.*
+3. Credit over minutes. *Unchanged: a few seconds.*
+4. One success must change behaviour. *An objective is kept and rehearsed in every batch, untested on a real one. A gate
+   crossing is not kept, because nothing marks it.*
+
+## Next
+
+1. **The map, for hours.** `scripts/train.sh` from the head. It decides whether the state comes to hold the course the way it
+   holds the grounds (position R2 0.78 there, 0.11 in the course; `scripts/state_read.py`). Stop rules: `kl_from_start` in
+   `surgery.json`, and the head's rate on the first two rungs in one exam beside the head.
+2. **A mark the agent gives itself for new ground, which a camera turn cannot collect.** It has to be read from the learned
+   state, not from the view. Bars before building, on a tape the network did not train on, graded against telemetry: rank
+   correlation with the rarity of the body's place at least 0.3 inside the course; a camera button held standing still in a
+   common place reads at most 1.1x; nothing for the moat, the start area or re-entering the course; shuffled reads zero.
+   Then live: gate passes per gate contact against a frozen copy, several actors an arm, about 200 contacts an arm.
+3. **A crossing must stay.** Once marked it is kept and rehearsed like an objective, and its credit must reach the approach.
+
+## How to work here
+
+The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core problem and objective."
+
+- First line of a session to him: the rung it works on, the odds of a new star, and what binds.
+- One change per measurement. Delete before adding. No reward term per symptom, no counter as a drive, no hand-written
+  behaviour, no teacher that points.
+- Offline on recorded play first. Then live against a same-session control with several actors an arm: the same frozen
+  checkpoint read 18 and 26 course visits in two 10 body-hour sessions. A claim comes only from frozen real-time play.
+- Tests run on SM64 (`COUCH_LIVE=1 pytest couch/tests/test_one_sm64.py`, five minutes), never on a toy game.
+- Nothing under `runs/` is deleted. Results go to `lab/results.jsonl`, failed ideas to `docs/FAILED.md`, and this file stays
+  short and true. Earlier history is at the tag `pre-unify-2026-11-21`.
+
+## Run it
+
+```bash
+scripts/train.sh RUN runs/core/one/head.pt MINUTES [ACTORS=2] [learner flags]   # learner + actors, then surgery and ladder
+scripts/exam.sh RUN CKPT SEED                                                    # the King exam; writes RUN/row.json
+~/venvs/gpu/bin/python scripts/one_surgery.py --start A --end B --tapes TAPE...  # what a run changed
+~/venvs/gpu/bin/python scripts/state_read.py --ckpts A B --tape TAPE --run RUN   # position read from the state
+~/venvs/gpu/bin/python scripts/summit.py RUN                                     # where the bodies of a run got to
+```
+
+A run's pool holds its tapes (19 KB a tick: 17 GB an actor at the default ring), its kept objectives and the published
+network; it lives on disk under the run, not in `/dev/shm`. Stop a run with `touch RUN/A*/STOP RUN/learn/STOP`. A tape
+from before 11-21 that kept its frame tokens can be linked into a pool: it teaches the forecast, anchors the policy to the
+network as loaded and gives no policy credit.

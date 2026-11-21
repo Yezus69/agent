@@ -146,20 +146,30 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
   lineage's senses, saves and baselines, `runs/lab/<card>/` every experiment since 10-25.
 - Code:
   - `couch/adapter`: the SM64 lock-step and real-time fleets, the ViZDoom fleet and `make(game, ...)`; per game there is
-    an adapter and `couch/configs/<game>.yaml` (the brief, the counter schema), nothing else (H6).
-  - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the HUD reader (lives, coins, stars,
-    health from the screen). `couch/agent/replay.py`: frame tokens. `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: the network (frozen trunk, policy, critic, reach head), the actors' tapes, the vault of best
-    lives, and the V-trace, self-imitation and reach losses. `scripts/one.py`: actors (`--pool`), frozen exams
-    (`--frozen 1`, `--rt 1`) and the learner (`--learn 1`). `scripts/one_surgery.py`: what a run changed.
+    an adapter and `couch/configs/<game>.yaml` (the brief, which screen counter plays which role, where the senses'
+    weights are), nothing else (H6). `couch/adapter/sm64_senses.py` is everything One knows of SM64: the pad, the fleet,
+    the senses that turn the screen into frame tokens, gauges and events (objective, progress, hurt, death), the save
+    file and the telemetry archive for the judge. `game(name)` hands it to One. Doom has a fleet and no senses yet.
+  - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers (lives, coins, stars,
+    health) and the ledger that confirms a counter's rise. `couch/agent/replay.py`: frame tokens.
+    `couch/agent/climb.py`: the death sense.
+  - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, and the world model:
+    a forecast of the frames to come and hindsight on the pad that led to one), the tape of what was seen and done, the
+    kept objectives and the two losses. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and
+    the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run and the King exam, as run.
+    `scripts/one_surgery.py`: what a run changed; `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on
+    the real game (`COUCH_LIVE=1`).
   - The teacher client and prompts (`s2.py`, `judge.py`) were removed on 11-18 with the steering fits; they are at
     commit 9e5a3507.
   - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
-    distance to King Bob-omb, the summit), `scripts/frozen_read.py` (stages from the castle to the Chomp star),
-    `post_read.py`, `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
-- Old code and notes: tags `pre-cleanup-2026-11-11` (everything up to the cleanup: the touch agent, the world-model agent,
-  493 experiment cards), `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`,
-  `pre-one-2026-10-03`, `pre-replay-2026-10-03`, and the branch `fusion`.
+    distance to King Bob-omb, the summit), `scripts/state_read.py` (how much of the body's position a linear reader
+    finds in the network's state), `scripts/frozen_read.py` (stages from the castle to the Chomp star), `post_read.py`,
+    `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
+- Old code and notes: tags `pre-unify-2026-11-21` (One with its add-ons: the reach metric, the place memory, episodic
+  memory, novelty drives, the move planner, reviewed moves and practice pairs, 106 flags; and the dated history of its
+  experiments in `docs/ONE-HISTORY.md` and `docs/HANDOFF.md`), `pre-cleanup-2026-11-11` (everything up to the cleanup:
+  the touch agent, the world-model agent, 493 experiment cards), `pre-trim-2026-09-28`, `pre-map-2026-09-25`,
+  `pre-cleanup-2026-09-20`, `couch-final`, `pre-one-2026-10-03`, `pre-replay-2026-10-03`, and the branch `fusion`.
 - Game binary: `binaries/sm64.us.strict` with `manifest.json`, built by `scripts/build_sm64.sh` from `extern/sm64-port`
   (branch `codex/dxgi-render-device`, commits on this box only). `binaries/diag` (WARP/SETPOS) is excluded by H4.
 

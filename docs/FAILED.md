@@ -374,6 +374,13 @@ items). Raw data before 10-02 is gone: earlier entries rest on commit-time docum
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **Disagreement between forecast heads as a novelty pay (R881, 11-21, runs/lab/One-unified/20261121/doubt_fit*.json)** - five heads
+  on the forecast state, each trained on half the data to predict the gist of the frames 1-16 ticks ahead; their variance was the
+  signal. On 59,017 held-out rows it rises with how seldom the pool's bodies stood in the row's place (rank 0.46, inside Bob-omb
+  0.20, the rarest fifth collects 0.33 of the pay) but reads 1.25-1.38x for a camera button held standing still in a common place
+  (bar 1.1), and falls with rarity inside the castle. The forecast's own error does the same (camera 1.18-1.23). Why: both live in
+  view space, and a camera turn is a rare pad with a large effect on the view. Never paid; heads and flag removed. Revisit only
+  with a signal read from a state that holds place apart from view, and keep the camera test.
 - **Steering a frozen policy's practice engine by rarity (R508 O80 view rarity, R509 O83 place rarity; 11-09)** - the frontier
   ranked by rarity of the view or of the standardized trunk state instead of the progress sense, vs the usual engine and a yoked
   twin, 110 min each: every arm saturates at 1,600-1,800 200-unit cells after game-minute ~45 (0-100 new per 15 game-min), no
@@ -557,6 +564,16 @@ switch, and G3 sat at -0.110 until windows could (+0.008 one hour later, +0.070 
 only after it agrees with it on the planner's own pools (the WM foot cost ran against dyn's at Spearman -0.82).
 
 ## Credit and learners
+- **Reward gradients into a learning body, and a weak anchor (R880, 11-21, runs/lab/One-unified/20261121/{bisect,joint})** - once
+  the eyes and brain learn, what flows into them decides whether the policy survives. KL from the loaded policy on its own play:
+  policy gradient, entropy and a 0.02 anchor all flowing in, an actor and learner together: 2-4 nats in ten minutes; nothing of
+  the policy flowing in, the forecast alone: 2.2 nats in 1000 updates (the head cannot follow); the anchor to the policy that
+  played, at weight 1, flowing in and the reward on the heads only: 0.04. Not helped: anchor x10, policy lr x6, letting new heads
+  settle before the body moves, re-fitting the head afterwards (stuck at 0.05). The lineage head u151196 still moved 0.40 nats in
+  its first five joint minutes (R883): the anchor follows the tape, so nothing ties the policy to its start.
+- **Advantages divided by their own spread when nothing is paid (R880, 11-21)** - the spread is then the critic's rounding noise,
+  the normalised credit is full-size (policy-gradient term 0.11-0.16 at zero reward) and it moves the policy. The 11-21 star-only
+  learners ran this way. The divisor is now floored at a twentieth of the smallest price.
 - **Arrow-of-time sense as the act-level outcome (R503 VN, 11-09, scripts/arrow.py)** - a linear potential on the fast
   features, fit from own lives so later moments read higher (its sudden rises = a lasting change), read leave-one-run-out on
   the 22 star windows: own stars AUC 0.91-0.98, the Chomp's release 0.60 (0 of 18 above random q99), post pounds vs other
@@ -1108,6 +1125,10 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   server, in-flight turns compounded (p90 14 -> 56 s, failures +8/min) and Sol then failed at any concurrency for 2.5 h
   (a throttle, most likely). Replaced by a 60 s per-call timeout that sends turn/interrupt; never re-ask a running call.
 ## Infrastructure (each cost hours)
+- **A short warm-up when the learner recomputes the state from the tape (R878, 11-21)** - the brain reads 256 ticks back through six
+  layers. Against the policy the actor taped, the learner's recomputation is 2.0 nats off with under 64 rows behind the row, 0.86
+  with 64-256, 0.11 with 256-384, 0.002 with 384-512, 0.0004 with 512-640. Windows carry 448 warm-up rows (`--burn`); do not lower
+  it to save compute.
 - **A chain whose program waypoints advance only through --trigger (S4 proof run runs/s4/full/run, 10-20/21, ~150 course-h; first
   night fleet 10-22 00:46, 35 min)** - stake_jump_base has a program and no entity; arrive checks are skipped at program
   waypoints (chain.py:972), a yes there is ignored (:938), and timeouts never advance with --arrive on (:739); only the trigger
