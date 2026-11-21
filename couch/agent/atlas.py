@@ -8,8 +8,9 @@ UNKNOWN = 1e9
 
 
 class Atlas:
-    def __init__(self, path, dev, cap=1 << 21, area=0.80, same=0.85, k=8, dim=768):
+    def __init__(self, path, dev, cap=1 << 21, area=0.80, same=0.85, k=8, dim=768, frozen=False):
         os.makedirs(path, exist_ok=True)
+        self.frozen = frozen
         self.lock = open(os.path.join(path, "lock"), "a+")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         try:
@@ -36,6 +37,8 @@ class Atlas:
             self.n, self.seen = n, ver
 
     def add(self, v, owner, hint=0.0):
+        if self.frozen:
+            return
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         try:
             self.sync()
@@ -98,11 +101,12 @@ class Atlas:
                 d, firm[i] = ds[i] + 1.0, 0
             else:
                 continue
-            if (~known).any():
-                self.depth[idx[~known]] = d
-            self.last[idx] = self.seen
             j = int(sim.argmax())
-            if firm[i] >= 5 and sim[j] >= self.same and self.depth[idx[j]] > d + 1.0:
-                self.depth[idx[j]] = d + 1.0
+            if not self.frozen:
+                if (~known).any():
+                    self.depth[idx[~known]] = d
+                self.last[idx] = self.seen
+                if firm[i] >= 5 and sim[j] >= self.same and self.depth[idx[j]] > d + 1.0:
+                    self.depth[idx[j]] = d + 1.0
             out[i], ds[i], ok[i] = d, d, True
         return out

@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.hud import OBJECTIVE_HOLD, OBJECTIVE_STABLE
-from couch.agent.memory import CELLS, WILD
+from couch.agent.memory import ACTIONS, CELLS, WILD, cell_class
 
 GRID, K = (15, 20), 64
 STICK, NB = 25, 9
@@ -27,7 +27,7 @@ STILL = 12
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 TRUNK = ("enc.", "inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 POLICY = ("pi.", "eff.", "fast_", "rs_pi.", "sw.", "hold_b")
-HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.", "nv.", "nov.")
+HEADS = POLICY + ("v.", "rs_v.", "reach.", "wm.", "nv.", "nov.", "q.")
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 EYES = ("enc.",)
 SW0 = -1.126
@@ -36,11 +36,12 @@ HK = 32
 WARM = 300
 BUTTON_FLOOR = [0.01]
 BABBLE_CELLS = (12, 2, 4, 14, 24, 22, 20, 10, 0)
-BABBLE_PRESS = (0.3, 0.1, 0.05) + (0.0,) * (NB - 3)
+BABBLE_PRESS = (0.3, 0.25, 0.1) + (0.0,) * (NB - 3)
 IN_BABBLE = torch.zeros(STICK, dtype=torch.bool)
 IN_BABBLE[list(BABBLE_CELLS)] = True
 MEMORY_CELL = torch.full((STICK,), -1, dtype=torch.long)
 MEMORY_CELL[list(CELLS)] = torch.arange(len(CELLS))
+MOVE_OF = torch.as_tensor(cell_class(np.arange(STICK)))
 
 
 def set_button_floor(f):
@@ -249,9 +250,10 @@ class Net(nn.Module):
         self.hold_b = nn.Parameter(torch.zeros(HK))
         self.wm = nn.Sequential(nn.Linear(4 * d + NA, 512), nn.GELU(), nn.Linear(512, d))
         self.nov, self.nv = Novelty(d), nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
+        self.q = nn.Sequential(nn.Linear(d + 3, 512), nn.GELU(), nn.Linear(512, ACTIONS))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1], self.nv[-1]):
+        for m in (self.mem_out, self.eff, self.v[-1], self.rs_pi, self.rs_v, self.wm[-1], self.nv[-1], self.q[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         self.objective_prices, self.objective_first = None, False
@@ -632,7 +634,7 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16), "course": ((), np.uint8),
-        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_), "deep": ((), np.float16)}
+        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_), "deep": ((), np.float16), "rec": ((), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -695,7 +697,7 @@ class Tape:
             if not create and not os.path.exists(f):
                 if self.meta.get("brain") and k in ("e", "m", "sc", "first"):
                     raise FileNotFoundError(f)
-                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan, "deep": -1}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
+                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan, "deep": -1, "rec": -1}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         f = os.path.join(path, "tok.npy")
@@ -858,8 +860,9 @@ class Tape:
         return True
 
     def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None, course=None,
-             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False, deep=-1.0, tok=None):
+             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False, deep=-1.0, tok=None, rec=-1.0):
         k = t % self.c
+        self.rec[k] = rec
         if self.tok is not None and tok is not None:
             self.tok[k] = tok
         self.since[k], self.sug[k], self.wmix[k], self.wbab[k], self.nov[k], self.quiet[k], self.deep[k] = since, sug, wmix, wbab, nov, quiet, deep
@@ -1375,7 +1378,7 @@ def novelty_gap(net, th, bt, q, P, cur):
     return (discounted_sum(r, disc) - v[:, :-1]).clamp(min=0.0) / cur["scale"]
 
 
-def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False, effort=0.0):
+def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0.02, adv_sd=1.0, executed_credit=False, shuffle=False, bootstrap=None, cur=None, stick_only=False, effort=0.0, absorb=False):
     q = parts(net, th, bt, P, gamma, executed_credit, effort)
     mu = bt["mu"][:, P:P + q["lp"].shape[1]]
     logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
@@ -1418,7 +1421,7 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
         adv_i, l_cur, st = curiosity(net, th, bt, q, rho, P, lam, cur, dm.bool())
         credit = credit + cur["w"] * min(1.0, cur.get("n", WARM) / WARM) * adv_i
     credit = policy_credit(credit, dm.bool(), shuffle)
-    l_pg = -(rho.clamp(max=1.0) * credit * q["lp"] * dm).sum() / nd
+    l_pg = -(rho.clamp(max=1.0) * credit * (torch.where(credit > 0, q["lp_net"], q["lp"]) if absorb else q["lp"]) * dm).sum() / nd
     ent = entropy(q["lg"], q["a"][..., 1:] != 255, stick_only)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl + l_cur
@@ -1438,6 +1441,48 @@ def rl_loss(net, th, bt, P, gamma=0.995, lam=0.95, scale=1.0, ent_w=3e-3, kl_w=0
         st.update(objective_rows=int(observed.sum()), objective_targets=float(obj_vs.nan_to_num()[observed].sum() / observed.sum().clamp_min(1)),
                   progress_targets=float((prog_vs * vm).sum() / nv))
     return loss, st, vs.detach(), q["valid"]
+
+
+def outcomes(q, h, deep, rec):
+    known = (deep >= 0) & (rec >= 0)
+    below = torch.where(known, (deep - rec) / 10.0, torch.zeros_like(deep)).clamp(-5.0, 0.0)
+    return q(torch.cat([h.float(), known.float()[..., None], below.float()[..., None], (rec.float().clamp(min=0.0) / 100.0)[..., None]], -1)).float()
+
+
+def q_loss(net, target, bt, P, gamma, effort=0.0):
+    h, pad = bt["h"][:, P:].float(), bt["pad"][:, P:]
+    B, N = h.shape[:2]
+    bits = (pad[..., 1:] > 0) & (pad[..., 1:] != 255)
+    deep, rec = bt["deep"][:, P:].float(), bt["rec"][:, P:].float()
+    fresh, ok, cut, lid = bt["fresh"][:, P:], bt["ok"][:, P:], bt["cut"][:, P:], bt["lid"][:, P:]
+    idx = torch.arange(N, device=h.device).expand(B, N)
+    brk = cut.clone()
+    brk[:, 1:] |= lid[:, 1:] != lid[:, :-1]
+
+    def after(cond):
+        at = torch.flip(torch.cummin(torch.flip(torch.where(cond, idx, torch.full_like(idx, N)), [1]), 1).values, [1])
+        return torch.cat([at[:, 1:], torch.full_like(at[:, :1], N)], 1)
+
+    decision, ending = after(fresh), after(brk)
+    end = torch.minimum(decision, ending)
+    use = fresh & ok & ~cut & bt["lit"][:, P:] & ~bits[..., 1:].any(-1) & (end < N)
+    move = MOVE_OF.to(pad.device)[pad[..., 0].long()] + len(CELLS) * bits[..., 0].long()
+    r = bt["rew"][:, P + 1:].float() - effort * bits[:, :-1].sum(-1)
+    pw = gamma ** torch.arange(N, device=h.device, dtype=torch.float32)
+    S = torch.cat([torch.zeros(B, 1, device=h.device), torch.cumsum(r * pw[:-1], 1)], 1)
+    e = end.clamp(max=N - 1)
+    q = outcomes(net.q, h, deep, rec)
+    with torch.no_grad():
+        later = outcomes(target, h, deep, rec).gather(2, q.argmax(-1, keepdim=True)).squeeze(-1).gather(1, e)
+        G = (S.gather(1, e) - S) / pw + torch.where(ending <= decision, 0.0, gamma ** (e - idx).float() * later)
+    qa = q.gather(2, move.unsqueeze(-1)).squeeze(-1)
+    n = use.sum().clamp(min=1)
+    loss = (F.smooth_l1_loss(qa, G, reduction="none") * use).sum() / n
+    with torch.no_grad():
+        spread = (q.max(-1).values - q.min(-1).values)[use]
+        st = {"q_loss": float(loss), "q_rows": float(use.sum()), "q_mean": float((qa * use).sum() / n), "q_target": float((G * use).sum() / n), "q_spread": float(spread.mean()) if len(spread) else 0.0,
+              "q_agree": float(((q.argmax(-1) == move) & use).sum() / n), "q_hold": float(((e - idx) * use).sum() / n)}
+    return loss, st
 
 
 def sil_loss(net, th, bt, P, scale=1.0, executed_credit=False, shuffle=False, cur=None, value_w=0.5):
