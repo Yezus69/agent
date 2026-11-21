@@ -1,6 +1,7 @@
+import argparse
 import glob
+import hashlib
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -30,12 +31,61 @@ def visits(lv):
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
-def read(run, lo=0, hi=None, details=False):
+def saved_king(path):
+    data = path.read_bytes()
+    if len(data) != 512:
+        raise ValueError(f"incomplete SM64 save: {path}")
+    earned = False
+    for slot in range(0, 448, 112):
+        for offset in (slot, slot + 56):
+            block = data[offset:offset + 56]
+            if block[52:54] == b"AD" and int.from_bytes(block[54:], "little") == sum(block[:54]) & 0xffff:
+                earned |= bool(block[8] & 1 and block[12] & 1)
+                break
+        else:
+            raise ValueError(f"both copies of slot {slot // 112} are invalid: {path}")
+    return earned
+
+
+def exam_result(run, D, initial):
+    run = Path(run)
+    cfg = json.loads((run / "config.json").read_text())
+    meta = json.loads((run / "meta.json").read_text())
+    if not (cfg["frozen"] and cfg["rt"]) or cfg.get("legacy_boot") or cfg.get("pool"):
+        raise ValueError("the star exam requires frozen real-time play from power-on")
+    ticks, bodies = D["level"].shape
+    if (ticks, bodies) != (meta["ticks"], cfg["envs"]) or not (run / "telem/t00000000.npz").is_file():
+        raise ValueError("telemetry does not cover the full set of starts")
+    if initial and saved_king(initial):
+        raise ValueError("the King star was already present at power-on")
+    digest = hashlib.sha256(initial.read_bytes()).hexdigest() if initial else None
+    if cfg.get("starting_saves") != [digest] * bodies:
+        raise ValueError("supply the original save matching the recorded starting_saves")
+    earned = [b for b in range(bodies) if saved_king(run / "sims" / f"sim{b}" / "sm64_save_file.bin")]
+    course = D["level"] == BOB
+    dance = course & np.isin(D["action"], [0x1302, 0x1303, 0x1904, 0x1307])
+    t, b = np.nonzero(dance & ~np.vstack([np.zeros(bodies, bool), dance[:-1]]))
+    rt = meta["rt"]
+    rate, z = len(earned) / bodies, 1.959963984540054
+    center = rate + z ** 2 / (2 * bodies)
+    margin = z * (rate * (1 - rate) / bodies + z ** 2 / (4 * bodies ** 2)) ** 0.5
+    interval = [round((center + sign * margin) / (1 + z ** 2 / bodies), 6) for sign in (-1, 1)]
+    return {"seed": cfg["seed"], "power_ons": bodies, "king_star_saved_bodies": earned, "king_star_saved_rate": rate,
+            "king_star_saved_wilson95": interval,
+            "bob_star_pickups_for_film": [[int(i), int(k)] for k, i in zip(t, b)],
+            "bodies_playing_bob": int((course & (D["action"] != 0)).any(0).sum()),
+            "controller_seconds_per_body": rt["controller_intervals"] / bodies / rt["tick_hz"],
+            "wall_seconds": meta["wall_seconds"], "frame_to_pad_ms": meta["frame_to_pad_ms"], "rt": rt}
+
+
+def read(run, lo=0, hi=None, details=False, exam=False, initial=None):
     D = load(run)
     if D is not None and (lo > 0 or hi is not None):
         D = {k: v[lo:hi] for k, v in D.items()}
         D = D if len(D["level"]) else None
     if D is None:
+        if exam:
+            raise ValueError("the star exam has no recorded telemetry")
         return {"run": str(run), "body_hours": 0.0}
     lv, pos, act, st = D["level"], D["pos"], D["action"].astype(np.int64), D["stars"].astype(np.int64)
     T, B = lv.shape
@@ -104,24 +154,28 @@ def read(run, lo=0, hi=None, details=False):
     out |= {f"above_{y}_per_bh": round(float((tops > y).sum()) / max(bh, 1e-9), 3) for y in (2000, 3000, 4000)}
     if details:
         out.update(bodies=B, ticks=T, visits=by_visit)
+    if exam:
+        out["frozen_exam"] = exam_result(run, D, initial)
     return out
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    details = "--visits" in args
-    if details:
-        args.remove("--visits")
-    step = int(args.pop(args.index("--window") + 1)) if "--window" in args else 0
-    if step:
-        args.remove("--window")
-    for r in args:
+    p = argparse.ArgumentParser()
+    p.add_argument("runs", nargs="+")
+    p.add_argument("--visits", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--window", type=int, default=0)
+    mode.add_argument("--exam", action="store_true", help="score the saved King star per frozen real-time power-on")
+    p.add_argument("--initial-save", type=Path, help="original save copied to every body; omit for blank starts")
+    args = p.parse_args()
+    step = args.window
+    for r in args.runs:
         if not step:
-            print(json.dumps(read(r, details=details)))
+            print(json.dumps(read(r, details=args.visits, exam=args.exam, initial=args.initial_save)))
             continue
         lo = 0
         while True:
-            out = read(r, lo, lo + step, details=details)
+            out = read(r, lo, lo + step, details=args.visits)
             if out.get("body_hours", 0) == 0:
                 break
             print(json.dumps({"from_tick": lo} | out))

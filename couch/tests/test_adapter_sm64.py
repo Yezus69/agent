@@ -677,6 +677,38 @@ def game_accepts(block):
     return block[52:54] == b"AD" and int.from_bytes(block[54:56], "little") == sum(block[:54]) & 0xFFFF
 
 
+def test_summit_exam_counts_only_the_new_king_bit_per_body(tmp_path):
+    from scripts.summit import exam_result
+    import hashlib
+    import json
+
+    start = tmp_path / "initial.sav"
+    digest = hashlib.sha256(game_save(start, block=EARNED)).hexdigest()
+    cfg = {"frozen": 1, "rt": 1, "envs": 2, "seed": 5, "starting_saves": [digest] * 2}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    meta = {"ticks": 2, "rt": {"controller_intervals": 4, "tick_hz": 10}, "wall_seconds": .2, "frame_to_pad_ms": {"p95": 42.}}
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    (tmp_path / "telem").mkdir()
+    (tmp_path / "telem/t00000000.npz").touch()
+    other, king = [tmp_path / "sims" / f"sim{i}" / "sm64_save_file.bin" for i in range(2)]
+    game_save(other, {0: 0x22, 1: 1})
+    game_save(king, {0: 0x21})
+    D = {"level": np.full((2, 2), 9), "action": np.full((2, 2), 0x1302)}
+    out = exam_result(tmp_path, D, start)
+    assert out["king_star_saved_bodies"] == [1] and out["king_star_saved_rate"] == .5
+    assert out["bob_star_pickups_for_film"] == [[0, 0], [1, 0]]
+    with pytest.raises(ValueError, match="already present"):
+        exam_result(tmp_path, D, king)
+    with pytest.raises(ValueError, match="starting_saves"):
+        exam_result(tmp_path, D, None)
+    invalid = bytearray(king.read_bytes())
+    invalid[54] ^= 1
+    invalid[110] ^= 1
+    king.write_bytes(invalid)
+    with pytest.raises(ValueError, match="invalid"):
+        exam_result(tmp_path, D, start)
+
+
 def test_lineage_save_keeps_every_star_any_body_saved_in_a_file_the_game_accepts(tmp_path):
     from couch.adapter.fleet import merge_saves, save_stars
 
