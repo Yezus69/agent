@@ -308,7 +308,7 @@ def _play(a):
     if tape_root is not None:
         tape = Tape(str(tape_root / f"{run.name}-{os.urandom(4).hex()}"), n, net.d, a.tape_cap, create=True,
                     meta={"trunk": signature, "eyes": eyes, "brain": True, "reward": reward, "session_counters": True, "record_high_objectives": True, "fixed_weights": pool is None, "screen_fields": fields,
-                          "hold": a.hold, "babble": a.babble})
+                          "hold": a.hold, "babble": a.babble, "tokens": bool(a.tape_tokens)})
     trial_id = tape.key if tape is not None else os.urandom(16).hex()
     sims = run / "sims"
     prefix = (30, 100) if a.legacy_boot else None
@@ -534,7 +534,7 @@ def _play(a):
                 pain_level = pain_reader(shown)
                 lost, back = charge(t, pain_level, first, dark)
             sent = env.submitted_sequences() if a.rt and tape is not None else None
-            tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 else None
+            tokens = tok.cpu().numpy() if keep is not None or a.reach_tau > 0 or a.tape_tokens else None
             if keep is not None:
                 keep.add(t, tokens, prev_pad, sc, first, lit, lid)
             gain = reach.step(net, h, lit, tokens)
@@ -579,7 +579,7 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8),
-                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery, deep=at_deep)
+                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery, deep=at_deep, tok=tokens if a.tape_tokens else None)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
             telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else None)
@@ -1068,6 +1068,7 @@ def args(argv=None):
     g.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
     g.add_argument("--pain-reader", default="", help="learned screen meter weights for the damage reward")
     g.add_argument("--tape-cap", type=int, default=16384)
+    g.add_argument("--tape-tokens", type=int, default=0, help="1: keep every frame's patch tokens on tape (19 KB a row), the input a brain of space-time patches learns from")
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")

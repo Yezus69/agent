@@ -698,6 +698,8 @@ class Tape:
                 setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan, "deep": -1}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
+        f = os.path.join(path, "tok.npy")
+        self.tok = np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=np.int8, shape=(self.c, self.n, *GRID, K) if create else None) if (self.meta.get("tokens") if create else os.path.exists(f)) else None
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
         if create:
             self.ok[:] = False
@@ -856,8 +858,10 @@ class Tape:
         return True
 
     def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None, course=None,
-             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False, deep=-1.0):
+             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False, deep=-1.0, tok=None):
         k = t % self.c
+        if self.tok is not None and tok is not None:
+            self.tok[k] = tok
         self.since[k], self.sug[k], self.wmix[k], self.wbab[k], self.nov[k], self.quiet[k], self.deep[k] = since, sug, wmix, wbab, nov, quiet, deep
         if place is not None:
             self.place[k] = place
