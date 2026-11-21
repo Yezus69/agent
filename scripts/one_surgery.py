@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, set_button_floor, tape_windows, trunk_hash, weights_hash
+from couch.agent.one import EFF, EYES, INTRINSIC, POLICY, STILL, TRUNK, Tape, TwoHot, brain, entropy, kl_probs, load_net, logp, parts, policy, probs, returns, set_button_floor, spent, tape_windows, trunk_hash, weights_hash
 
 PARTS = {"trunk": TRUNK, "policy": POLICY, "critic": ("v.", "rs_v."), "reach": ("reach.",), "world_model": ("wm.",)}
 
@@ -43,7 +43,8 @@ def main():
         s.reach.load_state_dict(torch.load(a.reach_init, map_location=dev, weights_only=False)["reach"])
         missing = [k for k in missing if not k.startswith("reach.")]
     e, state, end_missing = load_net(a.end, dev)
-    reward = state.get("recipe")
+    reward = dict(state.get("recipe") or {})
+    effort, still = reward.pop("effort", 0.), reward.pop("still", 0.)
     del state
     missing = set(missing) | set(end_missing) | (s.state_dict().keys() ^ e.state_dict().keys())
     history = EFF
@@ -69,6 +70,9 @@ def main():
         bt = tape_windows(groups[burn], rng, 32, a.T, P, lag=400)
         if bt is None:
             break
+        if effort or still:
+            for i, rew in enumerate(bt["rew"]):
+                rew -= spent({k: bt[k][i] for k in ("pad", "lit", "e")}, effort, still)
         ret = np.stack([returns(bt["rew"][i], bt["cut"][i], bt["lid"][i], a.gamma, bt["ok"][i],
                                 won=bt["won"][i], prices=e.objective_prices, closed=False) for i in range(len(bt["rew"]))])[:, P:P + a.T]
         if e.objective_first:
