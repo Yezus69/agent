@@ -5,7 +5,7 @@ from couch.agent.one import EFF, NA, NB, SCREEN_FIELDS, Net, Reach, Tape, TwoHot
 
 
 def test_continuation_history_cannot_alias_an_overwritten_or_replaced_recording(tmp_path):
-    from scripts.one_prefer import read_states
+    from scripts.one_prefer import ReplayOverwritten, read_states
 
     tp = Tape(str(tmp_path), 1, 2, EFF * 2, create=True)
     tp.head[:] = tp.c + 4
@@ -14,7 +14,7 @@ def test_continuation_history_cannot_alias_an_overwritten_or_replaced_recording(
     tp.h[t % tp.c, 0] = [10, 20]
     assert read_states([tp], row, "cpu")[0].tolist() == [[10, 20]]
     tp.head[:] += 1
-    with np.testing.assert_raises_regex(ValueError, "overwritten"):
+    with np.testing.assert_raises_regex(ReplayOverwritten, "overwritten"):
         read_states([tp], row, "cpu")
     row[0, 1] += 1
     tp.meta["trunk_changed_at"] = int(row[0, 1])

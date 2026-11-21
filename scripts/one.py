@@ -922,7 +922,7 @@ def learn(a):
     practice_history = dict(s0.get("practice_history", {}))
     bank = None
     if a.practice_examples:
-        from scripts.one_prefer import fit_pairs
+        from scripts.one_prefer import ReplayOverwritten, fit_pairs
         from scripts.one_transfer import ReviewedBank
         bank = ReviewedBank(a.practice_examples)
         practice_cursor = practice_history.setdefault(bank.examples_sha256, {})
@@ -1046,8 +1046,12 @@ def learn(a):
                     if count:
                         steps = max(1, round(count * a.practice_replay / B))
                         opt.param_groups[0]["lr"] = a.lr
-                        stats = fit_pairs(net, opt, pairs, steps=steps, batch=B, lr=a.lr, kl=1.0,
-                                          seed=a.seed + base + updates, shuffle=a.shuffle_credit, burn=a.burn)
+                        try:
+                            stats = fit_pairs(net, opt, pairs, steps=steps, batch=B, lr=a.lr, kl=1.0,
+                                              seed=a.seed + base + updates, shuffle=a.shuffle_credit, burn=a.burn)
+                        except ReplayOverwritten as error:
+                            jsonl(run / "practice.jsonl", {"retry": str(error), "updates": base + updates})
+                            continue
                         updates += stats["steps"]
                         np.savez_compressed(run / f"practice_u{base + updates}.npz", **pairs)
                         pub()

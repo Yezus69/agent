@@ -11,6 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import EFF, EYES, NB, POLICY, Tape, brain, kl_probs, load_adam, load_net, pad_logp, policy, probs, publish, read_windows, replay_row, trunk_hash, weights_hash
 
 
+class ReplayOverwritten(ValueError):
+    pass
+
+
 def replay_starts(tapes, net):
     signature, eyes = trunk_hash(net), weights_hash(net.state_dict(), EYES)[:12]
     out = []
@@ -40,6 +44,8 @@ def rebuild(net, tp, h, t, b, wanted, burn, device):
     for idx in np.split(order, cuts):
         body, tick = int(b[idx[0]]), int(t[idx[0]])
         low = int(warm_start(tp, body, burn))
+        if tick < low and tp.t >= tp.c:
+            raise ReplayOverwritten(f"{tp.path}: burn-in overwritten before recurrent replay")
         if tick < low or t[idx[-1]] >= ready[body]:
             raise ValueError(f"{tp.path}: insufficient settled history for recurrent replay")
         start = max(tick // width * width, low)
@@ -52,7 +58,7 @@ def rebuild(net, tp, h, t, b, wanted, burn, device):
             batch = windows[i:i + 8]
             states = read_windows([(tp, body, start) for body, start, _ in batch], size - 1, prefix, keys)
             if not tp.live(min(start - prefix for _, start, _ in batch)):
-                raise ValueError(f"{tp.path}: burn-in overwritten during recurrent replay")
+                raise ReplayOverwritten(f"{tp.path}: burn-in overwritten during recurrent replay")
             states = {key: torch.as_tensor(value, device=device) for key, value in states.items()}
             with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                 out = brain(net, states, native)
@@ -86,7 +92,7 @@ def read_states(tapes, rows, device, net=None, burn=512, replay_from=None):
             raise ValueError(f"{tp.path}: hidden-state encoder changed")
         parts.append((h, ef, tp.rs[k, b], tp.since[k, b], replay_row("pad", tp.pad[k, b]), tp.fresh[k, b]))
         if len(t) and not tp.live(max(0, int(t.min()) - EFF)):
-            raise ValueError(f"{tp.path}: replay history overwritten during the read")
+            raise ReplayOverwritten(f"{tp.path}: replay history overwritten during the read")
         if meta.get("id") != tp.meta.get("id") or json.loads((Path(tp.path) / "meta.json").read_text())["meta"].get("id") != meta.get("id"):
             raise ValueError(f"{tp.path}: recording identity or hidden-state encoder changed")
         order.extend(idx)
@@ -165,6 +171,10 @@ def fit_pairs(net, opt, data, *, steps, batch, lr, kl, seed, shuffle, burn=512):
             weights.append(w)
             objective_pairs.append(bool(native))
     if not weights:
+        for j, tp in enumerate(tapes):
+            ticks_needed = starts[..., 1][starts[..., 0] == j]
+            if len(ticks_needed) and not tp.live(max(0, int(ticks_needed.min()) - EFF)):
+                raise ReplayOverwritten(f"{tp.path}: all usable comparisons expired")
         raise ValueError("no pairs with two complete, received continuations and a nonzero preference")
     anchors = []
     for j, tp in enumerate(tapes):
