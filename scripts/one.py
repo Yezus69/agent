@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.memory import Memory, Place, WILD, build as build_memory, pads_of
 from couch.agent.one import (BABBLE_CELLS, BABBLE_PRESS, BRAIN, EFF, EYES, GRID, HEADS, K, NA, NB, NMEM, NSC, OBJECTIVE_SC, POLICY, SCREEN_FIELDS, STICK, TAPE, WARM, Cache, Seen, Health, Pain, Reach, Tape, TwoHot, bootstrap_panel, brain, first_windows, fit_bootstrap,
-                             mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, weights_hash)
+                             mem_tick, wm_loss, Vault, expand_buttons, load_adam, load_net, probs, publish, reach_loss, returns, rl_loss, sample, sil_loss, step, tape_windows, trunk_hash, view, weights_hash)
 
 CORE = Path("/home/yezus/agent/runs/core")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
@@ -32,7 +32,7 @@ def jsonl(path, row):
 
 
 def recipe(a, pain_weights=None):
-    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
     if a.pain_reader:
         reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
     return reward
@@ -122,7 +122,7 @@ class Telem:
         self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
         self.dir.mkdir(parents=True, exist_ok=True)
 
-    def add(self, t, tel, reach=None):
+    def add(self, t, tel, reach=None, deep=None):
         if not self.rows:
             self.k0 = t
         row = dict(level=tel["level"].astype(np.int16), pos=np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), health=tel["health"].astype(np.int16),
@@ -134,6 +134,8 @@ class Telem:
             row["cam"], row["focus"] = tel["cam"].astype(np.float32), tel["focus"].astype(np.float32)
         if reach is not None:
             row["reach"] = reach.astype(np.float16)
+        if deep is not None:
+            row["deep"] = deep.astype(np.float32)
         self.rows.append(row)
         if len(self.rows) >= 600:
             self.flush()
@@ -322,7 +324,7 @@ def _play(a):
         env = RtFleet(n, sims, a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=buttons, prefix=prefix)
     else:
         from couch.adapter.fleet import make
-        env = make(n, sims, a.seed, shards=min(8, n), buttons=buttons, prefix=prefix, gpus=tuple(int(g) for g in a.gpus.split(",")), restart_every=round(a.restart_every * 600))
+        env = make(n, sims, a.seed, shards=min(a.shards, n), buttons=buttons, prefix=prefix, gpus=tuple(int(g) for g in a.gpus.split(",")), restart_every=round(a.restart_every * 600))
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     health.load_state_dict({"gate": torch.zeros(())} | dict(torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)["health"]))
@@ -351,6 +353,12 @@ def _play(a):
     recalled = np.zeros(n, bool)
     seen = Seen(n, dev) if a.discovery == "retrieval" and pool is not None and place_of is not None else None
     cam_age = np.full(n, 10 ** 6, np.int64)
+    atlas = None
+    if a.atlas:
+        from couch.agent.atlas import Atlas
+        atlas = Atlas(str(Path(a.pool or run) / "atlas"), dev, cap=a.atlas_cap)
+    at_ds, at_ok, at_firm, at_best = np.zeros(n, np.float32), np.ones(n, bool), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
+    at_was, at_lid, at_deep = np.zeros(n, bool), np.full(n, -1, np.int64), np.full(n, -1.0, np.float32)
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
@@ -447,6 +455,26 @@ def _play(a):
                     lg = net.act(h.float(), ef, rs, held_for).float()
             pa, sw = sample(lg, gen, buttons=drawn_buttons)
             place = place_of(tok) if place_of is not None else None
+            if atlas is not None:
+                born = np.asarray(first, bool) | (t == 0)
+                at_ds[born], at_ok[born] = 0.0, True
+                died = (lid != at_lid) & ~born & (at_lid >= 0)
+                at_ok[died] = False
+                at_best[born | died] = np.nan
+                seen_now = lit & ~born
+                free = seen_now & (~at_was | died)
+                d_now = atlas.step(view(tok).float(), ((a.seed & 0xFFFF) << 40) + (np.arange(n, dtype=np.int64) << 24) + lid, seen_now, free, at_ds, at_ok, at_firm)
+                has = np.isfinite(d_now)
+                won = np.where(has & np.isfinite(at_best) & ~free, np.maximum(d_now - at_best, 0.0), 0.0)
+                at_best = np.where(has, np.fmax(at_best, d_now), at_best)
+                at_was, at_lid, at_deep = seen_now | born, lid.copy(), np.where(has, d_now, -1.0).astype(np.float32)
+                acc["at_depth"] += float(d_now[has].sum())
+                acc["at_n"] += int(has.sum())
+                acc["at_lit"] += int(seen_now.sum())
+                acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
+                acc["at_views"], acc["at_dropped"], acc["at_lost"] = atlas.n, atlas.full, atlas.lost
+                for i in np.flatnonzero(won > 0):
+                    pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
             babbled = np.zeros(n, bool)
             since_now = since.copy()
             if onpolicy:
@@ -542,10 +570,10 @@ def _play(a):
                 tape.fill(t, h.detach().half().cpu().numpy(), applied, mu, fresh & received, lit, lid.astype(np.int32), received, rs_np, e=e_now.half().cpu().numpy(), m=m_in.half().cpu().numpy(), sc=sc, first=np.asarray(first, bool),
                           settled=settled, readings=np.stack((sensed, rd["health"], rd["health_visible"], first), axis=-1), pain_level=pain_level,
                           place=None if place is None else place.half().cpu().numpy(), course=np.where(lit, 1 + (rd["shown"][:, 1] > 0), 0).astype(np.uint8),
-                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery)
+                          **(dict(since=np.minimum(since_now, 255).astype(np.uint8), sug=sug.astype(np.int8), wmix=wmix, wbab=wbab) if onpolicy else {}), **discovery, deep=at_deep)
             if archive is not None and shown is not None:
                 archive.add(t, shown, applied, lives_seen, first)
-            telem.add(t, env.telem(), a.reach_pay * gain)
+            telem.add(t, env.telem(), a.reach_pay * gain, at_deep if atlas is not None else None)
             prev_pad = applied
             acc["ticks"] += n
             acc["fresh"] += int(fresh.sum())
@@ -581,10 +609,12 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
-                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
+                       "pay": {k: round(acc[k], 3) for k in ("reach_pay", "deep_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
                        "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
                 if memory is not None:
                     row.update(recalled=memory.used, asked=memory.asked)
+                if atlas is not None:
+                    row["atlas"] = {k[3:]: round(acc[k], 1) for k in sorted(acc) if k.startswith("at_")}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -721,6 +751,9 @@ def learn(a):
                 ok = ok & life["quiet"]
         n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * ok
         return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
+
+    def deepest(life):
+        return a.deep_pay * np.maximum.accumulate(np.clip(life["deep"].astype(np.float32), 0, None))
 
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
@@ -862,7 +895,7 @@ def learn(a):
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=bonus if a.novelty_sil and cur["mean"] else None):
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=deepest if a.deep_pay else bonus if a.novelty_sil and cur["mean"] else None):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
@@ -1007,9 +1040,11 @@ def args(argv=None):
     ap.add_argument("--death-cost", type=float, default=1.0)
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
+    ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (actors need --atlas 1)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
+    g.add_argument("--shards", type=int, default=8, help="processes that step the lock-step games; games in one process are stepped one after another")
     g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0, help="simulated experience summed across bodies; 12 body-hours at 24 bodies is 30 real-time minutes")
     g.add_argument("--frozen", type=int, default=0, help="1: an exam with fixed weights from the checkpoint")
     g.add_argument("--record-tape", action="store_true", help="retain the observed states, applied controls and outcomes in the run's tapes directory with fixed weights")
@@ -1025,6 +1060,8 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=1)
     g.add_argument("--archive-stride", type=int, default=10)
     g.add_argument("--archive-width", type=int, default=96, help="width of the saved screen frames")
+    g.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool (every distinct view, and how many hops from power-on the reproduced ones lie) and read every body's depth on it")
+    g.add_argument("--atlas-cap", type=int, default=1 << 21, help="views the place memory holds")
     g.add_argument("--place-vocab", default="", help="patch-token place code (VLAD vocabulary and whitening fitted on the agent's own frames); stored on tape as 'place'")
     g.add_argument("--episodic", type=float, default=0.0, help="share of decisions taken from episodic memory: at a remembered place, the held direction that led to the most discovery")
     g.add_argument("--memory-k", type=int, default=32, help="remembered decisions compared at each choice (the best outcome among them wins)")

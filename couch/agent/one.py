@@ -51,6 +51,15 @@ def tok(x):
     return (x.float() / 32.0).clamp(-4.0, 4.0)
 
 
+_VIEW = {}
+
+
+def view(x):
+    if x.device not in _VIEW:
+        _VIEW[x.device] = (torch.randn(GRID[0] * GRID[1] * K, 12 * K, generator=torch.Generator().manual_seed(7)) / (12 * K) ** 0.5).to(x.device)
+    return F.normalize(F.normalize(tok(x).flatten(-3), dim=-1) @ _VIEW[x.device], dim=-1)
+
+
 def pad32(p):
     p = torch.as_tensor(p)
     bits = p[..., 1:1 + NB]
@@ -623,7 +632,7 @@ class Reach:
 
 TAPE = {"h": None, "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "rew": ((), np.float32), "lid": ((), np.int32), "fresh": ((), np.bool_),
         "lit": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "won": ((), np.int32), "rs": ((2,), np.float16), "e": None, "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16), "first": ((), np.bool_), "place": ((256,), np.float16), "course": ((), np.uint8),
-        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_)}
+        "since": ((), np.uint8), "sug": ((), np.int8), "wmix": ((), np.float16), "wbab": ((), np.float16), "nov": ((), np.float16), "quiet": ((), np.bool_), "deep": ((), np.float16)}
 SCREEN_FIELDS = ("token_health", "rgb_health", "resource_visible", "first", "progress_gained", "health_lost")
 INTRINSIC = {"reach", "surprise", "visual_surprise_v2"}
 
@@ -686,7 +695,7 @@ class Tape:
             if not create and not os.path.exists(f):
                 if self.meta.get("brain") and k in ("e", "m", "sc", "first"):
                     raise FileNotFoundError(f)
-                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
+                setattr(self, k, np.broadcast_to(np.array({"mu": np.nan, "sug": -1, "nov": np.nan, "deep": -1}.get(k, 0), dtype=dt), (self.c, self.n) + shape))
                 continue
             setattr(self, k, np.lib.format.open_memmap(f, mode="w+" if create else "r", dtype=dt, shape=(self.c, self.n) + shape if create else None))
         self.head = np.lib.format.open_memmap(os.path.join(path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
@@ -847,9 +856,9 @@ class Tape:
         return True
 
     def fill(self, t, h, pad, mu, fresh, lit, lid, received, rs, settled=None, readings=None, pain_level=None, e=None, m=None, sc=None, first=None, place=None, course=None,
-             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False):
+             since=0, sug=-1, wmix=0.0, wbab=0.0, nov=np.nan, quiet=False, deep=-1.0):
         k = t % self.c
-        self.since[k], self.sug[k], self.wmix[k], self.wbab[k], self.nov[k], self.quiet[k] = since, sug, wmix, wbab, nov, quiet
+        self.since[k], self.sug[k], self.wmix[k], self.wbab[k], self.nov[k], self.quiet[k], self.deep[k] = since, sug, wmix, wbab, nov, quiet, deep
         if place is not None:
             self.place[k] = place
         if course is not None:
