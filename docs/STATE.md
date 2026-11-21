@@ -1,5 +1,13 @@
 # One on SM64
 
+## November 21 — learning from the outcomes of whole attempts
+
+**0/24 Big Bob-omb on the Summit in the first 20-minute frozen exam of the new policy.** Clean p4 (u149617) and the first practice checkpoint (u149797) started from the same one-star save on seed 951123. The parent reached the battlefield on 8/24 starts and crossed on 1/24 gate contacts. Practice reached it on 7/24 starts and crossed on 0/48 contacts. Neither reached the slope, summit or King. Their p95 frame-to-pad times were 55.6 and 55.1 ms. The parent missed 0 and practice missed 72 of 288,000 decisions. The first interrupted parent run is excluded. [Parent](../runs/lab/One-continuation/20261121/parent20/result.json) · [Practice](../runs/lab/One-continuation/20261121/practice20/result.json) · [Practice film](../runs/lab/One-continuation/20261121/practice20/attempt.jpg)
+
+One can now train its shared pad and hold decisions on matched continuations of its own play. During training, a reviewed bank of outcomes assigns preferences to comparable new attempts. Confirmed gains of the native objective take precedence. Frozen play needs only the normal One weights and its screen readers. The native learner accepts `--practice-examples FILE`, updates in place on newly settled body-hours, and checkpoints its progress through each recording. The same bank produced 52 comparisons from the practice player's eight new body-hours with zero additional teacher requests. The subsequent frozen test uses a different seed. [Reviewed examples](../runs/lab/One-purpose/20261121/transfer/examples.npz) · [Continuing experiment](../runs/lab/One-continuation/20261121/)
+
+The replay budget used to survive a change of recording pool. P4 inherited 5.68 billion credits and spent 328.6 million rows against 133.4 million earned locally. Ordinary replay now keeps its remaining allowance by recording identity. The learner also assigns useful externally committed holds credit for their actual duration. [Replay accounting](../runs/lab/One-purpose/20261121/replay-balance/result.json) · [Fourteen recorded hold ticks](../runs/lab/One-continuation/20261121/committed.log)
+
 ## November 20-21, night: the fleet reaches the barred gate in five minutes and stops there; two sinks closed
 
 **No star, no summit visit, no frozen exam.** The fleet walks from power-on to the barred gate of 11-17 in five minutes and goes no

@@ -1,4 +1,6 @@
-# Next session: take Big Bob-omb on the Summit, and earn over 50% odds (updated 11-20 evening)
+# November 20 research handoff
+
+The current learner, results and commands are in [STATE.md](STATE.md). The experiments and proposed budget below describe the November 20 session.
 
 You are the lead ML engineer on **One**, the single architecture in `/home/yezus/agent` (branch `core`). Read `AGENTS.md` first (H1–H7 are binding), then this file to the end (the appendices hold the measured facts, ledger R809–R841). Think like David Silver or Ilya Sutskever: first principles, the number first, and no giving up.
 
