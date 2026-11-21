@@ -693,10 +693,10 @@ def test_summit_exam_counts_only_the_new_king_bit_per_body(tmp_path):
     other, king = [tmp_path / "sims" / f"sim{i}" / "sm64_save_file.bin" for i in range(2)]
     game_save(other, {0: 0x22, 1: 1})
     game_save(king, {0: 0x21})
-    D = {"level": np.full((2, 2), 9), "action": np.full((2, 2), 0x1302)}
+    D = {"level": np.array([[9, 9], [6, 9]]), "action": np.array([[1, 0x1302], [0, 0x1302]]), "stars": np.array([[1, 1], [2, 1]])}
     out = exam_result(tmp_path, D, start)
     assert out["king_star_saved_bodies"] == [1] and out["king_star_saved_rate"] == .5
-    assert out["bob_star_pickups_for_film"] == [[0, 0], [1, 0]]
+    assert out["bob_star_pickups_for_film"] == [[1, 0], [0, 1]] and out["king_pickup_unresolved_bodies"] == [0]
     with pytest.raises(ValueError, match="already present"):
         exam_result(tmp_path, D, king)
     with pytest.raises(ValueError, match="starting_saves"):

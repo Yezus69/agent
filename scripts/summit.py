@@ -63,7 +63,9 @@ def exam_result(run, D, initial):
     earned = [b for b in range(bodies) if saved_king(run / "sims" / f"sim{b}" / "sm64_save_file.bin")]
     course = D["level"] == BOB
     dance = course & np.isin(D["action"], [0x1302, 0x1303, 0x1904, 0x1307])
-    t, b = np.nonzero(dance & ~np.vstack([np.zeros(bodies, bool), dance[:-1]]))
+    pickup = dance & ~np.vstack([np.zeros(bodies, bool), dance[:-1]])
+    pickup[1:] |= (D["stars"][1:] > D["stars"][:-1]) & course[:-1] & (D["action"][:-1] != 0) & ~dance[:-1]
+    t, b = np.nonzero(pickup)
     rt = meta["rt"]
     rate, z = len(earned) / bodies, 1.959963984540054
     center = rate + z ** 2 / (2 * bodies)
@@ -72,6 +74,7 @@ def exam_result(run, D, initial):
     return {"seed": cfg["seed"], "power_ons": bodies, "king_star_saved_bodies": earned, "king_star_saved_rate": rate,
             "king_star_saved_wilson95": interval,
             "bob_star_pickups_for_film": [[int(i), int(k)] for k, i in zip(t, b)],
+            "king_pickup_unresolved_bodies": sorted(set(map(int, b)) - set(earned)),
             "bodies_playing_bob": int((course & (D["action"] != 0)).any(0).sum()),
             "controller_seconds_per_body": rt["controller_intervals"] / bodies / rt["tick_hz"],
             "wall_seconds": meta["wall_seconds"], "frame_to_pad_ms": meta["frame_to_pad_ms"], "rt": rt}
