@@ -32,7 +32,7 @@ def jsonl(path, row):
 
 
 def recipe(a, pain_weights=None):
-    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
+    reward = {"coin": a.coin_pay, "star": a.star_pay, "death": a.death_cost, "pain": a.pain_cost, "reach": a.reach_pay, "tau": a.reach_tau, "rare": a.reach_rare, "sub": a.reach_sub, "gap": a.reach_gap} | ({"deep": a.deep_pay} if a.deep_pay else {}) | ({"stay": a.deep_stay} if a.deep_stay else {}) | ({"cell_view": 1} if a.reach_tau > 0 else {})
     if a.pain_reader:
         reward["pain_reader"] = hashlib.sha256(Path(a.pain_reader).read_bytes() if pain_weights is None else pain_weights).hexdigest()
     return reward
@@ -473,8 +473,15 @@ def _play(a):
                 acc["at_lit"] += int(seen_now.sum())
                 acc["at_deepest"] = max(acc["at_deepest"], float(d_now[has].max()) if has.any() else 0.0)
                 acc["at_views"], acc["at_dropped"], acc["at_lost"] = atlas.n, atlas.full, atlas.lost
-                for i in np.flatnonzero(won > 0):
+                for i in np.flatnonzero(won > 0) if a.deep_pay else ():
                     pay(t, i, a.deep_pay * float(won[i]), "deep_pay")
+                if a.deep_stay:
+                    stay = a.deep_stay * np.where(at_ok & seen_now, at_ds, 0.0)
+                    acc["deep_pay"] += float(stay.sum())
+                    total_pay["deep_pay"] += float(stay.sum())
+                    paid += stay
+                    if tape is not None:
+                        tape.rew[t % tape.c] += stay
             babbled = np.zeros(n, bool)
             since_now = since.copy()
             if onpolicy:
@@ -754,7 +761,7 @@ def learn(a):
         return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
 
     def deepest(life):
-        return a.deep_pay * np.maximum.accumulate(np.clip(life["deep"].astype(np.float32), 0, None))
+        return 0.1 * np.maximum.accumulate(np.clip(life["deep"].astype(np.float32), 0, None))
 
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = (max(EFF, a.burn) if replay_brain else EFF), a.T, a.bs
@@ -896,7 +903,7 @@ def learn(a):
                     for c_ in np.flatnonzero(np.diff(np.r_[lid0[b], L]) != 0):
                         lo, end_row = max(st_[b], tp.t - tp.c + 1), rows[c_] - 1
                         if st_[b] >= 0 and end_row - lo >= P + T:
-                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=deepest if a.deep_pay else bonus if a.novelty_sil and cur["mean"] else None):
+                            if vault.record(tp, b, lo, end_row, a.gamma, a.star_pay, bonus=deepest if a.deep_pay or a.deep_stay else bonus if a.novelty_sil and cur["mean"] else None):
                                 jsonl(run / "vault.jsonl", {"tape": name, "body": int(b), "start": int(lo), "end": int(end_row)})
                         st_[b] = rows[c_]
                     s_[b], lid0[b] = hi[b], L[-1]
@@ -1042,6 +1049,7 @@ def args(argv=None):
     ap.add_argument("--pain-cost", type=float, default=0.2)
     ap.add_argument("--reach-pay", type=float, default=0.02, help="pay per learned step of reach beyond the life's best so far")
     ap.add_argument("--deep-pay", type=float, default=0.0, help="pay per hop of depth on the place memory beyond the deepest this life has been, counted from its first read (actors need --atlas 1)")
+    ap.add_argument("--deep-stay", type=float, default=0.0, help="pay per tick for each hop of the body's own depth on the place memory: depth pays while the body is there (actors need --atlas 1)")
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
