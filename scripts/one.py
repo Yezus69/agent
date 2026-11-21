@@ -363,7 +363,7 @@ def _play(a):
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
-    since = np.full(n, a.hold, np.int64)
+    since, committed = np.full(n, a.hold, np.int64), np.zeros(n, np.int64)
     sug, wmix, wbab = np.full(n, -1, np.int64), np.zeros(n, np.float32), np.zeros(n, np.float32)
     babble_rng = np.random.default_rng([a.seed, 13])
     babble_cells = np.array(BABBLE_CELLS)
@@ -479,15 +479,20 @@ def _play(a):
             babbled = np.zeros(n, bool)
             since_now = since.copy()
             if onpolicy:
-                decide = sw.cpu().numpy()
-                best = memory.choose(place, decide & lit) if memory is not None else np.full(n, -1, np.int64)
+                bound = committed > 0
+                decide = sw.cpu().numpy() & ~bound
+                committed = np.maximum(committed - 1, 0)
+                sw = torch.as_tensor(decide, device=dev)
+                lead = memory.choose(place, decide & lit) if memory is not None else np.full(n, -1, np.int64)
                 if a.plan > 0:
                     with torch.no_grad():
                         foreseen = outcomes(net.q, h, torch.as_tensor(at_deep, device=dev), torch.as_tensor(np.nan_to_num(at_best, nan=-1.0), device=dev))
-                    best = np.where(decide & lit, (foreseen + 1e-3 * torch.randn_like(foreseen)).argmax(-1).cpu().numpy(), -1)
+                    sure = (foreseen.max(-1).values - foreseen.mean(-1) >= a.plan_min).cpu().numpy()
+                    lead = np.where(decide & lit & sure, foreseen.argmax(-1).cpu().numpy(), -1)
+                    acc["plan_sure"] += int((decide & lit & sure).sum())
                 wbab = np.where(decide, a.babble, 0.0).astype(np.float32)
-                wmix = np.where(decide & (best >= 0), (1 - a.babble) * (a.plan if a.plan > 0 else a.episodic), 0.0).astype(np.float32)
-                sug = np.where(decide, best, -1)
+                wmix = np.where(decide & (lead >= 0), (1 - a.babble) * (a.plan if a.plan > 0 else a.episodic), 0.0).astype(np.float32)
+                sug = np.where(decide, lead, -1)
                 u = babble_rng.random(n)
                 babbled = decide & (u < wbab)
                 recalled = decide & ~babbled & (u < wbab + wmix)
@@ -498,9 +503,11 @@ def _play(a):
                     drawn[:, 1:] = babble_rng.random((k, NB)) < babble_press
                     pa[torch.as_tensor(np.flatnonzero(babbled), device=dev)] = torch.as_tensor(drawn, device=dev)
                 if recalled.any():
-                    pick = np.where(babble_rng.random(n) < WILD, babble_rng.integers(ACTIONS, size=n), best)
+                    pick = np.where(babble_rng.random(n) < WILD, babble_rng.integers(ACTIONS, size=n), lead)
                     pa[torch.as_tensor(np.flatnonzero(recalled), device=dev)] = torch.as_tensor(pads_of(pick[recalled], NB), device=dev)
                 since = np.where(decide, 1, since + 1)
+                committed = np.where(babbled | recalled, a.commit - 1, committed)
+                acc["plan_led"] += int(recalled.sum())
             elif a.hold > 1 or a.babble > 0:
                 decide = (since >= a.hold) | (t == start)
                 sw = torch.as_tensor(decide, device=dev)
@@ -556,6 +563,8 @@ def _play(a):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if tape is not None:
                 mu = probs(lg).cpu().numpy().astype(np.float16)
+                if onpolicy:
+                    mu[bound, NA] = 0.005
                 if not onpolicy and (a.hold > 1 or a.babble > 0):
                     mu[:, NA] = np.where(fresh, 0.995, 0.005)
                     mu[babbled, :STICK] = 0
@@ -615,7 +624,7 @@ def _play(a):
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                        "updates": pol_up, "deaths": acc["deaths"], "coins": acc["coins"], "stars": acc["stars"], "pain": acc["pain"],
                        "pay": {k: round(acc[k], 3) for k in ("reach_pay", "deep_pay", "coin_pay", "star_pay", "death_pay", "pain_pay")},
-                       "reach_now": round(float(reach.best.mean()), 2), "reach_life_best": round(float(np.maximum(best, reach.best).max()), 2)}
+                       "reach_now": round(float(reach.best.mean()), 2), "plan": {"sure": acc["plan_sure"], "led": acc["plan_led"], "decisions": acc["fresh"]}}
                 if memory is not None:
                     row.update(recalled=memory.used, asked=memory.asked)
                 if atlas is not None:
@@ -1076,6 +1085,8 @@ def args(argv=None):
     g.add_argument("--atlas", type=int, default=0, help="1: keep the fleet's memory of places in the pool (every distinct view, and how many hops from power-on the reproduced ones lie) and read every body's depth on it")
     g.add_argument("--atlas-cap", type=int, default=1 << 21, help="views the place memory holds")
     g.add_argument("--atlas-dir", default="", help="place memory folder (default: atlas in the pool); a frozen run reads it and never writes")
+    g.add_argument("--plan-min", type=float, default=0.02, help="the forecast takes a decision only where its best move beats the average move by this much")
+    g.add_argument("--commit", type=int, default=15, help="ticks a move chosen by the forecast, or a fair random move, is held; the policy's own moves keep its learned hold")
     g.add_argument("--plan", type=float, default=0.0, help="share of decisions that take the move whose foreseen outcome is best: the network's own forecast, for each held move, of what it will bring (coins, hits, death, stars, progress)")
     g.add_argument("--place-vocab", default="", help="patch-token place code (VLAD vocabulary and whitening fitted on the agent's own frames); stored on tape as 'place'")
     g.add_argument("--episodic", type=float, default=0.0, help="share of decisions taken from episodic memory: at a remembered place, the held direction that led to the most discovery")
