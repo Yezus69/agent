@@ -1035,9 +1035,11 @@ def learn(a):
             if bank is not None and a.lr > 0 and updates >= a.pg_warm:
                 sources = [tp for tp in tapes.values() if tp is not None]
                 high = {tp.key: tp.ready(0).copy() for tp in sources}
-                low = {tp.key: np.maximum(max(0, tp.t - tp.c + 1), practice_cursor.get(tp.key, np.zeros(tp.n, np.int64))) for tp in sources}
+                previous = {tp.key: np.asarray(practice_cursor.get(tp.key, np.zeros(tp.n, np.int64))) for tp in sources}
+                low = {tp.key: np.maximum(max(0, tp.t - tp.c + 1), previous[tp.key]) for tp in sources}
                 available = sum(int(np.maximum(0, high[k] - low[k]).sum()) for k in high)
-                if available and (available >= a.practice_hours * 36000 or a.drain):
+                unavailable = sum(int((low[k] - previous[k]).sum()) for k in high)
+                if available and (available >= a.practice_hours * 36000 or unavailable or a.drain):
                     pairs = bank.from_tapes(sources, minimum=low, settled=high, retain_source=True)
                     count = len(pairs["adv"])
                     stats = {"pairs": count}
@@ -1052,7 +1054,7 @@ def learn(a):
                     for k in high:
                         practice_cursor[k] = np.maximum(low[k], high[k]).tolist()
                     jsonl(run / "practice.jsonl", {"updates": base + updates, "settled_rows": available, "examples": bank.examples_sha256,
-                                                   "teacher_calls": 0, **stats})
+                                                   "unavailable_rows": unavailable, "teacher_calls": 0, **stats})
         live = [tp for tp in tapes.values() if tp is not None]
         training = bool(live) and (a.lr > 0 or a.vlr > 0)
         can_replay = training and credit >= B * T
