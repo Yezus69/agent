@@ -108,6 +108,8 @@ def build(net, tapes, cur, device, horizon=1200, gamma=0.999, per_tape=600000, h
         else:
             e = torch.as_tensor(np.asarray(tp.e[r]), device=device)
             nov = torch.cat([net.nov(e[i:i + 2048].reshape(-1, e.shape[-1])).reshape(-1, tp.n) for i in range(0, len(e), 2048)]).cpu().numpy()
+            if cur.get("quiet_gate"):
+                nov = nov * np.asarray(tp.quiet[r])
         n = (np.clip(nov / mean - 1.0, 0.0, 10.0) if cur.get("mean") else 0.0) * lit * np.where(np.asarray(tp.course[r]) == 1, cur.get("outside", 1.0), 1.0) + rew
         cont = (lid[1:] == lid[:-1]) & ~cut[:-1]
         R = np.zeros_like(n)

@@ -350,6 +350,7 @@ def _play(a):
     memory_file, memory_mt = (pool / "memory.pt" if pool is not None else Path(a.memory) if a.memory else None), 0
     recalled = np.zeros(n, bool)
     seen = Seen(n, dev) if a.discovery == "retrieval" and pool is not None and place_of is not None else None
+    cam_age = np.full(n, 10 ** 6, np.int64)
     onpolicy = bool(net.cfg.get("onpolicy"))
     if onpolicy and memory is not None and memory.explore != WILD:
         raise SystemExit("the on-policy memory share needs the recorded explore rate")
@@ -501,6 +502,9 @@ def _play(a):
                 keep.add(t, tokens, prev_pad, sc, first, lit, lid)
             gain = reach.step(net, h, lit, tokens)
             discovery = {}
+            if a.quiet_gate and seen is None:
+                cam_age = np.where(((prev_pad[:, 4:8] > 0) & (prev_pad[:, 4:8] != 255)).any(-1), 0, cam_age + 1)
+                discovery = dict(quiet=(cam_age >= 20) & lit)
             if seen is not None:
                 bank = memory.nearest(place, np.flatnonzero(lit)) if memory is not None else None
                 nov, quiet = seen.step(t, place, lit, prev_pad, bank)
@@ -686,7 +690,7 @@ def learn(a):
                 p.zero_()
     scale = float(s0.get("scale", 1.0)) if "learn_opt" in s0 else 1.0
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
-    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside, "discovery": a.discovery, "n": 0}
+    cur = {"w": a.novelty, "gamma": a.novelty_gamma, "mean": None, "sd": None, "scale": None, "outside": a.novelty_outside, "discovery": a.discovery, "n": 0, "quiet_gate": bool(a.quiet_gate)}
     if s0.get("novelty", {}).get("discovery", "familiarity") == a.discovery:
         cur["n"] = s0["novelty"].get("n", WARM)
         cur |= {k: v for k, v in s0.get("novelty", {}).items() if k in ("mean", "sd", "scale")}
@@ -713,6 +717,8 @@ def learn(a):
         else:
             x = torch.as_tensor(e, device=dev)
             err, ok = torch.cat([net.nov(x[i:i + 8192]) for i in range(0, len(x), 8192)]).cpu().numpy(), lit & np.any(e != 0, -1)
+            if cur.get("quiet_gate"):
+                ok = ok & life["quiet"]
         n = np.clip(err / max(cur["mean"] or 1e-8, 1e-8) - 1, 0, 10) * ok
         return returns(n, np.zeros(len(n), bool), np.zeros(len(n), np.int32), a.novelty_gamma)
 
@@ -1052,6 +1058,7 @@ def args(argv=None):
     g.add_argument("--novelty-outside", type=float, default=1.0, help="weight of the familiarity drive where the HUD shows no course coin counter (the brief: stars are inside the courses)")
     g.add_argument("--novelty-sil", type=int, default=0, help="1: keep the lives that found the most and rehearse them while what they found is still new")
     g.add_argument("--novelty-init", nargs="*", default=[], help="tapes whose frame embeddings set the predictor's input scale when the checkpoint has no drive yet")
+    ap.add_argument("--quiet-gate", type=int, default=0, help="1: the familiarity drive pays nothing for 2 s after a camera button (actors record quiet on tape; the learner gates the drive)")
     ap.add_argument("--discovery", choices=("familiarity", "retrieval"), default="familiarity", help="what the drive pays: frames the lifelong predictor has not learned, or views unlike every remembered view of earlier lives and of this life more than 3 s ago, counted only 2 s after the last camera press")
     g.add_argument("--burn", type=int, default=512, help="ticks of replay the brain re-reads before the trained window")
     g.add_argument("--wm", type=float, default=1.0, help="weight of the world model's loss: predict what the eyes see next")

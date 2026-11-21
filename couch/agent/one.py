@@ -1325,7 +1325,10 @@ def discovery(net, bt, lo, hi, cur):
         seen = bt["lit"][:, lo:hi] & torch.isfinite(nov) & bt["quiet"][:, lo:hi]
         return nov.nan_to_num(0.0), seen
     e = bt["e"][:, lo:hi]
-    return net.nov(e), bt["lit"][:, lo:hi] & e.ne(0).any(-1)
+    seen = bt["lit"][:, lo:hi] & e.ne(0).any(-1)
+    if cur.get("quiet_gate"):
+        seen = seen & bt["quiet"][:, lo:hi]
+    return net.nov(e), seen
 
 
 def curiosity(net, th, bt, q, rho, P, lam, cur, decided):
