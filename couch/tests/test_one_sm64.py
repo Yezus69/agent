@@ -126,5 +126,5 @@ def test_a_tape_from_before_the_unification_anchors_the_policy_to_the_network_as
     (pool / "before").symlink_to(OLD_TAPE)
     assert one(run / "old.log", "--learn", 1, "--run", run / "old", "--ckpt", HEAD, "--pool", pool, "--device", "cuda:0", "--updates", 2, "--log-every", 0).wait(timeout=600) == 0
     first = lines(run / "old" / "learn.jsonl", '"f1"')[0]
-    print(json.dumps({k: first[k] for k in ("kl", "pg", "rho_mean", "f_pairs")}))
-    assert first["updates"] - load_net(HEAD, "cpu")[1]["updates"] == 1 and first["kl"] < 1e-3 and first["pg"] == 0 and abs(first["rho_mean"] - 1) < 0.01 and first["f_pairs"] > 0
+    print(json.dumps({k: first[k] for k in ("kl", "kl_played", "u_loss", "rho_mean", "f_pairs")}))
+    assert first["updates"] - load_net(HEAD, "cpu")[1]["updates"] == 1 and first["kl"] < 1e-3 and first["u_loss"] == 0 and abs(first["rho_mean"] - 1) < 0.01 and first["f_pairs"] > 0
