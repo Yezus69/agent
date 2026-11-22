@@ -21,7 +21,7 @@ from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
                              load_net, mem_tick, own_policy, pick_windows, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
-GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD + CREDIT, DEPTH)
+GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
 
 def jsonl(path, row):
@@ -509,7 +509,7 @@ def args(argv=None):
     g.add_argument("--ratio", type=float, default=4.0, help="trained ticks per settled tick of play")
     g.add_argument("--updates", type=int, default=0, help="stop after this many updates (0: no limit)")
     g.add_argument("--lr", type=float, default=3e-5, help="eyes and brain; at 1e-4 the lineage head's policy moved four times as far for the same forecast")
-    g.add_argument("--pi-lr", type=float, default=5e-5)
+    g.add_argument("--pi-lr", type=float, default=5e-5, help="policy and credit head; at the critic's rate the credit head fits a short tape's noise as fast as its signal")
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
     g.add_argument("--gamma", type=float, default=0.995)
