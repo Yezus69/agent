@@ -145,9 +145,15 @@ def read(run, tape, ckpt, dev, seed=0):
         probe.load_state_dict(keep)
         probe.eval()
         with torch.no_grad():
+            said = (F.log_softmax(probe(x), -1).gather(1, y[:, None]).squeeze(1) + float(np.log(WAYS))).cpu().numpy()
             told[f"{lag / 10:g} s"] = {"fed": round(float(np.log(WAYS) - F.cross_entropy(probe(x[te_f]), y[te_f])), 4), "withheld": round(float(np.log(WAYS) - F.cross_entropy(probe(x[te_b]), y[te_b])), 4),
                                      "fed_named_first": round(float((probe(x[te_f]).argmax(1) == y[te_f]).float().mean()), 4), "segments": [int(len(te_f)), int(len(te_b))]}
     out["nats_the_frame_tells_of_the_intent_on_bodies_never_fitted"] = told
+    land = both & (place[t0, b0] > 1)
+    where = {name: place[t0, b0] == q for q, name in enumerate(PLACES)} | {"frozen picture over half the segment": table["frozen_picture_share"] > 0.5, "on land, moved under 50 units": land & (moved < 50),
+                                                                         "on land, moved over 300 units": land & (moved > 300), "at the barred gate, moved under 100 units": gate & (moved < 100),
+                                                                         "at the barred gate, moved over 100 units": gate & (moved >= 100)}
+    out["nats_at_3_2_s_by_where_the_intent_began"] = {name: boot(said[m & ~fit], fed[m & ~fit], b0[m & ~fit], rng) for name, m in where.items() if (m & ~fit & fed).sum() >= 50 and (m & ~fit & ~fed).sum() >= 50}
     return out
 
 

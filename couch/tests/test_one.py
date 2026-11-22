@@ -506,6 +506,9 @@ def test_the_frame_an_intent_ended_on_names_it_from_the_state_before_its_first_p
     fitted = lambda g: sorted(map(tuple, g.abs().sum(-1).nonzero().tolist()))
     assert fitted(later) == [(0, c), (1, c + REACH), (3, c + REACH)] and fitted(state) == [(0, b), (1, c), (3, c)] and float(head.abs().sum()) > 0
     assert "t_bare" in st and "t_fed" in st and forecast_loss(net, h, bt, P, anchors=T, views=views)[1]["t_pairs"] == 3
+    with torch.no_grad():
+        own = [policy(net.act(h[i, r].float()[None], (bt["pad"][i, r - EFF:r, 1:] > 0).float().flatten()[None], bt["since"][i, r][None]))[0][0, int(bt["way"][i, r])].log() for i, r in ((0, c), (3, b))]
+    assert abs(st["t_own"] - float(np.log(WAYS) + torch.stack(own).mean())) < 1e-4
     inside = {k: v.clone() for k, v in bt.items()}
     inside["pad"][:, c:c + REACH] = random_window(4, REACH, seed=9)["pad"]
     h2, views2 = unroll(net, inside, P, views=True)

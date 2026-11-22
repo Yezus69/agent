@@ -1,5 +1,29 @@
 # Failed ideas and measured failure modes
 
+- **A commanded outcome as a forecast of what the screen will show, taught by hindsight (R899-R900, 11-22, offline on live2's two actor tapes, 128 bodies, graded on the odd bodies; runs/lab/One-intent/20261122, gate1.py and gate2.py).**
+  The design: summarise what followed a tick without the pads (the frame tokens' mean and spread on arrival, the same over the next 10 s, the sensed events), forecast K such outcomes from the state, and teach a hint on the pad
+  logits by hindsight to produce the one that is asked for. It dies twice before any play. (1) The code. Same spot with the view turned over 90 degrees against 800-1,500 units apart with the same view (R845's test, bar 0.80,
+  30,000 pairs a side of 91,328 course rows): token gist 0.34, a 3 x 4 layout of it 0.32, the network's frame embedding 0.34, arrival and after 0.40, a temporal-contrast fit on the layout with positives 2-20 s apart 0.48 and
+  0.5-5 s apart 0.52, the same on the embedding 0.46. Every one reads a turned view as the larger move. Within 300 units against over 3,000 they hold (0.72-0.85), so they are scenery, not places. The contrast fits also read the
+  health meter (two wedges apart against equal, same spot and view: 0.80-0.88; the plain gists 0.56-0.57). Sixteen modes of the arrival-and-after code are scene types: 19% of that tape is the file-select screen and its pages,
+  17% pause screens over the grounds, 17% moat; the rare modes are a menu page, a castle close-up and the star-select screen, which is what a rarity rule over them would chase. (2) The teaching signal. On 201,124 freshly drawn
+  pads (fitted on 74,545, read on 103,676 of other bodies, beside a twin that is not told the outcome), the outcome code tells 0.0001 nats of the pad at every lag from 0.1 to 3.2 s and its mode 0.0000. The change of the frame
+  embedding tells 0.063 nats at 0.1 s, 0.042 at 0.4 s, 0.008 at 0.8 s and nothing after; but for pads still held it grows, 0.047, 0.055, 0.086, 0.113, 0.137, 0.170 at 0.1 to 3.2 s, on 51,959 falling to 240 draws. Why: the policy
+  redraws a pad every 2.8 ticks (36% of ticks are fresh draws; half are redrawn the next tick), so 0.65% of pads last 1.6 s and nothing that follows can be laid at one. A smoothed outcome cannot be moved by one 0.28-s pad at
+  all. The first probe here read zero for every arm, the control included, because it overfitted the fit's bodies in a few steps and early stopping kept the untrained net; a positive control and a blind twin are what showed
+  it. Rule: before any head is taught by hindsight, measure what the outcome tells of the choice by lag, split by whether the choice was still in force; if only held choices can be told, build the hold first.
+- **How much a later frame tells of the pad as a measure of where play is worth being (R900, same read).** By where the body stood, lags 0.2-1.6 s: pause screens 0.017 nats, menus and fades 0.027, moat 0.029, dry grounds
+  0.019, castle 0.006, course 0.015, at the barred gate not moving 0.007 and moving 0.003. The pad shows most in menus, where the stick moves a cursor, and least where the route is. Never paid.
+- **Rarity of the scenery, counted only inside the deepest scene, as the direction there (R904, 11-22, offline on live2's tapes, never paid).** The scene count pays the way to the course and nothing inside; the thought was that
+  inside it a lifelong rarity of what the screen shows could not be farmed by menus, course re-entry or a frozen picture, which all lie outside it or are common. Read on bodies never counted, in sd: the entrance area +0.14 and
+  +0.23, the far field -0.04, the front of the barred gate -0.08: it is lowest where the bodies crowd, which is the frontier's own doorstep. Over 3 s the way in rises +0.03, a view turned 30 degrees standing still +0.12; inside
+  one 400-unit cell it spreads 0.90 against 0.47 between cells. View, not place, as every such read before it (R845, R881, R886). Only 73 rows of those tapes are past the gate, so nothing says what it would read there. A
+  frozen picture reads -2.4: pausing is never rare. My first version counted k-means modes and came out flat by construction (equal-mass modes hold no density).
+- **Sixteen heads of random tilts as intents (R901, 11-22, frozen lock-step smoke, 64 bodies, 15 game minutes, half of 17,966 intents withheld at random in the same bodies; runs/lab/One-intent/20261122/smoke).** Each intent
+  added a fixed random bias (sd 1 logit) to the whole pad for 3.2 s. Fed against withheld: 311 against 296 units moved (+15, 95% interval over bodies 2 to 28), frozen picture 0.225 against 0.228, START pressed 0.74 against
+  0.48 times a segment (+53%; the paused share did not move only because START also unpauses), and the frame at the end named the intent on 7.2% of segments against 6.25% by chance. A 1-logit tilt is lost under a policy that
+  draws 1.8 nats of stick every 0.28 s, and a tilt on every button presses the rare ones. Replaced the same hour by an intent that is a stick direction the policy itself drew (R902).
+
 - **Time into a scene as depth (R894-R895, 11-21; f1 and g1 offline on two exam tapes never fitted; live3 and live4 stopped at minutes 19 and 20).** The depth read's second output, the 5% quantile of
   the log of ticks since the last scene change for a 3-second view, was added to the scene count to rank the frontier, so that the frontier would lie deep inside a scene and tighten as play got there. It read clocks, not
   places. First the lives counter: a return to the course after a death read a scene deeper from its first second (9,603 rows of 4 bodies, the deepest views of the tape, none near the gate), and with more play in the course
@@ -1189,6 +1213,10 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   hour vs 47 real, cutting every review window (10-05); an uncapped verify stage grew a workflow to 122 agents (09-01).
 
 ## Evaluation traps (false positives and false negatives)
+- **A recognition head that reads the state from inside the stretch it is asked about (11-22, mine, caught in the 4-minute loop smoke before any result was written).** The head that names a kept intent from the frame it ended on
+  was given the state at any tick of the intent, and that state has already seen the tilted pads: on intents never fitted it read 1.0 nats over an even guess against 0.14-0.33 for withheld ones, where a pad-blind probe on
+  other bodies found +0.15. Fitted and read on the same stretches it also climbed to 2.3 nats by memory at replay ratio 8 while withheld intents fell to zero. Now: the state at the tick the intent was chosen only, one fed
+  intent in eight never fitted and the only one reported, and a test that fails if a pad inside the stretch changes the answer (`tell_loss`).
 - **A kill that counts events which cannot produce its outcome** (S5 run41 watcher, 10-22 23:14) - the automated learning kill
   ("0 successes after 50 judged") counted verdicts over ALL looks, mostly identify looks that can never write a success; it would
   have stopped run41 at ~100 min with 0 attempt asks. Fixed mid-run (evaluation only, watch.py.orig kept). Count only the events

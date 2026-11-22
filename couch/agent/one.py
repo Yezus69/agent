@@ -486,7 +486,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
 
 def tell_loss(net, h, bt, views, lo, shuffle=False, gen=None):
     """which intent was kept, from the state at the tick it was chosen, which has seen none of its pads, and the frame it ended on. Fitted on seven fed intents in eight; the eighth, picked by
-    its end frame, and every withheld intent are only read"""
+    its end frame, and every withheld intent are only read. t_fed less t_own is what the frame adds to the odds the intent was drawn from: what asking did that the screen shows"""
     way, lit, before = bt["way"].long(), bt["lit"], seams(bt)
     L = lit.shape[1]
     turn = (bt["left"] == REACH)[:, :L - REACH] & lit[:, :L - REACH] & lit[:, REACH:] & (before[:, :L - REACH] == before[:, REACH:])
@@ -500,9 +500,14 @@ def tell_loss(net, h, bt, views, lo, shuffle=False, gen=None):
     fed = asked < WAYS
     kept = bt["tok"][who, row + REACH].flatten(1).long().sum(1) % 8 == 0
     st = {"t_pairs": int((fed & ~kept).sum()), "t_bare_pairs": int((~fed).sum())}
-    for name, m in (("t_fit", fed & ~kept), ("t_fed", fed & kept), ("t_bare", ~fed)):
+    with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
+        state = h[who, row].float()
+        ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[who, (row - EFF).clamp(min=0)].transpose(-1, -2).flatten(-2)
+        own = policy(net.act(state, ef, bt["since"][who, row]), net.floor)[0] * net.aim(state).clamp(-5.0, 5.0).exp()
+        own = -(own / own.sum(-1, keepdim=True)).clamp(min=1e-6).log().gather(1, (asked % WAYS)[:, None]).squeeze(1)
+    for name, m, x in (("t_fit", fed & ~kept, miss), ("t_fed", fed & kept, miss), ("t_bare", ~fed, miss), ("t_own", fed & kept, own)):
         if m.any():
-            st[name] = float(np.log(WAYS) - miss.detach()[m].mean())
+            st[name] = float(np.log(WAYS) - x.detach()[m].mean())
     return (miss[fed & ~kept].mean() if (fed & ~kept).any() else h.sum() * 0), st
 
 
