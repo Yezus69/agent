@@ -10,6 +10,11 @@ Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen c
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
 One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
+**The same network in lock-step (R937, a training-time rate, not an exam):** 64 frozen bodies, 15 game minutes: course
+share 0.78, moat 0.03, 143 gate contacts, 26 passes, 8 slope touches after a pass, and one body at the upper end of the
+ball slope, 3,659 units from the King, the nearest any lineage has been (3,689 under the 11-16 teacher). Its frames are
+kept at full resolution with the tape: `runs/lab/One-geo/20261122/full/play`.
+
 **That learner is on branch `credit` (08ae299a), not in core.** The single-sample policy gradient is replaced by a credit
 head fitted by least squares that leans the anchor's target (see Next). Core still runs the learner of 11-21. The
 One-control code of 11-22 morning (R911-R920) is archived under `runs/lab/One-control/20261122/` and was not promoted;
@@ -30,7 +35,7 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there.
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there; neither the agent's own arrival order nor the teacher's reading of frames orders the path beyond the gate (R931-R941).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
 `runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
@@ -172,31 +177,62 @@ answer has three parts, each measured.
   direction was the policy's own draw, which there is mostly into the bars; over the run 1 pass in 90 contacts against 1
   in 87 frozen (R906, R907).
 
+## Measured on 11-22, evening: where direction inside the course can come from (card One-geo, R931-R941; bars in `RULE.txt`)
+
+The body of branch `credit` is inside the course 85 s after power-on and roams it without direction: 63% of its course
+ticks on the Chomp side, 5% at the gate front, 1% behind it (R931). Three sources were read, all offline.
+
+| Source | What it gives | Record |
+|---|---|---|
+| The agent's own arrival order ("reached late"), read perfectly from telemetry | not a direction: the nearest late-reached cell is a route cell for 15-30% of course ticks; the rest are ledges in the lower course | R931 |
+| The teacher (gpt-6.1-terra) asked for one number per thumbnail stretch under the CLI's base instructions | nothing: rank agreement with the route order -0.01; 610 k of 745 k tokens were cached base instructions | R932, R933 |
+| The teacher under its 11-16 protocol (own client and instructions, two reference moments, two stretches of 21 frames 2 s apart, an answer for every frame) | a zone-scale order: start 24, Chomp side 27, ledges 32, west hill 34, gate front 43, corridor 40; rank 0.57 (bar 0.7); 15 k tokens for 42 frames | R933 |
+| The same at full resolution (320 x 240) | no better: rank 0.47; the ball slope rated 40-42 like the gate | R937 |
+| The teacher dividing a whole visit, a frame every 10 s | flat (0.13): the cheapest form, and wrong | R936 |
+| The 11-16 pairwise judge, a moment against the gate front | field, ledges and grassy hills judged less far 11 of 11; corridor equal or less; ball slope less far 2 of 2 | R938 |
+| The open model on this box (Qwen3.6-35B-A3B-FP8) on the same calls | not a grader: 0.03 with the route, 0.05 with Terra | R934 |
+| A linear read of Terra's label on the tape's own frame tokens (652 graded frames) | learns it (held-out stretches 0.61) and keeps the order on four runs with no label; but turning the camera on the spot moves it 2.3 points against a step of 4 from the Chomp side to the gate; no clock (hurts, counters and a visit's age do not move it) | R935 |
+| The teacher's region and the agent's arrival order together, as an oracle | the frontier is the gate front and the first cells behind it; no ledge, no corner | R939 |
+| One life read by a model with tools (Claude Sonnet paging through 426 full-resolution frames of the body that reached the top of the ball slope, with notes and a map) | fails (-0.16): it keeps the visit at "course start" because the body never crossed the first bridge; the agent reaches the gate through the canyon under the bridges, and the teacher's route is words | R941 |
+| The rule "arrived = the taught read's top twentieth", per tick, on the lock-step run | not built: the mark falls across a pass (0.16 to 0.11) and the ball slope is never marked (0.3% of ticks), so a body that climbs would be paid to come back | R940 |
+
+Why the teacher cannot order the path: the iron balls roll from the mountain through the fences and down the canyon,
+so the canyon ramp, the gate, the corridor behind it and the ball slope all show rock, ramps, bars and rolling balls
+(`teach_pair_terra/sheet_j00.jpg`, `frames/full_slope_27.jpg`). The frames do not hold which is further; the zones of
+`scripts/summit.py` are coordinates. What every arm does separate is the rock path from the field, the ledges and the
+grassy hills. The Terra arms were one turn with no tools at 180 to 700 reasoning tokens; a model that pages through a life with
+tools reads it no better (R941). Not tried: gpt-6.2-astra, a tool session over several lives, a teacher given a map. Teacher spend of the day: 111 calls, 1.66 M tokens by the logs' count,
+0.96 M of them cached input.
+
 ## Next
 
-**The rung is now inside the course: on the slope beyond the gate.** Bodies of branch `credit` get there and stand
-around: the reach value is 1 everywhere in the frontier scene, so nothing is paid from the entrance to the King.
+**The rung: on the slope beyond the gate.** One frozen body in 64 reaches its upper end in 15 lock-step minutes;
+nothing pays the climb.
 
-1. **Pay inside the frontier scene.** The labels exist: how late a view is reached within the scene orders the way
-   (entrance 46 ticks, far field 476, gate front 1,016, past the gate 2,013, slope 2,757; R921) and 4,207 tape rows past
-   the gate carry them. What failed is the read, not the label: fitted without frames of new ground it reads it as
-   shallow (R922), and it reads the gauges as a clock unless they are hidden (R895, g1). So: the read must be taught
-   the deepest lives at once (rehearsed like kept objectives), must not see the agent's own gauges, and is graded where
-   it has had no frames before a paid minute. With the credit head a thin but steady pay is enough: it averages.
+1. **What binds is a sense of progress along a path that looks the same.** The teacher supplies what a place is for
+   (rock path against field and hills, and later the summit, the boss, the grab, the throw: things it can see); it
+   cannot supply where along the path a view lies. That has to come from the agent's own travel. The oracle of the
+   pair (R939) points up the route, but its second half is the arrival-time read that fails on new ground (R922) and
+   belongs to the time family the owner has ruled on (11-15, 11-18): it is put to him, not built.
 2. **Branch `credit` into core.** What it is: a head `u` on the detached state, fitted by least squares so that
    u . (what was drawn less the played odds) matches the decision's advantage; the anchor's target is the played odds
    leaned by `--tilt` (10) times u; the head learns at the policy's rate. Evidence: R926 (real against permuted
-   advantages offline), R928 (55 paid minutes beside frozen controls), R929 (the exam). Before it is core: one
-   replication; the menus (power-on to first position 1.6 times control's by the third session, R928); and a read of
-   what the first minutes of a paid run do to the policy on states the short tape does not hold (R930; a slow average
-   of the head is not the fix).
-3. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928): the body leaves the water and walks
-   in again. It no longer matters in the exam (moat share 0.00) but it is the same lack as at the gate.
-4. **A teacher's coarse grading of time-ordered stretches** (R637 to R641) remains the owner's call.
+   advantages offline), R928 (55 paid minutes beside frozen controls), R929 (the exam), R937 (a second frozen run of
+   the same network, lock-step). Open: the menus (power-on to first position 1.6 times control's by the third session,
+   R928) and what the first minutes of a paid run do to the policy on states the short tape does not hold (R930).
+3. **A teacher loop, if one is built, is built on what was measured:** its own client and instructions (commit
+   9e5a3507, kept under `runs/lab/One-geo/20261122/teach11`), dense stretches or pairs at 320 x 240, never one number a
+   call, never a frame every 10 s, never the local model; asked what it can see (which of two moments shows the rock
+   path, the summit, the boss held), on moments the agent's own play proposes as rare; its answers taught to a read of
+   more than one frame (a per-frame read moves with the camera, R935); and no rule that marks a place as arrived
+   before bodies of several lives have been graded there (R940).
+4. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928); it no longer shows in the exam.
 
-Not next without a new reason: a pay on stitched time (R921), a graded arrival from a read fitted without frames of the
-frontier (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a slow
-average of the credit head for the start (R930), a second run of the kept direction as built (R906 to R908).
+Not next without a new reason: a frontier by "reached late" alone (R931), the taught read's top twentieth as the
+arrival rule (R940), paying a per-frame read's change (R935), whole-visit timelines (R936), the open model on this box
+as a grader (R934), a pay on stitched time (R921), a graded arrival from a read fitted without frames of the frontier
+(R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a slow average of
+the credit head for the start (R930), a second run of the kept direction as built (R906 to R908).
 
 ## How to work here
 
