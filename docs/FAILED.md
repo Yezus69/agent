@@ -1,5 +1,21 @@
 # Failed ideas and measured failure modes
 
+- **A kept stick direction as an intent, and its worth at the intent's own clock (R902, R906-R909, 11-22; a frozen smoke, then 55 live minutes beside two frozen plain controls at --depth-pay 0.5; the code is at the tag
+  `intent-2026-11-22`, the reads in runs/lab/One-intent/20261122).** Since no outcome can be laid at a pad that lasts 0.28 s (R900), the policy was given a choice that lasts: one of the 25 stick cells, drawn from its own stick
+  odds, kept 32 ticks by 3 logits on that cell from a head of its own, taped with its clock, withheld at random on a quarter of intents, and valued by a 25-way head regressed on the return over those ticks beside the critic.
+  It is a lever on motion and on nothing else. Fed against withheld in the same bodies (20,000 against 6,600 intents an actor): 68% of ticks on the asked cell against 31%; the body ends in the asked 45-degree sector 24-29%
+  of the time against 16.5%; by 3.2 s the frame tells +0.26 to +0.36 nats more of it. And every transition the ladder is made of sits on zero: out of the moat within 10 s -0.001 and -0.004 on a base of 0.02-0.03 (intervals
+  within 0.011), into the castle within 30 s +0.002 and -0.001 on 0.017, into the course -0.012 and 0.000 on 0.08, out of the menus 0.000 and +0.004 on 0.04. At the barred gate 4 of 305 fed intents were past it within 10 s
+  against 0 of 91 withheld (interval through zero) in one actor and 0 of 110 against 0 of 42 in the other, so R840's reading that crossings only want commitment is not borne out. Bodies entering the course a session, intent
+  arms against controls: 19 against 37, 45 against 56, 56 against 49 of 128; gate passes 1 of 90 contacts against 1 of 87. The worth head does not know the choice: read on later play it never fitted, the part of what it says
+  that depends on the asked cell goes with what followed at +0.09 fed less withheld for the minute-30 checkpoint (0.02 to 0.17) and +0.015 for the minute-45 one (-0.10 to 0.14). Why: which way the stick leans for three
+  seconds, relative to the camera, is not what progress hangs on. Leaving the moat takes about seven minutes whichever direction is fed; what gets a body out is a place (that ramp), and nothing here can ask for a place
+  (R899, R904, R905). So it was neither credit's horizon nor commitment that bound. The policy's dithering is mostly its sampling (its stick odds drift 0.37 in total variation over 3.1 s; one noise kept for the stretch
+  would hold the first cell on 68% of ticks with every tick's odds unchanged, R909, branch `kept-noise`); that would buy the same commitment without touching the learner, and commitment is now known to buy no rung, so it
+  was not run. Kept: the instrument. A choice drawn with taped odds, kept long enough to be told, and withheld at random in the same bodies reads its effect causally and resolves 0.7 points on a 2.4% rate in one run, which
+  no between-actor comparison here can (the same frozen policy entered the course with 37, 56 and 49 of 128 bodies in three sessions). Rule: before a choice is given a value, show with a withheld arm that the choice moves
+  what the value is made of.
+
 - **A commanded outcome as a forecast of what the screen will show, taught by hindsight (R899-R900, 11-22, offline on live2's two actor tapes, 128 bodies, graded on the odd bodies; runs/lab/One-intent/20261122, gate1.py and gate2.py).**
   The design: summarise what followed a tick without the pads (the frame tokens' mean and spread on arrival, the same over the next 10 s, the sensed events), forecast K such outcomes from the state, and teach a hint on the pad
   logits by hindsight to produce the one that is asked for. It dies twice before any play. (1) The code. Same spot with the view turned over 90 degrees against 800-1,500 units apart with the same view (R845's test, bar 0.80,
