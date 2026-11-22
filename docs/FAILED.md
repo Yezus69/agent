@@ -1,5 +1,12 @@
 # Failed ideas and measured failure modes
 
+- **A slow average of the credit head as the fix for a paid run's first minutes, and a distance from the start as a stop line (R928, R930; 11-22, branch `credit`).** In live1's first three minutes the credit head grew as
+  large on a tape of 130,000-190,000 rows as it later held on millions, and at minute 12 the published policy was 0.29-0.30 nats from h1 on castle and course windows. A stop line I had set at 0.25 was exceeded; the run was
+  not stopped, because the line had been calibrated on a closed tape, which caps movement by construction, and every direct harm read was inside its own line (the departure is recorded in RULE.txt; the run ended with 61 of
+  64 bodies entering the course). Leaning through a slow average of the head does not remove the early movement (less by 12 to 41%, bar one half): most of it is there before the average has anything to lean with, from the
+  whole network being trained on a three-minute tape and read on states that tape does not hold. Rules: a stop line is a read of harm itself (menus, entries, a counter of what the change could break), never a distance; an
+  emulation is shown to reproduce the thing before a fix is judged on it (the first one, a slice of an old ring, did not).
+
 - **A potential inside a scene, three ways, and the anchor moved to the published network (R921, R922, R923, R926; 11-22 afternoon, card One-geo, all offline or on telemetry, bars written first in
   `runs/lab/One-geo/20261122/RULE.txt`; no fleet).** (1) *The fewest ticks from power-on to a place* (D077's depth), computed exactly from telemetry by stitching one-tick steps: the order is right and the moat is shallow
   (gate front 310 ticks, moat p99 189), which overturns the 11-21 line that time cannot mark the frontier (that came from un-stitched arrival quantiles); but past the gate is +10 to +23 ticks over its front. In stitched

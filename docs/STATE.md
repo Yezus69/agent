@@ -3,15 +3,17 @@
 ## The objective
 
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
-Then the next star for less. **0/24 King stars on 11-22**, 0/288 over twelve canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
+Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
-The latest experimental checkpoint played 24 bodies for 20 minutes each from power-on at 10 Hz, seed 512911. It entered Bob-omb Battlefield on 9/24 starts, passed on 0/1 gate contacts, and reached neither the summit nor the King. No pad missed its deadline in 288,000 decisions. Frame-to-pad p95 was 57.5 ms. Earlier reference exams had 4, 6 or 11 entrants, with 10, 17 or 22 contacts, on different seeds (R891). One contact is insufficient to compare crossing rates. The power-on result and its contact sheet are in `runs/lab/One-control/20261122/king/`.
+**The latest exam (R929, 11-22):** after 55 paid minutes on branch `credit`, 23 of 24 bodies entered Bob-omb Battlefield
+(its start h1, same seed, same hour: 6 of 24), none was in the moat (h1: 0.49 of the exam), 87% of the exam was inside
+the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
+One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
-**Core still runs the pre-experiment learner.** The experimental action-response policy, its chooser and all fitted weights are archived under `runs/lab/One-control/20261122/`. `candidate/base.txt` and `candidate/implementation.patch` reproduce its code in a separate checkout. In frozen lock-step play the requested motion changed relative to a shuffled fit; in the real-time exam the interval included zero. The chooser had no established benefit on held-out assignments. R911–R916 and R919 give denominators, controls and limitations. No checkpoint was promoted.
-
-A blinded visual reviewer recognized six independently observed passages against matched failures in 17.5/18 comparisons. A read fitted on 276 separate teacher ratings scored 0.444 on those same matched tests. Eight of 32 groups mined from similar starting screens contained both a judged passage and a failure. The gameplay runs used zero teacher calls. The separate teaching study supplied no deployed signal (R915, R917). A direct policy update from those judgments also showed no gain in held-out three-second King approach (R920).
-
-One 1,217-observation R614 star clip was recovered at the original 10 Hz. Its recorded archive and executed pads agree. Re-encoding the low-resolution frames changed the tokens, action probabilities were never logged, and hurt was unreadable. It remains in the lineage under `runs/core/one/kept/recovered/`, outside the active sampler. The default learner cannot mask that missing channel. R918–R919 and `runs/core/one/kept/provenance.jsonl` explain the verified recovery and the subsequent archival decision.
+**That learner is on branch `credit` (08ae299a), not in core.** The single-sample policy gradient is replaced by a credit
+head fitted by least squares that leans the anchor's target (see Next). Core still runs the learner of 11-21. The
+One-control code of 11-22 morning (R911-R920) is archived under `runs/lab/One-control/20261122/` and was not promoted;
+the recovered R614 star clip is under `runs/core/one/kept/recovered/`, outside the sampler.
 
 ## The ladder
 
@@ -19,18 +21,18 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 
 | Rung | Frozen exam, 24 starts x 20 min | In lock-step play | Read in `scripts/summit.py` |
 |---|---|---|---|
-| Stays out of the moat | moat share 0.32 after 55 paid minutes; 0.65 for its start, 0.62 for the head (R891) | 0.47 of in-play time frozen, 0.33 after 45 paid minutes (R890) | `moat_share` |
-| Enters Bob-omb Battlefield | 11 of 24 after 55 paid minutes; 4 for its start, 6 for the head, 3 to 8 over nine earlier exams (R891) | 26% of bodies in 15 minutes frozen, 45% after 45 paid minutes (R890); `h1` frozen 37% (142 of 384 body-sessions, R906) | `bodies_playing_bob`, `bob_visits_per_bh` |
-| **Reaches the barred gate** | 22 contacts paid; 10 and 17 | 17 to 80 contacts a session frozen (128 bodies, 15 min, R890) | `wall_visits` |
-| **Passes it** | 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | 3 passes in 234 contacts paid, 1 in 127 frozen (R890); 1 in 90 with a kept direction, 1 in 87 frozen (R906) | `past_wall` |
-| On the slope beyond | 0 | 2 touches in the paid run (R890) | `slope_after_pass` |
+| Stays out of the moat | **moat share 0.00 on branch `credit` against 0.49 for its start (R929)**; before: 0.32 after 55 paid minutes, 0.65 for its start, 0.62 for the head (R891) | 0.47 of in-play time frozen, 0.33 after 45 paid minutes (R890) | `moat_share` |
+| Enters Bob-omb Battlefield | **23 of 24 against 6 (R929)**; before: 11 of 24 after 55 paid minutes, 4 for its start, 6 for the head, 3 to 8 over nine earlier exams (R891) | 26% of bodies in 15 minutes frozen, 45% after 45 paid minutes (R890); `h1` frozen 37% (142 of 384 body-sessions, R906) | `bodies_playing_bob`, `bob_visits_per_bh` |
+| Reaches the barred gate | **73 contacts against 15 (R929)**; before: 22 paid; 10 and 17 | 17 to 80 contacts a session frozen (128 bodies, 15 min, R890) | `wall_visits` |
+| **Passes it** | **8 of 73 against 0 of 15 (R929)**, two bodies of 23; before: 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | 3 passes in 234 contacts paid, 1 in 127 frozen (R890); 1 in 90 with a kept direction, 1 in 87 frozen (R906) | `past_wall` |
+| **On the slope beyond** | 0 (R929: top height 1,736, on the hill west of the gate, not the ball slope) | 2 touches in the paid run (R890) | `slope_after_pass` |
 | Stands on the summit | never | never | `summit_visits` |
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once.
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there.
 
-**What binds first is not the map, it is what the body does with its time** (R924, frames in
+**What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
 `runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
 - 19 of 24 end in the moat (about a third of first falls are from the west edge of the causeway to the door) and float
   on one spot: 87 to 89% of moat frames. The body moves in water only when A is pressed, presses it on 1.6 to 2.8% of
@@ -41,7 +43,8 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 
 The two top rows moved on 11-21 in one exam (11 against 4 entrants, Fisher 0.06, not replicated), from a checkpoint that
 also came out worse at the title and file-select screens. **From the course's entrance on, One has no signal:** what
-looked like one on 11-21 was a clock (R895), and it is removed. On 11-22 no row moved (R906).
+looked like one on 11-21 was a clock (R895), and it is removed. On 11-22 no row moved in the morning (R906); in the
+afternoon the top four did, on branch `credit` (R928, R929).
 
 Where a session's ticks go, lock-step. The frozen start `h1` (R902, R906): about half of positioned time in the moat, 5%
 to 13% with no position (menus, fades), 21% to 23% on a frozen picture. These are rates: from dry grounds a body is in
@@ -171,24 +174,29 @@ answer has three parts, each measured.
 
 ## Next
 
-The rung is **stays out of the moat**, and behind it the same lack everywhere: the body does not act on credit it
-already has. The policy gradient follows one tick's advantage, which is mostly noise, and the anchor to the tape is what
-stops that noise, so the policy cannot leave its own last 22 minutes of play (R925, R926).
+**The rung is now inside the course: on the slope beyond the gate.** Bodies of branch `credit` get there and stand
+around: the reach value is 1 everywhere in the frontier scene, so nothing is paid from the entrance to the King.
 
-1. **Averaged credit, live.** The one learner-side read that separated credit from noise (R926, third and fourth
-   parts) is untested in play. The open question is its reference: the tape holds drift at 0.04 to 0.06 nats but lets
-   the policy move only by exp(beta u) over the tape's own play, so it compounds only as the tape refreshes (a 22-minute
-   ring drawn evenly). A 55-minute paid run beside two frozen control actors reads it. Primary, declared: A's share of
-   moat ticks by session, at least three times control's by the third session; moat share; bodies entering the course.
-   Harm: course entries not below control, title and menu share not above.
-2. **New ground.** A fitted read charges the first bodies that reach a place it has no frames of (R922). Whatever pays
-   inside a scene has to be taught the deepest lives first (rehearsed like kept objectives) or it works against the
-   frontier.
-3. **A teacher's coarse grading of time-ordered stretches** (R637 to R641) remains the owner's call.
+1. **Pay inside the frontier scene.** The labels exist: how late a view is reached within the scene orders the way
+   (entrance 46 ticks, far field 476, gate front 1,016, past the gate 2,013, slope 2,757; R921) and 4,207 tape rows past
+   the gate carry them. What failed is the read, not the label: fitted without frames of new ground it reads it as
+   shallow (R922), and it reads the gauges as a clock unless they are hidden (R895, g1). So: the read must be taught
+   the deepest lives at once (rehearsed like kept objectives), must not see the agent's own gauges, and is graded where
+   it has had no frames before a paid minute. With the credit head a thin but steady pay is enough: it averages.
+2. **Branch `credit` into core.** What it is: a head `u` on the detached state, fitted by least squares so that
+   u . (what was drawn less the played odds) matches the decision's advantage; the anchor's target is the played odds
+   leaned by `--tilt` (10) times u; the head learns at the policy's rate. Evidence: R926 (real against permuted
+   advantages offline), R928 (55 paid minutes beside frozen controls), R929 (the exam). Before it is core: one
+   replication; the menus (power-on to first position 1.6 times control's by the third session, R928); and a read of
+   what the first minutes of a paid run do to the policy on states the short tape does not hold (R930; a slow average
+   of the head is not the fix).
+3. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928): the body leaves the water and walks
+   in again. It no longer matters in the exam (moat share 0.00) but it is the same lack as at the gate.
+4. **A teacher's coarse grading of time-ordered stretches** (R637 to R641) remains the owner's call.
 
 Not next without a new reason: a pay on stitched time (R921), a graded arrival from a read fitted without frames of the
-frontier (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a second
-run of the kept direction as built (R906 to R908).
+frontier (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a slow
+average of the credit head for the start (R930), a second run of the kept direction as built (R906 to R908).
 
 ## How to work here
 
@@ -234,8 +242,10 @@ scripts/exam.sh RUN CKPT SEED                                                   
 ~/venvs/gpu/bin/python scripts/summit.py [--window 9000] RUN                     # where the bodies of a run got to
 ```
 
-Start a paid run from `runs/lab/One-dense/20261121/h1/net.pt`: the head after 17 minutes of offline fitting of every loss
-and a depth read fitted under the scene-count rule. `runs/lab/One-intent/20261122/start*.pt` and `live1/learn/net.pt`
+On branch `credit` start a paid run from `runs/lab/One-geo/20261122/live1/learn/net.pt` (h1 plus 55 paid minutes with
+the credit head; R928, R929); `train.sh` there also keeps the control actors' tapes. On core start from
+`runs/lab/One-dense/20261121/h1/net.pt`: the head after 17 minutes of offline fitting of every loss and a depth read
+fitted under the scene-count rule. `runs/lab/One-intent/20261122/start*.pt` and `live1/learn/net.pt`
 were built or trained with the intent's heads: evidence, not parents. `runs/core/one/head.pt` has no fitted depth read, and
 `live2/learn/net.pt` (55 paid minutes) was trained under the clock and before the restart fix: evidence, not a parent.
 
