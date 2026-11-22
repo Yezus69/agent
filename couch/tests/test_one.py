@@ -59,15 +59,21 @@ def test_the_actor_one_tick_at_a_time_and_the_learner_over_a_window_compute_the_
     n, L = 2, 40
     bt = random_window(n, L)
     bt["first"][0, 23] = True
-    cache, m, states = Cache(net, n, "cpu", dtype=torch.float32), bt["m0"].clone(), []
+    cache, m, states, memories = Cache(net, n, "cpu", dtype=torch.float32), bt["m0"].clone(), [], []
     for t in range(1, L):
-        h, m = mem_tick(net, step(net, cache, bt["tok"][:, t], bt["pad"][:, t - 1], bt["sc"][:, t], bt["first"][:, t]), m)
+        h, m, was = mem_tick(net, step(net, cache, bt["tok"][:, t], bt["pad"][:, t - 1], bt["sc"][:, t], bt["first"][:, t]), m, bt["first"][:, t])
         states.append(h)
+        memories.append(was)
     with torch.no_grad():
         trained = unroll(net, bt)
     played = torch.stack(states, 1)
     assert trained.shape == (n, L, net.d) and not trained[:, 0].any()
     assert torch.allclose(trained[:, 1:], played, atol=2e-4)
+    assert not memories[22][0].any() and memories[22][1].any() and memories[21][0].any()
+    fresh = {k: (v[:1, 22:].clone() if k not in ("m0", "age", "pg") else v[:1].clone()) for k, v in bt.items()}
+    with torch.no_grad():
+        alone = unroll(net, fresh)
+    assert torch.allclose(alone[:, 1:], trained[:1, 23:], atol=2e-4)
     assert not torch.allclose(played[:, -1], played[:, -2], atol=1e-2)
     ef, since = torch.rand(n, EFF * NB), torch.tensor([3, 0])
     assert torch.allclose(net.act(trained[:, -1], ef, since), net.act(played[:, -1], ef, since), atol=2e-3)

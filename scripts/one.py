@@ -145,9 +145,9 @@ def _play(a):
 
     def think(tok, pad, sc, first, ef, held):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
-            h, m = mem_tick(net, step(net, cache, tok, pad, sc, first), mem)
+            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
-            return net.act(h.float(), ef, held).float(), m
+            return net.act(h.float(), ef, held).float(), m, was
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -199,9 +199,8 @@ def _play(a):
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
-            m_in = mem
-            lg, mem = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                            torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
+            lg, mem, m_in = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
+                                  torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             pa, sw = sample(lg, gen, net.floor)
             fresh = sw.cpu().numpy()
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)

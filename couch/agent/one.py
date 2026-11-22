@@ -252,15 +252,18 @@ class Net(nn.Module):
     def embed(self, a, sc, f, e):
         return e + self.inp_a(pad32(a)) + self.inp_s(sc.float()) + f.float().unsqueeze(-1) * self.inp_f
 
-    def bias(self, T, dev, dtype):
+    def bias(self, T, dev, dtype, born=None):
         i = torch.arange(T, device=dev)
         dist = (i[:, None] - i[None, :]).float()
-        b = -self.slopes[:, None, None] * dist
-        return b.masked_fill((dist < 0) | (dist >= self.ctx), float("-inf")).to(dtype)
+        b = (-self.slopes[:, None, None] * dist).masked_fill((dist < 0) | (dist >= self.ctx), float("-inf"))
+        if born is not None:
+            b = b[None].masked_fill(i[None, None, None, :] < born[:, None, :, None], float("-inf"))
+        return b.to(dtype)
 
     def forward(self, a, sc, f, e):
         z = self.embed(a, sc, f, e)
-        bias = self.bias(z.shape[1], z.device, z.dtype)
+        born = torch.where(f, torch.arange(f.shape[1], device=f.device), 0).cummax(1).values if f.any() else None
+        bias = self.bias(z.shape[1], z.device, z.dtype, born)
         for blk in self.blocks:
             z = blk(z, bias)
         return self.norm(z)
@@ -325,12 +328,13 @@ class Cache:
         self.k = torch.zeros(L, n, net.heads, net.ctx, dh, device=dev, dtype=dtype)
         self.v = torch.zeros_like(self.k)
         self.tick = torch.full((net.ctx,), -10 ** 9, device=dev, dtype=torch.long)
+        self.born = torch.zeros(n, device=dev, dtype=torch.long)
         self.t = 0
 
     def bias(self, net, dtype):
         age = (self.t - self.tick).float()
-        b = -net.slopes[:, None] * age[None]
-        return b.masked_fill(age[None] >= net.ctx, float("-inf"))[None, :, None, :].to(dtype)
+        b = (-net.slopes[:, None] * age[None]).masked_fill(age[None] >= net.ctx, float("-inf"))[None, :, None, :]
+        return b.masked_fill((self.tick[None] < self.born[:, None])[:, None, None, :], float("-inf")).to(dtype)
 
 
 def mem_cell(net, h, m):
@@ -341,8 +345,9 @@ def mem_cell(net, h, m):
         return (1 - z) * torch.tanh(gi[..., 2 * NMEM:] + r * gh[..., 2 * NMEM:]) + z * m.float()
 
 
-def mem_tick(net, y, m):
-    return y + net.mem_out(m.to(y.dtype)).to(y.dtype), mem_cell(net, y, m)
+def mem_tick(net, y, m, f):
+    m = m * ~f[:, None]
+    return y + net.mem_out(m.to(y.dtype)).to(y.dtype), mem_cell(net, y, m), m
 
 
 @torch.no_grad()
@@ -350,6 +355,7 @@ def step(net, cache, x, a, sc, f):
     z = net.embed(a[:, None], sc[:, None], f[:, None], net.encode(x[:, None]))
     slot = cache.t % net.ctx
     cache.tick[slot] = cache.t
+    cache.born[f] = cache.t
     bias = cache.bias(net, z.dtype)
     for l, blk in enumerate(net.blocks):
         z = blk(z, bias, (cache.k[l], cache.v[l], slot))
@@ -365,11 +371,17 @@ def unroll(net, bt, warm=0, views=False):
         e = torch.cat([before, net.encode(x[:, warm - 1:])], 1)
     else:
         e = net.encode(x)
-    y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], bt["first"][:, 1:], e)
-    m0 = bt["m0"].float()
+    first = bt["first"][:, 1:]
+    y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], first, e)
+    m0 = bt["m0"].float() * ~first[:, :1]
     with torch.autocast(y.device.type, enabled=False):
         out, _ = net.mem(y.float(), m0[None].contiguous())
-    m = torch.cat([m0[:, None], out[:, :-1]], 1)
+        again = torch.nonzero(first[:, 1:]).tolist()
+        if again:
+            out = out.clone()
+            for b, p in again:
+                out[b, p + 1:] = net.mem(y[b:b + 1, p + 1:].float())[0][0]
+    m = torch.cat([m0[:, None], out[:, :-1]], 1) * ~first[..., None]
     h = F.pad(y + net.mem_out(m.to(y.dtype)).to(y.dtype), (0, 0, 1, 0))
     return (h, F.pad(e, (0, 0, 1, 0))) if views else h
 
