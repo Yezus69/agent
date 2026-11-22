@@ -6,9 +6,10 @@
   teacher grading stretches.* Asked for one number per thumbnail stretch through the plain CLI it is noise (-0.01) and 610 k of 745 k tokens were cached base instructions (R932, R933). Under its 11-16 protocol
   (own client and instructions, reference moments, dense stretches, an answer per frame) it orders the course at zone scale and no finer: rank 0.57 on thumbnails, 0.47 at full resolution, 0.13 when shown a
   whole visit a frame every 10 s; pairwise it judges field, ledges and grassy hills less far than the gate front 11 times of 11 and the ball slope less far 2 of 2 (R933, R936-R938). The open model on this box
-  scores 0.03 (R934). A model with tools that pages through all 426 full-resolution frames of the best life scores -0.16: the body reached the gate through the canyon under the bridges, so a reader that knows
-  the textbook route (bridge, Chain Chomp, gate) keeps it at the course's start (R941). The cause is not pixels, effort or protocol: the iron balls roll from the mountain down the canyon, so canyon, gate,
-  corridor and ball slope all show rock, ramps, bars and balls, and what the teacher knows of the route is words. (3) *A local read of the teacher's label* (ridge on pooled frame tokens) learns it from 652
+  scores 0.03 (R934). One reader with tools (Claude Sonnet) paging through all 426 full-resolution frames of one life scores -0.16, and -0.42 with a sentence of mine taken out of its task: the body reached the gate through the
+  canyon under the bridges, so a reader that knows the textbook route (bridge, Chain Chomp, gate) keeps it at the course's start (R941, R945; one life, one reader, the question being progress on that ladder).
+  For the Terra arms the cause is not pixels or protocol: the iron balls roll from the mountain down the canyon, so canyon, gate, corridor and ball slope all show rock, ramps, bars and balls, and what the
+  teacher knows of the route is words. The lock-step run those frames came from is consistent with the exam, not better (5 of 64 bodies pass, R944). (3) *A local read of the teacher's label* (ridge on pooled frame tokens) learns it from 652
   frames and keeps the zone order on unlabelled runs, but moves 2.3 points with a camera turn against a 4-point step, so its change is not paid (R935); and *marking arrival by its top twentieth* would pay a
   body that climbs the ball slope to come back down, because the slope has labels from one body and reads as field (R940). Rules: grade a mark per tick on the events that define the rung, not by cell medians;
   a zone order drawn from coordinates is not something a reader of frames can be held to (look at what the zones look like first); read a teacher's own protocol out of the record before calling its label dead,
