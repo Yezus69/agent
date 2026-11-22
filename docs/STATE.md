@@ -17,9 +17,9 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 |---|---|---|---|
 | Stays out of the moat | moat share 0.32 after 55 paid minutes; 0.65 for its start, 0.62 for the head (R891) | 0.47 of in-play time frozen, 0.33 after 45 paid minutes (R890) | `moat_share` |
 | Enters Bob-omb Battlefield | 11 of 24 after 55 paid minutes; 4 for its start, 6 for the head, 3 to 8 over nine earlier exams (R891) | 26% of bodies in 15 minutes frozen, 45% after 45 paid minutes (R890) | `bodies_playing_bob`, `bob_visits_per_bh` |
-| **Reaches the barred gate** | 22 contacts paid; 10 and 17 | 17 to 80 contacts a session frozen (128 bodies, 15 to 20 min) | `wall_visits` |
-| **Passes it** | 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | frozen: 1 in 127, 3 in 29 and 6 in 62 contacts in three runs (R890, live3, live4) | `past_wall` |
-| On the slope beyond | 0 | 0 to 3 touches a session | `slope_after_pass` |
+| **Reaches the barred gate** | 22 contacts paid; 10 and 17 | 17 to 80 contacts a session frozen (128 bodies, 15 min, R890) | `wall_visits` |
+| **Passes it** | 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | 3 passes in 234 contacts paid, 1 in 127 frozen (R890) | `past_wall` |
+| On the slope beyond | 0 | 2 touches in the paid run (R890) | `slope_after_pass` |
 | Stands on the summit | never | never | `summit_visits` |
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
@@ -79,18 +79,24 @@ teacher is in the tree; the forecast does not pick a pad (its pad-specific part 
 
 ## What is known about the gate and beyond
 
-- Nothing built pays anything from the course's entrance on. live2's gains inside the course (course share, six times
-  the gate contacts in its third session) came with a pay that rose with the visit's age, hurts and counter rises, and
-  it passed the gate no more often per contact (3 in 234 against 1 in 127).
-- Passes are few and uneven: frozen actors of one checkpoint passed 1 of 127, 3 of 29 and 6 of 62 contacts in three
-  runs. One body crossing back and forth makes a session.
+- Nothing built pays anything from the course's entrance on. live2's own read had the clock mildly: inside a map cell
+  of the course its way there was 78 to 141 ticks shorter late in a visit, 29 to 61 per counter rise and 10 to 21 per
+  hurt (the refit f1: 618 to 868 late, 308 per hurt), against steps of thousands on the way to the course (R898). So
+  its count of bodies entering the course is the scene order's doing; its time in the course and its gate contacts (six
+  times the control's in the third session) may owe something to that clock, and it passed the gate no more often per
+  contact (3 in 234 against 1 in 127).
+- Passes are few and uneven: one body crossing back and forth makes a session. In the two stopped runs, which are not
+  results, frozen actors passed 3 of 29 contacts (d9) and 6 of 62 (another checkpoint).
 - Crossings are luck along one heading: the pushes before the 25 recorded crossings are as scattered as before turn-backs
   (R840). Holding a direction for half a second does give control: 47 to 56% land in the stick's sector, chance 12.5%.
 - No code told a turned camera from new ground (R845), so every novelty pay found a sink: camera turns, the start area, the
   moat, re-entering the course (R842, R844, R881). Travel time alone has the same sink (R886). Time into a scene reads the
   gauges (R895).
-- Paying rarity of place moved bodies to the mountain's foot and they did not climb; the effect lived only while paid
-  (R510 to R513). With true height paid, an oracle arm, bodies ran up a grass face and slid back (R538, R544).
+- Three drives have taken bodies to the mountain's foot and none climbed. Paying rarity of place: the effect lived only
+  while paid (R510 to R513). A read the teacher ranked from frames of the agent's own lives: toward the mountain 14 to 16
+  times as often as its frozen twin, then a stall at the foot; its peak sat in a side area and single-frame labels failed
+  at the frontier (R637 to R641). True height paid, an oracle arm: bodies ran up a grass face and slid back (R538, R544).
+  So a signal inside the scene is needed and has not been enough: the climb itself has never been produced once.
 - Steering to a remembered view moved what the body saw and not where it stood (R874 to R876).
 
 ## Next
@@ -98,9 +104,9 @@ teacher is in the tree; the forecast does not pick a pad (its pad-specific part 
 1. **A signal inside a scene.** Before a live minute, any candidate passes three checks on a tape it never saw
    (`scripts/depth_read.py` prints them as `same_place` and by zone): the same 400-unit cell reads the same early and
    late in a visit; a hurt or a counter rise does not move it; remote corners do not outrank the route. Where it can
-   come from: a place code that a turned camera and the gauges cannot move (R845 is the bar it failed); the brief, with
-   a teacher that ranks views the agent has already reached and never points; the first success, which the kept
-   objectives already turn into a way there.
+   come from: a place code that a turned camera and the gauges cannot move (R845 is the bar it failed); the first
+   success, which the kept objectives already turn into a way there. A teacher ranking the agent's own views is a
+   measured idea (R637 to R641), not a new one: it needs the same three checks and the lessons of that run.
 2. **Dodging.** The forecast already learns hurt and death under the pads played; no price uses a hurt. Measure
    `--hurt-cost` beside the scene pay: hurts per minute in the course against a frozen control.
 3. **Confirm course entry on the clean read**, if wanted: 55 paid minutes from `h1/net.pt` beside two frozen control
