@@ -177,7 +177,7 @@ answer has three parts, each measured.
   direction was the policy's own draw, which there is mostly into the bars; over the run 1 pass in 90 contacts against 1
   in 87 frozen (R906, R907).
 
-## Measured on 11-22, evening: where direction inside the course can come from (card One-geo, R931-R941; bars in `RULE.txt`)
+## Measured on 11-22, evening: where direction inside the course can come from (card One-geo, R931-R942; bars in `RULE.txt`)
 
 The body of branch `credit` is inside the course 85 s after power-on and roams it without direction: 63% of its course
 ticks on the Chomp side, 5% at the gate front, 1% behind it (R931). Three sources were read, all offline.
@@ -194,6 +194,7 @@ ticks on the Chomp side, 5% at the gate front, 1% behind it (R931). Three source
 | A linear read of Terra's label on the tape's own frame tokens (652 graded frames) | learns it (held-out stretches 0.61) and keeps the order on four runs with no label; but turning the camera on the spot moves it 2.3 points against a step of 4 from the Chomp side to the gate; no clock (hurts, counters and a visit's age do not move it) | R935 |
 | The teacher's region and the agent's arrival order together, as an oracle | the frontier is the gate front and the first cells behind it; no ledge, no corner | R939 |
 | One life read by a model with tools (Claude Sonnet paging through 426 full-resolution frames of the body that reached the top of the ball slope, with notes and a map) | fails (-0.16): it keeps the visit at "course start" because the body never crossed the first bridge; the agent reaches the gate through the canyon under the bridges, and the teacher's route is words | R941 |
+| The fleet's rarest-looking moments as proposals for the teacher to approve | not the deep ones: 5 of the 40 rarest lie behind the gate, 15 under the first bridge | R942 |
 | The rule "arrived = the taught read's top twentieth", per tick, on the lock-step run | not built: the mark falls across a pass (0.16 to 0.11) and the ball slope is never marked (0.3% of ticks), so a body that climbs would be paid to come back | R940 |
 
 Why the teacher cannot order the path: the iron balls roll from the mountain through the fences and down the canyon,
@@ -229,7 +230,7 @@ nothing pays the climb.
 4. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928); it no longer shows in the exam.
 
 Not next without a new reason: a frontier by "reached late" alone (R931), the taught read's top twentieth as the
-arrival rule (R940), paying a per-frame read's change (R935), whole-visit timelines (R936), the open model on this box
+arrival rule (R940), rare-looking moments as proposals (R942), a tool-using read of a life as a grader (R941), paying a per-frame read's change (R935), whole-visit timelines (R936), the open model on this box
 as a grader (R934), a pay on stitched time (R921), a graded arrival from a read fitted without frames of the frontier
 (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a slow average of
 the credit head for the start (R930), a second run of the kept direction as built (R906 to R908).
