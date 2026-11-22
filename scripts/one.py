@@ -18,10 +18,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
                              load_net, mem_tick, own_policy, pick_windows, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
-GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH)
+GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD + CREDIT, DEPTH)
 
 
 def jsonl(path, row):
@@ -432,7 +432,7 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt)
                 loss = a.forecast * l_f + l_rl + l_d
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
@@ -515,7 +515,8 @@ def args(argv=None):
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
-    g.add_argument("--kl", type=float, default=1.0, help="cost of drifting from the policy that played the replayed decisions; it is what keeps the brain readable to the policy")
+    g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
+    g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")
     g.add_argument("--keep-min", type=float, default=30.0, help="minutes between checkpoints")
     return ap.parse_args(argv)
 

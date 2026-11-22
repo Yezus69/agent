@@ -33,8 +33,9 @@ BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 WORLD = ("roll", "dec.", "hind.", "out.")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
+CREDIT = ("u.",)
 DEPTH = ("depth.",)
-PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "depth": DEPTH}
+PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
           "cut": ((), np.bool_), "ok": ((), np.bool_)}
@@ -100,6 +101,12 @@ def kl_probs(pp, logits, floor=0.01):
     s0 = torch.where(forced(pp[..., NA].float()), s1.detach(), pp[..., NA].float().clamp(1e-6, 1 - 1e-6))
     kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
     return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
+
+
+def tilted(pp, w):
+    stick = pp[..., :STICK].float().clamp(min=1e-6) * w[..., :STICK].exp()
+    rest = torch.sigmoid(torch.logit(pp[..., STICK:].float().clamp(1e-4, 1 - 1e-4)) + w[..., STICK:])
+    return torch.cat([stick / stick.sum(-1, keepdim=True), rest[..., :NB], torch.where(forced(pp[..., NA].float()), pp[..., NA].float(), rest[..., NB])[..., None]], -1)
 
 
 def symlog(x):
@@ -235,12 +242,13 @@ class Net(nn.Module):
         self.sw = nn.Linear(512, 1)
         self.hold_b = nn.Parameter(torch.zeros(HK))
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
+        self.u = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth()
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.hind[-1], self.out):
+        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -777,13 +785,13 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     with torch.autocast(h.device.type, enabled=False):
         h = h.float()
         still = h.detach()
-        vlg = net.v(still[:, P:])
+        vlg, worth = net.v(still[:, P:]), net.u(still[:, now])
         lg, held = (torch.cat((x[..., :NA], torch.where(given, torch.where(sw, 10.0, -10.0), x[..., NA])[..., None]), -1)
                     for x in (net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])))
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
-    return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
+    return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain,
                 disc=gamma * continuing.float(), gain=gain)
 
@@ -797,7 +805,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0):
     q = parts(net, th, bt, h, P, prices, gamma, depth)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -810,15 +818,22 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * valid, lam)
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
-    credit = adv / max(adv_sd, 0.05 * min(paid)) * bt["pg"][:, None] if paid else torch.zeros_like(adv)
-    l_pg = -(rho.clamp(max=1.0) * credit * q["lp"].masked_fill(dm == 0, 0.0) * dm).sum() / nd
-    kl = kl_probs(torch.where(logged[..., None], mu, probs(q["held"], net.floor).detach()), q["held"], net.floor)
+    credit = adv / max(adv_sd, 0.05 * min(paid)) if paid else torch.zeros_like(adv)
+    played = torch.where(logged[..., None], mu, probs(q["held"], net.floor).detach())
+    drew = q["sw"].float()
+    drawn = torch.cat([F.one_hot(q["a"][..., 0].long(), STICK).float(), (q["a"][..., 1:1 + NB] > 0).float()], -1)
+    score = torch.cat([(drawn - played[..., :NA]) * drew[..., None], torch.where(forced(played[..., NA]), 0.0, drew - played[..., NA])[..., None]], -1)
+    own = dm * bt["pg"][:, None]
+    l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
+    lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
+    kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
+    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
-        st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float(-l_ent), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
+        st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
+              "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
               "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
         if depth is not None:

@@ -5,9 +5,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from couch.agent.one import (AWAY, BINS, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
+from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
-                             policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, unroll, vtrace)
+                             policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -88,7 +88,7 @@ def test_a_checkpoint_from_before_the_unification_plays_as_it_did_at_a_lifes_sta
     cfg = {"size": "S", "ctx": 256, "onpolicy": True, "button_floor": 0.002}
     torch.save({"cfg": cfg, "net": old, "rl_updates": 7}, tmp_path / "old.pt")
     new, state, fresh = load_net(tmp_path / "old.pt", "cpu")
-    assert new.floor == 0.002 and state["rl_updates"] == 7 and fresh and all(k.startswith(WORLD + DEPTH) for k in fresh)
+    assert new.floor == 0.002 and state["rl_updates"] == 7 and fresh and all(k.startswith(WORLD + DEPTH + CREDIT) for k in fresh)
     h, ef, since = torch.randn(5, net.d), torch.rand(5, EFF * NB), torch.tensor([0, 1, 4, 9, 40])
     y = F.gelu(F.linear(h, old["pi.0.weight"], old["pi.0.bias"]) + F.linear(ef, old["eff.weight"], old["eff.bias"]) + old["rs_pi.bias"])
     pad = F.linear(y, old["pi.2.weight"], old["pi.2.bias"]) + 4 * torch.tanh((h @ old["fast_w"].T + old["fast_b"]) / 4)
@@ -302,7 +302,7 @@ def test_forecast_pairs_never_cross_a_death_a_restart_a_dropped_pad_or_a_dark_en
     assert late[0, 0].tolist() == [True, True, False, False, False]
 
 
-def test_the_forecast_teaches_the_body_the_reward_teaches_only_the_policy_and_critic_and_the_anchor_alone_ties_them():
+def test_the_forecast_teaches_the_body_the_reward_teaches_the_critic_and_the_credit_head_and_the_anchor_alone_reaches_the_body():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
     P, T = EFF, 20
@@ -316,14 +316,21 @@ def test_the_forecast_teaches_the_body_the_reward_teaches_only_the_policy_and_cr
     assert st["f_pairs"] > 0 and all(g is not None and float(g.abs().sum()) > 0 for g in grads[:len(body)]), st
     assert all(g is None for g in grads[len(body):])
     assert all(f"f{k}" in st and f"c{k}" in st for k in HORIZONS[:4]) and st["f_var"] > 0
+    heads["credit"] = net.u[2].weight
+    bt["mu"][..., :STICK] = 1 / STICK
     loss, st = rl_loss(net, th, bt, h, P, PRICES)
     grads = torch.autograd.grad(loss, list(body.values())[:4] + list(heads.values()), allow_unused=True, retain_graph=True)
-    assert all(g is not None and float(g.abs().sum()) > 0 for g in grads) and st["r_sum"] == 50.0
+    assert all(g is not None and float(g.abs().sum()) > 0 for g in grads) and st["r_sum"] == 50.0 and st["u_loss"] > 0
     unanchored = rl_loss(net, th, bt, h, P, PRICES, kl_w=0.0)[0]
     grads = torch.autograd.grad(unanchored, list(body.values())[:4] + list(heads.values()), allow_unused=True)
     assert all(g is None or not g.any() for g in grads[:4]) and all(g is not None and float(g.abs().sum()) > 0 for g in grads[4:])
+    with torch.no_grad():
+        net.u[2].bias.fill_(0.3)
+    leaned = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0)[1]
+    assert abs(leaned["kl"] - leaned["kl_played"]) > 0.1
     bt["pg"][:] = False
-    assert rl_loss(net, th, bt, unroll(net, bt), P, PRICES, ent_w=0.0, kl_w=0.0)[1]["pg"] == 0
+    blind = rl_loss(net, th, bt, unroll(net, bt), P, PRICES, ent_w=0.0)[1]
+    assert blind["u_loss"] == 0 and abs(blind["kl"] - blind["kl_played"]) < 1e-4
 
 
 def test_a_shuffled_pad_is_another_anchors_pad():
@@ -425,14 +432,16 @@ def test_when_nothing_is_paid_the_policy_is_not_credited_with_the_critics_noise(
     bt = random_window(2, P + T + 1)
     with torch.no_grad():
         h = unroll(net, bt)
+        net.u[2].bias.fill_(0.3)
+        bt["mu"][..., :STICK] = 1 / STICK
         nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0)
-        st = rl_loss(net, th, bt, h, P, nothing, ent_w=0.0, kl_w=0.0, adv_sd=1e-6)[1]
-        assert st["r_sum"] == 0 and st["adv_sd_batch"] > 0 and st["pg"] == 0
-        quiet = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, kl_w=0.0, adv_sd=1e-6)[1]
-        assert quiet["r_sum"] == 0 and abs(quiet["pg"]) < 40 * quiet["adv_sd_batch"] / (0.05 * 0.1)
+        st = rl_loss(net, th, bt, h, P, nothing, ent_w=0.0, adv_sd=1e-6)[1]
+        assert st["r_sum"] == 0 and st["adv_sd_batch"] > 0 and abs(st["kl"] - st["kl_played"]) < 1e-4
+        quiet = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=1e-6)[1]
+        assert quiet["r_sum"] == 0 and quiet["u_loss"] < (40 * quiet["adv_sd_batch"] / (0.05 * 0.1)) ** 2 and abs(quiet["kl"] - quiet["kl_played"]) > 0.1
         bt["ev"][0, P + 5, 0] = 1
-        paid = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, kl_w=0.0, adv_sd=5.0)[1]
-        assert paid["r_sum"] == 50.0 and abs(paid["pg"]) > 1e-3
+        paid = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=5.0)[1]
+        assert paid["r_sum"] == 50.0 and paid["u_loss"] > 1e-3
 
 
 def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resumes_with_the_replay_it_was_owed(tmp_path):
@@ -613,3 +622,34 @@ def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_deat
     back = (SPAN + 6 + SPAN - 1) - (SPAN + 4)
     worth = 0.5 * float(torch.exp(torch.tensor(-back / LEAD)))
     assert 0 < alive < late and abs(float(late - alive) - (0.5 - worth)) < 0.01
+
+
+def test_the_credit_head_names_the_drawn_button_that_was_paid_and_the_anchor_leans_only_its_odds():
+    P, T = EFF, 40
+    learned = {}
+    for name in ("paid when A is drawn", "the same pay at other ticks"):
+        torch.manual_seed(0)
+        net, th = lively(Net("S", ctx=32)), TwoHot()
+        with torch.no_grad():
+            net.v[2].weight.zero_()
+        bt = random_window(4, P + T + 1)
+        bt["fresh"][:] = True
+        pay = (bt["pad"][:, P:P + T, 1] > 0).float() / 50
+        bt["ev"][:, P + 1:P + T + 1, 0] = pay if name == "paid when A is drawn" else pay[:, torch.randperm(T, generator=torch.Generator().manual_seed(1))]
+        h = unroll(net, bt).detach()
+        opt = torch.optim.Adam(net.u.parameters(), 1e-2)
+        for _ in range(300):
+            opt.zero_grad()
+            rl_loss(net, th, bt, h, P, PRICES, lam=0.0, kl_w=0.0, ent_w=0.0)[0].backward()
+            opt.step()
+        with torch.no_grad():
+            q = parts(net, th, bt, h, P, PRICES, 0.995)
+        learned[name] = q["u"].mean((0, 1))
+        if name == "paid when A is drawn":
+            played = bt["mu"][:, P:P + T].float()
+            leaned = tilted(played, 2.0 * q["u"])
+    u, shuffled = learned["paid when A is drawn"], learned["the same pay at other ticks"]
+    others = torch.cat([u[:STICK], u[STICK + 1:NA]])
+    assert u[STICK] > 0.6 and others.abs().max() < 0.3 and shuffled[STICK].abs() < 0.3, (u, shuffled)
+    assert (leaned[..., STICK] > played[..., STICK] + 0.1).all() and (leaned[..., STICK + 1:NA] - played[..., STICK + 1:NA]).abs().max() < 0.15
+    assert torch.allclose(leaned[..., :STICK].sum(-1), torch.ones(4, T), atol=1e-5) and torch.equal(tilted(played, torch.zeros_like(q["u"]))[..., STICK:], played[..., STICK:].clamp(1e-4, 1 - 1e-4))
