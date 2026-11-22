@@ -3,11 +3,15 @@
 ## The objective
 
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
-Then the next star for less. Today: **0/24** on the exam, 0 of 264 starts over eleven exams (R877, R882, R891); none was
-run on 11-22, because nothing trained that day beat its own controls. The save holds 1/120, Behind Chain Chomp's Gate.
+Then the next star for less. **0/24 King stars on 11-22**, 0/288 over twelve canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
-The exam is `scripts/exam.sh RUN CKPT SEED`: 24 bodies, 20 minutes each from power-on with the one-star save, 10 Hz, one
-exam at a time on this host.
+The latest experimental checkpoint played 24 bodies for 20 minutes each from power-on at 10 Hz, seed 512911. It entered Bob-omb Battlefield on 9/24 starts, passed on 0/1 gate contacts, and reached neither the summit nor the King. No pad missed its deadline in 288,000 decisions. Frame-to-pad p95 was 57.5 ms. Earlier reference exams had 4, 6 or 11 entrants, with 10, 17 or 22 contacts, on different seeds (R891). One contact is insufficient to compare crossing rates. The power-on result and its contact sheet are in `runs/lab/One-control/20261122/king/`.
+
+**Core still runs the pre-experiment learner.** The experimental action-response policy, its chooser and all fitted weights are archived under `runs/lab/One-control/20261122/`. `candidate/base.txt` and `candidate/implementation.patch` reproduce its code in a separate checkout. In frozen lock-step play the requested motion changed relative to a shuffled fit; in the real-time exam the interval included zero. The chooser had no established benefit on held-out assignments. R911–R916 and R919 give denominators, controls and limitations. No checkpoint was promoted.
+
+A blinded visual reviewer recognized six independently observed passages against matched failures in 17.5/18 comparisons. A read fitted on 276 separate teacher ratings scored 0.444 on those same matched tests. Eight of 32 groups mined from similar starting screens contained both a judged passage and a failure. The gameplay runs used zero teacher calls. The separate teaching study supplied no deployed signal (R915, R917). A direct policy update from those judgments also showed no gain in held-out three-second King approach (R920).
+
+One 1,217-observation R614 star clip was recovered at the original 10 Hz. Its recorded archive and executed pads agree. Re-encoding the low-resolution frames changed the tokens, action probabilities were never logged, and hurt was unreadable. It remains in the lineage under `runs/core/one/kept/recovered/`, outside the active sampler. The default learner cannot mask that missing channel. R918–R919 and `runs/core/one/kept/provenance.jsonl` explain the verified recovery and the subsequent archival decision.
 
 ## The ladder
 
@@ -25,6 +29,15 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
 **Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once.
+
+**What binds first is not the map, it is what the body does with its time** (R924, frames in
+`runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
+- 19 of 24 end in the moat (about a third of first falls are from the west edge of the causeway to the door) and float
+  on one spot: 87 to 89% of moat frames. The body moves in water only when A is pressed, presses it on 1.6 to 2.8% of
+  ticks, and 96 to 99% of its exits follow an A press. That is 62 to 65% of an exam. The pause is 1 to 3% of it.
+- Inside the castle a body can push into a wall for 46 s; free, it goes door to painting in 15 s.
+- In the course it takes 350 to 950 s from the entrance to the gate front, which is about 8 s of its own stitched play:
+  it stands still, pushes walls and wanders. Power-on to the gate front is 310 ticks stitched (R921).
 
 The two top rows moved on 11-21 in one exam (11 against 4 entrants, Fisher 0.06, not replicated), from a checkpoint that
 also came out worse at the title and file-select screens. **From the course's entrance on, One has no signal:** what
@@ -68,6 +81,18 @@ priced by the way back; a hurt is priced by nothing.
 Not built: **a signal inside a scene** (the gate, the slope, the summit, the boss); nothing reads the brief and no
 teacher is in the tree; the forecast does not pick a pad (its pad-specific part correlated 0.10 with what followed, bar
 0.2, R888). A known cost of first-life labels: they thin out where deaths are frequent, which is where a frontier is.
+
+## Measured on 11-22, afternoon (card One-geo, `runs/lab/One-geo/20261122`, bars in `RULE.txt`; no fleet, no change to the learner)
+
+| What | Result | Record |
+|---|---|---|
+| The fewest ticks from power-on to a place, exactly, from telemetry | order right, moat shallow (gate front 310, moat p99 189); past the gate only +10 to +23 ticks: a hard step is a detour, not a distance | R921 |
+| How late a place is reached, as the gauge-hidden read g1 gives it on tapes it never saw | past the gate 3.89 against 4.10 at its front, the slope 2.63: a fitted read is pessimistic about ground it has no frames of; 4,207 labelled rows past the gate exist and their labels are late | R922 |
+| A perfect pick of a kept stick direction | 2.9 ticks of progress per 32-tick intent on dry ground (own draw 0.56), 0.2 in the moat | R923 |
+| The learner's own credit on live2's tape | A drawn in the moat +0.39 sd, START -0.11 sd; A's share of moat ticks 1.4% on the tape, 1.8% in its exam, 1.6% in its parent's | R925 |
+| What holds the policy | the anchor to the odds each replayed tick was played with: A stays at 1.95% at the learner's rate and at ten times it | R926 |
+| The anchor tied to the published network instead | the policy moves as far with permuted advantages as with real ones: drift, not credit | R926 |
+| The credit averaged before the policy moves (a head fitted by least squares on drawn-less-odds, the policy drawn to logits plus that head) | real advantages raise A on moat states 2.15% to 15-17% in 3,000 updates, permuted ones leave 1.9%; but self-referenced it drifts 0.23-0.38 nats either way, and referenced to the tape (drift 0.04-0.06) a closed tape caps it at 3.7-4.7% | R926 |
 
 ## Tried on 11-22 and taken out again (card One-intent, `runs/lab/One-intent/20261122`; code at tag `intent-2026-11-22`)
 
@@ -146,25 +171,24 @@ answer has three parts, each measured.
 
 ## Next
 
-1. **Something One can ask for that is a place.** Every drive, depth read, map and outcome on record hangs on a code
-   that tells a turned view from new ground (R845's test, bar 0.80), and every pad-blind code fails it (R899). One's
-   frozen state holds it under a supervised probe (0.88 to 0.91, R845) and nothing label-free reads it out. The data that
-   were missing are views of one spot turned far apart (about five stand-still turns past 90 degrees a course-hour); a
-   choice that is kept and taped might make them on purpose. That is untested: Bob-omb Battlefield holds the camera
-   buttons to about 60 degrees (`docs/FAILED.md`), so far-turned views there may need the body to turn. Grade any
-   candidate offline first: R845's pairs, the
-   `same_place` checks, and a camera item (stood still, view turned 30 degrees, beside the way in). Then ask for it with a
-   withheld arm and read the ladder's transitions, not a between-actor rate.
-2. **The first success** is the other source the record allows: the kept objectives already turn one into a way there.
-3. **A teacher's coarse grading of time-ordered stretches of the agent's own lives** took bodies toward the mountain 14
-   to 16 times as often as their frozen twin and stalled at its foot (R637 to R641). It is a measured idea with known
-   faults (its peak sat in a side area; single frames fail at the frontier), it costs the owner money, and it is his call.
-4. **The moat, the menus and the pause are rates** (above). Whatever is tried next can be read on them in one run with a
-   withheld arm.
+The rung is **stays out of the moat**, and behind it the same lack everywhere: the body does not act on credit it
+already has. The policy gradient follows one tick's advantage, which is mostly noise, and the anchor to the tape is what
+stops that noise, so the policy cannot leave its own last 22 minutes of play (R925, R926).
 
-Not next without a new reason: a second run of the kept direction as built or of its worth head (R906 to R908), or a
-kept sampling noise (branch `kept-noise`: the same commitment with unchanged odds, simulated only, R909), which has no
-hypothesis for the ladder until some direction is shown to matter.
+1. **Averaged credit, live.** The one learner-side read that separated credit from noise (R926, third and fourth
+   parts) is untested in play. The open question is its reference: the tape holds drift at 0.04 to 0.06 nats but lets
+   the policy move only by exp(beta u) over the tape's own play, so it compounds only as the tape refreshes (a 22-minute
+   ring drawn evenly). A 55-minute paid run beside two frozen control actors reads it. Primary, declared: A's share of
+   moat ticks by session, at least three times control's by the third session; moat share; bodies entering the course.
+   Harm: course entries not below control, title and menu share not above.
+2. **New ground.** A fitted read charges the first bodies that reach a place it has no frames of (R922). Whatever pays
+   inside a scene has to be taught the deepest lives first (rehearsed like kept objectives) or it works against the
+   frontier.
+3. **A teacher's coarse grading of time-ordered stretches** (R637 to R641) remains the owner's call.
+
+Not next without a new reason: a pay on stitched time (R921), a graded arrival from a read fitted without frames of the
+frontier (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a second
+run of the kept direction as built (R906 to R908).
 
 ## How to work here
 
@@ -181,6 +205,13 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
 - A read of which choice was made takes its state from before the choice's first pad and is reported on choices never
   fitted. A density is counted in fixed cells or by neighbours, never over clusters.
 - Read where the time goes before designing (`moat_share`, `castle_share`, `bob_share` in `scripts/summit.py`).
+- Look at the frames before believing a share: `runs/lab/One-geo/20261122/look.py RUN BODY FROM TO OUT` makes a
+  captioned sheet (one frame a second, with position, action, pad). One body's sheet is not a rate: the pause looked
+  like a third of the moat on one body and is 1 to 3% across three exams.
+- An oracle from telemetry before any fit of a potential: its order, its step at the place that binds against the
+  read's jitter, and whether frames exist there. A fitted read is graded where it has had no frames.
+- A change to the learner is run offline with the advantages permuted beside the real ones, and read on windows of the
+  habit it could break (`runs/lab/One-geo/20261122/anchor_test.py`).
 - Offline on recorded play first: `scripts/depth_read.py` grades a read against telemetry on a tape it never saw, by zone
   and inside map cells. A read that moves with a visit's age, a hurt or a counter rise is a clock, however good its
   zones look (R894 was written from zones alone and was wrong).
