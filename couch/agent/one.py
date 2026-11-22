@@ -21,14 +21,21 @@ SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
 EVENTS = ("objective", "progress", "hurt")
+OUTCOMES = EVENTS + ("death",)
+LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+SPAN = 27
+UNIT = 100.0
+FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE = 0.99, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8
+GAIN, HERE = len(OUTCOMES), slice(len(OUTCOMES) + 1, None)
 MARGIN = 64
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind.")
+WORLD = ("roll", "dec.", "hind.", "out.")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
-PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC}
+DEPTH = ("depth.",)
+PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
           "cut": ((), np.bool_), "ok": ((), np.bool_)}
@@ -166,6 +173,50 @@ class Decoder(nn.Module):
         return self.c3(x).permute(0, 2, 3, 1)
 
 
+class Depth(nn.Module):
+    def __init__(self, d=256):
+        super().__init__()
+        self.eye = nn.Sequential(nn.Conv2d(K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 256, 3, 2, 1), nn.GELU(), nn.Flatten(),
+                                 nn.Linear(256 * 4 * 5, d))
+        self.time = nn.ModuleList(nn.Conv1d(d, d, 3, dilation=k) for k in (1, 3, 9))
+        self.out = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 3))
+        self.register_buffer("far", torch.zeros(()))
+        self.register_buffer("seen", torch.zeros((), dtype=torch.long))
+        with torch.no_grad():
+            self.out[-1].bias.copy_(torch.tensor([1.0, 4.0, -3.0]))
+
+    def forward(self, x, lit):
+        B, L = x.shape[:2]
+        z = self.eye(tok(x.reshape(B * L, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)).view(B, L, -1)
+        z = (z * lit[..., None]).transpose(1, 2)
+        for conv in self.time:
+            z = z + F.gelu(conv(F.pad(z, (2 * conv.dilation[0], 0))))
+        with torch.autocast(z.device.type, enabled=False):
+            return self.out(z.transpose(1, 2).float())
+
+    def read(self, y):
+        return HOP * y[..., 0].round().clamp(0, 15) + torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT), (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY)
+
+
+def eased(high, whole):
+    total, n = (F.pad((x * whole).cumsum(1), (EASE, 0)) for x in (high, torch.ones_like(high)))
+    return (total[:, EASE:] - total[:, :-EASE]) / (n[:, EASE:] - n[:, :-EASE]).clamp(min=1)
+
+
+def scenes(lit, first, age):
+    L = lit.shape[1]
+    i = torch.arange(L, device=lit.device)
+    dark = (~lit).long().cumsum(1)
+    since = torch.where(lit, dark, -1).cummax(1).values
+    run = torch.where(since >= 0, dark - since, dark + age[:, 2:3].clamp(min=0))
+    change = lit & (torch.cat([age[:, 2:3].clamp(min=0), run[:, :-1]], 1) >= DARK) & ~first
+    last = torch.where(change | first, i, -1).cummax(1).values
+    born = torch.where(first, i, -1).cummax(1).values
+    count = change.long().cumsum(1)
+    hops = torch.where(born >= 0, count - count.gather(1, born.clamp(min=0)), age[:, :1] + count)
+    return hops, torch.where(last >= 0, i - last, age[:, 1:2] + 1 + i), (born >= 0) | (age[:, :1] >= 0)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01):
         super().__init__()
@@ -187,9 +238,10 @@ class Net(nn.Module):
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
+        self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 4), Depth()
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.hind[-1]):
+        for m in (self.mem_out, self.eff, self.v[-1], self.hind[-1], self.out):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -320,19 +372,23 @@ def unroll(net, bt, warm=0, views=False):
 
 
 def forecast(net, h, pads):
-    s, out = torch.tanh(net.roll_in(h)), []
+    start = s = torch.tanh(net.roll_in(h))
+    out = []
     for i in range(pads.shape[1]):
         s = net.roll(pad32(pads[:, i]).to(s.dtype), s)
         if i + 1 in HORIZONS:
             out.append(s)
-    return torch.stack(out, 1)
+    return start, torch.stack(out, 1)
+
+
+def seams(bt):
+    lid, cut, ok, first = (bt[k] for k in ("lid", "cut", "ok", "first"))
+    return F.pad((~((lid[:, 1:] == lid[:, :-1]) & ~cut[:, :-1] & ok[:, :-1] & ~first[:, 1:])).long().cumsum(1), (1, 0))
 
 
 def forecast_pairs(bt, P, rows):
-    lid, cut, ok, first, lit = (bt[k] for k in ("lid", "cut", "ok", "first", "lit"))
+    lit, before = bt["lit"], seams(bt)
     L = lit.shape[1]
-    broken = ~((lid[:, 1:] == lid[:, :-1]) & ~cut[:, :-1] & ok[:, :-1] & ~first[:, 1:])
-    before = F.pad(broken.long().cumsum(1), (1, 0))
     end = rows[..., None] + torch.tensor(HORIZONS, device=rows.device)
     at = end.clamp(max=L - 1)
     flat = at.flatten(1)
@@ -340,7 +396,22 @@ def forecast_pairs(bt, P, rows):
     return at, (end <= L - 1) & clean & lit.gather(1, rows)[..., None] & lit.gather(1, flat).view_as(at)
 
 
-def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None):
+def outcomes(bt, rows):
+    cut, lit, before = bt["cut"], bt["lit"], seams(bt)
+    B, L = lit.shape
+    i = torch.arange(L, device=rows.device)
+    ahead = F.pad(torch.where(cut, i, L).flip(1).cummin(1).values.flip(1)[:, 1:], (0, 1), value=L).gather(1, rows)[..., None]
+    far = rows[..., None] + torch.tensor(HORIZONS, device=rows.device)
+    end = torch.minimum(far, ahead)
+    at = end.clamp(max=L - 1)
+    valid = (end <= L - 1) & (before.gather(1, at.flatten(1)).view_as(at) == before.gather(1, rows)[..., None]) & lit.gather(1, rows)[..., None]
+    total = bt["ev"].float().cumsum(1)
+    b = torch.arange(B, device=rows.device)[:, None, None]
+    happened = (total[b, at] - total[b, rows[..., None]]) > 0
+    return valid, torch.cat([happened, (ahead <= far)[..., None]], -1).float()
+
+
+def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, depth=None):
     B, L = bt["lit"].shape
     T, dev, H = L - P - 1, h.device, max(HORIZONS)
     rows = P + torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
@@ -349,13 +420,26 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     pads = bt["pad"][b[:, None, None], (rows[..., None] + torch.arange(H, device=dev)).clamp(max=L - 1)].flatten(0, 1)
     if shuffle:
         pads = pads[torch.randperm(len(pads), device=dev, generator=gen)]
-    states = forecast(net, h[b[:, None], rows].flatten(0, 1), pads)[valid.flatten(0, 1)]
+    start, rolled = forecast(net, h[b[:, None], rows].flatten(0, 1), pads)
+    states = rolled[valid.flatten(0, 1)]
     pred = net.dec(states).float()
     who = b[:, None, None].expand_as(at)[valid]
     with torch.no_grad():
         target, now = tok(bt["tok"][who, at[valid]]), tok(bt["tok"][who, rows[..., None].expand_as(at)[valid]])
     err = (pred - target).square().mean((1, 2, 3))
     loss = err.mean() if len(err) else h.sum() * 0
+    live, known = outcomes(bt, rows)
+    told = net.out(rolled).float().view(B, -1, len(HORIZONS), len(OUTCOMES) + 4)
+    miss = F.binary_cross_entropy_with_logits(told[..., :len(OUTCOMES)], known, reduction="none")[live]
+    if len(miss):
+        loss = loss + miss.sum(-1).mean()
+    if depth is not None:
+        read, whole, _, high = depth
+        here, there = high.gather(1, rows), high[b[:, None, None], at]
+        near = valid & whole.gather(1, rows)[..., None] & whole[b[:, None, None], at]
+        gain = F.smooth_l1_loss(told[..., GAIN], (there - here[..., None]) * (UNIT / 10), reduction="none")[near]
+        placed = F.smooth_l1_loss(net.out(start).float()[:, HERE].view(B, -1, 3), read[b[:, None], rows], reduction="none")[whole.gather(1, rows)]
+        loss = loss + (gain.mean() if len(gain) else 0) + (placed.sum(-1).mean() if len(placed) else 0)
     drawn = bt["fresh"].gather(1, rows)[..., None].expand_as(at)[valid]
     looked = views is not None and bool(drawn.any())
     if looked:
@@ -371,8 +455,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[who, row - EFF].transpose(-1, -2).flatten(-2)
             expected = net.act(h[who, row].float(), ef, bt["since"][who, row])
             prior = pad_logp(*policy(expected, net.floor)[:2], pad)
-        told = F.pad(net.hind(torch.cat([h[who, row], views[other, later]], -1)).float(), (0, 1))
-        back = pad_logp(*policy(expected + told, net.floor)[:2], pad)
+        hint = F.pad(net.hind(torch.cat([h[who, row], views[other, later]], -1)).float(), (0, 1))
+        back = pad_logp(*policy(expected + hint, net.floor)[:2], pad)
         loss = loss - back.mean()
     with torch.no_grad():
         k = torch.arange(len(HORIZONS), device=dev).expand_as(at)[valid]
@@ -383,7 +467,70 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         for j, horizon in enumerate(HORIZONS):
             if (k == j).any():
                 st[f"f{horizon}"], st[f"c{horizon}"] = float(err[k == j].mean()), float(copy[k == j].mean())
+        if len(miss):
+            rate = known[live].mean(0).clamp(1e-6, 1 - 1e-6)
+            st |= {"o_pairs": len(miss)} | {f"o_{name}": float(miss[:, j].mean()) for j, name in enumerate(OUTCOMES)}
+            st |= {f"o_{name}_rate": float(-(rate[j] * rate[j].log() + (1 - rate[j]) * (1 - rate[j]).log())) for j, name in enumerate(OUTCOMES)}
+        if depth is not None and len(gain):
+            moved = ((there - here[..., None]) * (UNIT / 10))[near]
+            st |= {"h_gain": float(gain.mean()), "h_gain_blind": float(F.smooth_l1_loss(torch.zeros_like(moved), moved)), "h_here": float(placed.mean()) if len(placed) else 0.0, "h_pairs": len(gain)}
     return loss, st
+
+
+def depth_loss(net, bt):
+    lit, cut, before = bt["lit"], bt["cut"], seams(bt)
+    B, L = lit.shape
+    y = net.depth(bt["tok"], lit)
+    with torch.no_grad():
+        come, go = net.depth.read(y)
+        i = torch.arange(L, device=y.device)
+        whole = lit & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :L])
+        hops, into, known = scenes(lit, bt["first"], bt["age"])
+        timed = whole & known
+        arrived = torch.zeros_like(whole)
+        if whole.any():
+            edge = torch.quantile(come[whole], FAR)
+            net.depth.far.copy_(edge if net.depth.seen == 0 else net.depth.far.lerp(edge, 0.01 if edge > net.depth.far else 0.0002))
+            net.depth.seen += 1
+            if net.depth.seen > SETTLE:
+                arrived = whole & ((come >= torch.maximum(edge, net.depth.far)) | (bt["ev"][..., 0] > 0))
+        soon = F.pad(torch.where(arrived, i, 2 * L).flip(1).cummin(1).values.flip(1)[:, 1:], (0, 1), value=2 * L) - i
+        back = F.pad(torch.where(whole, i, L).flip(1).cummin(1).values.flip(1)[:, 2:], (0, 2), value=L)
+        lost = whole & F.pad(cut[:, 1:], (0, 1)) & ~arrived & (back < L)
+        reach, fade = torch.sigmoid(y[..., 2]), lambda ticks: torch.exp(-ticks / LEAD)
+        redo = fade(back - i) * reach.gather(1, back.clamp(max=L - 1))
+    u = (torch.stack([hops.float(), torch.log1p(into / 10)], -1) - y[..., :2])[timed]
+    l_come = torch.maximum(EARLY * u, (EARLY - 1) * u).sum(-1).mean() if len(u) else y.sum() * 0
+    l_go = sum(F.binary_cross_entropy_with_logits(y[..., 2][m], v[m]) for m, v in ((arrived, torch.ones_like(go)), (lost, redo)) if m.any())
+    way, n = 0.0, 0
+    for k in LAGS:
+        if k >= L:
+            break
+        hit = soon[:, :-k] <= k
+        target = torch.where(hit, fade(soon[:, :-k]), fade(torch.tensor(float(k))) * reach[:, k:])
+        m = whole[:, :-k] & (before[:, :-k] == before[:, k:]) & (hit | whole[:, k:]) & ~arrived[:, :-k]
+        way, n = way + F.binary_cross_entropy_with_logits(y[:, :-k, 2][m], target[m], reduction="sum"), n + int(m.sum())
+    loss = l_come + l_go + way / max(n, 1)
+    with torch.no_grad():
+        st = {"d_loss": float(loss), "d_early": float(l_come), "d_way": float(way) / max(n, 1), "d_pairs": n, "d_come": float(come[whole].mean()) if whole.any() else 0.0,
+              "d_go": float(go[whole].mean()) if whole.any() else 0.0, "d_far": float(net.depth.far), "d_arrived": float(arrived.float().mean()), "d_timed": float(timed.float().mean())}
+    return loss, (y.detach(), whole, before, eased(-go, whole)), st
+
+
+@torch.no_grad()
+def depths(net, bt):
+    before = seams(bt)
+    y = net.depth(bt["tok"], bt["lit"])
+    whole = bt["lit"] & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :before.shape[1]])
+    return y, whole, before, eased(-net.depth.read(y)[1], whole)
+
+
+def strides(depth):
+    _, whole, before, high = depth
+    last = torch.where(whole, torch.arange(high.shape[1], device=high.device), -1).cummax(1).values
+    held = high.gather(1, last.clamp(min=0))
+    known = (last >= 0) & (before.gather(1, last.clamp(min=0)) == before)
+    return (held[:, 1:] - held[:, :-1]) * (known[:, 1:] & known[:, :-1])
 
 
 class Tape:
@@ -439,6 +586,17 @@ class Tape:
     def live(self, t):
         return self.oldest <= t <= self.t
 
+    def age(self, t, body):
+        rows = np.arange(self.oldest, t)
+        born = np.flatnonzero(np.asarray(self.first[rows % self.c, body]))
+        if not len(born):
+            return np.full(3, -1, np.int64)
+        lit = np.asarray(self.lit[rows[born[-1]:] % self.c, body])
+        dark = np.cumsum(~lit)
+        run = dark - np.maximum.accumulate(np.where(lit, dark, 0))
+        change = np.flatnonzero(lit & (np.r_[0, run[:-1]] >= DARK))
+        return np.array([len(change), len(lit) - 1 - (change[-1] if len(change) else 0), run[-1]], np.int64)
+
     def read(self, key, rows, body):
         if key == "ev" and self.ev is None:
             won, screen = self.old
@@ -492,7 +650,7 @@ def left_pad(win, L):
     n = L - len(win["lit"])
     if n <= 0:
         return win
-    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"])}
+    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"]), "age": np.full(3, -1, np.int64)}
     for k, v in win.items():
         if k in out:
             continue
@@ -528,7 +686,8 @@ def pick_windows(tapes, rng, B, T, P):
 
 def read_window(tp, b, s, T, P):
     rows = np.arange(s - P, s + T + 1) % tp.c
-    return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native}
+    return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native,
+                                                                                            "age": tp.age(s - P, b)}
 
 
 def stack_windows(wins):
@@ -567,7 +726,7 @@ class Kept:
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
         lo = max(0, end - L)
-        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg}, L)
+        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "age": np.full(3, -1, np.int64)}, L)
 
 
 @torch.no_grad()
@@ -583,6 +742,10 @@ def rewards(ev, cut, prices):
     return ev.float() @ w - prices["death"] * cut.float()
 
 
+def priced(prices):
+    return {"depth": 0.0} | prices
+
+
 def returns(rew, cut, lid, gamma, ok=None):
     R, acc = np.zeros(len(rew), np.float32), 0.0
     for t in range(len(rew) - 1, -1, -1):
@@ -594,7 +757,7 @@ def returns(rew, cut, lid, gamma, ok=None):
     return R
 
 
-def parts(net, th, bt, h, P, prices, gamma):
+def parts(net, th, bt, h, P, prices, gamma, depth=None):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
@@ -609,9 +772,10 @@ def parts(net, th, bt, h, P, prices, gamma):
                     for x in (net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])))
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
+    gain = strides(depth)[:, now] if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same,
-                disc=gamma * continuing.float())
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain,
+                disc=gamma * continuing.float(), gain=gain)
 
 
 @torch.no_grad()
@@ -623,8 +787,38 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0):
-    q = parts(net, th, bt, h, P, prices, gamma)
+def plan_loss(net, bt, h, lg, P, anchors=64, tau=0.3, gen=None):
+    B, T, dev, C = *lg.shape[:2], h.device, STICK + NB
+    at = torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
+    b = torch.arange(B, device=dev)[:, None]
+    pad, live = bt["pad"][b, P + at].flatten(0, 1), (bt["lit"] & bt["ok"])[b, P + at].flatten()
+    with torch.no_grad():
+        held = pad[:, None].repeat(1, C, 1)
+        held[:, :STICK, 0] = torch.arange(STICK, device=dev)
+        j = torch.arange(NB, device=dev)
+        held[:, STICK + j, 1 + j] = (pad[:, 1:] == 0).to(held.dtype)
+        s = torch.tanh(net.roll_in(h[b, P + at].flatten(0, 1)))[:, None].expand(-1, C, -1).flatten(0, 1)
+        a = pad32(held.flatten(0, 1)).to(s.dtype)
+        for _ in range(max(HORIZONS)):
+            s = net.roll(a, s)
+        gain = net.out(s).float()[:, GAIN].view(-1, C)
+        taken = gain[:, :STICK].gather(1, pad[:, :1].long())
+        on = (gain[:, STICK:] - taken) * torch.where(pad[:, 1:] > 0, -1.0, 1.0)
+    p, press, _ = policy(lg[b, at].flatten(0, 1), net.floor)
+    with torch.no_grad():
+        stick = (p.log() + gain[:, :STICK] / tau).softmax(-1)
+        button = torch.sigmoid(torch.logit(press) + on / tau)
+    loss = (stick * (stick.clamp(min=1e-8).log() - p.log())).sum(-1) + (button * (button.log() - press.log()) + (1 - button) * ((1 - button).log() - (1 - press).log())).sum(-1)
+    loss = (loss * live).sum() / live.sum().clamp(min=1)
+    with torch.no_grad():
+        best = gain[:, :STICK].max(1).values
+        st = {"plan": float(loss), "plan_best_over_taken": float(((best - taken[:, 0]) * live).sum() / live.sum().clamp(min=1)),
+              "plan_spread": float((gain[:, :STICK].std(1) * live).sum() / live.sum().clamp(min=1))}
+    return loss, st
+
+
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, plan=0.0):
+    q = parts(net, th, bt, h, P, prices, gamma, depth)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
     lmu = logp_probs(mu, q["a"], q["sw"])
@@ -642,9 +836,15 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_pg + ent_w * l_ent + kl_w * l_kl
+    planned = {}
+    if plan > 0:
+        l_plan, planned = plan_loss(net, bt, h, q["lg"], P)
+        loss = loss + plan * l_plan
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
         st = {"v_loss": float(l_v), "pg": float(l_pg), "ent": float(-l_ent), "kl": float(l_kl), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
               "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
-    return loss, st
+        if depth is not None:
+            st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
+    return loss, st | planned

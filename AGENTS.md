@@ -154,15 +154,20 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     health) and the ledger that confirms a counter's rise. `couch/agent/replay.py`: frame tokens.
     `couch/agent/climb.py`: the death sense.
   - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, and the world model:
-    a forecast of the frames to come and hindsight on the pad that led to one), the tape of what was seen and done, the
-    kept objectives and the two losses. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and
-    the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run and the King exam, as run.
-    `scripts/one_surgery.py`: what a run changed; `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on
-    the real game (`COUCH_LIVE=1`).
+    a forecast of the frames to come, of what the pads lead to (hurt, counters, death, the change of the paid read) and
+    hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames and no clock: how many scene
+    changes and how long into the scene a view lies, which marks the furthest 1% of play, and the discounted chance of
+    reaching it, whose change is what `--depth-pay` pays), the plan pull (`--plan`), the tape of what was seen and
+    done, the kept objectives and the losses. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
+    `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
+    `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
+    `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
   - The teacher client and prompts (`s2.py`, `judge.py`) were removed on 11-18 with the steering fits; they are at
     commit 9e5a3507.
   - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
-    distance to King Bob-omb, the summit), `scripts/state_read.py` (how much of the body's position a linear reader
+    distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
+    `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies and what it would
+    pay by zone, into and out of the moat, standing still, at the gate), `scripts/state_read.py` (how much of the body's position a linear reader
     finds in the network's state), `scripts/frozen_read.py` (stages from the castle to the Chomp star), `post_read.py`,
     `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
 - Old code and notes: tags `pre-unify-2026-11-21` (One with its add-ons: the reach metric, the place memory, episodic

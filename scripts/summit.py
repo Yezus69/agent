@@ -145,7 +145,8 @@ def read(run, lo=0, hi=None, details=False, exam=False, initial=None):
             deaths += 1
             chomp += bool(np.hypot(q[0] - POST[0], q[2] - POST[1]) < 1200)
     tops, near, bh = np.array(tops), np.array(near), T * B / 36000.0
-    out = {"run": str(run), "body_hours": round(bh, 2), "bob_share": round(bob / max(T * B, 1), 3), "bob_visits": entries,
+    out = {"run": str(run), "body_hours": round(bh, 2), "bob_share": round(bob / max(T * B, 1), 3), "castle_share": round(float((lv == 6).mean()), 3),
+           "moat_share": round(float(((lv == 16) & ((act & 0x1C0) == 0x0C0)).mean()), 3), "bob_visits": entries,
            "positioned_visits": len(near), "position_ticks": positioned_ticks,
            "top_median": round(float(np.median(tops)), 0) if len(tops) else None, "top_max": round(float(tops.max()), 0) if len(tops) else None,
            "nearest_king": round(float(near.min()), 0) if len(near) else None, "summit_visits": summit, "visits_holding_king": held, "grabs": grabs, "stars_in_bob": stars, "bob_deaths": deaths, "chomp_death_share": round(chomp / max(deaths, 1), 3),

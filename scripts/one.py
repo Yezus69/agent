@@ -18,10 +18,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CRITIC, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, forecast_loss, load_net, mem_tick,
-                             own_policy, pick_windows, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
+from couch.agent.one import (BRAIN, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+                             load_net, mem_tick, own_policy, pick_windows, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
-GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD)
+GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH)
 
 
 def jsonl(path, row):
@@ -36,14 +36,14 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay)
 
 
 def taught_prices(state):
     if "prices" in state:
-        return state["prices"]
+        return priced(state["prices"])
     r = state.get("recipe")
-    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0)) if r else None
+    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0) if r else None
 
 
 class RecordingWriter:
@@ -356,7 +356,7 @@ def learn(a):
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
         raise SystemExit("a weight of the network belongs to no learning group")
-    rates = (a.lr, a.pi_lr, a.v_lr)
+    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
     if "opt" in s0 and not fresh:
@@ -431,9 +431,10 @@ def learn(a):
                     if not bt["pg"].all():
                         bt["mu"][:, P:P + T] = torch.where(bt["pg"][:, None, None], bt["mu"][:, P:P + T], own_policy(loaded, bt, P).to(bt["mu"].dtype))
                     h, views = unroll(net, bt, P, views=True)
-                    l_f, st = forecast_loss(net, h, bt, P, views=views)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0)
-                loss = a.forecast * l_f + l_rl
+                    l_d, depth, st_d = depth_loss(net, bt)
+                    l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.plan)
+                loss = a.forecast * l_f + l_rl + l_d
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -446,7 +447,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_rl | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2]}).items():
+                    for k, v in (st | st_d | st_rl | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
@@ -502,6 +503,7 @@ def args(argv=None):
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
+    g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the furthest the lineage has been, by the depth read's change from tick to tick; a way back costs what the way there paid")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)
@@ -511,6 +513,7 @@ def args(argv=None):
     g.add_argument("--pi-lr", type=float, default=5e-5)
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
+    g.add_argument("--plan", type=float, default=0.0, help="weight of the pull of the policy toward the pads whose forecast, held for 1.6 s, gains most height; 0 until the forecast's pads pass their bar")
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)

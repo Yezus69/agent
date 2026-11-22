@@ -1,8 +1,10 @@
 #!/bin/bash
 # One training run on the real game: a learner on cuda:0 and lock-step actors of 64 bodies, then the surgery read of what the run changed
 # and where each actor's bodies got to. Objectives the learner keeps go to the lineage's folder, runs/core/one/kept, and every run
-# rehearses them. Stop early with: touch RUN/A*/STOP RUN/learn/STOP
-# Usage: scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
+# rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*), the control every rate is read beside.
+# Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
+# Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP
+# Usage: [CONTROL=2] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
 set -eu
 cd "$(dirname "$0")/.."
 run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
@@ -17,13 +19,21 @@ export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device cuda:0 --keep-min 15 "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
-trap 'touch "$run"/A*/STOP "$run/learn/STOP" 2>/dev/null || true' EXIT
+trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" 2>/dev/null || true' EXIT
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus 1,2 --device "${devices[$i]}" \
-    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + i)) --lineage "$run/lineage.sav" > "$run/A$i.log" 2>&1 &
+    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + i)) --lineage "$run/lineage.sav" --restart-every 15 > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
+  sleep 8
+done
+for i in $(seq 0 $((${CONTROL:-0} - 1))); do
+  cp runs/core/saves/one-star.sav "$run/control$i.sav"
+  capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus 1,2 --device "${devices[$(((i + 1) % 2))]}" \
+    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + 100 + i)) --lineage "$run/control$i.sav" --restart-every 15 > "$run/C$i.log" 2>&1 &
+  pids+=($!)
+  until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
 status=0
@@ -32,7 +42,7 @@ touch "$run/learn/STOP"
 wait $learner || status=1
 [ $status = 0 ]
 $py scripts/one_surgery.py --start "$ck" --end "$run/learn/net.pt" --tapes "$run"/pool/A*-* --out "$run/surgery.json" > /dev/null
-for i in $(seq 0 $((actors - 1))); do $py scripts/summit.py "$run/A$i"; done > "$run/ladder.jsonl"
+for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/summit.py "$a"; fi; done > "$run/ladder.jsonl"
 $py -c "
 import json
 s = json.load(open('$run/surgery.json'))
