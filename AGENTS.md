@@ -153,7 +153,9 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
   - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers (lives, coins, stars,
     health) and the ledger that confirms a counter's rise. `couch/agent/replay.py`: frame tokens.
     `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, and the world model:
+  - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, the credit head, which
+    says which drawn pads did better than the odds they were played with and leans the anchor that moves the policy, and
+    the world model:
     a forecast of the frames to come, of what the pads lead to (hurt, counters, death) and of where in the game the body
     is, and hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames: how many scene
     changes since power-on a view lies, labelled on a session's first life, which marks the deepest scene the play
