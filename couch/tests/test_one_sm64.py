@@ -104,6 +104,7 @@ def test_the_learner_moved_every_part_and_kept_the_policy_that_played(run):
     print(json.dumps({"moved": {k: round(v, 3) for k, v in moved.items()}, "kl_from_the_head_policy": round(drift, 4), "forecast_16_ticks_first_last": [trained[0]["f16"], trained[-1]["f16"]],
                       "anchor_kl_last": trained[-1]["kl"]}))
     assert all(v > 0 for v in moved.values()) and drift < 0.5 and trained[-1]["f16"] < trained[0]["f16"] and trained[-1]["kl"] < 0.5
+    assert set(moved) == set(PARTS) and all(k in trained[-1] for k in ("o_hurt", "o_death", "h_here", "d_far", "d_timed", "gain")) and trained[-1]["d_timed"] > 0.5
 
 
 def test_frozen_play_in_real_time_meets_its_deadlines(tmp_path):

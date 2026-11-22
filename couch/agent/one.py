@@ -304,11 +304,12 @@ def load_net(path, dev):
     s = torch.load(path, map_location="cpu", weights_only=False)
     cfg = s["cfg"]
     state = s["net"] if cfg.get("one") == 2 else adopt(s["net"], cfg)
-    if "out.weight" in state and len(state["out.weight"]) == len(OUTCOMES) + 4:
+    wide = "out.weight" in state and len(state["out.weight"]) == len(OUTCOMES) + 4
+    if wide:
         keep = [i for i in range(len(OUTCOMES) + 4) if i != len(OUTCOMES)]
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
-    fresh = sorted(k for k in net.state_dict() if k not in state)
+    fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide
     if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
