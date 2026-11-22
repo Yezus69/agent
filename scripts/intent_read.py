@@ -88,6 +88,12 @@ def read(run, tape, ckpt, dev, seed=0):
                                    for q, name in enumerate(PLACES) if (both & (place[t0, b0] == q)).sum() >= 200}
     out["frozen_picture_by_place"] = {name: boot(table["frozen_picture_share"][place[t0, b0] == q], fed[place[t0, b0] == q], b0[place[t0, b0] == q], rng)
                                       for q, name in enumerate(PLACES) if (place[t0, b0] == q).sum() >= 200}
+    x0, y0, z0 = (pos[t0, b0, k] for k in range(3))
+    gate = placed[t0, b0] & (level[t0, b0] == 9) & (y0 < 900) & (x0 > -3900) & (x0 < -600) & (z0 < -2600) & (z0 > -3600)
+    ends = np.stack([pos[np.minimum(t0 + k * REACH, N - 1), b0, 2] for k in (1, 2, 3)], 1)
+    there = np.stack([placed[np.minimum(t0 + k * REACH, N - 1), b0] & (level[np.minimum(t0 + k * REACH, N - 1), b0] == 9) & (seam[np.minimum(t0 + k * REACH, N - 1), b0] == seam[t0, b0]) for k in (1, 2, 3)], 1)
+    out["begun_at_the_barred_gate"] = {"past_it_3_s_later": boot(((ends[:, 0] <= -3600) & there[:, 0])[gate].astype(float), fed[gate], b0[gate], rng),
+                                       "past_it_within_10_s": boot(((ends <= -3600) & there).any(1)[gate].astype(float), fed[gate], b0[gate], rng)} if gate.sum() >= 40 else {"segments": int(gate.sum())}
     yaw = tel("cam_yaw")[t0, b0].astype(np.float64) * (np.pi / 32768)
     step = pos[t0 + REACH, b0] - pos[t0, b0]
     went = np.arctan2(step[:, 0], step[:, 2])

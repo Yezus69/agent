@@ -464,7 +464,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         loss = loss + (placed.sum(-1).mean() if len(placed) else 0)
     told = None
     if views is not None:
-        told = tell_loss(net, h, bt, views, rows, shuffle, gen)
+        told = tell_loss(net, h, bt, views, min(net.ctx, P), shuffle, gen)
         loss = loss + told[0]
     with torch.no_grad():
         k = torch.arange(len(HORIZONS), device=dev).expand_as(at)[valid]
@@ -484,23 +484,23 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     return loss, st
 
 
-def tell_loss(net, h, bt, views, rows, shuffle=False, gen=None):
-    """which intent was kept, from the state it was chosen in and the frame it ended on. Fitted on seven fed intents in eight; the eighth, picked by its end frame, and every withheld intent are only read"""
-    way, left, lit, before = bt["way"].long(), bt["left"].long(), bt["lit"], seams(bt)
+def tell_loss(net, h, bt, views, lo, shuffle=False, gen=None):
+    """which intent was kept, from the state at the tick it was chosen, which has seen none of its pads, and the frame it ended on. Fitted on seven fed intents in eight; the eighth, picked by
+    its end frame, and every withheld intent are only read"""
+    way, lit, before = bt["way"].long(), bt["lit"], seams(bt)
     L = lit.shape[1]
-    end = rows + left.gather(1, rows)
-    at = end.clamp(max=L - 1)
-    ok = (left.gather(1, rows) > 0) & (end <= L - 1) & (before.gather(1, at) == before.gather(1, rows)) & lit.gather(1, rows) & lit.gather(1, at)
-    who, row, later = torch.arange(len(rows), device=rows.device)[:, None].expand_as(rows)[ok], rows[ok], at[ok]
+    turn = (bt["left"] == REACH)[:, :L - REACH] & lit[:, :L - REACH] & lit[:, REACH:] & (before[:, :L - REACH] == before[:, REACH:])
+    turn[:, :lo] = False
+    who, row = turn.nonzero(as_tuple=True)
     if not len(who):
         return h.sum() * 0, {}
     other = who[torch.randperm(len(who), device=who.device, generator=gen)] if shuffle else who
-    asked, lag = way[who, row], left[who, row]
-    miss = F.cross_entropy(net.tell(torch.cat([h[who, row], views[other, later]], -1)).float(), asked % WAYS, reduction="none")
+    asked = way[who, row]
+    miss = F.cross_entropy(net.tell(torch.cat([h[who, row], views[other, row + REACH]], -1)).float(), asked % WAYS, reduction="none")
     fed = asked < WAYS
-    kept = bt["tok"][who, later].flatten(1).long().sum(1) % 8 == 0
+    kept = bt["tok"][who, row + REACH].flatten(1).long().sum(1) % 8 == 0
     st = {"t_pairs": int((fed & ~kept).sum()), "t_bare_pairs": int((~fed).sum())}
-    for name, m in (("t_fit", fed & ~kept), ("t_fed", fed & kept), ("t_bare", ~fed), ("t_fed_late", fed & kept & (lag > REACH // 2)), ("t_bare_late", ~fed & (lag > REACH // 2))):
+    for name, m in (("t_fit", fed & ~kept), ("t_fed", fed & kept), ("t_bare", ~fed)):
         if m.any():
             st[name] = float(np.log(WAYS) - miss.detach()[m].mean())
     return (miss[fed & ~kept].mean() if (fed & ~kept).any() else h.sum() * 0), st

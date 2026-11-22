@@ -485,32 +485,36 @@ def test_an_intents_worth_is_what_its_reach_brought_beside_the_critic_and_it_sto
     assert rl_loss(net, th, bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0))[1]["a_sd"] == 0
 
 
-def test_the_frame_an_intent_ended_on_names_it_when_it_was_fed_and_a_withheld_one_is_only_read():
+def test_the_frame_an_intent_ended_on_names_it_from_the_state_before_its_first_pad_and_a_withheld_one_is_only_read():
     torch.manual_seed(0)
     net = lively(Net("S", ctx=32))
-    P, T = EFF, REACH + 20
-    bt = intents(random_window(3, P + T + 1), start=P - 5)
+    P, T = EFF, 3 * REACH
+    bt = intents(random_window(4, P + T + 1), start=P - 5)
+    a, b, c = (P - 5 + REACH * k for k in range(3))
     bt["way"][2] += WAYS
-    bt["cut"][1, P + 10] = True
+    bt["cut"][1, b + 5] = True
+    bt["tok"][:, [b, c, c + REACH]] = 0
+    bt["tok"][0, c, 0, 0, 0], bt["tok"][1, c, 0, 0, 0], bt["tok"][1, c + REACH, 0, 0, 0], bt["tok"][3, c + REACH, 0, 0, 0] = 3, 3, 3, 5
     h, views = unroll(net, bt, P, views=True)
     assert views.shape == h.shape and not views[:, 0].any() and not net.tell[-1].weight.any()
-    rows = torch.arange(P, P + T)[None].repeat(3, 1)
-    end = P - 5 + REACH
-    bt["tok"][0, end], bt["tok"][1, end], bt["tok"][2, end] = 0, 0, 0
-    bt["tok"][1, end, 0, 0, 0] = 3
-    loss, st = tell_loss(net, h, bt, views, rows)
-    first = REACH - 5 - (P - (P - 5))
-    assert first == 22 and st["t_pairs"] == first + 5 - 11 and st["t_bare_pairs"] == first + 5 and abs(st["t_fed"]) < 1e-5 and abs(st["t_fit"]) < 1e-5 and abs(float(loss) - float(np.log(WAYS))) < 1e-5
+    loss, st = tell_loss(net, h, bt, views, P)
+    assert st["t_pairs"] == 3 and st["t_bare_pairs"] == 2 and abs(st["t_fed"]) < 1e-5 and abs(st["t_fit"]) < 1e-5 and abs(float(loss) - float(np.log(WAYS))) < 1e-5
+    assert tell_loss(net, h, bt, views, 0)[1] == st | {"t_bare_pairs": 3} and tell_loss(net, h, bt, views, c + 1)[1] == {}
     torch.nn.init.normal_(net.tell[-1].weight, std=0.05)
-    loss, st = tell_loss(net, h, bt, views, rows)
+    loss, st = tell_loss(net, h, bt, views, P)
     later, state, head = torch.autograd.grad(loss, [views, h, net.tell[0].weight], retain_graph=True)
-    assert float(later[1, P + 1:].abs().sum()) > 0 and not later[0].any() and not later[2].any() and not later[:, :P].any() and float(state[1].abs().sum()) > 0 and not state[0].any() and not state[2].any()
-    assert float(head.abs().sum()) > 0 and "t_bare" in st and "t_fed_late" in st and forecast_loss(net, h, bt, P, anchors=T, views=views)[1]["t_pairs"] == st["t_pairs"]
+    fitted = lambda g: sorted(map(tuple, g.abs().sum(-1).nonzero().tolist()))
+    assert fitted(later) == [(0, c), (1, c + REACH), (3, c + REACH)] and fitted(state) == [(0, b), (1, c), (3, c)] and float(head.abs().sum()) > 0
+    assert "t_bare" in st and "t_fed" in st and forecast_loss(net, h, bt, P, anchors=T, views=views)[1]["t_pairs"] == 3
+    inside = {k: v.clone() for k, v in bt.items()}
+    inside["pad"][:, c:c + REACH] = random_window(4, REACH, seed=9)["pad"]
+    h2, views2 = unroll(net, inside, P, views=True)
+    assert not torch.allclose(h2[:, c + 5], h[:, c + 5], atol=1e-3) and abs(float(tell_loss(net, h2, inside, views2, P)[0]) - float(loss)) < 1e-5
     with torch.no_grad():
-        mixed = tell_loss(net, h, bt, views, rows, shuffle=True, gen=torch.Generator().manual_seed(4))[1]
+        mixed = tell_loss(net, h, bt, views, P, shuffle=True, gen=torch.Generator().manual_seed(4))[1]
     assert mixed["t_pairs"] == st["t_pairs"] and mixed["t_fit"] != st["t_fit"]
     bt["left"][:] = 0
-    assert tell_loss(net, h, bt, views, rows)[1] == {} and "t_pairs" not in forecast_loss(net, h, bt, P, anchors=T, views=views)[1]
+    assert tell_loss(net, h, bt, views, P)[1] == {} and "t_pairs" not in forecast_loss(net, h, bt, P, anchors=T, views=views)[1]
 
 
 def test_when_nothing_is_paid_the_policy_is_not_credited_with_the_critics_noise():
@@ -540,24 +544,24 @@ def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resu
     pool, rng = tmp_path / "pool", np.random.default_rng(0)
     tp = Tape(pool / "A0", 2, 512, create=True)
     for t in range(260):
-        tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0, way=t // 5 % (2 * WAYS), left=5 - t % 5)
+        tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0, way=t // REACH % (2 * WAYS), left=REACH - t % REACH)
     tp.pay(200, 1, EVENTS.index("objective"))
     tp.meta["closed"] = True
     tp.write_meta()
-    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0"]
+    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "40", "--bs", "8", "--ratio", "100", "--log-every", "0"]
     learn(args(["--run", str(tmp_path / "learn"), "--ckpt", str(tmp_path / "start.pt"), "--updates", "3", *common]))
     rows = [json.loads(x) for x in (tmp_path / "learn" / "learn.jsonl").read_text().splitlines()]
     assert [r for r in rows if "kept_objective" in r] == [{"kept_objective": "A0", "body": 1, "at": 200}] and len(list((pool / "kept").glob("*.npz"))) == 1
     trained, state, fresh = load_net(tmp_path / "learn" / "net.pt", "cpu")
-    assert state["updates"] == 3 and not fresh and state["rows"] == 520 and state["budget"] == 100 * 520 - 3 * 64 and state["prices"]["objective"] == 50.0
+    assert state["updates"] == 3 and not fresh and state["rows"] == 520 and state["budget"] == 100 * 520 - 3 * 320 and state["prices"]["objective"] == 50.0
     before, after = net.state_dict(), trained.state_dict()
     assert all(sum(float((after[k] - before[k]).abs().sum()) for k in after if k.startswith(pre)) > 0 for pre in PARTS.values())
     published = torch.load(pool / "policy.pt", weights_only=False)
     assert published["updates"] == 3 and all(torch.equal(v, after[k]) for k, v in published["net"].items())
-    assert any(r.get("r_sum", 0) >= 50 for r in rows) and all(k in rows[-1] for k in ("f1", "c1", "f4", "kl", "a_loss", "g_body", "g_pi", "g_v", "g_d", "o_hurt", "d_loss", "h_here")) and any("t_fit" in r for r in rows)
+    assert any(r.get("r_sum", 0) >= 50 for r in rows) and all(k in rows[-1] for k in ("f1", "c1", "f4", "kl", "a_loss", "g_body", "g_pi", "g_v", "g_d", "o_hurt", "d_loss", "h_here")) and any("t_fit" in r or "t_fed" in r for r in rows) and any(r.get("a_rows", 0) > 0 for r in rows)
     learn(args(["--run", str(tmp_path / "again"), "--ckpt", str(tmp_path / "learn" / "net.pt"), "--updates", "2", "--objective-pay", "5", *common]))
     again = torch.load(tmp_path / "again" / "net.pt", weights_only=False)
-    assert again["updates"] == 5 and again["rows"] == 520 and again["budget"] == state["budget"] - 2 * 64
+    assert again["updates"] == 5 and again["rows"] == 520 and again["budget"] == state["budget"] - 2 * 320
     assert "v.2 (other prices)" in json.loads((tmp_path / "again" / "config.json").read_text())["newly_initialised"] and len(list((pool / "kept").glob("*.npz"))) == 1
 
 

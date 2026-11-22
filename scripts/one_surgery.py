@@ -28,7 +28,7 @@ def moved(a, b):
 def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRICES, gamma=0.995, seed=0):
     th, rng = TwoHot().to(dev), np.random.default_rng(seed)
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
-    knew = {arm: {k: [0.0, 0] for k in ("t_fed", "t_bare", "t_fed_late", "t_bare_late")} for arm in f}
+    knew = {arm: {k: [0.0, 0] for k in ("t_fit", "t_fed", "t_bare")} for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
     acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret")}
     n = 0
@@ -81,9 +81,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         out["forecast"][str(hz)] = {"error": round(e, 4), "copy": round(c, 4), "var": round(var, 4), "shuffled_pads": round(s, 4), "error_over_copy": round(e / max(c, 1e-9), 3),
                                     "error_over_var": round(e / max(var, 1e-9), 3), "pads_explain": round(1 - e / max(s, 1e-9), 4)}
     nats = lambda arm, k: round(knew[arm][k][0] / knew[arm][k][1], 4) if knew[arm][k][1] else None
-    out["intent"] = {"fitted_pairs": knew["true"]["t_fed"][1], "withheld_pairs": knew["true"]["t_bare"][1], "end_frame_tells_of_a_fed_intent_never_fitted": nats("true", "t_fed"),
-                     "of_a_withheld_intent": nats("true", "t_bare"), "late_half_fed": nats("true", "t_fed_late"), "late_half_withheld": nats("true", "t_bare_late"),
-                     "another_segments_end_frame_fed": nats("shuffled", "t_fed")}
+    out["intent"] = {"fitted_pairs": knew["true"]["t_fit"][1], "withheld_pairs": knew["true"]["t_bare"][1], "end_frame_tells_of_a_fed_intent_never_fitted": nats("true", "t_fed"),
+                     "of_a_withheld_intent": nats("true", "t_bare"), "of_a_fitted_intent": nats("true", "t_fit"), "another_intents_end_frame_never_fitted": nats("shuffled", "t_fed")}
     out["outcomes"] = {k: {"pairs": told["true"][k][2], "nats": round(told["true"][k][0] / max(told["true"][k][2], 1), 5), "base_rate_nats": round(told["true"][k][1] / max(told["true"][k][2], 1), 5),
                            "shuffled_pads_nats": round(told["shuffled"][k][0] / max(told["shuffled"][k][2], 1), 5),
                            "pads_explain": round(1 - told["true"][k][0] / max(told["shuffled"][k][0], 1e-9), 4)} for k in OUTCOMES}
