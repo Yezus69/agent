@@ -94,6 +94,14 @@ def read(run, tape, ckpt, dev, seed=0):
     there = np.stack([placed[np.minimum(t0 + k * REACH, N - 1), b0] & (level[np.minimum(t0 + k * REACH, N - 1), b0] == 9) & (seam[np.minimum(t0 + k * REACH, N - 1), b0] == seam[t0, b0]) for k in (1, 2, 3)], 1)
     out["begun_at_the_barred_gate"] = {"past_it_3_s_later": boot(((ends[:, 0] <= -3600) & there[:, 0])[gate].astype(float), fed[gate], b0[gate], rng),
                                        "past_it_within_10_s": boot(((ends <= -3600) & there).any(1)[gate].astype(float), fed[gate], b0[gate], rng)} if gate.sum() >= 40 else {"segments": int(gate.sum())}
+    later = lambda k: place[np.minimum(t0 + k * REACH, N - 1), b0]
+    here, soon, room = place[t0, b0], np.stack([later(k) for k in (1, 2, 3)], 1), np.stack([later(k) for k in range(1, 10)], 1)
+    dry, wet, inside, course = (here >= 2) & (here <= 3), here == 1, (here == 4) | (here == 5), here >= 6
+    moves = {"from dry grounds: in the moat within 10 s": (dry, (soon == 1).any(1)), "from the moat: on dry ground within 10 s": (wet, ((soon >= 2) & (soon <= 3)).any(1)),
+             "from the grounds: in the castle within 30 s": (dry | wet, ((room == 4) | (room == 5)).any(1)), "from the castle: in the course within 30 s": (inside, (room >= 6).any(1)),
+             "from the castle: back on the grounds within 30 s": (inside, ((room >= 1) & (room <= 3)).any(1)), "from no position: in play within 10 s": (here == 0, (soon > 0).any(1)),
+             "from the course: out of it within 30 s": (course, ((room > 0) & (room < 6)).any(1))}
+    out["where_the_body_is_afterwards"] = {name: boot(then[begun].astype(float), fed[begun], b0[begun], rng) for name, (begun, then) in moves.items() if begun.sum() >= 200}
     yaw = tel("cam_yaw")[t0, b0].astype(np.float64) * (np.pi / 32768)
     step = pos[t0 + REACH, b0] - pos[t0, b0]
     went = np.arctan2(step[:, 0], step[:, 2])
