@@ -30,10 +30,12 @@ The two top rows moved on 11-21 in one exam (11 against 4 entrants, Fisher 0.06,
 also came out worse at the title and file-select screens. **From the course's entrance on, One has no signal:** what
 looked like one on 11-21 was a clock (R895), and it is removed. On 11-22 no row moved (R906).
 
-Where a session's ticks go, frozen `h1`, lock-step (R906, R907, R900): about half of positioned time in the moat, 5% to
-13% with no position (menus, fades), 15% to 22% on a frozen picture (START sits at its 1% floor, is drawn about twice a
-body-minute and takes about 19 s to undo). These are rates: from dry grounds a body is in the moat within 10 s 6% to 9% of
-the time, and from the moat it is on dry ground within 10 s 2.4% to 3.3% of the time, about seven minutes to get out.
+Where a session's ticks go, lock-step. The frozen start `h1` (R902, R906): about half of positioned time in the moat, 5%
+to 13% with no position (menus, fades), 21% to 23% on a frozen picture. These are rates: from dry grounds a body is in
+the moat within 10 s 6% of the time, and from the moat it is on dry ground within 10 s 2.4% of the time, about seven
+minutes to get out. In live1's learning arms the same read 8% to 9% and 2.2% to 3.3%, with a frozen picture on 24% to
+26% of ticks (R907). On live2's learning tape START was on 1.0% of drawn pads, about twice a body-minute, and the picture
+was frozen on 14.7% of ticks (R900).
 
 ## What One is now
 
@@ -78,15 +80,18 @@ answer has three parts, each measured.
    sampling: the stick odds themselves drift only 0.37 in total variation over 3.1 s (R909).
 2. **A choice that lasts can be asked for, and it comes.** An intent was a stick direction the policy itself drew, kept
    3.2 s, taped, and withheld at random on a quarter of intents. Fed against withheld in the same bodies: 68% of ticks on
-   the asked cell against 31%; the body ends in the asked 45-degree sector 24% to 29% of the time against 16.5%; by 3.2 s
-   the frame tells 0.26 to 0.36 nats more of it (R902, R907). Asking, with a withheld arm, is a causal instrument: it
-   resolves 0.7 points on a 2.4% rate in one run.
-3. **And it moves no rung, because a direction is not what progress hangs on.** Every transition of the ladder is the
-   same fed or withheld (out of the moat, into the castle, into the course, out of the menus, past the gate; R907). Beside
-   two frozen plain controls, bodies entering the course a session were 19 against 37, 45 against 56, 56 against 49 of 128
-   (R906). The worth of an intent, valued at its own clock, does not know the choice on play it never saw (0.09, then
-   0.015, R908). So neither credit's horizon nor commitment was what bound. What binds is that nothing One can ask for is
-   a place.
+   the asked cell against 31%; the body ends in the asked 45-degree sector 24% to 29% of the time against 16.5% (R902,
+   R907). Those two are the clean numbers. A probe also names the intent from the frame change better when it was fed
+   (+0.15 nats at 3.2 s frozen, +0.26 to +0.36 in live1), but on withheld intents it names where the plain policy went,
+   so that difference reads high. Asking, with a withheld arm, is a causal instrument: it resolves 0.7 points on a 2.4%
+   rate in one run.
+3. **Keeping the policy's own draw moved no rung in 55 minutes.** Pooled over directions, every transition of the ladder
+   is the same fed or withheld (out of the moat, into the castle, into the course, out of the menus; R907). Beside two
+   frozen plain controls, bodies entering the course a session were 19 against 37, 45 against 56, 56 against 49 of 128
+   (R906). Whether a better-chosen direction would move one was left to a worth head valued at the intent's clock, and
+   that is not established for this implementation: on play it never saw, one read cleared zero (+0.09, 0.02 to 0.17,
+   minute 30) and the later one did not (+0.015, -0.10 to 0.14, minute 45; R908). What is plain from all of it: nothing
+   One can ask for is a place.
 
 | What | Result | Record |
 |---|---|---|
@@ -96,7 +101,7 @@ answer has three parts, each measured.
 | Random tilts as intents | 311 against 296 units moved, START pressed 53% more, the intent named 7.2% of the time (chance 6.25%) | R901 |
 | Scenery rarity inside the course | lowest at the gate's front (-0.08 sd), a turned view standing still its largest rise (+0.12 against +0.03 on the way in) | R904 |
 | How much the screen shows what was asked | as much turning on the spot (+0.17) as travelling (+0.11), as much in the moat as on the grounds: it would pay a pose | R905 |
-| The paid learner and the menus | the learning arms spent 0.18 to 0.29 of sessions 2 and 3 with no position against 0.06 to 0.13 frozen; fed and withheld intents leave the menus alike, so it comes with the learned weights | R906, R907 |
+| The paid learner and the menus | the learning arms spent 0.18 to 0.29 of sessions 2 and 3 with no position against 0.06 to 0.13 frozen; fed and withheld intents leave the menus alike within 10 s; whether it comes with the learned weights or carries over from earlier fed intents is not separated | R906, R907 |
 
 ## Measured on 11-21, evening (card One-dense, `runs/lab/One-dense/20261121`)
 
@@ -134,9 +139,10 @@ answer has three parts, each measured.
   at the frontier (R637 to R641). True height paid, an oracle arm: bodies ran up a grass face and slid back (R538, R544).
   So a signal inside the scene is needed and has not been enough: the climb itself has never been produced once.
 - Steering to a remembered view moved what the body saw and not where it stood (R874 to R876).
-- Commitment is not what the gate wants: with a direction kept 3.2 s, 4 of 305 intents begun at the gate were past it
-  within 10 s against 0 of 91 withheld in one actor and 0 of 110 against 0 of 42 in the other; over the run 1 pass in
-  90 contacts against 1 in 87 frozen (R906, R907).
+- Whether commitment helps at the gate is unresolved: with a direction kept 3.2 s, 4 of 415 intents begun at the gate
+  were past it within 10 s against 0 of 133 withheld, too few to tell no effect from a threefold one, and the kept
+  direction was the policy's own draw, which there is mostly into the bars; over the run 1 pass in 90 contacts against 1
+  in 87 frozen (R906, R907).
 
 ## Next
 
@@ -144,7 +150,9 @@ answer has three parts, each measured.
    that tells a turned view from new ground (R845's test, bar 0.80), and every pad-blind code fails it (R899). One's
    frozen state holds it under a supervised probe (0.88 to 0.91, R845) and nothing label-free reads it out. The data that
    were missing are views of one spot turned far apart (about five stand-still turns past 90 degrees a course-hour); a
-   choice that is kept and taped can make them on purpose. Grade any candidate offline first: R845's pairs, the
+   choice that is kept and taped might make them on purpose. That is untested: Bob-omb Battlefield holds the camera
+   buttons to about 60 degrees (`docs/FAILED.md`), so far-turned views there may need the body to turn. Grade any
+   candidate offline first: R845's pairs, the
    `same_place` checks, and a camera item (stood still, view turned 30 degrees, beside the way in). Then ask for it with a
    withheld arm and read the ladder's transitions, not a between-actor rate.
 2. **The first success** is the other source the record allows: the kept objectives already turn one into a way there.
@@ -154,8 +162,9 @@ answer has three parts, each measured.
 4. **The moat, the menus and the pause are rates** (above). Whatever is tried next can be read on them in one run with a
    withheld arm.
 
-Not next: commitment by itself (R907), a value over kept directions (R908), a second run of either, a kept sampling
-noise (branch `kept-noise`: the same commitment with unchanged odds, R909; it has no hypothesis left for the ladder).
+Not next without a new reason: a second run of the kept direction as built or of its worth head (R906 to R908), or a
+kept sampling noise (branch `kept-noise`: the same commitment with unchanged odds, simulated only, R909), which has no
+hypothesis for the ladder until some direction is shown to matter.
 
 ## How to work here
 
@@ -167,7 +176,8 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
 - Before anything is taught by what followed a choice, measure what the outcome tells of the choice by lag, split by
   whether the choice was still in force, beside a blind twin and a positive control
   (`runs/lab/One-intent/20261122/gate2.py`). Before a choice is given a value, show with a withheld arm that the choice
-  moves what the value is made of (`intent_read.py` in the same folder, and at the tag).
+  moves what the value is made of (`intent_read.py`, `aim_read.py` and `agree_diag.py` in the same folder; they import
+  the intent's code and run only at the tag `intent-2026-11-22`).
 - A read of which choice was made takes its state from before the choice's first pad and is reported on choices never
   fitted. A density is counted in fixed cells or by neighbours, never over clusters.
 - Read where the time goes before designing (`moat_share`, `castle_share`, `bob_share` in `scripts/summit.py`).
@@ -194,7 +204,8 @@ scripts/exam.sh RUN CKPT SEED                                                   
 ```
 
 Start a paid run from `runs/lab/One-dense/20261121/h1/net.pt`: the head after 17 minutes of offline fitting of every loss
-and a depth read fitted under the scene-count rule. `runs/core/one/head.pt` has no fitted depth read, and
+and a depth read fitted under the scene-count rule. `runs/lab/One-intent/20261122/start*.pt` and `live1/learn/net.pt`
+were built or trained with the intent's heads: evidence, not parents. `runs/core/one/head.pt` has no fitted depth read, and
 `live2/learn/net.pt` (55 paid minutes) was trained under the clock and before the restart fix: evidence, not a parent.
 
 A run's pool holds its tapes (19 KB a tick: 17 GB an actor at the default ring), the published network and a link to the
