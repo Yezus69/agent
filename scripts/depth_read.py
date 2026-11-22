@@ -51,7 +51,7 @@ def read_depth(net, tp, body, dev, chunk=2000):
     y = torch.cat(y)
     before = seams(bt)[0].cpu()
     whole = bt["lit"][0].cpu() & (before == torch.nn.functional.pad(before, (keep, 0), value=-1)[:len(rows)])
-    come, go = (x.cpu() for x in net.depth.read(y))
+    come, go = (x.cpu() for x in net.depth.read(y)[:2])
     return (come.numpy() * UNIT, go.numpy() * UNIT, eased(-go[None], whole[None])[0].numpy() * UNIT, whole.numpy(), before.numpy(), np.asarray(tp.read("pad", rows, body)), bt["cut"][0].cpu().numpy())
 
 

@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from couch.agent.one import (AWAY, BINS, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GAIN, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STICK, UNIT, WORLD, Cache,
+from couch.agent.one import (AWAY, BINS, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GAIN, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              plan_loss, policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, unroll, vtrace)
 
@@ -522,7 +522,7 @@ def test_depth_counts_scenes_then_time_and_the_way_to_the_furthest_is_paid_as_a_
     bt["lid"][0, SPAN + 21:] = 1
     bt["lit"][1, SPAN + 5:SPAN + 8] = False
     loss, (y, whole, before, high), st = depth_loss(net, bt)
-    come, go = net.depth.read(y)
+    come, go, stayed = net.depth.read(y)
     assert y.shape == (B, L, 3) and not whole[:, :SPAN - 1].any() and whole[1, SPAN - 1] and not y.requires_grad and y.dtype == torch.float32 and torch.equal(high, eased(-go, whole))
     k = SPAN + 20
     assert EASE == 8 and EASE < SPAN and torch.allclose(high[2, k], -go[2, k - EASE + 1:k + 1].mean(), atol=1e-5) and torch.allclose(high[1, SPAN - 1], -go[1, SPAN - 1], atol=1e-5)
@@ -530,20 +530,21 @@ def test_depth_counts_scenes_then_time_and_the_way_to_the_furthest_is_paid_as_a_
     assert not whole[0, SPAN + 21:SPAN + 21 + SPAN - 1].any() and whole[0, SPAN + 21 + SPAN - 1:].all()
     assert not whole[1, SPAN + 5:SPAN + 8].any() and whole[1, SPAN + 8] and not whole[2, 10:10 + SPAN - 1].any()
     assert st["d_pairs"] > 0 and abs(st["d_timed"] - float((whole[1].sum() + whole[2, 10:].sum()) / (B * L))) < 1e-6 and st["d_early"] > 0
+    assert stayed.all() and STAY == 3.0 and not net.depth.read(torch.zeros(1, 3))[2].any()
     assert net.depth.seen == 1 and abs(float(net.depth.far) - float(torch.quantile(come[whole], FAR))) < 1e-5 and st["d_arrived"] == 0 and EARLY == 0.05
     mark = float(net.depth.far)
     net.depth.far.fill_(mark + 10)
     depth_loss(net, bt)
-    assert abs(float(net.depth.far) - (mark + 10 - 10 * 0.0002)) < 1e-4
+    assert abs(float(net.depth.far) - (mark + 10 - 10 * 0.0005)) < 1e-4
     net.depth.far.fill_(mark - 10)
     depth_loss(net, bt)
-    assert abs(float(net.depth.far) - (mark - 10 + 10 * 0.01)) < 1e-4
+    assert abs(float(net.depth.far) - (mark - 10 + 10 * 0.0005)) < 1e-4
     net.depth.far.fill_(mark)
     net.depth.seen.fill_(1)
     wide = y.clone()
     wide[..., 0], wide[..., 1] = 3.4, 0.0
     wide[..., 2] = 0.0
-    assert torch.allclose(net.depth.read(wide)[0], torch.full((B, L), 3 * HOP)) and HOP * UNIT == 6000
+    assert torch.allclose(net.depth.read(wide)[0], torch.full((B, L), 3 * HOP)) and HOP * UNIT == 6000 and not net.depth.read(wide)[2].any()
     assert torch.allclose(net.depth.read(wide)[1], torch.full((B, L), float(torch.log(torch.tensor(2.0))) * LEAD / UNIT)) and LEAD == 2000.0
     wide[..., 2] = -30.0
     assert (net.depth.read(wide)[1] == AWAY).all() and AWAY == 100.0
@@ -573,12 +574,12 @@ def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_deat
     bt["cut"][1, SPAN + 5] = True
     bt["lid"][1, SPAN + 6:] = 1
     bt["ev"][0, SPAN + 30, 0] = 1
-    assert depth_loss(net, bt)[2]["d_arrived"] == 0
+    assert round(depth_loss(net, bt)[2]["d_arrived"] * B * L) == 1
     net.depth.seen.fill_(SETTLE + 1)
     loss, (y, whole, before, high), st = depth_loss(net, bt)
-    come, go = net.depth.read(y)
-    edge = torch.maximum(torch.quantile(come[whole], FAR), net.depth.far)
-    reached = whole & ((come >= edge) | (bt["ev"][..., 0] > 0))
+    come, go, stayed = net.depth.read(y)
+    edge = torch.maximum(torch.quantile(come[whole & stayed], FAR), net.depth.far)
+    reached = whole & ((stayed & (come >= edge)) | (bt["ev"][..., 0] > 0))
     assert reached[0, SPAN + 30] and abs(st["d_arrived"] - float(reached.float().mean())) < 1e-6 and st["d_way"] > 0
     with torch.no_grad():
         net.depth.out[2].weight.zero_()

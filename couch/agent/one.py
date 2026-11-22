@@ -25,7 +25,7 @@ OUTCOMES = EVENTS + ("death",)
 LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 SPAN = 27
 UNIT = 100.0
-FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE = 0.99, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8
+FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 GAIN, HERE = len(OUTCOMES), slice(len(OUTCOMES) + 1, None)
 MARGIN = 64
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
@@ -195,7 +195,8 @@ class Depth(nn.Module):
             return self.out(z.transpose(1, 2).float())
 
     def read(self, y):
-        return HOP * y[..., 0].round().clamp(0, 15) + torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT), (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY)
+        into = torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT)
+        return HOP * y[..., 0].round().clamp(0, 15) + into, (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY), into >= STAY
 
 
 def eased(high, whole):
@@ -482,18 +483,18 @@ def depth_loss(net, bt):
     B, L = lit.shape
     y = net.depth(bt["tok"], lit)
     with torch.no_grad():
-        come, go = net.depth.read(y)
+        come, go, stayed = net.depth.read(y)
         i = torch.arange(L, device=y.device)
         whole = lit & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :L])
         hops, into, known = scenes(lit, bt["first"], bt["age"])
         timed = whole & known
-        arrived = torch.zeros_like(whole)
-        if whole.any():
-            edge = torch.quantile(come[whole], FAR)
-            net.depth.far.copy_(edge if net.depth.seen == 0 else net.depth.far.lerp(edge, 0.01 if edge > net.depth.far else 0.0002))
+        arrived = whole & (bt["ev"][..., 0] > 0)
+        if (whole & stayed).any():
+            edge = torch.quantile(come[whole & stayed], FAR)
+            net.depth.far.copy_(edge if net.depth.seen == 0 else net.depth.far.lerp(edge, 0.0005))
             net.depth.seen += 1
             if net.depth.seen > SETTLE:
-                arrived = whole & ((come >= torch.maximum(edge, net.depth.far)) | (bt["ev"][..., 0] > 0))
+                arrived = arrived | (whole & stayed & (come >= torch.maximum(edge, net.depth.far)))
         soon = F.pad(torch.where(arrived, i, 2 * L).flip(1).cummin(1).values.flip(1)[:, 1:], (0, 1), value=2 * L) - i
         back = F.pad(torch.where(whole, i, L).flip(1).cummin(1).values.flip(1)[:, 2:], (0, 2), value=L)
         lost = whole & F.pad(cut[:, 1:], (0, 1)) & ~arrived & (back < L)
