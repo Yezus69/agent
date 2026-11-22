@@ -155,17 +155,23 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `couch/agent/climb.py`: the death sense.
   - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, and the world model:
     a forecast of the frames to come, of what the pads lead to (hurt, counters, death) and of where in the game the body
-    is, and hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames: how many scene
+    is), the intent (a stick direction the policy drew, kept 32 ticks: a head of its own on the pad logits, its worth
+    as the return over those ticks beside the critic, and hindsight that names it from the state it was chosen in and
+    the frame it ended on; the tape holds it and its clock), the depth read (learner-side, 3 s of frames: how many scene
     changes since power-on a view lies, labelled on a session's first life, which marks the deepest scene the play
     reaches as the frontier, and the discounted chance of reaching it, whose change is what `--depth-pay` pays; inside
     a scene it pays nothing), the tape of what was seen and done, the
     kept objectives and the losses. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
-    `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
-    `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
+    `--rt 1`) and the learner (`--learn 1`); `--bare` withholds an intent at random, which is what its effect is read
+    against, and `--bare 1` plays the plain policy. `scripts/train.sh` and `scripts/exam.sh`: a training run (with
+    `CONTROL=n` frozen plain actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
     `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
   - The teacher client and prompts (`s2.py`, `judge.py`) were removed on 11-18 with the steering fits; they are at
     commit 9e5a3507.
-  - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
+  - Reads (telemetry, evaluation only): `scripts/intent_read.py` (an actor's tape: whether the learner rebuilds the pad
+    odds the actor drew from; fed against withheld intents in the same bodies by the direction moved, units moved,
+    frozen picture, the barred gate; what the frame tells of the intent on bodies a probe never saw, by lag and by
+    place), `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
     distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
     `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies, what it would
     pay by zone, into and out of the moat, standing still, at the gate, and whether the same map cell reads the same

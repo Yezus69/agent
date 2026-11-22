@@ -19,6 +19,10 @@
   +0.23, the far field -0.04, the front of the barred gate -0.08: it is lowest where the bodies crowd, which is the frontier's own doorstep. Over 3 s the way in rises +0.03, a view turned 30 degrees standing still +0.12; inside
   one 400-unit cell it spreads 0.90 against 0.47 between cells. View, not place, as every such read before it (R845, R881, R886). Only 73 rows of those tapes are past the gate, so nothing says what it would read there. A
   frozen picture reads -2.4: pausing is never rare. My first version counted k-means modes and came out flat by construction (equal-mass modes hold no density).
+- **How much the screen shows what was asked, as the worth of an intent (R905, 11-22, offline on the frozen smoke of direction intents, never paid).** With a direction kept 3.2 s and a quarter to a half of intents withheld at
+  random, a probe on other bodies names the kept direction from the frame change better when it was fed: +0.15 nats at 3.2 s, rising from +0.05 at 0.4 s. As a pay it would say "be where your push takes effect": not in a
+  pause, not in a menu, not against the bars. By where the intent began: menus +0.04, moat +0.15, dry grounds +0.18, castle +0.17, and on land +0.17 for intents that moved under 50 units against +0.11 for those that moved
+  over 300. The screen shows a push by the way the body turns to face it, travel or no travel, and in the moat as on the grounds. It would pay a pose. The same shape as R900 for a single pad.
 - **Sixteen heads of random tilts as intents (R901, 11-22, frozen lock-step smoke, 64 bodies, 15 game minutes, half of 17,966 intents withheld at random in the same bodies; runs/lab/One-intent/20261122/smoke).** Each intent
   added a fixed random bias (sd 1 logit) to the whole pad for 3.2 s. Fed against withheld: 311 against 296 units moved (+15, 95% interval over bodies 2 to 28), frozen picture 0.225 against 0.228, START pressed 0.74 against
   0.48 times a segment (+53%; the paused share did not move only because START also unpauses), and the frame at the end named the intent on 7.2% of segments against 6.25% by chance. A 1-logit tilt is lost under a policy that

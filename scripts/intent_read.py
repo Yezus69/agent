@@ -123,7 +123,7 @@ def read(run, tape, ckpt, dev, seed=0):
     for lag in LAGS:
         x = torch.cat([E[t0 + lag, b0] - E[t0, b0], E[t0, b0]], -1)
         x = ((x - x[fit].mean(0)) / (x[fit].std(0) + 1e-6)).to(dev)
-        y = torch.as_tensor(asked).to(dev)
+        y = torch.as_tensor(asked).long().to(dev)
         tr, va, te_f, te_b = (torch.as_tensor(np.flatnonzero(m)).to(dev) for m in (fit & fed & (b0 % 8 != 0), fit & fed & (b0 % 8 == 0), ~fit & fed, ~fit & ~fed))
         torch.manual_seed(seed)
         probe = torch.nn.Sequential(torch.nn.Linear(x.shape[1], 256), torch.nn.GELU(), torch.nn.Dropout(0.2), torch.nn.Linear(256, WAYS)).to(dev)
