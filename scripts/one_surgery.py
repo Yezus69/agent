@@ -28,7 +28,7 @@ def moved(a, b):
 def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRICES, gamma=0.995, seed=0):
     th, rng = TwoHot().to(dev), np.random.default_rng(seed)
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
-    knew = {arm: {k: [0.0, 0] for k in ("t_fit", "t_fed", "t_bare", "t_own")} for arm in f}
+    back = {arm: [0.0, 0.0, 0] for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
     acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret")}
     n = 0
@@ -49,10 +49,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                     if k in f[arm]:
                         f[arm][k][0] += x * st["f_pairs"]
                         f[arm][k][1] += st["f_pairs"]
-                for k, total in knew[arm].items():
-                    if k in st:
-                        pairs = st["t_bare_pairs" if "bare" in k else "t_pairs"]
-                        total[0], total[1] = total[0] + st[k] * pairs, total[1] + pairs
+                if "hind" in st:
+                    back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
             h0 = unroll(start, bt, P) if start is not None else None
         q = parts(end, th, bt, h.float(), P, prices, gamma, depth)
         mu = bt["mu"][:, P:P + T].float()
@@ -80,9 +78,9 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         e, c, s = (a[0] / max(a[1], 1) for a in (f["true"][f"f{hz}"], f["true"][f"c{hz}"], f["shuffled"][f"f{hz}"]))
         out["forecast"][str(hz)] = {"error": round(e, 4), "copy": round(c, 4), "var": round(var, 4), "shuffled_pads": round(s, 4), "error_over_copy": round(e / max(c, 1e-9), 3),
                                     "error_over_var": round(e / max(var, 1e-9), 3), "pads_explain": round(1 - e / max(s, 1e-9), 4)}
-    nats = lambda arm, k: round(knew[arm][k][0] / knew[arm][k][1], 4) if knew[arm][k][1] else None
-    out["intent"] = {"fitted_pairs": knew["true"]["t_fit"][1], "withheld_pairs": knew["true"]["t_bare"][1], "end_frame_tells_of_a_fed_intent_never_fitted": nats("true", "t_fed"),
-                     "the_odds_it_was_drawn_from_tell": nats("true", "t_own"), "of_a_withheld_intent": nats("true", "t_bare"), "of_a_fitted_intent": nats("true", "t_fit"), "another_intents_end_frame_never_fitted": nats("shuffled", "t_fed")}
+    out["hindsight"] = {"drawn_pads": back["true"][2], "policy_alone_nats": round(back["true"][1] / max(back["true"][2], 1), 4),
+                        "later_frame_tells": round((back["true"][1] - back["true"][0]) / max(back["true"][2], 1), 4),
+                        "another_decisions_frame_tells": round((back["shuffled"][1] - back["shuffled"][0]) / max(back["shuffled"][2], 1), 4)}
     out["outcomes"] = {k: {"pairs": told["true"][k][2], "nats": round(told["true"][k][0] / max(told["true"][k][2], 1), 5), "base_rate_nats": round(told["true"][k][1] / max(told["true"][k][2], 1), 5),
                            "shuffled_pads_nats": round(told["shuffled"][k][0] / max(told["shuffled"][k][2], 1), 5),
                            "pads_explain": round(1 - told["true"][k][0] / max(told["shuffled"][k][0], 1e-9), 4)} for k in OUTCOMES}
@@ -103,7 +101,7 @@ def main():
                                              "distance from the start policy and from the policy that played the tape, in nats per decision; the critic against the return that followed; "
                                              "the forecast's error on the frames 1 to 16 ticks ahead beside repeating the last frame (copy), the mean frame (var) and its own forecast "
                                              "with another anchor's pads (shuffled); what it says of hurt, counters and death in those ticks, beside the base rate and "
-                                             "beside another anchor's pads; and what the frame an intent ended on tells of which intent it was (nats over an even guess), fed beside withheld, beside another segment's frame")
+                                             "beside another anchor's pads; and what a later frame tells hindsight about the drawn pad, beside another decision's frame")
     ap.add_argument("--end", required=True)
     ap.add_argument("--start", default="", help="the checkpoint the run started from")
     ap.add_argument("--tapes", nargs="+", required=True, help="tape folders; for a claim about what was learned, tapes the run did not train on")

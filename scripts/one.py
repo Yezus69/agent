@@ -18,10 +18,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, REACH, STILL, WAYS, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
-                             load_net, mem_tick, own_policy, pick_windows, policy, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
+from couch.agent.one import (BRAIN, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+                             load_net, mem_tick, own_policy, pick_windows, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
-GROUPS = (EYES + BRAIN, POLICY + ("hint.",), CRITIC + WORLD + ("aim.", "tell."), DEPTH)
+GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH)
 
 
 def jsonl(path, row):
@@ -137,7 +137,6 @@ def _play(a):
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None}) if tape_root is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
-    way, left = torch.zeros(n, device=dev, dtype=torch.long), torch.zeros(n, device=dev, dtype=torch.long)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
@@ -148,12 +147,7 @@ def _play(a):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
-            h, turn = h.float(), (left == 0) | first
-            odds = policy(net.act(h, ef, held), net.floor)[0] * (net.aim(h).clamp(-5.0, 5.0).exp() if a.aim else 1.0)
-            pick = torch.multinomial(odds, 1, generator=gen).squeeze(1)
-            way[turn] = (pick + WAYS * (torch.rand(n, device=dev, generator=gen) < a.bare))[turn]
-            left[turn] = REACH
-            return net.act(h, ef, held, way, left).float(), m, was
+            return net.act(h.float(), ef, held).float(), m, was
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -173,16 +167,11 @@ def _play(a):
         sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * NB, device=dev),
                      torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
-        left.zero_()
         if half:
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
     pol_mt = 0
-    if pool is not None and (pool / "policy.pt").exists():
-        got = torch.load(pool / "policy.pt", map_location=dev, weights_only=False)
-        net.load_state_dict(got["net"])
-        pol_mt, pol_up = (pool / "policy.pt").stat().st_mtime_ns, got["updates"]
     frames = env.initial_frames()
     try:
         while not stop(t, time.time() - t_wall):
@@ -213,8 +202,6 @@ def _play(a):
             lg, mem, m_in = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                   torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             pa, sw = sample(lg, gen, net.floor)
-            asked, clock = way.cpu().numpy().astype(np.uint8), left.cpu().numpy().astype(np.uint8)
-            left -= 1
             fresh = sw.cpu().numpy()
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
@@ -240,7 +227,7 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), asked, clock)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start))
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -377,7 +364,7 @@ def learn(a):
             resumed = True
         except ValueError:
             pass
-    adv_sd, worth_sd = float(s0.get("adv_sd", 0.0)) or None, float(s0.get("worth_sd", 0.0)) or None
+    adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
@@ -418,7 +405,7 @@ def learn(a):
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
 
     def state():
-        return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "adv_sd": adv_sd or 0.0, "worth_sd": worth_sd or 0.0, "prices": prices, "rows": rows,
+        return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "adv_sd": adv_sd or 0.0, "prices": prices, "rows": rows,
                 "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0}
 
     def pub():
@@ -445,7 +432,7 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, worth_sd or 1.0)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth)
                 loss = a.forecast * l_f + l_rl + l_d
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
@@ -458,8 +445,6 @@ def learn(a):
                     opt.step()
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
-                    if st_rl["a_sd"] > 0:
-                        worth_sd = st_rl["a_sd"] if worth_sd is None else 0.99 * worth_sd + 0.01 * st_rl["a_sd"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     for k, v in (st | st_d | st_rl | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
@@ -475,7 +460,7 @@ def learn(a):
                 publish(state(), run / f"net_u{base + updates}.pt")
                 t_keep = now
             if now - t_log >= a.log_every:
-                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "worth_sd": round(worth_sd or 0.0, 5), "tapes": len(live), "rows": rows,
+                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
                        "budget": round(budget), "kept": len(kept)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
@@ -512,8 +497,6 @@ def args(argv=None):
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
-    g.add_argument("--bare", type=float, default=0.0, help="chance that an intent is chosen and taped but not fed to the pad: the arm an intent's effect is read against; 1 plays the plain policy")
-    g.add_argument("--aim", type=int, default=1, help="0: an intent is drawn from the policy's own stick odds alone, whatever the network has learned of its worth")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")

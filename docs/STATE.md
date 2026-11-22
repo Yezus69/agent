@@ -3,8 +3,8 @@
 ## The objective
 
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
-Then the next star for less. Today: **0/24** on the exam, 0 of 264 starts over eleven exams (R877, R882, R891). The save
-holds 1/120, Behind Chain Chomp's Gate.
+Then the next star for less. Today: **0/24** on the exam, 0 of 264 starts over eleven exams (R877, R882, R891); none was
+run on 11-22, because nothing trained that day beat its own controls. The save holds 1/120, Behind Chain Chomp's Gate.
 
 The exam is `scripts/exam.sh RUN CKPT SEED`: 24 bodies, 20 minutes each from power-on with the one-star save, 10 Hz, one
 exam at a time on this host.
@@ -16,9 +16,9 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 | Rung | Frozen exam, 24 starts x 20 min | In lock-step play | Read in `scripts/summit.py` |
 |---|---|---|---|
 | Stays out of the moat | moat share 0.32 after 55 paid minutes; 0.65 for its start, 0.62 for the head (R891) | 0.47 of in-play time frozen, 0.33 after 45 paid minutes (R890) | `moat_share` |
-| Enters Bob-omb Battlefield | 11 of 24 after 55 paid minutes; 4 for its start, 6 for the head, 3 to 8 over nine earlier exams (R891) | 26% of bodies in 15 minutes frozen, 45% after 45 paid minutes (R890) | `bodies_playing_bob`, `bob_visits_per_bh` |
+| Enters Bob-omb Battlefield | 11 of 24 after 55 paid minutes; 4 for its start, 6 for the head, 3 to 8 over nine earlier exams (R891) | 26% of bodies in 15 minutes frozen, 45% after 45 paid minutes (R890); `h1` frozen 37% (142 of 384 body-sessions, R906) | `bodies_playing_bob`, `bob_visits_per_bh` |
 | **Reaches the barred gate** | 22 contacts paid; 10 and 17 | 17 to 80 contacts a session frozen (128 bodies, 15 min, R890) | `wall_visits` |
-| **Passes it** | 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | 3 passes in 234 contacts paid, 1 in 127 frozen (R890) | `past_wall` |
+| **Passes it** | 2 of 22 paid; 0 of 10 and 2 of 17; 5 passes in 264 starts | 3 passes in 234 contacts paid, 1 in 127 frozen (R890); 1 in 90 with a kept direction, 1 in 87 frozen (R906) | `past_wall` |
 | On the slope beyond | 0 | 2 touches in the paid run (R890) | `slope_after_pass` |
 | Stands on the summit | never | never | `summit_visits` |
 | Grabs the King | never | never | `grabs` |
@@ -28,7 +28,12 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 
 The two top rows moved on 11-21 in one exam (11 against 4 entrants, Fisher 0.06, not replicated), from a checkpoint that
 also came out worse at the title and file-select screens. **From the course's entrance on, One has no signal:** what
-looked like one on 11-21 was a clock (R895), and it is removed.
+looked like one on 11-21 was a clock (R895), and it is removed. On 11-22 no row moved (R906).
+
+Where a session's ticks go, frozen `h1`, lock-step (R906, R907, R900): about half of positioned time in the moat, 5% to
+13% with no position (menus, fades), 15% to 22% on a frozen picture (START sits at its 1% floor, is drawn about twice a
+body-minute and takes about 19 s to undo). These are rates: from dry grounds a body is in the moat within 10 s 6% to 9% of
+the time, and from the moat it is on dry ground within 10 s 2.4% to 3.3% of the time, about seven minutes to get out.
 
 ## What One is now
 
@@ -61,6 +66,37 @@ priced by the way back; a hurt is priced by nothing.
 Not built: **a signal inside a scene** (the gate, the slope, the summit, the boss); nothing reads the brief and no
 teacher is in the tree; the forecast does not pick a pad (its pad-specific part correlated 0.10 with what followed, bar
 0.2, R888). A known cost of first-life labels: they thin out where deaths are frequent, which is where a frontier is.
+
+## Tried on 11-22 and taken out again (card One-intent, `runs/lab/One-intent/20261122`; code at tag `intent-2026-11-22`)
+
+The owner's question (D080): every dense loss trains perception; where does a dense signal for behaviour come from? The
+answer has three parts, each measured.
+
+1. **Nothing can reach the policy at the pad's time scale.** The policy redraws a pad every 2.8 ticks. A later frame
+   tells 0.063 nats of a freshly drawn pad at 0.1 s, 0.008 at 0.8 s and nothing after; for the few pads still held it
+   grows to 0.17 at 3.2 s (R900). Hindsight, forecasts and credit had nothing to attach to. The dithering is mostly
+   sampling: the stick odds themselves drift only 0.37 in total variation over 3.1 s (R909).
+2. **A choice that lasts can be asked for, and it comes.** An intent was a stick direction the policy itself drew, kept
+   3.2 s, taped, and withheld at random on a quarter of intents. Fed against withheld in the same bodies: 68% of ticks on
+   the asked cell against 31%; the body ends in the asked 45-degree sector 24% to 29% of the time against 16.5%; by 3.2 s
+   the frame tells 0.26 to 0.36 nats more of it (R902, R907). Asking, with a withheld arm, is a causal instrument: it
+   resolves 0.7 points on a 2.4% rate in one run.
+3. **And it moves no rung, because a direction is not what progress hangs on.** Every transition of the ladder is the
+   same fed or withheld (out of the moat, into the castle, into the course, out of the menus, past the gate; R907). Beside
+   two frozen plain controls, bodies entering the course a session were 19 against 37, 45 against 56, 56 against 49 of 128
+   (R906). The worth of an intent, valued at its own clock, does not know the choice on play it never saw (0.09, then
+   0.015, R908). So neither credit's horizon nor commitment was what bound. What binds is that nothing One can ask for is
+   a place.
+
+| What | Result | Record |
+|---|---|---|
+| Outcome codes for "what the screen will show" | same spot turned 90 degrees against 800-1,500 units apart: 0.32 to 0.52 for token gists, the frame embedding and temporal-contrast fits (bar 0.80); within 300 against over 3,000 units 0.72 to 0.85 | R899 |
+| Hindsight by lag | see 1 above; a smoothed outcome tells 0.0001 nats of a pad at every lag | R900 |
+| Where the pad shows | menus 0.027 nats, moat 0.029, course 0.015, the gate 0.003 to 0.007: not a worth | R900 |
+| Random tilts as intents | 311 against 296 units moved, START pressed 53% more, the intent named 7.2% of the time (chance 6.25%) | R901 |
+| Scenery rarity inside the course | lowest at the gate's front (-0.08 sd), a turned view standing still its largest rise (+0.12 against +0.03 on the way in) | R904 |
+| How much the screen shows what was asked | as much turning on the spot (+0.17) as travelling (+0.11), as much in the moat as on the grounds: it would pay a pose | R905 |
+| The paid learner and the menus | the learning arms spent 0.18 to 0.29 of sessions 2 and 3 with no position against 0.06 to 0.13 frozen; fed and withheld intents leave the menus alike, so it comes with the learned weights | R906, R907 |
 
 ## Measured on 11-21, evening (card One-dense, `runs/lab/One-dense/20261121`)
 
@@ -98,21 +134,28 @@ teacher is in the tree; the forecast does not pick a pad (its pad-specific part 
   at the frontier (R637 to R641). True height paid, an oracle arm: bodies ran up a grass face and slid back (R538, R544).
   So a signal inside the scene is needed and has not been enough: the climb itself has never been produced once.
 - Steering to a remembered view moved what the body saw and not where it stood (R874 to R876).
+- Commitment is not what the gate wants: with a direction kept 3.2 s, 4 of 305 intents begun at the gate were past it
+  within 10 s against 0 of 91 withheld in one actor and 0 of 110 against 0 of 42 in the other; over the run 1 pass in
+  90 contacts against 1 in 87 frozen (R906, R907).
 
 ## Next
 
-1. **A signal inside a scene.** Before a live minute, any candidate passes three checks on a tape it never saw
-   (`scripts/depth_read.py` prints them as `same_place` and by zone): the same 400-unit cell reads the same early and
-   late in a visit; a hurt or a counter rise does not move it; remote corners do not outrank the route. Where it can
-   come from: a place code that a turned camera and the gauges cannot move (R845 is the bar it failed); the first
-   success, which the kept objectives already turn into a way there. A teacher ranking the agent's own views is a
-   measured idea (R637 to R641), not a new one: it needs the same three checks and the lessons of that run.
-2. **Dodging.** The forecast already learns hurt and death under the pads played; no price uses a hurt. Measure
-   `--hurt-cost` beside the scene pay: hurts per minute in the course against a frozen control.
-3. **Confirm course entry on the clean read**, if wanted: 55 paid minutes from `h1/net.pt` beside two frozen control
-   actors, then the exam against 4 of 24, menus under 5%.
-4. **Knowledge to action.** On the paid run's own tapes the pads explain 15% of the frame forecast at 1.6 s and 9.5% of
-   the hurt forecast. Rerun the choice test of commit ae9f6c61 before any pull on the policy.
+1. **Something One can ask for that is a place.** Every drive, depth read, map and outcome on record hangs on a code
+   that tells a turned view from new ground (R845's test, bar 0.80), and every pad-blind code fails it (R899). One's
+   frozen state holds it under a supervised probe (0.88 to 0.91, R845) and nothing label-free reads it out. The data that
+   were missing are views of one spot turned far apart (about five stand-still turns past 90 degrees a course-hour); a
+   choice that is kept and taped can make them on purpose. Grade any candidate offline first: R845's pairs, the
+   `same_place` checks, and a camera item (stood still, view turned 30 degrees, beside the way in). Then ask for it with a
+   withheld arm and read the ladder's transitions, not a between-actor rate.
+2. **The first success** is the other source the record allows: the kept objectives already turn one into a way there.
+3. **A teacher's coarse grading of time-ordered stretches of the agent's own lives** took bodies toward the mountain 14
+   to 16 times as often as their frozen twin and stalled at its foot (R637 to R641). It is a measured idea with known
+   faults (its peak sat in a side area; single frames fail at the frontier), it costs the owner money, and it is his call.
+4. **The moat, the menus and the pause are rates** (above). Whatever is tried next can be read on them in one run with a
+   withheld arm.
+
+Not next: commitment by itself (R907), a value over kept directions (R908), a second run of either, a kept sampling
+noise (branch `kept-noise`: the same commitment with unchanged odds, R909; it has no hypothesis left for the ladder).
 
 ## How to work here
 
@@ -121,6 +164,12 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
 - First line of a session to him: the rung it works on, the odds of a new star, and what binds.
 - One change per measurement. Delete before adding. No reward term per symptom, no counter as a drive, no hand-written
   behaviour, no teacher that points.
+- Before anything is taught by what followed a choice, measure what the outcome tells of the choice by lag, split by
+  whether the choice was still in force, beside a blind twin and a positive control
+  (`runs/lab/One-intent/20261122/gate2.py`). Before a choice is given a value, show with a withheld arm that the choice
+  moves what the value is made of (`intent_read.py` in the same folder, and at the tag).
+- A read of which choice was made takes its state from before the choice's first pad and is reported on choices never
+  fitted. A density is counted in fixed cells or by neighbours, never over clusters.
 - Read where the time goes before designing (`moat_share`, `castle_share`, `bob_share` in `scripts/summit.py`).
 - Offline on recorded play first: `scripts/depth_read.py` grades a read against telemetry on a tape it never saw, by zone
   and inside map cells. A read that moves with a visit's age, a hurt or a counter rise is a clock, however good its
