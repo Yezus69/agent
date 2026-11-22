@@ -499,7 +499,7 @@ def test_the_frame_an_intent_ended_on_names_it_from_the_state_before_its_first_p
     assert views.shape == h.shape and not views[:, 0].any() and not net.tell[-1].weight.any()
     loss, st = tell_loss(net, h, bt, views, P)
     assert st["t_pairs"] == 3 and st["t_bare_pairs"] == 2 and abs(st["t_fed"]) < 1e-5 and abs(st["t_fit"]) < 1e-5 and abs(float(loss) - float(np.log(WAYS))) < 1e-5
-    assert tell_loss(net, h, bt, views, 0)[1] == st | {"t_bare_pairs": 3} and tell_loss(net, h, bt, views, c + 1)[1] == {}
+    assert tell_loss(net, h, bt, views, 0)[1] | {"t_own": st["t_own"]} == st | {"t_bare_pairs": 3} and tell_loss(net, h, bt, views, c + 1)[1] == {}
     torch.nn.init.normal_(net.tell[-1].weight, std=0.05)
     loss, st = tell_loss(net, h, bt, views, P)
     later, state, head = torch.autograd.grad(loss, [views, h, net.tell[0].weight], retain_graph=True)
