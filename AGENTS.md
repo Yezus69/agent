@@ -155,9 +155,10 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `couch/agent/climb.py`: the death sense.
   - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, and the world model:
     a forecast of the frames to come, of what the pads lead to (hurt, counters, death) and of where in the game the body
-    is, and hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames and no clock: how many
-    scene changes and how long into the scene a view lies, which marks the deepest views as the frontier, and the
-    discounted chance of reaching it, whose change is what `--depth-pay` pays), the tape of what was seen and done, the
+    is, and hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames: how many scene
+    changes since power-on a view lies, labelled on a session's first life, which marks the deepest scene the play
+    reaches as the frontier, and the discounted chance of reaching it, whose change is what `--depth-pay` pays; inside
+    a scene it pays nothing), the tape of what was seen and done, the
     kept objectives and the losses. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
     `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
     `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
@@ -166,8 +167,9 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     commit 9e5a3507.
   - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
     distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
-    `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies and what it would
-    pay by zone, into and out of the moat, standing still, at the gate), `scripts/state_read.py` (how much of the body's position a linear reader
+    `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies, what it would
+    pay by zone, into and out of the moat, standing still, at the gate, and whether the same map cell reads the same
+    early and late in a visit, after a hurt and after a counter rise), `scripts/state_read.py` (how much of the body's position a linear reader
     finds in the network's state), `scripts/frozen_read.py` (stages from the castle to the Chomp star), `post_read.py`,
     `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
 - Old code and notes: tags `pre-unify-2026-11-21` (One with its add-ons: the reach metric, the place memory, episodic

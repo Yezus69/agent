@@ -502,7 +502,7 @@ def args(argv=None):
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
-    g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the furthest the lineage has been, by the depth read's change from tick to tick; a way back costs what the way there paid")
+    g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)

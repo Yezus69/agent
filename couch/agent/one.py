@@ -194,8 +194,7 @@ class Depth(nn.Module):
             return self.out(z.transpose(1, 2).float())
 
     def read(self, y):
-        into = torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT)
-        return HOP * y[..., 0].round().clamp(0, 15) + into, (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY), into >= STAY
+        return HOP * y[..., 0].round().clamp(0, 15), (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY), torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT) >= STAY
 
 
 def eased(high, whole):
@@ -504,7 +503,7 @@ def depth_loss(net, bt):
             net.depth.far.copy_(edge if net.depth.seen == 0 else net.depth.far.lerp(edge, 0.0005))
             net.depth.seen += 1
             if net.depth.seen > SETTLE:
-                arrived = arrived | (whole & stayed & (come >= torch.maximum(edge, net.depth.far)))
+                arrived = arrived | (whole & stayed & (come >= HOP * (torch.maximum(edge, net.depth.far) / HOP).round()))
         soon = F.pad(torch.where(arrived, i, 2 * L).flip(1).cummin(1).values.flip(1)[:, 1:], (0, 1), value=2 * L) - i
         back = F.pad(torch.where(whole, i, L).flip(1).cummin(1).values.flip(1)[:, 2:], (0, 2), value=L)
         lost = whole & F.pad(cut[:, 1:], (0, 1)) & ~arrived & (back < L)

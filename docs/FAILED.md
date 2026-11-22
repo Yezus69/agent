@@ -1,5 +1,16 @@
 # Failed ideas and measured failure modes
 
+- **Time into a scene as depth (R894-R895, 11-21; f1 and g1 offline on two exam tapes never fitted; live3 and live4 stopped at minutes 19 and 20).** The depth read's second output, the 5% quantile of
+  the log of ticks since the last scene change for a 3-second view, was added to the scene count to rank the frontier, so that the frontier would lie deep inside a scene and tighten as play got there. It read clocks, not
+  places. First the lives counter: a return to the course after a death read a scene deeper from its first second (9,603 rows of 4 bodies, the deepest views of the tape, none near the gate), and with more play in the course
+  the deepest 5% would have been those returns alone, which pays dying; labels from a session's first life only take that out. Then the health meter and the coin counter: with first-life labels the same 400-unit map cell
+  still read 730 to 1,069 ticks deeper late in a visit than early (105 of 114 and 16 of 16 cells), +358 to +742 per hurt and +113 to +129 per counter rise, and the way there fell 377 to 451 ticks per hurt, so a hurt was paid
+  about two units of reward and a counter was a drive in disguise. I wrote that fit up from its zone table as 'the pay now runs to the gate' (R894): the zones were right and the reason was wrong. Why: a quantile over views
+  cannot take out a clock that the view shows, and every gauge that only moves one way is a clock. Hiding the gauges is no way out: a linear probe reads health, lives and the counter from any single patch token (R2 0.33 to
+  0.87, because the gauges go with the scene), hiding the top four rows of patches is per-game, and with them hidden (g1) the scene order holds but the whole approach to the gate is worth about 160 ticks, because the
+  fastest twentieth of arrivals is quick wherever bodies already go. Kept: the scene count alone ranks the frontier (R896). Rule: before a live minute a read of frames is graded inside map cells (`scripts/depth_read.py`,
+  `same_place`): the same cell early and late in a visit, per hurt, per counter rise. A zone table cannot tell a place from a clock.
+
 - **A frontier mark that rises faster than it falls, and a count of every scene change as depth (R889, 11-21, live1 stopped at minute 12, then d7-d9 offline).** To stop the mark sagging in the first minutes from power-on
   it was made to rise at 0.01 and fall at 0.0002 an update: in ten minutes of live learning it climbed from 251 to 295 units, past everything the bodies reach; arrivals fell to 0.1% of ticks and the paid read inverted (painting
   room 2,250 effective ticks, course 2,915-3,695), which pays staying out of the painting. At 0.002 and 0.0002 it still climbed (252 to 277 in five minutes offline): batches differ in how deep their deepest views are, and any

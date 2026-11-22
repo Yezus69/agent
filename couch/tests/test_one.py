@@ -520,7 +520,7 @@ def test_a_window_knows_its_scene_count_and_clock_from_the_tape(tmp_path):
     assert tp.oldest == 27 and tp.age(60, 0).tolist() == [-1, -1, -1]
 
 
-def test_depth_counts_scenes_then_time_and_the_way_to_the_furthest_is_paid_as_a_stride_that_a_loop_returns():
+def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_that_a_loop_returns():
     torch.manual_seed(0)
     net = Net("S")
     B, L = 3, SPAN + 40
@@ -554,6 +554,8 @@ def test_depth_counts_scenes_then_time_and_the_way_to_the_furthest_is_paid_as_a_
     wide[..., 0], wide[..., 1] = 3.4, 0.0
     wide[..., 2] = 0.0
     assert torch.allclose(net.depth.read(wide)[0], torch.full((B, L), 3 * HOP)) and HOP * UNIT == 6000 and not net.depth.read(wide)[2].any()
+    wide[..., 1] = 6.0
+    assert torch.allclose(net.depth.read(wide)[0], torch.full((B, L), 3 * HOP)) and net.depth.read(wide)[2].all()
     assert torch.allclose(net.depth.read(wide)[1], torch.full((B, L), float(torch.log(torch.tensor(2.0))) * LEAD / UNIT)) and LEAD == 2000.0
     wide[..., 2] = -30.0
     assert (net.depth.read(wide)[1] == AWAY).all() and AWAY == 100.0
@@ -578,6 +580,8 @@ def test_depth_counts_scenes_then_time_and_the_way_to_the_furthest_is_paid_as_a_
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():
     torch.manual_seed(0)
     net = Net("S")
+    with torch.no_grad():
+        net.depth.out[2].weight[0].mul_(32)
     B, L = 2, 3 * SPAN
     bt = random_window(B, L)
     bt["cut"][1, SPAN + 5] = True
@@ -587,9 +591,13 @@ def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_deat
     net.depth.seen.fill_(SETTLE + 1)
     loss, (y, whole, before, high), st = depth_loss(net, bt)
     come, go, stayed = net.depth.read(y)
-    edge = torch.maximum(torch.quantile(come[whole & stayed], FAR), net.depth.far)
+    edge = HOP * (torch.maximum(torch.quantile(come[whole & stayed], FAR), net.depth.far) / HOP).round()
     reached = whole & ((stayed & (come >= edge)) | (bt["ev"][..., 0] > 0))
-    assert reached[0, SPAN + 30] and abs(st["d_arrived"] - float(reached.float().mean())) < 1e-6 and st["d_way"] > 0
+    assert reached[0, SPAN + 30] and abs(st["d_arrived"] - float(reached.float().mean())) < 1e-6 and st["d_way"] > 0 and 1 < reached.sum() < whole.sum() and len(come.unique()) == 2
+    net.depth.far.fill_(float(edge) + 0.4 * HOP)
+    assert abs(depth_loss(net, bt)[2]["d_arrived"] - st["d_arrived"]) < 1e-6
+    net.depth.far.fill_(float(edge) + 0.6 * HOP)
+    assert round(depth_loss(net, bt)[2]["d_arrived"] * B * L) == 1
     with torch.no_grad():
         net.depth.out[2].weight.zero_()
         net.depth.out[2].bias.copy_(torch.tensor([0.0, 0.0, 0.0]))

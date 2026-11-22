@@ -8,7 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import SPAN, STILL, UNIT, Tape, eased, load_net, seams
+from couch.agent.one import HOP, SPAN, STILL, UNIT, Tape, eased, load_net, seams
 from ladder import ZONES, zone
 from summit import KING, load
 from summit import read as ladder_read
@@ -70,14 +70,32 @@ def mid(x):
     return round(float(np.median(x)), 1) if len(x) else None
 
 
+def same_place(R, m, early=3000, late=5000):
+    cell, age = R["cell"][m], R["age"][m]
+    ids, where, n = np.unique(cell, return_inverse=True, return_counts=True)
+    keep = n[where] >= 200
+    if keep.sum() < 1000:
+        return None
+    centred = lambda v: (v - (np.bincount(where, v, len(ids)) / n)[where])[keep]
+    X = np.c_[centred(age / 1000.0), centred(R["hurts"][m].astype(float)), centred(R["rises"][m].astype(float))]
+    out = {"rows": int(keep.sum()), "cells": int((n >= 200).sum())}
+    for name, v in (("depth", R["come"][m]), ("way_there", R["go"][m])):
+        gap = [(np.median(v[q & (age >= late)]) - np.median(v[q & (age < early)]), min((q & (age >= late)).sum(), (q & (age < early)).sum()))
+               for q in (cell == c for c in ids[n >= 200]) if (q & (age >= late)).sum() >= 30 and (q & (age < early)).sum() >= 30]
+        slope = np.linalg.lstsq(X, centred(v.astype(float)), rcond=None)[0]
+        out[name] = {"late_less_early": round(float(np.average([g for g, _ in gap], weights=[w for _, w in gap])), 1) if gap else None, "cells_compared": len(gap),
+                     "per_1000_ticks_in_scene": round(float(slope[0]), 1), "per_hurt": round(float(slope[1]), 1), "per_counter_rise": round(float(slope[2]), 1)}
+    return out
+
+
 def score(net, tape, run, reach, dev):
     tp, D = Tape(tape), load(run, FIELDS + ("cam_yaw",))
     if tp.t > tp.c:
         raise SystemExit(f"{tape}: the ring wrapped, so its rows no longer line up with the telemetry")
     T, B = D["level"].shape
     on = positioned(D)
-    far = float(net.depth.far) * UNIT
-    R = {k: [] for k in ("come", "go", "high", "true", "level", "zone", "king", "wet", "body")}
+    far = HOP * round(float(net.depth.far) / HOP) * UNIT
+    R = {k: [] for k in ("come", "go", "high", "true", "level", "zone", "king", "wet", "body", "cell", "age", "hurts", "rises")}
     S = {k: [] for k in ("dhigh", "dtrue", "moved", "level", "pressed", "turned", "wet0", "wet1", "dking", "dhigh10", "dtrue10")}
     jitter, bodies, read = [], [], {}
     for b in range(B):
@@ -90,7 +108,12 @@ def score(net, tape, run, reach, dev):
         ok = whole & on[:n, b] & (true >= 0)
         z, wet, king = zone(lv, pos, act), (lv == 16) & ((act & GROUP) == WET), np.linalg.norm(pos - KING, axis=1)
         t = np.flatnonzero(ok)
-        for k, v in (("come", come), ("go", go), ("high", high), ("true", true), ("level", lv), ("zone", z), ("king", king), ("wet", wet)):
+        ev = np.asarray(tp.read("ev", np.arange(tp.oldest + 1, tp.oldest + n + 1) % tp.c, b)).astype(np.float32)
+        since = np.maximum.accumulate(np.where(np.r_[True, lv[1:] != lv[:-1]], np.arange(n), 0))
+        counts = [np.cumsum(ev[:, k] > 0) for k in (2, 1)]
+        for k, v in (("come", come), ("go", go), ("high", high), ("true", true), ("level", lv), ("zone", z), ("king", king), ("wet", wet), ("age", np.arange(n) - since),
+                     ("cell", (lv.astype(np.int64) * 1000 + np.floor(pos[:, 0] / CELL).astype(np.int64) + 500) * 1000 + np.floor(pos[:, 2] / CELL).astype(np.int64) + 500),
+                     ("hurts", counts[0] - counts[0][since]), ("rises", counts[1] - counts[1][since])):
             R[k].append(v[t])
         R["body"].append(np.full(len(t), b))
         for k, (dp, dt) in ((STRIDE, ("dhigh", "dtrue")), (100, ("dhigh10", "dtrue10"))):
@@ -124,6 +147,7 @@ def score(net, tape, run, reach, dev):
            "moat": {"rows": int(R["wet"].sum()), "depth": mid(R["come"][R["wet"]]), "way_there": mid(R["go"][R["wet"]]), "height": mid(R["high"][R["wet"]]),
                     "grounds_dry_height": mid(R["high"][grounds & ~R["wet"]]), "castle_height": mid(R["high"][castle]), "course_height": mid(R["high"][course])},
            "one_tick_change_of_height_ticks": {"sd": mean(np.concatenate(jitter).std()[None]), "p99_abs": mean(np.percentile(np.abs(np.concatenate(jitter)), 99)[None])}}
+    out["same_place"] = {name: same_place(R, m) for name, m in (("course", course), ("grounds", grounds), ("castle", castle))}
     strides = {}
     for name, m in (("all", np.ones(len(S["dhigh"]), bool)), ("course", S["level"] == 9), ("grounds", S["level"] == 16), ("castle", S["level"] == 6)):
         way_in, way_back = m & (S["dtrue"] >= 15), m & (S["dtrue"] <= -15)
@@ -157,9 +181,10 @@ def score(net, tape, run, reach, dev):
 
 def main():
     ap = argparse.ArgumentParser(description="what the depth read says on a tape it was not fitted on, beside the game's telemetry (evaluation only; nothing here is fitted or kept): where its frontier "
-                                             "lies, depth's rank agreement with the earliest tick any reference body stood in the same 400-unit cell, and what would be paid, the change of height "
-                                             "(depth past the frontier less the way there): by zone, over 3 s on the way in, the way back, standing still with the pad or the camera moving, into and "
-                                             "out of the moat, toward the King, at gate contacts, and summed over each body")
+                                             "lies, depth's rank agreement with the earliest tick any reference body stood in the same 400-unit cell, whether the same 400-unit cell reads the same "
+                                             "early and late in a scene and after a hurt or a counter rise (a read that does not is a clock, R895), and what would be paid, the change of the way "
+                                             "there: by zone, over 3 s on the way in, the way back, standing still with the pad or the camera moving, into and out of the moat, toward the King, at "
+                                             "gate contacts, and summed over each body")
     ap.add_argument("--ckpts", nargs="+", required=True)
     ap.add_argument("--tape", required=True)
     ap.add_argument("--run", required=True, help="that tape's actor run folder, for its telemetry")
