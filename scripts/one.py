@@ -433,7 +433,7 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.plan)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth)
                 loss = a.forecast * l_f + l_rl + l_d
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
@@ -513,7 +513,6 @@ def args(argv=None):
     g.add_argument("--pi-lr", type=float, default=5e-5)
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
-    g.add_argument("--plan", type=float, default=0.0, help="weight of the pull of the policy toward the pads whose forecast, held for 1.6 s, gains most height; 0 until the forecast's pads pass their bar")
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)

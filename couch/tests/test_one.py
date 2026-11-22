@@ -5,9 +5,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from couch.agent.one import (AWAY, BINS, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GAIN, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
+from couch.agent.one import (AWAY, BINS, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
-                             plan_loss, policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, unroll, vtrace)
+                             policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, unroll, vtrace)
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -453,7 +453,7 @@ def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resu
     assert all(sum(float((after[k] - before[k]).abs().sum()) for k in after if k.startswith(pre)) > 0 for pre in PARTS.values())
     published = torch.load(pool / "policy.pt", weights_only=False)
     assert published["updates"] == 3 and all(torch.equal(v, after[k]) for k, v in published["net"].items())
-    assert any(r.get("r_sum", 0) >= 50 for r in rows) and all(k in rows[-1] for k in ("f1", "c1", "f4", "hind", "kl", "g_body", "g_pi", "g_v", "g_d", "o_hurt", "d_loss", "h_gain"))
+    assert any(r.get("r_sum", 0) >= 50 for r in rows) and all(k in rows[-1] for k in ("f1", "c1", "f4", "hind", "kl", "g_body", "g_pi", "g_v", "g_d", "o_hurt", "d_loss", "h_here"))
     learn(args(["--run", str(tmp_path / "again"), "--ckpt", str(tmp_path / "learn" / "net.pt"), "--updates", "2", "--objective-pay", "5", *common]))
     again = torch.load(tmp_path / "again" / "net.pt", weights_only=False)
     assert again["updates"] == 5 and again["rows"] == 520 and again["budget"] == state["budget"] - 2 * 64
@@ -596,27 +596,3 @@ def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_deat
     back = (SPAN + 6 + SPAN - 1) - (SPAN + 4)
     worth = 0.5 * float(torch.exp(torch.tensor(-back / LEAD)))
     assert 0 < alive < late and abs(float(late - alive) - (0.5 - worth)) < 0.01
-
-
-def test_the_plan_pulls_the_policy_toward_the_pad_the_forecast_says_gains_most_height():
-    torch.manual_seed(0)
-    net = lively(Net("S", ctx=32))
-    P, T = EFF, 12
-    bt = random_window(2, P + T + 1)
-    with torch.no_grad():
-        net.out.weight.zero_()
-        net.out.bias.zero_()
-        net.roll.weight_ih.zero_()
-        net.roll.weight_hh.zero_()
-        net.roll.bias_hh.zero_()
-        net.roll.bias_ih.zero_()
-        net.roll.weight_ih[2 * 512, 3] = 8.0
-        net.roll.weight_ih[2 * 512 + 1, STICK + 1] = 8.0
-        net.out.weight[GAIN, 0], net.out.weight[GAIN, 1] = 4.0, 4.0
-    h = unroll(net, bt)
-    q = parts(net, TwoHot(), bt, h, P, PRICES, 0.99)
-    loss, st = plan_loss(net, bt, h, q["lg"], P, anchors=T, gen=torch.Generator().manual_seed(1))
-    assert st["plan_spread"] > 0 and st["plan_best_over_taken"] > 0 and float(loss) > 0
-    pull, = torch.autograd.grad(loss, [net.pi[2].bias])
-    assert int(pull[:STICK].argmin()) == 3 and int(pull[STICK:NA].argmin()) == 1 and (pull[STICK:NA].abs() > 1e-4).sum() == 1
-    assert abs(rl_loss(net, TwoHot(), bt, h, P, PRICES, plan=0.5)[1]["plan"] - float(loss)) < 1e-4 and "plan" not in rl_loss(net, TwoHot(), bt, h, P, PRICES)[1]

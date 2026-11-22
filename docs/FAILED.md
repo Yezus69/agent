@@ -1,11 +1,19 @@
 # Failed ideas and measured failure modes
 
-- **The forecast picks the pad: a pull of the policy toward the pads whose forecast gains most of the paid read (R888, 11-21, offline gate on 6,264 freshly drawn pads of two tapes never fitted; `--plan`, default 0).**
+- **A frontier mark that rises faster than it falls, and a count of every scene change as depth (R889, 11-21, live1 stopped at minute 12, then d7-d9 offline).** To stop the mark sagging in the first minutes from power-on
+  it was made to rise at 0.01 and fall at 0.0002 an update: in ten minutes of live learning it climbed from 251 to 295 units, past everything the bodies reach; arrivals fell to 0.1% of ticks and the paid read inverted (painting
+  room 2,250 effective ticks, course 2,915-3,695), which pays staying out of the painting. At 0.002 and 0.0002 it still climbed (252 to 277 in five minutes offline): batches differ in how deep their deepest views are, and any
+  such rule settles at the top of that spread. One slow average (0.0005) does not. The same check showed the second hole: counting every dark run, the view after a death in the course or after leaving it has the most scene
+  changes behind it, so it would become the frontier and dying would be paid. Telling a return from a new scene by the mean frame token (cosine distance 0.1252, against all the session's earlier views, over the next 30 s) does
+  not close it: after a death in the course the respawn looks new in 42% of 26 cases, after a death on the grounds in 70% of 20, while 98% of 81 first castle entries look new. What closes it: a frontier view must be one normally
+  seen at least 30 s into its scene, which the moment after a death or an exit never is. Grade the running learner's own read on its own tape in the first ten minutes of any paid run (`scripts/depth_read.py` on `pool/policy.pt`).
+
+- **The forecast picks the pad: a pull of the policy toward the pads whose forecast gains most of the paid read (R888, 11-21, offline gate on 6,264 freshly drawn pads of two tapes never fitted).**
   The roll is asked how the paid read (the discounted chance of reaching the frontier, as an effective time) will change in 1.6 s under the pads played. After 17 minutes of fitting its error is 6.339 against 6.350 for predicting
   no change; its pad-specific part (the forecast with the pads played less the forecast with other anchors' pads) correlates 0.103 with what followed and has the right sign 54.8% of the time where it is largest. Bars declared
   before the read: 0.2 and 60%. Why: the read moves by a 20-second sd in 1.6 s from its own jitter (a 1.5% change of a chance with a 2,000-tick lead is 30 ticks), so the target is noise at that horizon; a pad's real effect on
-  it is a tick or two. The sixth consequence head on record that knows the scene and not the choice. The code is in the tree and off; revisit only with a read that is quiet at the horizon it is asked about (a shorter lead
-  near the frontier) and judge it on the same choice test in `scripts/one_surgery.py`.
+  it is a tick or two. The sixth consequence head on record that knows the scene and not the choice. The pull, its forecast target and the choice test left the tree after the gate (they are at commit ae9f6c61: `plan_loss`, `--plan`,
+  `choice` in `scripts/one_surgery.py`); revisit only with a read that is quiet at the horizon it is asked about (a shorter lead near the frontier) and judge it on that choice test.
 
 - **Depth as travel time alone, and four ways of fitting a "fastest ever" (11-21, runs/lab/One-dense/20261121, d1-d4 and fit1-fit2, offline on 140 body-hours of token tapes, graded on the head's exam tape with scripts/depth_read.py).**
   A learner-side read of a view's depth as the shortest own time from power-on, to mark the furthest 1% of play as the frontier. (1) A low expectile (0.05) of bootstrapped bounds, depth(later) <= depth(earlier) + elapsed:
