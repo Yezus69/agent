@@ -495,9 +495,11 @@ def test_a_scene_change_is_a_dark_run_and_the_count_starts_at_power_on():
     first[1, 10] = True
     lit[1, 15:19] = False
     lit[2, 0:2] = False
-    age = torch.tensor([[2, 40, 0], [-1, -1, -1], [1, 7, 1]])
-    hops, into, known = scenes(lit, first, age)
-    assert DARK == 3 and hops[0].tolist() == [2] * 8 + [3] * 18 + [4] * 4 and into[0, :9].tolist() == [41, 42, 43, 44, 45, 46, 47, 48, 0] and into[0, 26:].tolist() == [0, 1, 2, 3] and known[0].all()
+    age, cut = torch.tensor([[2, 40, 0], [-1, -1, -1], [1, 7, 1]]), torch.zeros(3, L, dtype=torch.bool)
+    cut[0, 27], cut[1, 5] = True, True
+    hops, into, known = scenes(lit, first, age, cut)
+    assert DARK == 3 and hops[0].tolist() == [2] * 8 + [3] * 18 + [4] * 4 and into[0, :9].tolist() == [41, 42, 43, 44, 45, 46, 47, 48, 0] and into[0, 26:].tolist() == [0, 1, 2, 3]
+    assert known[0, :28].all() and not known[0, 28:].any() and known[2].all()
     assert not known[1, :10].any() and known[1, 10:].all() and hops[1, 10:].tolist() == [0] * 9 + [1] * 11 and into[1, 10:20].tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 0]
     assert hops[2].tolist() == [1, 1] + [2] * 28 and into[2, :4].tolist() == [8, 9, 0, 1]
 
@@ -510,8 +512,9 @@ def test_a_window_knows_its_scene_count_and_clock_from_the_tape(tmp_path):
     win = read_window(tp, 1, 20, 8, 4)
     assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"}
     bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, read_window(tp, 0, 6, 8, 4)]).items()}
-    hops, into, known = scenes(bt["lit"], bt["first"], bt["age"])
+    hops, into, known = scenes(bt["lit"], bt["first"], bt["age"], bt["cut"])
     assert hops[0].tolist() == [1] * 13 and into[0].tolist() == list(range(2, 15)) and known.all() and hops[1, 8:].tolist() == [0, 0, 0, 0, 1] and into[1, -1] == 0
+    assert tp.end(40, 50, 0) and tp.age(40, 0).tolist() == [1, 25, 0] and tp.age(41, 0).tolist() == [-1, -1, -1] and tp.age(41, 1).tolist() == [1, 26, 0]
     for t in range(50, 90):
         tick(tp, t)
     assert tp.oldest == 27 and tp.age(60, 0).tolist() == [-1, -1, -1]

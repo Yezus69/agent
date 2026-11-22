@@ -203,7 +203,7 @@ def eased(high, whole):
     return (total[:, EASE:] - total[:, :-EASE]) / (n[:, EASE:] - n[:, :-EASE]).clamp(min=1)
 
 
-def scenes(lit, first, age):
+def scenes(lit, first, age, cut):
     L = lit.shape[1]
     i = torch.arange(L, device=lit.device)
     dark = (~lit).long().cumsum(1)
@@ -212,9 +212,9 @@ def scenes(lit, first, age):
     change = lit & (torch.cat([age[:, 2:3].clamp(min=0), run[:, :-1]], 1) >= DARK) & ~first
     last = torch.where(change | first, i, -1).cummax(1).values
     born = torch.where(first, i, -1).cummax(1).values
-    count = change.long().cumsum(1)
-    hops = torch.where(born >= 0, count - count.gather(1, born.clamp(min=0)), age[:, :1] + count)
-    return hops, torch.where(last >= 0, i - last, age[:, 1:2] + 1 + i), (born >= 0) | (age[:, :1] >= 0)
+    at, count, dead = born.clamp(min=0), change.long().cumsum(1), F.pad(cut[:, :-1].long().cumsum(1), (1, 0))
+    hops = torch.where(born >= 0, count - count.gather(1, at), age[:, :1] + count)
+    return hops, torch.where(last >= 0, i - last, age[:, 1:2] + 1 + i), torch.where(born >= 0, dead == dead.gather(1, at), (age[:, :1] >= 0) & (dead == 0))
 
 
 class Net(nn.Module):
@@ -496,7 +496,7 @@ def depth_loss(net, bt):
         come, go, stayed = net.depth.read(y)
         i = torch.arange(L, device=y.device)
         whole = lit & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :L])
-        hops, into, known = scenes(lit, bt["first"], bt["age"])
+        hops, into, known = scenes(lit, bt["first"], bt["age"], cut)
         timed = whole & known
         arrived = whole & (bt["ev"][..., 0] > 0)
         if (whole & stayed).any():
@@ -600,7 +600,7 @@ class Tape:
     def age(self, t, body):
         rows = np.arange(self.oldest, t)
         born = np.flatnonzero(np.asarray(self.first[rows % self.c, body]))
-        if not len(born):
+        if not len(born) or np.asarray(self.cut[rows[born[-1]:] % self.c, body]).any():
             return np.full(3, -1, np.int64)
         lit = np.asarray(self.lit[rows[born[-1]:] % self.c, body])
         dark = np.cumsum(~lit)
