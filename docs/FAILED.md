@@ -1,5 +1,20 @@
 # Failed ideas and measured failure modes
 
+- **Direction inside the course from the agent's own arrival order, and from a teacher's reading of frames (R931-R941; 11-22 evening, card One-geo, all offline, bars written first in
+  `runs/lab/One-geo/20261122/RULE.txt`; one ten-minute frozen gather run, no paid run).** (1) *The frontier as the deepest twentieth of views by how early into a visit they are first reached*, read perfectly
+  from telemetry on the branch's own play: the nearest such cell is on the route for 15 to 30% of course ticks; the rest are ledges in the lower course. A rarity-of-place drive, not a direction (R931). (2) *The
+  teacher grading stretches.* Asked for one number per thumbnail stretch through the plain CLI it is noise (-0.01) and 610 k of 745 k tokens were cached base instructions (R932, R933). Under its 11-16 protocol
+  (own client and instructions, reference moments, dense stretches, an answer per frame) it orders the course at zone scale and no finer: rank 0.57 on thumbnails, 0.47 at full resolution, 0.13 when shown a
+  whole visit a frame every 10 s; pairwise it judges field, ledges and grassy hills less far than the gate front 11 times of 11 and the ball slope less far 2 of 2 (R933, R936-R938). The open model on this box
+  scores 0.03 (R934). A model with tools that pages through all 426 full-resolution frames of the best life scores -0.16: the body reached the gate through the canyon under the bridges, so a reader that knows
+  the textbook route (bridge, Chain Chomp, gate) keeps it at the course's start (R941). The cause is not pixels, effort or protocol: the iron balls roll from the mountain down the canyon, so canyon, gate,
+  corridor and ball slope all show rock, ramps, bars and balls, and what the teacher knows of the route is words. (3) *A local read of the teacher's label* (ridge on pooled frame tokens) learns it from 652
+  frames and keeps the zone order on unlabelled runs, but moves 2.3 points with a camera turn against a 4-point step, so its change is not paid (R935); and *marking arrival by its top twentieth* would pay a
+  body that climbs the ball slope to come back down, because the slope has labels from one body and reads as field (R940). Rules: grade a mark per tick on the events that define the rung, not by cell medians;
+  a zone order drawn from coordinates is not something a reader of frames can be held to (look at what the zones look like first); read a teacher's own protocol out of the record before calling its label dead,
+  and state which reader, how many turns and how many reasoning tokens a verdict covers; the local model is not to be retried without a new model; a teacher is asked what it can see (rock path against field,
+  the summit, the boss held), never where along a path a view lies.
+
 - **A slow average of the credit head as the fix for a paid run's first minutes, and a distance from the start as a stop line (R928, R930; 11-22, branch `credit`).** In live1's first three minutes the credit head grew as
   large on a tape of 130,000-190,000 rows as it later held on millions, and at minute 12 the published policy was 0.29-0.30 nats from h1 on castle and course windows. A stop line I had set at 0.25 was exceeded; the run was
   not stopped, because the line had been calibrated on a closed tape, which caps movement by construction, and every direct harm read was inside its own line (the departure is recorded in RULE.txt; the run ended with 61 of
