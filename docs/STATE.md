@@ -52,11 +52,13 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   of the one kept climb in its fit, the line pays that climb a tenth of what was judged and stands 0.7 lower on the loop than on the
   slide; a memory of judged states pays the fitted stretches and nothing for the next six seconds of the same climb. (3) The teacher's
   own review notes do not change its view.
-- **Who can see a climb (R963, R964).** The paid teacher judges about 480 of the 115,000 stretches a fleet of 192 bodies makes in an
+- **Who can see a climb (R963-R965).** The paid teacher judges about 480 of the 115,000 stretches a fleet of 192 bodies makes in an
   hour: under one stretch of a run's climbs, at any budget the owner has (one stretch in ten judged is about 15 M tokens an hour). The
   open model on this box answers 22 stretches a second and says "nearer" to everything (right on 0.52 of the slope stretches it commits
-  on; the paid teacher 0.95). What would close the gap is that model trained on the paid teacher's judgements: hours of work, not
-  started, the owner's call. Judged stretches with frames on disk that were picked without telemetry: `dir2` 384, live3's rounds 448,
+  on; the paid teacher 0.95); the other complete one (gemma-4-26b) never says "further" (0.62, R965). Neither sees which way the body
+  goes. What would close the gap is a free model trained on the paid teacher's judgements, right also on ground it has no labels from,
+  which the line was not (R959): hours of work, not started, unproven, the owner's call. Unmeasured: what the paid teacher says of the
+  game's own way up from the Chomp plateau, which first leads away from the mountain. Judged stretches with frames on disk that were picked without telemetry: `dir2` 384, live3's rounds 448,
   live4's 64, in all 896. Never fitted on: `dir1` (120, it stays the test set), the kept climb's 16, the `climb_*` images in
   `judge_local/`, `quarantine_telemetry_picked/`, and the stretches of live2 and of the two smokes.
 - **What a solution for any star still lacks in this branch (R962):** the goal file and the teacher's context line are text written
