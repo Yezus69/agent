@@ -31,7 +31,7 @@ MARGIN = 64
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind.", "out.")
+WORLD = ("roll", "dec.", "hind.", "out.", "gain.")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
@@ -254,10 +254,12 @@ class Net(nn.Module):
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth()
+        self.gain = nn.Linear(ROLL, len(HORIZONS))
+        self.register_buffer("gain_sd", torch.ones(()))
         self.register_buffer("way", torch.zeros(d))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out):
+        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -502,6 +504,43 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         if depth is not None and len(placed):
             st["h_here"] = float(placed.mean())
     return loss, st
+
+
+def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None, shuffle=False):
+    B, L = bt["lit"].shape
+    T, dev, H = L - P - 1, h.device, max(HORIZONS)
+    with torch.no_grad():
+        r = parts(net, th, bt, h, P, prices, gamma, depth)["r"].float()
+        rows = P + torch.stack([torch.randperm(T - H, device=dev, generator=gen)[:anchors] for _ in range(B)])
+        valid = forecast_pairs(bt, P, rows)[1]
+        b = torch.arange(B, device=dev)
+        pads = bt["pad"][b[:, None, None], rows[..., None] + torch.arange(H, device=dev)].flatten(0, 1)
+        if shuffle:
+            pads = pads[torch.randperm(len(pads), device=dev, generator=gen)]
+        total = F.pad(r.cumsum(1), (1, 0))
+        paid = total[b[:, None, None], rows[..., None] - P + torch.tensor(HORIZONS, device=dev)] - total[b[:, None], rows - P][..., None]
+        if int(valid[..., -1].sum()) > 8:
+            net.gain_sd.lerp_(paid[..., -1][valid[..., -1]].std().clamp(min=1e-4), 0.01)
+        sd = net.gain_sd.clamp(min=1e-4)
+    said = net.gain(forecast(net, h[b[:, None], rows].detach().flatten(0, 1), pads)[1]).float().view(B, -1, len(HORIZONS), len(HORIZONS)).diagonal(dim1=-2, dim2=-1)
+    if not valid.any():
+        return h.sum() * 0, {}
+    loss = F.smooth_l1_loss(said[valid], (paid / sd)[valid])
+    with torch.no_grad():
+        far, want = said[..., -1][valid[..., -1]] * sd, paid[..., -1][valid[..., -1]]
+        st = {"plan_loss": float(loss), "plan_sd": float(sd), "plan_r2": float(1 - (far - want).square().mean() / want.var().clamp(min=1e-9)) if len(want) > 8 else 0.0}
+    return loss, st
+
+
+@torch.no_grad()
+def plan(net, h, hold=max(HORIZONS)):
+    n = h.shape[0]
+    s = torch.tanh(net.roll_in(h))[:, None].expand(-1, STICK, -1).reshape(n * STICK, -1)
+    pad = F.one_hot(torch.arange(STICK, device=h.device), NA).to(s.dtype).repeat(n, 1)
+    for _ in range(hold):
+        s = net.roll(pad, s)
+    said = net.gain(s).float()[:, -1].view(n, STICK)
+    return said - said.mean(1, keepdim=True)
 
 
 def depth_loss(net, bt):
