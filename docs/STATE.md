@@ -13,6 +13,27 @@ One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
 
+**The night of 11-22 (card One-summit, R952-R956, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
+and result in order).** Direction inside the course now has a source, and the learner acts on it:
+- **A yardstick** (evaluation only): the walk distance to the King over the game's own collision mesh, and progress along the game's
+  own race route (`walk.py`, `route.py` in the card). Spawn 47,537 units; the credit network's median body gets no nearer than 37,384;
+  84% of its course time is below height 100; nobody had stood above about 2,000 of 4,242. `scripts/summit.py`'s `summit_visits` and
+  `nearest_king` count ticks in the air and are not to be trusted (R952).
+- **A question the teacher answers well**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
+  that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; it
+  says 0 on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953).
+- **The student is a line through the network's own state** (384 numbers, `net.way`), refitted by `scripts/teach.py` each round so that
+  its rise over every judged stretch matches the judgement; `--taught-pay` pays its change from tick to tick, never across a dark run.
+  A read of frames memorised instead (R954). The lineage's judged stretches are in `runs/core/one/taught` (full tape windows).
+- **Control**: on the frozen start policy's own play, the line's pay turns the stick up the mountain route at its foot (0.46 of the
+  stick's odds, from 0.10); the same line with shuffled coefficients -0.03; no taught pay 0.09 (R956).
+- **In play (live3, 55 paid minutes, lock-step, beside two frozen control actors; a training-time read)**: time on the route's lower
+  slope 12 to 15 times the controls' by the third session; 8 paid bodies passed the top of the first slope and no control body; one ran
+  the first loop and took the warp to height 3,835, two crossed the notch on foot and reached 2,886, 1,820 from the King. Deaths three
+  to four times the controls'. No body on the summit, no King, no star (R955). All eight climbers went up by way of the gate side, which
+  the teacher calls "back"; as the pay drew bodies off it the long climbs stopped.
+No frozen real-time exam of any of this has been run yet: none of it is a claim about the agent.
+
 **The same network in lock-step (R937, R944; a training-time rate, not an exam), consistent with the exam:** 64 frozen
 bodies, 15 game minutes: course share 0.78, moat 0.03; 37 bodies with a gate contact (143 contacts, 8.9 a body-hour
 against the exam's 9.1); 5 bodies passed, 26 times between them (the exam: 2 of 24, 8 times); every slope touch is one
