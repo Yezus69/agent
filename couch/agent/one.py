@@ -20,6 +20,7 @@ HK = 32
 SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
+STRETCH = 61
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
 LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
@@ -30,11 +31,11 @@ MARGIN = 64
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind.", "out.")
+WORLD = ("roll", "dec.", "hind.", "out.", "gain")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
-DEPTH = ("depth.",)
+DEPTH = ("depth.", "way")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -209,6 +210,13 @@ def eased(high, whole):
     return (total[:, EASE:] - total[:, :-EASE]) / (n[:, EASE:] - n[:, :-EASE]).clamp(min=1)
 
 
+def paces(read, lit, whole):
+    run = F.pad(lit.long().cumsum(1), (SPAN, 0))
+    clear = whole & (run[:, SPAN:] - run[:, :-SPAN] == SPAN)
+    level = eased(read, clear)
+    return (level[:, 1:] - level[:, :-1]) * (clear[:, 1:] & clear[:, :-1])
+
+
 def scenes(lit, first, age, cut):
     L = lit.shape[1]
     i = torch.arange(L, device=lit.device)
@@ -246,9 +254,12 @@ class Net(nn.Module):
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth()
+        self.gain = nn.Linear(ROLL, len(HORIZONS))
+        self.register_buffer("gain_sd", torch.ones(()))
+        self.register_buffer("way", torch.zeros(d))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out):
+        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -493,6 +504,45 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         if depth is not None and len(placed):
             st["h_here"] = float(placed.mean())
     return loss, st
+
+
+def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None, shuffle=False):
+    B, L = bt["lit"].shape
+    T, dev, H = L - P - 1, h.device, max(HORIZONS)
+    if T <= H:
+        return h.sum() * 0, {}
+    with torch.no_grad():
+        r = parts(net, th, bt, h, P, prices, gamma, depth)["r"].float()
+        rows = P + torch.stack([torch.randperm(T - H, device=dev, generator=gen)[:anchors] for _ in range(B)])
+        valid = forecast_pairs(bt, P, rows)[1]
+        b = torch.arange(B, device=dev)
+        pads = bt["pad"][b[:, None, None], rows[..., None] + torch.arange(H, device=dev)].flatten(0, 1)
+        if shuffle:
+            pads = pads[torch.randperm(len(pads), device=dev, generator=gen)]
+        total = F.pad(r.cumsum(1), (1, 0))
+        paid = total[b[:, None, None], rows[..., None] - P + torch.tensor(HORIZONS, device=dev)] - total[b[:, None], rows - P][..., None]
+        if int(valid[..., -1].sum()) > 8:
+            net.gain_sd.lerp_(paid[..., -1][valid[..., -1]].std().clamp(min=1e-4), 0.01)
+        sd = net.gain_sd.clamp(min=1e-4)
+    said = net.gain(forecast(net, h[b[:, None], rows].detach().flatten(0, 1), pads)[1]).float().view(B, -1, len(HORIZONS), len(HORIZONS)).diagonal(dim1=-2, dim2=-1)
+    if not valid.any():
+        return h.sum() * 0, {}
+    loss = F.smooth_l1_loss(said[valid], (paid / sd)[valid])
+    with torch.no_grad():
+        far, want = said[..., -1][valid[..., -1]] * sd, paid[..., -1][valid[..., -1]]
+        st = {"plan_loss": float(loss), "plan_sd": float(sd), "plan_r2": float(1 - (far - want).square().mean() / want.var().clamp(min=1e-9)) if len(want) > 8 else 0.0}
+    return loss, st
+
+
+@torch.no_grad()
+def plan(net, h, hold=max(HORIZONS)):
+    n = h.shape[0]
+    s = torch.tanh(net.roll_in(h))[:, None].expand(-1, STICK, -1).reshape(n * STICK, -1)
+    pad = F.one_hot(torch.arange(STICK, device=h.device), NA).to(s.dtype).repeat(n, 1)
+    for _ in range(hold):
+        s = net.roll(pad, s)
+    said = net.gain(s).float()[:, -1].view(n, STICK)
+    return said - said.mean(1, keepdim=True)
 
 
 def depth_loss(net, bt):
@@ -761,7 +811,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"depth": 0.0} | prices
+    return {"depth": 0.0, "taught": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -791,9 +841,10 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
+    said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain,
-                disc=gamma * continuing.float(), gain=gain)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
+                disc=gamma * continuing.float(), gain=gain, said=said)
 
 
 @torch.no_grad()
@@ -838,4 +889,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
               "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
         if depth is not None:
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
+            st["said"] = float((q["said"] * vm).sum() / nv) * (STRETCH - 1)
+            st["said_abs"] = float((q["said"].abs() * vm).sum() / nv) * (STRETCH - 1)
     return loss, st

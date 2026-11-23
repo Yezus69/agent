@@ -18,8 +18,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
-                             load_net, mem_tick, own_policy, pick_windows, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+                             load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
@@ -36,14 +36,14 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, taught=a.taught_pay)
 
 
 def taught_prices(state):
     if "prices" in state:
         return priced(state["prices"])
     r = state.get("recipe")
-    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0) if r else None
+    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0, taught=0.0) if r else None
 
 
 class RecordingWriter:
@@ -135,8 +135,9 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True,
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None}) if tape_root is not None else None
-    judge, archive = game.Judge(run), Archive(run, a.archive) if a.archive else None
+    judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
+    planners = (torch.arange(n, device=dev) % 2 == 0).float() if a.plan_half else torch.ones(n, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
@@ -147,7 +148,10 @@ def _play(a):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
-            return net.act(h.float(), ef, held).float(), m, was
+            lg = net.act(h.float(), ef, held).float()
+            if a.plan > 0:
+                lg[:, :STICK] += a.plan * plan(net, h.float()) * planners[:, None]
+            return lg, m, was
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -369,13 +373,18 @@ def learn(a):
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
-    kept = Kept(pool / "kept")
+    kept, way_at = Kept(pool / "kept"), 0
     tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
 
     def scan():
-        nonlocal rows, budget
+        nonlocal rows, budget, way_at
+        f = pool / "way.pt"
+        if f.exists() and f.stat().st_mtime_ns != way_at:
+            way_at = f.stat().st_mtime_ns
+            with torch.no_grad():
+                net.way.copy_(torch.load(f, map_location=dev, weights_only=False)["way"])
         for m in sorted(pool.glob("*/meta.json")):
             name = m.parent.name
             if name not in tapes:
@@ -433,7 +442,8 @@ def learn(a):
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
                     l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt)
-                loss = a.forecast * l_f + l_rl + l_d
+                    l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth)
+                loss = a.forecast * l_f + l_rl + l_d + l_p
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -446,7 +456,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_d | st_rl | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
+                    for k, v in (st | st_d | st_rl | st_p | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
@@ -461,7 +471,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "way": round(float(net.way.norm()), 4)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
@@ -497,12 +507,16 @@ def args(argv=None):
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
+    g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
+    g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
+    g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies plan, so the odd ones are the same session's control")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
+    g.add_argument("--taught-pay", type=float, default=0.0, help="price of a stretch of play a teacher would call clearly nearer the goal, by the change from tick to tick of a line through the network's own state (pool/way.pt) that scripts/teach.py refits so that its rise over each stretch the teacher judged matches the judgement; a way back costs what the way there paid, and a change of scene pays nothing")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)

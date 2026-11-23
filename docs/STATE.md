@@ -21,7 +21,7 @@ not known (R974), and no live arm on that pay was run. A candidate pay can now b
 offline in seven minutes: re-price a tape with its change (`runs/lab/One-move/20261123/reprice.py`), fit (`house2.py`), read the aim beside a
 permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow or its credit noise, read them with this.
 
-**11-23 evening (R975-R980; branches `guide` and `plan`, not merged): a signal from the screen that takes bodies to the upper level, mostly
+**11-23 evening (R975-R980; in core since that evening on the owner's word, D084, with 547 GB of disk freed): a signal from the screen that takes bodies to the upper level, mostly
 through the shut bars by the wall glitch, and a frozen exam that shows part of it.** [R980 corrects this block: by the way taken, g1's 61
 bodies on the upper level are 14 by the seesaw and 52 by the bars (controls 3 and 13); the exam's 8 of 24 all came by the bars (2 also by the
 seesaw). And the notes that seeded the run were written from moments telemetry picked as "in the course": an H1 departure I had not announced.] The teacher was given what a player has: it is shown what followed a stretch (30 and 60 s later),
@@ -40,7 +40,7 @@ to those judgements and paid as on 11-22.
   against 0.11 with the pads shuffled; 0.31 against 0.04 on the agent's own pay), and its best cell is within 45 degrees of the true way on 60%
   of ticks where a policy trained on the same pay reads 45%. Live, leaning the stick by it on half the bodies did not beat the other half in 55
   minutes (32 against 29 on the upper level; bar 1.3 times; R978); the other half was no clean control, since one learner feeds both (R980).
-- Disk: 6 GB free. No run fits until space is freed.
+- Disk: 517 GB free after the cleanup of 11-23 (`runs/CLEANUP_LOG.md`).
 
 **11-23 afternoon, later (R972): a redesign was gated before building and failed both gates.** The owner, 12:35: "re look at full
 architecture ... planning and imagination and search and LLM and all together ... an 8 year old boy ... all different instance of agent need
@@ -219,7 +219,7 @@ A restart is a power-on for the network: its view and memory are cleared, in the
 Counters are not a drive (owner, 11-21). Hurt and death prices exist as flags and default to zero: a death is already
 priced by the way back; a hurt is priced by nothing.
 
-Not built: **a signal inside a scene** (the gate, the slope, the summit, the boss); nothing reads the brief and no
+[11-23: a teacher's line through the network's state now pays inside the course under `TEACH=1` (R975), and a look ahead through the latent roll can lean the stick (`--plan`, R976, R978); the paragraph below is the state before that.] Not built: **a signal inside a scene** (the gate, the slope, the summit, the boss); nothing reads the brief and no
 teacher is in the tree; the forecast does not pick a pad (its pad-specific part correlated 0.10 with what followed, bar
 0.2, R888). A known cost of first-life labels: they thin out where deaths are frequent, which is where a frontier is.
 
@@ -360,14 +360,14 @@ is renewed.
 
 ## Next
 
-**As of 11-23 evening (R975-R979): the rung is the upper level to the mountain path.** The loop on branch `guide` (`TEACH=1 scripts/train.sh`,
+**As of 11-23 evening (R975-R980): the rung is the upper level to the mountain path.** The teacher loop (`TEACH=1 scripts/train.sh`,
 store `runs/core/one/guided`; the 11-22 store `runs/core/one/taught` pays the slide and is not read) takes bodies to the upper level and stops
 there. What stops it, as read (R977): a visit to the upper level lasts 16 s and ends in the trench; the path beyond kills; the notes then say
 "never worked"; bodies wait at the closed bars for the wall glitch. Next, in order: (0) whether the line pays a camera turn (camera-button odds doubled in g1; R905, R935), before any run; (1) what the bodies
 do in those 16 seconds, from frames, before any change; (2) the planner where it should matter (edges and rolling balls): its forecast also holds hurt and death, which the plan
 does not use yet, and it leaned the stick from a head that was still being fitted; (3) the teacher's judgement of the upper level, which has
-few records; (4) DeepCrossAttention in the brain (arXiv 2502.06785; identical to the present network at initialisation). Merging `guide` and
-`plan` into core is the owner's call. The paragraph below was the state at mid-afternoon.
+few records; (4) DeepCrossAttention in the brain (arXiv 2502.06785; identical to the present network at initialisation). Both branches are in
+core (D084); the look ahead is off unless `--plan` is given. The paragraph below was the state at mid-afternoon.
 
 **As of 11-23 afternoon (R971, R972, R974): on open ground the learner follows a right tick-by-tick pay within minutes; no pay from the screen
 is yet both right and local; at the seesaw nothing is known under a right pay.**
@@ -481,6 +481,8 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
 
 ```bash
 CONTROL=2 scripts/train.sh RUN CKPT MINUTES [ACTORS=2] --depth-pay 0.5 --ratio 8  # learner + actors + frozen controls, then surgery and ladder
+TEACH=1 CONTROL=2 CONTROL_TAPE=0 TEACH_ARGS="--first 3 --every 4" scripts/train.sh RUN CKPT 55 2 --depth-pay 0.5 --taught-pay 5 --ratio 8  # the same with the teacher (as g1, R975); ACTOR_ARGS="--plan 2 --plan-half 1" adds the look ahead on the even bodies
+# a 55-minute run writes about 38 GB (two learning tapes); say the free disk before a launch
 scripts/exam.sh RUN CKPT SEED                                                    # the King exam; writes RUN/row.json
 ~/venvs/gpu/bin/python scripts/one_surgery.py --start A --end B --tapes TAPE...  # what a run changed
 ~/venvs/gpu/bin/python scripts/depth_read.py --ckpts A --tape TAPE --run RUN --reference RUN...  # the depth read beside telemetry

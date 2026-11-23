@@ -1,0 +1,326 @@
+import argparse
+import glob
+import io
+import json
+import os
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from couch.agent.one import SPAN, STRETCH, Net, Tape, read_window, stack_windows, unroll
+from couch.agent.s2 import S2
+from couch.configs import load
+
+REPO = Path(__file__).resolve().parents[1]
+BASE = ("You are an expert video-game analyst. You look carefully at every image you are given, frame by frame, and reason about what each "
+        "one shows and how the frames connect in time before you answer. You answer with the requested JSON only.")
+DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
+SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "place": {"type": "string"}, "next": {"type": "string"},
+          "gain": {"type": "integer", "enum": [-2, -1, 0, 1, 2]}, "known": {"type": "boolean"}}, "required": ["row", "place", "next", "gain", "known"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
+AFTER = {"type": "object", "properties": {"moments": {"type": "array", "items": {"type": "object", "properties": {"moment": {"type": "integer"}, "reached": {"type": "string", "enum": ["yes", "no", "unclear"]},
+         "after": {"type": "string"}}, "required": ["moment", "reached", "after"], "additionalProperties": False}}}, "required": ["moments"], "additionalProperties": False}
+NOTES = {"type": "object", "properties": {"notes": {"type": "string"}}, "required": ["notes"], "additionalProperties": False}
+LATER = (300, 600)
+STEP, K, ROWS, PER, GROUP, BURN = 20, 4, 12, 3, 4, 448
+
+
+def prompt(context, goal, rows, notes):
+    known = f" Notes the player has kept from their own earlier play in this level (their own findings; judge with them in mind): {notes}" if notes else ""
+    return (context + f" The player's goal now is the star \"{goal}\".{known} The images show {rows} short stretches of the player's own play at the game's full resolution, one per row, numbered at "
+            f"the left; the numbering runs on from image to image. Each row is {K} frames in time order, one every {STEP / 10:g} seconds, oldest on the left; the rows are unrelated moments, often "
+            "of different lives. For every row say where the player is at the end of the stretch in a few words (place); the nearest place or thing the player should get to next from there to "
+            "make progress toward that star, in a few words (next); whether over the stretch the player got closer to that next place (gain): 2 clearly closer, 1 probably closer, 0 no real "
+            "change or it cannot be told, -1 probably further away, -2 clearly further away; and whether the notes above already settle what to head for from that place (known: true or false; "
+            "false when there are no notes). Judge by where Mario gets to over the stretch, not by the camera angle, his health or his lives. Answer with JSON "
+            "{\"rows\": [{\"row\": ..., \"place\": ..., \"next\": ..., \"gain\": ..., \"known\": ...}, ...], one entry per row.")
+
+
+def what_followed(context, goal, heads):
+    said = " ".join(f"Moment {k + 1}: the player was at \"{place}\" and the next place to get to was judged to be \"{nxt}\"." for k, (place, nxt) in enumerate(heads))
+    return (context + f" The player's goal now is the star \"{goal}\". The images show {len(heads)} moments of the player's own play at the game's full resolution, one image per moment, in order. "
+            f"In each image the three rows are the SAME life: row a first, row b {LATER[0] // 10} seconds after row a, row c {LATER[1] // 10} seconds after row a (the labels at the left give the "
+            f"moment's number and the row's letter). Each row is {K} frames in time order, one every {STEP / 10:g} seconds, oldest on the left. {said} For every moment say whether by rows b and c "
+            "the player got to that next place (reached: yes, no or unclear) and what happened in rows b and c, in a few words (after). Answer with JSON "
+            "{\"moments\": [{\"moment\": ..., \"reached\": ..., \"after\": ...}, ...], one entry per moment.")
+
+
+def reflect(context, goal, records):
+    lines = "\n".join(f"{i + 1}. at: {r['place']} | headed for: {r['next']} | got there: {r['reached']} | then: {r['after']}" for i, r in enumerate(records))
+    return (context + f" The player's goal is the star \"{goal}\". Below are {len(records)} records from the player's own earlier play: where the player was, what they should have headed for next "
+            "as it looked then, whether they got there within a minute, and what happened. Write the notes a careful player would keep from these records to play better: which places lead on "
+            "and which do not, which ways were tried and failed and how often, and where to head from each place instead. State only what the records show, with counts; say plainly when "
+            "something has been tried many times and never worked; do not add anything you know about this game from elsewhere. At most 1,500 characters. Answer with JSON {\"notes\": ...}.\n\n" + lines)
+
+
+def sheet(stretches, first=1, labels=None):
+    rows = []
+    for n, fs in enumerate(stretches):
+        tiles = [cv2.resize(np.ascontiguousarray(f), (320, 240), interpolation=cv2.INTER_NEAREST) for f in fs]
+        row = np.concatenate(sum([[t, np.full((240, 6, 3), 255, np.uint8)] for t in tiles], [])[:-1], 1)
+        tag = np.full((240, 56, 3), 0, np.uint8)
+        text = labels[n] if labels else str(first + n)
+        cv2.putText(tag, text, (4, 134), cv2.FONT_HERSHEY_SIMPLEX, 1.4 if len(text) < 2 else 0.9, (255, 255, 255), 3 if len(text) < 2 else 2, cv2.LINE_AA)
+        rows.append(np.concatenate([tag, row], 1))
+    gap = np.full((10, rows[0].shape[1], 3), 255, np.uint8)
+    return np.concatenate(sum([[r, gap] for r in rows], [])[:-1], 0)
+
+
+class Film:
+    def __init__(self, run):
+        self.dir = Path(run) / "archive"
+
+    def last(self):
+        files = sorted(self.dir.glob("a*.npz"))
+        if not files:
+            return -1
+        with np.load(files[-1]) as z:
+            return int(files[-1].stem[1:]) + (len(z["act"]) - 1) * int(z["stride"])
+
+    def frames(self, body, ticks):
+        out = {}
+        for f in sorted(self.dir.glob("a*.npz")):
+            t0 = int(f.stem[1:])
+            if t0 > max(ticks) or t0 + 600 < min(ticks):
+                continue
+            with np.load(f) as z:
+                n, stride, rows = int(z["n"]), int(z["stride"]), len(z["act"])
+                for t in ticks:
+                    r = (t - t0) // stride
+                    if t0 <= t < t0 + rows * stride and (t - t0) % stride == 0:
+                        out[t] = np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][r * n + body]:z["off"][r * n + body + 1]].tobytes())).convert("RGB"))
+        return [out[t] for t in ticks] if len(out) == len(ticks) else None
+
+
+def candidates(tp, last, since, rng, n):
+    ready, out, seen = tp.ready(), [], set()
+    lo = max(tp.oldest + BURN + 66, since)
+    for _ in range(40 * n):
+        if len(out) >= n:
+            break
+        b = int(rng.integers(tp.n))
+        hi = min(int(ready[b]) - 2, last) - (STRETCH - 1)
+        if hi <= lo:
+            continue
+        t = int(rng.integers(lo // STEP + 1, hi // STEP + 1)) * STEP
+        rows = np.arange(t - SPAN + 1, t + STRETCH) % tp.c
+        if (b, t) in seen or not (np.asarray(tp.lit[rows, b]).all() and np.asarray(tp.ok[rows, b]).all()) or np.asarray(tp.first[rows[1:], b]).any() or np.asarray(tp.cut[rows, b]).any():
+            continue
+        seen.add((b, t))
+        out.append((b, t))
+    return out
+
+
+def window(tp, b, t):
+    return read_window(tp, b, t, STRETCH, BURN)
+
+
+@torch.no_grad()
+def states(net, wins, dev):
+    out = []
+    for i in range(0, len(wins), 8):
+        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([w() if callable(w) else w for w in wins[i:i + 8]]).items()}
+        with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+            h = unroll(net, bt).float()
+        out.append(h[:, BURN:BURN + STRETCH:STEP].cpu().numpy())
+    return np.concatenate(out) if out else np.zeros((0, K, net.d), np.float32)
+
+
+def stored(store, cap):
+    for f in sorted(store.glob("*.npz"), key=lambda f: f.stat().st_mtime)[-cap:]:
+        with np.load(f, allow_pickle=False) as z:
+            if "step" not in z.files or int(z["step"]) == STEP:
+                yield f, {k: z[k] for k in z.files if k not in ("gain", "does", "step")}, float(z["gain"])
+
+
+def line(hm, gain, alpha):
+    pairs = [(a, b) for a in range(K) for b in range(a + 1, K)]
+    X = np.concatenate([hm[:, b] - hm[:, a] for a, b in pairs])
+    y = np.concatenate([gain / 2 * (b - a) / (K - 1) for a, b in pairs])
+    sd = X.std(0) + 1e-6
+    Xs = (X - X.mean(0)) / sd
+    return (np.linalg.solve(Xs.T @ Xs + alpha * np.eye(Xs.shape[1]), Xs.T @ (y - y.mean())) / sd).astype(np.float32)
+
+
+def refit(net, store, dev, alpha, cap):
+    files, hm, gain, part = [], [], [], []
+    for f, win, g in stored(store, cap):
+        files.append(f)
+        gain.append(g)
+        part.append(win)
+        if len(part) == 16:
+            hm.append(states(net, part, dev))
+            part = []
+    hm += [states(net, part, dev)] if part else []
+    if len(files) < 64:
+        return None, {"stretches": len(files)}
+    hm, gain = np.concatenate(hm), np.array(gain, np.float32)
+    fold = np.array([zlib.crc32("-".join(f.stem.split("-")[:-1]).encode()) % 4 for f in files])
+    said = np.zeros(len(gain), np.float32)
+    for k in range(4):
+        if (fold == k).any() and (fold != k).sum() >= 48:
+            said[fold == k] = (hm[fold == k, -1] - hm[fold == k, 0]) @ line(hm[fold != k], gain[fold != k], alpha)
+    sure = gain != 0
+    return line(hm, gain, alpha), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
+                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}
+
+
+def read_net(path, dev):
+    s = torch.load(path, map_location="cpu", weights_only=False)
+    net = Net(s["cfg"]["size"], s["cfg"]["ctx"], s["cfg"].get("button_floor", 0.01))
+    net.load_state_dict(s["net"], strict=False)
+    return net.to(dev).eval(), int(s["updates"])
+
+
+def publish(way, path, **meta):
+    torch.save({"way": torch.as_tensor(way)} | meta, str(path) + ".tmp")
+    os.replace(str(path) + ".tmp", path)
+
+
+def main(a):
+    cfg = load(a.game)["teach"]
+    goal = json.load(open(REPO / cfg["goal"]))["answer"]["star"]
+    run, pool = Path(a.run), Path(a.run) / "pool"
+    store, dev, rng = pool / "taught", torch.device(a.device), np.random.default_rng(a.seed)
+    store.mkdir(parents=True, exist_ok=True)
+    out = run / "teach"
+    out.mkdir(exist_ok=True)
+    (out / "STOP").unlink(missing_ok=True)
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(out / "s2.jsonl"), timeout=900, workers=6, max_weekly=a.max_weekly)
+    book, pending, fresh = store / "notes.txt", [], 0
+    notes = book.read_text().strip() if book.exists() else ""
+    records = [json.loads(x) for x in open(store / "records.jsonl")] if (store / "records.jsonl").exists() else []
+    t0, n, since, rounds, way = time.time(), a.n, {}, 0, None
+    log = lambda row: (open(out / "teach.jsonl", "a").write(json.dumps(row) + "\n"), print(json.dumps(row), flush=True))
+    try:
+        while not (pool / "policy.pt").exists() and not (out / "STOP").exists():
+            time.sleep(1)
+        net, updates = read_net(pool / "policy.pt", dev)
+        way, fit = refit(net, store, dev, a.alpha, a.cap)
+        if way is not None:
+            publish(way, pool / "way.pt", updates=updates, **fit)
+        log({"round": -1, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "fit": fit})
+        while not (out / "STOP").exists() and time.time() - t0 < a.minutes * 60:
+            until = time.time() + (a.first if rounds == 0 else a.every) * 60
+            while time.time() < until and not (out / "STOP").exists():
+                time.sleep(2)
+            if (out / "STOP").exists():
+                break
+            net, updates = read_net(pool / "policy.pt", dev)
+            cands, before = [], s2.tokens
+            ready = [(p, fs) for p in pending for fs in [[p[1].frames(p[2], [p[3] + off + STEP * j for j in range(K)]) for off in (0, *LATER)]]
+                     if all(f is not None for f in fs) and p[0].live(p[3]) and not np.asarray(p[0].first[np.arange(p[3] + 1, p[3] + LATER[-1] + STRETCH) % p[0].c, p[2]]).any()]
+            asked = [(part, s2.ask(what_followed(cfg["context"], goal, [(p[4], p[5]) for p, _ in part]), [sheet(fs, labels=[f"{k + 1}{x}" for x in "abc"]) for k, (_, fs) in enumerate(part)],
+                                   schema=AFTER, key=f"r{rounds}o{g}", scale=1, timeout=900)) for g in range(0, len(ready), GROUP) for part in [ready[g:g + GROUP]]]
+            if ready:
+                cv2.imwrite(str(out / f"after_r{rounds:03d}.jpg"), sheet(ready[0][1], labels=["1a", "1b", "1c"])[..., ::-1])
+            pending = []
+            for part, f in asked:
+                for e in ((f.result() or {}).get("moments", [])):
+                    if not 1 <= int(e["moment"]) <= len(part):
+                        continue
+                    p = part[int(e["moment"]) - 1][0]
+                    records.append({"place": p[4], "next": p[5], "reached": e["reached"], "after": e["after"], "tape": Path(p[0].path).name, "body": p[2], "t": p[3]})
+                    fresh += 1
+                    with open(store / "records.jsonl", "a") as fh:
+                        fh.write(json.dumps(records[-1]) + "\n")
+            if fresh >= a.reflect and len(records) >= a.reflect:
+                ans = s2.ask(reflect(cfg["context"], goal, records[-150:]), [], schema=NOTES, key=f"r{rounds}notes", effort="medium", timeout=900).result()
+                if ans and ans["notes"].strip():
+                    notes, fresh = ans["notes"].strip(), 0
+                    book.with_suffix(".tmp").write_text(notes)
+                    book.with_suffix(".tmp").replace(book)
+                    (out / f"notes_r{rounds:03d}.txt").write_text(notes)
+            for actor in sorted(run.glob("A[0-9]*")):
+                tapes = sorted(glob.glob(str(pool / f"{actor.name}-*")))
+                if not actor.is_dir() or not tapes:
+                    continue
+                tp, film = Tape(tapes[0]), Film(actor)
+                last = film.last()
+                cands += [(tp, film, b, t) for b, t in candidates(tp, last, since.get(tp.key, 0), rng, a.cands // 2)]
+                since[tp.key] = max(since.get(tp.key, 0), last - a.window)
+            if len(cands) < n:
+                continue
+            hm = states(net, [lambda c=c: window(c[0], c[2], c[3]) for c in cands], dev)
+            said = (hm[:, -1] - hm[:, 0]) @ way if way is not None else np.zeros(len(cands), np.float32)
+            top = [int(i) for i in np.argsort(-said)][:n // 2] if way is not None else []
+            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top)][:n - len(top)]
+            picked = [(i, "top") for i in top] + [(i, "even") for i in rest]
+            picked = [picked[i] for i in rng.permutation(len(picked))]
+            wins = {i: window(cands[i][0], cands[i][2], cands[i][3]) for i, _ in picked}
+            jobs, rows, unsure = [], [], []
+            for c in range(0, len(picked), ROWS):
+                part = picked[c:c + ROWS]
+                shown = [cands[i][1].frames(cands[i][2], [cands[i][3] + STEP * j for j in range(K)]) for i, _ in part]
+                keep = [(p, f) for p, f in zip(part, shown) if f is not None]
+                if not keep:
+                    continue
+                imgs = [sheet([f for _, f in keep[i:i + PER]], first=i + 1) for i in range(0, len(keep), PER)]
+                if c == 0:
+                    cv2.imwrite(str(out / f"sheet_r{rounds:03d}.jpg"), imgs[0][..., ::-1])
+                jobs.append(([p for p, _ in keep], s2.ask(prompt(cfg["context"], goal, len(keep), notes), imgs, schema=SCHEMA, key=f"r{rounds}c{c // ROWS}", scale=1, timeout=900)))
+            for part, f in jobs:
+                ans = f.result()
+                for e in (ans or {}).get("rows", []):
+                    if not 1 <= int(e["row"]) <= len(part):
+                        continue
+                    i, how = part[int(e["row"]) - 1]
+                    tp, _, b, t = cands[i]
+                    name = store / f"{tp.key}-{b}-{t}.npz"
+                    does = f"{e['place']} -> {e['next']}"
+                    with open(name.with_suffix(".tmp"), "wb") as fh:
+                        np.savez(fh, gain=np.float32(e["gain"]), does=does, **wins[i])
+                    if how == "even":
+                        unsure.append((not e["known"], (tp, cands[i][1], b, t, e["place"], e["next"])))
+                    name.with_suffix(".tmp").replace(name)
+                    rows.append({"how": how, "gain": int(e["gain"]), "said": round(float(said[i]), 3), "does": does, "tape": Path(tp.path).name, "body": b, "t": t})
+            pending = ([p for new, p in unsure if new] + [p for new, p in unsure if not new][:a.follow // 4])[:a.follow]
+            even = [r for r in rows if r["how"] == "even" and r["gain"] != 0]
+            agree = float(np.mean([np.sign(r["said"]) == np.sign(r["gain"]) for r in even])) if even and way is not None else None
+            tops = [r for r in rows if r["how"] == "top"]
+            del wins
+            way, fit = refit(net, store, dev, a.alpha, a.cap)
+            if way is not None:
+                publish(way, pool / "way.pt", updates=updates, **fit)
+            log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
+                 "weekly_meter_percent": s2.meter(), "records": len(records), "notes_chars": len(notes), "to_follow": len(pending), "not_in_notes": sum(new for new, _ in unsure), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
+                 "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
+                 "gains": {str(v): sum(r["gain"] == v for r in rows) for v in (-2, -1, 0, 1, 2)}, "fit": fit})
+            with open(out / "judged.jsonl", "a") as fh:
+                for r in rows:
+                    fh.write(json.dumps({"round": rounds} | r) + "\n")
+            if agree is not None and len(even) >= 8:
+                n = max(a.n // 4, n // 2) if agree >= a.enough else min(a.n, 2 * n) if agree < a.enough - 0.1 else n
+            rounds += 1
+    finally:
+        print(json.dumps(s2.stats()), flush=True)
+        s2.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="A teacher judges short stretches of a run's own play: where is the player, what should they head for next, did they get closer to it? It is shown what followed a sample of them and keeps its own notes of what worked (pool/taught/notes.txt), which stand before every later question. A line through the network's own state is refitted so that its rise over each judged stretch matches the judgement, and published to the run's pool, where the learner pays its change")
+    ap.add_argument("--run", required=True, help="a training run: its actors' folders A* hold the archived frames, its pool the tapes, the published network and the judged stretches (pool/taught)")
+    ap.add_argument("--game", default="sm64")
+    ap.add_argument("--minutes", type=float, default=60.0)
+    ap.add_argument("--first", type=float, default=4.0, help="minutes before the first round")
+    ap.add_argument("--every", type=float, default=8.0, help="minutes between rounds")
+    ap.add_argument("--n", type=int, default=64, help="stretches a round: half the line's top picks, half drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
+    ap.add_argument("--cands", type=int, default=2000, help="sampled stretches of recent play the round chooses from")
+    ap.add_argument("--window", type=int, default=6000, help="ticks of recent play a round draws from")
+    ap.add_argument("--enough", type=float, default=0.85, help="agreement of the line with the teacher on evenly drawn stretches at which a round shrinks")
+    ap.add_argument("--alpha", type=float, default=1000.0, help="ridge of the fit, on standardised changes of state")
+    ap.add_argument("--cap", type=int, default=1500, help="most recent judged stretches a refit reads")
+    ap.add_argument("--model", default="gpt-6.2-astra")
+    ap.add_argument("--effort", default="low")
+    ap.add_argument("--follow", type=int, default=24, help="most evenly drawn stretches a round whose next two half-minutes the teacher is shown, to record whether the body got where it was headed: those its notes do not yet settle, and a quarter as many of the settled ones")
+    ap.add_argument("--reflect", type=int, default=24, help="new records after which the teacher rewrites its notes from the latest 150")
+    ap.add_argument("--max-weekly", type=int, default=96, help="the teacher's weekly meter, in percent, at which calls stop")
+    ap.add_argument("--device", default="cuda:2")
+    ap.add_argument("--seed", type=int, default=0)
+    main(ap.parse_args())

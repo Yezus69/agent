@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
+from couch.agent.one import STRETCH, paces
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -584,6 +585,36 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     quiet = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only, depth=(y, whole, before, high))[1]
     paid = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only | {"depth": 1.0}, depth=(y, whole, before, high))[1]
     assert quiet["r_sum"] == 0 and abs(paid["gain"] - quiet["gain"]) < 1e-6 and LAGS[-1] == 256 and UNIT == 100.0
+
+
+def test_the_taught_line_through_the_state_is_paid_by_its_change_and_never_across_a_dark_run():
+    torch.manual_seed(0)
+    net = Net("S")
+    lively(net)
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    bt["lit"][0, SPAN + 30:SPAN + 33] = False
+    _, depth, _ = depth_loss(net, bt)
+    whole = depth[1]
+    h = unroll(net, bt)
+    star_only = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
+    assert float(net.way.abs().sum()) == 0 and "way" in net.state_dict() and STRETCH == 61
+    assert float(parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)["r"].abs().sum()) == 0
+    with torch.no_grad():
+        net.way.copy_(0.02 * torch.randn(net.d))
+    q = parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)
+    level = h.detach().float() @ net.way
+    walked = paces(level, bt["lit"], whole)
+    assert whole[0, SPAN + 33] and walked[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and walked[0, SPAN + 32 + SPAN:].abs().sum() > 0 and walked[:, :SPAN - 1].abs().sum() == 0
+    assert torch.allclose(q["said"], walked[:, SPAN:].clamp(-0.1, 0.1), atol=1e-6) and torch.allclose(q["r"], 2.0 * q["said"], atol=1e-6) and float(q["r"][0, 29:32 + SPAN].abs().sum()) == 0
+    assert float(q["r"][1].abs().sum()) > 0 and not q["said"].requires_grad and float(parts(net, TwoHot(), bt, h, SPAN, star_only, 0.995, depth=depth)["r"].abs().sum()) == 0
+    climb = torch.linspace(0, 1.2, L).expand(B, L).clone()
+    climb[0, SPAN + 33:] += 5.0
+    step_up = 1.2 / (L - 1)
+    up = paces(climb, bt["lit"], whole)
+    assert torch.allclose(up[1, SPAN - 1 + EASE:], torch.full((L - SPAN - EASE,), step_up), atol=1e-6) and up[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and 0.3 < float(up[0].sum()) < 1.2
+    back = torch.cat([climb[1:2, :L // 2], climb[1:2, :L // 2].flip(1)], 1)
+    assert abs(float(paces(back, torch.ones_like(whole), torch.ones_like(whole))[0, SPAN + EASE:L - 1 - SPAN - EASE + EASE - 1].sum())) < 1e-4
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():

@@ -165,20 +165,21 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
     `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
     `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
-  - On branch `taught` (11-22 night, not merged): `scripts/teach.py`, the teacher loop of a training run (`TEACH=1
-    scripts/train.sh ...`). Each round it judges stretches of the run's own play, half the line's top picks and half
-    drawn evenly (four frames over 6 s: is the player nearer the star at the end than at the beginning, -2..2), stores
-    each with its tape window in `runs/core/one/taught`, refits a
-    line through the network's own state (`net.way`) so that its rise over every judged stretch matches the judgement,
-    and publishes it (`pool/way.pt`); the learner pays the line's change (`--taught-pay`), never across a dark run.
-    `couch/agent/s2.py` is the teacher's client (the 11-16 one, cut down); the teacher's context line and goal are in
-    `couch/configs/sm64.yaml` (`teach:`) and `runs/core/one/goal.json`. The older prompts (`judge.py`) are at commit
-    9e5a3507.
-  - On branch `guide` (11-23, commit c827bdaf, from `taught`, not merged): the teacher loop as it now stands. `scripts/teach.py` asks where the player is, what to
-    head for next and whether the stretch got closer to it; is shown what followed and keeps its own notes, which stand before every question;
-    sees native resolution, three rows an image. Its store is `runs/core/one/guided`. On branch `plan` (from `guide`): `net.gain`, `plan_loss`
-    and `plan()` in `couch/agent/one.py`, and the actor's `--plan`, `--plan-half`: a look ahead through the latent roll that leans the stick.
-    A worktree of `plan` stands at `/home/yezus/agent-plan`.
+  - `scripts/teach.py`: the teacher loop of a training run (`TEACH=1 scripts/train.sh ...`; in core since 11-23, D084). Each round it
+    is shown stretches of the run's own play at the game's own resolution (four frames over 6 s, three stretches an image, twelve a
+    call; half the line's top picks, half drawn evenly) and says where the player is, what to head for next and whether the stretch got
+    closer to it (-2..2). It is then shown what followed 30 and 60 s later for the stretches its notes do not settle, records whether
+    the body got there, and rewrites its own notes from the latest records; the notes stand before every later question. Each judged
+    stretch is stored with its tape window in `runs/core/one/guided` (with `records.jsonl` and `notes.txt`); a line through the
+    network's own state (`net.way`) is refitted so that its rise over every judged stretch matches the judgement and published
+    (`pool/way.pt`); the learner pays the line's change (`--taught-pay`), never across a dark run. `runs/core/one/taught` holds the
+    11-22 judgements of another question (nearer the star), which pay the slide: evidence, not a default (`TAUGHT=dir` picks a store).
+    `couch/agent/s2.py` is the teacher's client; the teacher's context line and goal are in `couch/configs/sm64.yaml` (`teach:`) and
+    `runs/core/one/goal.json`. The older prompts (`judge.py`) are at commit 9e5a3507.
+  - The look ahead (in core since 11-23, D084; off unless asked for): a head on the rolled latent (`net.gain`) is fitted in the
+    learner (`plan_loss`) to the learner's own pay over each horizon under the pads played; in the actor `--plan B` leans the stick's
+    logits by B times that forecast under each stick cell held 1.6 s (`plan()`), and the tape records the leaned odds;
+    `--plan-half 1` lets only the even-numbered bodies plan. Offline it points the true way (R976); live it has not passed its bar (R978).
   - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
     to the King over the game's collision mesh), `route.py` (progress along the game's own race route and the gate
     side, by session), `aim_read.py` (how much of a network's stick odds points up the route), `grill_read.py` (how
