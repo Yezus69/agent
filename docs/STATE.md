@@ -10,6 +10,15 @@ Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen c
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
 One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
+**11-23 afternoon (card One-move, R971): this morning's "the learner's speed binds" is withdrawn.** The oracle arm paid a life's new best,
+which is silent on 94% of lower-course ground ticks (a first trip only) and was stamped a tick early. The same tapes paid every tick's change of
+the walk distance, both signs, and fitted offline for 6.5 minutes: the policy's stick points along the map's way by 0.29 to 0.41 in the start
+field on play of another run, against 0.05 for a twin with permuted credit, 0.05 for the first-trip pay and 0.09 for o1's own end network.
+The taught pay of 11-22 is followed as fast and points the wrong way there (-0.11; canyon -0.24). **The learner goes where a tick-by-tick pay
+sends it, within minutes. What the King lacks is a pay from the screen that is right inside the course.** A candidate pay can now be graded
+offline in seven minutes: re-price a tape with its change (`runs/lab/One-move/20261123/reprice.py`), fit (`house2.py`), read the aim beside a
+permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow or its credit noise, read them with this.
+
 **11-23 (cards One-pilot and One-oracle, R966-R968): no star, no frozen exam, nothing merged, nothing trained into the lineage.**
 - **The teacher holding the controller** (a probe with the game waiting for it, said to the owner first as touching H5, H2 and his 10-21
   ruling): it knows where to go and cannot steer there. Two bodies, 55 minutes, 8.5 game minutes of control each at 9 s a decision: top
@@ -319,7 +328,7 @@ is renewed.
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
-**What binds, as of 11-23 (R968, R970): on the lower course, where the pay was right, the learner's speed.** A quarantined oracle arm (`runs/lab/One-oracle/20261123`:
+**[Withdrawn by R971: the arm's pay was a first trip's only. What binds is a right pay from the screen inside the course.] What binds, as of 11-23 (R968, R970): on the lower course, where the pay was right, the learner's speed.** A quarantined oracle arm (`runs/lab/One-oracle/20261123`:
 `oracle_train.sh`, `one_oracle.py`, `oracle_read.py`, `trace.py`; diagnostic only, D004) is now the instrument a change to the learner
 is read on: with the pay true, how fast do bodies get under 38,000, 31,000 and 20,000 of walk distance, beside frozen controls. Its
 first curve is the number to beat. A change is run on its tape with permuted advantages beside the real ones before any fleet.
