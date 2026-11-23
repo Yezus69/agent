@@ -4,6 +4,7 @@
 # rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*) and keep their tapes, the control every rate and every pad is read beside.
 # Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
 # TEACH=1 adds the teacher (scripts/teach.py): it judges stretches of the actors' play into the lineage's folder runs/core/one/taught, which every run reads.
+# CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
 # Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
 set -eu
@@ -26,7 +27,7 @@ trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus 1,2 --device "${devices[$i]}" \
-    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + i)) --lineage "$run/lineage.sav" --restart-every 15 "${film[@]}" > "$run/A$i.log" 2>&1 &
+    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + i)) --lineage "$run/lineage.sav" --restart-every 15 "${film[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
@@ -34,7 +35,7 @@ done
 for i in $(seq 0 $((${CONTROL:-0} - 1))); do
   cp runs/core/saves/one-star.sav "$run/control$i.sav"
   capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus 1,2 --device "${devices[$(((i + 1) % 2))]}" \
-    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + 100 + i)) --lineage "$run/control$i.sav" --restart-every 15 --record-tape > "$run/C$i.log" 2>&1 &
+    --minutes "$minutes" --seed $((RANDOM * 32768 + RANDOM + 100 + i)) --lineage "$run/control$i.sav" --restart-every 15 $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) > "$run/C$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
