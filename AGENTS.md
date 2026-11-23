@@ -174,7 +174,7 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `couch/agent/s2.py` is the teacher's client (the 11-16 one, cut down); the teacher's context line and goal are in
     `couch/configs/sm64.yaml` (`teach:`) and `runs/core/one/goal.json`. The older prompts (`judge.py`) are at commit
     9e5a3507.
-  - On branch `guide` (11-23, from `taught`, not merged): the teacher loop as it now stands. `scripts/teach.py` asks where the player is, what to
+  - On branch `guide` (11-23, commit c827bdaf, from `taught`, not merged): the teacher loop as it now stands. `scripts/teach.py` asks where the player is, what to
     head for next and whether the stretch got closer to it; is shown what followed and keeps its own notes, which stand before every question;
     sees native resolution, three rows an image. Its store is `runs/core/one/guided`. On branch `plan` (from `guide`): `net.gain`, `plan_loss`
     and `plan()` in `couch/agent/one.py`, and the actor's `--plan`, `--plan-half`: a look ahead through the latent roll that leans the stick.
