@@ -13,7 +13,7 @@ One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
 
-**The night of 11-22 (card One-summit, R952-R962, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
+**The night of 11-22 (card One-summit, R952-R963, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
 and result in order).** 0 King stars, no body on the summit, and no frozen real-time exam was run: nothing below is a claim about the
 agent. Direction inside the course now has a source and the learner acts on it; the direction it was given leads onto a slide.
 - **A yardstick** (evaluation only): the walk distance to the King over the game's own collision mesh, and progress along the game's
@@ -43,7 +43,8 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   body pressed against them out on the far side (52 of 781 paid course visits, and 29 of 527 frozen ones: this is what the ladder's
   "passes the gate" has been counting). Behind the bars the taught pay does its work: a paid body goes up the canyon's ramp 52 times
   in 60, a frozen one 14 in 31. The rare step is the next one, from the upper west level across the bridge and the ball pit to the
-  mountain's path: 8 of 61 visits in live3, 2 of 76 in `gather1`, none frozen.
+  mountain's path: 8 of the 61 visits that stood on that level in live3, 2 of the 76 that came up from the canyon floor in `gather1`
+  (its count by any way was not taken), none frozen.
   And the three things needed to learn from the climbers failed their bars offline on 11-22: (1) nothing cheap finds a body on new
   ground: a teacher shown every body's frame on a grid names a climber in 2 of 13 calls (3 and 0 with other wordings), with a small
   strip per body 1 of 8, the frozen eyes' frame rarity 4 or 5 of 13, the network's state not at all; the teacher sees it only in a
@@ -51,6 +52,10 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   of the one kept climb in its fit, the line pays that climb a tenth of what was judged and stands 0.7 lower on the loop than on the
   slide; a memory of judged states pays the fitted stretches and nothing for the next six seconds of the same climb. (3) The teacher's
   own review notes do not change its view.
+- **Who can see a climb (R963).** The paid teacher judges about 480 of the 115,000 stretches a fleet of 192 bodies makes in an hour:
+  under one stretch of a run's climbs, at any budget. The open model on this box answers 22 stretches a second and says "nearer" to
+  everything (right on 0.52 of the slope stretches it commits on; the paid teacher 0.95). What would close the gap is that model trained
+  on the paid teacher's judgements (about 900 with frames on disk): hours of work, not started, the owner's call.
 - **What a solution for any star still lacks in this branch (R962):** the goal file and the teacher's context line are text written
   once for this star; the teacher's calls have never fallen (the rule that halves a round has not fired once); at its cap the refit
   drops the oldest judged stretches first.
@@ -295,7 +300,9 @@ still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose
    was not live3's conditions: R962), none in 120 frozen; 7 through the shut bars and 3 over the seesaw, all by the upper west level
    and the ball-pit plateau (R961). Three are on disk as evidence (`climbs/`, one in the card's root); the tests need about ten,
    which is about four fleet-hours of gathering with whole tapes kept. The step to learn is the one from the upper west level to the
-   mountain's path: paid fleets stood on that level in 61 course visits of live3 and 76 of `gather1`, and went on up in 8 and 2.
+   mountain's path: paid fleets stood on that level in 61 course visits of live3 (76 came up from the canyon floor in `gather1`),
+   and went on up in 8 and 2. The 4-hour gathering run was put to the owner on 11-23 and is not to be run: it cannot take the star.
+   Nothing that sees a climb is cheap enough yet (R963).
 2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
    the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
    bends at about 24,000 along and both bodies that got there ran straight off it.
