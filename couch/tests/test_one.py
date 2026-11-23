@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
-                             Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
+                             Judged, Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
 from couch.agent.one import STRETCH, paces
 
@@ -365,7 +365,7 @@ def test_a_tape_from_before_the_unification_gives_the_same_fields_and_no_policy_
     assert not tp.native and tp.key == "before" and tp.ready().tolist() == [95]
     win = read_window(tp, 0, 70, 8, 4)
     assert win["ev"].tolist() == [[0, 0, 0]] * 4 + [[1, 0, 0], [0, 2, 0], [0, 0, 1]] + [[0, 0, 0]] * 6 and not win["pg"]
-    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"} and win["age"].shape == (3,)
+    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "told"} and win["age"].shape == (3,) and np.isnan(win["told"]).all()
     with pytest.raises(ValueError, match="frame tokens"):
         Tape(old_tape(tmp_path / "blind", tokens=False))
     with pytest.raises(ValueError, match="review"):
@@ -520,7 +520,7 @@ def test_a_window_knows_its_scene_count_and_clock_from_the_tape(tmp_path):
         tick(tp, t, first=t == 0, lit=not (10 <= t < 14 or 30 <= t < 32))
     assert tp.age(30, 0).tolist() == [1, 15, 0] and tp.age(32, 0).tolist() == [1, 17, 2] and tp.age(12, 1).tolist() == [0, 11, 2] and tp.age(0, 0).tolist() == [-1, -1, -1]
     win = read_window(tp, 1, 20, 8, 4)
-    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"}
+    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "told"}
     bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, read_window(tp, 0, 6, 8, 4)]).items()}
     hops, into, known = scenes(bt["lit"], bt["first"], bt["age"], bt["cut"])
     assert hops[0].tolist() == [1] * 13 and into[0].tolist() == list(range(2, 15)) and known.all() and hops[1, 8:].tolist() == [0, 0, 0, 0, 1] and into[1, -1] == 0
@@ -615,6 +615,40 @@ def test_the_taught_line_through_the_state_is_paid_by_its_change_and_never_acros
     assert torch.allclose(up[1, SPAN - 1 + EASE:], torch.full((L - SPAN - EASE,), step_up), atol=1e-6) and up[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and 0.3 < float(up[0].sum()) < 1.2
     back = torch.cat([climb[1:2, :L // 2], climb[1:2, :L // 2].flip(1)], 1)
     assert abs(float(paces(back, torch.ones_like(whole), torch.ones_like(whole))[0, SPAN + EASE:L - 1 - SPAN - EASE + EASE - 1].sum())) < 1e-4
+
+
+def test_a_judged_stretch_is_rehearsed_and_paid_what_the_teacher_said_over_its_judged_ticks_and_nowhere_else(tmp_path):
+    tp = Tape(tmp_path / "t", 1, 256, create=True)
+    for t in range(200):
+        tick(tp, t, tok=np.full((1, *GRID, K), t % 100, np.int8))
+    burn, t0 = 2 * SPAN, 100
+    win = read_window(tp, 0, t0, STRETCH, burn)
+    (tmp_path / "taught").mkdir()
+    for name, gain, at in (("a", 2.0, 9), ("b", 0.0, 9), ("c", -1.0, 3)):
+        np.savez(tmp_path / "taught" / f"{name}.npz", gain=np.float32(gain), does="here -> there", at=np.int16(at), goal="a star", **{k: v for k, v in win.items() if k != "told"})
+    judged = Judged(tmp_path / "taught")
+    judged.scan()
+    judged.scan()
+    assert len(judged) == 2 and sorted(g for _, g, _ in judged.files) == [-1.0, 2.0]
+    rng, seen = np.random.default_rng(0), set()
+    for P, T in ((SPAN, STRETCH + 24), (4, 40)):
+        for _ in range(12):
+            w = judged.window(rng, T, P)
+            L, said = P + T + 1, w["told"][np.isfinite(w["told"])]
+            seen.add(round(float(said[0]) * 2 * (STRETCH - 1), 4))
+            assert len(w["lit"]) == L and len(said) == min(STRETCH - 1, L - 1) and np.isnan(w["told"][-1]) and np.isfinite(w["told"][-2]) and len(set(said.tolist())) == 1
+            assert int(w["tok"][-2, 0, 0, 0]) == (t0 + STRETCH - 1) % 100 and (L < STRETCH or (np.isnan(w["told"][L - STRETCH - 1]) and abs(float(said.sum()) - float(said[0]) * (STRETCH - 1)) < 1e-6))
+    assert seen == {2.0, -1.0}
+    P, T = SPAN, STRETCH + 24
+    bt = {k: torch.as_tensor(v) for k, v in stack_windows([judged.window(rng, T, P), read_window(tp, 0, 120, T, P)]).items()}
+    net = Net("S")
+    with torch.no_grad():
+        net.way.copy_(0.02 * torch.randn(net.d))
+    q = parts(net, TwoHot(), bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, taught=2.0), 0.995, depth=depths(net, bt))
+    told = bt["told"][:, P + 1:]
+    assert q["told"][0, T - STRETCH:T - 1].all() and not q["told"][0, :T - STRETCH].any() and not q["told"][0, T - 1] and not q["told"][1].any()
+    assert torch.allclose(q["said"][0][q["told"][0]], told[0][q["told"][0]]) and torch.allclose(q["r"][0][q["told"][0]], 2.0 * told[0][q["told"][0]]) and float(q["said"][1].abs().sum()) > 0
+    assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, taught=2.0), depth=depths(net, bt))[1]["told"] > 0
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():

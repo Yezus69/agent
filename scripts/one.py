@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
                              load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
@@ -293,19 +293,20 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, rng, B, T, P, workers=16):
-        self.tapes, self.kept, self.rng, self.size, self.stop = tapes, kept, rng, (B, T, P), False
+    def __init__(self, tapes, kept, judged, rehearse, rng, B, T, P, workers=16):
+        self.tapes, self.kept, self.judged, self.rehearse, self.rng, self.size, self.stop = tapes, kept, judged, rehearse, rng, (B, T, P), False
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
     def batch(self):
         B, T, P = self.size
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
-        k = min(len(self.kept), B // 8)
-        picks = pick_windows(live, self.rng, B - k, T, P) if live else None
+        k, j = min(len(self.kept), B // 8), min(len(self.judged), self.rehearse)
+        picks = pick_windows(live, self.rng, B - k - j, T, P) if live else None
         if picks is None:
             return None
-        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)])
+        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
+                             list(self.pool.map(lambda _: self.judged.window(self.rng, T, P), range(j))))
 
     def run(self):
         while not self.stop:
@@ -373,7 +374,7 @@ def learn(a):
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
-    kept, way_at = Kept(pool / "kept"), 0
+    kept, judged, way_at = Kept(pool / "kept"), Judged(pool / "taught"), 0
     tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
@@ -385,6 +386,8 @@ def learn(a):
             way_at = f.stat().st_mtime_ns
             with torch.no_grad():
                 net.way.copy_(torch.load(f, map_location=dev, weights_only=False)["way"])
+        if a.rehearse:
+            judged.scan()
         for m in sorted(pool.glob("*/meta.json")):
             name = m.parent.name
             if name not in tapes:
@@ -424,7 +427,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, rng, B, T, P)
+    loader = Loader(tapes, kept, judged, a.rehearse, rng, B, T, P)
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -471,7 +474,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "way": round(float(net.way.norm()), 4)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "judged": len(judged), "way": round(float(net.way.norm()), 4)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
@@ -517,6 +520,7 @@ def args(argv=None):
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--taught-pay", type=float, default=0.0, help="price of a stretch of play a teacher would call clearly nearer the goal, by the change from tick to tick of a line through the network's own state (pool/way.pt) that scripts/teach.py refits so that its rise over each stretch the teacher judged matches the judgement; a way back costs what the way there paid, and a change of scene pays nothing")
+    g.add_argument("--rehearse", type=int, default=0, help="windows of a batch that replay stretches the teacher judged (pool/taught), paid over the judged ticks what the teacher said of them, at the taught price, in place of the line's guess: the play a teacher called closer is practised again, and what it called further is unlearned")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)

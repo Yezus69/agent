@@ -725,6 +725,8 @@ def left_pad(win, L):
         fill = np.repeat(v[:1], n, 0)
         if k in ("lit", "ok", "fresh", "first"):
             fill[:] = False
+        elif k == "told":
+            fill[:] = np.nan
         elif k == "cut":
             fill[:] = True
         elif k == "lid":
@@ -755,7 +757,7 @@ def pick_windows(tapes, rng, B, T, P):
 def read_window(tp, b, s, T, P):
     rows = np.arange(s - P, s + T + 1) % tp.c
     return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native,
-                                                                                            "age": tp.age(s - P, b)}
+                                                                                            "age": tp.age(s - P, b), "told": np.full(len(rows), np.nan, np.float32)}
 
 
 def stack_windows(wins):
@@ -794,7 +796,41 @@ class Kept:
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
         lo = max(0, end - L)
-        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "age": np.full(3, -1, np.int64)}, L)
+        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "age": np.full(3, -1, np.int64),
+                                                                                "told": np.full(end - lo, np.nan, np.float32)}, L)
+
+
+class Judged:
+    def __init__(self, path):
+        self.dir, self.files, self.known = Path(path), [], set()
+
+    def __len__(self):
+        return len(self.files)
+
+    def scan(self):
+        aim = self.dir / "goal.json"
+        goal = json.load(open(aim))["star"] if aim.exists() else None
+        if goal != getattr(self, "goal", None):
+            self.goal, self.files, self.known = goal, [], set()
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name not in self.known:
+                self.known.add(f.name)
+                with np.load(f) as z:
+                    if float(z["gain"]) != 0 and ("goal" not in z.files or goal is None or str(z["goal"]) == goal):
+                        self.files.append((f, float(z["gain"]), int(z["at"]) if "at" in z.files else 0))
+
+    def window(self, rng, T, P):
+        far = max(at for _, _, at in self.files)
+        front = [x for x in self.files if x[2] >= far - 2] if far > 0 and rng.random() < 0.5 else self.files
+        f, gain, _ = front[rng.integers(len(front))]
+        with np.load(f) as z:
+            clip = {k: z[k] for k in FIELDS if k != "m"} | {"m0": z["m0"], "pg": bool(z["pg"]), "age": z["age"]}
+        n, L = len(clip["lit"]), P + T + 1
+        clip["told"] = np.full(n, np.nan, np.float32)
+        clip["told"][n - STRETCH:n - 1] = gain / 2 / (STRETCH - 1)
+        if n > L:
+            clip = {k: v if k in ("m0", "pg", "age") else v[n - L:] for k, v in clip.items()} | {"m0": np.zeros_like(clip["m0"]), "age": np.full(3, -1, np.int64)}
+        return left_pad(clip, L)
 
 
 @torch.no_grad()
@@ -841,10 +877,12 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
-    said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
+    said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else torch.zeros_like(same, dtype=torch.float32)
+    told = bt["told"][:, nxt] if "told" in bt else torch.full_like(said, float("nan"))
+    said = torch.where(told.isnan(), said, told * same)
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
-                disc=gamma * continuing.float(), gain=gain, said=said)
+                disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan())
 
 
 @torch.no_grad()
@@ -891,4 +929,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
             st["said"] = float((q["said"] * vm).sum() / nv) * (STRETCH - 1)
             st["said_abs"] = float((q["said"].abs() * vm).sum() / nv) * (STRETCH - 1)
+            st["told"] = float((q["told"] * vm).sum() / nv)
+            st["told_adv"] = float((adv * q["told"] * vm).sum() / (q["told"] * vm).sum().clamp(min=1.0))
     return loss, st
