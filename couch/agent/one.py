@@ -214,6 +214,13 @@ def eased(high, whole):
     return (total[:, EASE:] - total[:, :-EASE]) / (n[:, EASE:] - n[:, :-EASE]).clamp(min=1)
 
 
+def paces(read, lit, whole):
+    run = F.pad(lit.long().cumsum(1), (SPAN, 0))
+    clear = whole & (run[:, SPAN:] - run[:, :-SPAN] == SPAN)
+    level = eased(read, clear)
+    return (level[:, 1:] - level[:, :-1]) * (clear[:, 1:] & clear[:, :-1])
+
+
 def scenes(lit, first, age, cut):
     L = lit.shape[1]
     i = torch.arange(L, device=lit.device)
@@ -537,7 +544,7 @@ def depth_loss(net, bt):
     with torch.no_grad():
         st = {"d_loss": float(loss), "d_early": float(l_come), "d_way": float(way) / max(n, 1), "d_pairs": n, "d_come": float(come[whole].mean()) if whole.any() else 0.0,
               "d_go": float(go[whole].mean()) if whole.any() else 0.0, "d_far": float(net.depth.far), "d_arrived": float(arrived.float().mean()), "d_timed": float(timed.float().mean())}
-    return loss, (y[..., :3].detach(), whole, before, eased(-go, whole), eased(y[..., 3].detach(), whole)), st
+    return loss, (y[..., :3].detach(), whole, before, eased(-go, whole), paces(y[..., 3].detach(), lit, whole)), st
 
 
 @torch.no_grad()
@@ -545,7 +552,7 @@ def depths(net, bt):
     before = seams(bt)
     y = net.depth(bt["tok"], bt["lit"])
     whole = bt["lit"] & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :before.shape[1]])
-    return y[..., :3], whole, before, eased(-net.depth.read(y)[1], whole), eased(y[..., 3], whole)
+    return y[..., :3], whole, before, eased(-net.depth.read(y)[1], whole), paces(y[..., 3], bt["lit"], whole)
 
 
 def taught_loss(net, clip):
@@ -832,7 +839,7 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
-    said = ((depth[4][:, nxt] - depth[4][:, now]) * (depth[1][:, nxt] & depth[1][:, now] & same)).clamp(-0.1, 0.1) if depth is not None else 0.0
+    said = (depth[4][:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
                 disc=gamma * continuing.float(), gain=gain, said=said)
