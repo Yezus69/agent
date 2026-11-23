@@ -10,12 +10,14 @@ Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen c
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
 One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
-**11-23 afternoon (card One-move, R971): this morning's "the learner's speed binds" is withdrawn.** The oracle arm paid a life's new best,
+**11-23 afternoon (card One-move, R971, scoped by R974): this morning's "the learner's speed binds" is withdrawn; what replaces it holds on open ground only.** The oracle arm paid a life's new best,
 which is silent on 94% of lower-course ground ticks (a first trip only) and was stamped a tick early. The same tapes paid every tick's change of
 the walk distance, both signs, and fitted offline for 6.5 minutes: the policy's stick points along the map's way by 0.29 to 0.41 in the start
 field on play of another run, against 0.05 for a twin with permuted credit, 0.05 for the first-trip pay and 0.09 for o1's own end network.
-The taught pay of 11-22 is followed as fast and points the wrong way there (-0.11; canyon -0.24). **The learner goes where a tick-by-tick pay
-sends it, within minutes. What the King lacks is a pay from the screen that is right inside the course.** A candidate pay can now be graded
+The taught pay of 11-22, after 55 live minutes, points the wrong way there (-0.11; canyon -0.24). **On the lower course's open ground the
+learner goes where a tick-by-tick pay sends it, within minutes of fitting.** Under 41,000, where the Chomp's plateau and the seesaw lie, both
+tick-by-tick arms read below their permuted twin (0.084 and 0.060 against 0.130): whether the policy binds at the seesaw under a right pay is
+not known (R974), and no live arm on that pay was run. A candidate pay can now be graded
 offline in seven minutes: re-price a tape with its change (`runs/lab/One-move/20261123/reprice.py`), fit (`house2.py`), read the aim beside a
 permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow or its credit noise, read them with this.
 
@@ -23,11 +25,12 @@ permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow
 architecture ... planning and imagination and search and LLM and all together ... an 8 year old boy ... all different instance of agent need
 to improve the policy in a valuable direction". The loop drawn from that (a judge scores where each body is, the furthest moments are marks,
 the reach read learns to arrive at them, the policy is paid its change) dies on two measurements: the reach read is right by region and flat
-inside one (start-field aim -0.02 with telemetry marks, against 0.29 to 0.41 for the true pay), and the judge scores the slide above the true
-way's first rungs (47 to 55 against 35 to 49), though it ranks the upper mountain path above 97% of lower-course views and names places
-precisely. **Graded so far as sources of "where to go": the teacher's direction over a stretch (followed fast, wrong way), the teacher's
-score of a place (right at the top only), the fleet's own chance of arriving (flat locally). What the true distance has and they lack is where
-the body stands.** Nothing was built, no fleet ran, the code is as it was.
+inside one (start-field aim -0.02 with telemetry marks, against 0.29 to 0.41 for the true pay), and the judge leans toward the slide over the true
+way's first rungs (median 49 against 44; a low rung outscores a slide stretch with chance 0.30 on 12 against 13 stretches at effort low, R974),
+though it ranks the upper mountain path above 97% of lower-course views and names places precisely. Gate B is offline on a wandering fleet's
+closed tape; the same read paid course entry live (R929). **Graded so far as sources of "where to go": the teacher's direction over a stretch (followed fast, wrong way), the teacher's
+score of a place (right at the top, leaning to the slide below), the fleet's own chance of arriving (flat locally, offline).** My reading, not a
+measurement: what the true distance has and they lack is where the body stands. Nothing was built, no fleet ran, the code is as it was.
 
 **11-23 (cards One-pilot and One-oracle, R966-R968): no star, no frozen exam, nothing merged, nothing trained into the lineage.**
 - **The teacher holding the controller** (a probe with the game waiting for it, said to the owner first as touching H5, H2 and his 10-21
@@ -335,14 +338,16 @@ is renewed.
 
 ## Next
 
-**As of 11-23 afternoon (R971, R972): the policy is not what holds the King back; a pay from the screen that is right and local is.**
+**As of 11-23 afternoon (R971, R972, R974): on open ground the learner follows a right tick-by-tick pay within minutes; no pay from the screen
+is yet both right and local; at the seesaw nothing is known under a right pay.**
 The grader for any candidate pay takes seven minutes offline and no fleet (`runs/lab/One-move/20261123`: `reprice.py` writes the candidate into
 a copy of the oracle arm's tapes, `house2.py`/`house3.py` fit, `aim_read.py` reads the stick's aim along the map's way by region beside a
 permuted twin; positive control 0.29 to 0.41, twin 0.05; all of it a D004 diagnostic). Use it before any fleet.
 The next design, untested (card's RULE.txt, point 13): places named by the judge and carried to every tick by a student on the frame tokens
 (R947: the tokens hold a place given labels); what leads where counted from the fleet's own play; each place's worth worked out over that
 graph from the judge's score of the furthest places, so the slide is worth what it leads back to; the pay is the change of worth at a place's
-edge plus a local pull toward the next place. The open part is the local pull: own arrival alone does not give it (R972), the pad alone does
+edge plus a local pull toward the next place. Asked for the next place, the judge names the true way where it is in view (the bridge in 34 of 40 plateau rows) and is right on 33 of 42
+stretches it commits on over checked ground, committing rarely on a retreat (R973, R974). The open part is the local pull: own arrival alone did not give it offline (R972), the pad alone does
 not locate the body (17 to 25% of displacement), and a telemetry-free position needs the picture's own motion. First gates, in this order:
 (1) the judge's place names on 300 stretches of a non-quarantined tape, same place same name beside telemetry cells; (2) a student of those
 names on bodies it never saw; (3) the worth over the counted graph as a telemetry oracle of the rule: does the slide come out low and the

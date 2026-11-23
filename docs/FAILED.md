@@ -1,16 +1,16 @@
 # Failed ideas and measured failure modes
 
 - **A life's new best as the pay of an oracle arm (11-23, R968 withdrawn by R971; card One-move).** It pays a body's first trip and nothing after: 6.3% of lower-course ground ticks were within 300 units of the
-  visit's best so far, so 94% of ticks could earn nothing, and the arm then read as "the learner is slow". The same tapes paid every tick's change of the walk distance, both signs, taught the same learner to steer in
-  6.5 minutes of offline fitting (aim in the start field 0.29 to 0.41 against 0.05 permuted and 0.05 for the first-trip pay). Rules: before an oracle arm judges the learner, count the share of ticks on which a
+  visit's best so far, so 94% of ticks could earn nothing, and the arm then read as "the learner is slow". The same tapes paid every tick's change of the walk distance, both signs, taught the same learner to steer on open ground in
+  6.5 minutes of offline fitting (aim in the start field 0.29 to 0.41 against 0.05 permuted and 0.05 for the first-trip pay; under 41,000, by the seesaw, no arm beat its permuted twin, R974). Rules: before an oracle arm judges the learner, count the share of ticks on which a
   step can earn; pay a potential's change, both signs, stamped on the tick whose frame shows it (ev[t + 1] for the pad of tick t); rare steps a thousand times the usual one halve the steering; read every arm
   beside a twin with permuted credit, because a learner fitted on a run's tapes copies that run's odds whatever it is paid.
 - **A floor on how long a pad lasts (11-23, R971, offline, not built).** Where the true pay piled bodies up (the turn onto the seesaw) a stick cell already runs 17 ticks at the median; arrivals where an off-mode
   cell happened to last 10+ ticks got onto the planks 11 of 86 against 35 of 224. The body holds the cell it ran the path with, 29.5 degrees off the planks' line, with a fitting cell one step away. Also not the
   brake there: a sharper stick (a draw on the top cell gains no more than one off it), a credit head whose stick part is a surface over the stick's plane (0.304 against 0.290).
-- **The fleet's furthest moments by a judge's score as marks, and the reach read fitted to arrive at them (11-23, R972, two gates, not built).** The reach read learns a target inside a scene by region and is flat
-  inside a region where the fleet wanders (start-field aim -0.02 with telemetry marks on every tick of the Chomp's plateau, 0.04 thinned; the true pay 0.29 to 0.41): a chance of arriving carries no local direction
-  until the policy already has one. And the judge (gpt-6.2-astra) scores the slide (47 to 55) above the true way's first rungs (35 to 49), though it puts the upper mountain path above 97% of lower-course views
+- **The fleet's furthest moments by a judge's score as marks, and the reach read fitted to arrive at them (11-23, R972, two gates, not built).** Offline on a wandering fleet's closed tape the reach read learns a target inside a scene by region and is flat
+  inside a region (start-field aim -0.02 with telemetry marks on every tick of the Chomp's plateau, 0.04 thinned; the true pay 0.29 to 0.41): a chance of arriving carries no local direction
+  until the policy already has one. And the judge (gpt-6.2-astra, effort low) leans to the slide over the true way's first rungs (median 49 against 44, chance 0.30 on 12 against 13 stretches: a lean, R974), though it puts the upper mountain path above 97% of lower-course views
   and names places precisely. Rule: grade a judge on the rung that decides (the nearest dead end against the true way's first step), not on the summit.
 - **A place sense from the pad alone (11-23, R972, a ceiling check, not built).** With the camera's yaw given, the pad explains 17 to 25% of a body's displacement: it is blocked, turning or picking up speed most of the
   time (stick pushed and under 10 units moved on 36% of ticks).
