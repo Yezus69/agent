@@ -9,9 +9,12 @@
   90% of the flags are in the lower course and the flag flips in a fifth of stand-still camera turns. (4) *The same mark discounted over the body's future*: calm under camera turns and it separates the gate's two
   sides (78-80% against 9-10%), but 87-96% of the flagged rows are still in the lower course: a grass plateau few bodies visit and a body pushing into the corner behind the start pad. Together with R931: own travel
   marks what is far, late or rare and never what is toward the star. What the same evening did establish: the frames hold the place (behind the gate against its front 0.97-0.98 on bodies never fitted, 0.94 from
-  300 rows of 2 bodies, R947; STATE.md's 'the frames do not hold which is further' was wrong), and the share of visits that reach a place separates the gate's two sides in every run (front 24-52%, behind 3-6%,
-  ball slope 1%). Rules: a low quantile is not a label where a handful of visits define it; a rarity over views needs a partition into places before it is counted; before a view code is called a place code, test
-  it on a stand-still camera turn; and a bar on a flag across a pass cannot be read from a mark that uses the body's own future.
+  300 rows of 2 bodies, R947; that overturns STATE.md's 'the frames do not hold which is further' at the gate, and only there: the ball slope against the canyon has one body and was not judged), and the share
+  of visits that reach a place separates the gate's two sides in every run (front 24-52%, behind 3-6%, ball slope 1%). *A partition from a teacher's own place names* was then tried as the missing piece (R950): shown 8
+  stretches from each side of the gate, picked by telemetry, one reader named the two sides apart 8 of 8 and 6 of 8; shown the 90 stretches a pixel-only proposer wrote (3 behind the gate, 6 at its front) it gave
+  both sides one name, and its verdict on what lies on the way swung from 'unsure' 31 times in 37 to 'no' for the trench and the gate. Nothing was built: the hook is a patch in the card. Rules: a low quantile is not a label where a handful of visits define it; a rarity over views needs a partition into places before it is counted; before a view code is called a place code, test
+  it on a stand-still camera turn; a bar on a flag across a pass cannot be read from a mark that uses the body's own future; and a teacher's partition is tested at the mix the agent's own proposer sends, with the
+  task text unchanged between passes, before anything is built on it.
 
 - **Direction inside the course from the agent's own arrival order, and from a teacher's reading of frames (R931-R941; 11-22 evening, card One-geo, all offline, bars written first in
   `runs/lab/One-geo/20261122/RULE.txt`; one ten-minute frozen gather run, no paid run).** (1) *The frontier as the deepest twentieth of views by how early into a visit they are first reached*, read perfectly

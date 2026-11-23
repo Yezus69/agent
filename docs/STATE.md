@@ -10,6 +10,9 @@ Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen c
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
 One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
+**The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
+reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
+
 **The same network in lock-step (R937, R944; a training-time rate, not an exam), consistent with the exam:** 64 frozen
 bodies, 15 game minutes: course share 0.78, moat 0.03; 37 bodies with a gate contact (143 contacts, 8.9 a body-hour
 against the exam's 9.1); 5 bodies passed, 26 times between them (the exam: 2 of 24, 8 times); every slope touch is one
@@ -37,7 +40,7 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there; neither the agent's own arrival order nor the teacher's reading of frames orders the path beyond the gate (R931-R941).
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there; neither the agent's own arrival order nor the teacher's reading of frames orders the path beyond the gate (R931-R941). The agent's own travel marks what is far, late or rare, never what is toward the star, and nothing yet gives a per-tick label of place from pixels (R946-R951).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
 `runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
@@ -212,16 +215,37 @@ with tools reads it no better (R941, R945). Not tried: gpt-6.2-astra, a tool ses
 notebook, a question other than progress on the textbook ladder, a teacher given a map. Teacher spend of the day: 111 calls, 1.66 M tokens by the logs' count,
 0.96 M of them cached input.
 
+## Measured on 11-22, late evening: a frontier inside the course (card One-stitch, `runs/lab/One-stitch/20261122`, bars in `RULE.txt`; all offline, no fleet, no change to the learner)
+
+| What | Result | Record |
+|---|---|---|
+| The deepest views by mass in stitched travel time, as a telemetry oracle of the rule | dead at every setting: at 5% the bar sits inside the gate-front band (standing at the gate is arrival; a pass is +2.5 to +19.5 ticks); at 2% and below 27-99% of the flags are remote corners of the lower course | R946 |
+| Do the frame tokens hold which side of the gate a body is on? (a probe with region labels from telemetry, bodies never fitted; quarantined) | yes: 0.970 for a linear read of one frame's pooled tokens, 0.982 for a small conv net, 0.90-0.99 on each of 7 bodies; 0.941 from 300 rows of 2 bodies a class. At the gate only: the ball slope has one body and was not judged | R947, R951 |
+| "How late is a view first reached" (the depth read's own second output) as the frontier's key | a clock as it stands (+0.8 to +1.0 log units by a visit's age in one map cell). With the gauge rows hidden, or an eye that sees only a frame's gist, the counter clock goes and behind the gate reads earlier than its front: the label is a low quantile over the 2 to 6 visits that get there (2,914, 7,844 and 1,092 ticks in three runs) | R948, R951 |
+| The share of visits that reach a place, by telemetry | the one own-travel number that separates the gate's two sides in every run: front 41 of 83, 22 of 42, 53 of 219; behind 5 of 83, 2 of 42, 6 of 219; ball slope 1 of 83 | R948 |
+| A code for the gist of a view (k-means, pixels only) and the share of visits that show it | a code of a view is a kind of view, not a place: 90% of the flags in the lower course, and the flag flips in a fifth of stand-still camera turns | R949 |
+| The same mark discounted over the body's own future (an upper bound on a read fitted by TD) | calm under camera turns (1.7-3.3% flips) and it separates the gate's sides (78-80% against 9-10%), but 87-96% of flagged rows are lower-course places: a grass plateau few bodies visit, a body pushing into the corner behind the start | R949 |
+| A teacher's own place names as the partition (one reader with files; the brief and the game's star-select screen, nothing of ours about the course) | shown 8 stretches from each side of the gate, picked by telemetry: two names, 8 of 8 and 6 of 8. Shown the 90 stretches a pixel-only proposer wrote (3 behind the gate, 6 at its front): one name for both. One pass split, one merged; the passes differed in mix, number and two task lines | R950 |
+| That reader on what lies on the way to the objective | not a source: 'unsure' 31 times in 37, then no 'unsure' in 90 with the trench the agent uses and the barred gate 'no' (R941 and R945 again) | R950 |
+
+The code written for the last two rows never ran and is not in the tree: `place_hook.patch` (a place read from a teacher's
+notebook in `depth_loss`, the frontier as the least-visited places holding 5% of the deepest scene's views) and `places.py`
+(the notebook builder) are in the card. The headless teacher call (`claude -p`) cannot run until the box's `claude` login
+is renewed.
+
 ## Next
 
 **The rung: on the slope beyond the gate.** One frozen body in 64 touches it in 15 lock-step minutes; nothing pays
 the climb.
 
-1. **What binds is a sense of progress along a path that looks the same.** The teacher supplies what a place is for
-   (rock path against field and hills, and later the summit, the boss, the grab, the throw: things it can see); it
-   cannot supply where along the path a view lies. That has to come from the agent's own travel. The oracle of the
-   pair (R939) points up the route, but its second half is the arrival-time read that fails on new ground (R922) and
-   belongs to the time family the owner has ruled on (11-15, 11-18): it was reported to him on 11-22, not built.
+1. **What binds is a per-tick label of place, from pixels.** Two facts stand. The frames hold the place at the gate:
+   300 labelled rows from 2 bodies a place give a per-tick read at 0.94 on bodies never seen (R947). And the agent's own
+   count separates the gate's two sides once places exist: a quarter to a half of visits reach its front, 3 to 6% get
+   behind it, 1% reach the ball slope (R948). What is missing is the label itself. The agent's own codes are views, not
+   places (R949); its travel time, lateness and rarity mark what is far or seldom done, never what is toward the star
+   (R931, R946, R948, R949); a teacher's names split the gate in one pass and merged it in the next, and its verdict on
+   the way is not stable (R941, R945, R950); telemetry is barred (H1). The teacher supplies what a place is for only
+   where it can see it (rock path against field, the summit, the boss held), not where along a look-alike path a view lies.
 2. **The credit head is in core (D083); two things about it are open.** The menus: power-on to first position was 1.6
    times control's by the third session of its paid run (R928). And what the first minutes of a paid run do to the
    policy on states the short tape does not hold (R930; a slow average of the head is not the fix). Its evidence: R926
@@ -234,9 +258,13 @@ the climb.
    path, the summit, the boss held), on moments the agent's own play proposes as rare; its answers taught to a read of
    more than one frame (a per-frame read moves with the camera, R935); and no rule that marks a place as arrived
    before bodies of several lives have been graded there (R940).
+   A partition or a verdict from a teacher is tested at the mix the agent's own proposer sends, with the task text
+   unchanged between passes, before anything is built on it (R950).
 4. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928); it no longer shows in the exam.
 
-Not next without a new reason: a frontier by "reached late" alone (R931), the taught read's top twentieth as the
+Not next without a new reason: stitched travel time ranked by mass (R946), "how late" with the gauges hidden (R948), a view
+code's share of visits with or without the future (R949), a reader's place names as the partition at a pixel-only
+proposer's mix and a reader's yes or no as direction (R950), a frontier by "reached late" alone (R931), the taught read's top twentieth as the
 arrival rule (R940), rare-looking moments as proposals (R942), paying a per-frame read's change (R935), whole-visit timelines (R936), the open model on this box
 as a grader (R934), a pay on stitched time (R921), a graded arrival from a read fitted without frames of the frontier
 (R922), a chooser over kept stick directions (R923), the anchor tied to the published network (R926), a slow average of
@@ -262,6 +290,10 @@ The owner, 11-21: "over longer horizon LLMs loose focus and drift from the core 
   like a third of the moat on one body and is 1 to 3% across three exams.
 - An oracle from telemetry before any fit of a potential: its order, its step at the place that binds against the
   read's jitter, and whether frames exist there. A fitted read is graded where it has had no frames.
+- The rule itself as a telemetry oracle, per tick and by mass, before any fit of it: zone medians had the order right and
+  the rule still paid nothing at the gate (R921 against R946). Before blaming the pixels, a probe with labels on bodies
+  never fitted (R947). Before a quantile is a label, count the visits that define it (R948). Before a view code is
+  called a place code, a stand-still camera turn (R949).
 - A change to the learner is run offline with the advantages permuted beside the real ones, and read on windows of the
   habit it could break (`runs/lab/One-geo/20261122/anchor_test.py`).
 - Offline on recorded play first: `scripts/depth_read.py` grades a read against telemetry on a tape it never saw, by zone
