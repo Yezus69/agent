@@ -32,10 +32,15 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   the controls' by the third session and still there when the network is frozen (live4's controls); deaths three to four times the
   controls'. 8 paid bodies passed the top of the first slope and no control body; one ran the first loop and took the warp to height
   3,835; two crossed the notch on foot to 2,886, 1,820 from the King, and fell through the opening where the path bends (R955).
-- **What binds (R957).** The slope the teacher calls the mountain's path is a slide: slippery ground at 25 degrees, where the game
+- **What binds (R957, R959).** The slope the teacher calls the mountain's path is a slide: slippery ground at 25 degrees, where the game
   gives Mario no uphill speed. Of 187 arrivals at 2,553 along it, 186 slid back. All 8 climbers went round by the ball-pit plateau
-  behind the gate. The pay sharpens an aim at the slide and draws bodies off the way that works; the climbs stopped by the third
-  session. The teacher's own review notes do not change this (it reads a run up as +2 and the slide back as -2, two stretches).
+  behind the gate. The pay sharpens an aim at the slide and draws bodies off the way that works. And the three things needed to learn
+  from the climbers failed their bars offline on 11-22: (1) nothing cheap finds a body on new ground: a teacher shown every body's frame
+  on a grid names a climber in 2 of 13 calls (3 and 0 with other wordings), with a small strip per body 1 of 8, the frozen eyes' frame
+  rarity 4 or 5 of 13, the network's state not at all; the teacher sees it only in a stretch shown large (82 k tokens for an actor's 64
+  bodies). (2) No student carries a judged climb on: with the teacher's judgements of the one kept climb in its fit, the line pays that
+  climb a tenth of what was judged and stands 0.7 lower on the loop than on the slide; a memory of judged states pays the fitted
+  stretches and nothing for the next six seconds of the same climb. (3) The teacher's own review notes do not change its view.
 
 **The same network in lock-step (R937, R944; a training-time rate, not an exam), consistent with the exam:** 64 frozen
 bodies, 15 game minutes: course share 0.78, moat 0.03; 37 bodies with a gate contact (143 contacts, 8.9 a body-hour
@@ -268,11 +273,11 @@ is renewed.
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
-1. **The declared fork, not yet run (disk):** the start network, `CONTROL=2 CONTROL_TAPE=0 TEACH=1 scripts/train.sh RUN <start> 55 2
-   --depth-pay 0.5 --taught-pay 5 --ratio 8`, with the scout and the 90-second stretches from minute 0. In live3 the climbers went up
-   in the first two sessions, before a scout existed; the test is whether climbers that are scouted and judged on the loop lift the
-   line there above the slide (each six seconds up the real path is another +2; the slide returns what it paid) and so keep the way
-   round alive. Read it with `route.py` by session: bodies past 4,982 along per session, and which side they came from.
+1. **Learning from a first success on new ground, tested offline before any run.** The fork that was declared (the start network
+   with a scout and 90-second stretches from minute 0) was not run: its scout and its student both failed their bars (R959). What a
+   mechanism has to pass first, on climbs by bodies it was not fitted on (`gather1` of 11-22 night holds such tapes, cut out by
+   telemetry as evaluation data only): the pay it gives a left-out climber's climb, and whether rehearsing judged climbs raises the
+   odds of a left-out climber's own pads. The one instrument that finds a climb is the teacher shown a stretch large.
 2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
    the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
    bends at about 24,000 along and both bodies that got there ran straight off it.
