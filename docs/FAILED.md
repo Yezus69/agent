@@ -1,5 +1,21 @@
 # Failed ideas and measured failure modes
 
+- **What failed on the way to a taught direction, and what the direction then did (R953-R958; 11-22 night, card One-summit, branch `taught`, bars written first in
+  `runs/lab/One-summit/20261122/RULE.txt`).** The teacher's judgement of a six-second stretch ("nearer to getting that star at the end than at the beginning") holds (95% on slopes where it commits); these did not.
+  (1) *A read of 3 s of frame tokens fitted to that judgement* (the depth read's eye, as a rate and as a potential): it fits its own stretches at 1.0 and agrees with the teacher near chance on unseen bodies at
+  the natural mix (0.48-0.59). My first held-out figure for it (0.70-0.72) had 120 yardstick-picked stretches in the fit and in the learner's store: telemetry choosing training data (H1); they are quarantined in
+  the card. The student that learns it is a ridge line on the change of the network's own state (0.70-0.75, 0.83-0.87 on clear stretches). (2) *Rules on the network's state as the teacher's proposer*: the
+  stretches of the one body that climbed the first loop sit at the 43rd to 53rd percentile of 700 fleet stretches by the line's rise, by distance to the nearest judged state and by distance to the nearest other
+  body's state; "least like any judged" bought 23 zero judgements of 32. The state does not hold new ground as unlike the rest (R845 again). What does find the frontier is the teacher itself, shown every body's
+  frame once a minute. (3) *The taught direction itself*: the line's pay turns the stick up the race route (control: 0.46 against -0.03 for a permuted line and 0.09 without the pay, one permutation and seed) and
+  55 paid minutes put 12 to 15 times the frozen controls' time on the route's lower slope, in the weights when frozen. That slope is a slide (slippery class at 25 degrees: no uphill speed; 186 of 187 arrivals slid
+  back), the teacher calls it the mountain's path by its look, and all 8 bodies that got above it went round by the ball-pit plateau behind the gate, a way the pay drew the fleet off within three sessions.
+  (4) *Continuing from that network* (live4): frozen or paid it aims at the slide; stopped at minute 14. (5) *The teacher's own review notes put before its question*: its judgement of the approach by the pit
+  did not rise (0.50 to 0.375, bar +1.0); it reads a run up the slide as +2 and the slide back as -2, two stretches, and its notes still name the slide as the way. Rules: read the surface class and angle of the
+  ground off the game's mesh before paying a slope; a pay toward what a teacher sees as nearer finds the nearest thing that looks like the way; split a rung's measure by side before a run; a held-out figure
+  counts only when the fit set was drawn as the live proposer draws; "known" ticks do not exclude dark ones; never rebuild a folder a running run reads through a link; a learner fitted on a paid run's own
+  tapes copies that run's policy whatever pay it is given, so a shuffled-pay control is fitted on the frozen control's tape.
+
 - **A frontier inside a scene from the agent's own travel alone, four ways (R946, R948, R949; 11-22 evening, card One-stitch, all offline on the credit network's own play, bars written first in
   `runs/lab/One-stitch/20261122/RULE.txt`; no fleet, no change to the learner).** (1) *The deepest views by mass in stitched travel time* (telemetry oracle): at 5% the bar lands inside the gate-front band, so standing
   at the gate is arrival and a pass pays nothing (flag rate 0.76 before a pass, 0.42 after); at 2% and below 27-99% of the flags are remote corners of the lower course, which are as far from the entrance as the gate

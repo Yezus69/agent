@@ -13,26 +13,29 @@ One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
 
-**The night of 11-22 (card One-summit, R952-R956, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
-and result in order).** Direction inside the course now has a source, and the learner acts on it:
+**The night of 11-22 (card One-summit, R952-R958, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
+and result in order).** 0 King stars, no body on the summit, and no frozen real-time exam was run: nothing below is a claim about the
+agent. Direction inside the course now has a source and the learner acts on it; the direction it was given leads onto a slide.
 - **A yardstick** (evaluation only): the walk distance to the King over the game's own collision mesh, and progress along the game's
   own race route (`walk.py`, `route.py` in the card). Spawn 47,537 units; the credit network's median body gets no nearer than 37,384;
-  84% of its course time is below height 100; nobody had stood above about 2,000 of 4,242. `scripts/summit.py`'s `summit_visits` and
-  `nearest_king` count ticks in the air and are not to be trusted (R952).
+  84% of its course time is below height 100. `scripts/summit.py` now counts ground ticks only (R952).
 - **A question the teacher answers well**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
-  that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; it
-  says 0 on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953).
+  that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; 0
+  on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953). A scout call (every body's frame once a minute) names the bodies
+  furthest along from pixels; a 90-second stretch before a scouted moment is judged as a whole.
 - **The student is a line through the network's own state** (384 numbers, `net.way`), refitted by `scripts/teach.py` each round so that
   its rise over every judged stretch matches the judgement; `--taught-pay` pays its change from tick to tick, never across a dark run.
-  A read of frames memorised instead (R954). The lineage's judged stretches are in `runs/core/one/taught` (full tape windows).
-- **Control**: on the frozen start policy's own play, the line's pay turns the stick up the mountain route at its foot (0.46 of the
-  stick's odds, from 0.10); the same line with shuffled coefficients -0.03; no taught pay 0.09 (R956).
-- **In play (live3, 55 paid minutes, lock-step, beside two frozen control actors; a training-time read)**: time on the route's lower
-  slope 12 to 15 times the controls' by the third session; 8 paid bodies passed the top of the first slope and no control body; one ran
-  the first loop and took the warp to height 3,835, two crossed the notch on foot and reached 2,886, 1,820 from the King. Deaths three
-  to four times the controls'. No body on the summit, no King, no star (R955). All eight climbers went up by way of the gate side, which
-  the teacher calls "back"; as the pay drew bodies off it the long climbs stopped.
-No frozen real-time exam of any of this has been run yet: none of it is a claim about the agent.
+  A read of frames memorised instead (R954). The lineage's judged stretches are in `runs/core/one/taught` (995 full tape windows).
+- **Control** (one permutation, one seed): on the frozen start policy's own play the line's pay turns the stick up the race route at
+  its foot (0.46 of the stick's odds, from 0.10); the same line with shuffled coefficients -0.03; no taught pay 0.09 (R956).
+- **In play (live3, 55 paid minutes, lock-step, two frozen control actors beside it)**: time on the route's lower slope 12 to 15 times
+  the controls' by the third session and still there when the network is frozen (live4's controls); deaths three to four times the
+  controls'. 8 paid bodies passed the top of the first slope and no control body; one ran the first loop and took the warp to height
+  3,835; two crossed the notch on foot to 2,886, 1,820 from the King, and fell through the opening where the path bends (R955).
+- **What binds (R957).** The slope the teacher calls the mountain's path is a slide: slippery ground at 25 degrees, where the game
+  gives Mario no uphill speed. Of 187 arrivals at 2,553 along it, 186 slid back. All 8 climbers went round by the ball-pit plateau
+  behind the gate. The pay sharpens an aim at the slide and draws bodies off the way that works; the climbs stopped by the third
+  session. The teacher's own review notes do not change this (it reads a run up as +2 and the slide back as -2, two stretches).
 
 **The same network in lock-step (R937, R944; a training-time rate, not an exam), consistent with the exam:** 64 frozen
 bodies, 15 game minutes: course share 0.78, moat 0.03; 37 bodies with a gate contact (143 contacts, 8.9 a body-hour
@@ -49,6 +52,9 @@ now). The learner of 11-21 is the commit before the merge (39c81d0a); the branch
 ## The ladder
 
 The star is the last rung. Work on the first rung that fails, name it before building, and judge the work on that rung.
+Read since 11-22 night by `runs/lab/One-summit/20261122/route.py` (progress along the game's own race route; the gate side apart):
+the three gate rows below measure the way round by the ball-pit plateau, which is the way every climber has gone up; "on the slope
+beyond" was a box, and the slope in front of the canyon is a slide (R957).
 
 | Rung | Frozen exam, 24 starts x 20 min | In lock-step play | Read in `scripts/summit.py` |
 |---|---|---|---|
@@ -61,7 +67,10 @@ The star is the last rung. Work on the first rung that fails, name it before bui
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. What changed on 11-22 is where the time goes: a body of the branch's network is inside the course 85 s after power-on (median) and stays 16 to 19 minutes, and nothing in One says where to go there; neither the agent's own arrival order nor the teacher's reading of frames orders the path beyond the gate (R931-R941). The agent's own travel marks what is far, late or rare, never what is toward the star, and nothing yet gives a per-tick label of place from pixels (R946-R951).
+**Odds of the King star in the next session: under 5%.** The summit and the three throws have never happened once. What changed on the night of
+11-22: in a paid run bodies have run the mountain's first loop and stood at 2,886 on foot and 3,835 by the warp, and direction inside the course has a
+source the learner follows. What has not: the direction it was taught leads onto a slide, the way that works is found only by bodies that wander round it,
+and nothing has yet been judged on the loop itself (R955, R957).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
 `runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
@@ -256,32 +265,21 @@ is renewed.
 
 ## Next
 
-**The rung: on the slope beyond the gate.** One frozen body in 64 touches it in 15 lock-step minutes; nothing pays
-the climb.
+**The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
+still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
-1. **What binds is a per-tick label of place, from pixels.** Two facts stand. The frames hold the place at the gate:
-   300 labelled rows from 2 bodies a place give a per-tick read at 0.94 on bodies never seen (R947). And the agent's own
-   count separates the gate's two sides once places exist: a quarter to a half of visits reach its front, 3 to 6% get
-   behind it, 1% reach the ball slope (R948). What is missing is the label itself. The agent's own codes are views, not
-   places (R949); its travel time, lateness and rarity mark what is far or seldom done, never what is toward the star
-   (R931, R946, R948, R949); a teacher's names split the gate in one pass and merged it in the next, and its verdict on
-   the way is not stable (R941, R945, R950); telemetry is barred (H1). The teacher supplies what a place is for only
-   where it can see it (rock path against field, the summit, the boss held), not where along a look-alike path a view lies.
-2. **The credit head is in core (D083); two things about it are open.** The menus: power-on to first position was 1.6
-   times control's by the third session of its paid run (R928). And what the first minutes of a paid run do to the
-   policy on states the short tape does not hold (R930; a slow average of the head is not the fix). Its evidence: R926
-   (real against permuted advantages offline), R928 (55 paid minutes beside frozen controls), R929 (the exam pair, one
-   exam an arm), R937 and R944 (a second frozen run of the same network, lock-step, consistent with the exam). The
-   next paid run is its replication.
-3. **A teacher loop, if one is built, is built on what was measured:** its own client and instructions (commit
-   9e5a3507, kept under `runs/lab/One-geo/20261122/teach11`), dense stretches or pairs at 320 x 240, never one number a
-   call, never a frame every 10 s, never the local model; asked what it can see (which of two moments shows the rock
-   path, the summit, the boss held), on moments the agent's own play proposes as rare; its answers taught to a read of
-   more than one frame (a per-frame read moves with the camera, R935); and no rule that marks a place as arrived
-   before bodies of several lives have been graded there (R940).
-   A partition or a verdict from a teacher is tested at the mix the agent's own proposer sends, with the task text
-   unchanged between passes, before anything is built on it (R950).
-4. **Exits from the moat still fall back** (17 to 21% are dry 10 s later, R928); it no longer shows in the exam.
+1. **The declared fork, not yet run (disk):** the start network, `CONTROL=2 CONTROL_TAPE=0 TEACH=1 scripts/train.sh RUN <start> 55 2
+   --depth-pay 0.5 --taught-pay 5 --ratio 8`, with the scout and the 90-second stretches from minute 0. In live3 the climbers went up
+   in the first two sessions, before a scout existed; the test is whether climbers that are scouted and judged on the loop lift the
+   line there above the slide (each six seconds up the real path is another +2; the slide returns what it paid) and so keep the way
+   round alive. Read it with `route.py` by session: bodies past 4,982 along per session, and which side they came from.
+2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
+   the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
+   bends at about 24,000 along and both bodies that got there ran straight off it.
+3. **The claim is still owed:** a frozen real-time exam pair, same seed, back to back, of whatever network comes out beside its start
+   (`scripts/exam.sh`), with harm bars written first (menus, deaths, game over). Not run on 11-22: under the owner's rule a
+   confirmation run that cannot take a star is his to call.
+4. The credit head's open points (menus, a paid run's first minutes, R928, R930) stand.
 
 Not next without a new reason: stitched travel time ranked by mass (R946), "how late" with the gauges hidden (R948), a view
 code's share of visits with or without the future (R949), a reader's place names as the partition at a pixel-only
