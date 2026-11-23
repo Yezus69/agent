@@ -19,6 +19,16 @@ sends it, within minutes. What the King lacks is a pay from the screen that is r
 offline in seven minutes: re-price a tape with its change (`runs/lab/One-move/20261123/reprice.py`), fit (`house2.py`), read the aim beside a
 permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow or its credit noise, read them with this.
 
+**11-23 afternoon, later (R972): a redesign was gated before building and failed both gates.** The owner, 12:35: "re look at full
+architecture ... planning and imagination and search and LLM and all together ... an 8 year old boy ... all different instance of agent need
+to improve the policy in a valuable direction". The loop drawn from that (a judge scores where each body is, the furthest moments are marks,
+the reach read learns to arrive at them, the policy is paid its change) dies on two measurements: the reach read is right by region and flat
+inside one (start-field aim -0.02 with telemetry marks, against 0.29 to 0.41 for the true pay), and the judge scores the slide above the true
+way's first rungs (47 to 55 against 35 to 49), though it ranks the upper mountain path above 97% of lower-course views and names places
+precisely. **Graded so far as sources of "where to go": the teacher's direction over a stretch (followed fast, wrong way), the teacher's
+score of a place (right at the top only), the fleet's own chance of arriving (flat locally). What the true distance has and they lack is where
+the body stands.** Nothing was built, no fleet ran, the code is as it was.
+
 **11-23 (cards One-pilot and One-oracle, R966-R968): no star, no frozen exam, nothing merged, nothing trained into the lineage.**
 - **The teacher holding the controller** (a probe with the game waiting for it, said to the owner first as touching H5, H2 and his 10-21
   ruling): it knows where to go and cannot steer there. Two bodies, 55 minutes, 8.5 game minutes of control each at 9 s a decision: top
@@ -127,9 +137,9 @@ and 3 went the game's way over the seesaw; "on the slope beyond" was a box, and 
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. On 11-23 a true pay
-(quarantined) put one body of 128 past the notch in 55 minutes, so no pay a teacher can make takes the star on this learner in a session
-(R968). Before that, on 11-22 night: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once, and nothing yet gives a
+right pay from the screen inside the course (R971, R972). [The sentence that stood here, that no pay a teacher can make takes the star on this
+learner, rested on R968 and is withdrawn.] Before that, on 11-22 night: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
 by the warp, but ten times in about 200 body-hours, by ways the pay did not teach, and nothing built learns from them (R955, R959, R961).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
@@ -324,6 +334,20 @@ notebook in `depth_loss`, the frontier as the least-visited places holding 5% of
 is renewed.
 
 ## Next
+
+**As of 11-23 afternoon (R971, R972): the policy is not what holds the King back; a pay from the screen that is right and local is.**
+The grader for any candidate pay takes seven minutes offline and no fleet (`runs/lab/One-move/20261123`: `reprice.py` writes the candidate into
+a copy of the oracle arm's tapes, `house2.py`/`house3.py` fit, `aim_read.py` reads the stick's aim along the map's way by region beside a
+permuted twin; positive control 0.29 to 0.41, twin 0.05; all of it a D004 diagnostic). Use it before any fleet.
+The next design, untested (card's RULE.txt, point 13): places named by the judge and carried to every tick by a student on the frame tokens
+(R947: the tokens hold a place given labels); what leads where counted from the fleet's own play; each place's worth worked out over that
+graph from the judge's score of the furthest places, so the slide is worth what it leads back to; the pay is the change of worth at a place's
+edge plus a local pull toward the next place. The open part is the local pull: own arrival alone does not give it (R972), the pad alone does
+not locate the body (17 to 25% of displacement), and a telemetry-free position needs the picture's own motion. First gates, in this order:
+(1) the judge's place names on 300 stretches of a non-quarantined tape, same place same name beside telemetry cells; (2) a student of those
+names on bodies it never saw; (3) the worth over the counted graph as a telemetry oracle of the rule: does the slide come out low and the
+upper west level high; (4) the whole pay through the grader.
+Everything below this paragraph in this section was written before R971 and reads the learner as the brake; it is kept as the record.
 
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
