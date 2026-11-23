@@ -278,6 +278,9 @@ still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose
    mechanism has to pass first, on climbs by bodies it was not fitted on (`gather1` of 11-22 night holds such tapes, cut out by
    telemetry as evaluation data only): the pay it gives a left-out climber's climb, and whether rehearsing judged climbs raises the
    odds of a left-out climber's own pads. The one instrument that finds a climb is the teacher shown a stretch large.
+   Climbs are rare draws: 10 in about 200 paid body-hours from this start (8 in live3, 2 of 192 bodies in the 28-minute `gather1`),
+   none in 120 frozen; every one by a body that wandered round by the ball-pit plateau (R960). Three are on disk as evidence
+   (`climbs/`, one in the card's root); the tests need about ten, which is about four fleet-hours of gathering with whole tapes kept.
 2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
    the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
    bends at about 24,000 along and both bodies that got there ran straight off it.
