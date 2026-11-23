@@ -20,6 +20,7 @@ HK = 32
 SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
+STRETCH = 61
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
 LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
@@ -186,6 +187,9 @@ class Depth(nn.Module):
                                  nn.Linear(256 * 4 * 5, d))
         self.time = nn.ModuleList(nn.Conv1d(d, d, 3, dilation=k) for k in (1, 3, 9))
         self.out = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 3))
+        self.gain = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 1))
+        nn.init.zeros_(self.gain[-1].weight)
+        nn.init.zeros_(self.gain[-1].bias)
         self.register_buffer("far", torch.zeros(()))
         self.register_buffer("seen", torch.zeros((), dtype=torch.long))
         with torch.no_grad():
@@ -198,7 +202,8 @@ class Depth(nn.Module):
         for conv in self.time:
             z = z + F.gelu(conv(F.pad(z, (2 * conv.dilation[0], 0))))
         with torch.autocast(z.device.type, enabled=False):
-            return self.out(z.transpose(1, 2).float())
+            z = z.transpose(1, 2).float()
+            return torch.cat([self.out(z), self.gain(z)], -1)
 
     def read(self, y):
         return HOP * y[..., 0].round().clamp(0, 15), (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY), torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT) >= STAY
@@ -532,7 +537,7 @@ def depth_loss(net, bt):
     with torch.no_grad():
         st = {"d_loss": float(loss), "d_early": float(l_come), "d_way": float(way) / max(n, 1), "d_pairs": n, "d_come": float(come[whole].mean()) if whole.any() else 0.0,
               "d_go": float(go[whole].mean()) if whole.any() else 0.0, "d_far": float(net.depth.far), "d_arrived": float(arrived.float().mean()), "d_timed": float(timed.float().mean())}
-    return loss, (y.detach(), whole, before, eased(-go, whole)), st
+    return loss, (y[..., :3].detach(), whole, before, eased(-go, whole), eased(y[..., 3].detach(), whole)), st
 
 
 @torch.no_grad()
@@ -540,11 +545,25 @@ def depths(net, bt):
     before = seams(bt)
     y = net.depth(bt["tok"], bt["lit"])
     whole = bt["lit"] & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :before.shape[1]])
-    return y, whole, before, eased(-net.depth.read(y)[1], whole)
+    return y[..., :3], whole, before, eased(-net.depth.read(y)[1], whole), eased(y[..., 3], whole)
+
+
+def taught_loss(net, clip):
+    y = net.depth(clip["tok"], clip["lit"])[:, SPAN - 1:, 3]
+    L = y.shape[1]
+    part = torch.arange(L, device=y.device) / (L - 1)
+    want = clip["gain"].float()[:, None] / 2 * part
+    seen = (clip["lit"][:, SPAN - 1:] & clip["lit"][:, :SPAN].all(1, keepdim=True)).float()
+    loss = (F.smooth_l1_loss(y - y[:, :1], want, reduction="none") * seen * part).sum() / (seen * part).sum().clamp(min=1e-6)
+    with torch.no_grad():
+        change = y[:, -1] - y[:, 0]
+        sure = (clip["gain"] != 0) & (seen[:, -1] > 0)
+        st = {"t_loss": float(loss), "t_said": float(change.abs().mean()), "t_agree": float((change[sure].sign() == clip["gain"][sure].sign()).float().mean()) if sure.any() else 0.0}
+    return loss, st
 
 
 def strides(depth):
-    _, whole, before, high = depth
+    _, whole, before, high = depth[:4]
     last = torch.where(whole, torch.arange(high.shape[1], device=high.device), -1).cummax(1).values
     held = high.gather(1, last.clamp(min=0))
     known = (last >= 0) & (before.gather(1, last.clamp(min=0)) == before)
@@ -712,6 +731,28 @@ def stack_windows(wins):
     return {k: np.stack([w[k] for w in wins]) for k in wins[0]}
 
 
+class Taught:
+    def __init__(self, path):
+        self.dir, self.files, self.clips = Path(path), [], {}
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.scan()
+
+    def __len__(self):
+        return len(self.files)
+
+    def scan(self):
+        self.files = sorted(self.dir.glob("*.npz"))
+
+    def batch(self, rng, n):
+        out = []
+        for f in (self.files[i] for i in rng.integers(len(self.files), size=n)):
+            if f not in self.clips:
+                with np.load(f) as z:
+                    self.clips[f] = (z["tok"], z["lit"], np.float32(z["gain"]))
+            out.append(self.clips[f])
+        return {k: np.stack([c[i] for c in out]) for i, k in enumerate(("tok", "lit", "gain"))}
+
+
 class Kept:
     def __init__(self, path):
         self.dir = Path(path)
@@ -761,7 +802,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"depth": 0.0} | prices
+    return {"depth": 0.0, "taught": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -791,9 +832,10 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
+    said = ((depth[4][:, nxt] - depth[4][:, now]) * (depth[1][:, nxt] & depth[1][:, now] & same)).clamp(-0.1, 0.1) if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain,
-                disc=gamma * continuing.float(), gain=gain)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
+                disc=gamma * continuing.float(), gain=gain, said=said)
 
 
 @torch.no_grad()
@@ -838,4 +880,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
               "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
         if depth is not None:
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
+            st["said"] = float((q["said"] * vm).sum() / nv) * (STRETCH - 1)
+            st["said_abs"] = float((q["said"].abs() * vm).sum() / nv) * (STRETCH - 1)
     return loss, st
