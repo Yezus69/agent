@@ -25,6 +25,8 @@ DEV = "Review the recording you are given and answer with the requested JSON. Do
 SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "does": {"type": "string"},
           "gain": {"type": "integer", "enum": [-2, -1, 0, 1, 2]}}, "required": ["row", "does", "gain"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
 STEP, K, ROWS, BURN = 20, 4, 8, 448
+SCOUT = {"type": "object", "properties": {"picks": {"type": "array", "items": {"type": "object", "properties": {"image": {"type": "integer"}, "frame": {"type": "integer"}, "why": {"type": "string"}},
+         "required": ["image", "frame", "why"], "additionalProperties": False}}}, "required": ["picks"], "additionalProperties": False}
 
 
 def prompt(context, goal, rows):
@@ -34,6 +36,45 @@ def prompt(context, goal, rows):
             "beginning (gain): 2 clearly nearer, 1 probably nearer, 0 no real change or it cannot be told, -1 probably further away, -2 clearly further away. Judge by where "
             "Mario gets to and what he gets done over the stretch, not by the camera angle, his health or his lives. Answer with JSON "
             "{\"rows\": [{\"row\": ..., \"does\": ..., \"gain\": ...}, ...], one entry per row.")
+
+
+def scout_prompt(context, goal, images, frames, minutes, most):
+    return (context + f" The player's goal now is the star \"{goal}\". You are shown {images} images. Each is a grid of {frames} numbered frames: {frames} separate play-throughs "
+            f"of the player at one moment, the same play-through under the same number in every image; the images are in time order, about {minutes:g} minute apart. A coach "
+            f"has time to review only a few of these moments closely. Name up to {most} of them, by image (1-{images}) and frame number, in which the player is furthest along "
+            "toward getting that star, the furthest first; pass over frames that show a menu, a text box or nothing clear. Answer with JSON "
+            "{\"picks\": [{\"image\": ..., \"frame\": ..., \"why\": ...}, ...]}.")
+
+
+def grid(frames, cols=8):
+    tiles = []
+    for n, f in enumerate(frames):
+        t = cv2.resize(np.ascontiguousarray(f), (160, 120), interpolation=cv2.INTER_AREA) if f is not None else np.zeros((120, 160, 3), np.uint8)
+        cv2.rectangle(t, (0, 0), (30, 16), (0, 0, 0), -1)
+        cv2.putText(t, str(n + 1), (2, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(t)
+    tiles += [np.zeros_like(tiles[0])] * (-len(tiles) % cols)
+    return np.concatenate([np.concatenate(tiles[i:i + cols], 1) for i in range(0, len(tiles), cols)], 0)
+
+
+def scout(s2, cfg, goal, tp, film, last, moments, gap, most, key):
+    ticks = [last - last % STEP - gap * j for j in range(moments)][::-1]
+    ready = tp.ready()
+    ticks = [t for t in ticks if t > tp.oldest + BURN + 66 + STRETCH]
+    if not ticks:
+        return []
+    shown = {t: film.row(t) or [None] * tp.n for t in ticks}
+    ans = s2.ask(scout_prompt(cfg["context"], goal, len(ticks), tp.n, gap / 600, most), [grid(shown[t]) for t in ticks], schema=SCOUT, key=key, scale=1, timeout=900).result()
+    out = []
+    for e in (ans or {}).get("picks", [])[:most]:
+        if 1 <= int(e["image"]) <= len(ticks) and 1 <= int(e["frame"]) <= tp.n:
+            b, t = int(e["frame"]) - 1, ticks[int(e["image"]) - 1]
+            for start in (t - 2 * (STRETCH - 1), t - (STRETCH - 1), t):
+                rows = np.arange(start - SPAN + 1, start + STRETCH) % tp.c
+                if start + STRETCH - 1 <= min(int(ready[b]) - 2, last) and np.asarray(tp.lit[rows, b]).all() and np.asarray(tp.ok[rows, b]).all() and not np.asarray(tp.first[rows[1:], b]).any() \
+                        and not np.asarray(tp.cut[rows, b]).any():
+                    out.append((b, start, e["why"]))
+    return out
 
 
 def sheet(stretches):
@@ -58,6 +99,17 @@ class Film:
             return -1
         with np.load(files[-1]) as z:
             return int(files[-1].stem[1:]) + (len(z["act"]) - 1) * int(z["stride"])
+
+    def row(self, t):
+        for f in sorted(self.dir.glob("a*.npz")):
+            t0 = int(f.stem[1:])
+            if t0 <= t < t0 + 600:
+                with np.load(f) as z:
+                    n, stride, r = int(z["n"]), int(z["stride"]), (t - t0) // int(z["stride"])
+                    if r < len(z["act"]) and (t - t0) % stride == 0:
+                        jpg, off = z["jpg"], z["off"]
+                        return [np.asarray(Image.open(io.BytesIO(jpg[off[r * n + b]:off[r * n + b + 1]].tobytes())).convert("RGB")) for b in range(n)]
+        return None
 
     def frames(self, body, ticks):
         out = {}
@@ -200,23 +252,27 @@ def main(a):
             if (out / "STOP").exists():
                 break
             net, updates = read_net(pool / "policy.pt", dev)
-            cands = []
+            cands, scouted = [], []
             for actor in sorted(run.glob("A[0-9]*")):
                 tapes = sorted(glob.glob(str(pool / f"{actor.name}-*")))
                 if not actor.is_dir() or not tapes:
                     continue
                 tp, film = Tape(tapes[0]), Film(actor)
                 last = film.last()
-                cands += [(tp, film, b, t) for b, t in candidates(tp, last, since.get(tp.key, 0), rng, a.cands // 2)]
+                seen = [(tp, film, b, t) for b, t, _ in scout(s2, cfg, goal, tp, film, last, a.moments, 600, a.scout, f"r{rounds}scout{actor.name}")] if a.scout else []
+                scouted += list(range(len(cands), len(cands) + len(seen)))
+                cands += seen + [(tp, film, b, t) for b, t in candidates(tp, last, since.get(tp.key, 0), rng, a.cands // 2)]
                 since[tp.key] = max(since.get(tp.key, 0), last - a.window)
             if len(cands) < n:
                 continue
             hm = states(net, [lambda c=c: window(c[0], c[2], c[3]) for c in cands], dev)
             said = (hm[:, -1] - hm[:, 0]) @ way if way is not None else np.zeros(len(cands), np.float32)
-            new = unlike(hm[:, -1], known, n // 2) if known is not None else []
-            top = [int(i) for i in np.argsort(-said) if int(i) not in set(new)][:n // 4] if way is not None else []
-            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top) | set(new)][:n - len(top) - len(new)]
-            picked = [(i, "new") for i in new] + [(i, "top") for i in top] + [(i, "even") for i in rest]
+            scouted = scouted[:n // 2]
+            free = [i for i in range(len(cands)) if i not in set(scouted)]
+            new = [free[i] for i in unlike(hm[free, -1], known, (n - len(scouted)) // 4)] if known is not None else []
+            top = [int(i) for i in np.argsort(-said) if int(i) not in set(new) | set(scouted)][:(n - len(scouted)) // 2] if way is not None else []
+            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top) | set(new) | set(scouted)][:n - len(top) - len(new) - len(scouted)]
+            picked = [(i, "scout") for i in scouted] + [(i, "new") for i in new] + [(i, "top") for i in top] + [(i, "even") for i in rest]
             picked = [picked[i] for i in rng.permutation(len(picked))]
             wins = {i: window(cands[i][0], cands[i][2], cands[i][3]) for i, _ in picked}
             jobs = []
@@ -250,8 +306,9 @@ def main(a):
             way, fit, known = refit(net, store, dev, a.alpha, a.cap)
             if way is not None:
                 publish(way, pool / "way.pt", updates=updates, **fit)
-            news = [r["gain"] for r in rows if r["how"] == "new"]
-            fit = fit | {"new_mean_gain": round(float(np.mean(news)), 3) if news else None, "new_committed": int(np.sum(np.array(news) != 0)) if news else 0}
+            news, seen = ([r["gain"] for r in rows if r["how"] == how] for how in ("new", "scout"))
+            fit = fit | {"new_mean_gain": round(float(np.mean(news)), 3) if news else None, "new_committed": int(np.sum(np.array(news) != 0)) if news else 0,
+                         "scout_judged": len(seen), "scout_mean_gain": round(float(np.mean(seen)), 3) if seen else None}
             log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
                  "weekly_meter_percent": s2.meter(), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
                  "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
@@ -274,7 +331,9 @@ if __name__ == "__main__":
     ap.add_argument("--minutes", type=float, default=60.0)
     ap.add_argument("--first", type=float, default=4.0, help="minutes before the first round")
     ap.add_argument("--every", type=float, default=8.0, help="minutes between rounds")
-    ap.add_argument("--n", type=int, default=64, help="stretches a round: half those whose state is least like any judged stretch's, a quarter those the line says gained most, a quarter drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
+    ap.add_argument("--n", type=int, default=64, help="stretches a round: first those around the moments the teacher's scout call picked, then of the rest half the line's top picks, a quarter those whose state is least like any judged stretch's and a quarter drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
+    ap.add_argument("--scout", type=int, default=8, help="moments an actor's scout call may pick: the teacher sees every body's frame once a minute and names those furthest along (0: no scout call)")
+    ap.add_argument("--moments", type=int, default=6, help="minutes of play a scout call is shown")
     ap.add_argument("--cands", type=int, default=2000, help="sampled stretches of recent play the round chooses from")
     ap.add_argument("--window", type=int, default=6000, help="ticks of recent play a round draws from")
     ap.add_argument("--enough", type=float, default=0.85, help="agreement of the line with the teacher on evenly drawn stretches at which a round shrinks")
