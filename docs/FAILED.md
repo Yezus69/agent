@@ -22,8 +22,8 @@
   writing the finding; look at the frames of a "pass" before naming the rung it measures.
   *Added 11-23 (R963):* the open model on this box as the judge of stretches, as it comes: fast enough (22.5 stretches a second, one stretch a call, thinking off) and no judge: it says "nearer" to 329 of 384
   natural-mix stretches and is right on 0.52 of the slope stretches it commits on (the paid teacher 0.95); with thinking on it is too slow and still says +2. And the arithmetic that should have come before the
-  night's teacher loop: 480 judged stretches an hour against 115,000 made means the paid teacher sees under one stretch of a run's climbs, so it cannot be the finder at any budget. Rule: before a 4-hour ask,
-  answer "will it get the star"; I asked for one that would not, the day after writing that rule down.
+  night's teacher loop: 480 judged stretches an hour against 115,000 made means the paid teacher sees under one stretch of a run's climbs, so it cannot be the finder at any budget the owner has (one stretch in ten is about 15 M tokens an hour). Rule: before a 4-hour ask,
+  answer "will it get the star"; I asked for one that would not, five days after writing that rule down (11-18).
 
 - **A frontier inside a scene from the agent's own travel alone, four ways (R946, R948, R949; 11-22 evening, card One-stitch, all offline on the credit network's own play, bars written first in
   `runs/lab/One-stitch/20261122/RULE.txt`; no fleet, no change to the learner).** (1) *The deepest views by mass in stitched travel time* (telemetry oracle): at 5% the bar lands inside the gate-front band, so standing

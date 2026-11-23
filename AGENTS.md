@@ -177,7 +177,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
   - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
     to the King over the game's collision mesh), `route.py` (progress along the game's own race route and the gate
     side, by session), `aim_read.py` (how much of a network's stick odds points up the route), `grill_read.py` (how
-    bodies get behind the barred gate and what they do there).
+    bodies get behind the barred gate and what they do there), `judge_local.py` (the open model on this box asked the
+    teacher's stretch question; `dir1` is its test set).
   - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
     distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
     `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies, what it would
