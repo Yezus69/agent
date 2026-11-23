@@ -1,5 +1,18 @@
 # Failed ideas and measured failure modes
 
+- **A frontier inside a scene from the agent's own travel alone, four ways (R946, R948, R949; 11-22 evening, card One-stitch, all offline on the credit network's own play, bars written first in
+  `runs/lab/One-stitch/20261122/RULE.txt`; no fleet, no change to the learner).** (1) *The deepest views by mass in stitched travel time* (telemetry oracle): at 5% the bar lands inside the gate-front band, so standing
+  at the gate is arrival and a pass pays nothing (flag rate 0.76 before a pass, 0.42 after); at 2% and below 27-99% of the flags are remote corners of the lower course, which are as far from the entrance as the gate
+  is. Stitched time marks what is far. (2) *How late a view is first reached* (the depth read's own second output): a clock as it stands (+0.8 to +1.0 log units by a visit's age inside one map cell), and with the
+  gauge rows hidden, or with an eye that sees only the gist of a frame, the counter clock goes and behind the gate reads EARLIER than its front, because the label is a low quantile over the two to six visits that
+  get there (2,914, 7,844 and 1,092 ticks in three runs against 1,108-1,444 at the front). (3) *A code for the gist of a view and the share of visits that show it*: a code of a view is a kind of view, not a place;
+  90% of the flags are in the lower course and the flag flips in a fifth of stand-still camera turns. (4) *The same mark discounted over the body's future*: calm under camera turns and it separates the gate's two
+  sides (78-80% against 9-10%), but 87-96% of the flagged rows are still in the lower course: a grass plateau few bodies visit and a body pushing into the corner behind the start pad. Together with R931: own travel
+  marks what is far, late or rare and never what is toward the star. What the same evening did establish: the frames hold the place (behind the gate against its front 0.97-0.98 on bodies never fitted, 0.94 from
+  300 rows of 2 bodies, R947; STATE.md's 'the frames do not hold which is further' was wrong), and the share of visits that reach a place separates the gate's two sides in every run (front 24-52%, behind 3-6%,
+  ball slope 1%). Rules: a low quantile is not a label where a handful of visits define it; a rarity over views needs a partition into places before it is counted; before a view code is called a place code, test
+  it on a stand-still camera turn; and a bar on a flag across a pass cannot be read from a mark that uses the body's own future.
+
 - **Direction inside the course from the agent's own arrival order, and from a teacher's reading of frames (R931-R941; 11-22 evening, card One-geo, all offline, bars written first in
   `runs/lab/One-geo/20261122/RULE.txt`; one ten-minute frozen gather run, no paid run).** (1) *The frontier as the deepest twentieth of views by how early into a visit they are first reached*, read perfectly
   from telemetry on the branch's own play: the nearest such cell is on the route for 15 to 30% of course ticks; the rest are ledges in the lower course. A rarity-of-place drive, not a direction (R931). (2) *The

@@ -205,7 +205,7 @@ ticks on the Chomp side, 5% at the gate front, 1% behind it (R931). Three source
 
 Why the teacher cannot order the path: the iron balls roll from the mountain through the fences and down the canyon,
 so the canyon ramp, the gate, the corridor behind it and the ball slope all show rock, ramps, bars and rolling balls
-(`teach_pair_terra/sheet_j00.jpg`, `frames/full_slope_27.jpg`). The frames do not hold which is further; the zones of
+(`teach_pair_terra/sheet_j00.jpg`, `frames/full_slope_27.jpg`). [Corrected by R947: the frames do hold which side of the gate a body is on (0.97-0.98 given region labels, on bodies never fitted); what a reader of frames lacked was a label, not the pixels.] The zones of
 `scripts/summit.py` are coordinates. What every arm does separate is the rock path from the field, the ledges and the
 grassy hills. The Terra arms were one turn with no tools at 180 to 700 reasoning tokens; one reader that pages through one life
 with tools reads it no better (R941, R945). Not tried: gpt-6.2-astra, a tool session over several lives with a shared
