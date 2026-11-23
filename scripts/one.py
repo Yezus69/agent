@@ -376,7 +376,6 @@ def learn(a):
 
     def scan():
         nonlocal rows, budget, way_at
-        kept.files = sorted(kept.dir.glob("*.npz"))
         f = pool / "way.pt"
         if f.exists() and f.stat().st_mtime_ns != way_at:
             way_at = f.stat().st_mtime_ns

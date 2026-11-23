@@ -682,8 +682,8 @@ def left_pad(win, L):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first", "pay"):
-            fill[:] = 0
+        if k in ("lit", "ok", "fresh", "first"):
+            fill[:] = False
         elif k == "cut":
             fill[:] = True
         elif k == "lid":
@@ -714,7 +714,7 @@ def pick_windows(tapes, rng, B, T, P):
 def read_window(tp, b, s, T, P):
     rows = np.arange(s - P, s + T + 1) % tp.c
     return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native,
-                                                                                            "age": tp.age(s - P, b), "pay": np.zeros(len(rows), np.float32)}
+                                                                                            "age": tp.age(s - P, b)}
 
 
 def stack_windows(wins):
@@ -748,7 +748,7 @@ class Kept:
 
     def window(self, rng, T, P):
         with np.load(self.files[rng.integers(len(self.files))]) as z:
-            clip = {k: z[k] for k in FIELDS} | {"pay": z["pay"].astype(np.float32) if "pay" in z.files else np.zeros(len(z["lit"]), np.float32)}
+            clip = {k: z[k] for k in FIELDS}
             pg = bool(z["pg"])
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
@@ -802,8 +802,7 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     gain = strides(depth)[:, now] if depth is not None else 0.0
     said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same,
-                r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * (said + (bt["pay"][:, nxt] * same if "pay" in bt else 0.0)),
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
                 disc=gamma * continuing.float(), gain=gain, said=said)
 
 
