@@ -363,8 +363,8 @@ is renewed.
 **As of 11-23 evening (R975-R980): the rung is the upper level to the mountain path.** The teacher loop (`TEACH=1 scripts/train.sh`,
 store `runs/core/one/guided`; the 11-22 store `runs/core/one/taught` pays the slide and is not read) takes bodies to the upper level and stops
 there. What stops it, as read (R977): a visit to the upper level lasts 16 s and ends in the trench; the path beyond kills; the notes then say
-"never worked"; bodies wait at the closed bars for the wall glitch. Next, in order: (0) whether the line pays a camera turn (camera-button odds doubled in g1; R905, R935), before any run; (1) what the bodies
-do in those 16 seconds, from frames, before any change; (2) the planner where it should matter (edges and rolling balls): its forecast also holds hurt and death, which the plan
+"never worked"; bodies wait at the closed bars for the wall glitch. Next, in order: (0) done, R981: the line does not pay a camera turn (+0.007 against +0.015 standing with no button), but it moves half as
+much standing still as over real play and drifts up while a body waits; (1) what the bodies do in those 16 seconds, from frames, before any change; (2) the planner where it should matter (edges and rolling balls): its forecast also holds hurt and death, which the plan
 does not use yet, and it leaned the stick from a head that was still being fitted; (3) the teacher's judgement of the upper level, which has
 few records; (4) DeepCrossAttention in the brain (arXiv 2502.06785; identical to the present network at initialisation). Both branches are in
 core (D084); the look ahead is off unless `--plan` is given. The paragraph below was the state at mid-afternoon.
