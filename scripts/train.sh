@@ -3,7 +3,8 @@
 # and where each actor's bodies got to. Objectives the learner keeps go to the lineage's folder, runs/core/one/kept, and every run
 # rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*) and keep their tapes, the control every rate and every pad is read beside.
 # Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
-# TEACH=1 adds the teacher (scripts/teach.py): it judges stretches of the actors' play into the lineage's folder runs/core/one/taught, which every run reads.
+# TEACH=1 adds the teacher (scripts/teach.py): it judges stretches of the actors' play into the lineage's folder runs/core/one/guided (TAUGHT=dir for another), with its notes of
+# what worked; every run reads it. The folder runs/core/one/taught holds the 11-22 judgements of another question (nearer the star), which pay the slide: not a default.
 # CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
 # Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
@@ -13,9 +14,10 @@ run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
 devices=(cuda:1 cuda:2 cuda:0)
 [ ! -e "$run/learn" ]
-mkdir -p "$run/pool" runs/core/one/kept runs/core/one/taught
+taught=${TAUGHT:-runs/core/one/guided}
+mkdir -p "$run/pool" runs/core/one/kept "$taught"
 ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
-ln -s "$(realpath runs/core/one/taught)" "$run/pool/taught"
+ln -s "$(realpath "$taught")" "$run/pool/taught"
 film=(); [ "${TEACH:-0}" = 1 ] && film=(--archive 20 --archive-size 320)
 cp runs/core/saves/one-star.sav "$run/lineage.sav"
 echo "$(date +%F_%T) train.sh ckpt=$ck minutes=$minutes actors=$actors learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
