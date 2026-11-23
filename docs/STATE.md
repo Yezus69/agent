@@ -52,10 +52,13 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   of the one kept climb in its fit, the line pays that climb a tenth of what was judged and stands 0.7 lower on the loop than on the
   slide; a memory of judged states pays the fitted stretches and nothing for the next six seconds of the same climb. (3) The teacher's
   own review notes do not change its view.
-- **Who can see a climb (R963).** The paid teacher judges about 480 of the 115,000 stretches a fleet of 192 bodies makes in an hour:
-  under one stretch of a run's climbs, at any budget. The open model on this box answers 22 stretches a second and says "nearer" to
-  everything (right on 0.52 of the slope stretches it commits on; the paid teacher 0.95). What would close the gap is that model trained
-  on the paid teacher's judgements (about 900 with frames on disk): hours of work, not started, the owner's call.
+- **Who can see a climb (R963, R964).** The paid teacher judges about 480 of the 115,000 stretches a fleet of 192 bodies makes in an
+  hour: under one stretch of a run's climbs, at any budget the owner has (one stretch in ten judged is about 15 M tokens an hour). The
+  open model on this box answers 22 stretches a second and says "nearer" to everything (right on 0.52 of the slope stretches it commits
+  on; the paid teacher 0.95). What would close the gap is that model trained on the paid teacher's judgements: hours of work, not
+  started, the owner's call. Judged stretches with frames on disk that were picked without telemetry: `dir2` 384, live3's rounds 448,
+  live4's 64, in all 896. Never fitted on: `dir1` (120, it stays the test set), the kept climb's 16, the `climb_*` images in
+  `judge_local/`, `quarantine_telemetry_picked/`, and the stretches of live2 and of the two smokes.
 - **What a solution for any star still lacks in this branch (R962):** the goal file and the teacher's context line are text written
   once for this star; the teacher's calls have never fallen (the rule that halves a round has not fired once); at its cap the refit
   drops the oldest judged stretches first.
@@ -291,6 +294,10 @@ is renewed.
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
+**No step is known that moves the star's odds (11-23).** Until something that costs nothing a call can tell nearer from further in a
+stretch of play, nothing sees a climb when it happens (R963). Item 1's leave-one-out tests are parked for that reason: they need about
+ten climbs on tape, and their only source, a gathering run of hours, cannot take the star and is not to be run.
+
 1. **Learning from a first success on new ground, tested offline before any run.** The fork that was declared (the start network
    with a scout and 90-second stretches from minute 0) was not run: its scout and its student both failed their bars (R959). What a
    mechanism has to pass first, on climbs by bodies it was not fitted on (`gather1` of 11-22 night holds such tapes, cut out by
@@ -305,7 +312,9 @@ still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose
    Nothing that sees a climb is cheap enough yet (R963).
 2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
    the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
-   bends at about 24,000 along and both bodies that got there ran straight off it.
+   bends at about 24,000 along and both bodies that got there ran straight off it. Not done and owed before any paid run: work out
+   from the pay's own code what an up-and-back loop nets under a discount of 0.995 (the slide's share grew although the teacher reads
+   the way up as +2 and the slide back as -2).
 3. **The claim is still owed:** a frozen real-time exam pair, same seed, back to back, of whatever network comes out beside its start
    (`scripts/exam.sh`), with harm bars written first (menus, deaths, game over). Not run on 11-22: under the owner's rule a
    confirmation run that cannot take a star is his to call.
