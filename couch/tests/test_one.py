@@ -365,7 +365,7 @@ def test_a_tape_from_before_the_unification_gives_the_same_fields_and_no_policy_
     assert not tp.native and tp.key == "before" and tp.ready().tolist() == [95]
     win = read_window(tp, 0, 70, 8, 4)
     assert win["ev"].tolist() == [[0, 0, 0]] * 4 + [[1, 0, 0], [0, 2, 0], [0, 0, 1]] + [[0, 0, 0]] * 6 and not win["pg"]
-    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"} and win["age"].shape == (3,)
+    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "pay"} and win["age"].shape == (3,) and not win["pay"].any()
     with pytest.raises(ValueError, match="frame tokens"):
         Tape(old_tape(tmp_path / "blind", tokens=False))
     with pytest.raises(ValueError, match="review"):
@@ -520,7 +520,7 @@ def test_a_window_knows_its_scene_count_and_clock_from_the_tape(tmp_path):
         tick(tp, t, first=t == 0, lit=not (10 <= t < 14 or 30 <= t < 32))
     assert tp.age(30, 0).tolist() == [1, 15, 0] and tp.age(32, 0).tolist() == [1, 17, 2] and tp.age(12, 1).tolist() == [0, 11, 2] and tp.age(0, 0).tolist() == [-1, -1, -1]
     win = read_window(tp, 1, 20, 8, 4)
-    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"}
+    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "pay"}
     bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, read_window(tp, 0, 6, 8, 4)]).items()}
     hops, into, known = scenes(bt["lit"], bt["first"], bt["age"], bt["cut"])
     assert hops[0].tolist() == [1] * 13 and into[0].tolist() == list(range(2, 15)) and known.all() and hops[1, 8:].tolist() == [0, 0, 0, 0, 1] and into[1, -1] == 0
