@@ -24,62 +24,16 @@ BASE = ("You are an expert video-game analyst. You look carefully at every image
 DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
 SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "does": {"type": "string"},
           "gain": {"type": "integer", "enum": [-2, -1, 0, 1, 2]}}, "required": ["row", "does", "gain"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
-STEP, K, ROWS, BURN, LONG = 20, 4, 8, 448, 300
-SCOUT = {"type": "object", "properties": {"picks": {"type": "array", "items": {"type": "object", "properties": {"image": {"type": "integer"}, "frame": {"type": "integer"}, "why": {"type": "string"}},
-         "required": ["image", "frame", "why"], "additionalProperties": False}}}, "required": ["picks"], "additionalProperties": False}
+STEP, K, ROWS, BURN = 20, 4, 8, 448
 
 
-def prompt(context, goal, rows, step=STEP):
+def prompt(context, goal, rows):
     return (context + f" The player's goal now is the star \"{goal}\". The image shows {rows} short stretches of the player's own play, one per row, numbered at the left. "
-            f"Each row is {K} frames in time order, one every {step / 10:g} seconds, oldest on the left; the rows are unrelated moments, often of different lives. For every row say "
+            f"Each row is {K} frames in time order, one every {STEP / 10:g} seconds, oldest on the left; the rows are unrelated moments, often of different lives. For every row say "
             "what the player does over the stretch in a few words (does), and whether at the end of the stretch the player is nearer to getting that star than at its "
             "beginning (gain): 2 clearly nearer, 1 probably nearer, 0 no real change or it cannot be told, -1 probably further away, -2 clearly further away. Judge by where "
             "Mario gets to and what he gets done over the stretch, not by the camera angle, his health or his lives. Answer with JSON "
             "{\"rows\": [{\"row\": ..., \"does\": ..., \"gain\": ...}, ...], one entry per row.")
-
-
-def scout_prompt(context, goal, images, frames, minutes, most):
-    return (context + f" The player's goal now is the star \"{goal}\". You are shown {images} images. Each is a grid of {frames} numbered frames: {frames} separate play-throughs "
-            f"of the player at one moment, the same play-through under the same number in every image; the images are in time order, about {minutes:g} minute apart. A coach "
-            f"has time to review only a few of these moments closely. Name up to {most} of them, by image (1-{images}) and frame number, in which the player is furthest along "
-            "toward getting that star, the furthest first; pass over frames that show a menu, a text box or nothing clear. Answer with JSON "
-            "{\"picks\": [{\"image\": ..., \"frame\": ..., \"why\": ...}, ...]}.")
-
-
-def grid(frames, cols=8):
-    tiles = []
-    for n, f in enumerate(frames):
-        t = cv2.resize(np.ascontiguousarray(f), (160, 120), interpolation=cv2.INTER_AREA) if f is not None else np.zeros((120, 160, 3), np.uint8)
-        cv2.rectangle(t, (0, 0), (30, 16), (0, 0, 0), -1)
-        cv2.putText(t, str(n + 1), (2, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
-        tiles.append(t)
-    tiles += [np.zeros_like(tiles[0])] * (-len(tiles) % cols)
-    return np.concatenate([np.concatenate(tiles[i:i + cols], 1) for i in range(0, len(tiles), cols)], 0)
-
-
-def scout(s2, cfg, goal, tp, film, last, moments, gap, most, key):
-    ticks = [last - last % STEP - gap * j for j in range(moments)][::-1]
-    ready = tp.ready()
-    ticks = [t for t in ticks if t > tp.oldest + BURN + 66 + STRETCH]
-    if not ticks:
-        return []
-    shown = {t: film.row(t) or [None] * tp.n for t in ticks}
-    ans = s2.ask(scout_prompt(cfg["context"], goal, len(ticks), tp.n, gap / 600, most), [grid(shown[t]) for t in ticks], schema=SCOUT, key=key, scale=1, timeout=900).result()
-    out = []
-    for e in (ans or {}).get("picks", [])[:most]:
-        if 1 <= int(e["image"]) <= len(ticks) and 1 <= int(e["frame"]) <= tp.n:
-            b, t = int(e["frame"]) - 1, ticks[int(e["image"]) - 1]
-            for start in (t - 2 * (STRETCH - 1), t - (STRETCH - 1), t):
-                rows = np.arange(start - SPAN + 1, start + STRETCH) % tp.c
-                if start + STRETCH - 1 <= min(int(ready[b]) - 2, last) and np.asarray(tp.lit[rows, b]).all() and np.asarray(tp.ok[rows, b]).all() and not np.asarray(tp.first[rows[1:], b]).any() \
-                        and not np.asarray(tp.cut[rows, b]).any():
-                    out.append((b, start, STEP))
-            start = t - (K - 1) * LONG
-            rows = np.arange(start, t + 1) % tp.c
-            if start - BURN > tp.oldest + 66 and np.asarray(tp.lit[rows[::LONG], b]).all() and np.asarray(tp.ok[rows, b]).all() and not np.asarray(tp.first[rows[1:], b]).any() \
-                    and not np.asarray(tp.cut[rows, b]).any():
-                out.append((b, start, LONG))
-    return out
 
 
 def sheet(stretches):
@@ -104,17 +58,6 @@ class Film:
             return -1
         with np.load(files[-1]) as z:
             return int(files[-1].stem[1:]) + (len(z["act"]) - 1) * int(z["stride"])
-
-    def row(self, t):
-        for f in sorted(self.dir.glob("a*.npz")):
-            t0 = int(f.stem[1:])
-            if t0 <= t < t0 + 600:
-                with np.load(f) as z:
-                    n, stride, r = int(z["n"]), int(z["stride"]), (t - t0) // int(z["stride"])
-                    if r < len(z["act"]) and (t - t0) % stride == 0:
-                        jpg, off = z["jpg"], z["off"]
-                        return [np.asarray(Image.open(io.BytesIO(jpg[off[r * n + b]:off[r * n + b + 1]].tobytes())).convert("RGB")) for b in range(n)]
-        return None
 
     def frames(self, body, ticks):
         out = {}
@@ -150,25 +93,26 @@ def candidates(tp, last, since, rng, n):
     return out
 
 
-def window(tp, b, t, step=STEP):
-    return read_window(tp, b, t, (K - 1) * step + 1, BURN)
+def window(tp, b, t):
+    return read_window(tp, b, t, STRETCH, BURN)
 
 
 @torch.no_grad()
-def states(net, wins, dev, step=STEP):
-    out, each = [], 8 if step == STEP else 2
-    for i in range(0, len(wins), each):
-        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([w() if callable(w) else w for w in wins[i:i + each]]).items()}
+def states(net, wins, dev):
+    out = []
+    for i in range(0, len(wins), 8):
+        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([w() if callable(w) else w for w in wins[i:i + 8]]).items()}
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
             h = unroll(net, bt).float()
-        out.append(h[:, BURN:BURN + (K - 1) * step + 1:step].cpu().numpy())
+        out.append(h[:, BURN:BURN + STRETCH:STEP].cpu().numpy())
     return np.concatenate(out) if out else np.zeros((0, K, net.d), np.float32)
 
 
-def stored(store):
-    for f in sorted(store.glob("*.npz"), key=lambda f: f.stat().st_mtime):
+def stored(store, cap):
+    for f in sorted(store.glob("*.npz"), key=lambda f: f.stat().st_mtime)[-cap:]:
         with np.load(f, allow_pickle=False) as z:
-            yield f, {k: z[k] for k in z.files if k not in ("gain", "does", "step")}, float(z["gain"]), int(z["step"]) if "step" in z.files else STEP
+            if "step" not in z.files or int(z["step"]) == STEP:
+                yield f, {k: z[k] for k in z.files if k not in ("gain", "does", "step")}, float(z["gain"])
 
 
 def line(hm, gain, alpha):
@@ -182,19 +126,16 @@ def line(hm, gain, alpha):
 
 def refit(net, store, dev, alpha, cap):
     files, hm, gain, part = [], [], [], []
-    for f, win, g, step in list(stored(store))[-cap:]:
+    for f, win, g in stored(store, cap):
         files.append(f)
         gain.append(g)
-        if step != STEP or len(part) == 16:
-            hm += [states(net, part, dev)] if part else []
+        part.append(win)
+        if len(part) == 16:
+            hm.append(states(net, part, dev))
             part = []
-        if step != STEP:
-            hm.append(states(net, [win], dev, step))
-        else:
-            part.append(win)
     hm += [states(net, part, dev)] if part else []
     if len(files) < 64:
-        return None, {"stretches": len(files)}, None
+        return None, {"stretches": len(files)}
     hm, gain = np.concatenate(hm), np.array(gain, np.float32)
     fold = np.array([zlib.crc32("-".join(f.stem.split("-")[:-1]).encode()) % 4 for f in files])
     said = np.zeros(len(gain), np.float32)
@@ -203,20 +144,7 @@ def refit(net, store, dev, alpha, cap):
             said[fold == k] = (hm[fold == k, -1] - hm[fold == k, 0]) @ line(hm[fold != k], gain[fold != k], alpha)
     sure = gain != 0
     return line(hm, gain, alpha), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
-                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}, hm.reshape(-1, hm.shape[-1])
-
-
-def unlike(ends, known, n):
-    sd = known.std(0) + 1e-6
-    a, b = torch.as_tensor(ends / sd), torch.as_tensor(known / sd)
-    far = torch.cdist(a, b).min(1).values
-    picks = []
-    for _ in range(min(n, len(a))):
-        i = int(far.argmax())
-        picks.append(i)
-        far = torch.minimum(far, (a - a[i]).norm(dim=1))
-        far[i] = -1.0
-    return picks
+                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}
 
 
 def read_net(path, dev):
@@ -247,7 +175,7 @@ def main(a):
         while not (pool / "policy.pt").exists() and not (out / "STOP").exists():
             time.sleep(1)
         net, updates = read_net(pool / "policy.pt", dev)
-        way, fit, known = refit(net, store, dev, a.alpha, a.cap)
+        way, fit = refit(net, store, dev, a.alpha, a.cap)
         if way is not None:
             publish(way, pool / "way.pt", updates=updates, **fit)
         log({"round": -1, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "fit": fit})
@@ -258,32 +186,25 @@ def main(a):
             if (out / "STOP").exists():
                 break
             net, updates = read_net(pool / "policy.pt", dev)
-            cands, scouted, far = [], [], []
+            cands, before = [], s2.tokens
             for actor in sorted(run.glob("A[0-9]*")):
                 tapes = sorted(glob.glob(str(pool / f"{actor.name}-*")))
                 if not actor.is_dir() or not tapes:
                     continue
                 tp, film = Tape(tapes[0]), Film(actor)
                 last = film.last()
-                seen = scout(s2, cfg, goal, tp, film, last, a.moments, 600, a.scout, f"r{rounds}scout{actor.name}") if a.scout else []
-                far += [(tp, film, b, t) for b, t, step in seen if step == LONG]
-                seen = [(tp, film, b, t) for b, t, step in seen if step == STEP]
-                scouted += list(range(len(cands), len(cands) + len(seen)))
-                cands += seen + [(tp, film, b, t) for b, t in candidates(tp, last, since.get(tp.key, 0), rng, a.cands // 2)]
+                cands += [(tp, film, b, t) for b, t in candidates(tp, last, since.get(tp.key, 0), rng, a.cands // 2)]
                 since[tp.key] = max(since.get(tp.key, 0), last - a.window)
             if len(cands) < n:
                 continue
             hm = states(net, [lambda c=c: window(c[0], c[2], c[3]) for c in cands], dev)
             said = (hm[:, -1] - hm[:, 0]) @ way if way is not None else np.zeros(len(cands), np.float32)
-            scouted = scouted[:n // 2]
-            free = [i for i in range(len(cands)) if i not in set(scouted)]
-            new = [free[i] for i in unlike(hm[free, -1], known, (n - len(scouted)) // 4)] if known is not None else []
-            top = [int(i) for i in np.argsort(-said) if int(i) not in set(new) | set(scouted)][:(n - len(scouted)) // 2] if way is not None else []
-            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top) | set(new) | set(scouted)][:n - len(top) - len(new) - len(scouted)]
-            picked = [(i, "scout") for i in scouted] + [(i, "new") for i in new] + [(i, "top") for i in top] + [(i, "even") for i in rest]
+            top = [int(i) for i in np.argsort(-said)][:n // 2] if way is not None else []
+            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top)][:n - len(top)]
+            picked = [(i, "top") for i in top] + [(i, "even") for i in rest]
             picked = [picked[i] for i in rng.permutation(len(picked))]
             wins = {i: window(cands[i][0], cands[i][2], cands[i][3]) for i, _ in picked}
-            jobs, longs = [], []
+            jobs, rows = [], []
             for c in range(0, len(picked), ROWS):
                 part = picked[c:c + ROWS]
                 shown = [cands[i][1].frames(cands[i][2], [cands[i][3] + STEP * j for j in range(K)]) for i, _ in part]
@@ -294,21 +215,6 @@ def main(a):
                 if c == 0:
                     cv2.imwrite(str(out / f"sheet_r{rounds:03d}.jpg"), img[..., ::-1])
                 jobs.append(([p for p, _ in keep], s2.ask(prompt(cfg["context"], goal, len(keep)), [img], schema=SCHEMA, key=f"r{rounds}c{c // ROWS}", scale=1, timeout=900)))
-            for c in range(0, len(far), ROWS):
-                part = far[c:c + ROWS]
-                shown = [film.frames(b, [t + LONG * j for j in range(K)]) for _, film, b, t in part]
-                keep = [(p, f) for p, f in zip(part, shown) if f is not None]
-                if keep:
-                    ans = s2.ask(prompt(cfg["context"], goal, len(keep), LONG), [sheet([f for _, f in keep])], schema=SCHEMA, key=f"r{rounds}long{c // ROWS}", scale=1, timeout=900).result()
-                    for e in (ans or {}).get("rows", []):
-                        if 1 <= int(e["row"]) <= len(keep):
-                            tp, _, b, t = keep[int(e["row"]) - 1][0]
-                            name = store / f"{tp.key}-{b}-{t}-long.npz"
-                            with open(name.with_suffix(".tmp"), "wb") as fh:
-                                np.savez(fh, gain=np.float32(e["gain"]), does=e["does"], step=LONG, **window(tp, b, t, LONG))
-                            name.with_suffix(".tmp").replace(name)
-                            longs.append({"how": "long", "gain": int(e["gain"]), "does": e["does"], "tape": Path(tp.path).name, "body": b, "t": t})
-            before, rows = s2.tokens, []
             for part, f in jobs:
                 ans = f.result()
                 for e in (ans or {}).get("rows", []):
@@ -325,19 +231,15 @@ def main(a):
             agree = float(np.mean([np.sign(r["said"]) == np.sign(r["gain"]) for r in even])) if even and way is not None else None
             tops = [r for r in rows if r["how"] == "top"]
             del wins
-            way, fit, known = refit(net, store, dev, a.alpha, a.cap)
+            way, fit = refit(net, store, dev, a.alpha, a.cap)
             if way is not None:
                 publish(way, pool / "way.pt", updates=updates, **fit)
-            news, seen = ([r["gain"] for r in rows if r["how"] == how] for how in ("new", "scout"))
-            fit = fit | {"new_mean_gain": round(float(np.mean(news)), 3) if news else None, "new_committed": int(np.sum(np.array(news) != 0)) if news else 0,
-                         "scout_judged": len(seen), "scout_mean_gain": round(float(np.mean(seen)), 3) if seen else None,
-                         "long_judged": len(longs), "long_gains": [r["gain"] for r in longs]}
             log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
                  "weekly_meter_percent": s2.meter(), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
                  "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
                  "gains": {str(v): sum(r["gain"] == v for r in rows) for v in (-2, -1, 0, 1, 2)}, "fit": fit})
             with open(out / "judged.jsonl", "a") as fh:
-                for r in rows + longs:
+                for r in rows:
                     fh.write(json.dumps({"round": rounds} | r) + "\n")
             if agree is not None and len(even) >= 8:
                 n = max(a.n // 4, n // 2) if agree >= a.enough else min(a.n, 2 * n) if agree < a.enough - 0.1 else n
@@ -354,9 +256,7 @@ if __name__ == "__main__":
     ap.add_argument("--minutes", type=float, default=60.0)
     ap.add_argument("--first", type=float, default=4.0, help="minutes before the first round")
     ap.add_argument("--every", type=float, default=8.0, help="minutes between rounds")
-    ap.add_argument("--n", type=int, default=64, help="stretches a round: first those around the moments the teacher's scout call picked, then of the rest half the line's top picks, a quarter those whose state is least like any judged stretch's and a quarter drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
-    ap.add_argument("--scout", type=int, default=8, help="moments an actor's scout call may pick: the teacher sees every body's frame once a minute and names those furthest along (0: no scout call)")
-    ap.add_argument("--moments", type=int, default=6, help="minutes of play a scout call is shown")
+    ap.add_argument("--n", type=int, default=64, help="stretches a round: half the line's top picks, half drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
     ap.add_argument("--cands", type=int, default=2000, help="sampled stretches of recent play the round chooses from")
     ap.add_argument("--window", type=int, default=6000, help="ticks of recent play a round draws from")
     ap.add_argument("--enough", type=float, default=0.85, help="agreement of the line with the teacher on evenly drawn stretches at which a round shrinks")

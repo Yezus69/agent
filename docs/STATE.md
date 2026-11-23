@@ -13,7 +13,7 @@ One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
 
-**The night of 11-22 (card One-summit, R952-R958, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
+**The night of 11-22 (card One-summit, R952-R962, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
 and result in order).** 0 King stars, no body on the summit, and no frozen real-time exam was run: nothing below is a claim about the
 agent. Direction inside the course now has a source and the learner acts on it; the direction it was given leads onto a slide.
 - **A yardstick** (evaluation only): the walk distance to the King over the game's own collision mesh, and progress along the game's
@@ -21,26 +21,39 @@ agent. Direction inside the course now has a source and the learner acts on it; 
   84% of its course time is below height 100. `scripts/summit.py` now counts ground ticks only (R952).
 - **A question the teacher answers well**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
   that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; 0
-  on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953). A scout call (every body's frame once a minute) names the bodies
-  furthest along from pixels; a 90-second stretch before a scouted moment is judged as a whole.
+  on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953). A scout call (every body's frame on a grid) and 90-second stretches
+  were tried, failed their bars and are out of the code again (R959, R962).
 - **The student is a line through the network's own state** (384 numbers, `net.way`), refitted by `scripts/teach.py` each round so that
   its rise over every judged stretch matches the judgement; `--taught-pay` pays its change from tick to tick, never across a dark run.
-  A read of frames memorised instead (R954). The lineage's judged stretches are in `runs/core/one/taught` (995 full tape windows).
+  A read of frames memorised instead (R954). The lineage's judged stretches are in `runs/core/one/taught` (995 full tape windows, 980
+  of them read). **With that store any `TEACH=1` run pays the slide from its first minute**; a run that should not must start with an
+  empty store.
 - **Control** (one permutation, one seed): on the frozen start policy's own play the line's pay turns the stick up the race route at
   its foot (0.46 of the stick's odds, from 0.10); the same line with shuffled coefficients -0.03; no taught pay 0.09 (R956).
 - **In play (live3, 55 paid minutes, lock-step, two frozen control actors beside it)**: time on the route's lower slope 12 to 15 times
   the controls' by the third session and still there when the network is frozen (live4's controls); deaths three to four times the
   controls'. 8 paid bodies passed the top of the first slope and no control body; one ran the first loop and took the warp to height
   3,835; two crossed the notch on foot to 2,886, 1,820 from the King, and fell through the opening where the path bends (R955).
-- **What binds (R957, R959).** The slope the teacher calls the mountain's path is a slide: slippery ground at 25 degrees, where the game
-  gives Mario no uphill speed. Of 187 arrivals at 2,553 along it, 186 slid back. All 8 climbers went round by the ball-pit plateau
-  behind the gate. The pay sharpens an aim at the slide and draws bodies off the way that works. And the three things needed to learn
-  from the climbers failed their bars offline on 11-22: (1) nothing cheap finds a body on new ground: a teacher shown every body's frame
-  on a grid names a climber in 2 of 13 calls (3 and 0 with other wordings), with a small strip per body 1 of 8, the frozen eyes' frame
-  rarity 4 or 5 of 13, the network's state not at all; the teacher sees it only in a stretch shown large (82 k tokens for an actor's 64
-  bodies). (2) No student carries a judged climb on: with the teacher's judgements of the one kept climb in its fit, the line pays that
-  climb a tenth of what was judged and stands 0.7 lower on the loop than on the slide; a memory of judged states pays the fitted
-  stretches and nothing for the next six seconds of the same climb. (3) The teacher's own review notes do not change its view.
+- **What binds (R957, R959, R961).** The slope the teacher calls the mountain's path is a slide, by the game's own rule: on its
+  slippery ground a walk gains speed only below 24 degrees and the slope's upper 2,400 units are at 25 to 26; a jump there keeps no
+  speed (read from the game's source, R961). Of 187 arrivals at 2,553 along it none climbed it. The pay sharpens an aim at that slide,
+  and as its share of the fleet's time rose by third of live3 (2.5 to 6.0%), the visits reaching the level above fell (25, 21, 15).
+  **The way that works** starts on the upper west level, north of the barred gate: 3 of the 10 climbs of live3 and `gather1` got there
+  the game's own way, from the Chomp plateau over the seesaw; 7 through the shut bars, by a glitch of the game's wall rule that puts a
+  body pressed against them out on the far side (52 of 781 paid course visits, and 29 of 527 frozen ones: this is what the ladder's
+  "passes the gate" has been counting). Behind the bars the taught pay does its work: a paid body goes up the canyon's ramp 52 times
+  in 60, a frozen one 14 in 31. The rare step is the next one, from the upper west level across the bridge and the ball pit to the
+  mountain's path: 8 of 61 visits in live3, 2 of 76 in `gather1`, none frozen.
+  And the three things needed to learn from the climbers failed their bars offline on 11-22: (1) nothing cheap finds a body on new
+  ground: a teacher shown every body's frame on a grid names a climber in 2 of 13 calls (3 and 0 with other wordings), with a small
+  strip per body 1 of 8, the frozen eyes' frame rarity 4 or 5 of 13, the network's state not at all; the teacher sees it only in a
+  stretch shown large (82 k tokens for an actor's 64 bodies). (2) No student carries a judged climb on: with the teacher's judgements
+  of the one kept climb in its fit, the line pays that climb a tenth of what was judged and stands 0.7 lower on the loop than on the
+  slide; a memory of judged states pays the fitted stretches and nothing for the next six seconds of the same climb. (3) The teacher's
+  own review notes do not change its view.
+- **What a solution for any star still lacks in this branch (R962):** the goal file and the teacher's context line are text written
+  once for this star; the teacher's calls have never fallen (the rule that halves a round has not fired once); at its cap the refit
+  drops the oldest judged stretches first.
 
 **The same network in lock-step (R937, R944; a training-time rate, not an exam), consistent with the exam:** 64 frozen
 bodies, 15 game minutes: course share 0.78, moat 0.03; 37 bodies with a gate contact (143 contacts, 8.9 a body-hour
@@ -58,8 +71,9 @@ now). The learner of 11-21 is the commit before the merge (39c81d0a); the branch
 
 The star is the last rung. Work on the first rung that fails, name it before building, and judge the work on that rung.
 Read since 11-22 night by `runs/lab/One-summit/20261122/route.py` (progress along the game's own race route; the gate side apart):
-the three gate rows below measure the way round by the ball-pit plateau, which is the way every climber has gone up; "on the slope
-beyond" was a box, and the slope in front of the canyon is a slide (R957).
+the three gate rows below measure a glitch, not the game's way: the bars are shut until a switch behind them is stood on, and a
+body pressed against them is put out on the far side by the game's wall rule (R961). 7 of the 10 climbs of 11-22 night began that way
+and 3 went the game's way over the seesaw; "on the slope beyond" was a box, and the slope in front of the canyon is a slide (R957).
 
 | Rung | Frozen exam, 24 starts x 20 min | In lock-step play | Read in `scripts/summit.py` |
 |---|---|---|---|
@@ -72,10 +86,9 @@ beyond" was a box, and the slope in front of the canyon is a slide (R957).
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 5%.** The summit and the three throws have never happened once. What changed on the night of
-11-22: in a paid run bodies have run the mountain's first loop and stood at 2,886 on foot and 3,835 by the warp, and direction inside the course has a
-source the learner follows. What has not: the direction it was taught leads onto a slide, the way that works is found only by bodies that wander round it,
-and nothing has yet been judged on the loop itself (R955, R957).
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once, and no
+mechanism measured on 11-22 night raises that: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
+by the warp, but ten times in about 200 body-hours, by ways the pay did not teach, and nothing built learns from them (R955, R959, R961).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
 `runs/lab/One-geo/20261122/frames/`). A body runs from power-on to the castle door in about 20 s. Then:
@@ -278,9 +291,11 @@ still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose
    mechanism has to pass first, on climbs by bodies it was not fitted on (`gather1` of 11-22 night holds such tapes, cut out by
    telemetry as evaluation data only): the pay it gives a left-out climber's climb, and whether rehearsing judged climbs raises the
    odds of a left-out climber's own pads. The one instrument that finds a climb is the teacher shown a stretch large.
-   Climbs are rare draws: 10 in about 200 paid body-hours from this start (8 in live3, 2 of 192 bodies in the 28-minute `gather1`),
-   none in 120 frozen; every one by a body that wandered round by the ball-pit plateau (R960). Three are on disk as evidence
-   (`climbs/`, one in the card's root); the tests need about ten, which is about four fleet-hours of gathering with whole tapes kept.
+   Climbs are few: 10 in about 200 paid body-hours from this start (8 in live3, 2 of 192 bodies in the 28-minute `gather1`, which
+   was not live3's conditions: R962), none in 120 frozen; 7 through the shut bars and 3 over the seesaw, all by the upper west level
+   and the ball-pit plateau (R961). Three are on disk as evidence (`climbs/`, one in the card's root); the tests need about ten,
+   which is about four fleet-hours of gathering with whole tapes kept. The step to learn is the one from the upper west level to the
+   mountain's path: paid fleets stood on that level in 61 course visits of live3 and 76 of `gather1`, and went on up in 8 and 2.
 2. **Open on the loop itself:** a critic at 0.995 sees about 20 s and the way round takes 80; teacher calls do not fall as built and
    the refit drops the oldest stretches first (R958); the paid bodies die three to four times as often; after the notch the path
    bends at about 24,000 along and both bodies that got there ran straight off it.

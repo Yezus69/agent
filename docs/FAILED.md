@@ -15,6 +15,11 @@
   ground off the game's mesh before paying a slope; a pay toward what a teacher sees as nearer finds the nearest thing that looks like the way; split a rung's measure by side before a run; a held-out figure
   counts only when the fit set was drawn as the live proposer draws; "known" ticks do not exclude dark ones; never rebuild a folder a running run reads through a link; a learner fitted on a paid run's own
   tapes copies that run's policy whatever pay it is given, so a shuffled-pay control is fitted on the frozen control's tape.
+  *Added 11-23 (R961, R962):* the slide is one by the game's own rule (on slippery ground a walk gains speed only below 24 degrees; the slope is at 25 to 26; read from the game's source after I had quoted the
+  rule from memory), and none of 187 arrivals climbed it; the one I had counted slid back and went round. What the ladder has called passing the barred gate is a glitch: a body pressed against the shut bars is
+  put out on their far side by the game's wall rule (52 of 781 paid course visits, 29 of 527 frozen); 7 of the night's 10 climbs began so and 3 went the game's own way over the seesaw. The scout call, the picks
+  "least like any judged stretch" and the 90-second stretches are out of `scripts/teach.py`. Rules: quote a game rule from its source, not from memory; trace the one case that seems to contradict a finding before
+  writing the finding; look at the frames of a "pass" before naming the rung it measures.
 
 - **A frontier inside a scene from the agent's own travel alone, four ways (R946, R948, R949; 11-22 evening, card One-stitch, all offline on the credit network's own play, bars written first in
   `runs/lab/One-stitch/20261122/RULE.txt`; no fleet, no change to the learner).** (1) *The deepest views by mass in stitched travel time* (telemetry oracle): at 5% the bar lands inside the gate-front band, so standing

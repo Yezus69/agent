@@ -166,9 +166,9 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
     `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
   - On branch `taught` (11-22 night, not merged): `scripts/teach.py`, the teacher loop of a training run (`TEACH=1
-    scripts/train.sh ...`). A scout call shows the teacher every body's frame once a minute and it names the moments
-    furthest along; it then judges stretches of the run's own play (four frames, 6 s or 90 s: is the player nearer the
-    star at the end than at the beginning, -2..2), stores each with its tape window in `runs/core/one/taught`, refits a
+    scripts/train.sh ...`). Each round it judges stretches of the run's own play, half the line's top picks and half
+    drawn evenly (four frames over 6 s: is the player nearer the star at the end than at the beginning, -2..2), stores
+    each with its tape window in `runs/core/one/taught`, refits a
     line through the network's own state (`net.way`) so that its rise over every judged stretch matches the judgement,
     and publishes it (`pool/way.pt`); the learner pays the line's change (`--taught-pay`), never across a dark run.
     `couch/agent/s2.py` is the teacher's client (the 11-16 one, cut down); the teacher's context line and goal are in
