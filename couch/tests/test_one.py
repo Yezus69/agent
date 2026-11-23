@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
-from couch.agent.one import STRETCH, Taught, paces, taught_loss
+from couch.agent.one import STRETCH, paces
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -540,7 +540,7 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     bt["cut"][0, SPAN + 20] = True
     bt["lid"][0, SPAN + 21:] = 1
     bt["lit"][1, SPAN + 5:SPAN + 8] = False
-    loss, (y, whole, before, high, _), st = depth_loss(net, bt)
+    loss, (y, whole, before, high), st = depth_loss(net, bt)
     come, go, stayed = net.depth.read(y)
     assert y.shape == (B, L, 3) and not whole[:, :SPAN - 1].any() and whole[1, SPAN - 1] and not y.requires_grad and y.dtype == torch.float32 and torch.equal(high, eased(-go, whole))
     k = SPAN + 20
@@ -582,59 +582,39 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     loop = strides((None, torch.ones_like(there_and_back, dtype=torch.bool), torch.zeros_like(there_and_back, dtype=torch.long), there_and_back))
     assert abs(float(loop.sum())) < 1e-4
     star_only = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
-    flat = torch.zeros_like(high)
-    quiet = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only, depth=(y, whole, before, high, flat))[1]
-    paid = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only | {"depth": 1.0}, depth=(y, whole, before, high, flat))[1]
+    quiet = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only, depth=(y, whole, before, high))[1]
+    paid = rl_loss(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only | {"depth": 1.0}, depth=(y, whole, before, high))[1]
     assert quiet["r_sum"] == 0 and abs(paid["gain"] - quiet["gain"]) < 1e-6 and LAGS[-1] == 256 and UNIT == 100.0
 
 
-def test_the_taught_read_is_fitted_to_a_judged_stretch_and_paid_by_its_change_inside_a_scene_only(tmp_path):
+def test_the_taught_line_through_the_state_is_paid_by_its_change_and_never_across_a_dark_run():
     torch.manual_seed(0)
     net = Net("S")
-    g = torch.Generator().manual_seed(3)
-    clip = {"tok": torch.randint(-127, 128, (4, SPAN - 1 + STRETCH, *GRID, K), generator=g, dtype=torch.int8), "lit": torch.ones(4, SPAN - 1 + STRETCH, dtype=torch.bool),
-            "gain": torch.tensor([2.0, -2.0, 0.0, 1.0])}
-    loss, st = taught_loss(net, clip)
-    assert st["t_said"] == 0 and STRETCH == 61 and float(loss) > 0
-    grads = torch.autograd.grad(loss, [net.depth.gain[2].weight, net.depth.out[2].weight, net.enc[0].weight], allow_unused=True)
-    assert float(grads[0].abs().sum()) > 0 and float(grads[1].abs().sum()) == 0 and grads[2] is None
-    opt = torch.optim.Adam(net.depth.parameters(), 1e-3)
-    for _ in range(60):
-        loss, st = taught_loss(net, clip)
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-    y = net.depth(clip["tok"], clip["lit"])[..., 3]
-    rise = y[:, -1] - y[:, SPAN - 1]
-    assert st["t_agree"] == 1.0 and rise[0] > 0.5 and rise[1] < -0.5 and abs(float(rise[2])) < 0.25 and 0.2 < rise[3] < 0.8
-    dark = {k: v.clone() for k, v in clip.items()}
-    dark["lit"][0, 5] = False
-    dark["lit"][1, 3] = False
-    assert abs(float(taught_loss(net, dark)[0]) - float(taught_loss(net, {k: v[2:] for k, v in clip.items()})[0])) < 1e-5
+    lively(net)
     B, L = 2, 4 * SPAN
     bt = random_window(B, L)
     bt["lit"][0, SPAN + 30:SPAN + 33] = False
-    _, (y3, whole, before, high, pace), _ = depth_loss(net, bt)
-    assert y3.shape == (B, L, 3) and pace.shape == (B, L - 1) and not pace.requires_grad and whole[0, SPAN + 33]
-    assert pace[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and pace[0, SPAN + 32 + SPAN:].abs().sum() > 0 and pace[1, SPAN - 1:].abs().sum() > 0 and pace[:, :SPAN - 1].abs().sum() == 0
+    _, depth, _ = depth_loss(net, bt)
+    whole = depth[1]
+    h = unroll(net, bt)
+    star_only = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
+    assert float(net.way.abs().sum()) == 0 and "way" in net.state_dict() and STRETCH == 61
+    assert float(parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)["r"].abs().sum()) == 0
+    with torch.no_grad():
+        net.way.copy_(0.02 * torch.randn(net.d))
+    q = parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)
+    level = h.detach().float() @ net.way
+    walked = paces(level, bt["lit"], whole)
+    assert whole[0, SPAN + 33] and walked[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and walked[0, SPAN + 32 + SPAN:].abs().sum() > 0 and walked[:, :SPAN - 1].abs().sum() == 0
+    assert torch.allclose(q["said"], walked[:, SPAN:].clamp(-0.1, 0.1), atol=1e-6) and torch.allclose(q["r"], 2.0 * q["said"], atol=1e-6) and float(q["r"][0, 29:32 + SPAN].abs().sum()) == 0
+    assert float(q["r"][1].abs().sum()) > 0 and not q["said"].requires_grad and float(parts(net, TwoHot(), bt, h, SPAN, star_only, 0.995, depth=depth)["r"].abs().sum()) == 0
     climb = torch.linspace(0, 1.2, L).expand(B, L).clone()
     climb[0, SPAN + 33:] += 5.0
     step_up = 1.2 / (L - 1)
-    walked = paces(climb, bt["lit"], whole)
-    assert torch.allclose(walked[1, SPAN - 1 + EASE:], torch.full((L - SPAN - EASE,), step_up), atol=1e-6) and walked[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0
-    assert 0.3 < float(walked[0].sum()) < 1.2
-    star_only = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
-    q = parts(net, TwoHot(), bt, unroll(net, bt), SPAN, star_only | {"taught": 2.0}, 0.995, depth=(y3, whole, before, high, walked))
-    assert torch.allclose(q["said"], walked[:, SPAN:], atol=1e-6) and torch.allclose(q["r"], 2.0 * q["said"], atol=1e-6) and float(q["r"][0, 29:32 + SPAN].abs().sum()) == 0
+    up = paces(climb, bt["lit"], whole)
+    assert torch.allclose(up[1, SPAN - 1 + EASE:], torch.full((L - SPAN - EASE,), step_up), atol=1e-6) and up[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and 0.3 < float(up[0].sum()) < 1.2
     back = torch.cat([climb[1:2, :L // 2], climb[1:2, :L // 2].flip(1)], 1)
     assert abs(float(paces(back, torch.ones_like(whole), torch.ones_like(whole))[0, SPAN + EASE:L - 1 - SPAN - EASE + EASE - 1].sum())) < 1e-4
-    store = Taught(tmp_path / "taught")
-    assert len(store) == 0
-    for i in range(3):
-        np.savez(tmp_path / "taught" / f"k-{i}-100.npz", tok=clip["tok"][i].numpy(), lit=clip["lit"][i].numpy(), gain=np.float32(clip["gain"][i]), does="runs")
-    store.scan()
-    got = store.batch(np.random.default_rng(0), 5)
-    assert len(store) == 3 and got["tok"].shape == (5, SPAN - 1 + STRETCH, *GRID, K) and got["lit"].dtype == np.bool_ and set(got["gain"].tolist()) <= {2.0, -2.0, 0.0}
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():
@@ -649,7 +629,7 @@ def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_deat
     bt["ev"][0, SPAN + 30, 0] = 1
     assert round(depth_loss(net, bt)[2]["d_arrived"] * B * L) == 1
     net.depth.seen.fill_(SETTLE + 1)
-    loss, (y, whole, before, high, _), st = depth_loss(net, bt)
+    loss, (y, whole, before, high), st = depth_loss(net, bt)
     come, go, stayed = net.depth.read(y)
     edge = HOP * (torch.maximum(torch.quantile(come[whole & stayed], FAR), net.depth.far) / HOP).round()
     reached = whole & ((stayed & (come >= edge)) | (bt["ev"][..., 0] > 0))

@@ -35,7 +35,7 @@ WORLD = ("roll", "dec.", "hind.", "out.")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
-DEPTH = ("depth.",)
+DEPTH = ("depth.", "way")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -187,9 +187,6 @@ class Depth(nn.Module):
                                  nn.Linear(256 * 4 * 5, d))
         self.time = nn.ModuleList(nn.Conv1d(d, d, 3, dilation=k) for k in (1, 3, 9))
         self.out = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 3))
-        self.gain = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 1))
-        nn.init.zeros_(self.gain[-1].weight)
-        nn.init.zeros_(self.gain[-1].bias)
         self.register_buffer("far", torch.zeros(()))
         self.register_buffer("seen", torch.zeros((), dtype=torch.long))
         with torch.no_grad():
@@ -202,8 +199,7 @@ class Depth(nn.Module):
         for conv in self.time:
             z = z + F.gelu(conv(F.pad(z, (2 * conv.dilation[0], 0))))
         with torch.autocast(z.device.type, enabled=False):
-            z = z.transpose(1, 2).float()
-            return torch.cat([self.out(z), self.gain(z)], -1)
+            return self.out(z.transpose(1, 2).float())
 
     def read(self, y):
         return HOP * y[..., 0].round().clamp(0, 15), (F.softplus(-y[..., 2]) * (LEAD / UNIT)).clamp(max=AWAY), torch.expm1(y[..., 1].clamp(0, 9)) * (10 / UNIT) >= STAY
@@ -258,6 +254,7 @@ class Net(nn.Module):
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth()
+        self.register_buffer("way", torch.zeros(d))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out):
@@ -544,7 +541,7 @@ def depth_loss(net, bt):
     with torch.no_grad():
         st = {"d_loss": float(loss), "d_early": float(l_come), "d_way": float(way) / max(n, 1), "d_pairs": n, "d_come": float(come[whole].mean()) if whole.any() else 0.0,
               "d_go": float(go[whole].mean()) if whole.any() else 0.0, "d_far": float(net.depth.far), "d_arrived": float(arrived.float().mean()), "d_timed": float(timed.float().mean())}
-    return loss, (y[..., :3].detach(), whole, before, eased(-go, whole), paces(y[..., 3].detach(), lit, whole)), st
+    return loss, (y.detach(), whole, before, eased(-go, whole)), st
 
 
 @torch.no_grad()
@@ -552,25 +549,11 @@ def depths(net, bt):
     before = seams(bt)
     y = net.depth(bt["tok"], bt["lit"])
     whole = bt["lit"] & (before == F.pad(before, (SPAN - 1, 0), value=-1)[:, :before.shape[1]])
-    return y[..., :3], whole, before, eased(-net.depth.read(y)[1], whole), paces(y[..., 3], bt["lit"], whole)
-
-
-def taught_loss(net, clip):
-    y = net.depth(clip["tok"], clip["lit"])[:, SPAN - 1:, 3]
-    L = y.shape[1]
-    part = torch.arange(L, device=y.device) / (L - 1)
-    want = clip["gain"].float()[:, None] / 2 * part
-    seen = (clip["lit"][:, SPAN - 1:] & clip["lit"][:, :SPAN].all(1, keepdim=True)).float()
-    loss = (F.smooth_l1_loss(y - y[:, :1], want, reduction="none") * seen * part).sum() / (seen * part).sum().clamp(min=1e-6)
-    with torch.no_grad():
-        change = y[:, -1] - y[:, 0]
-        sure = (clip["gain"] != 0) & (seen[:, -1] > 0)
-        st = {"t_loss": float(loss), "t_said": float(change.abs().mean()), "t_agree": float((change[sure].sign() == clip["gain"][sure].sign()).float().mean()) if sure.any() else 0.0}
-    return loss, st
+    return y, whole, before, eased(-net.depth.read(y)[1], whole)
 
 
 def strides(depth):
-    _, whole, before, high = depth[:4]
+    _, whole, before, high = depth
     last = torch.where(whole, torch.arange(high.shape[1], device=high.device), -1).cummax(1).values
     held = high.gather(1, last.clamp(min=0))
     known = (last >= 0) & (before.gather(1, last.clamp(min=0)) == before)
@@ -738,28 +721,6 @@ def stack_windows(wins):
     return {k: np.stack([w[k] for w in wins]) for k in wins[0]}
 
 
-class Taught:
-    def __init__(self, path):
-        self.dir, self.files, self.clips = Path(path), [], {}
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.scan()
-
-    def __len__(self):
-        return len(self.files)
-
-    def scan(self):
-        self.files = sorted(self.dir.glob("*.npz"))
-
-    def batch(self, rng, n):
-        out = []
-        for f in (self.files[i] for i in rng.integers(len(self.files), size=n)):
-            if f not in self.clips:
-                with np.load(f) as z:
-                    self.clips[f] = (z["tok"], z["lit"], np.float32(z["gain"]))
-            out.append(self.clips[f])
-        return {k: np.stack([c[i] for c in out]) for i, k in enumerate(("tok", "lit", "gain"))}
-
-
 class Kept:
     def __init__(self, path):
         self.dir = Path(path)
@@ -839,7 +800,7 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
-    said = (depth[4][:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
+    said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else 0.0
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
                 disc=gamma * continuing.float(), gain=gain, said=said)
