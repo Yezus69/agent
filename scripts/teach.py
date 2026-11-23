@@ -101,7 +101,7 @@ def window(tp, b, t):
 def states(net, wins, dev):
     out = []
     for i in range(0, len(wins), 8):
-        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows(wins[i:i + 8]).items()}
+        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([w() if callable(w) else w for w in wins[i:i + 8]]).items()}
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
             h = unroll(net, bt).float()
         out.append(h[:, BURN:BURN + STRETCH:STEP].cpu().numpy())
@@ -136,7 +136,7 @@ def refit(net, store, dev, alpha, cap):
     if part:
         hm.append(states(net, part, dev))
     if len(files) < 64:
-        return None, {"stretches": len(files)}
+        return None, {"stretches": len(files)}, None
     hm, gain = np.concatenate(hm), np.array(gain, np.float32)
     fold = np.array([zlib.crc32("-".join(f.stem.split("-")[:-1]).encode()) % 4 for f in files])
     said = np.zeros(len(gain), np.float32)
@@ -145,7 +145,20 @@ def refit(net, store, dev, alpha, cap):
             said[fold == k] = (hm[fold == k, -1] - hm[fold == k, 0]) @ line(hm[fold != k], gain[fold != k], alpha)
     sure = gain != 0
     return line(hm, gain, alpha), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
-                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}
+                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}, hm.reshape(-1, hm.shape[-1])
+
+
+def unlike(ends, known, n):
+    sd = known.std(0) + 1e-6
+    a, b = torch.as_tensor(ends / sd), torch.as_tensor(known / sd)
+    far = torch.cdist(a, b).min(1).values
+    picks = []
+    for _ in range(min(n, len(a))):
+        i = int(far.argmax())
+        picks.append(i)
+        far = torch.minimum(far, (a - a[i]).norm(dim=1))
+        far[i] = -1.0
+    return picks
 
 
 def read_net(path, dev):
@@ -176,7 +189,7 @@ def main(a):
         while not (pool / "policy.pt").exists() and not (out / "STOP").exists():
             time.sleep(1)
         net, updates = read_net(pool / "policy.pt", dev)
-        way, fit = refit(net, store, dev, a.alpha, a.cap)
+        way, fit, known = refit(net, store, dev, a.alpha, a.cap)
         if way is not None:
             publish(way, pool / "way.pt", updates=updates, **fit)
         log({"round": -1, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "fit": fit})
@@ -198,13 +211,14 @@ def main(a):
                 since[tp.key] = max(since.get(tp.key, 0), last - a.window)
             if len(cands) < n:
                 continue
-            wins = [window(tp, b, t) for tp, _, b, t in cands]
-            hm = states(net, wins, dev)
+            hm = states(net, [lambda c=c: window(c[0], c[2], c[3]) for c in cands], dev)
             said = (hm[:, -1] - hm[:, 0]) @ way if way is not None else np.zeros(len(cands), np.float32)
-            top = [int(i) for i in np.argsort(-said)[:n // 2]] if way is not None else []
-            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top)][:n - len(top)]
-            picked = [(i, "top") for i in top] + [(i, "even") for i in rest]
+            new = unlike(hm[:, -1], known, n // 2) if known is not None else []
+            top = [int(i) for i in np.argsort(-said) if int(i) not in set(new)][:n // 4] if way is not None else []
+            rest = [int(i) for i in rng.permutation(len(cands)) if i not in set(top) | set(new)][:n - len(top) - len(new)]
+            picked = [(i, "new") for i in new] + [(i, "top") for i in top] + [(i, "even") for i in rest]
             picked = [picked[i] for i in rng.permutation(len(picked))]
+            wins = {i: window(cands[i][0], cands[i][2], cands[i][3]) for i, _ in picked}
             jobs = []
             for c in range(0, len(picked), ROWS):
                 part = picked[c:c + ROWS]
@@ -233,9 +247,11 @@ def main(a):
             agree = float(np.mean([np.sign(r["said"]) == np.sign(r["gain"]) for r in even])) if even and way is not None else None
             tops = [r for r in rows if r["how"] == "top"]
             del wins
-            way, fit = refit(net, store, dev, a.alpha, a.cap)
+            way, fit, known = refit(net, store, dev, a.alpha, a.cap)
             if way is not None:
                 publish(way, pool / "way.pt", updates=updates, **fit)
+            news = [r["gain"] for r in rows if r["how"] == "new"]
+            fit = fit | {"new_mean_gain": round(float(np.mean(news)), 3) if news else None, "new_committed": int(np.sum(np.array(news) != 0)) if news else 0}
             log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
                  "weekly_meter_percent": s2.meter(), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
                  "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
@@ -258,8 +274,8 @@ if __name__ == "__main__":
     ap.add_argument("--minutes", type=float, default=60.0)
     ap.add_argument("--first", type=float, default=4.0, help="minutes before the first round")
     ap.add_argument("--every", type=float, default=8.0, help="minutes between rounds")
-    ap.add_argument("--n", type=int, default=64, help="stretches a round: half drawn evenly from the play since the last round, half those the line says gained most; halved while the line agrees with the teacher")
-    ap.add_argument("--cands", type=int, default=300, help="stretches the line is read on to choose from")
+    ap.add_argument("--n", type=int, default=64, help="stretches a round: half those whose state is least like any judged stretch's, a quarter those the line says gained most, a quarter drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
+    ap.add_argument("--cands", type=int, default=2000, help="sampled stretches of recent play the round chooses from")
     ap.add_argument("--window", type=int, default=6000, help="ticks of recent play a round draws from")
     ap.add_argument("--enough", type=float, default=0.85, help="agreement of the line with the teacher on evenly drawn stretches at which a round shrinks")
     ap.add_argument("--alpha", type=float, default=1000.0, help="ridge of the fit, on standardised changes of state")
