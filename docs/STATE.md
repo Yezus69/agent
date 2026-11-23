@@ -18,13 +18,19 @@ One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h
 - **Last night's walk-distance yardstick ran up the slope nobody climbs** (a 25-unit step tolerance on 50-unit cells). Corrected in
   `runs/lab/One-oracle/20261123/walk2.py`: the way is first bridge, Chomp plateau, seesaw, upper west level, north, the mountain; spawn
   53,067, the seesaw 38,027, behind the bars 36,966 (R967). R952's figures below and the test stretches of R953 came from the old map.
-- **Told the true way by telemetry (one quarantined arm, D004; its weights and tapes in `runs/lab/One-oracle/20261123/o1` are never a
-  parent, a label or a baseline), the learner follows it slowly and does not climb in an hour** (R968): six of 128 bodies on the
-  mountain's way, one past the notch in the last half minute, none on the summit; lower-course rates two to three times the frozen
-  controls' and still rising; 18 of 128 bodies crossed the seesaw against 1 of 128. Last night's teacher-made pay did about as well in
-  the same time. The bests pile up at the turn onto the seesaw: the body runs the Chomp's path at full speed with one stick cell held
-  and goes off the side, and a fall costs the whole way back through the trench. **So the pay is not what binds within an hour: how
-  fast the learner turns a pay into steering is.**
+- **Paid the true way by telemetry (one quarantined arm, D004, lock-step, a training-time read; its weights and tapes in
+  `runs/lab/One-oracle/20261123/o1` are never a parent, a label or a baseline), the learner follows it slowly** (R968, corrected by
+  R970): in 55 minutes 52 of 128 bodies stood on the seesaw's planks (controls 16) and 4 got across onto the upper west level
+  (controls 0); 33 got there through the shut bars by the wall glitch (controls 7); one body ran the mountain's first loop past the
+  notch in the last half minute, none stood on the summit. Bodies under 41,000 in a five-minute window rose from 29 to 100 of 128
+  (controls 16 to 43). The bests pile up at the turn onto the seesaw: the body runs the Chomp's path at full speed with one stick cell
+  held and goes off the side, and a fall costs the whole way back through the trench. **Where the pay was right (the spawn to the
+  seesaw), it was not what bound: turning it into steering was.** The corrected map is checked no further than the seesaw and behind
+  the bars: it has no lifts in the trench and routes up a north grass face nobody has climbed, so the arm says nothing clean about the
+  mountain.
+- **Withdrawn (R970): "the teacher is right on 95% of the slope stretches it commits on" (R953).** That was agreement with the faulty
+  map, which shared the teacher's mistake; against the corrected map the same answers agree on 18 of 37. How right the teacher's
+  stretch judgement is, is not known.
 
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
@@ -35,7 +41,7 @@ agent. Direction inside the course now has a source and the learner acts on it; 
 - **A yardstick** (evaluation only; **its map was faulty, see 11-23 above and R967**): the walk distance to the King over the game's own
   collision mesh, and progress along the game's own race route (`walk.py`, `route.py` in the card). Spawn 47,537 units; the credit network's median body gets no nearer than 37,384;
   84% of its course time is below height 100. `scripts/summit.py` now counts ground ticks only (R952).
-- **A question the teacher answers well**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
+- **A question the teacher was thought to answer well (its grade is withdrawn, R970)**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
   that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; 0
   on 23 of 24 stand-still stretches; 1,300 tokens a stretch (R953). A scout call (every body's frame on a grid) and 90-second stretches
   were tried, failed their bars and are out of the code again (R959, R962).
@@ -313,19 +319,21 @@ is renewed.
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
-**What binds, as of 11-23 (R968): the learner's speed, not the pay.** A quarantined oracle arm (`runs/lab/One-oracle/20261123`:
+**What binds, as of 11-23 (R968, R970): on the lower course, where the pay was right, the learner's speed.** A quarantined oracle arm (`runs/lab/One-oracle/20261123`:
 `oracle_train.sh`, `one_oracle.py`, `oracle_read.py`, `trace.py`; diagnostic only, D004) is now the instrument a change to the learner
 is read on: with the pay true, how fast do bodies get under 38,000, 31,000 and 20,000 of walk distance, beside frozen controls. Its
-first curve is the number to beat. A change is run on its tape with permuted advantages beside the real ones before any fleet. Signal
-work (a judge, a read of progress, a teacher that drives) waits: the teacher-made pay of 11-22 already did as well as the truth.
-**Why it is slow (R969, offline on that arm's tape and checkpoints): most of what the credit head leans the policy by is a fit of
-noise, and the policy follows it back and forth.** Consecutive 15-minute steps point against each other (-0.22, -0.11, -0.18); under
-permuted credit the head leans as far (1.90 against 2.32 logit units a decision) and the policy goes as far (0.56 against 0.60 nats);
-the head explains under 0.1 percent of the credit's variance. The part that is credit exists (0.45 against 0.155 on what an arm adds)
-and adds up slowly underneath. **The next step is a steadier credit, read offline first:** fit two leans on disjoint halves of the
-oracle tape's bodies and read their agreement on states neither saw; a change that raises it (more decisions behind each lean, a
-shorter horizon for a dense pay, a lean that is averaged before it moves the policy) then goes to the oracle arm's curve, and only
-after that to a pay the agent may keep. Not the fix: replaying only the newest play (FAILED.md, 11-23). Also open: a life's new best
+first curve is the number to beat. A change is run on its tape with permuted advantages beside the real ones before any fleet.
+Reading learner changes on oracle arms is a D004 use the owner can veto. Before the arm is used past the seesaw its map needs the
+lifts and a check of the north face against tapes. Whether signal work can wait is not shown (R970).
+**Why it may be slow (R969, scope in R970; offline on that arm's tape and checkpoints).** Measured: consecutive 15-minute steps of the
+policy point against each other (-0.22, -0.11, -0.18); the head's lean keeps a cosine of 0.4 to 0.6 across quarter-hours; in the first
+1,500 updates from the start network (critic's last layer reset, an inherited lean) the head leans as far under permuted credit (1.90
+against 2.32 logit units a decision) and the policy goes as far (0.56 against 0.60 nats). Hypothesis, not shown: much of what the
+credit head leans the policy by is a fit of noise, and the part that is credit adds up slowly underneath. **The next session's first
+step, offline:** fit two leans on disjoint halves of the oracle tape's bodies, late in the run, and read their agreement on states
+neither saw. High agreement (0.5 or more): the credit is steady and the brake is elsewhere (how fast a lean may add up; what a fall
+costs). Low agreement (under 0.2): steadier credit is the work (more decisions behind each lean, a shorter horizon for a dense pay, a
+lean averaged before it moves the policy), and each candidate is read on that number before the oracle arm's curve. Not the fix: replaying only the newest play (FAILED.md, 11-23). Also open: a life's new best
 pays nothing for the way back after a fall.
 
 Before 11-23 this section read: no step is known that moves the star's odds; until something that costs nothing a call can tell nearer
