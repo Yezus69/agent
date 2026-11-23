@@ -1,5 +1,13 @@
 # Failed ideas and measured failure modes
 
+- **The teacher holding the controller in training (R966; 11-23, card One-pilot, `runs/lab/One-pilot/20261123/RULE.txt`, a probe with the game waiting for the teacher, announced to the owner as touching H5, H2
+  and his 10-21 ruling; nothing was trained from it).** After the frozen network's own 120 s, gpt-6.2-astra (effort low) was shown the last frames and answered with up to 3 s of pads, with the brief, the star's
+  name, its own notebook and the agent's own senses' events. Two bodies, 55 minutes: 9 s a decision, 8.5 game minutes of control a body, top ground 774 and 1,344 (bar 2,000), no summit, no grab; 6.87 M tokens,
+  3 points of the weekly meter. It knows where to go and cannot steer there: it read every screen right and found by trying that the bars are shut, that the pale slope cannot be climbed and that a lift leads out of
+  the trench, then fell off the narrow tilting bridge or its approach every time (a 15-tick plan cannot be corrected while it plays; the camera stood side-on). A 700-character notebook lost the verified dead end
+  and it climbed the slope again. Rules: a teacher's pads are not to be cloned (they hold the falls); what its driving is worth is what it verified about the level, and that needs a list that is never erased and
+  can be retracted; before any teacher drives again, know whether the learner follows a true pay at all (R968). One more variant was allowed by the card and not run.
+
 - **What failed on the way to a taught direction, and what the direction then did (R953-R958; 11-22 night, card One-summit, branch `taught`, bars written first in
   `runs/lab/One-summit/20261122/RULE.txt`).** The teacher's judgement of a six-second stretch ("nearer to getting that star at the end than at the beginning") holds (95% on slopes where it commits); these did not.
   (1) *A read of 3 s of frame tokens fitted to that judgement* (the depth read's eye, as a rate and as a potential): it fits its own stretches at 1.0 and agrees with the teacher near chance on unseen bodies at

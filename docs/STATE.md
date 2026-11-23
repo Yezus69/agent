@@ -10,14 +10,30 @@ Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen c
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
 One exam an arm, not replicated. `runs/lab/One-geo/20261122/exam-live1`, `exam-h1`.
 
+**11-23 (cards One-pilot and One-oracle, R966-R968): no star, no frozen exam, nothing merged, nothing trained into the lineage.**
+- **The teacher holding the controller** (a probe with the game waiting for it, said to the owner first as touching H5, H2 and his 10-21
+  ruling): it knows where to go and cannot steer there. Two bodies, 55 minutes, 8.5 game minutes of control each at 9 s a decision: top
+  ground 774 and 1,344, no summit, no grab; it found by trying that the bars are shut and the pale slope cannot be climbed, and fell off
+  the tilting bridge every time. 6.87 M teacher tokens (R966). Its pads are not to be cloned.
+- **Last night's walk-distance yardstick ran up the slope nobody climbs** (a 25-unit step tolerance on 50-unit cells). Corrected in
+  `runs/lab/One-oracle/20261123/walk2.py`: the way is first bridge, Chomp plateau, seesaw, upper west level, north, the mountain; spawn
+  53,067, the seesaw 38,027, behind the bars 36,966 (R967). R952's figures below and the test stretches of R953 came from the old map.
+- **Told the true way by telemetry (one quarantined arm, D004; its weights and tapes in `runs/lab/One-oracle/20261123/o1` are never a
+  parent, a label or a baseline), the learner follows it slowly and does not climb in an hour** (R968): six of 128 bodies on the
+  mountain's way, one past the notch in the last half minute, none on the summit; lower-course rates two to three times the frozen
+  controls' and still rising; 18 of 128 bodies crossed the seesaw against 1 of 128. Last night's teacher-made pay did about as well in
+  the same time. The bests pile up at the turn onto the seesaw: the body runs the Chomp's path at full speed with one stick cell held
+  and goes off the side, and a fall costs the whole way back through the trench. **So the pay is not what binds within an hour: how
+  fast the learner turns a pay into steering is.**
+
 **The late evening of 11-22 (card One-stitch, R946-R951) ran nothing on the game and left the code as it was:** seven offline
 reads of where a frontier inside the course could come from. None gives one; two facts stand (see the table below and Next).
 
 **The night of 11-22 (card One-summit, R952-R963, branch `taught`, not merged; `runs/lab/One-summit/20261122/RULE.txt` holds every bar
 and result in order).** 0 King stars, no body on the summit, and no frozen real-time exam was run: nothing below is a claim about the
 agent. Direction inside the course now has a source and the learner acts on it; the direction it was given leads onto a slide.
-- **A yardstick** (evaluation only): the walk distance to the King over the game's own collision mesh, and progress along the game's
-  own race route (`walk.py`, `route.py` in the card). Spawn 47,537 units; the credit network's median body gets no nearer than 37,384;
+- **A yardstick** (evaluation only; **its map was faulty, see 11-23 above and R967**): the walk distance to the King over the game's own
+  collision mesh, and progress along the game's own race route (`walk.py`, `route.py` in the card). Spawn 47,537 units; the credit network's median body gets no nearer than 37,384;
   84% of its course time is below height 100. `scripts/summit.py` now counts ground ticks only (R952).
 - **A question the teacher answers well**: shown four frames of six seconds of the agent's own play, "is the player nearer to getting
   that star at the end than at the beginning", -2..2. On up- and down-slope stretches it commits 87.5% and is right on 95% of those; 0
@@ -96,8 +112,9 @@ and 3 went the game's way over the seesaw; "on the slope beyond" was a box, and 
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once, and no
-mechanism measured on 11-22 night raises that: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
+**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once. On 11-23 a true pay
+(quarantined) put one body of 128 past the notch in 55 minutes, so no pay a teacher can make takes the star on this learner in a session
+(R968). Before that, on 11-22 night: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
 by the warp, but ten times in about 200 body-hours, by ways the pay did not teach, and nothing built learns from them (R955, R959, R961).
 
 **What bound first was not the map, it was what the body did with its time** (frozen h1 and its kin; R924, frames in
@@ -296,9 +313,17 @@ is renewed.
 **The rung: on the mountain's first loop, by the way that can be walked.** Branch `taught` holds the code; the start of a paid run is
 still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose aim is the slide).
 
-**No step is known that moves the star's odds (11-23).** Until something that costs nothing a call can tell nearer from further in a
-stretch of play, nothing sees a climb when it happens (R963). Item 1's leave-one-out tests are parked for that reason: they need about
-ten climbs on tape, and their only source, a gathering run of hours, cannot take the star and is not to be run.
+**What binds, as of 11-23 (R968): the learner's speed, not the pay.** A quarantined oracle arm (`runs/lab/One-oracle/20261123`:
+`oracle_train.sh`, `one_oracle.py`, `oracle_read.py`, `trace.py`; diagnostic only, D004) is now the instrument a change to the learner
+is read on: with the pay true, how fast do bodies get under 38,000, 31,000 and 20,000 of walk distance, beside frozen controls. Its
+first curve is the number to beat. A change is run on its tape with permuted advantages beside the real ones before any fleet. Signal
+work (a judge, a read of progress, a teacher that drives) waits: the teacher-made pay of 11-22 already did as well as the truth.
+Open and not separated: whether the learner is slow or moves back and forth (its `kl_played` is flat at 0.07 from minute 6 while the
+policy nets 0.35 nats in 55 minutes); a life's new best pays nothing for the way back after a fall.
+
+Before 11-23 this section read: no step is known that moves the star's odds; until something that costs nothing a call can tell nearer
+from further in a stretch of play, nothing sees a climb when it happens (R963). Item 1's leave-one-out tests are parked for that reason:
+they need about ten climbs on tape, and their only source, a gathering run of hours, cannot take the star and is not to be run.
 
 1. **Learning from a first success on new ground, tested offline before any run.** The fork that was declared (the start network
    with a scout and 90-second stretches from minute 0) was not run: its scout and its student both failed their bars (R959). What a
