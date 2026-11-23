@@ -1,5 +1,12 @@
 # Failed ideas and measured failure modes
 
+- **The planner leaning the stick live, as first built (11-23, R978, branch `plan`).** Offline the latent roll's forecast of the pay under each stick cell held 1.6 s points the true way better than the trained policy
+  (R976); live, on the even bodies of a learning run with the head fitted from zero as it went, it put 32 against 29 bodies on the upper level in sessions 2 and 3 (bar 1.3 times) and fewer on the plateau, and in the
+  first session, half fitted, it hurt. Not the reason: the line reading the pad (0.0076 against a real change of 0.070). Rule: a planner acts only on a forecast that has passed a held-out read in that run.
+- **Fifty-five more minutes of the judge-with-notes loop once bodies stand on the upper level (11-23, R977).** The learning arm ended below its own frozen start; visits to the upper level last 16 s and end in the trench.
+- **The judge's 0 to 100 score of how far along a place is (11-23, R972, R975).** It measures nearness, not worth: the slide scores 47 to 60 with or without the judge's own note that the slope fails. Ask it for the next
+  place and whether a stretch got closer; that answer did change with the notes.
+
 - **A life's new best as the pay of an oracle arm (11-23, R968 withdrawn by R971; card One-move).** It pays a body's first trip and nothing after: 6.3% of lower-course ground ticks were within 300 units of the
   visit's best so far, so 94% of ticks could earn nothing, and the arm then read as "the learner is slow". The same tapes paid every tick's change of the walk distance, both signs, taught the same learner to steer on open ground in
   6.5 minutes of offline fitting (aim in the start field 0.29 to 0.41 against 0.05 permuted and 0.05 for the first-trip pay; under 41,000, by the seesaw, no arm beat its permuted twin, R974). Rules: before an oracle arm judges the learner, count the share of ticks on which a

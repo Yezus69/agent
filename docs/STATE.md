@@ -21,6 +21,24 @@ not known (R974), and no live arm on that pay was run. A candidate pay can now b
 offline in seven minutes: re-price a tape with its change (`runs/lab/One-move/20261123/reprice.py`), fit (`house2.py`), read the aim beside a
 permuted twin (`aim_read.py`). Where R968 and R969 below say the learner is slow or its credit noise, read them with this.
 
+**11-23 evening (R975-R979; branches `guide` and `plan`, not merged): the first signal from the screen that takes bodies up the game's own way,
+and the first frozen exam that shows it.** The teacher was given what a player has: it is shown what followed a stretch (30 and 60 s later),
+keeps its own notes of what worked ("from pale slopes ... only 1/15 uphill targets was reached, then Mario slid back"), sees native 320x240,
+and is asked where the player is, what to head for next and whether the stretch got closer to it. A line through the network's state is fitted
+to those judgements and paid as on 11-22.
+- **Training, 55 minutes, teacher on (g1):** of 128 learning bodies against 128 frozen ones in the same session, 61 against 16 stood on the
+  upper level beyond the seesaw, 35 against 13 on its planks, 10 against 0 got under 31,000 of walk distance; the slide took 0.03% of course
+  time; 1.10 M teacher tokens. One bar failed (aim along my map in the start field, -0.04): the notes use the lift, which the map lacks.
+- **Frozen, real time, no LLM (R979; one exam an arm, same seed as the start network's exam of 11-22):** 24 of 24 bodies reach the Chomp's
+  plateau side against 13 of 24; 8 of 24 stand on the upper level beyond the seesaw against 2 of 24. 0/24 King stars, no summit, no grab.
+- **Then it stops (g2):** 55 more minutes of the same loop added nothing. On the upper level a visit lasts 16 s and nine in ten end down in the
+  trench; the mountain path kills; bodies wait at the closed bars. The learning arm ended below its own frozen start.
+- **Planning in imagination (branch `plan`):** One's latent roll, asked what each stick cell held 1.6 s leads to, forecasts the pay (R2 0.39
+  against 0.11 with the pads shuffled; 0.31 against 0.04 on the agent's own pay), and its best cell is within 45 degrees of the true way on 60%
+  of ticks where a policy trained on the same pay reads 45%. Live, leaning the stick by it on half the bodies did not beat the other half in 55
+  minutes (32 against 29 on the upper level; bar 1.3 times; R978).
+- Disk: 6 GB free. No run fits until space is freed.
+
 **11-23 afternoon, later (R972): a redesign was gated before building and failed both gates.** The owner, 12:35: "re look at full
 architecture ... planning and imagination and search and LLM and all together ... an 8 year old boy ... all different instance of agent need
 to improve the policy in a valuable direction". The loop drawn from that (a judge scores where each body is, the furthest moments are marks,
@@ -140,7 +158,8 @@ and 3 went the game's way over the seesaw; "on the slope beyond" was a box, and 
 | Grabs the King | never | never | `grabs` |
 | Saves the star | 0 | 0 | `--exam`: `king_star_saved_bodies` |
 
-**Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once, and nothing yet gives a
+**Odds of the King star in the next session: under 3%.** [11-23 evening: frozen bodies now stand on the upper level beyond the seesaw (8 of 24, R979); the mountain path, the summit and the three throws are still ahead.]
+**Before R979 this read:** **Odds of the King star in the next session: under 2%.** The summit and the three throws have never happened once, and nothing yet gives a
 right pay from the screen inside the course (R971, R972). [The sentence that stood here, that no pay a teacher can make takes the star on this
 learner, rested on R968 and is withdrawn.] Before that, on 11-22 night: in a paid run bodies ran the mountain's first loop and stood at 2,886 on foot and 3,835
 by the warp, but ten times in about 200 body-hours, by ways the pay did not teach, and nothing built learns from them (R955, R959, R961).
@@ -337,6 +356,15 @@ notebook in `depth_loss`, the frontier as the least-visited places holding 5% of
 is renewed.
 
 ## Next
+
+**As of 11-23 evening (R975-R979): the rung is the upper level to the mountain path.** The loop on branch `guide` (`TEACH=1 scripts/train.sh`,
+store `runs/core/one/guided`; the 11-22 store `runs/core/one/taught` pays the slide and is not read) takes bodies to the upper level and stops
+there. What stops it, as read (R977): a visit to the upper level lasts 16 s and ends in the trench; the path beyond kills; the notes then say
+"never worked"; bodies wait at the closed bars for the wall glitch. Next, in order: (1) what the bodies do in those 16 seconds, from frames,
+before any change; (2) the planner where it should matter (edges and rolling balls): its forecast also holds hurt and death, which the plan
+does not use yet, and it leaned the stick from a head that was still being fitted; (3) the teacher's judgement of the upper level, which has
+few records; (4) DeepCrossAttention in the brain (arXiv 2502.06785; identical to the present network at initialisation). Merging `guide` and
+`plan` into core is the owner's call. The paragraph below was the state at mid-afternoon.
 
 **As of 11-23 afternoon (R971, R972, R974): on open ground the learner follows a right tick-by-tick pay within minutes; no pay from the screen
 is yet both right and local; at the seesaw nothing is known under a right pay.**
