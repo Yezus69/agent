@@ -165,8 +165,19 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
     `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
     `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
-  - The teacher client and prompts (`s2.py`, `judge.py`) were removed on 11-18 with the steering fits; they are at
-    commit 9e5a3507.
+  - On branch `taught` (11-22 night, not merged): `scripts/teach.py`, the teacher loop of a training run (`TEACH=1
+    scripts/train.sh ...`). Each round it judges stretches of the run's own play, half the line's top picks and half
+    drawn evenly (four frames over 6 s: is the player nearer the star at the end than at the beginning, -2..2), stores
+    each with its tape window in `runs/core/one/taught`, refits a
+    line through the network's own state (`net.way`) so that its rise over every judged stretch matches the judgement,
+    and publishes it (`pool/way.pt`); the learner pays the line's change (`--taught-pay`), never across a dark run.
+    `couch/agent/s2.py` is the teacher's client (the 11-16 one, cut down); the teacher's context line and goal are in
+    `couch/configs/sm64.yaml` (`teach:`) and `runs/core/one/goal.json`. The older prompts (`judge.py`) are at commit
+    9e5a3507.
+  - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
+    to the King over the game's collision mesh), `route.py` (progress along the game's own race route and the gate
+    side, by session), `aim_read.py` (how much of a network's stick odds points up the route), `grill_read.py` (how
+    bodies get behind the barred gate and what they do there).
   - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
     distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
     `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies, what it would
