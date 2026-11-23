@@ -102,14 +102,15 @@ def read(run, lo=0, hi=None, details=False, exam=False, initial=None):
             bob += e - s
             entries += 1
             positioned = a != 0
+            stood = positioned & ((a & 0x800) == 0)
             positioned_ticks += int(positioned.sum())
-            dist = np.where(positioned, np.linalg.norm(p - KING, axis=1), np.inf)
-            nearest = int(dist.argmin()) if positioned.any() else None
+            dist = np.where(stood, np.linalg.norm(p - KING, axis=1), np.inf)
+            nearest = int(dist.argmin()) if stood.any() else None
             if nearest is not None:
-                tops.append(float(p[positioned, 1].max()))
+                tops.append(float(p[stood, 1].max()))
                 near.append(float(dist[nearest]))
             X, Y, Z = p.T
-            on_summit = bool((positioned & (np.hypot(X - KING[0], Z - KING[2]) < 1500) & (Y > 4000)).any())
+            on_summit = bool((stood & (np.hypot(X - KING[0], Z - KING[2]) < 1500) & (Y > 4000)).any())
             summit += on_summit
             hv = np.isin(a, HEAVY)
             held += bool(hv.any())
