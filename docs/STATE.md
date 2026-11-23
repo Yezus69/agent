@@ -318,8 +318,15 @@ still `runs/lab/One-geo/20261122/live1/learn/net.pt` (not live3's network, whose
 is read on: with the pay true, how fast do bodies get under 38,000, 31,000 and 20,000 of walk distance, beside frozen controls. Its
 first curve is the number to beat. A change is run on its tape with permuted advantages beside the real ones before any fleet. Signal
 work (a judge, a read of progress, a teacher that drives) waits: the teacher-made pay of 11-22 already did as well as the truth.
-Open and not separated: whether the learner is slow or moves back and forth (its `kl_played` is flat at 0.07 from minute 6 while the
-policy nets 0.35 nats in 55 minutes); a life's new best pays nothing for the way back after a fall.
+**Why it is slow (R969, offline on that arm's tape and checkpoints): most of what the credit head leans the policy by is a fit of
+noise, and the policy follows it back and forth.** Consecutive 15-minute steps point against each other (-0.22, -0.11, -0.18); under
+permuted credit the head leans as far (1.90 against 2.32 logit units a decision) and the policy goes as far (0.56 against 0.60 nats);
+the head explains under 0.1 percent of the credit's variance. The part that is credit exists (0.45 against 0.155 on what an arm adds)
+and adds up slowly underneath. **The next step is a steadier credit, read offline first:** fit two leans on disjoint halves of the
+oracle tape's bodies and read their agreement on states neither saw; a change that raises it (more decisions behind each lean, a
+shorter horizon for a dense pay, a lean that is averaged before it moves the policy) then goes to the oracle arm's curve, and only
+after that to a pay the agent may keep. Not the fix: replaying only the newest play (FAILED.md, 11-23). Also open: a life's new best
+pays nothing for the way back after a fall.
 
 Before 11-23 this section read: no step is known that moves the star's odds; until something that costs nothing a call can tell nearer
 from further in a stretch of play, nothing sees a climb when it happens (R963). Item 1's leave-one-out tests are parked for that reason:

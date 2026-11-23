@@ -1,5 +1,11 @@
 # Failed ideas and measured failure modes
 
+- **"The replayed play is too old" as the learner's brake (11-23, card One-oracle, R968-R969; argued from the anchor's form, not run).** The anchor's target is the odds each replayed tick was played with, leaned by the
+  credit head, so a consistent lean can add up only as fast as the 22-minute ring turns over; replaying only the newest three minutes would add it up seven times as fast. The reads on the oracle arm's own
+  checkpoints say the lean is not consistent: consecutive 15-minute steps of the policy point against each other (-0.22, -0.11, -0.18), the lean keeps a cosine of 0.4 to 0.6 over a quarter-hour, and under permuted
+  credit the head leans as far (1.90 against 2.32 logit units) and the policy goes as far (0.56 against 0.60 nats). Fresher replay would speed the wobble as much as the sum. Rule: before any change that makes
+  the policy move faster, fit two leans on disjoint halves of one tape's bodies and read how well they agree on states neither saw; a learner change is read on the oracle arm's curve (R968) only after that.
+
 - **The teacher holding the controller in training (R966; 11-23, card One-pilot, `runs/lab/One-pilot/20261123/RULE.txt`, a probe with the game waiting for the teacher, announced to the owner as touching H5, H2
   and his 10-21 ruling; nothing was trained from it).** After the frozen network's own 120 s, gpt-6.2-astra (effort low) was shown the last frames and answered with up to 3 s of pads, with the brief, the star's
   name, its own notebook and the agent's own senses' events. Two bodies, 55 minutes: 9 s a decision, 8.5 game minutes of control a body, top ground 774 and 1,344 (bar 2,000), no summit, no grab; 6.87 M tokens,
