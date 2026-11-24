@@ -31,10 +31,11 @@ FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.
 MARGIN = 64
 PLACES, HELD = 32, 20
 GIST, RECALL = (3, 4), 640
+GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind.", "out.", "gain", "new.", "apart")
+WORLD = ("roll", "dec.", "hind.", "out.", "gain", "new.", "apart", "guess")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
@@ -260,6 +261,10 @@ class Net(nn.Module):
         self.gain, self.new = nn.Linear(ROLL, len(HORIZONS)), nn.Linear(ROLL, len(LOOK))
         self.register_buffer("gain_sd", torch.ones(()))
         self.register_buffer("apart", torch.zeros(()))
+        self.guess = nn.ModuleList(nn.Sequential(nn.Linear(ROLL, 128), nn.GELU(), nn.Linear(128, VIEW)) for _ in range(GUESS))
+        self.register_buffer("guess_view", torch.randn(d, VIEW, generator=torch.Generator().manual_seed(7)) / d ** 0.5)
+        self.register_buffer("guess_scale", torch.zeros(()))
+        self.register_buffer("guess_mean", torch.zeros(()))
         self.register_buffer("way", torch.zeros(d))
         self.register_buffer("place", torch.cat([torch.zeros(PLACES, d), torch.full((PLACES, 1), -1e4)], 1))
         self.place[0, -1] = 0.0
@@ -458,6 +463,21 @@ def outcomes(bt, rows):
     return valid, torch.cat([happened, (ahead <= far)[..., None]], -1).float()
 
 
+def guessed(net, s):
+    return torch.stack([g(s) for g in net.guess], -2)
+
+
+@torch.no_grad()
+def wonders(net, h, pad, P, T):
+    L, H = pad.shape[1], max(HORIZONS)
+    rows = torch.arange(P, P + T, device=h.device)
+    with torch.autocast(h.device.type, enabled=False):
+        s = torch.tanh(net.roll_in(h[:, P:P + T].float())).flatten(0, 1)
+        for i in range(H):
+            s = net.roll(pad32(pad[:, (rows + i).clamp(max=L - 1)]).flatten(0, 1), s)
+        return guessed(net, s).var(-2).mean(-1).view(-1, T), (rows + H <= L - 1)[None]
+
+
 def gist(x):
     return F.adaptive_avg_pool2d(tok(x).permute(0, 3, 1, 2), GIST).flatten(1)
 
@@ -524,6 +544,15 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     miss = F.binary_cross_entropy_with_logits(net.out(rolled).float().view(B, -1, len(HORIZONS), len(OUTCOMES) + 3)[..., :len(OUTCOMES)], known, reduction="none")[live]
     if len(miss):
         loss = loss + miss.sum(-1).mean()
+    with torch.no_grad(), torch.autocast(dev.type, enabled=False):
+        turned, near = (h[b[:, None], at[..., -1]] - h[b[:, None], rows]).float() @ net.guess_view, valid[..., -1]
+        if int(near.sum()) > 8:
+            net.guess_scale.copy_(turned[near].std() if net.guess_scale == 0 else net.guess_scale.lerp(turned[near].std(), 0.01))
+        turned, near = turned / net.guess_scale.clamp(min=1e-6), near & (net.guess_scale > 0)
+    with torch.autocast(dev.type, enabled=False):
+        apart = (guessed(net, rolled[:, -1].detach().float()).view(B, -1, GUESS, VIEW) - turned[:, :, None]).square().mean(-1)[near]
+    if len(apart):
+        loss = loss + apart.mean()
     novel, sure = unseen(net, bt, rows), forecast_pairs(bt, P, rows, LOOK)[1]
     strange = net.new(looked).float().view(B, -1, len(LOOK), len(LOOK)).diagonal(dim1=-2, dim2=-1)
     odd = F.binary_cross_entropy_with_logits(strange[sure], novel[sure], reduction="none")
@@ -566,6 +595,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             st |= {f"o_{name}_rate": float(-(rate[j] * rate[j].log() + (1 - rate[j]) * (1 - rate[j]).log())) for j, name in enumerate(OUTCOMES)}
         if depth is not None and len(placed):
             st["h_here"] = float(placed.mean())
+        if len(apart):
+            st["g_loss"] = float(apart.mean())
         if int(sure[..., -1].sum()) > 8:
             r2 = [float(1 - (torch.sigmoid(strange[..., j][sure[..., j]]) - novel[..., j][sure[..., j]]).square().mean() / novel[..., j][sure[..., j]].var().clamp(min=1e-9)) for j in (0, -1)]
             st |= {"n_loss": float(odd.mean()), "n_rate": float(novel[..., -1][sure[..., -1]].mean()), "n_r2_near": r2[0], "n_r2": r2[1], "apart": float(net.apart)}
@@ -919,7 +950,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"depth": 0.0, "taught": 0.0, "far": 0.0} | prices
+    return {"depth": 0.0, "taught": 0.0, "far": 0.0, "wonder": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -952,10 +983,18 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else torch.zeros_like(same, dtype=torch.float32)
     told = bt["told"][:, nxt] if "told" in bt else torch.full_like(said, float("nan"))
     said = torch.where(told.isnan(), said, told * same)
+    awe = torch.zeros_like(said)
+    if priced(prices)["wonder"] > 0 and depth is not None:
+        with torch.no_grad():
+            unsure, whole = wonders(net, still, pad, P, T)
+            deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
+            if deep.any():
+                net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
+            awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same,
-                r=(rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["far"] * bt["far"][:, nxt].float()) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
-                disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan())
+                r=(rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["far"] * bt["far"][:, nxt].float()) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said
+                + priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan(), awe=awe)
 
 
 @torch.no_grad()
@@ -1004,4 +1043,5 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             st["said_abs"] = float((q["said"].abs() * vm).sum() / nv) * (STRETCH - 1)
             st["told"] = float((q["told"] * vm).sum() / nv)
             st["told_adv"] = float((adv * q["told"] * vm).sum() / (q["told"] * vm).sum().clamp(min=1.0))
+            st["awe"] = float((q["awe"] * vm).sum() / nv)
     return loss, st
