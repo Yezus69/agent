@@ -185,6 +185,7 @@ def snap(a):
     take([i for i in rng.permutation(len(cands)) if phi[i] >= a.course], a.n // 3, "even")
     take(np.argsort(-awe)[:int(np.isfinite(awe).sum())], a.n // 6, "wonder")
     take(np.argsort(-phi), a.far, "far")
+    take(np.argsort(-ent), a.unsure, "unsure")
     take(np.argsort(-ent), a.n - 2 * (a.n // 3) - 2 * (a.n // 6), "unsure")
     stamp = time.strftime("%m%d%H%M%S")
     made = 0
@@ -362,6 +363,7 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="cuda:2")
     ap.add_argument("--every", type=int, default=20, help="ticks between candidate moments of a body (a multiple of the archive's 20)")
     ap.add_argument("--far", type=int, default=0, help="moments drawn where the network's own place reading is furthest along")
+    ap.add_argument("--unsure", type=int, default=0, help="moments drawn where the network's own place reading is least sure (ground unlike any the teacher placed)")
     ap.add_argument("--mass", type=int, default=200, help="the top is the furthest place on the ladder the actors' own tracker holds on at least this many candidate moments; a third of the moments are drawn there")
     ap.add_argument("--edge", type=float, default=0.9, help="the front is a body's moments 2 to 20 s after a paid step on the ladder at or above this quantile of where the fleet's paid steps land")
     ap.add_argument("--windows", type=int, default=480, help="tape windows the network's own disagreement is read on to pick moments where its model is least sure")
