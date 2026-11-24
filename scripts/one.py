@@ -36,14 +36,14 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, taught=a.taught_pay)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, taught=a.taught_pay, roam=a.roam_pay)
 
 
 def taught_prices(state):
     if "prices" in state:
         return priced(state["prices"])
     r = state.get("recipe")
-    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0, taught=0.0) if r else None
+    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0, taught=0.0, roam=0.0) if r else None
 
 
 class RecordingWriter:
@@ -520,6 +520,7 @@ def args(argv=None):
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--taught-pay", type=float, default=0.0, help="price of a stretch of play a teacher would call clearly nearer the goal, by the change from tick to tick of a line through the network's own state (pool/way.pt) that scripts/teach.py refits so that its rise over each stretch the teacher judged matches the judgement; a way back costs what the way there paid, and a change of scene pays nothing")
+    g.add_argument("--roam-pay", type=float, default=0.0, help="price of a tick of getting somewhere, less the fleet's own running average of it (so a death forfeits nothing on average and standing costs): how unlike the frame is from every frame the same life saw in the window before it, the last second left out (tokens pooled, the HUD rows hidden; nothing fitted). On g2's tapes it reads 0.09 for a body that stands or pushes a wall and 0.86 for one that runs, in every place; turning the camera on the spot earns once")
     g.add_argument("--rehearse", type=int, default=0, help="windows of a batch that replay stretches the teacher judged (pool/taught), paid over the judged ticks what the teacher said of them, at the taught price, in place of the line's guess: the play a teacher called closer is practised again, and what it called further is unlearned")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")

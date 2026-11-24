@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Judged, Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
-from couch.agent.one import STRETCH, paces
+from couch.agent.one import AGO, PARKED, ROAMING, STRETCH, paces, roams
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -649,6 +649,32 @@ def test_a_judged_stretch_is_rehearsed_and_paid_what_the_teacher_said_over_its_j
     assert q["told"][0, T - STRETCH:T - 1].all() and not q["told"][0, :T - STRETCH].any() and not q["told"][0, T - 1] and not q["told"][1].any()
     assert torch.allclose(q["said"][0][q["told"][0]], told[0][q["told"][0]]) and torch.allclose(q["r"][0][q["told"][0]], 2.0 * told[0][q["told"][0]]) and float(q["said"][1].abs().sum()) > 0
     assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, taught=2.0), depth=depths(net, bt))[1]["told"] > 0
+
+
+def test_getting_somewhere_pays_a_frame_unlike_the_lifes_last_minute_and_nothing_for_standing_going_back_or_another_lifes_frames():
+    B, L = 4, 160
+    bt = random_window(B, L)
+    g = torch.Generator().manual_seed(3)
+    walk = torch.randint(-127, 128, (L, *GRID, K), generator=g, dtype=torch.int8)
+    bt["tok"][0] = walk
+    bt["tok"][1] = walk[:1]
+    bt["tok"][2] = torch.cat([walk[:80], walk[:80].flip(0)])
+    bt["tok"][3] = torch.cat([walk[:80], walk[:80]])
+    bt["lid"][3, 80:] = 1
+    bt["tok"][0, :, :3] = 0
+    r = roams(bt)
+    assert r.shape == (B, L) and float(r[0, 5 * AGO + AGO:].min()) == 1.0 and float(r[0, :5 * AGO].abs().sum()) == 0 and float(r[1].abs().sum()) == 0
+    assert float(r[2, 80 + AGO:].abs().sum()) == 0 and float(r[2, 5 * AGO + AGO:80].min()) == 1.0 and float(r[3, 80:80 + 5 * AGO].abs().sum()) == 0 and float(r[3, 80 + 6 * AGO:].min()) == 1.0
+    hud = bt["tok"].clone()
+    hud[0, :, :3] = torch.randint(-127, 128, hud[0, :, :3].shape, generator=g, dtype=torch.int8)
+    assert torch.equal(roams(bt | {"tok": hud})[0], r[0]) and 0 < PARKED < ROAMING
+    net = Net("S")
+    paid = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, roam=0.5)
+    q = parts(net, TwoHot(), bt, unroll(net, bt), 64, paid, 0.995)
+    assert torch.allclose(q["r"][0], 0.5 * r[0, 65:]) and float(q["r"][1].abs().sum()) == 0 and float(parts(net, TwoHot(), bt, unroll(net, bt), 64, paid | {"roam": 0.0}, 0.995)["r"].abs().sum()) == 0
+    rl_loss(net, TwoHot(), bt, unroll(net, bt), 64, paid)
+    q = parts(net, TwoHot(), bt, unroll(net, bt), 64, paid, 0.995)
+    assert 0 < float(net.pace) < 0.05 and torch.allclose(q["r"][0], 0.5 * (r[0, 65:] - net.pace)) and torch.allclose(q["r"][1], torch.full_like(q["r"][1], -0.5 * float(net.pace)))
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():
