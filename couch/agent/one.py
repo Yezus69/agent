@@ -861,13 +861,16 @@ def stack_windows(wins):
 
 
 class Kept:
-    def __init__(self, path):
-        self.dir = Path(path)
+    def __init__(self, path, sure=False):
+        self.dir, self.sure = Path(path), sure
         self.dir.mkdir(parents=True, exist_ok=True)
         self.files = sorted(self.dir.glob("*.npz"))
 
+    def ready(self):
+        return [f for f in self.files if not self.sure or f.with_suffix(".ok").exists()]
+
     def __len__(self):
-        return len(self.files)
+        return len(self.ready())
 
     def offer(self, tp, body, at, span):
         name = self.dir / f"{tp.key}-{body}-{at}.npz"
@@ -886,7 +889,8 @@ class Kept:
         return True
 
     def window(self, rng, T, P):
-        with np.load(self.files[rng.integers(len(self.files))]) as z:
+        files = self.ready()
+        with np.load(files[rng.integers(len(files))]) as z:
             clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
             pg = bool(z["pg"])
         clip["mu"] = wide_mu(clip["mu"])

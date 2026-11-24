@@ -367,7 +367,7 @@ def learn(a):
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
-    kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front")
+    kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
     tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
@@ -408,7 +408,7 @@ def learn(a):
                     stepped[k] += 1
                     if a.front and time.time() - t0 >= a.front_wait * 60 and fronts[k] < a.front_cap and stepped[k] * a.front <= stepped.max() and front.offer(tp, int(b), int(at), P + 4 * T):
                         fronts[k] += 1
-                        jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k})
+                        jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k, "file": f"{tp.key}-{int(b)}-{int(at)}.npz"})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
 
     def state():
@@ -517,7 +517,7 @@ def args(argv=None):
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--place-pay", type=float, default=0.0, help="price of a place on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places), and a tick is paid the change of that reading, eased over 0.8 s, both signs, never across a dark run; falling back costs what going on paid")
-    g.add_argument("--front", type=float, default=0.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front), and a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
+    g.add_argument("--front", type=float, default=0.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
     g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
     g.add_argument("--front-cap", type=int, default=20, help="most clips --front keeps a place in one run")
     g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")

@@ -261,6 +261,45 @@ def fit(a):
     print(json.dumps({"train_frames": len(train), "held_out_frames": len(at), "held_out_right": round(float((got == at).mean()), 3), "by_place": by, "false_high_2": round(float((got >= at + 2).mean()), 3), "last_train": st}))
 
 
+def confirm(a):
+    from couch.agent.s2 import S2
+    run, store = Path(a.run), Path(a.store)
+    goal = json.load(open(store / "goal.json"))
+    cfg = load(a.game)["teach"]
+    rows = [json.loads(x) for x in open(run / "learn" / "learn.jsonl") if "kept_front" in x]
+    todo = []
+    for r in rows:
+        key = r.get("file") or f"{json.load(open(run / 'pool' / r['kept_front'] / 'meta.json'))['meta']['id']}-{r['body']}-{r['at']}.npz"
+        f = run / "pool" / "front" / key
+        if not f.exists() or f.with_suffix(".ok").exists() or f.with_suffix(".no").exists():
+            continue
+        end = r["at"] // STEP * STEP
+        fs = frames(archive(run / r["kept_front"].split("-")[0]), r["body"], [end - STEP * j for j in range(FRAMES - 1, -1, -1)])
+        if fs is not None:
+            todo.append((r, f, fs))
+    if not todo:
+        raise SystemExit("nothing to confirm")
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=6, max_weekly=a.max_weekly)
+    jobs = [(todo[i:i + ROWS], s2.ask(question(cfg["context"], goal, len(todo[i:i + ROWS])), [sheet([x[2] for x in todo[i:i + ROWS][j:j + PER]], first=j + 1) for j in range(0, len(todo[i:i + ROWS]), PER)],
+                                       schema=SCHEMA, key=f"confirm{i // ROWS}", scale=1, timeout=900)) for i in range(0, len(todo), ROWS)]
+    out = {"ok": 0, "no": 0}
+    for part, fut in jobs:
+        for e in (fut.result() or {}).get("rows", []):
+            if not 1 <= int(e["row"]) <= len(part):
+                continue
+            r, f, fs = part[int(e["row"]) - 1]
+            ok = int(e["at"]) >= max(1, int(r["place"]) - 1)
+            f.with_suffix(".ok" if ok else ".no").write_text(json.dumps({"claimed": r["place"], "at": int(e["at"]), "place": e["place"]}))
+            out["ok" if ok else "no"] += 1
+            with np.load(f) as z:
+                np.savez(store / f"front-{run.name}-{f.stem}.npz", tok=z["tok"][-KEEP:], at=np.int16(e["at"]), goal=goal["star"], place=e["place"], run=str(run), actor=r["kept_front"].split("-")[0], body=r["body"], t=r["at"], kind="confirm")
+    row = {"time": time.strftime("%F %T"), "confirm": out, "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    with open(store / "rounds.jsonl", "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    print(json.dumps(row))
+    s2.close()
+
+
 def seed(a):
     store, src = Path(a.store), Path(a.source)
     store.mkdir(parents=True, exist_ok=True)
@@ -285,7 +324,7 @@ if __name__ == "__main__":
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
-    ap.add_argument("what", choices=("snap", "ask", "seed", "fit"))
+    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm"))
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
@@ -307,4 +346,4 @@ if __name__ == "__main__":
     ap.add_argument("--course", type=float, default=4.5, help="evenly drawn moments are drawn where the network's own place reading is at least this")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "seed": seed, "fit": fit}[a.what](a)
+    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm}[a.what](a)
