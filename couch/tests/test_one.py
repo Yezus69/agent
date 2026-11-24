@@ -618,7 +618,7 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
             paid.append(float(lad.step(np.array([r]), np.array([lit]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
         return int(lad.at[0])
 
-    assert HOLD == 2 and LONG == 50 and STUCK == 300
+    assert HOLD == 2 and LONG == 50 and STUCK == 60
     assert see(0, 5, first=True) == 0 and see(1, 3) == 1 and sum(paid) == 0
     assert see(2, 3) == 2 and see(3, 3) == 3 and see(4, 1) == 3 and see(4, 1) == 4 and sum(paid) == 3
     assert see(9, 20) == 4 and see(0, 20) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6

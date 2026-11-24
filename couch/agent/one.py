@@ -30,7 +30,7 @@ SPAN = 27
 UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
-PLACES, HOLD, LONG, STUCK, RECENT, NAMED = 32, 2, 50, 300, 50, 3
+PLACES, HOLD, LONG, STUCK, RECENT, NAMED = 32, 2, 50, 60, 50, 3
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
