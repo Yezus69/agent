@@ -5,7 +5,7 @@
 # Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
 # The learning actors keep their frames at 320 px every 2 s (RUN/A*/archive) for the teacher (scripts/coach.py), whose placed frames, in the lineage's folder runs/core/one/places
 # (PLACES=dir for another), every run's learner fits the place reading on. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
-# frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --every 20" sets the round).
+# frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
 # CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP

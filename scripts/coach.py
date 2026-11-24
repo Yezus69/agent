@@ -307,7 +307,7 @@ def loop(a):
     stop.parent.mkdir(exist_ok=True)
     stop.unlink(missing_ok=True)
     while not stop.exists() and time.time() - t0 < a.minutes * 60:
-        until = time.time() + a.every * 60
+        until = time.time() + a.round * 60
         while time.time() < until and not stop.exists():
             time.sleep(5)
         if stop.exists():
@@ -354,7 +354,7 @@ if __name__ == "__main__":
     ap.add_argument("--source", default=str(REPO / "runs/core/one/coached"))
     ap.add_argument("--game", default="sm64")
     ap.add_argument("--n", type=int, default=120)
-    ap.add_argument("--every", type=float, default=20.0, help="loop: minutes between rounds (each round confirms new frontier clips, then snaps and asks --n moments)")
+    ap.add_argument("--round", type=float, default=20.0, help="loop: minutes between rounds (each round confirms new frontier clips, then snaps and asks --n moments)")
     ap.add_argument("--minutes", type=float, default=60.0, help="loop: minutes to run")
     ap.add_argument("--model", default="gpt-6.2-astra")
     ap.add_argument("--effort", default="low")
