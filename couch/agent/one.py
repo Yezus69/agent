@@ -38,7 +38,7 @@ WORLD = ("roll", "dec.", "hind.", "out.", "gain", "new.", "apart")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
-DEPTH = ("depth.", "way", "place")
+DEPTH = ("depth.", "way", "place", "press")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -263,6 +263,7 @@ class Net(nn.Module):
         self.register_buffer("way", torch.zeros(d))
         self.register_buffer("place", torch.cat([torch.zeros(PLACES, d), torch.full((PLACES, 1), -1e4)], 1))
         self.place[0, -1] = 0.0
+        self.register_buffer("press", torch.zeros(STICK, d + 1))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain, self.new):
@@ -305,6 +306,12 @@ class Net(nn.Module):
 @torch.no_grad()
 def placed(net, h):
     return (h @ net.place[:, :-1].T + net.place[:, -1]).argmax(-1)
+
+
+@torch.no_grad()
+def advised(net, h):
+    said = (h @ net.press[:, :-1].T + net.press[:, -1]).clamp(0.0, 1.0)
+    return said - said.mean(1, keepdim=True)
 
 
 def weights_hash(state, parts=("",)):

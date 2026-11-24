@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import PLACES, SPAN, STRETCH, Net, Tape, read_window, stack_windows, unroll
+from couch.agent.one import PLACES, SPAN, STICK, STRETCH, Net, Tape, read_window, stack_windows, unroll
 from couch.agent.s2 import S2
 from couch.configs import load
 
@@ -23,7 +23,8 @@ BASE = ("You are an expert video-game analyst. You look carefully at every image
         "one shows and how the frames connect in time before you answer. You answer with the requested JSON only.")
 DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
 SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "at": {"type": "integer"}, "place": {"type": "string"}, "next": {"type": "string"},
-          "gain": {"type": "integer", "enum": [-2, -1, 0, 1, 2]}, "known": {"type": "boolean"}}, "required": ["row", "at", "place", "next", "gain", "known"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
+          "gain": {"type": "integer", "enum": [-2, -1, 0, 1, 2]}, "known": {"type": "boolean"}, "stick": {"type": "integer"}, "button": {"type": "string", "enum": ["none", "A", "B", "Z"]}},
+          "required": ["row", "at", "place", "next", "gain", "known", "stick", "button"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
 KNOW = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}, "do": {"type": "string"}}, "required": ["name", "looks", "do"],
         "additionalProperties": False}}, "not_the_way": {"type": "array", "items": {"type": "string"}}, "last_step": {"type": "string"}}, "required": ["places", "not_the_way", "last_step"], "additionalProperties": False}
 NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}}, "required": ["taken", "star", "course", "why"], "additionalProperties": False}
@@ -64,13 +65,18 @@ def prompt(context, goal, rows, notes, know=None):
             f"of different lives. For every row say {at}where the player is at the end of the stretch in a few words (place); the nearest place or thing the player should get to next from there to "
             "make progress toward that star, in a few words (next); whether over the stretch the player got closer to that next place (gain): 2 clearly closer, 1 probably closer, 0 it cannot "
             "be told, -1 probably further away or probably wasted, -2 clearly further away or clearly wasted; and whether the notes above already settle what to head for from that place "
-            "(known: true or false; false when there are no notes). A stretch is wasted when the player gets nowhere in it and nothing he is doing could get him anywhere: he stands, or pushes "
+            "(known: true or false; false when there are no notes). Then say what to press at the END of the stretch, in the row's last frame, to head for that next place. The control stick "
+            "moves Mario relative to the camera: pushed up it sends him away from the camera, up the screen; pushed left, to the left of the screen. Give the way to push it as an hour on a "
+            "clock face laid on the screen around Mario: 12 is straight up the screen, 3 is to the right, 6 is toward the camera, 9 is to the left, any hour from 1 to 12, and 0 when the "
+            "stick should be left alone at that moment (stick). Look at where the ground, the path or the bridge actually runs from Mario's feet in that last frame and give the hour that "
+            "follows it; when the thing ahead will not give way, give the hour that leads away from it and round it. And the button to press at that moment, if any: A jumps, B punches "
+            "or grabs, Z crouches, none (button). A stretch is wasted when the player gets nowhere in it and nothing he is doing could get him anywhere: he stands, or pushes "
             "against a thing that will not give way (a wall, a shut gate, bars, the side of a platform), or keeps repeating an act that is not working; say in the place what the thing is. "
             "Standing is not wasted where waiting is itself the way (a lift or platform about to arrive, a text or menu being read, a screen that must be passed). "
             "Judge by where Mario gets to over the stretch, not by the camera angle, his health or his lives. Where the coach's way and the player's notes disagree, "
             "the coach knows the game and the notes know what this player has managed so far: a way the coach names stays the way however often the player has failed on it, and getting further "
             "along it than before is closer; a way the coach calls wrong is not closer however far the player gets on it. Answer with JSON "
-            "{\"rows\": [{\"row\": ..., \"at\": ..., \"place\": ..., \"next\": ..., \"gain\": ..., \"known\": ...}, ...], one entry per row.")
+            "{\"rows\": [{\"row\": ..., \"at\": ..., \"place\": ..., \"next\": ..., \"gain\": ..., \"known\": ..., \"stick\": ..., \"button\": ...}, ...], one entry per row.")
 
 
 def what_followed(context, goal, heads):
@@ -182,8 +188,8 @@ def stored(store, cap, goal):
     for f in sorted(store.glob("*.npz"), key=lambda f: f.stat().st_mtime)[-cap:]:
         with np.load(f, allow_pickle=False) as z:
             if "goal" not in z.files or str(z["goal"]) == goal:
-                win = {k: z[k] for k in z.files if k not in ("gain", "does", "at", "goal")}
-                yield f, win | {k: np.zeros(len(win["lit"]), np.float16) for k in ("far",) if k not in win}, float(z["gain"]), int(z["at"]) if "at" in z.files else -1
+                win = {k: z[k] for k in z.files if k not in ("gain", "does", "at", "goal", "stick", "button")}
+                yield f, win | {k: np.zeros(len(win["lit"]), np.float16) for k in ("far",) if k not in win}, float(z["gain"]), int(z["at"]) if "at" in z.files else -1, int(z["stick"]) if "stick" in z.files else -1
 
 
 def places(h, at, alpha, least=8):
@@ -201,6 +207,29 @@ def places(h, at, alpha, least=8):
     return out, known
 
 
+def hours(stick):
+    c = np.arange(STICK)
+    x, y = c % 5 - 2, c // 5 - 2
+    rim = np.maximum(np.abs(x), np.abs(y)) == 2
+    out = np.zeros((len(stick), STICK), np.float64)
+    turn = np.radians(90.0 - 30.0 * stick)[:, None] - np.arctan2(y, x)[None, :]
+    out[:, rim] = np.exp(12.0 * (np.cos(turn[:, rim]) - 1))
+    out /= out.sum(1, keepdims=True)
+    out[stick == 0] = np.eye(STICK)[STICK // 2]
+    return out
+
+
+def presses(h, stick, alpha, least=32):
+    out = np.zeros((STICK, h.shape[1] + 1), np.float32)
+    if len(stick) < least:
+        return out
+    sd = h.std(0) + 1e-6
+    hs, Y = (h - h.mean(0)) / sd, hours(stick)
+    W = np.linalg.solve(hs.T @ hs + alpha * np.eye(hs.shape[1]), hs.T @ (Y - Y.mean(0))) / sd[:, None]
+    out[:, :-1], out[:, -1] = W.T, Y.mean(0) - h.mean(0) @ W
+    return out
+
+
 def line(hm, gain, alpha):
     pairs = [(a, b) for a in range(K) for b in range(a + 1, K)]
     X = np.concatenate([hm[:, b] - hm[:, a] for a, b in pairs])
@@ -211,29 +240,39 @@ def line(hm, gain, alpha):
 
 
 def refit(net, store, dev, alpha, cap, goal):
-    files, hm, gain, part, at = [], [], [], [], []
-    for f, win, g, k in stored(store, cap, goal):
+    files, hm, gain, part, at, stick = [], [], [], [], [], []
+    for f, win, g, k, st in stored(store, cap, goal):
         files.append(f)
         gain.append(g)
         at.append(k)
+        stick.append(st)
         part.append(win)
         if len(part) == 16:
             hm.append(states(net, part, dev))
             part = []
     hm += [states(net, part, dev)] if part else []
     if len(files) < 64:
-        return (None, None), {"stretches": len(files)}
-    hm, gain, at = np.concatenate(hm), np.array(gain, np.float32), np.array(at)
+        return (None, None, None), {"stretches": len(files)}
+    hm, gain, at, stick = np.concatenate(hm), np.array(gain, np.float32), np.array(at), np.array(stick)
     fold = np.array([zlib.crc32("-".join(f.stem.split("-")[:-1]).encode()) % 4 for f in files])
-    said, named = np.zeros(len(gain), np.float32), np.full(len(gain), -1)
+    said, named, turned = np.zeros(len(gain), np.float32), np.full(len(gain), -1), np.full(len(gain), np.nan)
+    shown = (stick >= 0) & (stick <= 12)
     for k in range(4):
+        if ((fold != k) & shown).sum() >= 32 and (shown & (fold == k) & (stick > 0)).any():
+            w = presses(hm[(fold != k) & shown, -1], stick[(fold != k) & shown], alpha / 3)
+            m = shown & (fold == k) & (stick > 0)
+            best = (hm[m, -1] @ w[:, :-1].T + w[:, -1]).argmax(1)
+            off = np.degrees(np.arctan2(best // 5 - 2, best % 5 - 2)) - (90.0 - 30.0 * stick[m])
+            turned[m] = np.where(best == STICK // 2, 180.0, np.abs((off + 180) % 360 - 180))
         if (fold == k).any() and (fold != k).sum() >= 48:
             said[fold == k] = (hm[fold == k, -1] - hm[fold == k, 0]) @ line(hm[fold != k], gain[fold != k], alpha)
             w, _ = places(hm[(fold != k) & (at >= 0), -1], at[(fold != k) & (at >= 0)], alpha / 3)
             named[fold == k] = (hm[fold == k, -1] @ w[:, :-1].T + w[:, -1]).argmax(1)
     sure, told = gain != 0, at >= 0
     where, known = places(hm[told, -1], at[told], alpha / 3)
-    return (line(hm, gain, alpha), where), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
+    return (line(hm, gain, alpha), where, presses(hm[shown, -1], stick[shown], alpha / 3)), {"stretches": len(files), "pressed": int(shown.sum()),
+                                            "bodies_held_out_press_within_30_deg": round(float((turned[np.isfinite(turned)] <= 30).mean()), 3) if np.isfinite(turned).any() else None,
+                                            "bodies_held_out_press_median_deg": round(float(np.median(turned[np.isfinite(turned)])), 1) if np.isfinite(turned).any() else None, "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
                                             "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None, "places_read": known,
                                             "bodies_held_out_place": round(float((named[told] == at[told]).mean()), 3) if told.any() else None,
                                             "bodies_held_out_false_high": round(float((named[told] >= at[told] + 2).mean()), 3) if told.any() else None}
@@ -246,8 +285,8 @@ def read_net(path, dev):
     return net.to(dev).eval(), int(s["updates"])
 
 
-def publish(way, path, place=None, **meta):
-    torch.save({"way": torch.as_tensor(way)} | ({} if place is None else {"place": torch.as_tensor(place)}) | meta, str(path) + ".tmp")
+def publish(way, path, place=None, press=None, **meta):
+    torch.save({"way": torch.as_tensor(way)} | ({} if place is None else {"place": torch.as_tensor(place)}) | ({} if press is None else {"press": torch.as_tensor(press)}) | meta, str(path) + ".tmp")
     os.replace(str(path) + ".tmp", path)
 
 
@@ -283,9 +322,9 @@ def main(a):
         while not (pool / "policy.pt").exists() and not (out / "STOP").exists():
             time.sleep(1)
         net, updates = read_net(pool / "policy.pt", dev)
-        (way, where), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
+        (way, where, press), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
         if way is not None:
-            publish(way, pool / "way.pt", where, updates=updates, **fit)
+            publish(way, pool / "way.pt", where, press, updates=updates, **fit)
         log({"round": -1, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "fit": fit})
         while not (out / "STOP").exists() and time.time() - t0 < a.minutes * 60:
             until = time.time() + (a.first if rounds == 0 else a.every) * 60
@@ -377,11 +416,11 @@ def main(a):
                     name = store / f"{tp.key}-{b}-{t}.npz"
                     does = f"{e['place']} -> {e['next']}"
                     with open(name.with_suffix(".tmp"), "wb") as fh:
-                        np.savez(fh, gain=np.float32(e["gain"]), does=does, at=np.int16(e["at"]), goal=goal["star"], **wins[i])
+                        np.savez(fh, gain=np.float32(e["gain"]), does=does, at=np.int16(e["at"]), goal=goal["star"], stick=np.int8(e["stick"] if 0 <= int(e["stick"]) <= 12 else -1), button=e["button"], **wins[i])
                     if how == "even":
                         unsure.append((not e["known"], (tp, cands[i][1], b, t, e["place"], e["next"])))
                     name.with_suffix(".tmp").replace(name)
-                    rows.append({"how": how, "gain": int(e["gain"]), "at": int(e["at"]), "said": round(float(said[i]), 3), "does": does, "tape": Path(tp.path).name, "body": b, "t": t})
+                    rows.append({"how": how, "gain": int(e["gain"]), "at": int(e["at"]), "stick": int(e["stick"]), "button": e["button"], "said": round(float(said[i]), 3), "does": does, "tape": Path(tp.path).name, "body": b, "t": t})
             pending = ([p for new, p in unsure if new] + [p for new, p in unsure if not new][:a.follow // 4])[:a.follow]
             seen_at = seen_at + [r["at"] for r in rows]
             far = max([0] + [k for k in set(seen_at) if seen_at.count(k) >= 3])
@@ -391,14 +430,15 @@ def main(a):
             agree = float(np.mean([np.sign(r["said"]) == np.sign(r["gain"]) for r in even])) if even and way is not None else None
             tops = [r for r in rows if r["how"] == "top"]
             del wins
-            (way, where), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
+            (way, where, press), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
             if way is not None:
-                publish(way, pool / "way.pt", where, updates=updates, **fit)
+                publish(way, pool / "way.pt", where, press, updates=updates, **fit)
             log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
                  "weekly_meter_percent": s2.meter(), "records": len(records), "notes_chars": len(notes), "to_follow": len(pending), "not_in_notes": sum(new for new, _ in unsure), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
                  "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
                  "gains": {str(v): sum(r["gain"] == v for r in rows) for v in (-2, -1, 0, 1, 2)}, "furthest_place": far, "watched": len(watch), "front_judged": sum(r["how"] == "front" for r in rows),
-                 "at": {str(k): sum(r["at"] == k for r in rows) for k in sorted({r["at"] for r in rows})}, "fit": fit})
+                 "at": {str(k): sum(r["at"] == k for r in rows) for k in sorted({r["at"] for r in rows})},
+                 "stick": {str(k): sum(r["stick"] == k for r in rows) for k in sorted({r["stick"] for r in rows})}, "button": {k: sum(r["button"] == k for r in rows) for k in sorted({r["button"] for r in rows})}, "fit": fit})
             with open(out / "judged.jsonl", "a") as fh:
                 for r in rows:
                     fh.write(json.dumps({"round": rounds} | r) + "\n")

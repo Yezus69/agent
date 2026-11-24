@@ -752,6 +752,16 @@ items). Raw data before 10-02 is gone: earlier entries rest on commit-time docum
 - **Own-senses height reward on a self-built map** (09-25/26, 2 x 60 min + overnight rounds) — height read on 43% of
   course frames, Spearman 0.26 with truth; no climb gain (median visit peak about +100). Map too small and noisy.
 
+- **The stick's odds multiplied by the forecast chance of something new (card One-acts f2, R989, 11-23)** — at the power 6 eight or more of 64 bodies never left the title and file-select screens (no position 0.110 of ticks against 0.014). Where no cell can show anything new every chance is small (0.02 to 0.29), and a ratio of small chances is noise: 9.6 to 13.2 logits across cells on those screens against 1.4 to 2.7 for the added form. A lean on a forecast has to be bounded where the forecast has nothing to say.
+
+- **The chance of something new added to every stick cell while the fleet learns (L1, R990, 11-23)** — parking went from 0.41 to 0.05 of course ticks and the policy took 'do not push' into its weights, but 71 of 128 bodies reached the Chomp's side against 118 and 5 stood on the bridge's planks against 19: ranking cells by novelty on open ground competes with the paid route. Lean only while the body is getting nowhere.
+
+- **Striking only the cells whose chance is 0.4 under the best cell's (f3, R993, 11-23)** — on the start network parking fell to 0.24 of the controls'; on the network that had learned under the look ahead it did nothing (0.164 against 0.177): in a nook the body knows, the best cell itself reads 0.4 and the pushed one 0.05, so nothing is 0.4 under. A fixed margin on a forecast is a threshold that some state will sit under.
+
+- **'New to the last minute' or 'new to the whole session' as a forecast that knows a fall (R991, 11-23)** — at the step onto the tilting bridge the held cell of a crossing reads above the held cell of a fall with AUC 0.51 and 0.53: falling shows unseen pictures too. Newness is not progress. A forecast of the teacher's line does know an edge 0.8 s ahead (AUC 0.87), and of the critic's value at the bridge 0.64.
+
+- **Showing the teacher the play least like anything it has judged (t1, R992, 11-23)** — 460,799 tokens for 5 stretches beyond the bridge of 336: unjudged play is corners (65 of 112 such picks off the way), because the far bank is 0.7% of recorded time. Also missed, graded offline before spending: stretches new to the body's session after the place read stood at the furthest known place (0.9% on the far bank), and the pictures nearest the stretches the teacher itself had placed beyond the bridge (0 of the nearest 400: its place numbers sit on look-alike fields).
+
 ## The rule these entries teach (10-17)
 A consequence or value head trained on the agent's own LOGGED play learns what the scene predicts, not what a different
 action would have done: support/dry, harm map, timing, TD safety value and time-to-goal all scored well on held-out AUC and
