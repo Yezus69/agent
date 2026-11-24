@@ -1,5 +1,21 @@
 # Failed ideas and measured failure modes
 
+- **Claude Haiku as the place teacher (11-24, R1003, card One-unify).** On the curated place test it is right on 40 of 70 against Astra's 65 of 70 and names a place past
+  the bridge on 15 of 84 moments short of it (Astra 0); three passes that must agree keep 16 of 70 and still pass 3 false far places; single native frames are worse (the
+  trench called the mountain path on 10 of 14). Rule: grade a teacher on the frontier kinds and on false-far rate before any label from it is fitted.
+- **A place pay from frame labels alone (11-24, R1004, R1005).** The teacher (Astra) calls the field where the pit's lift lets out "the far bank" (15 of its 17 far-bank
+  labels in round 1); a reader fitted on such labels pays the lift. Two repairs measured: the teacher rewriting its own ladder to tell look-alikes apart (precise, but
+  the true far bank then goes to 0 too) and the ladder's order in the actor (a step on to the next place only while the present place was read within 5 s of play), which
+  closed the look-alike field. Tried and dropped the same morning: "lost" rules that move the tracker on long off-the-way reads (false low reads ratcheted bodies down).
+- **plank.py's "crossed" (11-24, R1007).** A visit counted crossed when the body stood on the upper level within 15 s, which a fall into the trench followed by a trip
+  up another way also meets; real crossings (the plank's far end reached, crossings.py) are about one visit in twenty, not one in four. Counts of crossings before 11-24
+  are upper bounds. Rule: count an event by the geometry of the event itself, and look at frames of one before quoting it.
+- **Self-imitation of rare ladder steps without the teacher's confirmation (11-24, leg 3).** Of 9 kept clips, 5 ended in the look-alike field (the reader also misreads
+  something near it as the plank). With `coach confirm` (the teacher places each clip's end, kept within one place of the claim) 12 of 21 were kept.
+- **16 finer stick directions as the lever on the plank crossing, one hour (11-24, leg 3).** Crossing pushes moved closer to the plank's axis (median 13.6 against 20.7
+  degrees, fine cells 24% of pushes) but real crossings a body-hour did not rise (0.065 against leg 2's 0.087; the frozen control on 41 cells 0.064). Kept in the code:
+  harmless and closer to an analog stick; the hour shows aiming is not the whole of the crossing.
+
 - **Getting somewhere paid as a pay (11-23, R985, card One-places, branch `coach`; a 55-minute run stopped at minute 36 by its own sink bars).** A frames-only sense of moving (how unlike a frame is from every frame the
   same life saw in the window before it, the last second left out; nothing fitted; 0.09 standing, 0.86 running, the same in every place, parked against travelling AUC 0.97) paid every tick less the fleet's running
   average. It did un-park the fleet (parked share of course ticks 0.047 against 0.108; pace 47 against 38) and it emptied the course: after the restart course share 0.39 against 0.77, castle grounds 0.44 against
