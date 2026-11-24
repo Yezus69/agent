@@ -5,6 +5,23 @@
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
 Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
+**11-23 night (card One-places, R982-R986, branch `coach`; bars and every read in `runs/lab/One-places/20261123/RULE.txt`): the fleet parks, and why.** 0 King stars; no
+frozen exam was run tonight; nothing here is a claim about the agent. Odds of the King star in the next session: under 2%. What the play itself showed, once it was looked at:
+- **The agent stands still.** In the learning arms of 11-23, 43-48% of course ticks moved under 60 units in 3 s (frozen live1 10%, g1's end network 20%); 60% of that under the lift of the
+  pit at (1700, 0, 4400) and 10% pushing the shut bars with 0.98 odds on one stick cell (R984). The teacher loop taught it: a potential's change valued at 0.995 pays being where the line
+  is highest, standing there costs nothing, leaving costs, and the wall glitch and the lift pay now and then. First read of any run from now on: `c_read.py` and `parked.py` in the card.
+- **It has a map in its weights and no knowledge of what its pads do.** The stick odds, by place, point one world heading along every corridor the fleet travels (`flow_g2A0.png`), and a
+  straight-line read of the state finds position at R2 0.76-0.91. But the stick explains 0.12 of displacement even with the true camera yaw, where a body's state will be seconds on tells
+  nothing of the stick pressed now, and the forecast cannot say "the same as now": at a wall it expects a frame as far from the true one as from the present one (R982, R986).
+- **The yardstick past the tilting bridge was wrong** (R983): the walk map runs up the north grass face, where bodies slide back from 2,450. The real path starts on the canyon floor behind the
+  bars (717), climbs the ramp to 1,571 and goes round the mountain to a warp alcove at (583, 2683, -5387) that leads under the summit. `path_read.py` reads who is on it: g1's end network
+  frozen puts 6 of 128 bodies there in 55 minutes, 4 as far as 2,500; nobody has stood on the summit.
+- **What was built** (branch `coach`): the teacher writes what it knows of the way once a goal (the owner allowed game-specific prompts, D085) and judges with it, calls a stretch wasted
+  when the body stands or pushes what will not give way, gives each stretch a place number from its own list, watches the bodies furthest along, and names the next star when the counter
+  rises; `--rehearse n` replays judged stretches at what the teacher said of them. Tried and deleted: paying a frames-only sense of moving (c1, R985: it un-parked the fleet and emptied the
+  course, because every still screen the game shows cost). In worktrees, unmerged: a forecast that gives the change from the present frame and a look ahead that tries A and B (`agent-next`;
+  not shown to know a wall), and the teacher's word on what to press as a prior on what is tried (`agent-hint`, `--advice`).
+
 **The latest exam (R929, 11-22):** after 55 paid minutes with the credit head, 23 of 24 bodies entered Bob-omb Battlefield
 (its start h1, same seed, same hour: 6 of 24), none was in the moat (h1: 0.49 of the exam), 87% of the exam was inside
 the course (0.18), with 73 gate contacts and 8 passes (15 and 0). No slope, no summit, no King. Frame-to-pad p95 57 ms.
