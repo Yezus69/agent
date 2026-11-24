@@ -11,15 +11,15 @@ there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold ev
 **0 King stars. Nobody has stood on the summit.** The leg numbers below are lock-step training reads (192 learning bodies, 64 frozen control bodies
 playing the leg's start network, the same session), counted by telemetry after the fact, in game body-hours; the claim is the frozen real-time exam.
 
-| leg (minutes) | what changed | real plank crossings a body-hour, learning / frozen control | climbs above height 2,000 (learning), best height |
+| leg (minutes) | what changed | real plank crossings (directional), learning / frozen control, a body-hour | climbs above height 2,000 (learning), best height |
 |---|---|---|---|
-| 1 (60) | the 11-23 recipe (depth + wonder) from L3's w1 | 0.045 / 0.041 | (not counted), 1,820 from the King |
-| 2 (60) | the unified code: place pay 0.5 | 0.103 / 0.041 | 6, 2,712 |
-| 3 (60) | 41-cell stick, self-imitation (unconfirmed) | 0.076 / 0.075 | 52, all by the bars' wall glitch; 2,947 |
-| 4 (90) | teacher-confirmed self-imitation | 0.184 / 0.113 | 75 (69 bars, 1 plank); 3,075 |
-| 5 (90) | the teacher beside the run (`TEACH=1`: confirm and place every 30 min) | 0.201 / 0.177 | 128 by 82 bodies (103 bars); 3,132 |
-| 6 (90) | continuation, the teacher beside the run | 0.891 (208 crossings by 129 of 192 bodies) / 0.339 | 59 (40 bars, 9 plank); 3,000 |
-| 7 (85) | continuation | 1.270 (280 by 148 of 192 bodies) / 1.499 (113 by 56 of 64) | 76 (51 bars, 8 plank); 2,917 |
+| 1 (60) | the 11-23 recipe (depth + wonder) from L3's w1 | 0.026 (4) / 0.041 (2) | (not counted); 1,820 from the King |
+| 2 (60) | the unified code: place pay 0.5 | 0.064 (10) / 0.020 (1) | 6; 2,712 |
+| 3 (60) | 41-cell stick, self-imitation (unconfirmed) | 0.070 (11) / 0.075 (4) | 52, all by the bars' wall glitch; 2,947 |
+| 4 (90) | teacher-confirmed self-imitation | 0.179 (42) / 0.113 (9) | 75 (69 bars, 1 plank); 3,075 |
+| 5 (90) | the teacher beside the run (`TEACH=1`) | 0.179 (42) / 0.177 (14) | 128 by 82 bodies (103 bars); 3,132 |
+| 6 (90) | continuation | 0.857 (200, by 128 of 192 bodies) / 0.339 (27) | 59 (40 bars, 9 plank); 3,000 |
+| 7 (85) | continuation | 1.247 (275, by 147 of 192) / 1.419 (107, by 55 of 64) | 76 (51 bars, 8 plank); 2,917 |
 
 **The claim (R1014): the frozen network of leg 7, in real time from power-on with no LLM (24 bodies x 20 minutes, seed 241124), beside last night's exam of
 w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the plank, which w1 never did (59 visits, 6 real crossings by 6 bodies, against
@@ -29,7 +29,7 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
 
 - **The plank was the gate and it opened.** In the morning about one attempt in twenty reached its far end (R1007; "crossings" counted before 11-24 were
   upper bounds): bodies ran on at full speed holding one stick cell 17 to 35 degrees off the plank's axis. By leg 7 one visit in six crosses, and 148 of 192
-  learning bodies crossed at least once. The frozen controls (each the end of the leg before) cross at 0.041 (w1: 2 crossings in 49 body-hours), 0.041,
+  learning bodies crossed at least once. The frozen controls (each the end of the leg before) cross at 0.041 (w1: 2 crossings in 49 body-hours), 0.020,
   0.075, 0.113, 0.177, 0.339 and 1.419 a body-hour (leg 6's end: 107 in 75), in lock-step; frozen and in real time the end network crossed 6 times in 8
   body-hours where w1 crossed 0. The rise came over legs 4-6 (rehearsal of confirmed clips, the teacher beside the run, more training: not separated);
   within leg 7 learning no longer beat its frozen start. Crossings are counted with direction (near half of the plank, then its far end).
