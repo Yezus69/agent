@@ -491,11 +491,12 @@ def test_the_learner_keeps_the_play_that_first_stepped_on_a_rare_place_and_rehea
     tp.rung[250, 1], tp.went[250, 1] = 9, 1.0
     tp.meta["closed"] = True
     tp.write_meta()
-    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0", "--front", "20"]
+    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0", "--front", "20", "--front-wait", "0"]
     learn(args(["--run", str(tmp_path / "learn"), "--ckpt", str(tmp_path / "start.pt"), "--updates", "2", "--place-pay", "1", *common]))
     rows = [json.loads(x) for x in (tmp_path / "learn" / "learn.jsonl").read_text().splitlines()]
     assert [r for r in rows if "kept_front" in r] == [{"kept_front": "A0", "body": 1, "at": 250, "place": 9}] and len(list((pool / "front").glob("*.npz"))) == 1
     assert rows[-1]["front"] == 1 and rows[-1]["stepped"][5] == 30 and rows[-1]["stepped"][9] == 1
+    assert torch.load(tmp_path / "learn" / "net.pt", weights_only=False)["stepped"][9] == 1
 
 
 def test_the_forecast_is_asked_what_the_pads_led_to_up_to_a_death_and_never_past_a_seam():
