@@ -28,7 +28,6 @@ SPAN = 27
 UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
-AGO, HUD, PARKED, ROAMING = 10, 3, 6.0, 18.0
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
@@ -36,7 +35,7 @@ WORLD = ("roll", "dec.", "hind.", "out.", "gain")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
-DEPTH = ("depth.", "way", "pace")
+DEPTH = ("depth.", "way")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -258,7 +257,6 @@ class Net(nn.Module):
         self.gain = nn.Linear(ROLL, len(HORIZONS))
         self.register_buffer("gain_sd", torch.ones(()))
         self.register_buffer("way", torch.zeros(d))
-        self.register_buffer("pace", torch.zeros(()))
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
@@ -595,17 +593,6 @@ def depths(net, bt):
     return y, whole, before, eased(-net.depth.read(y)[1], whole)
 
 
-@torch.no_grad()
-def roams(bt):
-    before, lit = seams(bt), bt["lit"]
-    x = tok(bt["tok"][:, :, HUD:]).permute(0, 1, 4, 2, 3)
-    f = F.adaptive_avg_pool2d(x.flatten(0, 1), (3, 4)).flatten(1).view(*lit.shape, -1).float()
-    i = torch.arange(lit.shape[1], device=lit.device)
-    seen = (i[:, None] - i[None, :] >= AGO)[None] & lit[:, None, :] & (before[:, :, None] == before[:, None, :])
-    unlike = torch.cdist(f, f).masked_fill(~seen, float("inf")).min(-1).values
-    return ((unlike - PARKED) / (ROAMING - PARKED)).clamp(0.0, 1.0).masked_fill(~lit | (seen.sum(-1) < 5 * AGO), 0.0)
-
-
 def strides(depth):
     _, whole, before, high = depth
     last = torch.where(whole, torch.arange(high.shape[1], device=high.device), -1).cummax(1).values
@@ -833,8 +820,9 @@ class Judged:
                         self.files.append((f, float(z["gain"]), int(z["at"]) if "at" in z.files else 0))
 
     def window(self, rng, T, P):
-        far = max(at for _, _, at in self.files)
-        front = [x for x in self.files if x[2] >= far - 2] if far > 0 and rng.random() < 0.5 else self.files
+        ats = [at for _, _, at in self.files]
+        far = max([0] + [k for k in set(ats) if ats.count(k) >= 3])
+        front = [x for x in self.files if far - 2 <= x[2] <= far] if far > 0 and rng.random() < 0.5 else self.files
         f, gain, _ = front[rng.integers(len(front))]
         with np.load(f) as z:
             clip = {k: z[k] for k in FIELDS if k != "m"} | {"m0": z["m0"], "pg": bool(z["pg"]), "age": z["age"]}
@@ -860,7 +848,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"depth": 0.0, "taught": 0.0, "roam": 0.0} | prices
+    return {"depth": 0.0, "taught": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -893,12 +881,9 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     said = (paces(still @ net.way, bt["lit"], depth[1])[:, now] * same).clamp(-0.1, 0.1) if depth is not None else torch.zeros_like(same, dtype=torch.float32)
     told = bt["told"][:, nxt] if "told" in bt else torch.full_like(said, float("nan"))
     said = torch.where(told.isnan(), said, told * same)
-    moved = roams(bt)[:, nxt] if priced(prices)["roam"] else torch.zeros_like(said)
-    roam = (moved - net.pace) * same * bt["lit"][:, nxt]
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same,
-                r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said + priced(prices)["roam"] * roam,
-                disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan(), roam=roam, moved=moved)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
+                disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan())
 
 
 @torch.no_grad()
@@ -920,9 +905,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    if priced(prices)["roam"] and float(dm.sum()) > 0:
-        with torch.no_grad():
-            net.pace.lerp_((q["moved"] * dm).sum() / nd, 0.02)
     vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * valid, lam)
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
@@ -948,7 +930,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
             st["said"] = float((q["said"] * vm).sum() / nv) * (STRETCH - 1)
             st["said_abs"] = float((q["said"].abs() * vm).sum() / nv) * (STRETCH - 1)
-            st["moved"], st["pace"] = float((q["moved"] * vm).sum() / nv), float(net.pace)
             st["told"] = float((q["told"] * vm).sum() / nv)
             st["told_adv"] = float((adv * q["told"] * vm).sum() / (q["told"] * vm).sum().clamp(min=1.0))
     return loss, st

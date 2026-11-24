@@ -62,9 +62,12 @@ def prompt(context, goal, rows, notes, know=None):
     return (setting(context, goal) + coach(know) + f"{known} The images show {rows} short stretches of the player's own play at the game's full resolution, one per row, numbered at "
             f"the left; the numbering runs on from image to image. Each row is {K} frames in time order, one every {STEP / 10:g} seconds, oldest on the left; the rows are unrelated moments, often "
             f"of different lives. For every row say {at}where the player is at the end of the stretch in a few words (place); the nearest place or thing the player should get to next from there to "
-            "make progress toward that star, in a few words (next); whether over the stretch the player got closer to that next place (gain): 2 clearly closer, 1 probably closer, 0 no real "
-            "change or it cannot be told, -1 probably further away, -2 clearly further away; and whether the notes above already settle what to head for from that place (known: true or false; "
-            "false when there are no notes). Judge by where Mario gets to over the stretch, not by the camera angle, his health or his lives. Where the coach's way and the player's notes disagree, "
+            "make progress toward that star, in a few words (next); whether over the stretch the player got closer to that next place (gain): 2 clearly closer, 1 probably closer, 0 it cannot "
+            "be told, -1 probably further away or probably wasted, -2 clearly further away or clearly wasted; and whether the notes above already settle what to head for from that place "
+            "(known: true or false; false when there are no notes). A stretch is wasted when the player gets nowhere in it and nothing he is doing could get him anywhere: he stands, or pushes "
+            "against a thing that will not give way (a wall, a shut gate, bars, the side of a platform), or keeps repeating an act that is not working; say in the place what the thing is. "
+            "Standing is not wasted where waiting is itself the way (a lift or platform about to arrive, a text or menu being read, a screen that must be passed). "
+            "Judge by where Mario gets to over the stretch, not by the camera angle, his health or his lives. Where the coach's way and the player's notes disagree, "
             "the coach knows the game and the notes know what this player has managed so far: a way the coach names stays the way however often the player has failed on it, and getting further "
             "along it than before is closer; a way the coach calls wrong is not closer however far the player gets on it. Answer with JSON "
             "{\"rows\": [{\"row\": ..., \"at\": ..., \"place\": ..., \"next\": ..., \"gain\": ..., \"known\": ...}, ...], one entry per row.")
@@ -239,7 +242,7 @@ def main(a):
     goal = json.load(open(aim)) if aim.exists() else {"star": json.load(open(REPO / cfg["goal"]))["answer"]["star"], "held": list(cfg.get("held", []))}
     notes = book.read_text().strip() if book.exists() else ""
     records = [json.loads(x) for x in open(store / "records.jsonl")] if (store / "records.jsonl").exists() else []
-    t0, n, since, rounds, way, taken, watch, far = time.time(), a.n, {}, 0, None, {}, [], 0
+    t0, n, since, rounds, way, taken, watch, far, seen_at = time.time(), a.n, {}, 0, None, {}, [], 0, []
     log = lambda row: (open(out / "teach.jsonl", "a").write(json.dumps(row) + "\n"), print(json.dumps(row), flush=True))
 
     def keep(path, obj):
@@ -282,7 +285,7 @@ def main(a):
                     log({"star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans})
                     if ans and ans["taken"].strip().lower() != "none" and ans["star"].strip() and ans["star"] != goal["star"]:
                         goal = {"star": ans["star"].strip(), "held": goal.get("held", []) + [f"{ans['taken'].strip()}"], "course": ans["course"], "why": ans["why"]}
-                        notes, fresh, pending, way, watch, far = "", 0, [], None, [], 0
+                        notes, fresh, pending, way, watch, far, seen_at = "", 0, [], None, [], 0, []
                         keep(aim, goal)
                         keep(book, "")
                         publish(np.zeros(net.d, np.float32), pool / "way.pt", updates=updates, goal=goal["star"])
@@ -358,7 +361,8 @@ def main(a):
                     name.with_suffix(".tmp").replace(name)
                     rows.append({"how": how, "gain": int(e["gain"]), "at": int(e["at"]), "said": round(float(said[i]), 3), "does": does, "tape": Path(tp.path).name, "body": b, "t": t})
             pending = ([p for new, p in unsure if new] + [p for new, p in unsure if not new][:a.follow // 4])[:a.follow]
-            far = max([far] + [r["at"] for r in rows])
+            seen_at = seen_at + [r["at"] for r in rows]
+            far = max([0] + [k for k in set(seen_at) if seen_at.count(k) >= 3])
             seen = {(Path(c[0].path).name, c[2], c[3]): c for c in cands}
             watch = [seen[r["tape"], r["body"], r["t"]] for r in sorted(rows, key=lambda r: -r["at"]) if far > 0 and r["at"] >= far - 1][:n // 4]
             even = [r for r in rows if r["how"] == "even" and r["gain"] != 0]
