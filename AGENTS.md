@@ -166,8 +166,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
       last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
       the step, both signs, goes on the tape (`went`, and the place in `rung`);
     - **wonder**: inside the deepest scene, what the model cannot agree on (`--wonder-pay`).
-    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front`) and rehearses them: a first
-    success changes the next try. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
+    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front`) and rehearses those the teacher
+    confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
     stick cell held 1.6 s; off unless asked for. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and the learner
     (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it; the learning actors keep
     their frames at 320 px for the teacher) and the King exam, as run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
@@ -176,8 +176,10 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     begins to the star, with what each looks like and what to do there) is written once by the teacher from what it knows of the game
     (`runs/core/one/places/goal.json`). `snap` picks moments from a run's tapes without telemetry (evenly where the network reads the course, 2 to
     20 s after a paid step at the top of the fleet's ladder, where the model's disagreement is highest, where the place reading is least sure);
-    `ask` shows each moment's last 6 s at 320 px, twelve to a call, and files the place the teacher names with the moment's frame tokens; `fit`
-    fits the place reading on the store; `seed` files an older store. The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
+    `ask` shows each moment's last 6 s at 320 px, twelve to a call, and files the place the teacher names with the moment's frame tokens; `confirm`
+    shows the teacher each frontier clip the learner kept and marks it `.ok` when the teacher places its end within one place of the step the actor
+    claimed; `loop` does confirm, snap and ask every `--round` minutes beside a run (`TEACH=1 scripts/train.sh`); `fit` fits the place reading on the
+    store; `seed` files an older store. The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.
   - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
