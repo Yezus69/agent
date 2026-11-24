@@ -28,6 +28,7 @@ SPAN = 27
 UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
+PLACES, HELD = 32, 20
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
@@ -35,11 +36,11 @@ WORLD = ("roll", "dec.", "hind.", "out.", "gain")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
-DEPTH = ("depth.", "way")
+DEPTH = ("depth.", "way", "place")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
-          "cut": ((), np.bool_), "ok": ((), np.bool_)}
+          "cut": ((), np.bool_), "ok": ((), np.bool_), "far": ((), np.float16)}
 
 
 def tok(x):
@@ -257,6 +258,8 @@ class Net(nn.Module):
         self.gain = nn.Linear(ROLL, len(HORIZONS))
         self.register_buffer("gain_sd", torch.ones(()))
         self.register_buffer("way", torch.zeros(d))
+        self.register_buffer("place", torch.cat([torch.zeros(PLACES, d), torch.full((PLACES, 1), -1e4)], 1))
+        self.place[0, -1] = 0.0
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
@@ -294,6 +297,11 @@ class Net(nn.Module):
             k = since.long()
             sw = sw + torch.where(k > 0, self.hold_b[k.clamp(1, HK) - 1], 0.0)[..., None]
         return torch.cat([pad, sw], -1)
+
+
+@torch.no_grad()
+def placed(net, h):
+    return (h @ net.place[:, :-1].T + net.place[:, -1]).argmax(-1)
 
 
 def weights_hash(state, parts=("",)):
@@ -706,8 +714,9 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None):
+    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, far=0.0):
         k = t % self.c
+        self.far[k] = far
         self.ok[k] &= received
         self.tok[k], self.pad[k], self.mu[k], self.m[k], self.sc[k], self.first[k], self.lit[k], self.fresh[k], self.lid[k], self.since[k] = tok, pad, mu, m, sc, first, lit, fresh, lid, since
         self.head[1:] = t + 1 if settled is None else settled
@@ -723,8 +732,8 @@ def left_pad(win, L):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first"):
-            fill[:] = False
+        if k in ("lit", "ok", "fresh", "first", "far"):
+            fill[:] = 0
         elif k == "told":
             fill[:] = np.nan
         elif k == "cut":
@@ -791,7 +800,7 @@ class Kept:
 
     def window(self, rng, T, P):
         with np.load(self.files[rng.integers(len(self.files))]) as z:
-            clip = {k: z[k] for k in FIELDS}
+            clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
             pg = bool(z["pg"])
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
@@ -825,7 +834,7 @@ class Judged:
         front = [x for x in self.files if far - 2 <= x[2] <= far] if far > 0 and rng.random() < 0.5 else self.files
         f, gain, _ = front[rng.integers(len(front))]
         with np.load(f) as z:
-            clip = {k: z[k] for k in FIELDS if k != "m"} | {"m0": z["m0"], "pg": bool(z["pg"]), "age": z["age"]}
+            clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS if k != "m"} | {"m0": z["m0"], "pg": bool(z["pg"]), "age": z["age"]}
         n, L = len(clip["lit"]), P + T + 1
         clip["told"] = np.full(n, np.nan, np.float32)
         clip["told"][n - STRETCH:n - 1] = gain / 2 / (STRETCH - 1)
@@ -848,7 +857,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"depth": 0.0, "taught": 0.0} | prices
+    return {"depth": 0.0, "taught": 0.0, "far": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -882,7 +891,8 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
     told = bt["told"][:, nxt] if "told" in bt else torch.full_like(said, float("nan"))
     said = torch.where(told.isnan(), said, told * same)
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=rewards(bt["ev"][:, nxt], cut[:, nxt], prices) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
+                valid=bt["ok"][:, now] & ~cut[:, now] & same,
+                r=(rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["far"] * bt["far"][:, nxt].float()) * same + priced(prices)["depth"] * gain + priced(prices)["taught"] * said,
                 disc=gamma * continuing.float(), gain=gain, said=said, told=~told.isnan())
 
 

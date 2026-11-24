@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import SPAN, STRETCH, Net, Tape, read_window, stack_windows, unroll
+from couch.agent.one import PLACES, SPAN, STRETCH, Net, Tape, read_window, stack_windows, unroll
 from couch.agent.s2 import S2
 from couch.configs import load
 
@@ -182,7 +182,23 @@ def stored(store, cap, goal):
     for f in sorted(store.glob("*.npz"), key=lambda f: f.stat().st_mtime)[-cap:]:
         with np.load(f, allow_pickle=False) as z:
             if "goal" not in z.files or str(z["goal"]) == goal:
-                yield f, {k: z[k] for k in z.files if k not in ("gain", "does", "at", "goal")}, float(z["gain"])
+                win = {k: z[k] for k in z.files if k not in ("gain", "does", "at", "goal")}
+                yield f, win | {k: np.zeros(len(win["lit"]), np.float16) for k in ("far",) if k not in win}, float(z["gain"]), int(z["at"]) if "at" in z.files else -1
+
+
+def places(h, at, alpha, least=8):
+    out = np.zeros((PLACES, h.shape[1] + 1), np.float32)
+    out[:, -1] = -1e4
+    known = [k for k in range(PLACES) if (at == k).sum() >= least]
+    if len(known) < 2:
+        out[0, -1] = 0.0
+        return out, known
+    sd = h.std(0) + 1e-6
+    hs = (h - h.mean(0)) / sd
+    Y = np.stack([(at == k).astype(np.float64) for k in known], 1)
+    W = np.linalg.solve(hs.T @ hs + alpha * np.eye(hs.shape[1]), hs.T @ (Y - Y.mean(0))) / sd[:, None]
+    out[known, :-1], out[known, -1] = W.T, Y.mean(0) - h.mean(0) @ W
+    return out, known
 
 
 def line(hm, gain, alpha):
@@ -195,26 +211,32 @@ def line(hm, gain, alpha):
 
 
 def refit(net, store, dev, alpha, cap, goal):
-    files, hm, gain, part = [], [], [], []
-    for f, win, g in stored(store, cap, goal):
+    files, hm, gain, part, at = [], [], [], [], []
+    for f, win, g, k in stored(store, cap, goal):
         files.append(f)
         gain.append(g)
+        at.append(k)
         part.append(win)
         if len(part) == 16:
             hm.append(states(net, part, dev))
             part = []
     hm += [states(net, part, dev)] if part else []
     if len(files) < 64:
-        return None, {"stretches": len(files)}
-    hm, gain = np.concatenate(hm), np.array(gain, np.float32)
+        return (None, None), {"stretches": len(files)}
+    hm, gain, at = np.concatenate(hm), np.array(gain, np.float32), np.array(at)
     fold = np.array([zlib.crc32("-".join(f.stem.split("-")[:-1]).encode()) % 4 for f in files])
-    said = np.zeros(len(gain), np.float32)
+    said, named = np.zeros(len(gain), np.float32), np.full(len(gain), -1)
     for k in range(4):
         if (fold == k).any() and (fold != k).sum() >= 48:
             said[fold == k] = (hm[fold == k, -1] - hm[fold == k, 0]) @ line(hm[fold != k], gain[fold != k], alpha)
-    sure = gain != 0
-    return line(hm, gain, alpha), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
-                                   "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None}
+            w, _ = places(hm[(fold != k) & (at >= 0), -1], at[(fold != k) & (at >= 0)], alpha / 3)
+            named[fold == k] = (hm[fold == k, -1] @ w[:, :-1].T + w[:, -1]).argmax(1)
+    sure, told = gain != 0, at >= 0
+    where, known = places(hm[told, -1], at[told], alpha / 3)
+    return (line(hm, gain, alpha), where), {"stretches": len(files), "bodies_held_out_agree": round(float((np.sign(said[sure]) == np.sign(gain[sure])).mean()), 3) if sure.any() else None,
+                                            "bodies_held_out_abs_on_zero": round(float(np.abs(said[~sure]).mean()), 3) if (~sure).any() else None, "places_read": known,
+                                            "bodies_held_out_place": round(float((named[told] == at[told]).mean()), 3) if told.any() else None,
+                                            "bodies_held_out_false_high": round(float((named[told] >= at[told] + 2).mean()), 3) if told.any() else None}
 
 
 def read_net(path, dev):
@@ -224,8 +246,8 @@ def read_net(path, dev):
     return net.to(dev).eval(), int(s["updates"])
 
 
-def publish(way, path, **meta):
-    torch.save({"way": torch.as_tensor(way)} | meta, str(path) + ".tmp")
+def publish(way, path, place=None, **meta):
+    torch.save({"way": torch.as_tensor(way)} | ({} if place is None else {"place": torch.as_tensor(place)}) | meta, str(path) + ".tmp")
     os.replace(str(path) + ".tmp", path)
 
 
@@ -261,9 +283,9 @@ def main(a):
         while not (pool / "policy.pt").exists() and not (out / "STOP").exists():
             time.sleep(1)
         net, updates = read_net(pool / "policy.pt", dev)
-        way, fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
+        (way, where), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
         if way is not None:
-            publish(way, pool / "way.pt", updates=updates, **fit)
+            publish(way, pool / "way.pt", where, updates=updates, **fit)
         log({"round": -1, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "fit": fit})
         while not (out / "STOP").exists() and time.time() - t0 < a.minutes * 60:
             until = time.time() + (a.first if rounds == 0 else a.every) * 60
@@ -329,7 +351,7 @@ def main(a):
             hm = states(net, [lambda c=c: window(c[0], c[2], c[3]) for c in cands], dev)
             said = (hm[:, -1] - hm[:, 0]) @ way if way is not None else np.zeros(len(cands), np.float32)
             front = list(range(len(ahead)))
-            top = [int(i) for i in np.argsort(-said) if i >= len(ahead)][:n // 2] if way is not None else []
+            top = [int(i) for i in np.argsort(-said) if i >= len(ahead)][:n // 2] if way is not None and a.top else []
             rest = [int(i) for i in rng.permutation(len(cands)) if i >= len(ahead) and i not in set(top)][:n - len(top) - len(front)]
             picked = [(i, "front") for i in front] + [(i, "top") for i in top] + [(i, "even") for i in rest]
             picked = [picked[i] for i in rng.permutation(len(picked))]
@@ -369,9 +391,9 @@ def main(a):
             agree = float(np.mean([np.sign(r["said"]) == np.sign(r["gain"]) for r in even])) if even and way is not None else None
             tops = [r for r in rows if r["how"] == "top"]
             del wins
-            way, fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
+            (way, where), fit = refit(net, store, dev, a.alpha, a.cap, goal["star"])
             if way is not None:
-                publish(way, pool / "way.pt", updates=updates, **fit)
+                publish(way, pool / "way.pt", where, updates=updates, **fit)
             log({"round": rounds, "minutes": round((time.time() - t0) / 60, 1), "updates": updates, "asked": len(picked), "judged": len(rows), "calls": len(jobs), "tokens": int(s2.tokens - before),
                  "weekly_meter_percent": s2.meter(), "records": len(records), "notes_chars": len(notes), "to_follow": len(pending), "not_in_notes": sum(new for new, _ in unsure), "even_committed": len(even), "read_agrees_on_even": None if agree is None else round(agree, 3),
                  "top_mean_gain": round(float(np.mean([r["gain"] for r in tops])), 3) if tops else None, "top_mean_said": round(float(np.mean([r["said"] for r in tops])), 3) if tops else None,
@@ -396,6 +418,7 @@ if __name__ == "__main__":
     ap.add_argument("--first", type=float, default=4.0, help="minutes before the first round")
     ap.add_argument("--every", type=float, default=8.0, help="minutes between rounds")
     ap.add_argument("--n", type=int, default=64, help="stretches a round: up to a quarter are the next 6, 12 and 18 seconds of the bodies last judged at the furthest places of the teacher's list, half the line's top picks, the rest drawn evenly from the play since the last round; halved while the line agrees with the teacher on the even ones")
+    ap.add_argument("--top", type=int, default=1, help="0: no stretch is picked for the teacher because the line rose most over it (in c2 145 of 192 such picks were one act, entering the painting, and the fleet learned to repeat it)")
     ap.add_argument("--cands", type=int, default=2000, help="sampled stretches of recent play the round chooses from")
     ap.add_argument("--window", type=int, default=6000, help="ticks of recent play a round draws from")
     ap.add_argument("--enough", type=float, default=0.85, help="agreement of the line with the teacher on evenly drawn stretches at which a round shrinks")
