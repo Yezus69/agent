@@ -27,7 +27,7 @@ SPAN = 27
 UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
-PLACES, HOLD, LONG, STUCK, RECENT = 32, 2, 50, 300, 50
+PLACES, HOLD, LONG, STUCK, RECENT, NAMED = 32, 2, 50, 300, 50, 3
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
@@ -875,7 +875,7 @@ class Kept:
 
 class Places:
     def __init__(self, path):
-        self.dir, self.known, self.goal, self.tok, self.at = Path(path), set(), None, [], []
+        self.dir, self.known, self.goal, self.tok, self.at, self.files = Path(path), set(), None, [], [], np.zeros(PLACES, np.int64)
 
     def __len__(self):
         return sum(map(len, self.at))
@@ -884,7 +884,7 @@ class Places:
         aim = self.dir / "goal.json"
         goal = json.load(open(aim))["star"] if aim.exists() else None
         if goal != self.goal:
-            self.goal, self.known, self.tok, self.at = goal, set(), [], []
+            self.goal, self.known, self.tok, self.at, self.files = goal, set(), [], [], np.zeros(PLACES, np.int64)
         for f in sorted(self.dir.glob("*.npz")):
             if f.name not in self.known:
                 self.known.add(f.name)
@@ -892,6 +892,7 @@ class Places:
                     if goal is None or str(z["goal"]) == goal:
                         self.tok.append(np.asarray(z["tok"]))
                         self.at.append(np.full(len(z["tok"]), int(z["at"]), np.int64))
+                        self.files[int(z["at"])] += 1
 
     def batch(self, rng, n):
         if not self.at:
@@ -899,7 +900,9 @@ class Places:
         at = np.concatenate(self.at)
         tok = np.concatenate(self.tok) if len(self.tok) > 1 else self.tok[0]
         self.tok, self.at = [tok], [at]
-        kinds = np.unique(at)
+        kinds = [k for k in np.unique(at) if self.files[k] >= NAMED]
+        if not kinds:
+            return None
         pick = np.concatenate([rng.choice(np.flatnonzero(at == k), size=n // len(kinds) + 1) for k in kinds])[:n]
         return {"tok": tok[pick], "at": at[pick]}
 

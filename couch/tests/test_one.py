@@ -645,6 +645,10 @@ def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the
     assert len(places) == 460
     rng = np.random.default_rng(0)
     lb = places.batch(rng, 300)
+    assert set(np.unique(lb["at"])) == {0, 3}
+    np.savez(tmp_path / "2-2.npz", tok=np.stack([looks[9]] * 10), at=np.int16(9), goal="a star", place="somewhere")
+    places.scan()
+    lb = places.batch(rng, 300)
     counts = np.bincount(lb["at"], minlength=10)
     assert len(lb["at"]) == 300 and set(np.unique(lb["at"])) == {0, 3, 9} and counts[9] > 80 and counts[0] < 120
     net = Net("S")
@@ -658,7 +662,7 @@ def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the
     assert st["w_right"] == 1.0 and abs(float(where_at(net.where(torch.as_tensor(looks[9])[None]))[0]) - 9) < 0.5 and PLACES == 32
     (tmp_path / "goal.json").write_text(json.dumps({"star": "another star"}))
     places.scan()
-    assert len(places) == 10 and set(places.batch(rng, 8)["at"]) == {5}
+    assert len(places) == 10 and places.batch(rng, 8) is None
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():
