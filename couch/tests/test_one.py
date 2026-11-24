@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Places, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
-from couch.agent.one import HOLD, LONG, PLACES, STUCK, Ladder, where_at, where_loss
+from couch.agent.one import HOLD, LONG, PLACES, RECENT, STUCK, Ladder, where_at, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -598,11 +598,12 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
     assert HOLD == 2 and LONG == 50 and STUCK == 300
     assert see(0, 5, first=True) == 0 and see(1, 3) == 1 and sum(paid) == 0
     assert see(2, 3) == 2 and see(3, 3) == 3 and see(4, 1) == 3 and see(4, 1) == 4 and sum(paid) == 3
-    assert see(9, 120) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
-    assert see(9, STUCK - 10) == 7 and sum(paid) == 6
-    assert see(8, 2) == 8 and see(0, 40) == 8 and see(9, 1, lit=False) == 8 and see(9, 2) == 9 and sum(paid) == 8
+    assert see(9, 20) == 4 and see(0, 20) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
+    assert see(9, STUCK - 10) == 7 and sum(paid) == 6 and see(8, 2) == 7 and see(7, 1) == 7
+    assert see(8, 2) == 8 and see(0, 20) == 8 and see(9, 1, lit=False) == 8 and see(9, 2) == 9 and sum(paid) == 8 and RECENT == 50
     assert see(0, 30) == 9 and see(7, LONG - 1) == 9 and see(7, 1) == 7 and sum(paid) == 6
     assert see(8, 2) == 8 and see(9, 2) == 9 and see(10, 2) == 10 and sum(paid) == 9 and int(lad.top[0]) == 10
+    assert see(9, 2) == 9 and see(7, 1) == 9 and see(0, 60) == 9 and see(10, 5) == 9 and see(9, 1) == 9 and see(10, 2) == 10 and sum(paid) == 9
     assert see(4, 3, died=True) == 4 and sum(paid) == 9 and see(5, 2) == 5 and sum(paid) == 10
     assert see(12, 3, died=True) == 5 and see(6, 3) == 6 and sum(paid) == 10
     assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 11

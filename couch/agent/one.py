@@ -27,7 +27,7 @@ SPAN = 27
 UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
-PLACES, HOLD, LONG, STUCK = 32, 2, 50, 300
+PLACES, HOLD, LONG, STUCK, RECENT = 32, 2, 50, 300, 50
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
@@ -228,22 +228,24 @@ def where_at(logits):
 class Ladder:
     def __init__(self, n):
         self.at, self.top, self.read, self.held = (np.zeros(n, np.int64) for _ in range(4))
-        self.fresh = np.ones(n, bool)
+        self.fresh, self.other = np.ones(n, bool), np.zeros(n, np.int64)
 
     def step(self, read, lit, first, died):
         first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
         self.at[first], self.top[first] = 0, 0
         self.fresh |= first | died
+        self.other = np.where(lit, np.where(read == self.at, 0, self.other + 1), self.other)
         seen = lit & (read > 0)
         self.held = np.where(seen, np.where(read == self.read, self.held + 1, 1), np.where(lit, 0, self.held))
         self.read = np.where(seen, read, self.read)
         r, firm = self.read, seen & (self.held >= HOLD)
         start = firm & self.fresh & (r <= np.maximum(self.top, 1))
-        near = firm & ~self.fresh & (np.abs(r - self.at) == 1)
+        near = firm & ~self.fresh & ((r == self.at - 1) | ((r == self.at + 1) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < self.at - 1) & (self.held >= LONG)
         jump = firm & ~start & (r > self.at + 1) & (self.held >= STUCK)
         went = np.where(near | down, r - self.at, 0)
         self.at = np.where(start | near | down | jump, r, self.at)
+        self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)
         self.top = np.maximum(self.top, self.at)
         return went.astype(np.float32)
