@@ -20,6 +20,7 @@ HK = 32
 SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
+LOOK = (16, 32, 64)
 STRETCH = 61
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
@@ -29,10 +30,11 @@ UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
 PLACES, HELD = 32, 20
+HUD, GIST = 3, (3, 4)
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind.", "out.", "gain")
+WORLD = ("roll", "dec.", "hind.", "out.", "gain", "new.", "apart")
 POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
@@ -255,14 +257,15 @@ class Net(nn.Module):
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth()
-        self.gain = nn.Linear(ROLL, len(HORIZONS))
+        self.gain, self.new = nn.Linear(ROLL, len(HORIZONS)), nn.Linear(ROLL, len(LOOK))
         self.register_buffer("gain_sd", torch.ones(()))
+        self.register_buffer("apart", torch.zeros(()))
         self.register_buffer("way", torch.zeros(d))
         self.register_buffer("place", torch.cat([torch.zeros(PLACES, d), torch.full((PLACES, 1), -1e4)], 1))
         self.place[0, -1] = 0.0
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
+        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain, self.new):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -415,12 +418,14 @@ def unroll(net, bt, warm=0, views=False):
 
 def forecast(net, h, pads):
     start = s = torch.tanh(net.roll_in(h))
-    out = []
+    out, far = [], []
     for i in range(pads.shape[1]):
         s = net.roll(pad32(pads[:, i]).to(s.dtype), s)
         if i + 1 in HORIZONS:
             out.append(s)
-    return start, torch.stack(out, 1)
+        if i + 1 in LOOK:
+            far.append(s)
+    return start, torch.stack(out, 1), torch.stack(far, 1)
 
 
 def seams(bt):
@@ -428,10 +433,10 @@ def seams(bt):
     return F.pad((~((lid[:, 1:] == lid[:, :-1]) & ~cut[:, :-1] & ok[:, :-1] & ~first[:, 1:])).long().cumsum(1), (1, 0))
 
 
-def forecast_pairs(bt, P, rows):
+def forecast_pairs(bt, P, rows, horizons=HORIZONS):
     lit, before = bt["lit"], seams(bt)
     L = lit.shape[1]
-    end = rows[..., None] + torch.tensor(HORIZONS, device=rows.device)
+    end = rows[..., None] + torch.tensor(horizons, device=rows.device)
     at = end.clamp(max=L - 1)
     flat = at.flatten(1)
     clean = before.gather(1, flat).view_as(at) == before.gather(1, rows)[..., None]
@@ -453,16 +458,39 @@ def outcomes(bt, rows):
     return valid, torch.cat([happened, (ahead <= far)[..., None]], -1).float()
 
 
+def gist(x):
+    return F.adaptive_avg_pool2d(tok(x[:, HUD:]).permute(0, 3, 1, 2), GIST).flatten(1)
+
+
+@torch.no_grad()
+def unseen(net, bt, rows):
+    lit, before = bt["lit"], seams(bt)
+    B, L = lit.shape
+    with torch.autocast(lit.device.type, enabled=False):
+        g = torch.stack([gist(x) for x in bt["tok"]])
+        far = torch.cdist(g, g)
+        if B > 1:
+            a, near = g[:, ::16], lit[:, ::16]
+            d = torch.cdist(a, a.roll(1, 0))[near[:, :, None] & near.roll(1, 0)[:, None, :]]
+            if len(d) > 8:
+                net.apart.copy_(d.median() if net.apart == 0 else net.apart.lerp(d.median(), 0.01))
+    i = torch.arange(L, device=rows.device)
+    seen = (i <= rows[..., None]) & lit[:, None, :] & (before[:, None, :] == before.gather(1, rows)[..., None])
+    at = (rows[..., None] + torch.tensor(LOOK, device=rows.device)).clamp(max=L - 1)
+    nearest = far[torch.arange(B, device=rows.device)[:, None, None], at].masked_fill(~seen[:, :, None, :], float("inf")).min(-1).values
+    return ((nearest - net.apart / 4) / (5 * net.apart / 12).clamp(min=1e-6)).clamp(0.0, 1.0)
+
+
 def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, depth=None):
     B, L = bt["lit"].shape
-    T, dev, H = L - P - 1, h.device, max(HORIZONS)
+    T, dev, H = L - P - 1, h.device, max(LOOK)
     rows = P + torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
     at, valid = forecast_pairs(bt, P, rows)
     b = torch.arange(B, device=dev)
     pads = bt["pad"][b[:, None, None], (rows[..., None] + torch.arange(H, device=dev)).clamp(max=L - 1)].flatten(0, 1)
     if shuffle:
         pads = pads[torch.randperm(len(pads), device=dev, generator=gen)]
-    start, rolled = forecast(net, h[b[:, None], rows].flatten(0, 1), pads)
+    start, rolled, looked = forecast(net, h[b[:, None], rows].flatten(0, 1), pads)
     states = rolled[valid.flatten(0, 1)]
     pred = net.dec(states).float()
     who = b[:, None, None].expand_as(at)[valid]
@@ -474,6 +502,11 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     miss = F.binary_cross_entropy_with_logits(net.out(rolled).float().view(B, -1, len(HORIZONS), len(OUTCOMES) + 3)[..., :len(OUTCOMES)], known, reduction="none")[live]
     if len(miss):
         loss = loss + miss.sum(-1).mean()
+    novel, sure = unseen(net, bt, rows), forecast_pairs(bt, P, rows, LOOK)[1]
+    strange = net.new(looked).float().view(B, -1, len(LOOK), len(LOOK)).diagonal(dim1=-2, dim2=-1)
+    odd = F.binary_cross_entropy_with_logits(strange[sure], novel[sure], reduction="none")
+    if len(odd):
+        loss = loss + odd.mean()
     if depth is not None:
         read, whole = depth[:2]
         placed = F.smooth_l1_loss(net.out(start).float()[:, len(OUTCOMES):].view(B, -1, 3), read[b[:, None], rows], reduction="none")[whole.gather(1, rows)]
@@ -511,6 +544,9 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             st |= {f"o_{name}_rate": float(-(rate[j] * rate[j].log() + (1 - rate[j]) * (1 - rate[j]).log())) for j, name in enumerate(OUTCOMES)}
         if depth is not None and len(placed):
             st["h_here"] = float(placed.mean())
+        if int(sure[..., -1].sum()) > 8:
+            r2 = [float(1 - (torch.sigmoid(strange[..., j][sure[..., j]]) - novel[..., j][sure[..., j]]).square().mean() / novel[..., j][sure[..., j]].var().clamp(min=1e-9)) for j in (0, -1)]
+            st |= {"n_loss": float(odd.mean()), "n_rate": float(novel[..., -1][sure[..., -1]].mean()), "n_r2_near": r2[0], "n_r2": r2[1], "apart": float(net.apart)}
     return loss, st
 
 
@@ -543,14 +579,18 @@ def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None
 
 
 @torch.no_grad()
-def plan(net, h, hold=max(HORIZONS)):
+def look(net, h):
     n = h.shape[0]
     s = torch.tanh(net.roll_in(h))[:, None].expand(-1, STICK, -1).reshape(n * STICK, -1)
     pad = F.one_hot(torch.arange(STICK, device=h.device), NA).to(s.dtype).repeat(n, 1)
-    for _ in range(hold):
+    new = torch.zeros(n, STICK, device=h.device)
+    for i in range(1, max(LOOK) + 1):
         s = net.roll(pad, s)
-    said = net.gain(s).float()[:, -1].view(n, STICK)
-    return said - said.mean(1, keepdim=True)
+        if i == max(HORIZONS):
+            paid = net.gain(s).float()[:, -1].view(n, STICK)
+        if i in LOOK:
+            new = new + torch.sigmoid(net.new(s).float()[:, LOOK.index(i)]).view(n, STICK) / len(LOOK)
+    return paid - paid.mean(1, keepdim=True), new - new.mean(1, keepdim=True)
 
 
 def depth_loss(net, bt):
