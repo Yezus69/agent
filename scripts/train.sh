@@ -4,7 +4,8 @@
 # rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*) and keep their tapes, the control every rate and every pad is read beside.
 # Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
 # The learning actors keep their frames at 320 px every 2 s (RUN/A*/archive) for the teacher (scripts/coach.py), whose placed frames, in the lineage's folder runs/core/one/places
-# (PLACES=dir for another), every run's learner fits the place reading on. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
+# (PLACES=dir for another), every run's learner fits the place reading on; frontier clips the teacher confirmed live in runs/core/one/front (FRONT=dir), rehearsed
+# by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
 # frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
 # CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
@@ -16,10 +17,11 @@ run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
 devices=(${DEVICES:-cuda:1 cuda:2 cuda:0})
 [ ! -e "$run/learn" ]
-places=${PLACES:-runs/core/one/places}
-mkdir -p "$run/pool" runs/core/one/kept "$places"
+places=${PLACES:-runs/core/one/places}; front=${FRONT:-runs/core/one/front}
+mkdir -p "$run/pool" runs/core/one/kept "$places" "$front"
 ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
 ln -s "$(realpath "$places")" "$run/pool/places"
+[ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
 film=(--archive 20 --archive-size 320)
 cp runs/core/saves/one-star.sav "$run/lineage.sav"
 echo "$(date +%F_%T) train.sh ckpt=$ck minutes=$minutes actors=$actors learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"

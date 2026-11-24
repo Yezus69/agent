@@ -369,6 +369,8 @@ def widen(state, axes=(("inp_a.weight", 1), ("pi.2.weight", 0), ("pi.2.bias", 0)
         return state, False
     out = dict(state)
     for name, ax in axes:
+        if name not in state:
+            continue
         x = state[name].movedim(ax, 0)
         fine = torch.stack([(x[a] + x[b]) / 2 for a, b in BETWEEN]) - (math.log(2) if name == "pi.2.bias" else 0.0)
         out[name] = torch.cat([x[:25], fine, x[25:]]).movedim(0, ax).contiguous()

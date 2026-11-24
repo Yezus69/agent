@@ -108,6 +108,26 @@ def test_a_checkpoint_from_before_the_unification_plays_as_it_did_at_a_lifes_sta
     assert not fresh and again.floor == 0.002 and all(torch.equal(v, again.state_dict()[k]) for k, v in net.state_dict().items())
 
 
+def test_a_checkpoint_from_the_25_cell_stick_loads_widened_whatever_parts_it_holds(tmp_path):
+    from couch.agent.one import widen
+    torch.manual_seed(0)
+    net = Net("S")
+    state = {k: v for k, v in net.state_dict().items()}
+    old = {}
+    for k, v in state.items():
+        if k in ("inp_a.weight", "roll.weight_ih"):
+            old[k] = torch.cat([v[:, :25], v[:, STICK:]], 1)
+        elif k in ("pi.2.weight", "pi.2.bias", "fast_w", "fast_b", "hind.2.weight", "hind.2.bias", "u.2.weight", "u.2.bias"):
+            old[k] = torch.cat([v[:25], v[STICK:]], 0)
+        else:
+            old[k] = v
+    wide, did = widen(old)
+    assert did and all(wide[k].shape == state[k].shape for k in state) and torch.equal(wide["pi.2.weight"][:25], old["pi.2.weight"][:25])
+    part = {k: v for k, v in old.items() if not k.startswith(("u.", "hind.", "roll."))}
+    wide, did = widen(part)
+    assert did and wide["inp_a.weight"].shape == state["inp_a.weight"].shape and "u.2.weight" not in wide
+
+
 def test_pay_at_a_row_credits_the_pad_before_it(tmp_path):
     T = 6
     tp = Tape(tmp_path / "t", 1, 64, create=True)

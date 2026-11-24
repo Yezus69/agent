@@ -119,8 +119,8 @@ def test_frozen_play_in_real_time_meets_its_deadlines(tmp_path):
 
 
 def test_a_tape_from_before_the_unification_anchors_the_policy_to_the_network_as_loaded(run):
-    if not OLD_TAPE.exists():
-        pytest.skip(f"{OLD_TAPE} is gone")
+    if not (OLD_TAPE / "tok.npy").exists():
+        pytest.skip(f"{OLD_TAPE}'s frames are gone (runs/lab/CLEANUP_2026-11-24_bulk.txt)")
     pool = run / "old-pool"
     pool.mkdir()
     (pool / "before").symlink_to(OLD_TAPE)

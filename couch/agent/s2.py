@@ -36,7 +36,7 @@ def parse(text):
 
 
 class S2:
-    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0, budget=0):
+    def __init__(self, model="gpt-6.2-astra", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0, budget=0):
         self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout, self.base, self.tier = model, effort, log, max_weekly, instructions, timeout, base, tier
         self.limit, self.sems, self.cool, self.until, self.recent = limit, {}, cool, {}, {}
         self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False

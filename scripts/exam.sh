@@ -1,6 +1,6 @@
 #!/bin/bash
 # The King exam: frozen weights, 24 bodies, 20 minutes each from power-on with the one-star save, real time at 10 Hz, no learner.
-# One exam at a time on this host. EXAM_ARGS adds arguments to the actor (the network's own look ahead: --seek, --plan). Usage: scripts/exam.sh RUN CKPT SEED [DEVICE=cuda:1] [GAME_GPU=2]
+# One exam at a time on this host. EXAM_ARGS adds arguments to the actor (e.g. the look ahead, --plan). Usage: scripts/exam.sh RUN CKPT SEED [DEVICE=cuda:1] [GAME_GPU=2]
 set -eu
 cd "$(dirname "$0")/.."
 run=$1; ck=$2; seed=$3
