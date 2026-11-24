@@ -6,7 +6,8 @@
 Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
 **11-24, 00:40 (card One-acts, R999, R1000; `runs/lab/One-acts/20261123/RULE.txt`): paid by what its own model cannot agree on, a learning fleet gets further by the game's own way.** 0 King
-stars; the frozen real-time exam pair of the two end networks is in RULE.txt once run; until then nothing here is a claim about the agent.
+stars. **The claim (frozen, real time, no LLM, 24 bodies x 20 minutes an arm, same seed; R1001):** the network that learned under the pay parks 0.157 of course time against
+0.276 for its twin and visits the tilting bridge 8 times against 3; 0 crossings and 0 King stars in both; frame-to-pad p95 58 ms. The rest of this block is lock-step training-time reads.
 - **The idea** (the owner: "do you know about advancements in dreamer and rl"): exploration by the model's own ignorance, as in Plan2Explore, on One's own latent. Six small heads on the
   rolled latent (`net.guess`) each forecast how the network's state will have changed 1.6 s on under the pads on the tape; a tick is paid their disagreement over its typical value, inside the
   deepest scene only (`--wonder-pay`, `wonders()`, in `parts()`). Graded offline before any run (R999): the pit under the lift reads 0.42 of a running tick, a camera turn on the spot 0.75
@@ -420,8 +421,7 @@ is renewed.
 
 ## Next
 
-**As of 11-24, 00:40 (R1000): the fleet now goes to the frontier by itself; next is to make that count and to cross better.** In order: (1) read the exam pair of L3's end networks in
-RULE.txt (`exam-w1`, `exam-p2`); (2) start the next run from `runs/lab/One-acts/20261123/w1/learn/net.pt` with `--wonder-pay 0.01` kept on, and add the teacher as judge of place on the
+**As of 11-24, 00:40 (R1000): the fleet now goes to the frontier by itself; next is to make that count and to cross better.** In order: (1) done, R1001: frozen, the gain that survives is less parking and more bridge visits, no crossing; (2) start the next run from `runs/lab/One-acts/20261123/w1/learn/net.pt` with `--wonder-pay 0.01` kept on, and add the teacher as judge of place on the
 play that run now produces at the frontier (the ladder below; step zero, the telemetry oracle of the place pay, still comes first); (3) train the critic and the policy on imagined
 rollouts of One's own roll (the pay and the disagreement are already forecast from the rolled latent: that is the Dreamer step, and what could improve the crossing itself, 29% a visit);
 (4) deaths: price them once the ladder exists (the wonder pay alone raises them by half). The paragraph below was written three hours earlier.
