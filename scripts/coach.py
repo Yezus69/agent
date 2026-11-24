@@ -301,6 +301,24 @@ def confirm(a):
     s2.close()
 
 
+def loop(a):
+    run = Path(a.run)
+    stop, t0 = run / "teach" / "STOP", time.time()
+    stop.parent.mkdir(exist_ok=True)
+    stop.unlink(missing_ok=True)
+    while not stop.exists() and time.time() - t0 < a.minutes * 60:
+        until = time.time() + a.every * 60
+        while time.time() < until and not stop.exists():
+            time.sleep(5)
+        if stop.exists():
+            break
+        for step in (confirm, snap, ask):
+            try:
+                step(a)
+            except SystemExit as why:
+                print(json.dumps({"skipped": step.__name__, "why": str(why)}), flush=True)
+
+
 def seed(a):
     store, src = Path(a.store), Path(a.source)
     store.mkdir(parents=True, exist_ok=True)
@@ -325,7 +343,7 @@ if __name__ == "__main__":
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
-    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm"))
+    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop"))
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
@@ -336,6 +354,8 @@ if __name__ == "__main__":
     ap.add_argument("--source", default=str(REPO / "runs/core/one/coached"))
     ap.add_argument("--game", default="sm64")
     ap.add_argument("--n", type=int, default=120)
+    ap.add_argument("--every", type=float, default=20.0, help="loop: minutes between rounds (each round confirms new frontier clips, then snaps and asks --n moments)")
+    ap.add_argument("--minutes", type=float, default=60.0, help="loop: minutes to run")
     ap.add_argument("--model", default="gpt-6.2-astra")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--max-weekly", type=int, default=96)
@@ -348,4 +368,4 @@ if __name__ == "__main__":
     ap.add_argument("--course", type=float, default=4.5, help="evenly drawn moments are drawn where the network's own place reading is at least this")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm}[a.what](a)
+    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm, "loop": loop}[a.what](a)

@@ -4,11 +4,12 @@
 # rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*) and keep their tapes, the control every rate and every pad is read beside.
 # Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
 # The learning actors keep their frames at 320 px every 2 s (RUN/A*/archive) for the teacher (scripts/coach.py), whose placed frames, in the lineage's folder runs/core/one/places
-# (PLACES=dir for another), every run's learner fits the place reading on.
+# (PLACES=dir for another), every run's learner fits the place reading on. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
+# frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --every 20" sets the round).
 # CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
-# Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP
-# Usage: [CONTROL=2] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
+# Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
+# Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
 set -eu
 cd "$(dirname "$0")/.."
 run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
@@ -26,7 +27,7 @@ export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
-trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" 2>/dev/null || true' EXIT
+trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$i]}" \
@@ -43,8 +44,13 @@ for i in $(seq 0 $((${CONTROL:-0} - 1))); do
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
+if [ "${TEACH:-0}" = 1 ]; then
+  capped --max 16G --name "teach-$(basename "$run")" $py scripts/coach.py loop --run "$run" --minutes "$minutes" --device "${TEACH_DEVICE:-cuda:0}" ${TEACH_ARGS:-} > "$run/teach.log" 2>&1 &
+  teacher=$!
+fi
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+if [ "${TEACH:-0}" = 1 ]; then touch "$run/teach/STOP"; wait $teacher || true; fi
 touch "$run/learn/STOP"
 wait $learner || status=1
 [ $status = 0 ]
