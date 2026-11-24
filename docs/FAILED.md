@@ -1,5 +1,18 @@
 # Failed ideas and measured failure modes
 
+- **Getting somewhere paid as a pay (11-23, R985, card One-places, branch `coach`; a 55-minute run stopped at minute 36 by its own sink bars).** A frames-only sense of moving (how unlike a frame is from every frame the
+  same life saw in the window before it, the last second left out; nothing fitted; 0.09 standing, 0.86 running, the same in every place, parked against travelling AUC 0.97) paid every tick less the fleet's running
+  average. It did un-park the fleet (parked share of course ticks 0.047 against 0.108; pace 47 against 38) and it emptied the course: after the restart course share 0.39 against 0.77, castle grounds 0.44 against
+  0.09, moat 0.17 against 0.02. Read with the learner's own `parts()`: every lit still screen the game itself shows (menus, star select, text) cost 0.033 a tick, the critic read 'no position' at -3.80, and bodies
+  stopped going through doors and paintings. R844 again by another door (that one sank into the course's start area). Rules: a pay for a symptom moves the goal to wherever the symptom is absent; before any state
+  pay, tabulate it by what the body is doing INCLUDING the screens the game makes it pass (the pre-launch table had 'no position' at 0.06 and I read past it); a state pay worth w/(1-gamma) is a death cost unless
+  centred, and centring makes every unpaid screen a cost.
+- **A sense of place built for the agent from its own play, five ways (11-23, R982, offline on g2's tapes; out by the owner's word, D087).** Time until the body is next in a place, a map from the ticks between
+  frames, the same by bounds and push, shortest paths over the replay through same-view matches, and a place taught by the stick: all read chance (0.43-0.65) where a read fitted to true position reads 0.90-0.96.
+  On this play the stick, with the true camera yaw, explains 0.12 of displacement, and where a body's state will be seconds on tells nothing of the stick pressed now (R986). Rule: before any signal is
+  drawn from what follows a choice, read what the fleet does with its ticks (R984): a fleet that parks has no consequences to learn from.
+- **Reading 'imagined change' off the forecast's decoded frames (11-23, R986).** A regression to the mean shrinks them: the forecast that gives the change imagined 7 where the truth was 23, alike at a wall and
+  when running. Rule: grade a forecast under the pad really held against copying the present frame, for parked and for moving moments apart.
 - **The planner leaning the stick live, as first built (11-23, R978, branch `plan`).** Offline the latent roll's forecast of the pay under each stick cell held 1.6 s points the true way better than the trained policy
   (R976); live, on the even bodies of a learning run with the head fitted from zero as it went, it put 32 against 29 bodies on the upper level in sessions 2 and 3 (bar 1.3 times) and fewer on the plateau, and in the
   first session, half fitted, it hurt. The other half was no clean control (one learner feeds both; R980). Not the reason: the line reading the pad (0.0076 against a real change of 0.070). Rule: a planner acts only on a forecast that has passed a held-out read in that run.
