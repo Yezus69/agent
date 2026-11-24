@@ -273,8 +273,11 @@ def main(a):
             for actor in sorted(run.glob("A[0-9]*")):
                 events = [json.loads(x) for x in open(actor / "events.jsonl")] if (actor / "events.jsonl").exists() else []
                 for e in [e for e in events if e.get("kind") == "objective"][taken.get(actor.name, 0):]:
+                    film = Film(actor)
+                    if film.last() < int(e["at"]) + 2 * STEP:
+                        break
                     taken[actor.name] = taken.get(actor.name, 0) + 1
-                    shown = Film(actor).frames(int(e["body"]), [(int(e["at"]) // STEP + j) * STEP for j in (-2, -1, 0, 1)])
+                    shown = film.frames(int(e["body"]), [(int(e["at"]) // STEP + j) * STEP for j in (-2, -1, 0, 1)])
                     ans = s2.ask(what_next(cfg["context"], goal), [sheet([shown])], schema=NEXT, key=f"r{rounds}star", effort=a.know or "medium", scale=1, timeout=900).result() if shown is not None else None
                     log({"star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans})
                     if ans and ans["taken"].strip().lower() != "none" and ans["star"].strip() and ans["star"] != goal["star"]:
