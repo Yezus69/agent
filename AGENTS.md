@@ -153,35 +153,33 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
   - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers (lives, coins, stars,
     health) and the ledger that confirms a counter's rise. `couch/agent/replay.py`: frame tokens.
     `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: the network (its own eyes, the brain, a memory, the policy, the critic, the credit head, which
-    says which drawn pads did better than the odds they were played with and leans the anchor that moves the policy, and
-    the world model:
-    a forecast of the frames to come, of what the pads lead to (hurt, counters, death) and of where in the game the body
-    is, and hindsight on the pad that led to a frame), the depth read (learner-side, 3 s of frames: how many scene
-    changes since power-on a view lies, labelled on a session's first life, which marks the deepest scene the play
-    reaches as the frontier, and the discounted chance of reaching it, whose change is what `--depth-pay` pays; inside
-    a scene it pays nothing), the tape of what was seen and done, the
-    kept objectives and the losses. Since 11-23 late it also holds the look ahead (`net.new`: for each stick cell held 1.6 to 6.4 s, the chance that the picture then is one the body has not
-    seen in its last minute, fitted in `forecast_loss` from frames only; `look()` and `Seen` lean the actor's stick by it while the body gets nowhere, `--seek`), and since 11-24 the pay for
-    what its own model cannot agree on (`net.guess`, six heads on the rolled latent; `wonders()`; `--wonder-pay`, inside the deepest scene only). `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
-    `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
-    `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
-    `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
-  - `scripts/teach.py`: the teacher loop of a training run (`TEACH=1 scripts/train.sh ...`; in core since 11-23, D084). Each round it
-    is shown stretches of the run's own play at the game's own resolution (four frames over 6 s, three stretches an image, twelve a
-    call; half the line's top picks, half drawn evenly) and says where the player is, what to head for next and whether the stretch got
-    closer to it (-2..2). It is then shown what followed 30 and 60 s later for the stretches its notes do not settle, records whether
-    the body got there, and rewrites its own notes from the latest records; the notes stand before every later question. Each judged
-    stretch is stored with its tape window in `runs/core/one/guided` (with `records.jsonl` and `notes.txt`); a line through the
-    network's own state (`net.way`) is refitted so that its rise over every judged stretch matches the judgement and published
-    (`pool/way.pt`); the learner pays the line's change (`--taught-pay`), never across a dark run. `runs/core/one/taught` holds the
-    11-22 judgements of another question (nearer the star), which pay the slide: evidence, not a default (`TAUGHT=dir` picks a store).
-    `couch/agent/s2.py` is the teacher's client; the teacher's context line and goal are in `couch/configs/sm64.yaml` (`teach:`) and
-    `runs/core/one/goal.json`. The older prompts (`judge.py`) are at commit 9e5a3507.
-  - The look ahead (in core since 11-23, D084; off unless asked for): a head on the rolled latent (`net.gain`) is fitted in the
-    learner (`plan_loss`) to the learner's own pay over each horizon under the pads played; in the actor `--plan B` leans the stick's
-    logits by B times that forecast under each stick cell held 1.6 s (`plan()`), and the tape records the leaned odds;
-    `--plan-half 1` lets only the even-numbered bodies plan. Offline it points the true way (R976); live it has not passed its bar (R978).
+  - `couch/agent/one.py`: One, the network and what trains it. Its own eyes on the frozen frame tokens, a brain that reads 256 ticks back, a memory,
+    the policy (stick, nine buttons, hold or redraw), the critic and the credit head (which says which drawn pads did better than the odds they
+    were played with and leans the anchor that moves the policy), and the world model (a latent roll that forecasts the frames, what the pads lead
+    to (hurt, counters, death) and the pay 1 to 16 ticks on, hindsight on the pad that led to a frame, and six heads whose disagreement is what the
+    model does not know). Since 11-24 every pay is one of four general kinds, each a learned read of the agent's own experience:
+    - **objective**: a rise of the game's objective counter read from the screen (`--objective-pay`);
+    - **depth**: getting nearer the deepest scene the play reaches, from scene changes since power-on (`--depth-pay`; nothing inside a scene);
+    - **place**: a step along the teacher's ladder of places to the goal (`--place-pay`). The network reads from each frame where on that
+      ladder the body is (`net.where`, fitted in the learner on the frames the teacher has placed, `pool/places` -> `runs/core/one/places`); the
+      actor tracks each body along the ladder one place at a time (`Ladder`): a step on to the next place needs the present place read in the
+      last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
+      the step, both signs, goes on the tape (`went`, and the place in `rung`);
+    - **wonder**: inside the deepest scene, what the model cannot agree on (`--wonder-pay`).
+    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front`) and rehearses them: a first
+    success changes the next try. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
+    stick cell held 1.6 s; off unless asked for. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and the learner
+    (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it; the learning actors keep
+    their frames at 320 px for the teacher) and the King exam, as run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
+    `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
+  - `scripts/coach.py`: the teacher (since 11-24; replaces `scripts/teach.py`, at commit 3190b3cb). The goal's ladder of places (from where a life
+    begins to the star, with what each looks like and what to do there) is written once by the teacher from what it knows of the game
+    (`runs/core/one/places/goal.json`). `snap` picks moments from a run's tapes without telemetry (evenly where the network reads the course, 2 to
+    20 s after a paid step at the top of the fleet's ladder, where the model's disagreement is highest, where the place reading is least sure);
+    `ask` shows each moment's last 6 s at 320 px, twelve to a call, and files the place the teacher names with the moment's frame tokens; `fit`
+    fits the place reading on the store; `seed` files an older store. The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
+    graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
+    the lift leads to the far bank: only the ladder's order keeps it from being paid.
   - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
     to the King over the game's collision mesh), `route.py` (progress along the game's own race route and the gate
     side, by session), `aim_read.py` (how much of a network's stick odds points up the route), `grill_read.py` (how
