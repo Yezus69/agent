@@ -5,6 +5,36 @@
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
 Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
+**11-23 late evening (card One-acts, R987-R997, branch `coach`; every bar, launch line and read in `runs/lab/One-acts/20261123/RULE.txt`): One consults its own forecast when what it presses changes
+nothing; nobody is further; the teacher places the frontier right when it is shown it.** 0 King stars; no frozen real-time exam was run; nothing here is a claim about the agent. Odds of the
+King star in the next session: under 3%.
+- **What the play showed** (frames and pads first): a parked body is pressing. The frozen network walks into the shut bars for 45 s on an unchanging picture, or stands idle 50 s; in g2, 79% of
+  parked ticks are 'walking' in place at full tilt. Its forecast knows better: rolled under each stick cell at the same state it expects the pushed cell to leave the picture as it is and the
+  opposite cell to change it, in 95% of 240 pushing moments (R987). Nothing asked it.
+- **Built, in the code:** a head on the rolled latent (`net.new`) says for each stick cell held 1.6, 3.2 and 6.4 s the chance that the picture then is one the body has not seen in its last minute
+  (target from frames only, `unseen()`, on the scale of how far apart unrelated pictures are, `net.apart`; fitted in `forecast_loss`); the actor's look ahead (`look()`, 5 ms a tick for 64
+  bodies) adds that chance, less its mean over cells, to the stick's logits, times how stale the body's own last minute of pictures says the present one is (`Seen`, `--seek`). No per-game
+  constant, no threshold on a forecast.
+- **Measured, lock-step, frozen, the lean on the even bodies and the odd bodies of the same actors as control (64 against 64, 22 minutes; R988, R989, R993, R994):** parking falls to 0.24-0.62 of
+  the controls' on g1's network depending on the form of the lean (0.063 against 0.184 on the network that learned under it), idle parking ends, deaths fall or hold, no sink in the bounded
+  forms. Four forms were run; each has a place it fails (RULE.txt); the staleness form is in the code as the least brittle. Nobody gets further by it: a body off the bars loses the wall glitch
+  (upper level by the bars 16-18 bodies against 27-36) and crosses the tilting bridge no more often. Five frozen checks was two too many: the last ones tuned a form.
+- **Learning with it (L1, R990; two learning arms of one session, 128 bodies each, stopped at minute 24 when its question was answered):** parked share 0.050 against 0.406 for the plain arm, and
+  the policy took it in: at 320 moments where the plain arm pushes in place, the policy's own odds with no look ahead on the pushed cell are 0.064 against 0.81 (start network 0.46). A later frame
+  tells 0.385 nats of a drawn pad against 0.081. But with the chance added to every cell the fleet left its paid route (71 of 128 bodies on the Chomp's side against 118). A film of the two end
+  networks, 8 bodies each: `runs/lab/One-acts/20261123/show/learned_24min_with_and_without.mp4` (parked 0.12 against 0.51).
+- **What stands between the agent and the mountain by the game's own way (R991):** (1) steering: the body uses eight stick directions 45 degrees apart and one more; 7 of the 16 full-tilt
+  directions are under 1% of ticks; on the tilting bridge, which lies 24 to 32 degrees off its nearest cell, 62 of 74 visits end in the trench. (2) The pay is blind past the frontier: both
+  teacher lines read the far bank below the near one, because 2 of 727 judged stretches lie beyond the bridge. (3) Forecasts: newness does not know a fall (AUC 0.51); a forecast of the
+  teacher's line knows an edge 0.8 s ahead (AUC 0.87 on a run it was not fitted on) but has the wrong sign across the bridge. (4) Hindsight still has nothing to relabel: where a body is 6 to
+  13 s on tells nothing of the stick pressed now, with or without the look ahead (R996).
+- **The teacher (R995-R997; 1.77 M tokens this evening, weekly meter 93%):** asked what to press from one frame it is right on the bridge (8 degrees median) and useless as a channel: a lean on
+  a read of 239 such labels sent fewer bodies to the planks (15 against 24), the policy fitted on them memorises and reads 0.35 on other bodies, and the owner ruled it out as the teacher
+  playing the game (D090). That path is out of the code (commit 33ac9972, `press_bc.patch`). Asked only where a moment stands on its own list of places, it is right at the frontier when shown
+  it: planks 14 of 14, the trench under them 14 of 14 'off the way', the far bank 9 of 14, and place 9 or beyond on none of 70 moments short of the bridge; the body's two minutes before add
+  nothing; a single frame costs 369 tokens and keeps all of that but the far bank (5 of 14). The far bank is 0.7% of what it is shown. Three telemetry-free ways to show it more missed, and
+  the open models on this box do not serve (and the owner does not want them).
+
 **11-23 night (card One-places, R982-R986, branch `coach`; bars and every read in `runs/lab/One-places/20261123/RULE.txt`): the fleet parks, and why.** 0 King stars; no
 frozen exam was run tonight; nothing here is a claim about the agent. Odds of the King star in the next session: under 2%. What the play itself showed, once it was looked at:
 - **The agent stands still.** In the learning arms of 11-23, 43-48% of course ticks moved under 60 units in 3 s (frozen live1 10%, g1's end network 20%); 60% of that under the lift of the
@@ -377,6 +407,15 @@ is renewed.
 
 ## Next
 
+**As of 11-23 late evening (R987-R997): the rung is the tilting bridge, and what is missing is a pay that reads right across it.** The owner's ruling (D090): the teacher must not be the
+player and must not be left out; use it where it is powerful, with the context and question that make it so, at a watched cost. The use the measurements support is its verdict on where a
+moment stands on its own ladder of places. Next build, unrun, his call on the tokens (about 1.3 to 2.6 M for a 55-minute run): (1) the teacher screens the fleet from single frames, 36 a call
+(a frame a body every minute or two; asked less as a student agrees); (2) the place lines (`places()` in `scripts/teach.py`, 0.86 on held-out bodies for places it has labels for) carry the
+ladder to every tick: first measure, on bodies held out and beside telemetry, how they read places 8 and 9 and the trench once they have labels; (3) the learner is paid the change of place,
+both signs, with `--far-pay` for a new furthest place (built 11-23 night, never run); (4) the look ahead forecasts that pay under each stick cell (`gain` at the horizons of `LOOK`), which is
+what could steer on the planks; (5) one learning run beside a twin, read at minute 10 and at the first session boundary. Not next: another frozen check of the look ahead's form; the teacher's
+word on what to press; hindsight goals from the present tapes. Owed for a claim: an exam pair (`EXAM_ARGS="--seek 10" scripts/exam.sh ...` beside the same network without it).
+
 **As of 11-23 evening (R975-R980): the rung is the upper level to the mountain path.** The teacher loop (`TEACH=1 scripts/train.sh`,
 store `runs/core/one/guided`; the 11-22 store `runs/core/one/taught` pays the slide and is not read) takes bodies to the upper level and stops
 there. What stops it, as read (R977): a visit to the upper level lasts 16 s and ends in the trench; the path beyond kills; the notes then say
@@ -512,6 +551,10 @@ after 17 minutes of offline fitting of every loss and a depth read fitted under 
 head, which then starts at zero. `runs/lab/One-intent/20261122/start*.pt` and that card's `live1/learn/net.pt` were built
 or trained with the intent's heads: evidence, not parents. `runs/core/one/head.pt` has no fitted depth read, and
 `live2/learn/net.pt` (55 paid minutes) was trained under the clock and before the restart fix: evidence, not a parent.
+
+The look ahead: `ACTOR_ARGS="--seek 10"` on a training run leans the learning bodies' stick away from what leads nowhere; `--plan-half 1` on a frozen actor leans only the even bodies, so the odd ones are the same session's control
+(`runs/lab/One-acts/20261123/f4.sh`, read by `halves.py`); `LEARNER`, `DEVICES`, `GPUS` place two training runs on the box as the two arms of one session (`l1.sh`). A network from before
+11-23 late has no `new` head: fit one on its own roll from tapes in two minutes (`cache64.py`, `fit64.py` in the card) or let a learner fit it.
 
 A run's pool holds its tapes (19 KB a tick: 17 GB an actor at the default ring), the published network and a link to the
 lineage's kept objectives; it lives on disk under the run, not in `/dev/shm`. Stop a run with

@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HELD, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Seen, Tape, TwoHot, advised, depth_loss, forecast_loss,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HELD, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Seen, Tape, TwoHot, depth_loss, forecast_loss,
                              load_net, look, mem_tick, own_policy, pick_windows, placed, plan_loss, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
@@ -155,8 +155,6 @@ def _play(a):
                 paid, new = look(net, h.float())
                 stale = (1 - past.new(tok, lit, first | reborn, net.apart))[:, None] if past is not None else 0.0
                 lg[:, :STICK] += (a.plan * paid + a.seek * new * stale) * planners[:, None]
-            if a.advice > 0:
-                lg[:, :STICK] += a.advice * advised(net, h.float()) * planners[:, None]
             return lg, m, was, placed(net, h.float()).cpu().numpy()
 
     def pay(row, i, channel, amount):
@@ -404,8 +402,6 @@ def learn(a):
                 net.way.copy_(got["way"])
                 if "place" in got:
                     net.place.copy_(got["place"])
-                if "press" in got:
-                    net.press.copy_(got["press"])
         if a.rehearse:
             judged.scan()
         for m in sorted(pool.glob("*/meta.json")):
@@ -533,7 +529,6 @@ def args(argv=None):
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
     g.add_argument("--seek", type=float, default=0.0, help="how far the same look ahead leans the stick toward what is new while the body is getting nowhere, in logits per unit of chance: for each stick cell held, the network says the chance that the picture 1.6, 3.2 and 6.4 s on is one the body has not seen in its last minute (a head on the rolled latent, fitted in the learner on the tapes' own frames); a cell's logit rises by the mean of the three chances less the mean over the cells, times how stale the present picture is (1 when it is one the body has had before in its last minute, 0 when it is new: the actor keeps its own last minute of pictures). A wall pushed or a spot stood on leans the stick away; a body that is getting somewhere is left to its policy. Without the staleness the lean pulled a learning fleet off its paid route; multiplying the odds by the chance trapped bodies at the file-select screen; striking only cells 0.4 under the best did nothing where the best cell reads 0.4 (R988-R993)")
-    g.add_argument("--advice", type=float, default=0.0, help="how far the teacher's word on what to press leans the stick, in logits per unit of the read: at the end of every stretch it judges, the teacher says which way to push the stick to head for the next place (an hour on a clock face laid on the screen); scripts/teach.py refits a line per stick cell through the network's state to those hours and publishes it, and a cell's logit rises by that read less its mean over the cells. The tape records the leaned odds, so the policy takes the advice in and the lean can go")
     g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies look ahead, so the odd ones are the same session's control")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
