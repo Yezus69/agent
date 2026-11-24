@@ -18,8 +18,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HELD, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Seen, Tape, TwoHot, depth_loss, forecast_loss,
-                             load_net, look, mem_tick, own_policy, pick_windows, placed, plan_loss, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Ladder, Net, Places, Tape, TwoHot, depth_loss, forecast_loss,
+                             load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
@@ -36,14 +36,7 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, taught=a.taught_pay, far=a.far_pay, wonder=a.wonder_pay)
-
-
-def taught_prices(state):
-    if "prices" in state:
-        return priced(state["prices"])
-    r = state.get("recipe")
-    return dict(objective=r.get("star", 0.0), progress=r.get("coin", 0.0), hurt=r.get("pain", 0.0), death=r.get("death", 0.0), depth=0.0, taught=0.0, far=0.0, wonder=0.0) if r else None
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, place=a.place_pay, wonder=a.wonder_pay)
 
 
 class RecordingWriter:
@@ -138,24 +131,21 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     planners = (torch.arange(n, device=dev) % 2 == 0).float() if a.plan_half else torch.ones(n, device=dev)
-    past = Seen(n, dev) if a.seek > 0 else None
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
-    best, here, stayed = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
+    ladder = Ladder(n)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
 
-    def think(tok, pad, sc, first, ef, held, lit, reborn):
+    def think(tok, pad, sc, first, ef, held):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
-            if a.plan > 0 or a.seek > 0:
-                paid, new = look(net, h.float())
-                stale = (1 - past.new(tok, lit, first | reborn, net.apart))[:, None] if past is not None else 0.0
-                lg[:, :STICK] += (a.plan * paid + a.seek * new * stale) * planners[:, None]
-            return lg, m, was, placed(net, h.float()).cpu().numpy()
+            if a.plan > 0:
+                lg[:, :STICK] += a.plan * plan(net, h.float()) * planners[:, None]
+            return lg, m, was, net.where(tok).argmax(-1).cpu().numpy()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -173,8 +163,8 @@ def _play(a):
     if a.rt and a.frozen:
         tok = senses.warm(env.frame_hw)
         sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * NB, device=dev),
-                     torch.zeros(n, device=dev, dtype=torch.long), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, device=dev, dtype=torch.bool))[0], gen, net.floor)
-        cache, past = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), Seen(n, dev) if a.seek > 0 else None
+                     torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor)
+        cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
@@ -194,11 +184,11 @@ def _play(a):
             blind = np.where(seen["unreadable"], blind + 1, 0)
             stuck = (a.stuck > 0) & (blind >= a.stuck) & ~np.asarray(first, bool)
             blind[stuck] = 0
-            reborn = np.zeros(n, bool)
+            died = np.zeros(n, bool)
             for row, i in seen["deaths"]:
                 if row < start[i]:
                     continue
-                reborn[i] = True
+                died[i] = True
                 acc["deaths"] += 1
                 if tape is not None:
                     tape.end(row, t, i)
@@ -209,15 +199,10 @@ def _play(a):
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
-            lg, mem, m_in, at = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                                      torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev), torch.as_tensor(lit, device=dev),
-                                      torch.as_tensor(reborn, device=dev))
-            best[np.asarray(first, bool)] = 0
-            stayed = np.where((at == here) & lit, stayed + 1, 0)
-            here = at
-            further = np.where((stayed >= HELD) & (here > best), here - best, 0)
-            best = np.maximum(best, np.where(stayed >= HELD, here, 0))
-            acc["further"] += int(further.sum())
+            lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
+                                        torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
+            went = ladder.step(read, lit, first, died)
+            acc["went"] += float(went.sum())
             pa, sw = sample(lg, gen, net.floor)
             fresh = sw.cpu().numpy()
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
@@ -244,7 +229,7 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), further)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went)
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -269,7 +254,7 @@ def _play(a):
                 print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
-                       "deaths": acc["deaths"], "decisions": acc["fresh"], "further": acc["further"], "furthest": [int(v) for v in np.bincount(best, minlength=1)]} | {k: round(acc[k], 2) for k in EVENTS}
+                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -306,20 +291,19 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, judged, rehearse, rng, B, T, P, workers=16):
-        self.tapes, self.kept, self.judged, self.rehearse, self.rng, self.size, self.stop = tapes, kept, judged, rehearse, rng, (B, T, P), False
+    def __init__(self, tapes, kept, rng, B, T, P, workers=16):
+        self.tapes, self.kept, self.rng, self.size, self.stop = tapes, kept, rng, (B, T, P), False
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
     def batch(self):
         B, T, P = self.size
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
-        k, j = min(len(self.kept), B // 8), min(len(self.judged), self.rehearse)
-        picks = pick_windows(live, self.rng, B - k - j, T, P) if live else None
+        k = min(len(self.kept), B // 8)
+        picks = pick_windows(live, self.rng, B - k, T, P) if live else None
         if picks is None:
             return None
-        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
-                             list(self.pool.map(lambda _: self.judged.window(self.rng, T, P), range(j))))
+        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)])
 
     def run(self):
         while not self.stop:
@@ -363,11 +347,6 @@ def learn(a):
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, fresh = start_net(a, dev)
     prices = prices_of(a)
-    if taught_prices(s0) not in (None, prices):
-        with torch.no_grad():
-            for p in net.v[-1].parameters():
-                p.zero_()
-        fresh = fresh + ["v.2 (other prices)"]
     net.mem.train()
     named = dict(net.named_parameters())
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
@@ -387,23 +366,14 @@ def learn(a):
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
-    kept, judged, way_at = Kept(pool / "kept"), Judged(pool / "taught"), 0
+    kept, places = Kept(pool / "kept"), Places(pool / "places")
     tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
 
     def scan():
-        nonlocal rows, budget, way_at
-        f = pool / "way.pt"
-        if f.exists() and f.stat().st_mtime_ns != way_at:
-            way_at = f.stat().st_mtime_ns
-            with torch.no_grad():
-                got = torch.load(f, map_location=dev, weights_only=False)
-                net.way.copy_(got["way"])
-                if "place" in got:
-                    net.place.copy_(got["place"])
-        if a.rehearse:
-            judged.scan()
+        nonlocal rows, budget
+        places.scan()
         for m in sorted(pool.glob("*/meta.json")):
             name = m.parent.name
             if name not in tapes:
@@ -443,7 +413,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, judged, a.rehearse, rng, B, T, P)
+    loader = Loader(tapes, kept, rng, B, T, P)
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -462,7 +432,9 @@ def learn(a):
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
                     l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt)
                     l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth)
-                loss = a.forecast * l_f + l_rl + l_d + l_p
+                    lb = places.batch(rng, a.place_bs)
+                    l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
+                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -475,7 +447,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_d | st_rl | st_p | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
+                    for k, v in (st | st_d | st_rl | st_p | st_w | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
@@ -490,7 +462,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "judged": len(judged), "way": round(float(net.way.norm()), 4)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "places": len(places)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
@@ -528,7 +500,6 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
-    g.add_argument("--seek", type=float, default=0.0, help="how far the same look ahead leans the stick toward what is new while the body is getting nowhere, in logits per unit of chance: for each stick cell held, the network says the chance that the picture 1.6, 3.2 and 6.4 s on is one the body has not seen in its last minute (a head on the rolled latent, fitted in the learner on the tapes' own frames); a cell's logit rises by the mean of the three chances less the mean over the cells, times how stale the present picture is (1 when it is one the body has had before in its last minute, 0 when it is new: the actor keeps its own last minute of pictures). A wall pushed or a spot stood on leans the stick away; a body that is getting somewhere is left to its policy. Without the staleness the lean pulled a learning fleet off its paid route; multiplying the odds by the chance trapped bodies at the file-select screen; striking only cells 0.4 under the best did nothing where the best cell reads 0.4 (R988-R993)")
     g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies look ahead, so the odd ones are the same session's control")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
@@ -536,10 +507,9 @@ def args(argv=None):
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
-    g.add_argument("--taught-pay", type=float, default=0.0, help="price of a stretch of play a teacher would call clearly nearer the goal, by the change from tick to tick of a line through the network's own state (pool/way.pt) that scripts/teach.py refits so that its rise over each stretch the teacher judged matches the judgement; a way back costs what the way there paid, and a change of scene pays nothing")
-    g.add_argument("--far-pay", type=float, default=0.0, help="price of a place: the actor reads where the body is, in the numbers of the teacher's own list of places on the way, through the network's state (a line per place that scripts/teach.py refits from the teacher's judgements and publishes), and when one reading has held 2 s and is beyond the furthest the body has read since power-on, the tape takes an event worth the places gained. A place is paid once a power-on: standing in it, leaving it and coming back, or dying on the way to it earn nothing more")
+    g.add_argument("--place-pay", type=float, default=0.0, help="price of a place on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places), and a tick is paid the change of that reading, eased over 0.8 s, both signs, never across a dark run; falling back costs what going on paid")
+    g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")
     g.add_argument("--wonder-pay", type=float, default=0.0, help="price a tick of what the network's own model cannot agree on, inside the deepest scene only: six small heads on the rolled latent each forecast how the network's state will have changed 1.6 s on under the pads on the tape (fitted in the learner beside the forecast, on a fixed random view of that change), and a tick is paid their disagreement over its typical value there. The parking spots read lowest (the pit under the lift 0.42 of a running tick), a camera turn on the spot under running (0.75), the tilting bridge and the far bank highest (1.2 to 1.6; R999). Outside the deepest scene the model knows least and nothing is paid, or the fleet would go back out")
-    g.add_argument("--rehearse", type=int, default=0, help="windows of a batch that replay stretches the teacher judged (pool/taught), paid over the judged ticks what the teacher said of them, at the taught price, in place of the line's guess: the play a teacher called closer is practised again, and what it called further is unlearned")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)

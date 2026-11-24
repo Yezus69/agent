@@ -1,0 +1,302 @@
+import argparse
+import glob
+import io
+import json
+import os
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from couch.agent.one import HOP, Ladder, Net, Places, Tape, depths, load_net, publish, read_window, stack_windows, unroll, where_at, where_loss, wonders
+from couch.configs import load
+
+REPO = Path(__file__).resolve().parents[1]
+BASE = ("You are an expert video-game analyst. You look carefully at every image you are given, frame by frame, and reason about what each "
+        "one shows and how the frames connect in time before you answer. You answer with the requested JSON only.")
+DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
+SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "place": {"type": "string"}, "at": {"type": "integer"}},
+          "required": ["row", "place", "at"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
+STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
+
+
+def setting(context, goal):
+    held = goal.get("held", [])
+    return context + (f" The player holds {len(held)} star{'s' * (len(held) != 1)}: {'; '.join(held)}." if held else " The player holds no star yet.") + f" The player's goal now is the star \"{goal['star']}\"."
+
+
+def coach(know):
+    places = " ".join(f"{i + 1}. {p['name']}: {p['looks']} Do: {p['do']}" for i, p in enumerate(know["places"]))
+    return (" What a coach who has finished this game says of the way to this star (the coach's knowledge of the game, not the player's own findings). The places on the way, in order: " + places +
+            " Not the way: " + " ".join(know["not_the_way"]) + " The last step: " + know["last_step"])
+
+
+def question(context, goal, n):
+    return (setting(context, goal) + coach(goal["know"]) + f" The images show {n} short stretches of the player's own play at the game's full resolution, one per row, numbered at the left; the numbering "
+            "runs on from image to image. Each row is 4 frames in time order, one every 2 seconds, oldest on the left; the rows are unrelated moments, often of different lives. For every one say where "
+            f"the player is at its end in a few words (place), and the number of the place in the coach's list where the player is at its end (at: 1 to {len(goal['know']['places'])}, or 0 when the player "
+            "is at none of them, off the way). Answer with JSON {\"rows\": [{\"row\": ..., \"place\": ..., \"at\": ...}, ...], one entry per stretch, by its number.")
+
+
+def sheet(stretches, first=1):
+    rows = []
+    for n, fs in enumerate(stretches):
+        tiles = [cv2.resize(np.ascontiguousarray(f), (320, 240), interpolation=cv2.INTER_NEAREST) for f in fs]
+        row = np.concatenate(sum([[t, np.full((240, 6, 3), 255, np.uint8)] for t in tiles], [])[:-1], 1)
+        tag = np.zeros((240, 56, 3), np.uint8)
+        text = str(first + n)
+        cv2.putText(tag, text, (4, 134), cv2.FONT_HERSHEY_SIMPLEX, 1.4 if len(text) < 2 else 0.9, (255, 255, 255), 3 if len(text) < 2 else 2, cv2.LINE_AA)
+        rows.append(np.concatenate([tag, row], 1))
+    gap = np.full((10, rows[0].shape[1], 3), 255, np.uint8)
+    return np.concatenate(sum([[r, gap] for r in rows], [])[:-1], 0)
+
+
+def read_net(path, dev):
+    s = torch.load(path, map_location="cpu", weights_only=False)
+    net = Net(s["cfg"]["size"], s["cfg"]["ctx"], s["cfg"].get("button_floor", 0.01))
+    net.load_state_dict(s["net"], strict=False)
+    return net.to(dev).eval()
+
+
+def archive(actor):
+    shots = {}
+    for f in sorted(glob.glob(str(actor / "archive" / "a*.npz"))):
+        with np.load(f) as z:
+            shots[int(Path(f).stem[1:])] = (f, int(z["n"]), int(z["stride"]), len(z["act"]))
+    return shots
+
+
+def frames(shots, body, ticks):
+    out = []
+    for t in ticks:
+        hit = [(t0, v) for t0, v in shots.items() if t0 <= t < t0 + v[3] * v[2] and (t - t0) % v[2] == 0]
+        if not hit:
+            return None
+        t0, (f, n, stride, _) = hit[0]
+        r = (t - t0) // stride
+        with np.load(f) as z:
+            out.append(np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][r * n + body]:z["off"][r * n + body + 1]].tobytes())).convert("RGB")))
+    return out
+
+
+@torch.no_grad()
+def snap(a):
+    run, out, dev, rng = Path(a.run), Path(a.store) / "pending", torch.device(a.device), np.random.default_rng(a.seed)
+    out.mkdir(parents=True, exist_ok=True)
+    net = read_net(run / "pool" / "policy.pt", dev)
+    if a.net:
+        net.where.load_state_dict(read_net(Path(a.net), dev).where.state_dict())
+    cands, tapes_of = [], []
+    for actor in sorted(run.glob("A[0-9]*")):
+        tapes = sorted(glob.glob(str(run / "pool" / f"{actor.name}-*")))
+        if not tapes:
+            continue
+        tp, shots = Tape(tapes[0]), archive(actor)
+        if not shots:
+            continue
+        tapes_of.append((actor, tp, shots))
+        lo, hi = max(tp.oldest + STEP * FRAMES, min(shots)), min(int(tp.t) - 1, max(t0 + v[3] * v[2] for t0, v in shots.items()) - 1)
+        lit, first, cut = (np.asarray(getattr(tp, k)) for k in ("lit", "first", "cut"))
+        for t in np.arange((lo // a.every + 1) * a.every, hi, a.every):
+            span = np.arange(t - STEP * (FRAMES - 1), t + 1) % tp.c
+            for b in np.flatnonzero(lit[span].all(0) & ~first[span[1:]].any(0) & ~cut[span].any(0)):
+                cands.append((actor, tp, shots, int(b), int(t)))
+    if not cands:
+        raise SystemExit("no candidate moments on tape")
+    toks = np.stack([c[1].frames([c[4] % c[1].c], c[3])[0] for c in cands])
+    phi, ent, argmax = [], [], []
+    for i in range(0, len(toks), 512):
+        y = net.where(torch.as_tensor(toks[i:i + 512]).to(dev)).float()
+        p = y.softmax(-1)
+        phi.append(where_at(y).cpu().numpy())
+        ent.append(-(p * p.clamp(min=1e-9).log()).sum(-1).cpu().numpy())
+        argmax.append(y.argmax(-1).cpu().numpy())
+    phi, ent, argmax = np.concatenate(phi), np.concatenate(ent), np.concatenate(argmax)
+    read = argmax
+    at, tops, ladders = np.zeros(len(cands), np.int64), {}, {}
+    for i in sorted(range(len(cands)), key=lambda i: (cands[i][0].name, cands[i][3], cands[i][4])):
+        actor, tp, _, b, t = cands[i]
+        lad = ladders.setdefault((actor.name, b), Ladder(1))
+        lad.step(read[i:i + 1], np.ones(1, bool), np.zeros(1, bool), np.zeros(1, bool))
+        at[i] = lad.at[0]
+        tops[(actor.name, b)] = int(lad.top[0])
+    counts = np.bincount(list(tops.values()), minlength=64)
+    edge = max([k for k in range(1, 64) if counts[k:].sum() >= a.mass] or [0])
+    front, since = np.zeros(len(cands), bool), {}
+    for i in sorted(range(len(cands)), key=lambda i: (cands[i][0].name, cands[i][3], cands[i][4])):
+        actor, _, _, b, t = cands[i]
+        if at[i] >= edge:
+            since[(actor.name, b)] = t
+        if 40 <= t - since.get((actor.name, b), -10 ** 9) <= 300 or at[i] > edge:
+            front[i] = True
+    picked, taken = [], {}
+
+    def take(order, k, kind):
+        for i in order:
+            if k <= 0:
+                return
+            actor, tp, shots, b, t = cands[i]
+            near = taken.setdefault((actor.name, b), [])
+            if any(abs(t - u) < GAP for u in near):
+                continue
+            near.append(t)
+            picked.append((i, kind))
+            k -= 1
+
+    index = {(c[0].name, c[3], c[4]): i for i, c in enumerate(cands)}
+    awe = np.full(len(cands), -np.inf)
+    P, T = 448, 160
+    for j in range(0, a.windows, 8):
+        picks = []
+        for _ in range(8):
+            actor, tp, shots = tapes_of[rng.integers(len(tapes_of))]
+            b = int(rng.integers(tp.n))
+            lo, hi = tp.oldest + P + 64, int(tp.ready()[b]) - T - 1
+            if hi > lo:
+                picks.append((actor, tp, b, int(rng.integers(lo, hi))))
+        if not picks:
+            continue
+        bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([read_window(tp, b, s0, T, P) for _, tp, b, s0 in picks]).items()}
+        with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+            h = unroll(net, bt)
+        unsure, whole = wonders(net, h.float(), bt["pad"], P, T)
+        y, clear, _, _ = depths(net, bt)
+        deep = clear & (net.depth.read(y)[0] >= HOP * (net.depth.far / HOP).round())
+        unsure = torch.where(whole & bt["lit"][:, P:P + T] & deep[:, P:P + T], unsure, -float("inf")).cpu().numpy()
+        for (actor, tp, b, s0), u in zip(picks, unsure, strict=True):
+            for k in range(T):
+                i = index.get((actor.name, b, s0 + k))
+                if i is not None:
+                    awe[i] = max(awe[i], float(u[k]))
+    take([i for i in rng.permutation(len(cands)) if phi[i] >= a.course], a.n // 2, "even")
+    take([i for i in rng.permutation(len(cands)) if front[i]], a.n // 6, "front")
+    take(np.argsort(-awe)[:int(np.isfinite(awe).sum())], a.n // 6, "wonder")
+    take(np.argsort(-ent), a.n - a.n // 2 - 2 * (a.n // 6), "unsure")
+    stamp = time.strftime("%m%d%H%M%S")
+    made = 0
+    for i, kind in picked:
+        actor, tp, shots, b, t = cands[i]
+        fs = frames(shots, b, [t - STEP * j for j in range(FRAMES - 1, -1, -1)])
+        if fs is None:
+            continue
+        tok = tp.frames(np.arange(t - KEEP + 1, t + 1) % tp.c, b)
+        np.savez(out / f"{stamp}-{actor.name}-{b}-{t}.npz", tok=tok, frames=np.stack(fs), run=str(run), actor=actor.name, body=b, t=t, kind=kind, phi=np.float32(phi[i]), ent=np.float32(ent[i]))
+        made += 1
+    print(json.dumps({"candidates": len(cands), "pending": made, "edge": edge, "front": int(front.sum()), "kinds": {k: sum(x == k for _, x in picked) for k in ("front", "wonder", "unsure", "even")}}))
+
+
+def ask(a):
+    from couch.agent.s2 import S2
+    store = Path(a.store)
+    goal = json.load(open(store / "goal.json"))
+    cfg = load(a.game)["teach"]
+    todo = sorted((store / "pending").glob("*.npz"))[:a.n]
+    if not todo:
+        raise SystemExit("nothing pending")
+    (store / "seen").mkdir(exist_ok=True)
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=6, max_weekly=a.max_weekly)
+    jobs = []
+    for i in range(0, len(todo), ROWS):
+        part = todo[i:i + ROWS]
+        shown = [np.load(f)["frames"] for f in part]
+        imgs = [sheet(shown[j:j + PER], first=j + 1) for j in range(0, len(part), PER)]
+        jobs.append((part, imgs, s2.ask(question(cfg["context"], goal, len(part)), imgs, schema=SCHEMA, key=f"place{i // ROWS}", scale=1, timeout=900)))
+    placed = 0
+    for part, imgs, f in jobs:
+        for e in (f.result() or {}).get("rows", []):
+            if not 1 <= int(e["row"]) <= len(part):
+                continue
+            src = part[int(e["row"]) - 1]
+            with np.load(src) as z:
+                np.savez(store / src.name, tok=z["tok"], at=np.int16(e["at"]), goal=goal["star"], place=e["place"], run=z["run"], actor=z["actor"], body=z["body"], t=z["t"], kind=z["kind"])
+                cv2.imwrite(str(store / "seen" / f"{src.stem}.jpg"), sheet([z["frames"]], first=int(e["at"]))[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+            src.unlink()
+            placed += 1
+    row = {"time": time.strftime("%F %T"), "asked": len(todo), "placed": placed, "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    with open(store / "rounds.jsonl", "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    print(json.dumps(row))
+    s2.close()
+
+
+def fit(a):
+    dev, rng = torch.device(a.device), np.random.default_rng(a.seed)
+    net, s, _ = load_net(a.ckpt, dev)
+    places = Places(a.store)
+    places.scan()
+    names = sorted(f.name for f in Path(a.store).glob("*.npz") if f.name in places.known)
+    held = {f for f in names if zlib.crc32(f.rsplit("-", 1)[0].encode()) % 10 == 0}
+    test, train = Places(a.store), Places(a.store)
+    test.goal, test.known, train.goal, train.known = places.goal, set(names) - held, places.goal, held
+    test.scan()
+    train.scan()
+    opt = torch.optim.Adam(net.where.parameters(), lr=a.lr)
+    net.where.train()
+    for i in range(a.steps):
+        lb = {k: torch.as_tensor(v).to(dev) for k, v in train.batch(rng, 256).items()}
+        loss, st = where_loss(net, lb)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    net.where.eval()
+    with torch.no_grad():
+        at, tok = np.concatenate(test.at), np.concatenate(test.tok)
+        got = np.concatenate([net.where(torch.as_tensor(tok[i:i + 512]).to(dev)).argmax(-1).cpu().numpy() for i in range(0, len(at), 512)])
+    by = {int(k): f"{int((got[at == k] == k).sum())}/{int((at == k).sum())}" for k in np.unique(at)}
+    s["net"] = net.state_dict()
+    publish(s, a.out)
+    print(json.dumps({"train_frames": len(train), "held_out_frames": len(at), "held_out_right": round(float((got == at).mean()), 3), "by_place": by, "false_high_2": round(float((got >= at + 2).mean()), 3), "last_train": st}))
+
+
+def seed(a):
+    store, src = Path(a.store), Path(a.source)
+    store.mkdir(parents=True, exist_ok=True)
+    if not (store / "goal.json").exists():
+        goal = json.load(open(src / "goal.json"))
+        (store / "goal.json").write_text(json.dumps({"star": goal["star"], "held": goal.get("held", []), "know": goal["know"]}, indent=1))
+    made = 0
+    for f in sorted(src.glob("*.npz")):
+        with np.load(f) as z:
+            if "at" not in z.files or "goal" not in z.files:
+                continue
+            end = len(z["lit"]) - 2
+            if not z["lit"][end - KEEP + 1:end + 1].all():
+                continue
+            np.savez(store / f"seed-{f.stem}.npz", tok=z["tok"][end - KEEP + 1:end + 1], at=np.int16(z["at"]), goal=str(z["goal"]), place=str(z["does"]), run=str(src), actor="", body=-1, t=-1, kind="seed")
+            made += 1
+    print(json.dumps({"seeded": made}))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="The teacher places frames of the agent's own play on its ladder of places to the goal (the places from where a life begins to the star, in order, written "
+                                             "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
+                                             "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
+                                             "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
+    ap.add_argument("what", choices=("snap", "ask", "seed", "fit"))
+    ap.add_argument("--run", default="")
+    ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
+    ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
+    ap.add_argument("--out", default="", help="fit: where the fitted network is written")
+    ap.add_argument("--steps", type=int, default=1500)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--store", default=str(REPO / "runs/core/one/places"))
+    ap.add_argument("--source", default=str(REPO / "runs/core/one/coached"))
+    ap.add_argument("--game", default="sm64")
+    ap.add_argument("--n", type=int, default=120)
+    ap.add_argument("--model", default="gpt-6.2-astra")
+    ap.add_argument("--effort", default="low")
+    ap.add_argument("--max-weekly", type=int, default=96)
+    ap.add_argument("--device", default="cuda:2")
+    ap.add_argument("--every", type=int, default=20, help="ticks between candidate moments of a body (a multiple of the archive's 20)")
+    ap.add_argument("--mass", type=int, default=6, help="the edge is the furthest place on the ladder that at least this many bodies' own ladders have reached; the front is a body's moments 4 to 30 s after it was at the edge, and beyond it")
+    ap.add_argument("--windows", type=int, default=480, help="tape windows the network's own disagreement is read on to pick moments where its model is least sure")
+    ap.add_argument("--course", type=float, default=4.5, help="evenly drawn moments are drawn where the network's own place reading is at least this")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"snap": snap, "ask": ask, "seed": seed, "fit": fit}[a.what](a)

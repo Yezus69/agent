@@ -6,9 +6,9 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
-                             Judged, Kept, Net, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
+                             Kept, Net, Places, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
-from couch.agent.one import STRETCH, paces
+from couch.agent.one import HOLD, LONG, PLACES, STUCK, Ladder, where_at, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -30,7 +30,7 @@ def random_window(B, L, seed=0):
     g = torch.Generator().manual_seed(seed)
     pad = torch.cat([torch.randint(0, STICK, (B, L, 1), generator=g), torch.randint(0, 2, (B, L, NB), generator=g)], -1).to(torch.uint8)
     return dict(tok=torch.randint(-127, 128, (B, L, *GRID, K), generator=g, dtype=torch.int8), pad=pad, sc=torch.rand(B, L, NSC, generator=g), first=torch.zeros(B, L, dtype=torch.bool),
-                m0=0.1 * torch.randn(B, NMEM, generator=g), lit=torch.ones(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), cut=torch.zeros(B, L, dtype=torch.bool), far=torch.zeros(B, L),
+                m0=0.1 * torch.randn(B, NMEM, generator=g), lit=torch.ones(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), cut=torch.zeros(B, L, dtype=torch.bool), went=torch.zeros(B, L),
                 lid=torch.zeros(B, L, dtype=torch.long), fresh=torch.rand(B, L, generator=g) < 0.4, since=torch.randint(0, 9, (B, L), generator=g), mu=torch.full((B, L, NA + 1), 0.25),
                 ev=torch.zeros(B, L, len(EVENTS)), pg=torch.ones(B, dtype=torch.bool), age=torch.full((B, 3), -1))
 
@@ -286,7 +286,7 @@ def test_a_pad_something_else_held_or_drew_teaches_the_switch_nothing():
 def test_forecast_pairs_never_cross_a_death_a_restart_a_dropped_pad_or_a_dark_end():
     B, P, T = 7, 2, 20
     L = P + T + 1
-    bt = dict(lid=torch.zeros(B, L, dtype=torch.long), cut=torch.zeros(B, L, dtype=torch.bool), far=torch.zeros(B, L), ok=torch.ones(B, L, dtype=torch.bool), first=torch.zeros(B, L, dtype=torch.bool),
+    bt = dict(lid=torch.zeros(B, L, dtype=torch.long), cut=torch.zeros(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), first=torch.zeros(B, L, dtype=torch.bool),
               lit=torch.ones(B, L, dtype=torch.bool))
     bt["cut"][1, 6] = True
     bt["lid"][2, 7:] = 1
@@ -365,7 +365,7 @@ def test_a_tape_from_before_the_unification_gives_the_same_fields_and_no_policy_
     assert not tp.native and tp.key == "before" and tp.ready().tolist() == [95]
     win = read_window(tp, 0, 70, 8, 4)
     assert win["ev"].tolist() == [[0, 0, 0]] * 4 + [[1, 0, 0], [0, 2, 0], [0, 0, 1]] + [[0, 0, 0]] * 6 and not win["pg"]
-    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "told"} and win["age"].shape == (3,) and np.isnan(win["told"]).all()
+    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"} and win["age"].shape == (3,)
     with pytest.raises(ValueError, match="frame tokens"):
         Tape(old_tape(tmp_path / "blind", tokens=False))
     with pytest.raises(ValueError, match="review"):
@@ -473,13 +473,13 @@ def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resu
     learn(args(["--run", str(tmp_path / "again"), "--ckpt", str(tmp_path / "learn" / "net.pt"), "--updates", "2", "--objective-pay", "5", *common]))
     again = torch.load(tmp_path / "again" / "net.pt", weights_only=False)
     assert again["updates"] == 5 and again["rows"] == 520 and again["budget"] == state["budget"] - 2 * 64
-    assert "v.2 (other prices)" in json.loads((tmp_path / "again" / "config.json").read_text())["newly_initialised"] and len(list((pool / "kept").glob("*.npz"))) == 1
+    assert json.loads((tmp_path / "again" / "config.json").read_text())["newly_initialised"] == [] and len(list((pool / "kept").glob("*.npz"))) == 1
 
 
 def test_the_forecast_is_asked_what_the_pads_led_to_up_to_a_death_and_never_past_a_seam():
     B, P, T = 5, 2, 20
     L = P + T + 1
-    bt = dict(lid=torch.zeros(B, L, dtype=torch.long), cut=torch.zeros(B, L, dtype=torch.bool), far=torch.zeros(B, L), ok=torch.ones(B, L, dtype=torch.bool), first=torch.zeros(B, L, dtype=torch.bool),
+    bt = dict(lid=torch.zeros(B, L, dtype=torch.long), cut=torch.zeros(B, L, dtype=torch.bool), ok=torch.ones(B, L, dtype=torch.bool), first=torch.zeros(B, L, dtype=torch.bool),
               lit=torch.ones(B, L, dtype=torch.bool), ev=torch.zeros(B, L, len(EVENTS)))
     bt["ev"][0, 6, EVENTS.index("hurt")] = 2
     bt["ev"][0, 4, EVENTS.index("progress")] = 1
@@ -520,7 +520,7 @@ def test_a_window_knows_its_scene_count_and_clock_from_the_tape(tmp_path):
         tick(tp, t, first=t == 0, lit=not (10 <= t < 14 or 30 <= t < 32))
     assert tp.age(30, 0).tolist() == [1, 15, 0] and tp.age(32, 0).tolist() == [1, 17, 2] and tp.age(12, 1).tolist() == [0, 11, 2] and tp.age(0, 0).tolist() == [-1, -1, -1]
     win = read_window(tp, 1, 20, 8, 4)
-    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age", "told"}
+    assert win["age"].tolist() == [1, 1, 0] and set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "age"}
     bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, read_window(tp, 0, 6, 8, 4)]).items()}
     hops, into, known = scenes(bt["lit"], bt["first"], bt["age"], bt["cut"])
     assert hops[0].tolist() == [1] * 13 and into[0].tolist() == list(range(2, 15)) and known.all() and hops[1, 8:].tolist() == [0, 0, 0, 0, 1] and into[1, -1] == 0
@@ -587,68 +587,77 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     assert quiet["r_sum"] == 0 and abs(paid["gain"] - quiet["gain"]) < 1e-6 and LAGS[-1] == 256 and UNIT == 100.0
 
 
-def test_the_taught_line_through_the_state_is_paid_by_its_change_and_never_across_a_dark_run():
+def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_a_loop_returns_what_it_paid():
+    lad, paid = Ladder(1), []
+
+    def see(r, n=1, lit=True, first=False, died=False):
+        for i in range(n):
+            paid.append(float(lad.step(np.array([r]), np.array([lit]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
+        return int(lad.at[0])
+
+    assert HOLD == 2 and LONG == 50 and STUCK == 300
+    assert see(0, 5, first=True) == 0 and see(1, 3) == 1 and sum(paid) == 0
+    assert see(2, 3) == 2 and see(3, 3) == 3 and see(4, 1) == 3 and see(4, 1) == 4 and sum(paid) == 3
+    assert see(9, 120) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
+    assert see(9, STUCK - 10) == 7 and sum(paid) == 6
+    assert see(8, 2) == 8 and see(0, 40) == 8 and see(9, 1, lit=False) == 8 and see(9, 2) == 9 and sum(paid) == 8
+    assert see(0, 30) == 9 and see(7, LONG - 1) == 9 and see(7, 1) == 7 and sum(paid) == 6
+    assert see(8, 2) == 8 and see(9, 2) == 9 and see(10, 2) == 10 and sum(paid) == 9 and int(lad.top[0]) == 10
+    assert see(4, 3, died=True) == 4 and sum(paid) == 9 and see(5, 2) == 5 and sum(paid) == 10
+    assert see(12, 3, died=True) == 5 and see(6, 3) == 6 and sum(paid) == 10
+    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 11
+    lad, paid = Ladder(1), []
+    see(0, 2, first=True)
+    for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1):
+        see(r, 3)
+    assert int(lad.at[0]) == 1 and sum(paid) == 0
+
+
+def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_price():
     torch.manual_seed(0)
     net = Net("S")
-    lively(net)
     B, L = 2, 4 * SPAN
     bt = random_window(B, L)
-    bt["lit"][0, SPAN + 30:SPAN + 33] = False
+    bt["went"] = torch.zeros(B, L)
+    bt["went"][0, SPAN + 10], bt["went"][0, SPAN + 20], bt["went"][1, SPAN + 5] = 1.0, -1.0, 1.0
+    bt["lid"][1, SPAN + 5:] = 1
     _, depth, _ = depth_loss(net, bt)
-    whole = depth[1]
     h = unroll(net, bt)
     star_only = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
-    assert float(net.way.abs().sum()) == 0 and "way" in net.state_dict() and STRETCH == 61
-    assert float(parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)["r"].abs().sum()) == 0
-    with torch.no_grad():
-        net.way.copy_(0.02 * torch.randn(net.d))
-    q = parts(net, TwoHot(), bt, h, SPAN, star_only | {"taught": 2.0}, 0.995, depth=depth)
-    level = h.detach().float() @ net.way
-    walked = paces(level, bt["lit"], whole)
-    assert whole[0, SPAN + 33] and walked[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and walked[0, SPAN + 32 + SPAN:].abs().sum() > 0 and walked[:, :SPAN - 1].abs().sum() == 0
-    assert torch.allclose(q["said"], walked[:, SPAN:].clamp(-0.1, 0.1), atol=1e-6) and torch.allclose(q["r"], 2.0 * q["said"], atol=1e-6) and float(q["r"][0, 29:32 + SPAN].abs().sum()) == 0
-    assert float(q["r"][1].abs().sum()) > 0 and not q["said"].requires_grad and float(parts(net, TwoHot(), bt, h, SPAN, star_only, 0.995, depth=depth)["r"].abs().sum()) == 0
-    climb = torch.linspace(0, 1.2, L).expand(B, L).clone()
-    climb[0, SPAN + 33:] += 5.0
-    step_up = 1.2 / (L - 1)
-    up = paces(climb, bt["lit"], whole)
-    assert torch.allclose(up[1, SPAN - 1 + EASE:], torch.full((L - SPAN - EASE,), step_up), atol=1e-6) and up[0, SPAN + 29:SPAN + 32 + SPAN].abs().sum() == 0 and 0.3 < float(up[0].sum()) < 1.2
-    back = torch.cat([climb[1:2, :L // 2], climb[1:2, :L // 2].flip(1)], 1)
-    assert abs(float(paces(back, torch.ones_like(whole), torch.ones_like(whole))[0, SPAN + EASE:L - 1 - SPAN - EASE + EASE - 1].sum())) < 1e-4
+    q = parts(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0}, 0.995, depth=depth)
+    assert float(q["r"][0, 9]) == 2.0 and float(q["r"][0, 19]) == -2.0 and float(q["r"][0].abs().sum()) == 4.0 and float(q["r"][1].abs().sum()) == 0
+    assert float(parts(net, TwoHot(), bt, h, SPAN, star_only, 0.995, depth=depth)["r"].abs().sum()) == 0
+    assert rl_loss(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0}, depth=depth)[1]["went_abs"] > 0
 
 
-def test_a_judged_stretch_is_rehearsed_and_paid_what_the_teacher_said_over_its_judged_ticks_and_nowhere_else(tmp_path):
-    tp = Tape(tmp_path / "t", 1, 256, create=True)
-    for t in range(200):
-        tick(tp, t, tok=np.full((1, *GRID, K), t % 100, np.int8))
-    burn, t0 = 2 * SPAN, 100
-    win = read_window(tp, 0, t0, STRETCH, burn)
-    (tmp_path / "taught").mkdir()
-    for name, gain, at in (("a", 2.0, 9), ("b", 0.0, 9), ("c", -1.0, 3)):
-        np.savez(tmp_path / "taught" / f"{name}.npz", gain=np.float32(gain), does="here -> there", at=np.int16(at), goal="a star", **{k: v for k, v in win.items() if k != "told"})
-    judged = Judged(tmp_path / "taught")
-    judged.scan()
-    judged.scan()
-    assert len(judged) == 2 and sorted(g for _, g, _ in judged.files) == [-1.0, 2.0]
-    rng, seen = np.random.default_rng(0), set()
-    for P, T in ((SPAN, STRETCH + 24), (4, 40)):
-        for _ in range(12):
-            w = judged.window(rng, T, P)
-            L, said = P + T + 1, w["told"][np.isfinite(w["told"])]
-            seen.add(round(float(said[0]) * 2 * (STRETCH - 1), 4))
-            assert len(w["lit"]) == L and len(said) == min(STRETCH - 1, L - 1) and np.isnan(w["told"][-1]) and np.isfinite(w["told"][-2]) and len(set(said.tolist())) == 1
-            assert int(w["tok"][-2, 0, 0, 0]) == (t0 + STRETCH - 1) % 100 and (L < STRETCH or (np.isnan(w["told"][L - STRETCH - 1]) and abs(float(said.sum()) - float(said[0]) * (STRETCH - 1)) < 1e-6))
-    assert seen == {2.0, -1.0}
-    P, T = SPAN, STRETCH + 24
-    bt = {k: torch.as_tensor(v) for k, v in stack_windows([judged.window(rng, T, P), read_window(tp, 0, 120, T, P)]).items()}
+def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the_places(tmp_path):
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "a star"}))
+    g = torch.Generator().manual_seed(0)
+    looks = {k: torch.randint(-60, 60, (*GRID, K), generator=g, dtype=torch.int8).numpy() for k in (0, 3, 9)}
+    for i, (at, n) in enumerate(((0, 40), (3, 4), (9, 2))):
+        for j in range(n):
+            np.savez(tmp_path / f"{i}-{j}.npz", tok=np.stack([looks[at]] * 10), at=np.int16(at), goal="a star", place="somewhere")
+    np.savez(tmp_path / "other.npz", tok=np.stack([looks[9]] * 10), at=np.int16(5), goal="another star", place="elsewhere")
+    places = Places(tmp_path)
+    places.scan()
+    places.scan()
+    assert len(places) == 460
+    rng = np.random.default_rng(0)
+    lb = places.batch(rng, 300)
+    counts = np.bincount(lb["at"], minlength=10)
+    assert len(lb["at"]) == 300 and set(np.unique(lb["at"])) == {0, 3, 9} and counts[9] > 80 and counts[0] < 120
     net = Net("S")
-    with torch.no_grad():
-        net.way.copy_(0.02 * torch.randn(net.d))
-    q = parts(net, TwoHot(), bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, taught=2.0), 0.995, depth=depths(net, bt))
-    told = bt["told"][:, P + 1:]
-    assert q["told"][0, T - STRETCH:T - 1].all() and not q["told"][0, :T - STRETCH].any() and not q["told"][0, T - 1] and not q["told"][1].any()
-    assert torch.allclose(q["said"][0][q["told"][0]], told[0][q["told"][0]]) and torch.allclose(q["r"][0][q["told"][0]], 2.0 * told[0][q["told"][0]]) and float(q["said"][1].abs().sum()) > 0
-    assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, taught=2.0), depth=depths(net, bt))[1]["told"] > 0
+    opt = torch.optim.Adam(net.where.parameters(), lr=1e-3)
+    for _ in range(60):
+        lb = {k: torch.as_tensor(v) for k, v in places.batch(rng, 64).items()}
+        loss, st = where_loss(net, lb)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert st["w_right"] == 1.0 and abs(float(where_at(net.where(torch.as_tensor(looks[9])[None]))[0]) - 9) < 0.5 and PLACES == 32
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "another star"}))
+    places.scan()
+    assert len(places) == 10 and set(places.batch(rng, 8)["at"]) == {5}
 
 
 def test_the_way_there_ends_at_the_furthest_views_and_at_an_objective_and_a_death_costs_the_way_back_from_where_the_next_life_begins():
