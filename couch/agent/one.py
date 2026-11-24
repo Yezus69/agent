@@ -21,7 +21,6 @@ SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
 LOOK = (16, 32, 64)
-LEAVE = 0.4
 STRETCH = 61
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
@@ -31,7 +30,7 @@ UNIT = 100.0
 FAR, HOP, AWAY, LEAD, SETTLE, EARLY, DARK, EASE, STAY = 0.95, 60.0, 100.0, 2000.0, 1000, 0.05, 3, 8, 3.0
 MARGIN = 64
 PLACES, HELD = 32, 20
-HUD, GIST = 3, (3, 4)
+GIST, RECALL = (3, 4), 640
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
@@ -460,7 +459,29 @@ def outcomes(bt, rows):
 
 
 def gist(x):
-    return F.adaptive_avg_pool2d(tok(x[:, HUD:]).permute(0, 3, 1, 2), GIST).flatten(1)
+    return F.adaptive_avg_pool2d(tok(x).permute(0, 3, 1, 2), GIST).flatten(1)
+
+
+def novelty(nearest, apart):
+    return ((nearest - apart / 4) / (5 * apart / 12).clamp(min=1e-6)).clamp(0.0, 1.0)
+
+
+class Seen:
+    def __init__(self, n, dev):
+        self.g = torch.zeros(n, RECALL, GIST[0] * GIST[1] * K, device=dev)
+        self.at = torch.full((n, RECALL), -10 ** 9, device=dev, dtype=torch.long)
+        self.t = 0
+
+    @torch.no_grad()
+    def new(self, x, lit, fresh, apart):
+        g = gist(x)
+        self.at[fresh] = -10 ** 9
+        old = (self.at > self.t - RECALL) & (self.at <= self.t - max(HORIZONS))
+        nearest = torch.cdist(g[:, None], self.g).squeeze(1).masked_fill(~old, float("inf")).min(1).values
+        slot = self.t % RECALL
+        self.g[:, slot], self.at[:, slot] = g, torch.where(lit, self.t, -10 ** 9)
+        self.t += 1
+        return torch.where(lit & old.any(1), novelty(nearest, apart), 1.0) if apart > 0 else torch.zeros(len(g), device=g.device)
 
 
 @torch.no_grad()
@@ -479,7 +500,7 @@ def unseen(net, bt, rows):
     seen = (i <= rows[..., None]) & lit[:, None, :] & (before[:, None, :] == before.gather(1, rows)[..., None])
     at = (rows[..., None] + torch.tensor(LOOK, device=rows.device)).clamp(max=L - 1)
     nearest = far[torch.arange(B, device=rows.device)[:, None, None], at].masked_fill(~seen[:, :, None, :], float("inf")).min(-1).values
-    return ((nearest - net.apart / 4) / (5 * net.apart / 12).clamp(min=1e-6)).clamp(0.0, 1.0)
+    return novelty(nearest, net.apart)
 
 
 def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, depth=None):
@@ -591,7 +612,7 @@ def look(net, h):
             paid = net.gain(s).float()[:, -1].view(n, STICK)
         if i in LOOK:
             new = new + torch.sigmoid(net.new(s).float()[:, LOOK.index(i)]).view(n, STICK) / len(LOOK)
-    return paid - paid.mean(1, keepdim=True), -(new.max(1, keepdim=True).values - new - LEAVE).clamp(min=0)
+    return paid - paid.mean(1, keepdim=True), new - new.mean(1, keepdim=True)
 
 
 def depth_loss(net, bt):

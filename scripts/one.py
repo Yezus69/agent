@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HELD, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Tape, TwoHot, depth_loss, forecast_loss,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HELD, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Judged, Kept, Net, Seen, Tape, TwoHot, depth_loss, forecast_loss,
                              load_net, look, mem_tick, own_policy, pick_windows, placed, plan_loss, priced, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
@@ -138,6 +138,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     planners = (torch.arange(n, device=dev) % 2 == 0).float() if a.plan_half else torch.ones(n, device=dev)
+    past = Seen(n, dev) if a.seek > 0 else None
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     best, here, stayed = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
@@ -145,14 +146,15 @@ def _play(a):
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
 
-    def think(tok, pad, sc, first, ef, held):
+    def think(tok, pad, sc, first, ef, held, lit, reborn):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
             if a.plan > 0 or a.seek > 0:
                 paid, new = look(net, h.float())
-                lg[:, :STICK] += (a.plan * paid + a.seek * new) * planners[:, None]
+                stale = (1 - past.new(tok, lit, first | reborn, net.apart))[:, None] if past is not None else 0.0
+                lg[:, :STICK] += (a.plan * paid + a.seek * new * stale) * planners[:, None]
             return lg, m, was, placed(net, h.float()).cpu().numpy()
 
     def pay(row, i, channel, amount):
@@ -171,8 +173,8 @@ def _play(a):
     if a.rt and a.frozen:
         tok = senses.warm(env.frame_hw)
         sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * NB, device=dev),
-                     torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor)
-        cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
+                     torch.zeros(n, device=dev, dtype=torch.long), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, device=dev, dtype=torch.bool))[0], gen, net.floor)
+        cache, past = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), Seen(n, dev) if a.seek > 0 else None
         if half:
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
@@ -192,9 +194,11 @@ def _play(a):
             blind = np.where(seen["unreadable"], blind + 1, 0)
             stuck = (a.stuck > 0) & (blind >= a.stuck) & ~np.asarray(first, bool)
             blind[stuck] = 0
+            reborn = np.zeros(n, bool)
             for row, i in seen["deaths"]:
                 if row < start[i]:
                     continue
+                reborn[i] = True
                 acc["deaths"] += 1
                 if tape is not None:
                     tape.end(row, t, i)
@@ -206,7 +210,8 @@ def _play(a):
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
             lg, mem, m_in, at = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                                      torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
+                                      torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev), torch.as_tensor(lit, device=dev),
+                                      torch.as_tensor(reborn, device=dev))
             best[np.asarray(first, bool)] = 0
             stayed = np.where((at == here) & lit, stayed + 1, 0)
             here = at
@@ -523,7 +528,7 @@ def args(argv=None):
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
-    g.add_argument("--seek", type=float, default=0.0, help="how hard the same look ahead strikes out a stick cell that leads nowhere, in logits per unit of chance: for each stick cell held, the network says the chance that the picture 1.6, 3.2 and 6.4 s on is one the body has not seen in its last minute (a head on the rolled latent, fitted in the learner on the tapes' own frames); a cell whose mean chance is more than 0.4 under the best cell's loses this much per unit beyond that, and every other cell is left to the policy. A wall pushed or standing still falls; running, and screens where no cell can show anything new (a menu, a text), are left alone. Multiplying the odds by the chance trapped bodies at the file-select screen, and adding the chance to every cell pulled a learning fleet off its paid route (R989, R990)")
+    g.add_argument("--seek", type=float, default=0.0, help="how far the same look ahead leans the stick toward what is new while the body is getting nowhere, in logits per unit of chance: for each stick cell held, the network says the chance that the picture 1.6, 3.2 and 6.4 s on is one the body has not seen in its last minute (a head on the rolled latent, fitted in the learner on the tapes' own frames); a cell's logit rises by the mean of the three chances less the mean over the cells, times how stale the present picture is (1 when it is one the body has had before in its last minute, 0 when it is new: the actor keeps its own last minute of pictures). A wall pushed or a spot stood on leans the stick away; a body that is getting somewhere is left to its policy. Without the staleness the lean pulled a learning fleet off its paid route; multiplying the odds by the chance trapped bodies at the file-select screen; striking only cells 0.4 under the best did nothing where the best cell reads 0.4 (R988-R993)")
     g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies look ahead, so the odd ones are the same session's control")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
