@@ -29,9 +29,10 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
 
 - **The plank was the gate and it opened.** In the morning about one attempt in twenty reached its far end (R1007; "crossings" counted before 11-24 were
   upper bounds): bodies ran on at full speed holding one stick cell 17 to 35 degrees off the plank's axis. By leg 7 one visit in six crosses, and 148 of 192
-  learning bodies crossed at least once. The frozen controls (each the end of the leg before) cross at 0.041 (w1), 0.041, 0.075, 0.113, 0.177, 0.339 and
-  1.499 a body-hour: a learning curve read in lock-step, the early points on few crossings. It moved when the teacher's confirmed clips were rehearsed and the
-  teacher ran beside the run (legs 4-6); within leg 7 learning no longer beat its frozen start.
+  learning bodies crossed at least once. The frozen controls (each the end of the leg before) cross at 0.041 (w1: 2 crossings in 49 body-hours), 0.041,
+  0.075, 0.113, 0.177, 0.339 and 1.419 a body-hour (leg 6's end: 107 in 75), in lock-step; frozen and in real time the end network crossed 6 times in 8
+  body-hours where w1 crossed 0. The rise came over legs 4-6 (rehearsal of confirmed clips, the teacher beside the run, more training: not separated);
+  within leg 7 learning no longer beat its frozen start. Crossings are counted with direction (near half of the plank, then its far end).
 - **The mountain is climbed mostly by the bars' wall glitch** (51 of 76 climbs above 2,000 in leg 7; 8 by the plank, from none in the morning). On the path
   bodies dodge or meet the rolling balls, reach the hollow in the mountainside (the warp to the summit) at about 2,600, walk past it, and go over the edge
   between 2,800 and 3,132. Nobody has stood on the summit.
@@ -71,11 +72,11 @@ What is known about the teacher (R1003, R1004): it places the plank, the Chomp's
 
 ## Next
 
+- **The star-select screen, first.** About half of leg 7's course entries chose act 6 ("Behind Chain Chomp's Gate"), where King Bob-omb is not on the summit
+  (leg 1: 1 in 7). None of the pays tells the acts apart, so the choice drifted. The next ladder should carry the star-select screen with the goal's star
+  highlighted as a place, written by the teacher; the labels after it shift by one. Until then no amount of climbing gives this star to half the fleet.
 - **Keep it running.** The recipe of legs 5-7 (`TEACH=1`, place 0.5, `--front 20`) resumes from `runs/lab/One-unify/20261124/leg7/learn/net.pt`; the
   teacher's cost is about 106k Astra tokens a 30-minute round (the weekly meter stood at 95% at the end of 11-24, its cap 96%; it resets Thursday).
-- **The star-select screen.** One of the two highest climbers of leg 5 was in act 6 ("Behind Chain Chomp's Gate" on its pause screen), where the King is
-  not on the summit. Nothing teaches the choice: the next ladder should carry the star-select screen with the goal's star highlighted as a place (the
-  teacher writes it; the labels after it shift by one).
 - **From the far bank to the mountain by the game's way.** The plank is crossed now; bodies then hover at its far end, fall back, or wander the upper
   field. The fence opening and the mountain's foot (9 to 10) are the next steps of the ladder to learn by the plank route.
 - **The hollow.** Bodies on the mountain path pass the hollow in the mountainside (the warp to the summit, place 12) without entering it; the loop has no
@@ -91,7 +92,7 @@ What is known about the teacher (R1003, R1004): it places the plank, the Chomp's
 - Look at the play first: `runs/lab/One-unify/20261124/step_sheet.py` (frames around paid ladder steps), `plank_heading.py`, the plank and the upper
   level by the way taken (`runs/lab/One-acts/20261123/plank.py`), `scripts/summit.py`.
 - Grade a pay against telemetry before paying it (`ladder_read.py`: every step the tracker would pay, by walk distance). Telemetry grades and never
-  picks what the teacher sees.
+  picks what the teacher sees. The tracker's constants (6 s stuck jump, 5 s recency) and the teacher's "within one place" were chosen that way on 11-24.
 - A claim is the frozen real-time exam (`scripts/exam.sh`), beside its start network, same seed.
 - Unit tests: `~/venvs/gpu/bin/python -m pytest couch/tests --ignore=couch/tests/test_one_sm64.py` (90 seconds); the real game:
   `COUCH_LIVE=1 ... couch/tests/test_one_sm64.py`.
@@ -108,5 +109,6 @@ TEACH=1 TEACH_ARGS="--n 72 --far 24 --round 30 --windows 120" CONTROL=1 CONTROL_
 scripts/exam.sh RUN CKPT SEED                                      # the King exam; writes RUN/row.json
 ```
 
-A run writes about 75 GB (three actors' tapes at 18,000 ticks and frames at 320 px); say the free disk before a launch. Stop a run with
+`train.sh` links the lineage's placed frames (`runs/core/one/places`) and confirmed frontier clips (`runs/core/one/front`, 152 at the end of 11-24) into every
+run's pool. A run writes about 75 GB (three actors' tapes at 18,000 ticks and frames at 320 px); say the free disk before a launch. Stop a run with
 `touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP`. A network from before 11-24 is widened to the 41-cell stick and gets a place reader when loaded.

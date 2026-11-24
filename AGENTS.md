@@ -166,8 +166,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
       last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
       the step, both signs, goes on the tape (`went`, and the place in `rung`);
     - **wonder**: inside the deepest scene, what the model cannot agree on (`--wonder-pay`).
-    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front`) and rehearses those the teacher
-    confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
+    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front` -> `runs/core/one/front`) and rehearses
+    those the teacher confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try, in every later run. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
     stick cell held 1.6 s; off unless asked for. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and the learner
     (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it; the learning actors keep
     their frames at 320 px for the teacher) and the King exam, as run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
