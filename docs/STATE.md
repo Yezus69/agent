@@ -28,10 +28,10 @@ King star in the next session: under 3%.
   teacher lines read the far bank below the near one, because 2 of 727 judged stretches lie beyond the bridge. (3) Forecasts: newness does not know a fall (AUC 0.51); a forecast of the
   teacher's line knows an edge 0.8 s ahead (AUC 0.87 on a run it was not fitted on) but has the wrong sign across the bridge. (4) Hindsight still has nothing to relabel: where a body is 6 to
   13 s on tells nothing of the stick pressed now, with or without the look ahead (R996).
-- **The teacher (R995-R997; 1.77 M tokens this evening, weekly meter 93%):** asked what to press from one frame it is right on the bridge (8 degrees median) and useless as a channel: a lean on
+- **The teacher (R995-R998; 1.58 M tokens this evening by the call logs, weekly meter 93%):** asked what to press from one frame it is right on the bridge (8 degrees median) and useless as a channel: a lean on
   a read of 239 such labels sent fewer bodies to the planks (15 against 24), the policy fitted on them memorises and reads 0.35 on other bodies, and the owner ruled it out as the teacher
   playing the game (D090). That path is out of the code (commit 33ac9972, `press_bc.patch`). Asked only where a moment stands on its own list of places, it is right at the frontier when shown
-  it: planks 14 of 14, the trench under them 14 of 14 'off the way', the far bank 9 of 14, and place 9 or beyond on none of 70 moments short of the bridge; the body's two minutes before add
+  it: 93 of 98 test moments by the frames (planks 14 of 14, the trench under them 14 of 14 'off the way', the far bank 9 of 14), and place 9 or beyond on none of 70 moments short of the bridge; the body's two minutes before add
   nothing; a single frame costs 369 tokens and keeps all of that but the far bank (5 of 14). The far bank is 0.7% of what it is shown. Three telemetry-free ways to show it more missed, and
   the open models on this box do not serve (and the owner does not want them).
 
@@ -409,12 +409,13 @@ is renewed.
 
 **As of 11-23 late evening (R987-R997): the rung is the tilting bridge, and what is missing is a pay that reads right across it.** The owner's ruling (D090): the teacher must not be the
 player and must not be left out; use it where it is powerful, with the context and question that make it so, at a watched cost. The use the measurements support is its verdict on where a
-moment stands on its own ladder of places. Next build, unrun, his call on the tokens (about 1.3 to 2.6 M for a 55-minute run): (1) the teacher screens the fleet from single frames, 36 a call
+moment stands on its own ladder of places. Next build, unrun, his call on the tokens (about 1.3 to 2.6 M for a 55-minute run). Step zero, no tokens: the ladder of places as a telemetry oracle of the rule through the seven-minute
+grader (`runs/lab/One-move/20261123`: `reprice.py`, `house2.py`, `aim_read.py`, beside a permuted twin): a pay that speaks only at a place's edge is not R971's tick-by-tick pay. Then: (1) the teacher screens the fleet from single frames, 36 a call
 (a frame a body every minute or two; asked less as a student agrees); (2) the place lines (`places()` in `scripts/teach.py`, 0.86 on held-out bodies for places it has labels for) carry the
 ladder to every tick: first measure, on bodies held out and beside telemetry, how they read places 8 and 9 and the trench once they have labels; (3) the learner is paid the change of place,
 both signs, with `--far-pay` for a new furthest place (built 11-23 night, never run); (4) the look ahead forecasts that pay under each stick cell (`gain` at the horizons of `LOOK`), which is
 what could steer on the planks; (5) one learning run beside a twin, read at minute 10 and at the first session boundary. Not next: another frozen check of the look ahead's form; the teacher's
-word on what to press; hindsight goals from the present tapes. Owed for a claim: an exam pair (`EXAM_ARGS="--seek 10" scripts/exam.sh ...` beside the same network without it).
+word on what to press; hindsight goals from the present tapes. Owed for a claim: an exam pair (`EXAM_ARGS="--seek 10" scripts/exam.sh ...` beside the same network without it); the real-time path has never run with `--seek`.
 
 **As of 11-23 evening (R975-R980): the rung is the upper level to the mountain path.** The teacher loop (`TEACH=1 scripts/train.sh`,
 store `runs/core/one/guided`; the 11-22 store `runs/core/one/taught` pays the slide and is not read) takes bodies to the upper level and stops
