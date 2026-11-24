@@ -118,7 +118,7 @@ def snap(a):
         ent.append(-(p * p.clamp(min=1e-9).log()).sum(-1).cpu().numpy())
         argmax.append(y.argmax(-1).cpu().numpy())
     phi, ent, argmax = np.concatenate(phi), np.concatenate(ent), np.concatenate(argmax)
-    front, mark = np.zeros(len(cands), bool), {}
+    front, mark, high = np.zeros(len(cands), bool), {}, np.zeros(len(cands), np.int64)
     for actor, tp, shots in tapes_of:
         rows = np.arange(tp.oldest, int(tp.t))
         went, first = np.asarray(tp.went)[rows % tp.c].astype(np.float32), np.asarray(tp.first)[rows % tp.c]
@@ -136,6 +136,7 @@ def snap(a):
     for i, (actor, tp, shots, b, t) in enumerate(cands):
         rows, went, level = mark[actor.name]
         j = t - rows[0]
+        high[i] = int(level[j, b])
         lo = max(0, j - 200)
         steps = np.flatnonzero((went[lo:j - 19, b] > 0) & (level[lo:j - 19, b] >= edge)) if j - 19 > lo else []
         front[i] = len(steps) > 0
@@ -178,10 +179,12 @@ def snap(a):
                 i = index.get((actor.name, b, s0 + k))
                 if i is not None:
                     awe[i] = max(awe[i], float(u[k]))
-    take([i for i in rng.permutation(len(cands)) if front[i]], a.n // 3, "front")
+    top = max([k for k in np.unique(high) if (high >= k).sum() >= a.mass] or [0])
+    take([i for i in rng.permutation(len(cands)) if high[i] >= top and top > 0], a.n // 3, "top")
+    take([i for i in rng.permutation(len(cands)) if front[i]], a.n // 6, "front")
     take([i for i in rng.permutation(len(cands)) if phi[i] >= a.course], a.n // 3, "even")
     take(np.argsort(-awe)[:int(np.isfinite(awe).sum())], a.n // 6, "wonder")
-    take(np.argsort(-ent), a.n - 2 * (a.n // 3) - a.n // 6, "unsure")
+    take(np.argsort(-ent), a.n - 2 * (a.n // 3) - 2 * (a.n // 6), "unsure")
     stamp = time.strftime("%m%d%H%M%S")
     made = 0
     for i, kind in picked:
@@ -192,7 +195,7 @@ def snap(a):
         tok = tp.frames(np.arange(t - KEEP + 1, t + 1) % tp.c, b)
         np.savez(out / f"{stamp}-{actor.name}-{b}-{t}.npz", tok=tok, frames=np.stack(fs), run=str(run), actor=actor.name, body=b, t=t, kind=kind, phi=np.float32(phi[i]), ent=np.float32(ent[i]))
         made += 1
-    print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "kinds": {k: sum(x == k for _, x in picked) for k in ("front", "wonder", "unsure", "even")}}))
+    print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "top": int(top), "kinds": {k: sum(x == k for _, x in picked) for k in ("top", "front", "wonder", "unsure", "even")}}))
 
 
 def ask(a):
@@ -298,6 +301,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-weekly", type=int, default=96)
     ap.add_argument("--device", default="cuda:2")
     ap.add_argument("--every", type=int, default=20, help="ticks between candidate moments of a body (a multiple of the archive's 20)")
+    ap.add_argument("--mass", type=int, default=200, help="the top is the furthest place on the ladder the actors' own tracker holds on at least this many candidate moments; a third of the moments are drawn there")
     ap.add_argument("--edge", type=float, default=0.9, help="the front is a body's moments 2 to 20 s after a paid step on the ladder at or above this quantile of where the fleet's paid steps land")
     ap.add_argument("--windows", type=int, default=480, help="tape windows the network's own disagreement is read on to pick moments where its model is least sure")
     ap.add_argument("--course", type=float, default=4.5, help="evenly drawn moments are drawn where the network's own place reading is at least this")
