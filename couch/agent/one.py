@@ -21,6 +21,7 @@ SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
 LOOK = (16, 32, 64)
+LEAVE = 0.4
 STRETCH = 61
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
@@ -590,7 +591,7 @@ def look(net, h):
             paid = net.gain(s).float()[:, -1].view(n, STICK)
         if i in LOOK:
             new = new + torch.sigmoid(net.new(s).float()[:, LOOK.index(i)]).view(n, STICK) / len(LOOK)
-    return paid - paid.mean(1, keepdim=True), new - new.mean(1, keepdim=True)
+    return paid - paid.mean(1, keepdim=True), -(new.max(1, keepdim=True).values - new - LEAVE).clamp(min=0)
 
 
 def depth_loss(net, bt):
