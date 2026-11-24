@@ -24,7 +24,15 @@ STICK = {
 }
 
 
+RING = sorted((math.atan2(j, i), 5 * (j + 2) + i + 2) for i in range(-2, 3) for j in range(-2, 3) if max(abs(i), abs(j)) == 2)
+FINE = [RING[k][0] + ((RING[(k + 1) % 16][0] - RING[k][0]) % (2 * math.pi)) / 2 for k in range(16)]
+BETWEEN = [(RING[k][1], RING[(k + 1) % 16][1]) for k in range(16)]
+CELLS = 25 + len(FINE)
+
+
 def stick_dir(cell: int) -> tuple[float, float, int]:
+    if cell >= 25:
+        return math.cos(FINE[cell - 25]), math.sin(FINE[cell - 25]), 2
     i, j = cell % 5 - 2, cell // 5 - 2
     n = math.hypot(i, j) or 1.0
     return i / n, j / n, max(abs(i), abs(j))

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from couch.adapter import sm64_process
+from couch.adapter.base import CELLS
 from couch.adapter.sm64 import BUTTONS, PAD_BUTTONS, Sm64, body_seed, boot_buttons
 
 TELEM = np.dtype(
@@ -86,7 +87,7 @@ def merge_saves(paths, out):
 class Fleet:
     def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0, legacy_boot=True):
         self.n = n
-        self.factors = [25] + [3] * 14
+        self.factors = [CELLS] + [3] * 14
         self.pool = ThreadPoolExecutor(n)
         futs = [self.pool.submit(lambda i=i: Sm64(Path(run_dir) / f"sim{first + i}", body_seed(seed, i, legacy_boot), exe, framebuffer=framebuffer, exclusive=False,
                                                   gpu=gpus[i % len(gpus)], legacy_boot=legacy_boot)) for i in range(n)]
@@ -273,7 +274,7 @@ class ShardedFleet:
         exe=sm64_process.STRICT_EXE,
         restart_every=0,
     ):
-        self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
+        self.n, self.factors, self.frame_hw = n, [CELLS] + [2] * len(buttons), framebuffer[::-1]
         self.buttons = tuple(buttons)
         cols = [0] + [1 + BUTTONS.index(b) for b in buttons]
         bufs = (

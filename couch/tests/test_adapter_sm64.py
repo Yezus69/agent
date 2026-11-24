@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from couch.adapter import sm64_process as m
-from couch.adapter.base import STICK, stick_cell, stick_dir
+from couch.adapter.base import CELLS, STICK, stick_cell, stick_dir
 from couch.adapter.sm64 import BOOT, MASKS, Sm64, frame_ns, stick_xy
 
 HELLO = b'{"type":"hello","protocol":2,"telem":"TELEMv1","telem_bytes":24,"seed_required":true}\n{"type":"ready"}\n'
@@ -417,7 +417,7 @@ def test_second_fleet_reuses_directories_across_shards_and_start_factor(lockstep
     resumed = sorted(sims[2:], key=lambda s: s.d)
     assert [s.d for s in resumed] == dirs and [s.booted for s in resumed] == data
     assert second.buttons == ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
-    assert second.factors == [25] + [2] * len(second.buttons)
+    assert second.factors == [CELLS] + [2] * len(second.buttons)
     action = np.zeros((2, len(second.factors)), np.int32)
     action[:, 0], action[:, -1] = 12, 1
     second.send(action)
@@ -511,7 +511,7 @@ def test_rt_keeps_saves_and_flags_process_starts_once(realtime, tmp_path, monkey
     action = np.zeros((2, len(fleet.factors)), np.int32)
     action[:, 0], action[:, -1] = 12, 1
     assert fleet.step(action).shape == (2, 4, 6, 3) and fleet.dones().tolist() == [True, True]
-    assert fleet.buttons[-1] == "START" and fleet.factors == [25] + [2] * len(fleet.buttons)
+    assert fleet.buttons[-1] == "START" and fleet.factors == [CELLS] + [2] * len(fleet.buttons)
     first = fleet.sims.copy()
     assert [s.pads[-1][2] for s in first] == [0x1000, 0x1000]
     np.testing.assert_array_equal(fleet.executed_actions(), action)

@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from couch.adapter.history import History
+from couch.adapter.base import CELLS
 from couch.adapter.sm64 import BUTTONS, MASKS, PAD_BUTTONS, Sm64, body_seed, boot_buttons, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
@@ -71,7 +72,7 @@ class RtGame:
             if any(ready.get(k) != v for k, v in expected.items()):
                 raise Sm64BridgeError(f"unexpected RTSTART reply: {ready}")
             self._rt = True
-            self.history = History(self.sim.proc.action_log, [stick_xy(i) for i in range(25)], masks)
+            self.history = History(self.sim.proc.action_log, [stick_xy(i) for i in range(CELLS)], masks)
             if start:
                 self.start()
         except BaseException:
@@ -191,11 +192,11 @@ class RtFleet:
         if n < 1 or int(n) != n or not gpus or not 10 <= tick_hz <= 30:
             raise ValueError("need n >= 1, gpus, 10 <= tick_hz <= 30")
         self.n, self.buttons = int(n), tuple(buttons)
-        self.factors, self.frame_hw = [25] + [2] * len(buttons), tuple(framebuffer[::-1])
+        self.factors, self.frame_hw = [CELLS] + [2] * len(buttons), tuple(framebuffer[::-1])
         self._masks = np.array([MASKS[BUTTONS.index(b)] for b in buttons], np.int64)
         if len(set(buttons)) != len(buttons):
             raise ValueError("buttons must be distinct")
-        self._sticks = np.array([stick_xy(i) for i in range(25)], np.int64)
+        self._sticks = np.array([stick_xy(i) for i in range(CELLS)], np.int64)
         self._seed, self._hz = seed, tick_hz
         self._framebuffer, self._gpus = framebuffer, gpus
         self._prefix, self._exe = prefix, exe

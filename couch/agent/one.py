@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 
@@ -8,8 +9,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.adapter.base import BETWEEN, CELLS
+
 GRID, K = (15, 20), 64
-STICK, NB = 25, 9
+STICK, NB = CELLS, 9
 NA = STICK + NB
 NSC = 8
 EFF = 8
@@ -360,16 +363,35 @@ def adopt(old, cfg):
     return s
 
 
+def widen(state, axes=(("inp_a.weight", 1), ("pi.2.weight", 0), ("pi.2.bias", 0), ("fast_w", 0), ("fast_b", 0), ("u.2.weight", 0), ("u.2.bias", 0), ("hind.2.weight", 0),
+                        ("hind.2.bias", 0), ("roll.weight_ih", 1))):
+    if "inp_a.weight" not in state or state["inp_a.weight"].shape[1] != 25 + NB:
+        return state, False
+    out = dict(state)
+    for name, ax in axes:
+        x = state[name].movedim(ax, 0)
+        fine = torch.stack([(x[a] + x[b]) / 2 for a, b in BETWEEN]) - (math.log(2) if name == "pi.2.bias" else 0.0)
+        out[name] = torch.cat([x[:25], fine, x[25:]]).movedim(0, ax).contiguous()
+    return out, True
+
+
+def wide_mu(mu):
+    if mu.shape[-1] == NA + 1:
+        return mu
+    return np.concatenate([mu[..., :25], np.zeros(mu.shape[:-1] + (STICK - 25,), mu.dtype), mu[..., 25:]], -1)
+
+
 def load_net(path, dev):
     s = torch.load(path, map_location="cpu", weights_only=False)
     cfg = s["cfg"]
     state = s["net"] if cfg.get("one") == 2 else adopt(s["net"], cfg)
+    state, widened = widen(state)
     wide = "out.weight" in state and len(state["out.weight"]) == len(OUTCOMES) + 4
     if wide:
         keep = [i for i in range(len(OUTCOMES) + 4) if i != len(OUTCOMES)]
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
-    fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide
+    fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide + ["the stick's 16 finer directions (from their neighbours)"] * widened
     if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
@@ -867,6 +889,7 @@ class Kept:
         with np.load(self.files[rng.integers(len(self.files))]) as z:
             clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
             pg = bool(z["pg"])
+        clip["mu"] = wide_mu(clip["mu"])
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
         lo = max(0, end - L)

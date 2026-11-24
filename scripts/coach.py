@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import HOP, Ladder, Net, Places, Tape, depths, load_net, publish, read_window, stack_windows, unroll, where_at, where_loss, wonders
+from couch.agent.one import HOP, Net, Places, Tape, depths, load_net, publish, read_window, stack_windows, unroll, where_at, where_loss, widen, wonders
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -60,7 +60,7 @@ def sheet(stretches, first=1):
 def read_net(path, dev):
     s = torch.load(path, map_location="cpu", weights_only=False)
     net = Net(s["cfg"]["size"], s["cfg"]["ctx"], s["cfg"].get("button_floor", 0.01))
-    net.load_state_dict(s["net"], strict=False)
+    net.load_state_dict(widen(s["net"])[0], strict=False)
     return net.to(dev).eval()
 
 
@@ -118,23 +118,27 @@ def snap(a):
         ent.append(-(p * p.clamp(min=1e-9).log()).sum(-1).cpu().numpy())
         argmax.append(y.argmax(-1).cpu().numpy())
     phi, ent, argmax = np.concatenate(phi), np.concatenate(ent), np.concatenate(argmax)
-    read = argmax
-    at, tops, ladders = np.zeros(len(cands), np.int64), {}, {}
-    for i in sorted(range(len(cands)), key=lambda i: (cands[i][0].name, cands[i][3], cands[i][4])):
-        actor, tp, _, b, t = cands[i]
-        lad = ladders.setdefault((actor.name, b), Ladder(1))
-        lad.step(read[i:i + 1], np.ones(1, bool), np.zeros(1, bool), np.zeros(1, bool))
-        at[i] = lad.at[0]
-        tops[(actor.name, b)] = int(lad.top[0])
-    counts = np.bincount(list(tops.values()), minlength=64)
-    edge = max([k for k in range(1, 64) if counts[k:].sum() >= a.mass] or [0])
-    front, since = np.zeros(len(cands), bool), {}
-    for i in sorted(range(len(cands)), key=lambda i: (cands[i][0].name, cands[i][3], cands[i][4])):
-        actor, _, _, b, t = cands[i]
-        if at[i] >= edge:
-            since[(actor.name, b)] = t
-        if 40 <= t - since.get((actor.name, b), -10 ** 9) <= 300 or at[i] > edge:
-            front[i] = True
+    front, mark = np.zeros(len(cands), bool), {}
+    for actor, tp, shots in tapes_of:
+        rows = np.arange(tp.oldest, int(tp.t))
+        went, first = np.asarray(tp.went)[rows % tp.c].astype(np.float32), np.asarray(tp.first)[rows % tp.c]
+        if os.path.exists(os.path.join(tp.path, "rung.npy")):
+            level = np.asarray(tp.rung)[rows % tp.c].astype(np.float32)
+        else:
+            session = np.cumsum(first, 0)
+            level = np.zeros_like(went)
+            for b in range(tp.n):
+                for k in np.unique(session[:, b]):
+                    m = session[:, b] == k
+                    level[m, b] = np.cumsum(went[m, b])
+        mark[actor.name] = (rows, went, level)
+    edge = np.quantile(np.concatenate([v[2][v[1] > 0] for v in mark.values()] or [np.zeros(1)]), a.edge)
+    for i, (actor, tp, shots, b, t) in enumerate(cands):
+        rows, went, level = mark[actor.name]
+        j = t - rows[0]
+        lo = max(0, j - 200)
+        steps = np.flatnonzero((went[lo:j - 19, b] > 0) & (level[lo:j - 19, b] >= edge)) if j - 19 > lo else []
+        front[i] = len(steps) > 0
     picked, taken = [], {}
 
     def take(order, k, kind):
@@ -174,10 +178,10 @@ def snap(a):
                 i = index.get((actor.name, b, s0 + k))
                 if i is not None:
                     awe[i] = max(awe[i], float(u[k]))
-    take([i for i in rng.permutation(len(cands)) if phi[i] >= a.course], a.n // 2, "even")
-    take([i for i in rng.permutation(len(cands)) if front[i]], a.n // 6, "front")
+    take([i for i in rng.permutation(len(cands)) if front[i]], a.n // 3, "front")
+    take([i for i in rng.permutation(len(cands)) if phi[i] >= a.course], a.n // 3, "even")
     take(np.argsort(-awe)[:int(np.isfinite(awe).sum())], a.n // 6, "wonder")
-    take(np.argsort(-ent), a.n - a.n // 2 - 2 * (a.n // 6), "unsure")
+    take(np.argsort(-ent), a.n - 2 * (a.n // 3) - a.n // 6, "unsure")
     stamp = time.strftime("%m%d%H%M%S")
     made = 0
     for i, kind in picked:
@@ -188,7 +192,7 @@ def snap(a):
         tok = tp.frames(np.arange(t - KEEP + 1, t + 1) % tp.c, b)
         np.savez(out / f"{stamp}-{actor.name}-{b}-{t}.npz", tok=tok, frames=np.stack(fs), run=str(run), actor=actor.name, body=b, t=t, kind=kind, phi=np.float32(phi[i]), ent=np.float32(ent[i]))
         made += 1
-    print(json.dumps({"candidates": len(cands), "pending": made, "edge": edge, "front": int(front.sum()), "kinds": {k: sum(x == k for _, x in picked) for k in ("front", "wonder", "unsure", "even")}}))
+    print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "kinds": {k: sum(x == k for _, x in picked) for k in ("front", "wonder", "unsure", "even")}}))
 
 
 def ask(a):
@@ -294,7 +298,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-weekly", type=int, default=96)
     ap.add_argument("--device", default="cuda:2")
     ap.add_argument("--every", type=int, default=20, help="ticks between candidate moments of a body (a multiple of the archive's 20)")
-    ap.add_argument("--mass", type=int, default=6, help="the edge is the furthest place on the ladder that at least this many bodies' own ladders have reached; the front is a body's moments 4 to 30 s after it was at the edge, and beyond it")
+    ap.add_argument("--edge", type=float, default=0.9, help="the front is a body's moments 2 to 20 s after a paid step on the ladder at or above this quantile of where the fleet's paid steps land")
     ap.add_argument("--windows", type=int, default=480, help="tape windows the network's own disagreement is read on to pick moments where its model is least sure")
     ap.add_argument("--course", type=float, default=4.5, help="evenly drawn moments are drawn where the network's own place reading is at least this")
     ap.add_argument("--seed", type=int, default=0)
