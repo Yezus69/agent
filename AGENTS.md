@@ -162,7 +162,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     reaches as the frontier, and the discounted chance of reaching it, whose change is what `--depth-pay` pays; inside
     a scene it pays nothing), the tape of what was seen and done, the
     kept objectives and the losses. Since 11-23 late it also holds the look ahead (`net.new`: for each stick cell held 1.6 to 6.4 s, the chance that the picture then is one the body has not
-    seen in its last minute, fitted in `forecast_loss` from frames only; `look()` and `Seen` lean the actor's stick by it while the body gets nowhere, `--seek`). `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
+    seen in its last minute, fitted in `forecast_loss` from frames only; `look()` and `Seen` lean the actor's stick by it while the body gets nowhere, `--seek`), and since 11-24 the pay for
+    what its own model cannot agree on (`net.guess`, six heads on the rolled latent; `wonders()`; `--wonder-pay`, inside the deepest scene only). `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`,
     `--rt 1`) and the learner (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with
     `CONTROL=n` frozen actors beside it) and the King exam, as run. `scripts/one_surgery.py`: what a run changed;
     `train.sh` runs it. `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).

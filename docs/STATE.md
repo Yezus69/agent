@@ -5,6 +5,19 @@
 **Big Bob-omb on the Summit, taken by the frozen network from power-on, in real time, with no LLM and no restore.**
 Then the next star for less. **0/24 King stars on 11-22**, 0/336 over fourteen canonical exams. The save holds Behind Chain Chomp's Gate, 1/120.
 
+**11-24, 00:40 (card One-acts, R999, R1000; `runs/lab/One-acts/20261123/RULE.txt`): paid by what its own model cannot agree on, a learning fleet gets further by the game's own way.** 0 King
+stars; the frozen real-time exam pair of the two end networks is in RULE.txt once run; until then nothing here is a claim about the agent.
+- **The idea** (the owner: "do you know about advancements in dreamer and rl"): exploration by the model's own ignorance, as in Plan2Explore, on One's own latent. Six small heads on the
+  rolled latent (`net.guess`) each forecast how the network's state will have changed 1.6 s on under the pads on the tape; a tick is paid their disagreement over its typical value, inside the
+  deepest scene only (`--wonder-pay`, `wonders()`, in `parts()`). Graded offline before any run (R999): the pit under the lift reads 0.42 of a running tick, a camera turn on the spot 0.75
+  (the sink of every picture-novelty pay), the tilting bridge's planks 1.56, the far bank 1.20; outside the course it reads highest (the model knows the castle grounds least), hence the mask.
+- **L3 (R1000), two learning arms of one session, 128 bodies each, 55 minutes, no teacher, bars written first, all met:** bridge visits 66 against 34 for the plain twin, across 19 against 6;
+  bodies over the seesaw onto the upper level 28 against 12; seconds there 2,006 against 636; on the real mountain path 5 bodies (4 to 2,500) against 0; parked share 0.145 against 0.338; no
+  sink (course share 0.80 against 0.77, castle 0.11 against 0.14, menus 0.04 against 0.04). Deaths up by half (2.5 against 1.6 a body-hour), the bars' glitch used twice as often, and the
+  crossing rate a visit is no better (19 of 66 against 6 of 34): the gain is in going there. One run, one seed, lock-step.
+- **What this changes:** the frontier is no longer 0.7% of what a teacher would be shown, so the place ladder (below) has something to judge; and `--seek`'s hand-made target (a picture
+  not seen in a minute) is the weaker cousin of this and should not be developed further.
+
 **11-23 late evening (card One-acts, R987-R997, branch `coach`; every bar, launch line and read in `runs/lab/One-acts/20261123/RULE.txt`): One consults its own forecast when what it presses changes
 nothing; nobody is further; the teacher places the frontier right when it is shown it.** 0 King stars; no frozen real-time exam was run; nothing here is a claim about the agent. Odds of the
 King star in the next session: under 3%.
@@ -407,6 +420,12 @@ is renewed.
 
 ## Next
 
+**As of 11-24, 00:40 (R1000): the fleet now goes to the frontier by itself; next is to make that count and to cross better.** In order: (1) read the exam pair of L3's end networks in
+RULE.txt (`exam-w1`, `exam-p2`); (2) start the next run from `runs/lab/One-acts/20261123/w1/learn/net.pt` with `--wonder-pay 0.01` kept on, and add the teacher as judge of place on the
+play that run now produces at the frontier (the ladder below; step zero, the telemetry oracle of the place pay, still comes first); (3) train the critic and the policy on imagined
+rollouts of One's own roll (the pay and the disagreement are already forecast from the rolled latent: that is the Dreamer step, and what could improve the crossing itself, 29% a visit);
+(4) deaths: price them once the ladder exists (the wonder pay alone raises them by half). The paragraph below was written three hours earlier.
+
 **As of 11-23 late evening (R987-R997): the rung is the tilting bridge, and what is missing is a pay that reads right across it.** The owner's ruling (D090): the teacher must not be the
 player and must not be left out; use it where it is powerful, with the context and question that make it so, at a watched cost. The use the measurements support is its verdict on where a
 moment stands on its own ladder of places. Next build, unrun, his call on the tokens (about 1.3 to 2.6 M for a 55-minute run). Step zero, no tokens: the ladder of places as a telemetry oracle of the rule through the seven-minute
@@ -553,7 +572,8 @@ head, which then starts at zero. `runs/lab/One-intent/20261122/start*.pt` and th
 or trained with the intent's heads: evidence, not parents. `runs/core/one/head.pt` has no fitted depth read, and
 `live2/learn/net.pt` (55 paid minutes) was trained under the clock and before the restart fix: evidence, not a parent.
 
-The look ahead: `ACTOR_ARGS="--seek 10"` on a training run leans the learning bodies' stick away from what leads nowhere; `--plan-half 1` on a frozen actor leans only the even bodies, so the odd ones are the same session's control
+The wonder pay: add `--wonder-pay 0.01` to the learner's arguments of `scripts/train.sh` (as L3: `runs/lab/One-acts/20261123/l3.sh`); a network from before 11-24 gets its `guess` heads
+fitted by the learner in the first minutes. The look ahead: `ACTOR_ARGS="--seek 10"` on a training run leans the learning bodies' stick away from what leads nowhere; `--plan-half 1` on a frozen actor leans only the even bodies, so the odd ones are the same session's control
 (`runs/lab/One-acts/20261123/f4.sh`, read by `halves.py`); `LEARNER`, `DEVICES`, `GPUS` place two training runs on the box as the two arms of one session (`l1.sh`). A network from before
 11-23 late has no `new` head: fit one on its own roll from tapes in two minutes (`cache64.py`, `fit64.py` in the card) or let a learner fit it.
 
