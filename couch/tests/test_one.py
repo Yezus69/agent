@@ -476,6 +476,28 @@ def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resu
     assert json.loads((tmp_path / "again" / "config.json").read_text())["newly_initialised"] == [] and len(list((pool / "kept").glob("*.npz"))) == 1
 
 
+def test_the_learner_keeps_the_play_that_first_stepped_on_a_rare_place_and_rehearses_it(tmp_path):
+    from scripts.one import args, learn
+
+    torch.manual_seed(0)
+    net = Net("S")
+    torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 0}, tmp_path / "start.pt")
+    pool, rng = tmp_path / "pool", np.random.default_rng(0)
+    tp = Tape(pool / "A0", 2, 512, create=True)
+    for t in range(300):
+        tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0)
+    tp.went[:], tp.rung[:] = 0, 5
+    tp.went[60:240:6, 0] = 1.0
+    tp.rung[250, 1], tp.went[250, 1] = 9, 1.0
+    tp.meta["closed"] = True
+    tp.write_meta()
+    common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0", "--front", "20"]
+    learn(args(["--run", str(tmp_path / "learn"), "--ckpt", str(tmp_path / "start.pt"), "--updates", "2", "--place-pay", "1", *common]))
+    rows = [json.loads(x) for x in (tmp_path / "learn" / "learn.jsonl").read_text().splitlines()]
+    assert [r for r in rows if "kept_front" in r] == [{"kept_front": "A0", "body": 1, "at": 250, "place": 9}] and len(list((pool / "front").glob("*.npz"))) == 1
+    assert rows[-1]["front"] == 1 and rows[-1]["stepped"][5] == 30 and rows[-1]["stepped"][9] == 1
+
+
 def test_the_forecast_is_asked_what_the_pads_led_to_up_to_a_death_and_never_past_a_seam():
     B, P, T = 5, 2, 20
     L = P + T + 1

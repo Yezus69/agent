@@ -229,7 +229,7 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8))
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -291,19 +291,20 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, rng, B, T, P, workers=16):
-        self.tapes, self.kept, self.rng, self.size, self.stop = tapes, kept, rng, (B, T, P), False
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16):
+        self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
     def batch(self):
         B, T, P = self.size
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
-        k = min(len(self.kept), B // 8)
-        picks = pick_windows(live, self.rng, B - k, T, P) if live else None
+        k, f = min(len(self.kept), B // 8), min(len(self.front), B // 8)
+        picks = pick_windows(live, self.rng, B - k - f, T, P) if live else None
         if picks is None:
             return None
-        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)])
+        return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
+                             [self.front.window(self.rng, T, P) for _ in range(f)])
 
     def run(self):
         while not self.stop:
@@ -366,7 +367,7 @@ def learn(a):
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
-    kept, places = Kept(pool / "kept"), Places(pool / "places")
+    kept, places, front, stepped = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front"), np.zeros(256, np.int64)
     tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
@@ -400,6 +401,12 @@ def learn(a):
                 for at in r[np.asarray(tp.read("ev", r % tp.c, b))[:, 0] > 0]:
                     if kept.offer(tp, int(b), int(at), P + 4 * T):
                         jsonl(run / "learn.jsonl", {"kept_objective": name, "body": int(b), "at": int(at)})
+                went, rung = np.asarray(tp.read("went", r % tp.c, b), np.float32), np.asarray(tp.read("rung", r % tp.c, b), np.int64)
+                for at in r[went > 0]:
+                    k = int(rung[at - r[0]])
+                    stepped[k] += 1
+                    if a.front and stepped[k] * a.front <= stepped.max() and front.offer(tp, int(b), int(at), P + 4 * T):
+                        jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
 
     def state():
@@ -413,7 +420,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, rng, B, T, P)
+    loader = Loader(tapes, kept, front, rng, B, T, P)
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -462,7 +469,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "places": len(places)} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
@@ -508,6 +515,7 @@ def args(argv=None):
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--place-pay", type=float, default=0.0, help="price of a place on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places), and a tick is paid the change of that reading, eased over 0.8 s, both signs, never across a dark run; falling back costs what going on paid")
+    g.add_argument("--front", type=float, default=0.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front), and a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
     g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")
     g.add_argument("--wonder-pay", type=float, default=0.0, help="price a tick of what the network's own model cannot agree on, inside the deepest scene only: six small heads on the rolled latent each forecast how the network's state will have changed 1.6 s on under the pads on the tape (fitted in the learner beside the forecast, on a fixed random view of that change), and a tick is paid their disagreement over its typical value there. The parking spots read lowest (the pit under the lift 0.42 of a running tick), a camera turn on the spot under running (0.75), the tilting bridge and the far bank highest (1.2 to 1.6; R999). Outside the deepest scene the model knows least and nothing is paid, or the fleet would go back out")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
