@@ -296,6 +296,7 @@ def snap(a):
     take([n0 + i for i in rng.permutation(len(screens))], a.screen, "screen")
     top = max([k for k in np.unique(high) if (high >= k).sum() >= a.mass] or [0])
     take([i for i in rng.permutation(n0) if high[i] >= top and top > 0], a.n // 3, "top")
+    take([i for i in rng.permutation(n0) if high[i] >= top and top > 0 and argmax[i] == 0], a.n // 6, "beyond")  # past the furthest place the reader knows: it reads nothing there yet
     take([i for i in rng.permutation(n0) if front[i]], a.n // 6, "front")
     take([i for i in rng.permutation(n0) if argmax[i] > 0], a.n // 3, "even")
     take(np.argsort(-awe)[:int(np.isfinite(awe).sum())], a.n // 6, "wonder")
@@ -313,7 +314,7 @@ def snap(a):
         tok = tp.frames(np.arange(t - keep + 1, t + 1) % tp.c, b)
         np.savez(out / f"{stamp}-{actor.name}-{b}-{t}.npz", tok=tok, frames=np.stack(fs), run=str(run), actor=actor.name, body=b, t=t, kind=kind, phi=np.float32(phi[i]), ent=np.float32(ent[i]))
         made += 1
-    print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "top": int(top), "screens": len(screens), "kinds": {k: sum(x == k for _, x in picked) for k in ("screen", "top", "front", "wonder", "far", "unsure", "even")}}))
+    print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "top": int(top), "screens": len(screens), "kinds": {k: sum(x == k for _, x in picked) for k in ("screen", "top", "beyond", "front", "wonder", "far", "unsure", "even")}}))
 
 
 def ask(a):
