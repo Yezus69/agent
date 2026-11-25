@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
                              Tape, TwoHot, act_loss, bridge_loss, depth_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
@@ -277,6 +277,8 @@ def _play(a):
                         got = torch.load(f, map_location=dev, weights_only=False)
                         net.load_state_dict(got["net"])
                         pol_mt, pol_up = modified, got["updates"]
+                        if got.get("readable") is not None:
+                            ladder.readable(got["readable"])
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -464,7 +466,8 @@ def learn(a):
                 "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "ladder": places.goal}
 
     def pub():
-        publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal}, pool / "policy.pt")
+        publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
+                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)]}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
     if s0.get("ladder") is not None:
@@ -494,7 +497,8 @@ def learn(a):
                     l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth, q=q)
                     l_b, st_b = bridge_loss(net, th, h, bt, P, q, gen=gen_im, roll=True) if practice else (0.0, {})
                     l_a, st_a = act_loss(net, h, bt, P, gen=gen_im) if a.act > 0 else (0.0, {})
-                    l_dr, st_dr = dream_loss(net, th, h, bt, P, q, a.gamma, a.lam, gen_im, a.dream_roots, a.dream_samples) if a.dream > 0 else (0.0, {})
+                    l_dr, st_dr = dream_loss(net, th, h, bt, P, q, max(adv_sd or 1.0, 0.05 * min(p for p in prices.values() if p > 0)), a.gamma, a.lam, gen_im, a.dream_roots,
+                                             a.dream_samples, a.dream_kl) if a.dream > 0 else (0.0, {})
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_d + l_p + l_w + l_b + a.act * l_a + l_dr
@@ -590,11 +594,12 @@ def args(argv=None):
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
     g.add_argument("--act", type=float, default=0.0, help="weight of the action contrast: from each start the real pads must explain the brain's real later state, read through the bridge, better than other starts' pads (a world model taught only along the policy's own pads can ignore them); with --act or --dream the bridge, rew and cont heads are taught along the real pads and into the roll")
-    g.add_argument("--dream", type=float, default=0.0, help="practice in imagination: from real decisions the learner imagines futures in its roll, the policy acting through the bridge with imagination's correction (delta) added, priced by the roll's pay and survival heads and the wonder-free critic; delta learns by REINFORCE with a leave-one-out baseline and a KL to the policy, and this much of it leans the real policy's anchor (0: none)")
+    g.add_argument("--dream", type=float, default=0.0, help="practice in imagination: from real decisions the learner imagines futures in its roll, the policy acting through the bridge with imagination's correction (delta) added, priced by the roll's pay and survival heads and the wonder-free critic; delta learns by REINFORCE with a leave-one-out baseline and a KL to the policy, and this much of it, times its trust (how well the credit it implies has agreed with what really happened, against the real credit head's agreement), leans the real policy's anchor (0: none)")
     g.add_argument("--dream-roots", type=int, default=32, help="real decisions a window imagines from")
     g.add_argument("--dream-samples", type=int, default=8, help="futures imagined from each of them (the baseline leaves one out)")
     g.add_argument("--dream-budget", type=float, default=2.0, help="the most imagination's correction may lean any part of the pad, in logits")
     g.add_argument("--dream-lr", type=float, default=1e-4, help="learning rate of imagination's correction")
+    g.add_argument("--dream-kl", type=float, default=0.1, help="how hard imagination's correction is held to the policy (0.1 = 1/tilt: a decision imagined one sd of real advantage better leans as far as the credit head leans one really one sd better)")
     g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
     g.add_argument("--clear-cursors", type=int, default=0, help="1: count every tape row as new (a dry run of the learner on tapes it has read before)")
     g.add_argument("--gamma", type=float, default=0.995)

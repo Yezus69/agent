@@ -195,9 +195,13 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     holds, so the learner corrects for it and never anchors the policy on it; exams and controls refuse it); a world model that must use the pads
     (`act_loss`, `--act`; with `--act` or `--dream` the bridge and the per-tick pay and survival heads `im.rew`, `im.cont` are taught along the real pads
     and into the roll); and Dreamer's actor in the roll (`dream_loss`, `--dream`): from real decisions the learner imagines futures 16 ticks long, the
-    policy acting through the bridge plus imagination's correction `im.delta`, priced by `im.rew`, `im.cont` and the wonder-free critic `im.vx`; delta
-    learns by REINFORCE with a leave-one-out baseline (a roll blind to the pads gives it no push) and a KL to the policy, and leans the real policy's
-    anchor by `--dream` x delta, capped at `--dream-budget` logits. The single-decision branches and their trust reads of 11-25 morning are at 276782ca.
+    policy acting through the bridge plus imagination's correction `im.delta` (read on the brain's state, as the policy is), priced by `im.rew`,
+    `im.cont` and the wonder-free critic `im.vx`; delta learns by REINFORCE with a leave-one-out baseline (a roll blind to the pads gives it no push) in
+    the credit head's units, held to the policy by `--dream-kl` (0.1 = 1/tilt), and leans the real policy's anchor by `--dream` x trust x delta, capped
+    at `--dream-budget` logits; trust is the running correlation of the credit delta implies with what really happened, over the real credit head's
+    (`im.agree`). The single-decision branches and their trust reads of 11-25 morning are at 276782ca. Two general fixes of 11-25: the actor's ladder
+    steps over a place the reader cannot read yet (fewer than 3 placed files; the learner publishes the readable places), and the wonder pay is withheld
+    in proportion to how little the picture moves (a pause, a menu or a load is a frozen picture: leg 8 paused 24% of its course ticks).
     The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.

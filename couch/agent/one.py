@@ -238,6 +238,17 @@ class Ladder:
     def __init__(self, n):
         self.at, self.top, self.read, self.held = (np.zeros(n, np.int64) for _ in range(4))
         self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
+        self.nxt, self.prv = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1)
+
+    def readable(self, places):
+        """The places the reader can read (the store holds NAMED files of each, and 0): a step on or back goes to the next readable place, over the others."""
+        ok = np.zeros(PLACES, bool)
+        ok[[int(k) for k in places if 0 <= int(k) < PLACES]] = True
+        ok[0] = True
+        idx, ks = np.flatnonzero(ok), np.arange(PLACES)
+        j, i = np.searchsorted(idx, ks, side="right"), np.searchsorted(idx, ks, side="left") - 1
+        self.nxt = np.where(j < len(idx), idx[np.minimum(j, len(idx) - 1)], ks + 1)
+        self.prv = np.where(i >= 0, idx[np.maximum(i, 0)], ks - 1)
 
     def reset(self):
         """A new goal or a renumbered ladder: every body starts over, once anywhere it is read steadily (LONG reads), and nothing is furthest yet."""
@@ -253,10 +264,11 @@ class Ladder:
         self.held = np.where(seen, np.where(read == self.read, self.held + 1, 1), np.where(lit, 0, self.held))
         self.read = np.where(seen, read, self.read)
         r, firm = self.read, seen & (self.held >= HOLD)
+        nx, pv = self.nxt[np.clip(self.at, 0, PLACES - 1)], self.prv[np.clip(self.at, 0, PLACES - 1)]
         start = firm & self.fresh & ((r <= np.maximum(self.top, 1)) | (self.anywhere & (self.held >= LONG)))
-        near = firm & ~self.fresh & ((r == self.at - 1) | ((r == self.at + 1) & (self.other <= RECENT)))
-        down = firm & ~self.fresh & (r < self.at - 1) & (self.held >= LONG)
-        jump = firm & ~start & (r > self.at + 1) & (self.held >= STUCK)
+        near = firm & ~self.fresh & ((r == pv) | ((r == nx) & (self.other <= RECENT)))
+        down = firm & ~self.fresh & (r < pv) & (self.held >= LONG)
+        jump = firm & ~start & (r > nx) & (self.held >= STUCK)
         went = np.where(near | down, r - self.at, 0)
         self.at = np.where(start | near | down | jump, r, self.at)
         self.other = np.where(start | near | down | jump, 0, self.other)
@@ -345,9 +357,10 @@ class Bursts:
 class Imagine(nn.Module):
     """Practice in imagination. bridge reads a rolled latent as the brain's state of the imagined tick (residual on the root's real state, so it starts as a copy);
     vx is a critic of every pay but wonder (real rows only); rew and cont read, at each rolled tick, the pay of the tick and whether the life goes on (taught along the
-    real pads and into the roll, so the roll must carry what the pads do to the pay); delta is imagination's correction of the policy's odds, zero at first: it is
-    trained on imagined play only and leans the real policy's anchor. Buffers: copy_err (how far the brain's state moves in k ticks), ret_scale (the spread of
-    imagined returns)."""
+    real pads and into the roll, so the roll must carry what the pads do to the pay); delta is imagination's correction of the policy's odds, zero at first, read on
+    the brain's state as the policy is (the real state at real rows, the bridge's at imagined ticks): it is trained on imagined play only and leans the real
+    policy's anchor. Buffers: copy_err (how far the brain's state moves in k ticks); agree (running correlations, with what really happened at each trained row, of
+    the credit delta implies and of the credit the real credit head gives: how far delta may lean real play is the first over the second)."""
 
     def __init__(self, d):
         super().__init__()
@@ -355,14 +368,17 @@ class Imagine(nn.Module):
         self.vx = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         self.rew = nn.Sequential(nn.Linear(ROLL, 256), nn.GELU(), nn.Linear(256, BINS))
         self.cont = nn.Sequential(nn.Linear(ROLL, 128), nn.GELU(), nn.Linear(128, 1))
-        self.delta = nn.Sequential(nn.Linear(ROLL, 512), nn.GELU(), nn.Linear(512, NA + 1))
+        self.delta = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
         for m in (self.bridge[-1], self.vx[-1], self.rew[-1], self.cont[-1], self.delta[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         with torch.no_grad():
             self.cont[-1].bias.fill_(5.0)
         self.register_buffer("copy_err", torch.zeros(DREAM + 1))
-        self.register_buffer("ret_scale", torch.zeros(()))
+        self.register_buffer("agree", torch.zeros(2))
+
+    def trust(self):
+        return float((self.agree[0] / self.agree[1].clamp(min=0.01)).clamp(0.0, 1.0))
 
     def lift(self, h0, s):
         return h0 + self.bridge(s)
@@ -818,6 +834,10 @@ def bridge_loss(net, th, h, bt, P, q, anchors=24, gen=None, roll=False):
             got = th.mean(r_lg)[same]
             st |= {"m_rew": float(l_rew[same].mean()), "m_cont": float(l_cont[same].mean()), "m_rew_r2": float(1 - (got - rx[same]).square().mean() / rx[same].var().clamp(min=1e-9)),
                    "m_ends": float(1 - went_on[same].mean())}
+            whole16 = same.all(-1)
+            if int(whole16.sum()) > 8:
+                g16, w16 = th.mean(r_lg).sum(-1)[whole16], rx.sum(-1)[whole16]
+                st["m_rew16_r2"] = float(1 - (g16 - w16).square().mean() / w16.var().clamp(min=1e-9))
         copy_kl = kl_full(truth, net.act(h0[:, :, None].expand_as(target), ef, since), net.floor)
         for k in (1, 4, 8, 16):
             m = valid[..., k - 1]
@@ -859,12 +879,13 @@ def act_loss(net, h, bt, P, anchors=24, others=7, gen=None, temp=1.0, ticks=(4, 
     return loss / len(ticks), {"a_loss": float(loss) / len(ticks), "a_right": right / max(n, 1), "a_chance": 1.0 / (others + 1)}
 
 
-def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, samples=8, kl_w=1.0):
+def dream_loss(net, th, h, bt, P, q, sigma=1.0, gamma=0.995, lam=0.95, gen=None, roots=32, samples=8, kl_w=0.1):
     """Practice in imagination (Dreamer's actor in the roll; the baseline leaves one out, as RLOO does). From real decisions of the trained ticks, `samples` futures
     of DREAM ticks each are imagined: the policy reads the bridge's state of each imagined tick, imagination's correction (delta) is added to its odds, and the pad is
     drawn as the actor draws it (switch or hold, ef and since kept). rew and cont price each tick, the wonder-free critic the end; lambda-returns. Only delta learns:
     each imagined decision by its return over its critic, less the same over the other futures from its root (a roll blind to the pads gives every future the same
-    return and delta no push), held to the policy by their KL."""
+    return and delta no push), in the credit head's units (sigma, the learner's spread of real advantages), held to the policy by their KL as the anchor holds it
+    (kl_w 0.1 = 1/tilt: a decision imagined one sd better leans as far as the credit head leans one really one sd better)."""
     B, L = bt["lit"].shape
     T, dev = L - P - 1, h.device
     elig = q["valid"] & q["f"] & bt["pg"][:, None]
@@ -886,7 +907,7 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
             base = net.act(hk, ef, since.clamp(max=255)).float()
             vs.append(th.mean(net.im.vx(hk)))
         with torch.autocast(dev.type, enabled=False):
-            dl = net.im.delta(s).float()
+            dl = net.im.delta(hk).float()
             lg = base + dl
             p, bb, sw = policy(lg, net.floor)
         with torch.no_grad():
@@ -894,7 +915,7 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
             drawn = torch.cat([torch.multinomial(p, 1, generator=gen), (torch.rand(len(s), NB, device=dev, generator=gen) < bb).long()], -1).to(pad.dtype)
             pad = torch.where(switch[:, None], drawn, pad)
         lps.append(choice_logp(p, bb, sw, pad, switch))
-        kls.append(kl_full(probs(base, net.floor), lg, net.floor))
+        kls.append(kl_probs(probs(base, net.floor), lg, net.floor))
         dl0 = dl if k == 0 else dl0
         with torch.no_grad(), torch.autocast(dev.type, enabled=False):
             since = torch.where(switch, 1, since + 1)
@@ -913,16 +934,14 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
         g = (ret - v[:, :-1]).view(R, S, DREAM)
         adv = (g - (g.sum(1, keepdim=True) - g) / (S - 1)).view(R * S, DREAM)
         reach = torch.cat([torch.ones_like(c[:, :1]), (gamma * c[:, :-1]).cumprod(1)], 1)
-        spread = (ret[:, 0].quantile(0.95) - ret[:, 0].quantile(0.05)).clamp(min=1e-6)
-        net.im.ret_scale.copy_(spread if net.im.ret_scale == 0 else net.im.ret_scale.lerp(spread, 0.01))
-        scale = net.im.ret_scale.clamp(min=1.0)
+        scale = float(sigma)
         first = ret[:, 0].view(R, S)
     lp, kl = torch.stack(lps, 1), torch.stack(kls, 1)
     loss = (reach * (kl_w * kl - adv / scale * lp)).mean()
     with torch.no_grad():
-        st = {"d_loss": float(loss), "d_kl": float((reach * kl).mean()), "d_adv_abs": float((adv.abs() * reach).mean() / scale), "d_scale": float(scale), "d_roots": R,
-              "d_spread": float(first.std(1).mean() / first.mean(1).std().clamp(min=1e-9)), "d_delta_abs": float(dl0.detach().abs().mean()), "d_ret": float(ret[:, 0].mean()),
-              "d_rew": float(r.sum(1).mean()), "d_ends": float(1 - c.prod(1).mean())}
+        st = {"dr_loss": float(loss), "dr_kl": float((reach * kl).mean()), "dr_adv_abs": float((adv.abs() * reach).mean() / scale), "dr_roots": R,
+              "dr_spread": float(first.std(1).mean() / first.mean(1).std().clamp(min=1e-9)), "dr_delta_abs": float(dl0.detach().abs().mean()), "dr_ret": float(ret[:, 0].mean()),
+              "dr_rew": float(r.sum(1).mean()), "dr_ends": float(1 - c.prod(1).mean())}
     return loss, st
 
 
@@ -1284,13 +1303,11 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
     ef = (pad[..., 1:] > 0).float().unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
     sw = bt["fresh"][:, now]
-    given = forced(bt["mu"][:, now, NA].float())
     with torch.autocast(h.device.type, enabled=False):
         h = h.float()
         still = h.detach()
         vlg, worth = net.v(still[:, P:]), net.u(still[:, now])
-        lg, held = (torch.cat((x[..., :NA], torch.where(given, torch.where(sw, 10.0, -10.0), x[..., NA])[..., None]), -1)
-                    for x in (net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])))
+        lg, held = net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     gain = strides(depth)[:, now] if depth is not None else 0.0
@@ -1301,7 +1318,9 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
             deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
             if deep.any() and track:
                 net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
-            awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep
+            moved = (bt["tok"][:, nxt].float() - bt["tok"][:, now].float()).abs().mean((-3, -2, -1))
+            typical = torch.quantile(moved[deep].float(), 0.75) if int(deep.sum()) > 8 else moved.new_ones(())
+            awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep * (moved / typical.clamp(min=1e-6)).clamp(max=1.0)
     r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["depth"] * gain + priced(prices)["wonder"] * awe
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, rx=r - priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), gain=gain, went=went, awe=awe)
@@ -1349,11 +1368,21 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     d_st = {}
     if w_dream > 0 and paid:
         with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
-            dl = net.im.delta(torch.tanh(net.roll_in(h.float().detach()[:, P:P + T]))).float().clamp(-budget, budget) * w_dream * bt["pg"][:, None, None]
-            lean = lean + dl
-            x, y, m = (dl * score).sum(-1), adv_x / max(adv_sd, 0.05 * min(paid)), own * drew > 0
-            corr = float(torch.corrcoef(torch.stack([x[m], y[m]]))[0, 1]) if int(m.sum()) > 8 and float(x[m].std()) > 0 else 0.0
-            d_st = {"d_lean_abs": float((dl.abs().mean(-1) * dm).sum() / nd), "d_corr": corr}
+            dl = net.im.delta(h.float().detach()[:, P:P + T]).float() * bt["pg"][:, None, None]
+            y, m = adv_x / max(adv_sd, 0.05 * min(paid)), own * drew > 0
+
+            def corr(x):
+                return torch.corrcoef(torch.stack([x[m], y[m]]))[0, 1] if int(m.sum()) > 8 and float(x[m].std()) > 0 and float(y[m].std()) > 0 else None
+
+            c_d, c_u = corr((dl * score).sum(-1)), corr((q["u"].detach() * score).sum(-1))
+            if c_d is not None and c_u is not None and bool(torch.isfinite(c_d) & torch.isfinite(c_u)):
+                net.im.agree.lerp_(torch.stack([c_d, c_u]).float(), 0.002)
+            trust = net.im.trust()
+            push = (w_dream * trust * dl).clamp(-budget, budget)
+            lean = lean + push
+            d_st = {"dr_delta_real": float((dl.abs().mean(-1) * dm).sum() / nd), "dr_lean_abs": float((push.abs().mean(-1) * dm).sum() / nd),
+                    "dr_corr": float(c_d) if c_d is not None else 0.0, "u_corr": float(c_u) if c_u is not None else 0.0, "dr_agree": float(net.im.agree[0]),
+                    "u_agree": float(net.im.agree[1]), "dr_trust": trust}
     kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd

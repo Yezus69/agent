@@ -295,13 +295,13 @@ def test_a_pad_something_else_held_or_drew_teaches_the_switch_nothing():
     net, th = lively(Net("S")), TwoHot()
     h = torch.randn(1, L, net.d)
     q = parts(net, th, bt, h, P, PRICES, 0.99)
-    assert abs(float(q["lp"][0, 0]) - float(torch.log(torch.tensor(0.99)))) < 1e-3
+    assert abs(float(q["lp"][0, 0]) - float(torch.log(1 - policy(q["lg"][0, 0])[2]))) < 1e-5 and float(q["lp"][0, 0]) < -0.02
     assert abs(float(q["lp"][0, 1]) - float(torch.log(1 - policy(q["lg"][0, 1])[2]))) < 1e-5 and float(q["lp"][0, 1]) < -0.02
-    grad, = torch.autograd.grad(q["lp"][0, 0], net.sw.bias, retain_graph=True)
-    assert grad.abs().sum() == 0
-    held = probs(q["lg"]).detach()
-    held[0, 0, NA] = 0.005
-    assert float(kl_probs(held, q["lg"])[0, 0].abs()) < 1e-5 and float(kl_probs(held, q["lg"] + 1.0)[0, 0]) > 0
+    played = probs(q["held"]).detach()
+    played[0, 0, NA] = 0.005
+    grad, = torch.autograd.grad(kl_probs(played, q["held"])[0, 0], net.sw.bias, retain_graph=True)
+    assert grad.abs().sum() < 1e-7
+    assert float(kl_probs(played, q["held"])[0, 0].abs()) < 1e-5 and float(kl_probs(played, q["held"] + 1.0)[0, 0]) > 0
 
 
 def test_forecast_pairs_never_cross_a_death_a_restart_a_dropped_pad_or_a_dark_end():
@@ -984,25 +984,28 @@ def test_retiring_frontier_clips_under_a_drawing_learner_never_breaks_its_batch(
 
 def test_a_burst_draws_its_first_tick_uniformly_holds_the_rest_and_marks_both_on_the_tape():
     from couch.agent.one import DRAWN, HELD, Bursts
-    n = 64
-    bu = Bursts(n, 0.3, 8, seed=3, half=True)
-    seen_start, seen_hold, lengths, run = 0, 0, [], np.zeros(n, np.int64)
-    for t in range(400):
+    n, most = 64, 32
+    bu = Bursts(n, 0.3, most, seed=3, half=True)
+    lengths, cells, run = [], [], np.zeros(n, np.int64)
+    for t in range(6000):
         pad = np.tile(np.array([22] + [1] + [0] * (NB - 1), np.uint8), (n, 1))
         mu = np.full((n, NA + 1), 0.5, np.float16)
-        fresh = np.zeros(n, bool)
         was = bu.left.copy()
-        out, fr, busy = bu.step(pad, fresh, mu)
-        start = (mu[:, NA] == np.float16(DRAWN))
-        hold = (mu[:, NA] == np.float16(HELD))
-        assert not (start | hold)[1::2].any() and np.array_equal(out[1::2], pad[1::2]) and not fr[1::2].any()
-        assert np.array_equal(fr, start) and np.array_equal(busy, start | hold) and np.array_equal(hold, was > 0)
+        out, fr, busy = bu.step(pad, np.ones(n, bool), mu)
+        start, hold = mu[:, NA] == np.float16(DRAWN), mu[:, NA] == np.float16(HELD)
+        assert not (start | hold)[1::2].any() and np.array_equal(out[1::2], pad[1::2]) and fr[1::2].all()
+        assert np.array_equal(fr, ~hold) and np.array_equal(busy, start | hold) and np.array_equal(hold, was > 0)
         assert np.allclose(mu[start, :STICK].astype(np.float32), 1 / STICK, atol=1e-4) and (out[start, 1:] == pad[start, 1:]).all()
         assert np.allclose(mu[~start, :STICK].astype(np.float32), 0.5)
-        lengths += list(run[start & (run > 0)])
-        run = np.where(start, 1, np.where(hold, run + 1, run))
-        seen_start, seen_hold = seen_start + int(start.sum()), seen_hold + int(hold.sum())
-    assert seen_start > 100 and seen_hold > 0 and len({int(c) for c in range(STICK)}) == STICK
+        ended = (run > 0) & ~hold
+        lengths += list(run[ended])
+        cells += list(out[start, 0])
+        run = np.where(start, 1, np.where(hold, run + 1, 0))
+    k = np.arange(1, most + 1)
+    z = 1.0 / k ** 2 / np.sum(1.0 / k ** 2)
+    lengths = np.array(lengths)
+    assert len(lengths) > 5000 and lengths.max() <= most and abs(lengths.mean() - (k * z).sum()) < 0.15 and abs((lengths == 1).mean() - z[0]) < 0.03
+    assert set(int(c) for c in cells) == set(range(STICK))
     import couch.agent.one as one
     assert one.forced(torch.tensor(float(np.float16(DRAWN)))) and one.forced(torch.tensor(float(np.float16(HELD)))) and not one.forced(torch.tensor(0.99))
 
@@ -1016,41 +1019,31 @@ def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_
     bt["fresh"][:] = False
     with torch.no_grad():
         h = unroll(net, bt)
-        q = parts(net, th, bt, h, P, PRICES, 0.995)
-        own = probs(q["held"], net.floor)
+        own = probs(parts(net, th, bt, h, P, PRICES, 0.995)["held"], net.floor)
     j, b = 5, 0
     cell = int(own[b, j, :STICK].argmin())
     bt["pad"][b, P + j, 0] = cell
     bt["fresh"][b, P + j] = True
-    mu = own.clone()
-    mu[b, j, :STICK] = 1.0 / STICK
-    mu[b, j, NA] = DRAWN
-    bt["mu"] = torch.zeros(2, P + T + 1, NA + 1)
-    bt["mu"][:, P:P + T] = mu.to(torch.float16).float()
 
-    def row_kl(marked):
-        m = bt["mu"].clone()
-        if not marked:
-            m[b, P + j, NA] = 0.6
-        w = dict(bt, mu=m)
+    def run(stick, switch):
+        mu = own.clone()
+        mu[b, j, :STICK] = stick
+        mu[b, j, NA] = switch
+        w = dict(bt, mu=torch.zeros(2, P + T + 1, NA + 1))
+        w["mu"][:, P:P + T] = mu.to(torch.float16).float()
         with torch.no_grad():
-            qq = parts(net, th, w, h, P, PRICES, 0.995)
-        loss, st = rl_loss(net, th, w, h, P, PRICES, kl_w=1.0, ent_w=0.0, tilt=0.0, q=qq)
-        mm = w["mu"][:, P:P + T].float()
-        from couch.agent.one import logp_probs
-        lmu = logp_probs(mm, qq["a"], qq["sw"])
-        rho = (qq["lp"] - lmu).exp()[b, j]
-        return st, float(rho), qq
+            q = parts(net, th, w, h, P, PRICES, 0.995)
+            return rl_loss(net, th, w, h, P, PRICES, kl_w=1.0, ent_w=0.0, tilt=0.0, q=q)[1], q
 
-    st, rho, qq = row_kl(True)
-    want = float(own[b, j, cell] * STICK * 0.99 / DRAWN)
-    assert abs(rho - want) / want < 0.05 and rho < 0.5 and st["bursts"] == 1.0
-    from couch.agent.one import kl_probs, tilted
-    burst = qq["sw"] & ((bt["mu"][:, P:P + T, NA] - DRAWN).abs() < 1e-3)
-    played = torch.where(burst[..., None], torch.cat([own[..., :NA], bt["mu"][:, P:P + T, NA:]], -1), bt["mu"][:, P:P + T])
-    assert float(kl_probs(tilted(played, torch.zeros(2, T, NA + 1)), qq["held"], net.floor)[b, j]) < 1e-3
-    pulled = float(kl_probs(bt["mu"][:, P:P + T], qq["held"], net.floor)[b, j])
-    assert pulled > 0.5
+    uniform = torch.full((STICK,), 1.0 / STICK)
+    st, q = run(uniform, DRAWN)
+    s_pi = policy(q["lg"][b, j])[2]
+    want = float(s_pi * own[b, j, cell] * STICK / DRAWN)
+    assert st["bursts"] == 1.0 and abs(st["burst_rho"] - want) / want < 0.03 and st["burst_rho"] < 0.5
+    st_own, _ = run(own[b, j, :STICK], DRAWN)
+    assert abs(st_own["kl"] - st["kl"]) < 1e-6 and st["kl"] < 1e-4
+    st_plain, _ = run(uniform, 0.6)
+    assert st_plain["bursts"] == 0.0 and st_plain["kl"] > st["kl"] + 1e-3
 
 
 def test_imagination_trains_only_its_correction_and_a_roll_blind_to_the_pads_gives_it_no_push():
@@ -1076,8 +1069,47 @@ def test_imagination_trains_only_its_correction_and_a_roll_blind_to_the_pads_giv
     sighted, st = grads(False)
     blind, st_b = grads(True)
     assert all(float(v.abs().sum()) == 0 for n, v in sighted.items() if not n.startswith("im.delta.")), [n for n, v in sighted.items() if float(v.abs().sum()) and not n.startswith("im.delta.")]
-    assert float(sighted["im.delta.2.weight"].abs().sum()) > 0 and st["d_adv_abs"] > 0
-    assert float(blind["im.delta.2.weight"].abs().max()) < 1e-6 and st_b["d_adv_abs"] < 1e-6 and st_b["d_spread"] < 1e-4
+    assert float(sighted["im.delta.2.weight"].abs().sum()) > 0 and st["dr_adv_abs"] > 0
+    assert float(blind["im.delta.2.weight"].abs().max()) < 1e-6 and st_b["dr_adv_abs"] < 1e-6 and st_b["dr_spread"] < 1e-4
+
+
+def test_imagination_pushes_its_correction_toward_the_cell_whose_imagined_pay_is_higher_and_with_no_advantage_its_kl_pulls_it_back():
+    from couch.agent.one import dream_loss
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5)
+    torch.manual_seed(0)
+    net, th = lively(Net("S")), TwoHot()
+    h = unroll(net, bt).detach()
+    q = parts(net, th, bt, h, SPAN, star, 0.995, depth_loss(net, bt)[1])
+    c = 22
+
+    class Roll(torch.nn.Module):
+        def __init__(self, paid):
+            super().__init__()
+            self.paid = paid
+
+        def forward(self, x, s):
+            s = s.clone()
+            s[:, 0] = x[:, c] * 4.0 if self.paid else 0.0
+            return s
+
+    class Rew(torch.nn.Module):
+        def forward(self, s):
+            return -(th.bins - torch.log1p(s[..., :1].clamp(min=0) / 4.0)).square() * 50.0
+
+    net.im.rew = Rew()
+    net.roll = Roll(True)
+    loss, st = dream_loss(net, th, h, bt, SPAN, q, sigma=0.1, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
+    g, = torch.autograd.grad(loss, net.im.delta[-1].bias)
+    assert st["dr_adv_abs"] > 0 and float(g[c]) < 0 and int(g[:STICK].argmin()) == c, (g[c], g[:STICK].min())
+    net.roll = Roll(False)
+    with torch.no_grad():
+        net.im.delta[-1].bias.normal_()
+    b0 = net.im.delta[-1].bias.detach().clone()
+    loss, st = dream_loss(net, th, h, bt, SPAN, q, sigma=0.1, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
+    g, = torch.autograd.grad(loss, net.im.delta[-1].bias)
+    assert st["dr_adv_abs"] < 1e-6 and float((g[:STICK] * (b0[:STICK] - b0[:STICK].mean())).sum()) > 0 and float((g[STICK:] * b0[STICK:]).sum()) > 0
 
 
 def test_at_no_correction_the_dream_lean_changes_nothing_and_a_correction_leans_only_the_policy():
@@ -1091,6 +1123,7 @@ def test_at_no_correction_the_dream_lean_changes_nothing_and_a_correction_leans_
         if drawn:
             with torch.no_grad():
                 net.im.delta[-1].weight.normal_()
+                net.im.agree.copy_(torch.tensor([0.05, 0.03]))
         h = unroll(net, bt)
         depth = depth_loss(net, bt)[1]
         q = parts(net, th, bt, h, SPAN, star, 0.995, depth)
@@ -1102,6 +1135,30 @@ def test_at_no_correction_the_dream_lean_changes_nothing_and_a_correction_leans_
     changed = [n for n in off if not torch.allclose(off[n], leaned[n], atol=1e-7)]
     assert changed and all(n.startswith(("pi.", "fast_", "eff.", "sw.", "hold_b", "inp_", "blocks.", "norm.", "mem", "enc.")) for n in changed), changed
     assert any(n.startswith(("pi.", "fast_")) for n in changed)
+
+
+def test_imagination_leans_real_play_only_as_far_as_its_credit_has_agreed_with_what_really_happened_against_the_credit_heads():
+    net = Net("S")
+    for got, want in (((0.0, 0.03), 0.0), ((-0.02, 0.03), 0.0), ((0.015, 0.03), 0.5), ((0.06, 0.03), 1.0), ((0.005, -0.01), 0.5)):
+        net.im.agree.copy_(torch.tensor(got))
+        assert abs(net.im.trust() - want) < 1e-6, (got, net.im.trust())
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5)
+    torch.manual_seed(0)
+    net, th = lively(Net("S")), TwoHot()
+    with torch.no_grad():
+        net.im.delta[-1].weight.normal_()
+        net.u[-1].weight.normal_()
+    h = unroll(net, bt)
+    depth = depth_loss(net, bt)[1]
+    q = parts(net, th, bt, h, SPAN, star, 0.995, depth)
+    st = rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, w_dream=1.0)[1]
+    assert 0.0 <= st["dr_trust"] < 0.05 and st["dr_lean_abs"] <= st["dr_trust"] * st["dr_delta_real"] + 1e-6 and st["dr_delta_real"] > 0 and float(net.im.agree.abs().sum()) > 0
+    with torch.no_grad():
+        net.im.agree.copy_(torch.tensor([-0.04, 0.03]))
+    st = rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, w_dream=1.0)[1]
+    assert st["dr_trust"] == 0.0 and st["dr_lean_abs"] == 0.0
 
 
 def test_the_model_of_imagination_is_taught_along_the_real_pads_the_pay_of_each_rolled_tick_and_into_the_roll_only_when_asked():
@@ -1284,3 +1341,43 @@ def test_the_credit_head_names_the_drawn_button_that_was_paid_and_the_anchor_lea
     assert u[STICK] > 0.6 and others.abs().max() < 0.3 and shuffled[STICK].abs() < 0.3, (u, shuffled)
     assert (leaned[..., STICK] > played[..., STICK] + 0.1).all() and (leaned[..., STICK + 1:NA] - played[..., STICK + 1:NA]).abs().max() < 0.15
     assert torch.allclose(leaned[..., :STICK].sum(-1), torch.ones(4, T), atol=1e-5) and torch.equal(tilted(played, torch.zeros_like(q["u"]))[..., STICK:], played[..., STICK:].clamp(1e-4, 1 - 1e-4))
+
+
+def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both_and_back_the_same_way():
+    lad, paid = Ladder(1), []
+
+    def see(r, n=1):
+        for _ in range(n):
+            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([False]), np.array([False]))[0]))
+        return int(lad.at[0])
+
+    lad.step(np.array([0]), np.array([True]), np.array([True]), np.array([False]))
+    lad.readable([1, 2, 4, 5])
+    assert see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 1
+    assert see(4, 3) == 4 and sum(paid) == 3 and see(5, 3) == 5 and sum(paid) == 4
+    assert see(4, 3) == 4 and see(2, 3) == 2 and sum(paid) == 1
+    lad.readable([1, 2, 3, 4, 5])
+    assert see(4, 10) == 2 and sum(paid) == 1 and see(3, 3) == 3 and see(4, 3) == 4 and sum(paid) == 3
+    plain = Ladder(1)
+    assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
+
+
+def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    still = slice(L // 2, L // 2 + 20)
+    bt["tok"][0, still] = bt["tok"][0, L // 2 - 1]
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5, wonder=1.0)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        y, whole, before, high = depths(net, bt)
+        net.depth.far.fill_(0.0)
+        net.guess_mean.fill_(1.0)
+        q = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
+    T = q["awe"].shape[1]
+    frozen_rows = [j for j in range(T) if L // 2 <= SPAN + j < L // 2 + 19]
+    moving_rows = [j for j in range(T - 16) if not (L // 2 - 1 <= SPAN + j < L // 2 + 20)]
+    assert len(frozen_rows) > 5 and float(q["awe"][0, frozen_rows].abs().max()) == 0.0
+    assert float(q["awe"][0, moving_rows].min()) > 0 and float(q["awe"][1, :T - 16].min()) > 0
