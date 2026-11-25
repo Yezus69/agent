@@ -240,11 +240,13 @@ def heat(seen, most):
 def sunk(logits, floor=0.01, margin=2.0):
     lo = math.log(floor / (1 - floor)) - margin
     cells = logits[..., :STICK].float().log_softmax(-1)
-    return F.relu(lo - logits[..., STICK:NA].float()).square().sum(-1) + F.relu(math.log(0.01 / STICK) - margin - cells).square().sum(-1)
+    return F.relu(lo - logits[..., STICK:NA].float()).square().sum(-1), F.relu(math.log(0.01 / STICK) - margin - cells).square().sum(-1)
 
 
 def tempered(logits, temp):
-    return torch.cat([logits[..., :NA] / temp[..., None], logits[..., NA:]], -1)
+    # the buttons only (11-25 review: the stick was half of tempering's distance from the policy, which the far rule reads as drift, and it gained nothing
+    # for B or Z; flattening the stick's top direction by 30-45% on the path risked falls)
+    return torch.cat([logits[..., :STICK], logits[..., STICK:NA] / temp[..., None], logits[..., NA:]], -1)
 
 
 class Progress:
@@ -909,12 +911,20 @@ def stack_windows(wins):
 
 class Kept:
     def __init__(self, path, sure=False):
-        self.dir, self.sure = Path(path), sure
+        self.dir, self.sure, self.at = Path(path), sure, {}
         self.dir.mkdir(parents=True, exist_ok=True)
         self.files = sorted(self.dir.glob("*.npz"))
 
     def ready(self):
         return [f for f in self.files if not self.sure or f.with_suffix(".ok").exists()]
+
+    def place(self, f):
+        if f not in self.at:
+            try:
+                self.at[f] = int(json.load(open(f.with_suffix(".ok"))).get("at", 0))
+            except (OSError, ValueError, TypeError):
+                self.at[f] = 0
+        return self.at[f]
 
     def __len__(self):
         return len(self.ready())
@@ -935,9 +945,9 @@ class Kept:
         self.files.append(name)
         return True
 
-    def window(self, rng, T, P, files=None):
+    def window(self, rng, T, P, files=None, odds=None):
         files = self.ready() if files is None else files
-        with np.load(files[rng.integers(len(files))]) as z:
+        with np.load(files[rng.integers(len(files)) if odds is None else rng.choice(len(files), p=odds)]) as z:
             clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
             pg = bool(z["pg"])
         clip["mu"] = wide_mu(clip["mu"])
@@ -1074,7 +1084,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
     ref = (mask over windows, odds): windows replayed from an earlier run, where
@@ -1121,8 +1131,9 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    l_alive = (sunk(q["lg"], net.floor) * dm).sum() / nd
-    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + alive_w * l_alive
+    buttons, cells = sunk(q["lg"], net.floor)
+    l_alive, l_cells = (buttons * dm).sum() / nd, (cells * dm).sum() / nd
+    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + alive_w * l_alive + (alive_w if stick_w is None else stick_w) * l_cells
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
@@ -1137,5 +1148,5 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
         st["awe"] = float((q["awe"] * vm).sum() / nv)
         st["effort"] = float((q["effort"] * vm).sum() / nv)
-        st["sunk"] = float(l_alive)
+        st["sunk"], st["sunk_stick"] = float(l_alive), float(l_cells)
     return loss, st

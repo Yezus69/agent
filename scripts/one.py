@@ -134,8 +134,8 @@ def _play(a):
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
-    if a.bold > 1 and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--bold is for learning actors only: an exam or a control plays its policy as it is")
+    if a.bold > 1 and (a.rt or (pool is None and not a.reader_from)):
+        raise SystemExit("--bold needs the fleet's count of play at each place: a learning actor, or a frozen control that reads the learners' pool (--reader-from), so that an hour's gate compares like with like; an exam plays its policy as it is")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     sims = run / "sims"
@@ -356,7 +356,11 @@ class Loader:
         old = self.pick(self.replay, r) if r > 0 else []
         if picks is None or old is None:
             return None
-        wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts) for _ in range(f)]
+        odds = None
+        if f and self.rare > 0 and self.seen is not None and self.seen.sum() > 0:  # a kept clip is drawn as tape windows are: by how rare the place it ends at is in play
+            w = ((self.seen / self.seen.sum() + 0.002) ** -self.rare)[np.clip([self.front.place(x) for x in fronts], 0, len(self.seen) - 1)]
+            odds = w / w.sum()
+        wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
         return stack_windows([w | {"rp": np.bool_(False)} for w in wins] + [w | {"rp": np.bool_(True)} | ({} if self.lean_old else {"pg": np.bool_(False)}) for w in olds])
 
@@ -559,7 +563,7 @@ def learn(a):
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -623,7 +627,7 @@ def args(argv=None):
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
     g.add_argument("--record-pay", type=int, default=0, help="1: the place pay is the life's record - progress past the furthest this life has been, nothing for going back, no charge at a death (11-25: a two-signed potential discounted per tick made stalling at height pay)")
-    g.add_argument("--bold", type=float, default=1.0, help="learning actors only: the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
+    g.add_argument("--bold", type=float, default=1.0, help="learning actors, and the hour's frozen control with --reader-from (never an exam): the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
     g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and, with --repay, the learner. 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
@@ -660,7 +664,8 @@ def args(argv=None):
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
-    g.add_argument("--alive", type=float, default=0.0, help="weight of keeping every act learnable: the policy's own odds of a button or a stick cell are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them")
+    g.add_argument("--alive", type=float, default=0.0, help="weight of keeping every button learnable: the policy's own odds of a button are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them. Under Adam the rate the sunk rows climb back is set by --pi-lr, not by this weight, which only has to stay small beside the anchor: at 3e-4 B and Z reach the margin within 1-3k updates, the played odds move about 0.01 nats and the bulk overshoots the margin by about a logit; at 1e-3 the term was 0.82 of the policy group's gradient against the anchor's 0.44 and updates clipped")
+    g.add_argument("--alive-stick", type=float, default=None, help="the same for the stick's cells (default: --alive). The stick's part does most of the flattening (at 1e-3 the centre came 2-4x over the anchor's target): at most 1e-4")
     g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
     g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.0, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")

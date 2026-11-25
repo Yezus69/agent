@@ -1224,7 +1224,8 @@ def test_a_body_draws_its_pad_more_boldly_the_less_the_fleet_has_played_at_or_be
     p0, b0, s0 = policy(logits)
     p1, b1, s1 = policy(hot)
     ent = lambda p: -(p * p.log()).sum(-1)
-    assert (ent(p1)[2:] > ent(p0)[2:]).all() and ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and torch.equal(s0, s1)
+    assert torch.equal(hot[:, :STICK], logits[:, :STICK]) and torch.allclose(p1, p0)  # the stick is not tempered
+    assert ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and ((b1 - 0.5).abs()[2:] < (b0 - 0.5).abs()[2:] - 1e-6).any() and torch.equal(s0, s1)
     assert torch.allclose(probs(hot)[..., :STICK].sum(-1), torch.ones(5), atol=1e-5)
 
 
@@ -1236,9 +1237,9 @@ def test_an_act_the_policy_never_makes_is_held_from_sinking_far_under_the_floor_
     logits[1, STICK + 2], logits[1, STICK + 1] = lo - 1.5, lo - 8.0      # Z a little under the floor, B far under it
     logits[2, :STICK] = torch.tensor([20.0] + [0.0] * (STICK - 1))       # every stick cell but one far under the stick's floor
     logits.requires_grad_(True)
-    cost = sunk(logits, floor)
-    assert float(cost[0]) == 0 and abs(float(cost[1]) - 36.0) < 1e-3 and float(cost[2]) > 0
-    cost.sum().backward()
+    buttons, cells = sunk(logits, floor)
+    assert float(buttons[0] + cells[0]) == 0 and abs(float(buttons[1]) - 36.0) < 1e-3 and float(cells[1]) == 0 and float(buttons[2]) == 0 and float(cells[2]) > 0
+    (buttons + cells).sum().backward()
     g = logits.grad
     assert float(g[1, STICK + 2]) == 0 and float(g[1, STICK + 1]) < 0 and float(g[1, STICK:NA].abs().sum()) == float(g[1, STICK + 1].abs()) and float(g[:, NA].abs().sum()) == 0
     assert (g[2, 1:STICK] < 0).all() and float(g[2, 0]) > 0
@@ -1318,3 +1319,30 @@ def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_n
     assert abs(float(went.sum()) - 2.0) < 0.05 and born == []
     (tmp_path / "goal.json").write_text(json.dumps({"star": "a star", "know": {"places": [{"name": n} for n in ("lawn", "door")]}}))
     assert reader.scan() and len(reader) == 6 and reader.files[:5].tolist() == [0, 0, 0, 1, 0]   # the ladder changed: the memory is read again from the store, on the new numbers
+
+
+def test_a_kept_clip_is_drawn_by_how_rare_the_place_it_ends_at_is_in_play(tmp_path):
+    from couch.agent.one import Kept
+    from scripts.one import Loader
+    front = Kept(tmp_path / "front", sure=True)
+    rng = np.random.default_rng(0)
+    for name, at in (("known", 3), ("edge", 9)):
+        clip = {k: np.zeros((40,) + shape, dt) for k, (shape, dt) in FIELDS.items()}
+        clip["lit"][:], clip["ok"][:], clip["rung"][:] = True, True, at
+        np.savez(tmp_path / "front" / f"{name}.npz", pg=True, **clip)
+        (tmp_path / "front" / f"{name}.ok").write_text(json.dumps({"claimed": at, "at": at}))
+    front.files = sorted((tmp_path / "front").glob("*.npz"))
+    assert [front.place(f) for f in front.ready()] == [9, 3]
+    seen = np.zeros(PLACES)
+    seen[3], seen[9] = 9990, 10
+    loader = object.__new__(Loader)
+    loader.tapes, loader.kept, loader.front, loader.rng, loader.size, loader.replay, loader.share, loader.seen, loader.rare, loader.choices = {"a tape": object()}, Kept(tmp_path / "kept"), front, rng, (8, 16, 8), [], 0.0, seen, 0.5, 4
+    drawn = []
+    front.window = lambda rng, T, P, files=None, odds=None: drawn.append(odds) or {"rung": np.zeros(1)}
+    loader.pick = lambda tapes, n: []
+    loader.pool = SimpleNamespace(map=lambda fn, xs: [])
+    try:
+        loader.batch()
+    except Exception:
+        pass
+    assert drawn and drawn[0] is not None and drawn[0][0] > 10 * drawn[0][1]            # the clip that ends at the edge of the fleet's play is drawn many times as often
