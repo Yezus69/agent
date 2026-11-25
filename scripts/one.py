@@ -531,7 +531,7 @@ def learn(a):
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 if a.repay:
-                    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                    with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
                         read = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref, ref_odds = None, (own_policy(loaded, bt, P) if a.step > 0 else None)
@@ -554,7 +554,8 @@ def learn(a):
                         bt["went"], born = repaid(bt, *read, home)
                         home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
                         acc["went_taped"] += float(taped.mean()) * 600
-                        acc["went_same"] += float(torch.corrcoef(torch.stack([taped.flatten(), bt["went"][:, P + 1:].flatten()]))[0, 1].nan_to_num(0.0))
+                        steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
+                        acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
