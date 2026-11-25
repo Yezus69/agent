@@ -1228,11 +1228,19 @@ def test_the_teacher_refines_the_place_where_the_fleet_stalls_its_frames_go_back
     np.savez(run / "A0" / "archive" / "a00000000.npz", jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), act=np.zeros((10, 1 + NB)), first=np.zeros((10, 1)), n=1, stride=20)
     for name, at, t in (("low.npz", 2, 100), ("high.npz", 4, 100), ("gone.npz", 5, 900)):
         np.savez(tmp_path / name, tok=np.full((2, *GRID, K), at, np.int8), at=np.int16(at), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=t, kind="even")
-    back, lost = requeue(tmp_path, goal, 4)
-    assert (back, lost) == (1, 1) and (tmp_path / "pending" / "high.npz").exists() and not (tmp_path / "high.npz").exists() and (tmp_path / "low.npz").exists()
+    np.savez(tmp_path / "offgrid.npz", tok=np.full((2, *GRID, K), 4, np.int8), at=np.int16(4), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=107, kind="even")
+    np.savez(tmp_path / "below.npz", tok=np.full((2, *GRID, K), 3, np.int8), at=np.int16(3), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=100, kind="even")
+    back, lost, names = requeue(tmp_path, goal, 4)
+    assert (back, lost) == (2, 1) and sorted(names) == ["high.npz", "offgrid.npz"] and (tmp_path / "pending" / "high.npz").exists() and not (tmp_path / "high.npz").exists()
+    assert (tmp_path / "low.npz").exists() and (tmp_path / "below.npz").exists() and len(list((tmp_path / "requeued").glob("*/*.npz"))) == 3
+    (tmp_path / "below.npz").unlink()
     with np.load(tmp_path / "pending" / "high.npz") as z:
         assert z["frames"].shape[0] == 4 and int(z["t"]) == 100 and int(z["tok"][0, 0, 0, 0]) == 4
     assert relabel(tmp_path, goal, new, was) == 1 and int(np.load(tmp_path / "low.npz")["at"]) == 2
+    local, lw = refined({"places": old}, 4, found[:2], upto=4)
+    assert [p["name"] for p in local] == ["lawn", "door", "path", "spiral", "north face", "select", "fight"] and lw == [0, 1, 2, 3, 4, 0, 5, 6]
+    with pytest.raises(SystemExit):
+        refined({"places": old}, 4, found, upto=4)
     net, stepped = Net("S"), np.arange(256)
     with torch.no_grad():
         net.where.eye[-1].weight.normal_()
@@ -1439,6 +1447,9 @@ def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
     bt = random_window(B, L)
     still = slice(L // 2, L // 2 + 20)
     bt["tok"][0, still] = bt["tok"][0, L // 2 - 1]
+    bt["tok"][1, L // 2:L // 2 + 30] = bt["tok"][1, L // 2 - 1]
+    bt["tok"][1, L // 2 + 10] = bt["tok"][1, L // 2 + 10] - 50
+    bt["tok"][1, L // 2 + 11:L // 2 + 30] = bt["tok"][1, L // 2 + 10]
     star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5, wonder=1.0)
     with torch.no_grad():
         h = unroll(net, bt)
@@ -1450,7 +1461,9 @@ def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
     frozen_rows = [j for j in range(T) if L // 2 <= SPAN + j < L // 2 + 19]
     moving_rows = [j for j in range(T - 16) if not (L // 2 - 1 <= SPAN + j < L // 2 + 20)]
     assert len(frozen_rows) > 5 and float(q["awe"][0, frozen_rows].abs().max()) == 0.0
-    assert float(q["awe"][0, moving_rows].min()) > 0 and float(q["awe"][1, :T - 16].min()) > 0
+    assert float(q["awe"][0, moving_rows].min()) > 0
+    toggle = [j for j in range(T) if L // 2 + 9 <= SPAN + j <= L // 2 + 11]
+    assert len(toggle) == 3 and float(q["awe"][1, toggle].abs().max()) == 0.0
 
 
 def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_the_ladder():
@@ -1461,6 +1474,7 @@ def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_th
     bt["rung"] = torch.full((B, L), 9, dtype=torch.int8)
     bt["top"] = torch.full((B, L), 9, dtype=torch.int8)
     bt["rung"][0, L // 2:] = 4
+    bt["rung"][1, :] = 8
     star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5, wonder=1.0)
     with torch.no_grad():
         h = unroll(net, bt)
@@ -1471,6 +1485,10 @@ def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_th
     behind = [j for j in range(T - 16) if SPAN + j >= L // 2]
     ahead = [j for j in range(T - 16) if SPAN + j < L // 2 - 1]
     assert behind and ahead and float(q["awe"][0, behind].abs().max()) == 0.0 and float(q["awe"][0, ahead].min()) > 0 and float(q["awe"][1, :T - 16].min()) > 0
+    bt["rung"][1, :] = 7
+    with torch.no_grad():
+        q7 = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
+    assert float(q7["awe"][1].abs().max()) == 0.0
     bt["top"][:] = 0
     bt["rung"][:] = 0
     with torch.no_grad():

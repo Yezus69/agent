@@ -1342,7 +1342,8 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
                 deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
             if deep.any() and track:
                 net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
-            moved = (bt["tok"][:, nxt].float() - bt["tok"][:, now].float()).abs().mean((-3, -2, -1))
+            change = (bt["tok"][:, 1:].float() - bt["tok"][:, :-1].float()).abs().mean((-3, -2, -1))
+            moved = torch.minimum(change[:, P:P + T], change[:, P - 1:P + T - 1])  # into the next tick and into this one: a pause toggle sits between frozen frames
             typical = torch.quantile(moved[deep].float(), 0.75) if int(deep.sum()) > 8 else moved.new_ones(())
             awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep * (moved / typical.clamp(min=1e-6)).clamp(max=1.0)
     r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["depth"] * gain + priced(prices)["wonder"] * awe

@@ -137,24 +137,25 @@ def brief(context, goal):
             "will stand before every later question about the player's play. Answer with JSON {\"places\": [{\"name\": ..., \"looks\": ..., \"do\": ...}, ...], \"not_the_way\": [...], \"last_step\": ...}.")
 
 
-def finer(context, goal, top):
-    n = len(goal["know"]["places"])
+def finer(context, goal, top, upto=None):
+    n = len(goal["know"]["places"]) if upto is None else upto
     return (setting(context, goal) + coach(goal["know"]) + f" The player's own play reaches place {top} of this list often and almost never gets past it, and places this long tell nothing "
-            f"of how far along them the player is. Rewrite place {top} and every place after it, to place {n}, so that each new place is a stretch a running player crosses in about ten "
+            f"of how far along them the player is. Rewrite place {top}" + (f" and every place after it, to place {n}," if n > top else "") + " so that each new place is a stretch a running player crosses in about ten "
             "seconds: cut a long climb, ledge, path or corridor at each bend, gap, ledge and change of side, and name each new place by what is seen beside and below it, so that it can be "
             "recognised in a single frame of the player's own play (looks), with what to do there to get to the next one and what throws the player back (do). Keep a place that is "
             "already that short, every choice screen and each stage of the last fight as one place each, in their own words. For each new place say which place of the list above it "
             f"is part of (part: its number, from {top} to {n}, in order). Answer with JSON {{\"places\": [{{\"name\": ..., \"looks\": ..., \"do\": ..., \"part\": ...}}, ...]}}.")
 
 
-def refined(know, top, found):
+def refined(know, top, found, upto=None):
     """The ladder with place top and every place after it replaced by the teacher's finer places. was[j] is the old number of new place j: the first new place of each
     old place keeps that place's name and number (the place reading's row carries over to it), the others are new (0). The teacher's own name for a first place goes
     in front of its looks."""
     old = know["places"]
+    upto = len(old) if upto is None else upto
     parts = [int(x["part"]) for x in found]
-    if not found or parts != sorted(parts) or set(parts) != set(range(top, len(old) + 1)):
-        raise SystemExit(f"the finer places must cover places {top} to {len(old)} in order: {parts}")
+    if not found or parts != sorted(parts) or set(parts) != set(range(top, upto + 1)):
+        raise SystemExit(f"the finer places must cover places {top} to {upto} in order: {parts}")
     new, was, seen = list(old[:top - 1]), list(range(top)), set()
     for x, k in zip(found, parts, strict=True):
         place = {"name": x["name"], "looks": x["looks"], "do": x["do"]}
@@ -165,6 +166,7 @@ def refined(know, top, found):
         new.append(place)
         was.append(0 if k in seen else k)
         seen.add(k)
+    new, was = new + list(old[upto:]), was + list(range(upto + 1, len(old) + 1))
     names = [words(p["name"]) for p in new]
     if len(set(names)) < len(names):
         raise SystemExit(f"two places would share a name: {[p['name'] for p in new]}")
@@ -173,31 +175,34 @@ def refined(know, top, found):
     return new, was
 
 
-def requeue(store, goal, top):
+def requeue(store, goal, top, upto=None):
     """Every frame placed at place top or after it goes back to the teacher (pending, with its moment's frames from the run's archive) and out of the store until it is
     placed again on the finer ladder; a frame whose run no longer has its archive is set aside. Call it holding the store's lock."""
-    back, aside, old = store / "pending", store / "requeued", names_of(goal)
+    back, aside, old = store / "pending", store / "requeued" / time.strftime("%m%d%H%M%S"), names_of(goal)
+    upto = len(goal["know"]["places"]) if upto is None else upto
     back.mkdir(exist_ok=True)
-    aside.mkdir(exist_ok=True)
-    moved, lost = 0, 0
+    aside.mkdir(parents=True, exist_ok=True)
+    moved, lost, names = 0, 0, []
     for f in sorted(store.glob("*.npz")):
         try:
             with np.load(f) as z:
                 d = {k: z[k] for k in z.files}
         except (OSError, ValueError, EOFError, zipfile.BadZipFile):
             continue
-        if str(d["goal"]) != goal["star"] or str(d.get("ladder", old)) != old or int(d["at"]) < top or "run" not in d:
+        if str(d["goal"]) != goal["star"] or str(d.get("ladder", old)) != old or not top <= int(d["at"]) <= upto or "run" not in d:
             continue
         run = Path(str(d["run"]))
         run = run if run.is_absolute() else REPO / run
-        fs = frames(archive(run / str(d["actor"])), int(d["body"]), [int(d["t"]) - STEP * j for j in range(FRAMES - 1, -1, -1)])
+        end = int(d["t"]) - int(d["t"]) % STEP  # the archive keeps a frame every STEP ticks; a frontier clip's end may fall between
+        fs = frames(archive(run / str(d["actor"])), int(d["body"]), [end - STEP * j for j in range(FRAMES - 1, -1, -1)])
         if fs is not None:
             np.savez(back / f.name, tok=d["tok"], frames=np.stack(fs), run=d["run"], actor=d["actor"], body=d["body"], t=d["t"], kind=d.get("kind", "even"), phi=np.float32(0), ent=np.float32(0))
             moved += 1
+            names.append(f.name)
         else:
             lost += 1
         f.rename(aside / f.name)
-    return moved, lost
+    return moved, lost, names
 
 
 def what_next(context, goal):
@@ -391,7 +396,8 @@ def ask(a):
     store = Path(a.store)
     goal = json.load(open(store / "goal.json"))
     cfg = load(a.game)["teach"]
-    todo = sorted((store / "pending").glob("*.npz"))[:a.n]
+    only = getattr(a, "only", None)
+    todo = [store / "pending" / f for f in only if (store / "pending" / f).exists()] if only else sorted((store / "pending").glob("*.npz"))[:a.n]
     if not todo:
         raise SystemExit("nothing pending")
     (store / "seen").mkdir(exist_ok=True)
@@ -611,33 +617,39 @@ def refine(a):
     follows the change live (its place reading carried over); a checkpoint is carried over with shift."""
     from couch.agent.s2 import S2
     store = Path(a.store)
+    if (store / "relabel.json").exists():
+        p = json.load(open(store / "relabel.json"))
+        with locked(store):
+            now = json.load(open(store / "goal.json"))
+            print(json.dumps({"resumed_relabel": relabel(store, p["goal"], p["new"], p["was"], write_goal=ladder_of(now) == ladder_of(p["goal"]))}), flush=True)
     goal = json.load(open(store / "goal.json"))
-    top = a.top
-    if not 1 <= top <= len(goal["know"]["places"]):
-        raise SystemExit(f"--top {top} is not a place of the ladder (1 to {len(goal['know']['places'])})")
+    top, n = a.top, len(goal["know"]["places"])
+    upto = n if getattr(a, "upto", 0) <= 0 else min(a.upto, n)
+    if not 1 <= top <= upto:
+        raise SystemExit(f"--top {top} is not a place of the ladder (1 to {n})")
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=1, max_weekly=a.max_weekly)
     try:
-        ans = s2.ask(finer(load(a.game)["teach"]["context"], goal, top), [], schema=REFINE, key="refine", effort=a.know, timeout=900).result()
-        row = {"time": time.strftime("%F %T"), "refine": top, "places": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+        ans = s2.ask(finer(load(a.game)["teach"]["context"], goal, top, upto), [], schema=REFINE, key="refine", effort=a.know, timeout=900).result()
+        row = {"time": time.strftime("%F %T"), "refine": [top, upto], "places": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
     finally:
         s2.close()
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
     if not ans or not ans.get("places"):
         raise SystemExit(f"no finer places: {ans}")
-    new, was = refined(goal["know"], top, ans["places"])
+    new, was = refined(goal["know"], top, ans["places"], upto)
     with locked(store):
         if ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal):
             raise SystemExit("the goal or its ladder changed while the teacher answered; run refine again")
-        back, lost = requeue(store, goal, top)
+        back, lost, names = requeue(store, goal, top, upto)
         moved = relabel(store, goal, new, was)
         now = json.load(open(store / "goal.json"))
-        now["refined"] = sorted(set(now.get("refined", [])) | {top})
+        now["refined"] = sorted(set(now.get("refined", [])) | {goal["know"]["places"][k - 1]["name"] for k in range(top, upto + 1)})
         (store / "goal.tmp").write_text(json.dumps(now, indent=1))
         os.replace(store / "goal.tmp", store / "goal.json")
     print(json.dumps({"places": [p["name"] for p in new], "was": was, "requeued": back, "set_aside": lost, "relabelled": moved, "tokens": row["tokens"]}), flush=True)
     if back and a.n > 0:
-        ask(SimpleNamespace(**(vars(a) | {"n": back})))
+        ask(SimpleNamespace(**(vars(a) | {"n": back, "only": names})))
 
 
 def shift(a):
@@ -824,12 +836,13 @@ def loop(a):
                 print(json.dumps({"skipped": step.__name__, "why": repr(why)[:500]}), flush=True)
         if a.refine and len(tops) >= a.refine and len(set(tops[-a.refine:])) == 1:
             goal = json.load(open(Path(a.store) / "goal.json"))
-            if tops[-1] not in goal.get("refined", []) and tops[-1] < len(goal["know"]["places"]):
+            k = tops[-1]
+            if 1 <= k < len(goal["know"]["places"]) and goal["know"]["places"][k - 1]["name"] not in goal.get("refined", []):
                 try:
-                    refine(SimpleNamespace(**(vars(a) | {"top": tops[-1]})))
+                    refine(SimpleNamespace(**(vars(a) | {"top": k, "upto": k})))
                 except (SystemExit, Exception) as why:
                     print(json.dumps({"skipped": "refine", "why": repr(why)[:500]}), flush=True)
-                tops.clear()
+            tops.clear()
 
 
 def seed(a):
@@ -865,7 +878,8 @@ if __name__ == "__main__":
                                              "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
     ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop", "stages", "shift", "progress", "refine"))
     ap.add_argument("--top", type=int, default=0, help="refine: the place where the fleet stalls; it and every place after it are rewritten into stretches of about ten seconds of running")
-    ap.add_argument("--refine", type=int, default=0, help="loop: refine the top place once it has not risen for this many rounds (once per place; 0: never)")
+    ap.add_argument("--refine", type=int, default=0, help="loop: split the top place once it has not risen for this many rounds (once per place, by name; 0: never)")
+    ap.add_argument("--upto", type=int, default=0, help="refine: the last place rewritten (0: the last place of the ladder)")
     ap.add_argument("--front-for", type=int, default=60, help="snap: the front is a body's moments 2 to this many seconds after a paid step at the edge")
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
