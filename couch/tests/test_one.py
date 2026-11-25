@@ -726,8 +726,8 @@ def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place
 
     assert see(0, 2, first=True) == 0 and see(1) == 1 and see(2) == 2 and see(3) == 3 and sum(paid) == 2
     lad.reset()
-    assert see(9) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9 and see(10) == 10 and sum(paid) == 3
-    assert see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
+    assert see(12, 3) == 0 and see(9, LONG - 3) == 0 and see(9, 3) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9
+    assert see(10) == 10 and sum(paid) == 3 and see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
     net, stepped = Net("S"), np.arange(256)
     with torch.no_grad():
         net.where.eye[-1].weight.normal_()
@@ -735,6 +735,10 @@ def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place
     w = net.where.eye[-1].weight.detach().clone()
     assert follow(net, stepped, ("a star", ("x", "y")), ("a star", ("x", "pick", "y")), {"was": [0, 1, 0, 2]})
     assert torch.equal(net.where.eye[-1].weight[3], w[2]) and float(net.where.eye[-1].weight[2].abs().sum()) == 0 and list(stepped[:5]) == [0, 1, 0, 2, 0]
+    w2 = net.where.eye[-1].weight.detach().clone()
+    assert not follow(net, stepped.copy(), ("a star", ("x", "q")), ("a star", ("x", "pick", "y")), {"was": [0, 1, 0, 2]}) and float(net.where.eye[-1].weight.abs().sum()) == 0
+    with torch.no_grad():
+        net.where.eye[-1].weight.copy_(w2)
     assert not follow(net, stepped, ("a star", ("x", "pick", "y")), ("next star", ("u", "v")), {"was": [0, 1, 0, 2]})
     assert float(net.where.eye[-1].weight.abs().sum()) == 0 and stepped.sum() == 0
     assert int(net.where(torch.zeros(2, *GRID, K, dtype=torch.int8)).argmax(-1).max()) == 0
@@ -773,6 +777,8 @@ def test_when_the_star_counter_rises_the_teacher_names_the_next_goal_and_writes_
     run, store = tmp_path / "run", tmp_path / "store"
     (run / "A0").mkdir(parents=True)
     (run / "pool" / "front").mkdir(parents=True)
+    for clip in ("c.npz", "d.npz"):
+        (run / "pool" / "front" / clip).write_text("")
     (run / "pool" / "front" / "c.ok").write_text("{}")
     store.mkdir()
     (store / "goal.json").write_text(json.dumps({"star": "Big Bob-omb on the Summit", "held": ["Behind Chain Chomp's Gate"], "know": {"places": [], "not_the_way": [], "last_step": ""}}))
@@ -785,8 +791,138 @@ def test_when_the_star_counter_rises_the_teacher_names_the_next_goal_and_writes_
     assert goal["star"] == "Footrace with Koopa the Quick" and goal["held"] == ["Behind Chain Chomp's Gate", "Big Bob-omb on the Summit"]
     assert [p["name"] for p in goal["know"]["places"]] == ["lawn", "select", "course"] and asked == ["star1", "know2", "stages2"]
     assert len(list(store.glob("goal-*.json"))) == 1 and not (run / "pool" / "front" / "c.ok").exists() and (run / "pool" / "front" / "c.ok-1").exists()
+    assert (run / "pool" / "front" / "d.no").exists() and json.load(open(run / "teach" / "objective.json")) == {"A0": 1}
     with pytest.raises(SystemExit):
         coach.progress(a)
+
+
+def test_the_teachers_unanswered_or_repeated_rises_never_move_the_goal_and_wait_or_are_used_up(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    import couch.agent.s2
+    import scripts.coach as coach
+
+    replies = []
+
+    class Teacher:
+        def __init__(self, **kw):
+            self.tokens = 0
+
+        def ask(self, text, imgs, schema=None, key="", **kw):
+            f = concurrent.futures.Future()
+            f.set_result(replies.pop(0) if key.startswith("star") else None)
+            return f
+
+        def meter(self):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(couch.agent.s2, "S2", Teacher)
+    monkeypatch.setattr(coach, "archive", lambda actor: {})
+    monkeypatch.setattr(coach, "frames", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
+    run, store = tmp_path / "run", tmp_path / "store"
+    (run / "A0").mkdir(parents=True)
+    store.mkdir()
+    goal = {"star": "Footrace with Koopa the Quick", "held": ["Big Bob-omb on the Summit (Bob-omb Battlefield)"], "know": {"places": [{"name": "lawn", "looks": "", "do": ""}], "not_the_way": [], "last_step": ""}}
+    (store / "goal.json").write_text(json.dumps(goal))
+    (run / "A0" / "events.jsonl").write_text("".join(json.dumps({"kind": "objective", "tick": t, "body": 0, "at": t, "held": 2, "life": 1}) + "\n" for t in (100, 200, 300)))
+    a = SimpleNamespace(run=str(run), store=str(store), game="sm64", model="m", effort="low", know="medium", max_weekly=96, rises=3)
+    replies[:] = [None]
+    with pytest.raises(SystemExit):
+        coach.progress(a)
+    assert json.load(open(run / "teach" / "objective.json")) == {}
+    replies[:] = [{"taken": "Big Bob-omb on the Summit", "star": "Shoot to the Island in the Sky", "course": "", "why": ""},
+                  {"taken": "Footrace With Koopa the Quick (Bob-omb Battlefield)", "star": "footrace with koopa the quick", "course": "", "why": ""},
+                  {"taken": "none", "star": "", "course": "", "why": ""}]
+    with pytest.raises(SystemExit):
+        coach.progress(a)
+    assert json.load(open(run / "teach" / "objective.json")) == {"A0": 3} and json.load(open(store / "goal.json")) == goal and not replies
+
+
+def test_a_confirmed_clip_files_only_the_frame_the_teacher_saw_and_a_choice_needs_its_own_number(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    import couch.agent.s2
+    import scripts.coach as coach
+
+    class Teacher:
+        def __init__(self, **kw):
+            self.tokens = 0
+
+        def ask(self, text, imgs, schema=None, key="", **kw):
+            f = concurrent.futures.Future()
+            f.set_result({"rows": [{"row": 1, "place": "the painting", "at": 4}, {"row": 2, "place": "the bridge", "at": 6}]})
+            return f
+
+        def meter(self):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(couch.agent.s2, "S2", Teacher)
+    monkeypatch.setattr(coach, "archive", lambda actor: {})
+    monkeypatch.setattr(coach, "frames", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
+    run, store = tmp_path / "run", tmp_path / "store"
+    front = run / "pool" / "front"
+    front.mkdir(parents=True)
+    (run / "learn").mkdir()
+    store.mkdir()
+    places = [{"name": n, "looks": "", "do": ""} for n in ("lawn", "door", "lobby", "room")] + [{"name": "select", "looks": "", "do": "", "others": "x"}] + [{"name": n, "looks": "", "do": ""} for n in ("landing", "bridge")]
+    (store / "goal.json").write_text(json.dumps({"star": "s", "held": [], "know": {"places": places, "not_the_way": [], "last_step": ""}}))
+    rows = []
+    for name, at, claimed in (("c", 202, 5), ("d", 305, 7), ("e", 405, 7)):
+        lit = np.ones(30, bool)
+        lit[-12:-8] = False
+        np.savez(front / f"{name}.npz", tok=np.arange(30, dtype=np.int8)[:, None, None, None] * np.ones((1, *GRID, K), np.int8), lit=lit)
+        rows.append({"kept_front": "A0-x", "body": 0, "at": at, "place": claimed, "file": f"{name}.npz"})
+    (front / "e.ok-0").write_text("{}")
+    (run / "learn" / "learn.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    coach.confirm(SimpleNamespace(run=str(run), store=str(store), game="sm64", model="m", effort="low", max_weekly=96))
+    assert (front / "c.no").exists() and (front / "d.ok").exists() and not (front / "e.ok").exists() and not (front / "e.no").exists()
+    with np.load(store / "front-run-c.npz") as z:
+        assert int(z["at"]) == 4 and z["tok"].shape[0] == 1 and int(z["tok"][0, 0, 0, 0]) == 29 - 2
+    with np.load(store / "front-run-d.npz") as z:
+        assert int(z["at"]) == 6 and int(z["tok"][-1, 0, 0, 0]) == 29 - 5 and int(z["tok"][0, 0, 0, 0]) == 29 - 5 - 2 and str(z["ladder"]) == json.dumps([p["name"] for p in places])
+
+
+def test_a_relabel_can_be_run_again_or_resumed_without_moving_a_frame_twice_and_a_frame_on_another_ladder_is_not_read(tmp_path):
+    from scripts.coach import relabel, shift, splice
+    know = {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "room", "field")], "not_the_way": [], "last_step": ""}
+    goal = {"star": "a star", "held": [], "know": know}
+    (tmp_path / "goal.json").write_text(json.dumps(goal))
+    for at in (1, 2, 3):
+        np.savez(tmp_path / f"f{at}.npz", tok=np.full((1, *GRID, K), at, np.int8), at=np.int16(at), goal="a star", place="", kind="even")
+    np.savez(tmp_path / "f9.tmp.npz", tok=np.zeros((1, *GRID, K), np.int8), at=np.int16(1), goal="a star", place="", kind="even")
+    new, was = splice(know, [{"after": "Room", "name": "select", "looks": "", "do": "", "others": "x"}])
+    assert relabel(tmp_path, goal, new, was) == 3 and not (tmp_path / "f9.tmp.npz").exists() and not (tmp_path / "relabel.json").exists()
+    assert [int(np.load(tmp_path / f"f{k}.npz")["at"]) for k in (1, 2, 3)] == [1, 2, 4]
+    assert relabel(tmp_path, goal, new, was) == 0 and [int(np.load(tmp_path / f"f{k}.npz")["at"]) for k in (1, 2, 3)] == [1, 2, 4]
+    np.savez(tmp_path / "old.npz", tok=np.zeros((1, *GRID, K), np.int8), at=np.int16(3), goal="a star", place="", kind="even", ladder=json.dumps(["lawn", "room", "field"]))
+    np.savez(tmp_path / "far.npz", tok=np.zeros((1, *GRID, K), np.int8), at=np.int16(40), goal="a star", place="", kind="even")
+    places = Places(tmp_path)
+    places.scan()
+    assert len(places) == 3 and places.files[4] == 1 and places.files[3] == 0
+    net = Net("S")
+    torch.save({"net": net.state_dict(), "cfg": net.cfg, "ladder": ("a star", ("lawn", "room", "select", "field"))}, tmp_path / "in.pt")
+    with pytest.raises(SystemExit):
+        shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+    torch.save({"net": net.state_dict(), "cfg": net.cfg, "ladder": ("a star", ("lawn", "room", "field"))}, tmp_path / "in.pt")
+    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+    assert tuple(torch.load(tmp_path / "out.pt", weights_only=False)["ladder"][1]) == ("lawn", "room", "select", "field")
+
+
+def test_retiring_frontier_clips_under_a_drawing_learner_never_breaks_its_batch(tmp_path):
+    front = Kept(tmp_path)
+    clip = {k: np.zeros((12,) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
+    np.savez(tmp_path / "a.npz", pg=True, **clip)
+    (tmp_path / "a.ok").write_text("{}")
+    front = Kept(tmp_path, sure=True)
+    ready = front.ready()
+    (tmp_path / "a.ok").rename(tmp_path / "a.ok-0")
+    assert len(front) == 0 and front.window(np.random.default_rng(0), 4, 4, ready)["lit"].shape[0] == 9
 
 
 def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_price():

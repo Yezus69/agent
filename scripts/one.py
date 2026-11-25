@@ -305,21 +305,24 @@ class Loader:
     def batch(self):
         B, T, P = self.size
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
-        k, f = min(len(self.kept), B // 8), min(len(self.front), B // 8)
+        fronts = self.front.ready()
+        k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
         picks = pick_windows(live, self.rng, B - k - f, T, P) if live else None
         if picks is None:
             return None
         return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
-                             [self.front.window(self.rng, T, P) for _ in range(f)])
+                             [self.front.window(self.rng, T, P, fronts) for _ in range(f)])
 
     def run(self):
         while not self.stop:
             try:
                 batch = self.batch()
-            except RuntimeError:
+            except Exception as error:
                 if self.stop:
                     return
-                raise
+                print(json.dumps({"loader_batch_failed": repr(error)[:300]}), file=sys.stderr, flush=True)
+                time.sleep(1)
+                continue
             if batch is None:
                 time.sleep(0.5)
             while batch is not None and not self.stop:
@@ -424,12 +427,14 @@ def learn(a):
 
     def state():
         return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "adv_sd": adv_sd or 0.0, "prices": prices, "rows": rows,
-                "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped}
+                "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "ladder": places.goal}
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
+    if s0.get("ladder") is not None:
+        places.goal = (s0["ladder"][0], tuple(s0["ladder"][1]))  # the ladder the checkpoint's place reading is on: the first scan carries it over if the store's differs
     pub()
     scan()
     t_scan = time.time()

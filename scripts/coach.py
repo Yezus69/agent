@@ -1,10 +1,14 @@
 import argparse
+import contextlib
+import fcntl
 import glob
 import io
 import json
 import os
+import re
 import sys
 import time
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -33,13 +37,49 @@ NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "star": {"
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 
 
+def norm(s):
+    """A name as the teacher may write it again: no trailing course in brackets, case and spacing ignored."""
+    return " ".join(re.sub(r"\s*\([^)]*\)\s*$", "", str(s)).casefold().split())
+
+
+def ladder_of(goal):
+    """The goal and its ladder as the store and the learner key them: (goal, place names)."""
+    return (goal["star"], tuple(p["name"] for p in goal["know"]["places"]))
+
+
+def names_of(goal):
+    return json.dumps([p["name"] for p in goal["know"]["places"]])
+
+
+@contextlib.contextmanager
+def locked(store):
+    """One writer of the store at a time: stages, progress, and the filing step of ask and confirm."""
+    with open(Path(store) / ".lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def save(path, **arrays):
+    """np.savez through a temporary name, so that no reader sees half a file."""
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def choice(places, k):
+    return 1 <= k <= len(places) and bool(places[k - 1].get("others"))
+
+
 def setting(context, goal):
     held = goal.get("held", [])
     return context + (f" The player holds {len(held)} star{'s' * (len(held) != 1)}: {'; '.join(held)}." if held else " The player holds no star yet.") + f" The player's goal now is the star \"{goal['star']}\"."
 
 
 def coach(know):
-    places = " ".join(f"{i + 1}. {p['name']}: {p['looks']} Do: {p['do']}" + (f" (A choice. With another option highlighted, or none yet, the player has not made this step and is still at {i}: {p['others']})"
+    places = " ".join(f"{i + 1}. {p['name']}: {p['looks']} Do: {p['do']}" + (f" (A choice. With an option highlighted that would not lead to this goal, given what the player holds, or with none shown yet, the player has not made this step and is still at {i}: {p['others']})"
                                                                              if p.get("others") else "") for i, p in enumerate(know["places"]))
     return (" What a coach who has finished this game says of the way to this star (the coach's knowledge of the game, not the player's own findings). The places on the way, in order: " + places +
             " Not the way: " + " ".join(know["not_the_way"]) + " The last step: " + know["last_step"])
@@ -49,8 +89,9 @@ def choices(context, goal):
     return (setting(context, goal) + coach(goal["know"]) + " A child playing this game for the first time also passes screens where the game asks for a choice on the way to this star: which "
             "level, mission, act or star to play, where to travel, which answer to give. Name every such screen the player must pass on the way where the choice decides whether this star can "
             "be reached: the place of the coach's list it comes right after (after: that place's name exactly as written above, or \"start\" when it comes before the first), a short name, "
-            "what the screen looks like with the option the coach names highlighted, so that it can be recognised in a single frame (looks), what to press there to take that option (do), "
-            "and how a frame with another option highlighted, or with no option shown yet, differs from it (others). Leave out screens that ask nothing and places already on the list. "
+            "what the screen looks like with an option highlighted that leads to this goal, so that it can be recognised in a single frame (looks), what to press there to take it (do), "
+            "and how a frame differs when the option highlighted would not lead to this goal, given what the player already holds, or when no option is shown yet (others). Leave out "
+            "screens that ask nothing, screens where every option the player can pick leads to this goal, and places already on the list. "
             "Answer with JSON {\"stages\": [{\"after\": ..., \"name\": ..., \"looks\": ..., \"do\": ..., \"others\": ...}, ...]} ([] when the way has no such screen).")
 
 
@@ -74,7 +115,7 @@ def question(context, goal, n):
     return (setting(context, goal) + coach(goal["know"]) + f" The images show {n} short stretches of the player's own play at the game's full resolution, one per row, numbered at the left; the numbering "
             "runs on from image to image. Each row is 4 frames in time order, one every 2 seconds, oldest on the left; the rows are unrelated moments, often of different lives. For every one say where "
             f"the player is at its end in a few words (place), and the number of the place in the coach's list where the player is at its end (at: 1 to {len(goal['know']['places'])}, or 0 when the player "
-            "is at none of them, off the way; on a choice screen of the list, its number only while the option the coach names is highlighted). Answer with JSON {\"rows\": [{\"row\": ..., \"place\": ..., \"at\": ...}, ...], one entry per stretch, by its number.")
+            "is at none of them, off the way; on a choice screen of the list, its number only while an option that leads to this goal is highlighted). Answer with JSON {\"rows\": [{\"row\": ..., \"place\": ..., \"at\": ...}, ...], one entry per stretch, by its number.")
 
 
 def sheet(stretches, first=1):
@@ -259,22 +300,29 @@ def ask(a):
         shown = [np.load(f)["frames"] for f in part]
         imgs = [sheet(shown[j:j + PER], first=j + 1) for j in range(0, len(part), PER)]
         jobs.append((part, imgs, s2.ask(question(cfg["context"], goal, len(part)), imgs, schema=SCHEMA, key=f"place{i // ROWS}", scale=1, timeout=900)))
-    placed = 0
-    for part, imgs, f in jobs:
-        for e in (f.result() or {}).get("rows", []):
-            if not 1 <= int(e["row"]) <= len(part):
-                continue
-            src = part[int(e["row"]) - 1]
-            with np.load(src) as z:
-                np.savez(store / src.name, tok=z["tok"], at=np.int16(e["at"]), goal=goal["star"], place=e["place"], run=z["run"], actor=z["actor"], body=z["body"], t=z["t"], kind=z["kind"])
-                cv2.imwrite(str(store / "seen" / f"{src.stem}.jpg"), sheet([z["frames"]], first=int(e["at"]))[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
-            src.unlink()
-            placed += 1
-    row = {"time": time.strftime("%F %T"), "asked": len(todo), "placed": placed, "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    try:
+        answers = [(part, (f.result() or {}).get("rows", [])) for part, imgs, f in jobs]
+        row = {"time": time.strftime("%F %T"), "asked": len(todo), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
+    placed, n = 0, len(goal["know"]["places"])
+    with locked(store):
+        stale = ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal)
+        for part, rows in ([] if stale else answers):
+            for e in rows:
+                if not 1 <= int(e["row"]) <= len(part) or not 0 <= int(e["at"]) <= n or not part[int(e["row"]) - 1].exists():
+                    continue
+                src = part[int(e["row"]) - 1]
+                with np.load(src) as z:
+                    save(store / src.name, tok=z["tok"], at=np.int16(e["at"]), goal=goal["star"], ladder=names_of(goal), place=e["place"], run=z["run"], actor=z["actor"], body=z["body"],
+                         t=z["t"], kind=z["kind"])
+                    cv2.imwrite(str(store / "seen" / f"{src.stem}.jpg"), sheet([z["frames"]], first=int(e["at"]))[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+                src.unlink()
+                placed += 1
+    row |= {"placed": placed, "stale": stale}
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
-    print(json.dumps(row))
-    s2.close()
+    print(json.dumps(row), flush=True)
 
 
 def fit(a):
@@ -301,7 +349,7 @@ def fit(a):
         at, tok = np.concatenate(test.at), np.concatenate(test.tok)
         got = np.concatenate([net.where(torch.as_tensor(tok[i:i + 512]).to(dev)).argmax(-1).cpu().numpy() for i in range(0, len(at), 512)])
     by = {int(k): f"{int((got[at == k] == k).sum())}/{int((at == k).sum())}" for k in np.unique(at)}
-    s["net"] = net.state_dict()
+    s["net"], s["ladder"] = net.state_dict(), places.goal
     publish(s, a.out)
     print(json.dumps({"train_frames": len(train), "held_out_frames": len(at), "held_out_right": round(float((got == at).mean()), 3), "by_place": by, "false_high_2": round(float((got >= at + 2).mean()), 3), "last_train": st}))
 
@@ -310,13 +358,14 @@ def confirm(a):
     from couch.agent.s2 import S2
     run, store = Path(a.run), Path(a.store)
     goal = json.load(open(store / "goal.json"))
-    cfg = load(a.game)["teach"]
-    rows = [json.loads(x) for x in open(run / "learn" / "learn.jsonl") if "kept_front" in x]
+    places, cfg = goal["know"]["places"], load(a.game)["teach"]
+    log = [json.loads(x) for x in open(run / "learn" / "learn.jsonl")]
+    rows = [r for r in log[max([i for i, r in enumerate(log) if "goal_changed" in r] or [-1]) + 1:] if "kept_front" in r]
     todo = []
     for r in rows:
         key = r.get("file") or f"{json.load(open(run / 'pool' / r['kept_front'] / 'meta.json'))['meta']['id']}-{r['body']}-{r['at']}.npz"
         f = run / "pool" / "front" / key
-        if not f.exists() or f.with_suffix(".ok").exists() or f.with_suffix(".no").exists():
+        if not f.exists() or f.with_suffix(".ok").exists() or f.with_suffix(".no").exists() or next(f.parent.glob(f.stem + ".ok-*"), None):
             continue
         end = r["at"] // STEP * STEP
         fs = frames(archive(run / r["kept_front"].split("-")[0]), r["body"], [end - STEP * j for j in range(FRAMES - 1, -1, -1)])
@@ -327,38 +376,58 @@ def confirm(a):
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=6, max_weekly=a.max_weekly)
     jobs = [(todo[i:i + ROWS], s2.ask(question(cfg["context"], goal, len(todo[i:i + ROWS])), [sheet([x[2] for x in todo[i:i + ROWS][j:j + PER]], first=j + 1) for j in range(0, len(todo[i:i + ROWS]), PER)],
                                        schema=SCHEMA, key=f"confirm{i // ROWS}", scale=1, timeout=900)) for i in range(0, len(todo), ROWS)]
-    out = {"ok": 0, "no": 0}
-    for part, fut in jobs:
-        for e in (fut.result() or {}).get("rows", []):
-            if not 1 <= int(e["row"]) <= len(part):
-                continue
-            r, f, fs = part[int(e["row"]) - 1]
-            ok = int(e["at"]) >= max(1, int(r["place"]) - 1)
-            f.with_suffix(".ok" if ok else ".no").write_text(json.dumps({"claimed": r["place"], "at": int(e["at"]), "place": e["place"]}))
-            out["ok" if ok else "no"] += 1
-            with np.load(f) as z:
-                np.savez(store / f"front-{run.name}-{f.stem}.npz", tok=z["tok"][-KEEP:], at=np.int16(e["at"]), goal=goal["star"], place=e["place"], run=str(run), actor=r["kept_front"].split("-")[0], body=r["body"], t=r["at"], kind="confirm")
-    row = {"time": time.strftime("%F %T"), "confirm": out, "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    try:
+        answers = [(part, (fut.result() or {}).get("rows", [])) for part, fut in jobs]
+        row = {"time": time.strftime("%F %T"), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
+    out = {"ok": 0, "no": 0, "filed": 0}
+    with locked(store):
+        if ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal):
+            raise SystemExit("the ladder changed while the teacher answered; the clips wait for the next round")
+        for part, rows in answers:
+            for e in rows:
+                if not 1 <= int(e["row"]) <= len(part) or not 0 <= int(e["at"]) <= len(places):
+                    continue
+                r, f, fs = part[int(e["row"]) - 1]
+                at, claimed = int(e["at"]), int(r["place"])
+                # the frame shown ends up to 19 ticks before the step: within one place, except on a choice, where the place before is the wrong option
+                ok = at >= max(1, claimed - (0 if choice(places, claimed) else 1))
+                f.with_suffix(".ok" if ok else ".no").write_text(json.dumps({"claimed": claimed, "at": at, "place": e["place"]}))
+                out["ok" if ok else "no"] += 1
+                end = int(r["at"]) // STEP * STEP
+                with np.load(f) as z:
+                    j = len(z["lit"]) - 1 - (int(r["at"]) - end)
+                    if j < 0 or not z["lit"][j]:
+                        continue
+                    lo = j
+                    while not (choice(places, at) or choice(places, at + 1)) and lo > max(0, j - KEEP + 1) and z["lit"][lo - 1]:
+                        lo -= 1
+                    # the label is the teacher's for the frame it saw: that frame, and the lit ticks just before it unless a choice screen is near
+                    save(store / f"front-{run.name}-{f.stem}.npz", tok=z["tok"][lo:j + 1], at=np.int16(at), goal=goal["star"], ladder=names_of(goal), place=e["place"], run=str(run),
+                         actor=r["kept_front"].split("-")[0], body=r["body"], t=end, kind="confirm")
+                    out["filed"] += 1
+    row |= {"confirm": out}
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
-    print(json.dumps(row))
-    s2.close()
+    print(json.dumps(row), flush=True)
 
 
 def splice(know, found):
-    """The coach's ladder with the choice screens the teacher named put in right after the places they follow; was[j] is the old number of new place j (0: new or off the way)."""
-    names = [p["name"] for p in know["places"]]
-    lost = [x["after"] for x in found if x["after"] != "start" and x["after"] not in names]
+    """The coach's ladder with the choice screens the teacher named put in right after the places they follow (names compared by norm); was[j] is the old number of
+    new place j (0: new or off the way)."""
+    keys = [norm(p["name"]) for p in know["places"]]
+    lost = [x["after"] for x in found if norm(x["after"]) != "start" and norm(x["after"]) not in keys]
     if lost:
         raise SystemExit(f"choice screens after places not on the list: {lost}")
-    new, was, seen = [], [0], set(names)
+    new, was, seen = [], [0], set(keys)
     for i, p in enumerate([None, *know["places"]]):
         if p is not None:
             new.append(p)
             was.append(i)
         for x in found:
-            if x["after"] == ("start" if p is None else p["name"]) and x["name"] not in seen:
-                seen.add(x["name"])
+            if norm(x["after"]) == ("start" if p is None else norm(p["name"])) and norm(x["name"]) not in seen:
+                seen.add(norm(x["name"]))
                 new.append({k: x[k] for k in ("name", "looks", "do", "others")})
                 was.append(0)
     if len(new) >= PLACES:
@@ -367,33 +436,53 @@ def splice(know, found):
 
 
 def relabel(store, goal, new, was):
-    """Write the new ladder and renumber every frame placed on the old one; the old goal is kept beside it."""
-    back = {old: j for j, old in enumerate(was) if old > 0} | {0: 0}
-    (store / f"goal-{time.strftime('%m%d%H%M%S')}.json").write_text(json.dumps(goal, indent=1))
-    moved = 0
+    """Write the new ladder and renumber every frame placed on the old one (call it holding the store's lock). Resumable: the change waits in relabel.json until
+    goal.json holds it, and each renumbered file carries the ladder it is numbered on, so a second pass never moves it again."""
+    plan, old, fresh = store / "relabel.json", names_of(goal), json.dumps([p["name"] for p in new])
+    if not plan.exists():
+        (store / f"goal-{time.strftime('%m%d%H%M%S')}.json").write_text(json.dumps(goal, indent=1))
+        plan.write_text(json.dumps({"goal": goal, "new": new, "was": was}))
+    back = {o: j for j, o in enumerate(was) if o > 0} | {0: 0}
+    moved, skipped = 0, []
     for f in sorted(store.glob("*.npz")):
-        with np.load(f) as z:
-            if str(z["goal"]) != goal["star"]:
-                continue
-            d = {k: z[k] for k in z.files}
-        d["at"] = np.int16(back.get(int(d["at"]), 0))
-        np.savez(f.with_name(f.stem + ".tmp.npz"), **d)
-        os.replace(f.with_name(f.stem + ".tmp.npz"), f)
+        if f.name.endswith(".tmp.npz"):
+            f.unlink(missing_ok=True)
+            continue
+        try:
+            with np.load(f) as z:
+                d = {k: z[k] for k in z.files}
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+            skipped.append(f.name)
+            continue
+        if str(d["goal"]) != goal["star"] or str(d.get("ladder", old)) != old:
+            continue
+        d["at"], d["ladder"] = np.int16(back.get(int(d["at"]), 0)), fresh
+        save(f, **d)
         moved += 1
     goal = goal | {"know": goal["know"] | {"places": new}, "was": was}
     (store / "goal.tmp").write_text(json.dumps(goal, indent=1))
     os.replace(store / "goal.tmp", store / "goal.json")
+    plan.unlink()
+    if skipped:
+        print(json.dumps({"relabel_skipped_unreadable": skipped}), flush=True)
     return moved
 
 
 def stages(a):
     from couch.agent.s2 import S2
     store = Path(a.store)
+    if (store / "relabel.json").exists():
+        p = json.load(open(store / "relabel.json"))
+        with locked(store):
+            print(json.dumps({"resumed_relabel": relabel(store, p["goal"], p["new"], p["was"])}), flush=True)
+        return
     goal = json.load(open(store / "goal.json"))
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=1, max_weekly=a.max_weekly)
-    ans = s2.ask(choices(load(a.game)["teach"]["context"], goal), [], schema=STAGES, key="stages", effort=a.know, timeout=900).result()
-    row = {"time": time.strftime("%F %T"), "stages": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
-    s2.close()
+    try:
+        ans = s2.ask(choices(load(a.game)["teach"]["context"], goal), [], schema=STAGES, key="stages", effort=a.know, timeout=900).result()
+        row = {"time": time.strftime("%F %T"), "stages": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
     if not ans or not ans.get("stages"):
@@ -401,40 +490,55 @@ def stages(a):
     new, was = splice(goal["know"], ans["stages"])
     if len(new) == len(goal["know"]["places"]):
         raise SystemExit("every screen named is on the list already")
-    print(json.dumps({"places": [p["name"] for p in new], "was": was, "relabelled": relabel(store, goal, new, was), "tokens": row["tokens"]}))
+    with locked(store):
+        if ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal):
+            raise SystemExit("the goal or its ladder changed while the teacher answered; run stages again")
+        moved = relabel(store, goal, new, was)
+    print(json.dumps({"places": [p["name"] for p in new], "was": was, "relabelled": moved, "tokens": row["tokens"]}))
 
 
 def shift(a):
-    """Carry a network's place reading and step counts over to the renumbered ladder (a new place starts unread until the store teaches it)."""
-    was = json.load(open(Path(a.store) / "goal.json"))["was"]
+    """Carry a network's place reading and step counts over to the renumbered ladder (a new place starts unread until the store teaches it). Only a network on the
+    ladder before the last renumbering is shifted (one that records no ladder is taken to be on it); the output records the ladder it is on."""
+    goal = json.load(open(Path(a.store) / "goal.json"))
+    was, now = goal["was"], ladder_of(goal)
+    before = [None] * (max(was) if was else 0)
+    for j, o in enumerate(was):
+        if o > 0:
+            before[o - 1] = now[1][j - 1]
     s = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+    if s.get("ladder") is not None and (s["ladder"][0], tuple(s["ladder"][1])) != (now[0], tuple(before)):
+        raise SystemExit(f"{a.ckpt} is on another ladder than the one before the last renumbering ({'the current one' if tuple(s['ladder'][1]) == now[1] else 'an older one'})")
     s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
     if "stepped" in s:
         st = np.asarray(s["stepped"])
-        s["stepped"] = np.array([st[old] if old > 0 or j == 0 else 0 for j, old in enumerate(was)] + [0] * (len(st) - len(was)), st.dtype)
+        s["stepped"] = np.array([st[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(st) - len(was)), st.dtype)
+    s["ladder"] = now
     publish(s, a.out)
     print(json.dumps({"out": a.out, "was": was}))
 
 
 def way_to(s2, a, goal):
-    """The teacher writes the way to a goal (its places in order, what is not the way, the last step), then names the choice screens on it; None when it does not answer."""
+    """The teacher writes the way to a goal (its places in order, what is not the way, the last step), then names the choice screens on it. None when it does not
+    answer or writes a ladder the place reading cannot hold; a choice screen that cannot be placed stops it (SystemExit), so a goal is never written without its choices."""
     context = load(a.game)["teach"]["context"]
     know = s2.ask(brief(context, goal), [], schema=KNOW, key=f"know{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
-    if not know or not know.get("places"):
+    if not know or not know.get("places") or len(know["places"]) >= PLACES - 1:
         return None
     found = s2.ask(choices(context, goal | {"know": know}), [], schema=STAGES, key=f"stages{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
-    if found and found.get("stages"):
-        try:
-            know = know | {"places": splice(know, found["stages"])[0]}
-        except SystemExit:
-            pass
+    if found is None:
+        return None
+    if found.get("stages"):
+        know = know | {"places": splice(know, found["stages"])[0]}
     return goal | {"know": know}
 
 
 def progress(a):
-    """When the star counter of a body rises the teacher looks at that moment, says which star was taken and which to go for next, and writes the way to it; the store's new goal makes
-    every learner read its place reading afresh and every actor start its ladder over. The frontier clips of the goal before stop being rehearsed. With no goal yet, the game's own
-    first goal is written the same way."""
+    """When the star counter of a body rises the teacher looks at that moment, says which star was taken and which to go for next, and writes the way to it. The
+    store's new goal makes every learner clear its place reading and every actor start its ladder over; the old goal's frontier clips are retired. With no goal yet,
+    the game's own first goal is written the same way. A rise is used up only once the teacher has answered it (a star taken that is not held already, and its next
+    goal written, or nothing new); a rise it did not answer, or whose way it could not write, waits for the next round, and rises are taken in the order they came.
+    Bodies whose own save lacks the star taken still play the old act until their actor starts again with the lineage's save."""
     from couch.agent.s2 import S2
     run, store = Path(a.run), Path(a.store)
     aim, cfg = store / "goal.json", load(a.game)["teach"]
@@ -444,41 +548,71 @@ def progress(a):
     rises = []
     for actor in sorted(run.glob("A[0-9]*")):
         rows = [json.loads(x) for x in open(actor / "events.jsonl")] if (actor / "events.jsonl").exists() else []
-        rises += [(actor, i, e) for i, e in enumerate(e for e in rows if e.get("kind") == "objective") if i >= seen.get(actor.name, 0)]
+        rises += [(int(e.get("tick", 0)), actor, i, e) for i, e in enumerate(e for e in rows if e.get("kind") == "objective") if i >= seen.get(actor.name, 0)]
+    rises.sort(key=lambda x: (x[0], x[1].name))
     if goal is not None and not rises:
         raise SystemExit("no star taken")
+    used, new, notes = dict(seen), None, []
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=2, max_weekly=a.max_weekly)
-    new, shown = None, 0
-    if goal is None:
-        new = way_to(s2, a, {"star": cfg.get("star") or json.load(open(REPO / cfg["goal"]))["answer"]["star"], "held": list(cfg.get("held", []))})
-    for actor, i, e in rises:
-        fs = None if new is not None or shown >= a.rises else frames(archive(actor), int(e["body"]), [(int(e["at"]) // STEP + j) * STEP for j in (-2, -1, 0, 1)])
-        if fs is None and new is None and shown < a.rises:
-            continue
-        seen[actor.name] = max(seen.get(actor.name, 0), i + 1)
-        if fs is None:
-            continue
-        shown += 1
-        ans = s2.ask(what_next(cfg["context"], goal), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know, scale=1, timeout=900).result()
-        with open(store / "rounds.jsonl", "a") as fh:
-            fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
-        if ans and ans["taken"].strip().lower() != "none" and ans["star"].strip() and ans["star"].strip() != goal["star"]:
-            new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
-    seen_at.parent.mkdir(parents=True, exist_ok=True)
-    seen_at.write_text(json.dumps(seen))
-    row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
-    s2.close()
+    try:
+        if goal is None:
+            try:
+                new = way_to(s2, a, {"star": cfg.get("star") or json.load(open(REPO / cfg["goal"]))["answer"]["star"], "held": list(cfg.get("held", []))})
+            except SystemExit as why:
+                notes.append(str(why))
+        held, waiting, shown = {norm(h) for h in (goal or {}).get("held", [])}, set(), 0
+        for _, actor, i, e in rises:
+            if goal is None or new is not None or shown >= a.rises:
+                break
+            if actor.name in waiting:
+                continue
+            fs = frames(archive(actor), int(e["body"]), [(int(e["at"]) // STEP + j) * STEP for j in (-2, -1, 0, 1)])
+            if fs is None:
+                waiting.add(actor.name)
+                continue
+            shown += 1
+            ans = s2.ask(what_next(cfg["context"], goal), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know, scale=1, timeout=900).result()
+            with open(store / "rounds.jsonl", "a") as fh:
+                fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
+            if ans is None:
+                break
+            taken, star = norm(ans["taken"]), norm(ans["star"])
+            if taken in ("", "none") or taken in held or not star or star == norm(goal["star"]) or star in held:
+                used[actor.name] = i + 1
+                continue
+            try:
+                new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
+            except SystemExit as why:
+                notes.append(str(why))
+            if new is None:
+                break
+            used[actor.name] = i + 1
+        row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "notes": notes, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
+    if new is not None:
+        with locked(store):
+            now = json.load(open(aim)) if aim.exists() else None
+            if (now is None) != (goal is None) or (now is not None and ladder_of(now) != ladder_of(goal)):
+                raise SystemExit("the goal changed while the teacher answered; the rise waits for the next round")
+            if goal is not None:
+                (store / f"goal-{time.strftime('%m%d%H%M%S')}.json").write_text(json.dumps(goal, indent=1))
+                front, n = run / "pool" / "front", len(goal.get("held", []))
+                for clip in front.glob("*.npz"):
+                    ok, no = clip.with_suffix(".ok"), clip.with_suffix(".no")
+                    if ok.exists():
+                        ok.rename(clip.with_suffix(f".ok-{n}"))
+                    elif not no.exists() and not next(front.glob(clip.stem + ".ok-*"), None):
+                        no.write_text(json.dumps({"retired": n}))
+            (store / "goal.tmp").write_text(json.dumps(new, indent=1))
+            os.replace(store / "goal.tmp", aim)
+    seen_at.parent.mkdir(parents=True, exist_ok=True)
+    seen_at.write_text(json.dumps(used))
     if new is None:
         raise SystemExit("no new goal")
-    if goal is not None:
-        (store / f"goal-{time.strftime('%m%d%H%M%S')}.json").write_text(json.dumps(goal, indent=1))
-        for ok in (run / "pool" / "front").glob("*.ok"):
-            ok.rename(ok.with_suffix(".ok-" + str(len(goal.get("held", [])))))
-    (store / "goal.tmp").write_text(json.dumps(new, indent=1))
-    os.replace(store / "goal.tmp", aim)
-    print(json.dumps(row | {"places": [p["name"] for p in new["know"]["places"]]}))
+    print(json.dumps(row | {"places": [p["name"] for p in new["know"]["places"]]}), flush=True)
 
 
 def loop(a):
@@ -486,6 +620,7 @@ def loop(a):
     stop, t0 = run / "teach" / "STOP", time.time()
     stop.parent.mkdir(exist_ok=True)
     stop.unlink(missing_ok=True)
+    sys.stdout.reconfigure(line_buffering=True)
     while not stop.exists() and time.time() - t0 < a.minutes * 60:
         until = time.time() + a.round * 60
         while time.time() < until and not stop.exists():
@@ -495,26 +630,33 @@ def loop(a):
         for step in (progress, confirm, snap, ask):
             try:
                 step(a)
-            except (SystemExit, RuntimeError) as why:
-                print(json.dumps({"skipped": step.__name__, "why": str(why)}), flush=True)
+            except (SystemExit, Exception) as why:
+                print(json.dumps({"skipped": step.__name__, "why": repr(why)[:500]}), flush=True)
 
 
 def seed(a):
+    """Files the placed stretches of an older teacher store, each label carried over to this store's ladder by its place's name (0 when the place is not on it)."""
     store, src = Path(a.store), Path(a.source)
     store.mkdir(parents=True, exist_ok=True)
     if not (store / "goal.json").exists():
         goal = json.load(open(src / "goal.json"))
         (store / "goal.json").write_text(json.dumps({"star": goal["star"], "held": goal.get("held", []), "know": goal["know"]}, indent=1))
+    goal = json.load(open(store / "goal.json"))
+    mine, theirs = [norm(p["name"]) for p in goal["know"]["places"]], [norm(p["name"]) for p in json.load(open(src / "goal.json"))["know"]["places"]]
     made = 0
-    for f in sorted(src.glob("*.npz")):
-        with np.load(f) as z:
-            if "at" not in z.files or "goal" not in z.files:
-                continue
-            end = len(z["lit"]) - 2
-            if not z["lit"][end - KEEP + 1:end + 1].all():
-                continue
-            np.savez(store / f"seed-{f.stem}.npz", tok=z["tok"][end - KEEP + 1:end + 1], at=np.int16(z["at"]), goal=str(z["goal"]), place=str(z["does"]), run=str(src), actor="", body=-1, t=-1, kind="seed")
-            made += 1
+    with locked(store):
+        for f in sorted(src.glob("*.npz")):
+            with np.load(f) as z:
+                if "at" not in z.files or "goal" not in z.files:
+                    continue
+                end = len(z["lit"]) - 2
+                if not z["lit"][end - KEEP + 1:end + 1].all():
+                    continue
+                k = int(z["at"])
+                at = mine.index(theirs[k - 1]) + 1 if 0 < k <= len(theirs) and theirs[k - 1] in mine else 0
+                save(store / f"seed-{f.stem}.npz", tok=z["tok"][end - KEEP + 1:end + 1], at=np.int16(at), goal=str(z["goal"]), ladder=names_of(goal), place=str(z["does"]), run=str(src),
+                     actor="", body=-1, t=-1, kind="seed")
+                made += 1
     print(json.dumps({"seeded": made}))
 
 

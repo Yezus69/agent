@@ -234,7 +234,7 @@ class Ladder:
         self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
 
     def reset(self):
-        """A new goal or a renumbered ladder: every body starts over, at the first place it is read at (once), and nothing is furthest yet."""
+        """A new goal or a renumbered ladder: every body starts over, once anywhere it is read steadily (LONG reads), and nothing is furthest yet."""
         self.at[:], self.top[:], self.held[:], self.other[:] = 0, 0, 0, 0
         self.fresh[:], self.anywhere[:] = True, True
 
@@ -247,7 +247,7 @@ class Ladder:
         self.held = np.where(seen, np.where(read == self.read, self.held + 1, 1), np.where(lit, 0, self.held))
         self.read = np.where(seen, read, self.read)
         r, firm = self.read, seen & (self.held >= HOLD)
-        start = firm & self.fresh & ((r <= np.maximum(self.top, 1)) | self.anywhere)
+        start = firm & self.fresh & ((r <= np.maximum(self.top, 1)) | (self.anywhere & (self.held >= LONG)))
         near = firm & ~self.fresh & ((r == self.at - 1) | ((r == self.at + 1) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < self.at - 1) & (self.held >= LONG)
         jump = firm & ~start & (r > self.at + 1) & (self.held >= STUCK)
@@ -275,6 +275,8 @@ def follow(net, stepped, before, after, aim):
     """The goal or its ladder changed under a running learner (before, after: the store's (goal, place names)): its place reading and its counts of steps on to each
     place are carried over to the new numbers on the same goal (aim["was"]), and cleared for a new goal. True when renumbered."""
     was = aim.get("was") if after[0] == before[0] and len(aim.get("was") or []) == len(after[1]) + 1 else None
+    if was is not None and [after[1][j - 1] for j, o in sorted(enumerate(was), key=lambda x: x[1]) if o > 0] != list(before[1]):
+        was = None
     last = net.where.eye[-1]
     with torch.no_grad():
         w, b = renumber(last.weight, last.bias, was)
@@ -920,8 +922,8 @@ class Kept:
         self.files.append(name)
         return True
 
-    def window(self, rng, T, P):
-        files = self.ready()
+    def window(self, rng, T, P, files=None):
+        files = self.ready() if files is None else files
         with np.load(files[rng.integers(len(files))]) as z:
             clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
             pg = bool(z["pg"])
@@ -934,7 +936,8 @@ class Kept:
 
 class Places:
     """The frames the teacher placed on the goal's ladder. A batch draws evenly over the places, and within a place evenly over frames of a screen just shown
-    (a menu or choice screen: a look of its own that ordinary play would swamp) and the rest. The store is read again whenever the goal or its ladder changes."""
+    (a menu or choice screen: a look of its own that ordinary play would swamp, once it has NAMED frames) and the rest. The store is read again whenever the goal
+    or its ladder changes; a frame numbered on another ladder (its "ladder" stamp) is not read."""
 
     def __init__(self, path):
         self.dir, self.known, self.goal, self.tok, self.at, self.shown, self.files = Path(path), set(), None, [], [], [], np.zeros(PLACES, np.int64)
@@ -952,7 +955,8 @@ class Places:
             if f.name not in self.known and not f.name.endswith(".tmp.npz"):
                 self.known.add(f.name)
                 with np.load(f) as z:
-                    if goal is None or str(z["goal"]) == goal[0]:
+                    on = "ladder" not in z.files or goal is None or str(z["ladder"]) == json.dumps(list(goal[1]))
+                    if (goal is None or str(z["goal"]) == goal[0]) and on and 0 <= int(z["at"]) < PLACES:
                         self.tok.append(np.asarray(z["tok"]))
                         self.at.append(np.full(len(z["tok"]), int(z["at"]), np.int64))
                         self.shown.append(np.full(len(z["tok"]), "kind" in z.files and str(z["kind"]) == "screen"))
@@ -969,7 +973,8 @@ class Places:
             return None
         pick = []
         for k in kinds:
-            looks = [g for g in (np.flatnonzero((at == k) & ~shown), np.flatnonzero((at == k) & shown)) if len(g)]
+            rest, scr = np.flatnonzero((at == k) & ~shown), np.flatnonzero((at == k) & shown)
+            looks = [rest, scr] if len(scr) >= NAMED and len(rest) else [np.flatnonzero(at == k)]
             pick += [rng.choice(g, size=(n // len(kinds) + 1) // len(looks) + 1) for g in looks]
         pick = rng.permutation(np.concatenate(pick))[:n]
         return {"tok": tok[pick], "at": at[pick]}
