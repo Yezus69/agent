@@ -31,8 +31,9 @@ LOOK = ("You are reviewing recordings of a player's own play. The folder you are
         "this folder. Answer with the requested JSON only.")  # 11-25: on this box the teacher's shell does not start; it opens an image of its folder by name (checked on one sheet)
 SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "place": {"type": "string"}, "at": {"type": "integer"},
           "sure": {"type": "boolean"}}, "required": ["row", "place", "at", "sure"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
-FILM = {"type": "object", "properties": {"rows": SCHEMA["properties"]["rows"], "ended": {"type": "string"}, "why": {"type": "string"}, "missing": {"type": "string"}},
-        "required": ["rows", "ended", "why", "missing"], "additionalProperties": False}
+FILM = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"row": {"type": "integer"}, "place": {"type": "string"}, "at": {"type": "integer"},
+        "sure": {"type": "boolean"}, "play": {"type": "boolean"}}, "required": ["row", "place", "at", "sure", "play"], "additionalProperties": False}}, "ended": {"type": "string"},
+        "why": {"type": "string"}, "missing": {"type": "string"}}, "required": ["rows", "ended", "why", "missing"], "additionalProperties": False}
 FILM_ROWS, BEFORE, AFTER = 12, 660, 300  # rows of a film (three to an image, four frames a row); ticks of a life it shows before the moment the life reached its furthest place, and after it
 FIRST = ("beyond", "top", "far", "front", "confirm")  # the order pending moments are asked in: the top of the fleet's play first, the newest first within a kind
 STAGES = {"type": "object", "properties": {"stages": {"type": "array", "items": {"type": "object", "properties": {"after": {"type": "string"}, "name": {"type": "string"}, "looks": {"type": "string"},
@@ -249,17 +250,20 @@ def film_question(context, goal, rows, top, died):
     n = len(goal["know"]["places"])
     return (setting(context, goal) + coach(goal["know"]) + f" The images show ONE stretch of the player's own play in time order, at the game's full resolution: rows 1 to {rows}, numbered at the "
             "left, each row 4 frames about 2 seconds apart, oldest on the left, the rows following one another from image to image. Under every frame stand the seconds since the first one; "
-            "moments where the picture stood still (a pause screen, a menu) are left out, so the clock can jump. It is a minute and a half of one life around the furthest ground it "
+            "moments where the picture stood still (a pause screen, a menu) are left out, so the clock can jump; a frame that shows a far overview of the whole level with the game's "
+            "pause text is a pause screen that slipped through, not where the player is: judge its row by the row's other frames. It is a minute and a half of one life around the furthest ground it "
             f"reached: the player's own place reading, a guess taught by your earlier answers and not a fact, had it reach place {top} about two thirds of the way through. " +
             ("The player's own senses say no life was lost in this stretch or in the half minute after it. " if died is None else
              "The player's own senses say a life was lost in the last seconds shown. " if died <= 0 else f"The player's own senses say a life was lost {died:.0f} seconds after the last frame. ") +
             "Follow the player along the coach's list from row to row: a player moves along the way in order, so a row is usually at the place of the row before or at the next one on, and what "
             "was passed in earlier rows tells look-alike stretches apart. For every row say where the player is at its end in a few words (place), the number of that place in the coach's "
             f"list (at: 1 to {n}, or 0 when the player is at none of them, off the way) and whether you are sure of that number (sure: false when the frames could as well be another place "
-            "of the list; an answer you are not sure of teaches nothing and is set aside). Then say how the stretch ended, from what the last rows show (ended: fell off the outer "
+            "of the list; an answer you are not sure of teaches nothing and is set aside), and whether the row's LAST frame shows the player in play at that place (play: false when "
+            "that frame is a pause screen or its far overview, a menu, a fade or a message box: the row's place is then right for the row but that picture is not a picture of the place). "
+            "Then say how the stretch ended, from what the last rows show (ended: fell off the outer "
             "edge, was hit, turned back, stood still, went on ...), what the player did with the controller that lost the ground, if it lost any, and what a player should do there instead "
             "(why), and any part of the way seen in these frames that the coach's list leaves out or describes wrongly (missing; empty when there is none). Answer with JSON {\"rows\": "
-            "[{\"row\": ..., \"place\": ..., \"at\": ..., \"sure\": ...}, ...], \"ended\": ..., \"why\": ..., \"missing\": ...}, one entry per row.")
+            "[{\"row\": ..., \"place\": ..., \"at\": ..., \"sure\": ..., \"play\": ...}, ...], \"ended\": ..., \"why\": ..., \"missing\": ...}, one entry per row.")
 
 
 def film_sheet(rows, secs, first=1):
@@ -345,7 +349,8 @@ def shots_at(shots, body, ticks):
 
 def frozen(tp, ticks, body):
     """Whether the picture stands still at each tick (a pause screen, a menu, a load): the change of the frame tokens into the tick and out of it, the smaller of
-    the two, under half its median over the span (the measure the curiosity pay is withheld by; a pause menu still moves about a quarter of running play)."""
+    the two, under half its median over the span. A pause that is toggled every second or two is not caught: each toggle changes the whole picture (11-25: on a
+    chain hour about four frames in ten of a film still showed the pause's far overview; a tighter threshold dropped running frames instead)."""
     ticks = np.asarray(ticks, np.int64)
     lo = int(ticks.min()) - 1
     tok = tp.frames(np.arange(lo, int(ticks.max()) + 2) % tp.c, body).astype(np.float32)
@@ -411,7 +416,7 @@ def film(life):
 
 def films(a):
     """The teacher watches the lives that held the furthest place of a finished run, each as a film in time order, and places them row by row (a row it is sure
-    of is filed for the place reader, as ask files a moment), says how each ended and what the play did wrong there, and what the coach's list leaves out. A
+    of, whose last frame shows the player in play, is filed for the place reader, as ask files a moment), says how each ended and what the play did wrong there, and what the coach's list leaves out. A
     single moment cannot be placed on a long climb whose stretches differ only by their order, and half of such moments show a pause screen (11-25: 6 of 12 moments
     at the top came back unsure, all of them on the mountain road); a life in order can. The answers are kept in the store's films/ for the debrief.
     --dry 1 writes the films and asks nothing."""
@@ -456,7 +461,7 @@ def films(a):
             for e in ans.get("rows", []):
                 if not 1 <= int(e["row"]) <= len(fm["ticks"]) or not 0 <= int(e["at"]) <= n:
                     continue
-                if not e.get("sure", True):
+                if not e.get("sure", True) or not e.get("play", True):  # a picture of a pause overview is not a picture of the place the player stands at
                     aside += 1
                     continue
                 t = fm["ticks"][int(e["row"]) - 1][-1]
@@ -1003,11 +1008,11 @@ def debrief(a):
 
 
 def land(a):
-    """Apply the ladder the debrief staged, by hand: the frames placed on the rewritten places go back to pending and the store is renumbered. Run it only when
-    nothing plays on the old numbers (between legs); afterwards every network that plays on (the next leg's start, a reference, a control) is carried over
-    with coach.py shift, or check refuses it. Nothing is asked here: a place split in two is unreadable until it holds NAMED frames again, and on a long climb
-    single moments mostly come back unsure, so its frames are best placed by the next films (or by coach.py ask, watching what comes back). Not yet run on a
-    real split (11-25)."""
+    """Apply the ladder the debrief staged, by hand, when nothing plays on the old numbers (between legs): the store is renumbered and nothing else. The frames
+    placed on a place that was split stay at the first of its finer places (within one place of right), so no place that could be read becomes unreadable; the
+    new finer places are taught by the next films, which also re-place what they watch. Afterwards every network that plays on (the next leg's start, a
+    reference, a control) is carried over with coach.py shift, or check refuses it. Not yet run on a real split (11-25); sending a split place's frames back to
+    the teacher as single moments (requeue) would have emptied it: on a long climb they mostly come back unsure."""
     store = Path(a.store)
     if not (store / "staged.json").exists():
         raise SystemExit("no ladder is staged")
@@ -1016,15 +1021,14 @@ def land(a):
         goal = json.load(open(store / "goal.json"))
         if goal["star"] != st["star"] or names_of(goal) != st["ladder"] or (store / "relabel.json").exists():
             raise SystemExit("the goal or its ladder changed since this ladder was staged: run the debrief again")
-        back, lost, names = requeue(store, goal, st["top"], st["upto"])
         moved = relabel(store, goal, st["places"], st["was"])
         now = json.load(open(store / "goal.json"))
         now["refined"] = sorted(set(map(str, now.get("refined", []))) | {goal["know"]["places"][k - 1]["name"] for k in range(st["top"], st["upto"] + 1)})
         (store / "goal.tmp").write_text(json.dumps(now, indent=1))
         os.replace(store / "goal.tmp", store / "goal.json")
         (store / "staged.json").rename(store / f"staged-{time.strftime('%m%d%H%M%S')}.json")
-    print(json.dumps({"places": [p["name"] for p in st["places"]], "was": st["was"], "requeued_to_pending": back, "set_aside": lost, "relabelled": moved,
-                      "then": "coach.py shift --ckpt NET --out NET2 for every network that plays on (check tells); the requeued frames wait for films or ask"}), flush=True)
+    print(json.dumps({"places": [p["name"] for p in st["places"]], "was": st["was"], "relabelled": moved, "new_places_unread_until_films_place_them": [p["name"] for p, o in zip(st["places"], st["was"][1:], strict=True) if o == 0],
+                      "then": "coach.py shift --ckpt NET --out NET2 for every network that plays on (check tells)"}), flush=True)
 
 
 def shift(a):

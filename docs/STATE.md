@@ -248,6 +248,14 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
   the films. The same places in better words hold at once; new places are staged (`staged.json`) and `coach.py land` applies them between legs, by hand,
   after which every network that plays on is shifted (`coach.py shift`); `land` asks nothing (a split place's frames wait in pending for the next films).
   `confirm` rehearses a frontier clip on the teacher's place as before and files the place only when the teacher is sure of it.
+- **The first chain hour (One-v2 leg1, 12:45; 240k tokens for films, a debrief and a play check).** 100 of 112 film rows sure; median height by the place
+  named (telemetry afterwards) 13: 1,197; 14: 1,650; 15: 1,929; 16: 2,443; 17: 2,683; 18: 2,722; the hour's own reader agreed within one place on 75 of
+  100. One body (A2, body 2) stood inside the lower hollow for some seconds and did not warp: it kept turning and pausing; another (A2, body 45) reached the
+  cannon-side gap above the hollow (height about 2,840) and missed the plank. About four frames in ten up there are a pause's far overview (a pause toggled
+  every second is not a still picture, so the film filter does not drop it), and a filed row's label sits on its last frame: the teacher is now asked, per
+  row, whether that frame shows play, and only such rows are filed (71 of the 100; place 17 went from 2 files to 4). The debrief (the teacher opened nine
+  sheets itself) puts the stall at 16 and rewrote 16-19 as five places (the cannon lawn and its plank among them): a real split to 27 places, staged in
+  `staged.json` and not landed. `land` now only renumbers: a split place's frames stay at the first of its finer places.
 - The teacher opens a sheet of its folder by name; its shell does not start on this box. Not yet run: `films` on a chain hour (a tape written under Progress),
   and `land` on a real split. 409 single moments still wait in pending from the capped hours; asked, they would cost about 500k tokens and the mountain ones
   mostly come back unsure; at the cap the loop now stops snapping once a round's worth waits.
