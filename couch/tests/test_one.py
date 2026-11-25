@@ -859,7 +859,7 @@ def test_replayed_play_of_an_earlier_run_holds_the_policy_to_the_start_networks_
 def test_the_teacher_refines_the_place_where_the_fleet_stalls_its_frames_go_back_to_it_and_a_learner_keeps_its_place_reading(tmp_path):
     import cv2
     from couch.agent.one import follow
-    from scripts.coach import names_of, refined, relabel, requeue
+    from scripts.coach import names_of, refined, relabel
     old = [{"name": n, "looks": "", "do": ""} for n in ("lawn", "door", "path")] + [{"name": "spiral", "looks": "a long climb", "do": "go up"},
                                                                                     {"name": "select", "looks": "star 1", "do": "A", "others": "another star"}, {"name": "fight", "looks": "king", "do": "grab"}]
     found = [{"name": "foot", "looks": "ramp", "do": "turn", "part": 4}, {"name": "north face", "looks": "balls", "do": "dodge", "part": 4},
@@ -880,12 +880,8 @@ def test_the_teacher_refines_the_place_where_the_fleet_stalls_its_frames_go_back
         np.savez(tmp_path / name, tok=np.full((2, *GRID, K), at, np.int8), at=np.int16(at), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=t, kind="even")
     np.savez(tmp_path / "offgrid.npz", tok=np.full((2, *GRID, K), 4, np.int8), at=np.int16(4), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=107, kind="even")
     np.savez(tmp_path / "below.npz", tok=np.full((2, *GRID, K), 3, np.int8), at=np.int16(3), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=100, kind="even")
-    back, lost, names = requeue(tmp_path, goal, 4)
-    assert (back, lost) == (2, 1) and sorted(names) == ["high.npz", "offgrid.npz"] and (tmp_path / "pending" / "high.npz").exists() and not (tmp_path / "high.npz").exists()
-    assert (tmp_path / "low.npz").exists() and (tmp_path / "below.npz").exists() and len(list((tmp_path / "requeued").glob("*/*.npz"))) == 3
-    (tmp_path / "below.npz").unlink()
-    with np.load(tmp_path / "pending" / "high.npz") as z:
-        assert z["frames"].shape[0] == 4 and int(z["t"]) == 100 and int(z["tok"][0, 0, 0, 0]) == 4
+    for name in ("high.npz", "offgrid.npz", "gone.npz", "below.npz"):
+        (tmp_path / name).unlink()
     assert relabel(tmp_path, goal, new, was) == 1 and int(np.load(tmp_path / "low.npz")["at"]) == 2
     local, lw = refined({"places": old}, 4, found[:2], upto=4)
     assert [p["name"] for p in local] == ["lawn", "door", "path", "spiral", "north face", "select", "fight"] and lw == [0, 1, 2, 3, 4, 0, 5, 6]

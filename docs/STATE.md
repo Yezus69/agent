@@ -269,6 +269,26 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
 - The teacher opens a sheet of its folder by name; its shell does not start on this box. Not yet run: `films` on a chain hour (a tape written under Progress),
   and `land` on a real split. 409 single moments still wait in pending from the capped hours; asked, they would cost about 500k tokens and the mountain ones
   mostly come back unsure; at the cap the loop now stops snapping once a round's worth waits.
+- **The first body under the King, and what it was paid (11-25 13:00-13:20; card `runs/lab/One-teach/20261125`).** In hour 2 of the chain a frozen control body
+  (leg2 C0, body 38) warped from the lower hollow to the alcove under the summit and stood there about 40 s, King Bob-omb on the grass right above it
+  (`under-the-king.jpg`), pausing every other tick, and never walked out. By its own tape: the crouch that fired the warp was a draw at the button floor
+  (the policy's Z odds 0.0020; a centred stick 0.0002-0.0003; in the hollow the policy's own odds of both are zero, raw 3.5e-5 and 9.5e-6); in two hours the
+  four actors spent 410 ticks on the warp point and warped once. Nothing above place 18 was placed, so its reading slid 14 -> 10 as it stood at the day's
+  highest point (3,835-4,030) and Progress paid it -4.9 places. The film picker looked at learning actors only and controls kept 96 px frames. Its ring
+  was copied whole before it wrapped; the picker's own rule (tape fields only) ranks that life 7th of 48; the teacher, asked in one call where each of the
+  control's 18 films ends, put only that life past 18 ("upper hollow directly beneath the summit king"), then placed it in full: 14 of 15 rows sure, rows at
+  15, 16, 17, 20 standing at 2,038-2,204, 2,468-2,762, 2,683-2,803 and 3,835-3,946 by telemetry afterwards. Four rows were filed at place 20 (small frames
+  teach only places the reader cannot read yet); the learner read place 20 from 13:20. 45k tokens. `films` now does all of this itself (every actor with a
+  tape, a second film while a life stays at the frontier, `--past 1`), and from hour 3 controls keep 320 px frames.
+- **Why the play stops the clock at height (11-25, measured on hour 2's tapes).** START is down on 0.15-0.34 of ticks at places 12-16 against 0.02-0.09 at
+  6-11 (learners, with the press cost; the control 0.25-0.36 against 0.05-0.20), newly pressed 0.20 a tick: a toggle every other tick, the picture jumping
+  between play and the pause's far overview. The frozen-picture test (`STILL_PICTURE`, the still cost, curiosity's motion gate) fires on 0.005-0.012 of
+  those ticks, and no comparison with the last 2, 4 or 8 frames tells a toggled pause from slow play (overview frames 2.1-5.5, play frames 4.1-13.1). The
+  pay explains the habit: the change of a potential with no discount on the next reading is a correct shaping plus a rent of (1 - gamma) x price x place
+  for every tick at that place (0.0375 a tick at place 15; the press cost charges 0.0008), and where falls are charged and nothing higher is read, the
+  continuation is negative and a stopped clock is the best move. Hour 4 tries paying the life's record instead (nothing charged).
+- **Not run yet:** `--bold T` (branch `bold`): a learning body draws its pad at a temperature that rises with how little the fleet has played at or beyond
+  its place. Offline at 2: in the hollow Z 0.0025 -> 0.0127, centre 0.0003 -> 0.0014, B 0.013 -> 0.047, 0.68 nats a decision from the policy's odds.
 - **Unsolved:** before the first star the debrief's only outcomes are deaths and the teacher's own reading of the frames. Telemetry may grade it afterwards
   and may not feed it (H1).
 
@@ -293,6 +313,7 @@ TEACH=1 TEACH_ARGS="--n 48 --far 12 --screen 12 --closes 20 --round 30 --windows
 ~/venvs/gpu/bin/python scripts/coach.py confirm --run RUN          # the teacher confirms the frontier clips the learner kept (TEACH=1 does it every round)
 ~/venvs/gpu/bin/python scripts/coach.py fit --ckpt CKPT --out OUT  # fit the place reading on the store (the learner also fits it live)
 ~/venvs/gpu/bin/python scripts/coach.py films --run LEG --lives 12 --know medium   # the teacher watches a finished run's frontier lives as films and places them row by row (~14k tokens a life)
+~/venvs/gpu/bin/python scripts/coach.py films --run LEG --past 1 --max-weekly 97      # at the cap: one cheap call on where 48 lives of every actor end, then in full only those past the places the reader reads (30-60k tokens)
 ~/venvs/gpu/bin/python scripts/coach.py debrief --run LEG          # it reviews those films: notes, the stall, a rewritten list there (new places are staged, not landed)
 ~/venvs/gpu/bin/python scripts/coach.py land                       # between legs, by hand: apply a staged ladder, then shift every network that plays on
 ~/venvs/gpu/bin/python scripts/coach.py check --ckpt CKPT          # before a launch: would a learner keep this checkpoint's place reading? (exit 1: cleared)
