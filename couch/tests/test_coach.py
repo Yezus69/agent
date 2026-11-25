@@ -48,15 +48,18 @@ def args(store, **kw):
 
 
 def test_at_the_cap_the_loop_asks_nothing_and_keeps_only_the_top_of_the_play_and_it_never_rewrites_the_ladder(tmp_path, monkeypatch):
-    for meter, want in ((96, {"snap"}), (50, {"progress", "confirm", "snap", "ask"})):
+    for meter, want in ((96, {"snap"}), (50, {"progress", "confirm", "snap", "ask"}), (97, set())):
         called = []
+        if meter == 97:
+            for i in range(4):
+                pend(tmp_path, f"p{i}.npz", "top", 3.0, 3)
         monkeypatch.setattr(couch.agent.s2, "S2", teacher({}, meter=meter))
         for name in ("progress", "confirm", "snap", "ask", "stages", "debrief", "land"):
             monkeypatch.setattr(coach, name, lambda a, name=name: called.append((name, a.frontier)))
         monkeypatch.setattr(coach.time, "sleep", lambda s: None)
         run = tmp_path / f"run{meter}"
         run.mkdir()
-        coach.loop(args(tmp_path, run=str(run), minutes=0.002, round=0.0, refine=1))
+        coach.loop(args(tmp_path, run=str(run), minutes=0.002, round=0.0, refine=1, n=48 if meter < 97 else 4))
         assert {n for n, _ in called} == want and all(front == (meter >= 96) for _, front in called)
         assert [n for n, _ in called[:len(want)]] == [n for n in ("progress", "confirm", "snap", "ask") if n in want]
 
@@ -224,3 +227,23 @@ def test_the_asks_fall_where_the_reader_has_been_confirmed_and_stay_where_it_has
     assert coach.share(worth, [], 16) == 0 and coach.share(worth, list(range(240)), 0) == 0 and coach.share(worth, list(range(0, 240, 3)), 48) == 33
     finer = GOAL | {"know": GOAL["know"] | {"places": [{"name": n} for n in ("lawn", "ledge", "bridge", "hill", "top")]}}
     assert abs(coach.agreed(tmp_path, finer)[3] - 18 / 20) < 1e-9 and coach.agreed(tmp_path, finer)[2] == 0
+
+
+def test_a_frontier_clip_is_rehearsed_on_the_teachers_place_as_before_but_only_a_place_it_is_sure_of_is_filed(tmp_path, monkeypatch):
+    run, store = tmp_path / "leg1", tmp_path / "store"
+    (run / "pool" / "front").mkdir(parents=True)
+    (run / "learn").mkdir()
+    (store / "pending").mkdir(parents=True)
+    (store / "goal.json").write_text(json.dumps(GOAL))
+    rows = []
+    for name, at in (("a", 300), ("b", 320)):
+        np.savez(run / "pool" / "front" / f"{name}.npz", tok=np.zeros((40, 15, 20, 64), np.int8), lit=np.ones(40, bool))
+        rows.append({"kept_front": "A0-x", "body": 1, "at": at, "place": 3, "file": f"{name}.npz"})
+    (run / "learn" / "learn.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(coach, "archive", lambda actor: {})
+    monkeypatch.setattr(coach, "frames", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
+    monkeypatch.setattr(couch.agent.s2, "S2", teacher({"rows": [{"row": 1, "place": "hill", "at": 3, "sure": False}, {"row": 2, "place": "hill", "at": 3, "sure": True}]}))
+    coach.confirm(args(store, run=str(run)))
+    front = run / "pool" / "front"
+    assert (front / "a.ok").exists() and (front / "b.ok").exists() and json.load(open(front / "a.ok"))["sure"] is False
+    assert [f.name for f in store.glob("front-*.npz")] == ["front-leg1-b.npz"]
