@@ -6,6 +6,11 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
+**Latest (11-25 12:45): hour 1 of the v2 chain - learning beat its frozen start 3x on the mountain.** Standing on the path above 2,000 (telemetry, evaluation
+only): learning 63 by 45 bodies in 156 body-hours (0.40 a body-hour) vs the frozen start's 7 by 6 in 53 (0.13); foot -> lower spiral 0.43 vs 0.25. This
+morning's legs: 6 an hour (0.04). Gate PASS; hour 2 (from 12:44) adds press and redraw costs, a 0.002 button floor and the control reading with the learners'
+reader. Still 0 King stars; nobody has stood above ~3,150; nothing above the high turn (place 18) is labelled. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
 
 **Why One does not get further (measured 11-25, card `runs/lab/One-practice/20261125/RULE.txt`).**
