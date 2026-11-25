@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress, Reader,
                              Tape, TwoHot, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, reread, rl_loss, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
 
@@ -151,6 +151,9 @@ def _play(a):
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     ladder, hot = Progress(n, record=bool(a.record_pay)), None
+    reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
+    if reader is not None:
+        reader.scan()
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
     readable[1:rungs + 1] = True  # the checkpoint's ladder (at 1..N); a learner's publication narrows it to the places with placed frames
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
@@ -163,6 +166,9 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
+            if reader is not None:
+                soft, off, _ = reader.read(tok)
+                return lg, m, was, torch.stack([soft, off]).cpu().numpy()
             odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
             way = odds * readable  # the expected place over places on the way only; with "off the way" (0) the main reading, progress holds
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
@@ -265,6 +271,9 @@ def _play(a):
             source = pool if pool is not None else Path(a.reader_from) if a.reader_from else None
             if source is not None and now - t_load >= a.pub_every:
                 t_load = now
+                if reader is not None and reader.scan():
+                    ladder.reset()
+                    jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
                 f = source / "policy.pt"
                 if f.exists() and f.stat().st_mtime_ns != pol_mt:
                     try:
@@ -430,6 +439,7 @@ def learn(a):
     loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base with --step, and the odds replayed windows are held to
     loaded.mem.flatten_parameters()
     kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
+    reader = Reader(pool / "places", dev) if a.lookup else None
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
     seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()  # ticks of play at each ladder place, for --rare
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
@@ -445,6 +455,8 @@ def learn(a):
         nonlocal rows, budget
         before = places.goal
         places.scan()
+        if reader is not None:
+            reader.scan()
         if before is not None and places.goal is not None and places.goal != before:
             again = follow(net, stepped, before, places.goal, json.load(open(pool / "places" / "goal.json")), seen)
             fronts[:] = 0
@@ -516,7 +528,7 @@ def learn(a):
                 if a.repay:
                     taped = bt["went"][:, P + 1:].float()
                     with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                        bt["went"], bt["rung"], born = reread(net, bt, torch.as_tensor(places.files >= NAMED), home)
+                        bt["went"], bt["rung"], born = reread(net, bt, torch.as_tensor(places.files >= NAMED), home, reader=reader)
                     for x in born:
                         home += 0.02 * (x - home)
                     now = bt["went"][:, P + 1:]
@@ -606,6 +618,7 @@ def args(argv=None):
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
     g.add_argument("--record-pay", type=int, default=0, help="1: the place pay is the life's record - progress past the furthest this life has been, nothing for going back, no charge at a death (11-25: a two-signed potential discounted per tick made stalling at height pay)")
     g.add_argument("--bold", type=float, default=1.0, help="learning actors only: the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
+    g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and, with --repay, the learner. 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")

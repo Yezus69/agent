@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import os
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -290,15 +291,81 @@ class Progress:
         return step.astype(np.float32)
 
 
+class Reader:
+    def __init__(self, path, dev="cpu", k=15):
+        self.dir, self.dev, self.k = Path(path), torch.device(dev), k
+        self.known, self.goal, self.mem, self.at, self.files = set(), None, None, None, np.zeros(PLACES, np.int64)
+
+    def __len__(self):
+        return 0 if self.at is None else len(self.at)
+
+    @staticmethod
+    def see(x):
+        return F.normalize(F.avg_pool2d(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2), (3, 4)).flatten(1), dim=1)
+
+    def scan(self):
+        aim = self.dir / "goal.json"
+        try:
+            g = json.load(open(aim)) if aim.exists() else None
+        except (OSError, ValueError):
+            return False
+        goal = (g["star"], tuple(p["name"] for p in g.get("know", {}).get("places", []))) if g else None
+        changed = goal != self.goal
+        if changed:
+            self.goal, self.known, self.mem, self.at, self.files = goal, set(), None, None, np.zeros(PLACES, np.int64)
+        new, at = [], []
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name in self.known or f.name.endswith(".tmp.npz"):
+                continue
+            try:
+                with np.load(f) as z:
+                    on = "ladder" not in z.files or goal is None or str(z["ladder"]) == json.dumps(list(goal[1]))
+                    if (goal is None or str(z["goal"]) == goal[0]) and on and 0 <= int(z["at"]) < PLACES:
+                        new.append(np.asarray(z["tok"]))
+                        at += [int(z["at"])] * len(z["tok"])
+                        self.files[int(z["at"])] += 1
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            self.known.add(f.name)
+        if new:
+            x = torch.as_tensor(np.concatenate(new))
+            with torch.no_grad():
+                mem = torch.cat([self.see(x[i:i + 4096].to(self.dev)) for i in range(0, len(x), 4096)]).to(torch.float16 if self.dev.type == "cuda" else torch.float32)
+            at = torch.as_tensor(at, device=self.dev)
+            self.mem, self.at = (mem, at) if self.mem is None else (torch.cat([self.mem, mem]), torch.cat([self.at, at]))
+        return changed
+
+    @torch.no_grad()
+    def read(self, x):
+        x = x.reshape(-1, *GRID, K)
+        if self.mem is None:
+            z = torch.zeros(len(x), device=self.dev)
+            return z, z + 1.0, z
+        k, vals, idx = min(self.k, len(self.at)), [], []
+        for i in range(0, len(x), 1024):
+            top = (self.see(x[i:i + 1024].to(self.dev)).to(self.mem.dtype) @ self.mem.T).float().topk(k, dim=1)
+            vals.append(top.values)
+            idx.append(top.indices)
+        vals, idx = torch.cat(vals), torch.cat(idx)
+        p = torch.zeros(len(x), PLACES, device=self.dev).scatter_add_(1, self.at[idx], vals.clamp(min=0) ** 8)
+        p = p / p.sum(1, keepdim=True).clamp(min=1e-9)
+        way = p[:, 1:].sum(1)
+        return (p[:, 1:] @ torch.arange(1, PLACES, device=self.dev, dtype=torch.float32)) / way.clamp(min=1e-9), 1.0 - way, vals[:, 0]
+
+
 @torch.no_grad()
-def reread(net, bt, readable, home=1.0, charge=True):
+def reread(net, bt, readable, home=1.0, charge=True, reader=None):
     dev = bt["tok"].device
-    place, ok = torch.arange(PLACES, device=dev), readable.to(dev).clone()
-    ok[0] = False
-    flat = bt["tok"].flatten(0, 1)
-    odds = torch.cat([net.where(flat[i:i + 2048]).float() for i in range(0, len(flat), 2048)]).masked_fill(~(ok | (place == 0)), -float("inf")).softmax(-1).view(*bt["tok"].shape[:2], PLACES)
-    way = odds * ok
-    soft, off = ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
+    if reader is not None:
+        soft, off, _ = reader.read(bt["tok"].flatten(0, 1))
+        soft, off = soft.view(bt["tok"].shape[:2]).cpu().numpy(), off.view(bt["tok"].shape[:2]).cpu().numpy()
+    else:
+        place, ok = torch.arange(PLACES, device=dev), readable.to(dev).clone()
+        ok[0] = False
+        flat = bt["tok"].flatten(0, 1)
+        odds = torch.cat([net.where(flat[i:i + 2048]).float() for i in range(0, len(flat), 2048)]).masked_fill(~(ok | (place == 0)), -float("inf")).softmax(-1).view(*bt["tok"].shape[:2], PLACES)
+        way = odds * ok
+        soft, off = ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
     lit, first, lid, cut = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut"))
     B, L = lit.shape
     ladder, went, at, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros((B, L), np.int8), np.zeros(B, bool), []

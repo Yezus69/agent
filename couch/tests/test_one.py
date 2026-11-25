@@ -1275,3 +1275,39 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     late = {k: v[:1, 60:] for k, v in bt.items()}                                             # the same life read from a window that begins later: the same pay once the potential has settled
     again, _, _ = reread(net, late, readable)
     assert np.allclose(again[0, 100:].numpy(), want[160:], atol=1e-6)
+
+
+def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_new_placement_reads_at_once(tmp_path):
+    from couch.agent.one import Reader, reread
+    rng = np.random.default_rng(0)
+    looks = rng.integers(-90, 90, (8, *GRID, K)).astype(np.int8)                         # what places 0 (off the way) to 7 look like
+
+    def frames(k, n=6):
+        return np.clip(looks[k].astype(np.int16) + rng.integers(-25, 25, (n, *GRID, K)), -127, 127).astype(np.int8)
+
+    def file(name, k, goal="a star", ladder=("lawn", "door", "path", "hill")):
+        np.savez(tmp_path / name, tok=frames(k), at=np.int16(k), goal=goal, ladder=json.dumps(list(ladder)), place="", run="", actor="A0", body=0, t=0, kind="film")
+
+    reader = Reader(tmp_path)
+    assert not reader.scan() and len(reader) == 0
+    soft, off, near = reader.read(torch.as_tensor(frames(2)))
+    assert float(off.min()) == 1.0 and float(soft.abs().sum()) == 0                    # nothing placed yet: every frame is held
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "a star", "know": {"places": [{"name": n} for n in ("lawn", "door", "path", "hill")]}}))
+    for k in (0, 1, 2, 3):
+        file(f"p{k}.npz", k)
+    file("other.npz", 3, ladder=("lawn", "door"))                                        # numbered on another ladder: not read
+    np.savez(tmp_path / "half.tmp.npz", tok=frames(1))
+    assert reader.scan() and len(reader) == 24 and reader.files[:5].tolist() == [1, 1, 1, 1, 0]
+    soft, off, near = reader.read(torch.as_tensor(np.concatenate([frames(1, 3), frames(3, 3), frames(0, 3), frames(4, 3)])))
+    assert np.allclose(soft[:3].numpy(), 1, atol=0.05) and np.allclose(soft[3:6].numpy(), 3, atol=0.05) and float(off[:6].max()) < 0.05 and float(off[6:9].min()) > 0.95
+    assert float(near[:9].min()) > 0.8 > float(near[9:].max())                           # a place never placed (4) looks like nothing in the store
+    file("p4.npz", 4, ladder=("lawn", "door", "path", "hill"))
+    assert not reader.scan() and len(reader) == 30                                       # one new file, no fitting: the place reads from this scan on
+    soft, off, near = reader.read(torch.as_tensor(frames(4, 3)))
+    assert np.allclose(soft.numpy(), 4, atol=0.05) and float(off.max()) < 0.05 and float(near.min()) > 0.8
+    bt = {"tok": torch.as_tensor(np.stack([np.concatenate([frames(1, 150), frames(3, 150)])])), "lit": torch.ones(1, 300, dtype=torch.bool), "first": torch.zeros(1, 300, dtype=torch.bool),
+          "cut": torch.zeros(1, 300, dtype=torch.bool), "lid": torch.zeros(1, 300, dtype=torch.int32)}
+    went, at, born = reread(None, bt, None, reader=reader)
+    assert abs(float(went.sum()) - 2.0) < 0.05 and at[0, 149] == 1 and at[0, -1] == 3 and born == []
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "a star", "know": {"places": [{"name": n} for n in ("lawn", "door")]}}))
+    assert reader.scan() and len(reader) == 6 and reader.files[:5].tolist() == [0, 0, 0, 1, 0]   # the ladder changed: the memory is read again from the store, on the new numbers
