@@ -258,15 +258,20 @@ def _play(a):
             acc["fresh"] += int(fresh.sum())
             t += 1
             now = time.time()
-            if pool is not None and now - t_load >= a.pub_every:
+            source = pool if pool is not None else Path(a.reader_from) if a.reader_from else None
+            if source is not None and now - t_load >= a.pub_every:
                 t_load = now
-                f = pool / "policy.pt"
+                f = source / "policy.pt"
                 if f.exists() and f.stat().st_mtime_ns != pol_mt:
                     try:
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
-                        net.load_state_dict(got["net"])
-                        pol_mt, pol_up = modified, got["updates"]
+                        if pool is not None:
+                            net.load_state_dict(got["net"])
+                            pol_up = got["updates"]
+                        else:  # a frozen actor takes the published place reader only: it reads progress as the learners do, and plays its own policy
+                            net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
+                        pol_mt = modified
                         if got.get("readable"):
                             readable[:] = False
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
@@ -320,9 +325,9 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, lean_old=False):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
-        self.replay, self.share, self.seen, self.rare, self.choices, self.lean_old = list(replay), share, seen, rare, choices, False
+        self.replay, self.share, self.seen, self.rare, self.choices, self.lean_old = list(replay), share, seen, rare, choices, lean_old
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -490,8 +495,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)
-    loader.lean_old = a.step > 0  # with one reference for every window, replayed play is leaned and credited like the rest
+    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare, lean_old=a.step > 0)  # with one reference, replayed play is leaned and credited like the rest
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -582,6 +586,7 @@ def args(argv=None):
     g.add_argument("--frozen", type=int, default=0, help="1: an exam with fixed weights from the checkpoint")
     g.add_argument("--rt", type=int, default=0, help="1: the real-time fleet at 10 Hz")
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
+    g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
