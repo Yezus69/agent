@@ -991,12 +991,15 @@ def test_a_burst_draws_its_first_tick_uniformly_holds_the_rest_and_marks_both_on
         pad = np.tile(np.array([22] + [1] + [0] * (NB - 1), np.uint8), (n, 1))
         mu = np.full((n, NA + 1), 0.5, np.float16)
         was = bu.left.copy()
+        after = bu.after.copy()
         out, fr, busy = bu.step(pad, np.ones(n, bool), mu)
-        start, hold = mu[:, NA] == np.float16(DRAWN), mu[:, NA] == np.float16(HELD)
-        assert not (start | hold)[1::2].any() and np.array_equal(out[1::2], pad[1::2]) and fr[1::2].all()
-        assert np.array_equal(fr, ~hold) and np.array_equal(busy, start | hold) and np.array_equal(hold, was > 0)
+        drawn, hold = mu[:, NA] == np.float16(DRAWN), mu[:, NA] == np.float16(HELD)
+        start = drawn & (busy & ~hold)
+        redo = drawn & ~busy
+        assert not (drawn | hold)[1::2].any() and np.array_equal(out[1::2], pad[1::2]) and fr[1::2].all()
+        assert np.array_equal(fr, ~hold) and np.array_equal(busy, start | hold) and np.array_equal(hold, was > 0) and np.array_equal(redo, after & ~busy)
         assert np.allclose(mu[start, :STICK].astype(np.float32), 1 / STICK, atol=1e-4) and (out[start, 1:] == 0).all() and (mu[start, STICK:NA] == 0).all()
-        assert np.allclose(mu[~start, :STICK].astype(np.float32), 0.5)
+        assert np.allclose(mu[~start, :STICK].astype(np.float32), 0.5) and np.array_equal(out[redo], pad[redo]) and redo.sum() <= start.sum() + n
         ended = (run > 0) & ~hold
         lengths += list(run[ended])
         cells += list(out[start, 0])

@@ -331,10 +331,13 @@ class Bursts:
     uniformly, with every button released, for a zeta(2) number of ticks (1 to `most`; a held button would hold a menu or a pause open the whole burst). A world model taught only on the policy's own pads cannot learn what a
     pad does (the brain's state already predicts them); a body at the frontier tries what its policy never would. The tape marks a burst's first tick as a forced
     draw (switch DRAWN, the stick's odds uniform and the buttons' 0: the truth for the off-policy correction) and its other ticks as forced holds (HELD), so the learner never anchors
-    the policy on them. half: only even-numbered bodies burst (the odd ones are the same session's comparison)."""
+    the policy on them. The tick after a burst is a forced redraw of the policy's own (its hold would keep the burst's random pad: holding there always loses, and
+    taught as the policy's choice it made the policy redraw on 92% of ticks by leg 16). half: only even-numbered bodies burst (the odd ones are the same session's
+    comparison)."""
 
     def __init__(self, n, rate, most, seed, half=False):
         self.rate, self.left, self.rng = rate, np.zeros(n, np.int64), np.random.default_rng([seed, 61])
+        self.after = np.zeros(n, bool)
         self.can = np.arange(n) % 2 == 0 if half else np.ones(n, bool)
         k = np.arange(1, most + 1)
         self.cdf = np.cumsum(1.0 / k ** 2) / np.sum(1.0 / k ** 2)
@@ -345,6 +348,9 @@ class Bursts:
         go = self.left > 0
         start = self.can & ~go & (self.rng.random(len(pad)) < self.rate)
         pad, fresh = pad.copy(), fresh.copy()
+        redo = self.after & ~start & ~go
+        fresh[redo] = True
+        mu[redo, NA] = DRAWN
         if start.any():
             pad[start, 0] = self.rng.integers(0, STICK, int(start.sum()))
             pad[start, 1:] = 0
@@ -356,6 +362,7 @@ class Bursts:
         fresh[go] = False
         mu[go, NA] = HELD
         self.left[start | go] -= 1
+        self.after = (start | go) & (self.left == 0)
         return pad, fresh, start | go
 
 
