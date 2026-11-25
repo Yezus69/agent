@@ -426,7 +426,7 @@ def learn(a):
     loaded.mem.flatten_parameters()
     kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
-    tapes, cursors = {}, {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()}
+    tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
 
@@ -612,6 +612,7 @@ def args(argv=None):
     g.add_argument("--im-read", type=int, default=40, help="updates between reads of imagination's trust on held-out bodies")
     g.add_argument("--im-holdout", type=int, default=0, help="one body in this many is never trained on and reads imagination's trust (0: none; beta then stays 0)")
     g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
+    g.add_argument("--clear-cursors", type=int, default=0, help="1: count every tape row as new (a dry run of the learner on tapes it has read before)")
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
