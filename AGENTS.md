@@ -178,8 +178,19 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     20 s after a paid step at the top of the fleet's ladder, where the model's disagreement is highest, where the place reading is least sure);
     `ask` shows each moment's last 6 s at 320 px, twelve to a call, and files the place the teacher names with the moment's frame tokens; `confirm`
     shows the teacher each frontier clip the learner kept and marks it `.ok` when the teacher places its end within one place of the step the actor
-    claimed; `loop` does confirm, snap and ask every `--round` minutes beside a run (`TEACH=1 scripts/train.sh`); `fit` fits the place reading on the
-    store; `seed` files an older store. The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
+    claimed (exactly, on a choice stage), filing only the frame the teacher saw; `loop` does progress, confirm, snap and ask every `--round` minutes beside
+    a run (`TEACH=1 scripts/train.sh`) and survives any failed step; `fit` fits the place reading on the store; `seed` files an older store by place name.
+    Every filed frame carries the ladder it is numbered on (`ladder`), the store has one writer at a time (`.lock`), and checkpoints record their ladder.
+    Choices are stages (since 11-24 evening): `stages` has the teacher name the choice screens on the way (which act or star, where to travel, which
+    answer) and puts each in after its place; on such a screen a frame is at the stage only while an option that leads to the goal, given what the
+    player holds, is highlighted, otherwise at the place before; the store is renumbered (resumable, `relabel.json`) and `shift` carries a network's
+    place reading over. SM64 loads the first star not yet held whatever higher star is picked, so for star 1 under the lineage save every option leads
+    there. `snap --screen N --closes 20` draws screens between two fades (menus, choice and title screens) and files only the shown frame. Goals
+    advance (`progress`, first in every loop round; so far run only in mocked unit tests): when a body's star counter rises the teacher names the star
+    taken and the next goal and writes the way to it; the learner then clears its place reading, every actor starts its ladder over (`Ladder.reset`,
+    `follow`) and the old goal's frontier clips retire; bodies play the next goal's act from the next run, when every actor starts from the lineage's
+    save. The teacher says whether a star was taken and whether it was held; names are compared as it may rewrite them (`words`, `key`, `same`).
+    The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.
   - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance

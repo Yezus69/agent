@@ -20,6 +20,7 @@ playing the leg's start network, the same session), counted by telemetry after t
 | 5 (90) | the teacher beside the run (`TEACH=1`) | 0.179 (42) / 0.177 (14) | 128 by 82 bodies (103 bars); 3,132 |
 | 6 (90) | continuation | 0.857 (200, by 128 of 192 bodies) / 0.339 (27) | 59 (40 bars, 9 plank); 3,000 |
 | 7 (85) | continuation | 1.247 (275, by 147 of 192) / 1.419 (107, by 55 of 64) | 76 (51 bars, 8 plank); 2,917 |
+| 8 (61) | the star-select screen as a choice stage | 1.469 (230, by 135 of 192) / 1.199 (64) | 46; 2,631 (control 2,867) |
 
 **The claim (R1014): the frozen network of leg 7, in real time from power-on with no LLM (24 bodies x 20 minutes, seed 241124), beside last night's exam of
 w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the plank, which w1 never did (59 visits, 6 real crossings by 6 bodies, against
@@ -39,6 +40,12 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
 - **Bodies that cross the plank hover at its far end and fall back** within half a minute; two of 22 went on toward the fence opening.
 - The ladder pays the castle chain and the plank where they are, a real crossing only sometimes (the reader reads the far bank's first seconds "off the
   way"), and since leg 5 the first mountain places (leg 7: 1,231 steps on to the mountain's foot, 1,012 on to the lower spiral).
+- **The act was never wrong (corrected 11-24 night, R1020).** SM64 loads the selected act only if it is not above the first star not yet held
+  (`extern/sm64-port/src/menu/star_select.c:432-435`); with only star 6 in the save, star 1 and star 6 both load act 1 with King Bob-omb on the summit.
+  The "act 6" read earlier (R1015, R1016) was the selected star's name on the screen. Every course entry of every leg played act 1. Leg 8 learned to
+  keep the cursor on star 1 (frozen, same seed: 0.41 -> 1.00 of entries, R1019): a real change of behaviour that changes nothing in the game for this star.
+- **Leg 8's end beats leg 7's, frozen from power-on with the same seed** (64 bodies x 19 minutes each, R1019): climbs above 2,000 per course visit
+  0.019 -> 0.055 (4 -> 11), top 2,734 -> 2,999. Small counts; no summit.
 
 ## What One is now (since 11-24)
 
@@ -53,18 +60,25 @@ redraw), the critic, the credit head and the world model sit on top. Every tick 
 - **What is good: four general pays, each a read of the agent's own experience.**
   - *objective*: a rise of the objective counter read from the screen (`--objective-pay`, 50);
   - *depth*: getting nearer the deepest scene reached since power-on, by scene changes (`--depth-pay`; silent inside a scene);
-  - *place*: a step along the goal's ladder of places (`--place-pay`). The teacher writes the ladder once from what it knows of the game (16 places
-    from the castle lawn to the summit star, `runs/core/one/places/goal.json`); the network reads from each frame where on it the body is
-    (`net.where`, fitted in the learner on the frames the teacher has placed); the actor tracks each body one place at a time (`Ladder`): a step on
-    to the next place needs the present place read within the last 5 s of play, so a place that only looks like the next one is never paid; a step
-    back costs what the step on paid;
+  - *place*: a step along the goal's ladder (`--place-pay`). The teacher writes the ladder from what it knows of the game (17 stages from the castle
+    lawn to the summit star, `runs/core/one/places/goal.json`); the network reads from each frame where on it the body is (`net.where`, fitted in
+    the learner on the frames the teacher has placed); the actor tracks each body one stage at a time (`Ladder`): a step on to the next stage needs
+    the present one read within the last 5 s of play, so a place that only looks like the next one is never paid; a step back costs what the step
+    on paid. **Choices are stages** (since 11-24 evening): the teacher also names the screens on the way where the game asks for a choice (here the
+    star-select screen, after the painting room); a frame of such a screen is at the stage only while an option that leads to the goal, given what
+    the player holds, is highlighted, otherwise at the place before, so a choice that leads there is paid two steps and one that does not nothing
+    (measured on SM64's star select only; for star 1 under this save every option leads there, see below). **Goals advance** (`coach.py progress`, built, run only in mocked unit tests so far): when the
+    star counter rises the teacher names the star taken and the next goal and writes its ladder; the learner clears its place reading and every
+    actor starts its ladder over;
   - *wonder*: inside the deepest scene, the model's disagreement over its typical value (`--wonder-pay`).
 - **What to do:** the critic learns the pays; the credit head says which drawn pads did better than the odds they were played with and leans the
   anchor that moves the policy. `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on and rehearses them
   (an eighth of a batch), as the lineage's star clips are rehearsed (`runs/core/one/kept`): a first success changes the next try.
 
-The teacher (`scripts/coach.py`, gpt-6.2-astra, training only): `snap` picks moments of a run's play without telemetry, `ask` has the teacher place
-them on its ladder (twelve 6-second stretches a call, about 1.1k tokens each), `fit` fits the reader. Its cost falls as the reader agrees: it is asked
+The teacher (`scripts/coach.py`, gpt-6.2-astra, training only): `snap` picks moments of a run's play without telemetry (with `--screen N --closes 20`,
+screens shown between two fades: menus and choice screens), `ask` has the teacher place them on its ladder (twelve 6-second stretches a call, about
+1.1k tokens each), `fit` fits the reader, `stages` has it name the choice screens on the way and renumbers the store, `shift` carries a network's
+reader over to the new numbers, `progress` moves the goal on when a star is taken. Its cost falls as the reader agrees: it is asked
 about new ground only. The trained agent plays with no LLM: the ladder lives in the network's reader and the actor's tracker.
 
 What is known about the teacher (R1003, R1004): it places the plank, the Chomp's bend and the trench right; it calls the field the pit's lift leads to
@@ -72,16 +86,26 @@ What is known about the teacher (R1003, R1004): it places the plank, the Chomp's
 
 ## Next
 
-- **The star-select screen, first.** About half of leg 7's course entries chose act 6 ("Behind Chain Chomp's Gate"), where King Bob-omb is not on the summit
-  (leg 1: 1 in 7). None of the pays tells the acts apart, so the choice drifted. The next ladder should carry the star-select screen with the goal's star
-  highlighted as a place, written by the teacher; the labels after it shift by one. Until then no amount of climbing gives this star to half the fleet.
-- **Keep it running.** The recipe of legs 5-7 (`TEACH=1`, place 0.5, `--front 20`) resumes from `runs/lab/One-unify/20261124/leg7/learn/net.pt`; the
-  teacher's cost is about 106k Astra tokens a 30-minute round (the weekly meter stood at 95% at the end of 11-24, its cap 96%; it resets Thursday).
+- **The star-select stage matters from the second star on.** For star 1 every option loads act 1 (above). Going for star 2 with stars 1 and 6 held,
+  picking star 1 replays act 1. The store's star-select frames came from screens between two fades (`snap --screen 12 --closes 20`); 37 frames with
+  star 6 highlighted sit at 4 under the old rule; the teacher should relabel them under the new one (it reads "leads to the goal, given what the
+  player holds"). Grade act choice with `runs/lab/One-unify/20261124/acts.py LEG` (the name under the stars is the selection, not the act loaded).
+- **Practice in imagination: the next build for winning hard games.** The critic and the policy learn only from what was really pressed. A boss in
+  a game like Bloodborne is met a few times an hour; a player who wins rehearses it in their head between tries. The world model already rolls a
+  latent 16 ticks on under chosen pads and forecasts pay, hurt and death (`forecast`, the `gain` head, `plan()`). Give that latent a small policy
+  and critic of its own, trained on imagined rollouts started from real states (pads from the dream policy, pays and deaths from the roll's heads,
+  lambda-returns over 16-32 imagined ticks), anchor the dream policy to the real one, and let the real policy lean on the dream critic's advantage
+  the way `--plan` leans on the gain head now. Measure it the only way that counts: the frozen exam at equal real experience.
+- **Goals advance** has never fired (no star yet) and has run only in mocked unit tests. When the first King star is taken the coach loop will name the next
+  goal; watch its first round. Then re-stage the current goal under the new choice rule (`coach stages` again; the live stage 5 still carries the old text).
+- **Keep it running.** The recipe of leg 8 (`TEACH=1`, place 0.5, `--front 20`, `TEACH_ARGS` below) resumes from
+  `runs/lab/One-unify/20261124/leg8/learn/net.pt` (on the current 17-stage ladder, stamped); the teacher's cost is about 80-100k Astra tokens a 30-minute
+  round (the weekly meter stood at 95% at the end of 11-24, its cap 96%; it resets Thursday 2026-11-26).
 - **From the far bank to the mountain by the game's way.** The plank is crossed now; bodies then hover at its far end, fall back, or wander the upper
-  field. The fence opening and the mountain's foot (9 to 10) are the next steps of the ladder to learn by the plank route.
-- **The hollow.** Bodies on the mountain path pass the hollow in the mountainside (the warp to the summit, place 12) without entering it; the loop has no
-  label of the hollow or the upper spiral (12, 13) yet. Mountain frames are rare in play; the loop finds them as bodies spend longer up there.
-- **The fight** has never been reached. The ladder holds its stages (14 to 16) and the star pays 50.
+  field. The fence opening and the mountain's foot (10 to 11 on the new ladder) are the next steps to learn by the plank route.
+- **The hollow.** Bodies on the mountain path pass the hollow in the mountainside (the warp to the summit, stage 13) without entering it; the store holds almost no
+  label of the hollow or the upper spiral (13, 14) yet. Mountain frames are rare in play; the loop finds them as bodies spend longer up there.
+- **The fight** has never been reached. The ladder holds its stages (15 to 17) and the star pays 50.
 - **Architecture still missing next to Dreamer and MuZero:** the critic and the policy learn only from what was really pressed, never from imagined
   rollouts of the latent roll; and the place reader reads one frame (look-alikes are kept apart only by the ladder's order; a reader on the network's
   state, which holds the last 25 s, is the next step if the order is not enough).
@@ -100,12 +124,16 @@ What is known about the teacher (R1003, R1004): it places the plank, the Chomp's
 ## Run it
 
 ```bash
-TEACH=1 TEACH_ARGS="--n 72 --far 24 --round 30 --windows 120" CONTROL=1 CONTROL_TAPE=0 GPUS=1,2 \
-  scripts/train.sh RUN CKPT 90 3 --depth-pay 0.5 --wonder-pay 0.01 --place-pay 0.5 --front 20 --ratio 8    # as legs 5-7 (runs/lab/One-unify/20261124/leg.sh)
+TEACH=1 TEACH_ARGS="--n 48 --far 12 --screen 12 --closes 20 --round 30 --windows 120" CONTROL=1 CONTROL_TAPE=0 GPUS=1,2 \
+  scripts/train.sh RUN CKPT 60 3 --depth-pay 0.5 --wonder-pay 0.01 --place-pay 0.5 --front 20 --ratio 8    # as leg 8 (runs/lab/One-unify/20261124/leg.sh)
 ~/venvs/gpu/bin/python scripts/coach.py snap --run RUN --n 192     # moments to place, picked without telemetry
 ~/venvs/gpu/bin/python scripts/coach.py ask --n 192                # the teacher places them (tokens and the weekly meter in runs/core/one/places/rounds.jsonl)
 ~/venvs/gpu/bin/python scripts/coach.py confirm --run RUN          # the teacher confirms the frontier clips the learner kept (TEACH=1 does it every round)
 ~/venvs/gpu/bin/python scripts/coach.py fit --ckpt CKPT --out OUT  # fit the place reading on the store (the learner also fits it live)
+~/venvs/gpu/bin/python scripts/coach.py stages                     # the teacher names the choice screens on the way; the store is renumbered (old goal kept)
+~/venvs/gpu/bin/python scripts/coach.py shift --ckpt CKPT --out OUT  # carry a network's place reading over to the renumbered ladder (--on before for an unstamped one), then fit
+runs/lab/One-unify/20261124/acts.py LEG                            # which act every course entry chose (grading only)
+runs/lab/One-unify/20261124/frozen_acts.sh OUT START_NET END_NET   # two networks frozen from power-on, same seed, their act choice
 scripts/exam.sh RUN CKPT SEED                                      # the King exam; writes RUN/row.json
 ```
 
