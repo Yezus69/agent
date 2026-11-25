@@ -993,7 +993,7 @@ def test_a_burst_draws_its_first_tick_uniformly_holds_the_rest_and_marks_both_on
         start, hold = mu[:, NA] == np.float16(DRAWN), mu[:, NA] == np.float16(HELD)
         assert not (start | hold)[1::2].any() and np.array_equal(out[1::2], pad[1::2]) and fr[1::2].all()
         assert np.array_equal(fr, ~hold) and np.array_equal(busy, start | hold) and np.array_equal(hold, was > 0)
-        assert np.allclose(mu[start, :STICK].astype(np.float32), 1 / STICK, atol=1e-4) and (out[start, 1:] == pad[start, 1:]).all()
+        assert np.allclose(mu[start, :STICK].astype(np.float32), 1 / STICK, atol=1e-4) and (out[start, 1:] == 0).all() and (mu[start, STICK:NA] == 0).all()
         assert np.allclose(mu[~start, :STICK].astype(np.float32), 0.5)
         ended = (run > 0) & ~hold
         lengths += list(run[ended])
@@ -1023,9 +1023,12 @@ def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_
     bt["pad"][b, P + j, 0] = cell
     bt["fresh"][b, P + j] = True
 
+    bt["pad"][b, P + j, 1:] = 0
+
     def run(stick, switch):
         mu = own.clone()
         mu[b, j, :STICK] = stick
+        mu[b, j, STICK:NA] = 0.0 if switch == DRAWN else mu[b, j, STICK:NA]
         mu[b, j, NA] = switch
         w = dict(bt, mu=torch.zeros(2, P + T + 1, NA + 1))
         w["mu"][:, P:P + T] = mu.to(torch.float16).float()
@@ -1036,10 +1039,10 @@ def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_
     uniform = torch.full((STICK,), 1.0 / STICK)
     st, q = run(uniform, DRAWN)
     s_pi = policy(q["lg"][b, j])[2]
-    want = float(s_pi * own[b, j, cell] * STICK / DRAWN)
+    want = float(s_pi * own[b, j, cell] * (1 - own[b, j, STICK:NA]).prod() * STICK / DRAWN)
     assert st["bursts"] == 1.0 and abs(st["burst_rho"] - want) / want < 0.03 and st["burst_rho"] < 0.5
     st_own, _ = run(own[b, j, :STICK], DRAWN)
-    assert abs(st_own["kl"] - st["kl"]) < 1e-6 and st["kl"] < 1e-4
+    assert abs(st_own["kl"] - st["kl"]) < 1e-6 and st["kl"] < 1e-3
     st_plain, _ = run(uniform, 0.6)
     assert st_plain["bursts"] == 0.0 and st_plain["kl"] > st["kl"] + 1e-3
 
@@ -1196,6 +1199,42 @@ def test_the_model_of_imagination_is_taught_along_the_real_pads_the_pay_of_each_
     assert not any(n.startswith(("blocks.", "enc.", "pi.", "im.delta.", "v.", "u.", "roll", "dec.", "guess", "gain", "out.")) for n in moved), moved
     fixed, _ = run(False)
     assert not any(n.startswith(("roll", "im.roll")) for n in fixed) and any(n.startswith("im.rew.") for n in fixed)
+
+
+def test_the_teacher_refines_the_place_where_the_fleet_stalls_its_frames_go_back_to_it_and_a_learner_keeps_its_place_reading(tmp_path):
+    import cv2
+    from couch.agent.one import follow
+    from scripts.coach import names_of, refined, relabel, requeue
+    old = [{"name": n, "looks": "", "do": ""} for n in ("lawn", "door", "path")] + [{"name": "spiral", "looks": "a long climb", "do": "go up"},
+                                                                                    {"name": "select", "looks": "star 1", "do": "A", "others": "another star"}, {"name": "fight", "looks": "king", "do": "grab"}]
+    found = [{"name": "foot", "looks": "ramp", "do": "turn", "part": 4}, {"name": "north face", "looks": "balls", "do": "dodge", "part": 4},
+             {"name": "select it", "looks": "star 1", "do": "A", "part": 5}, {"name": "king", "looks": "king", "do": "grab", "part": 6}]
+    new, was = refined({"places": old}, 4, found)
+    assert [p["name"] for p in new] == ["lawn", "door", "path", "spiral", "north face", "select", "fight"] and was == [0, 1, 2, 3, 4, 0, 5, 6]
+    assert new[3]["looks"] == "foot: ramp" and new[5]["others"] == "another star" and "others" not in new[4]
+    for bad in ([dict(found[0], part=5)] + found[1:], found[:3], [found[0], dict(found[1], name="lawn")] + found[2:]):
+        with pytest.raises(SystemExit):
+            refined({"places": old}, 4, bad)
+    goal = {"star": "a star", "held": [], "know": {"places": old, "not_the_way": [], "last_step": ""}}
+    (tmp_path / "goal.json").write_text(json.dumps(goal))
+    run = tmp_path / "leg"
+    (run / "A0" / "archive").mkdir(parents=True)
+    jp = [cv2.imencode(".jpg", np.full((24, 32, 3), 10 * k, np.uint8))[1] for k in range(10)]
+    np.savez(run / "A0" / "archive" / "a00000000.npz", jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), act=np.zeros((10, 1 + NB)), first=np.zeros((10, 1)), n=1, stride=20)
+    for name, at, t in (("low.npz", 2, 100), ("high.npz", 4, 100), ("gone.npz", 5, 900)):
+        np.savez(tmp_path / name, tok=np.full((2, *GRID, K), at, np.int8), at=np.int16(at), goal="a star", ladder=names_of(goal), place="", run=str(run), actor="A0", body=0, t=t, kind="even")
+    back, lost = requeue(tmp_path, goal, 4)
+    assert (back, lost) == (1, 1) and (tmp_path / "pending" / "high.npz").exists() and not (tmp_path / "high.npz").exists() and (tmp_path / "low.npz").exists()
+    with np.load(tmp_path / "pending" / "high.npz") as z:
+        assert z["frames"].shape[0] == 4 and int(z["t"]) == 100 and int(z["tok"][0, 0, 0, 0]) == 4
+    assert relabel(tmp_path, goal, new, was) == 1 and int(np.load(tmp_path / "low.npz")["at"]) == 2
+    net, stepped = Net("S"), np.arange(256)
+    with torch.no_grad():
+        net.where.eye[-1].weight.normal_()
+    w = net.where.eye[-1].weight.detach().clone()
+    aim = json.load(open(tmp_path / "goal.json"))
+    assert follow(net, stepped, ("a star", tuple(p["name"] for p in old)), ("a star", tuple(p["name"] for p in new)), aim)
+    assert torch.equal(net.where.eye[-1].weight[4], w[4]) and torch.equal(net.where.eye[-1].weight[6], w[5]) and float(net.where.eye[-1].weight[5].abs().sum()) == 0
 
 
 def test_imagination_rolls_in_a_copy_of_the_world_models_roll_that_only_its_own_losses_teach(tmp_path):

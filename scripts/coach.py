@@ -10,6 +10,7 @@ import sys
 import time
 import zipfile
 import zlib
+from types import SimpleNamespace
 from pathlib import Path
 
 import cv2
@@ -29,6 +30,8 @@ SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"
           "required": ["row", "place", "at"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
 STAGES = {"type": "object", "properties": {"stages": {"type": "array", "items": {"type": "object", "properties": {"after": {"type": "string"}, "name": {"type": "string"}, "looks": {"type": "string"},
           "do": {"type": "string"}, "others": {"type": "string"}}, "required": ["after", "name", "looks", "do", "others"], "additionalProperties": False}}}, "required": ["stages"], "additionalProperties": False}
+REFINE = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"},
+          "do": {"type": "string"}, "part": {"type": "integer"}}, "required": ["name", "looks", "do", "part"], "additionalProperties": False}}}, "required": ["places"], "additionalProperties": False}
 KNOW = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}, "do": {"type": "string"}},
         "required": ["name", "looks", "do"], "additionalProperties": False}}, "not_the_way": {"type": "array", "items": {"type": "string"}}, "last_step": {"type": "string"}},
         "required": ["places", "not_the_way", "last_step"], "additionalProperties": False}
@@ -134,6 +137,69 @@ def brief(context, goal):
             "will stand before every later question about the player's play. Answer with JSON {\"places\": [{\"name\": ..., \"looks\": ..., \"do\": ...}, ...], \"not_the_way\": [...], \"last_step\": ...}.")
 
 
+def finer(context, goal, top):
+    n = len(goal["know"]["places"])
+    return (setting(context, goal) + coach(goal["know"]) + f" The player's own play reaches place {top} of this list often and almost never gets past it, and places this long tell nothing "
+            f"of how far along them the player is. Rewrite place {top} and every place after it, to place {n}, so that each new place is a stretch a running player crosses in about ten "
+            "seconds: cut a long climb, ledge, path or corridor at each bend, gap, ledge and change of side, and name each new place by what is seen beside and below it, so that it can be "
+            "recognised in a single frame of the player's own play (looks), with what to do there to get to the next one and what throws the player back (do). Keep a place that is "
+            "already that short, every choice screen and each stage of the last fight as one place each, in their own words. For each new place say which place of the list above it "
+            f"is part of (part: its number, from {top} to {n}, in order). Answer with JSON {{\"places\": [{{\"name\": ..., \"looks\": ..., \"do\": ..., \"part\": ...}}, ...]}}.")
+
+
+def refined(know, top, found):
+    """The ladder with place top and every place after it replaced by the teacher's finer places. was[j] is the old number of new place j: the first new place of each
+    old place keeps that place's name and number (the place reading's row carries over to it), the others are new (0). The teacher's own name for a first place goes
+    in front of its looks."""
+    old = know["places"]
+    parts = [int(x["part"]) for x in found]
+    if not found or parts != sorted(parts) or set(parts) != set(range(top, len(old) + 1)):
+        raise SystemExit(f"the finer places must cover places {top} to {len(old)} in order: {parts}")
+    new, was, seen = list(old[:top - 1]), list(range(top)), set()
+    for x, k in zip(found, parts, strict=True):
+        place = {"name": x["name"], "looks": x["looks"], "do": x["do"]}
+        if k not in seen:
+            place = place | {"name": old[k - 1]["name"], "looks": f"{x['name']}: {x['looks']}"}
+        if old[k - 1].get("others"):
+            place["others"] = old[k - 1]["others"]
+        new.append(place)
+        was.append(0 if k in seen else k)
+        seen.add(k)
+    names = [words(p["name"]) for p in new]
+    if len(set(names)) < len(names):
+        raise SystemExit(f"two places would share a name: {[p['name'] for p in new]}")
+    if len(new) >= PLACES:
+        raise SystemExit(f"a ladder of {len(new)} places does not fit the place reading's {PLACES - 1}")
+    return new, was
+
+
+def requeue(store, goal, top):
+    """Every frame placed at place top or after it goes back to the teacher (pending, with its moment's frames from the run's archive) and out of the store until it is
+    placed again on the finer ladder; a frame whose run no longer has its archive is set aside. Call it holding the store's lock."""
+    back, aside, old = store / "pending", store / "requeued", names_of(goal)
+    back.mkdir(exist_ok=True)
+    aside.mkdir(exist_ok=True)
+    moved, lost = 0, 0
+    for f in sorted(store.glob("*.npz")):
+        try:
+            with np.load(f) as z:
+                d = {k: z[k] for k in z.files}
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+            continue
+        if str(d["goal"]) != goal["star"] or str(d.get("ladder", old)) != old or int(d["at"]) < top or "run" not in d:
+            continue
+        run = Path(str(d["run"]))
+        run = run if run.is_absolute() else REPO / run
+        fs = frames(archive(run / str(d["actor"])), int(d["body"]), [int(d["t"]) - STEP * j for j in range(FRAMES - 1, -1, -1)])
+        if fs is not None:
+            np.savez(back / f.name, tok=d["tok"], frames=np.stack(fs), run=d["run"], actor=d["actor"], body=d["body"], t=d["t"], kind=d.get("kind", "even"), phi=np.float32(0), ent=np.float32(0))
+            moved += 1
+        else:
+            lost += 1
+        f.rename(aside / f.name)
+    return moved, lost
+
+
 def what_next(context, goal):
     return (setting(context, goal) + " The player's star counter has just risen. The image shows that moment of the player's own play: four frames in time order, one every two seconds. Say which star "
             "the player has just taken, by the name the game gives it (taken), and its course (taken_course); star_taken false and taken \"none\" when the frames do not show "
@@ -147,7 +213,9 @@ def question(context, goal, n):
     return (setting(context, goal) + coach(goal["know"]) + f" The images show {n} short stretches of the player's own play at the game's full resolution, one per row, numbered at the left; the numbering "
             "runs on from image to image. Each row is 4 frames in time order, one every 2 seconds, oldest on the left; the rows are unrelated moments, often of different lives. For every one say where "
             f"the player is at its end in a few words (place), and the number of the place in the coach's list where the player is at its end (at: 1 to {len(goal['know']['places'])}, or 0 when the player "
-            "is at none of them, off the way; on a choice screen of the list, its number only while an option that leads to this goal is highlighted). Answer with JSON {\"rows\": [{\"row\": ..., \"place\": ..., \"at\": ...}, ...], one entry per stretch, by its number.")
+            "is at none of them, off the way; on a choice screen of the list, its number only while an option that leads to this goal is highlighted; on a pause or menu screen, where the "
+            "player stands in the game behind it if that can be told, else 0 - a pause screen's overview of the level is not where the player is). Answer with JSON {\"rows\": [{\"row\": ..., "
+            "\"place\": ..., \"at\": ...}, ...], one entry per stretch, by its number.")
 
 
 def sheet(stretches, first=1):
@@ -248,8 +316,8 @@ def snap(a):
         rows, went, level = mark[actor.name]
         j = t - rows[0]
         high[i] = int(level[j, b])
-        lo = max(0, j - 200)
-        steps = np.flatnonzero((went[lo:j - 19, b] > 0) & (level[lo:j - 19, b] >= edge)) if j - 19 > lo else []
+        lo = max(0, j - 10 * a.front_for)
+        steps = np.flatnonzero((went[lo:j - 19, b] > 0) & (level[lo:j - 19, b] >= edge)) if j - 19 > lo else []  # 2 to --front-for seconds after a paid step at the edge
         front[i] = len(steps) > 0
     picked, taken = [], {}
 
@@ -315,6 +383,7 @@ def snap(a):
         np.savez(out / f"{stamp}-{actor.name}-{b}-{t}.npz", tok=tok, frames=np.stack(fs), run=str(run), actor=actor.name, body=b, t=t, kind=kind, phi=np.float32(phi[i]), ent=np.float32(ent[i]))
         made += 1
     print(json.dumps({"candidates": len(cands), "pending": made, "edge": float(edge), "front": int(front.sum()), "top": int(top), "screens": len(screens), "kinds": {k: sum(x == k for _, x in picked) for k in ("screen", "top", "beyond", "front", "wonder", "far", "unsure", "even")}}))
+    return int(top)
 
 
 def ask(a):
@@ -536,6 +605,41 @@ def stages(a):
     print(json.dumps({"places": [p["name"] for p in new], "was": was, "relabelled": moved, "tokens": row["tokens"]}))
 
 
+def refine(a):
+    """The teacher rewrites the place where the fleet stalls, and every place after it, into stretches of about ten seconds of running; the store is renumbered (the
+    first finer place of each old place keeps its number), the frames placed there go back to the teacher, and ask places them on the finer ladder. A learner
+    follows the change live (its place reading carried over); a checkpoint is carried over with shift."""
+    from couch.agent.s2 import S2
+    store = Path(a.store)
+    goal = json.load(open(store / "goal.json"))
+    top = a.top
+    if not 1 <= top <= len(goal["know"]["places"]):
+        raise SystemExit(f"--top {top} is not a place of the ladder (1 to {len(goal['know']['places'])})")
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=1, max_weekly=a.max_weekly)
+    try:
+        ans = s2.ask(finer(load(a.game)["teach"]["context"], goal, top), [], schema=REFINE, key="refine", effort=a.know, timeout=900).result()
+        row = {"time": time.strftime("%F %T"), "refine": top, "places": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
+    with open(store / "rounds.jsonl", "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    if not ans or not ans.get("places"):
+        raise SystemExit(f"no finer places: {ans}")
+    new, was = refined(goal["know"], top, ans["places"])
+    with locked(store):
+        if ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal):
+            raise SystemExit("the goal or its ladder changed while the teacher answered; run refine again")
+        back, lost = requeue(store, goal, top)
+        moved = relabel(store, goal, new, was)
+        now = json.load(open(store / "goal.json"))
+        now["refined"] = sorted(set(now.get("refined", [])) | {top})
+        (store / "goal.tmp").write_text(json.dumps(now, indent=1))
+        os.replace(store / "goal.tmp", store / "goal.json")
+    print(json.dumps({"places": [p["name"] for p in new], "was": was, "requeued": back, "set_aside": lost, "relabelled": moved, "tokens": row["tokens"]}), flush=True)
+    if back and a.n > 0:
+        ask(SimpleNamespace(**(vars(a) | {"n": back})))
+
+
 def shift(a):
     """Carry a network's place reading and step counts over to the renumbered ladder (a new place starts unread until the store teaches it). Only a network on the
     ladder before the last renumbering is shifted (one that records no ladder is taken to be on it); the output records the ladder it is on."""
@@ -704,6 +808,7 @@ def loop(a):
     stop.parent.mkdir(exist_ok=True)
     stop.unlink(missing_ok=True)
     sys.stdout.reconfigure(line_buffering=True)
+    tops = []
     while not stop.exists() and time.time() - t0 < a.minutes * 60:
         until = time.time() + a.round * 60
         while time.time() < until and not stop.exists():
@@ -712,9 +817,19 @@ def loop(a):
             break
         for step in (progress, confirm, snap, ask):
             try:
-                step(a)
+                got = step(a)
+                if step is snap and got:
+                    tops.append(got)
             except (SystemExit, Exception) as why:
                 print(json.dumps({"skipped": step.__name__, "why": repr(why)[:500]}), flush=True)
+        if a.refine and len(tops) >= a.refine and len(set(tops[-a.refine:])) == 1:
+            goal = json.load(open(Path(a.store) / "goal.json"))
+            if tops[-1] not in goal.get("refined", []) and tops[-1] < len(goal["know"]["places"]):
+                try:
+                    refine(SimpleNamespace(**(vars(a) | {"top": tops[-1]})))
+                except (SystemExit, Exception) as why:
+                    print(json.dumps({"skipped": "refine", "why": repr(why)[:500]}), flush=True)
+                tops.clear()
 
 
 def seed(a):
@@ -748,7 +863,10 @@ if __name__ == "__main__":
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
-    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop", "stages", "shift", "progress"))
+    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop", "stages", "shift", "progress", "refine"))
+    ap.add_argument("--top", type=int, default=0, help="refine: the place where the fleet stalls; it and every place after it are rewritten into stretches of about ten seconds of running")
+    ap.add_argument("--refine", type=int, default=0, help="loop: refine the top place once it has not risen for this many rounds (once per place; 0: never)")
+    ap.add_argument("--front-for", type=int, default=60, help="snap: the front is a body's moments 2 to this many seconds after a paid step at the edge")
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
@@ -772,7 +890,7 @@ if __name__ == "__main__":
     ap.add_argument("--far", type=int, default=0, help="moments drawn where the network's own place reading is furthest along")
     ap.add_argument("--unsure", type=int, default=0, help="moments drawn where the network's own place reading is least sure (ground unlike any the teacher placed)")
     ap.add_argument("--mass", type=int, default=200, help="the top is the furthest place on the ladder the actors' own tracker holds on at least this many candidate moments; a third of the moments are drawn there")
-    ap.add_argument("--edge", type=float, default=0.9, help="the front is a body's moments 2 to 20 s after a paid step on the ladder at or above this quantile of where the fleet's paid steps land")
+    ap.add_argument("--edge", type=float, default=0.9, help="the front is a body's moments 2 to --front-for s after a paid step on the ladder at or above this quantile of where the fleet's paid steps land")
     ap.add_argument("--windows", type=int, default=480, help="tape windows the network's own disagreement is read on to pick moments where its model is least sure")
     ap.add_argument("--screen", type=int, default=0, help="moments drawn on a screen just shown: lit after a dark run in the last --after ticks (menus, choice screens, the first look at a new scene); "
                                                              "only the shown frame's tokens are filed, since such a screen changes within a second")
@@ -780,4 +898,4 @@ if __name__ == "__main__":
     ap.add_argument("--closes", type=int, default=0, help="a screen just shown must also go dark again within this many ticks (a screen between two fades: menus, choice and title screens; 0: any)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress}[a.what](a)
+    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "refine": refine}[a.what](a)

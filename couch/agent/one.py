@@ -329,9 +329,9 @@ def scenes(lit, first, age, cut):
 
 class Bursts:
     """Varied play (temporally extended epsilon-greedy, Dabney et al. 2021): a body not in a burst starts one with chance `rate` a tick and holds a stick cell drawn
-    uniformly, with the buttons the policy drew, for a zeta(2) number of ticks (1 to `most`). A world model taught only on the policy's own pads cannot learn what a
+    uniformly, with every button released, for a zeta(2) number of ticks (1 to `most`; a held button would hold a menu or a pause open the whole burst). A world model taught only on the policy's own pads cannot learn what a
     pad does (the brain's state already predicts them); a body at the frontier tries what its policy never would. The tape marks a burst's first tick as a forced
-    draw (switch DRAWN, the stick's odds uniform: the truth for the off-policy correction) and its other ticks as forced holds (HELD), so the learner never anchors
+    draw (switch DRAWN, the stick's odds uniform and the buttons' 0: the truth for the off-policy correction) and its other ticks as forced holds (HELD), so the learner never anchors
     the policy on them. half: only even-numbered bodies burst (the odd ones are the same session's comparison)."""
 
     def __init__(self, n, rate, most, seed, half=False):
@@ -348,8 +348,10 @@ class Bursts:
         pad, fresh = pad.copy(), fresh.copy()
         if start.any():
             pad[start, 0] = self.rng.integers(0, STICK, int(start.sum()))
+            pad[start, 1:] = 0
             self.left[start] = np.searchsorted(self.cdf, self.rng.random(int(start.sum()))) + 1
             mu[start, :STICK] = 1.0 / STICK
+            mu[start, STICK:NA] = 0.0
             mu[start, NA] = DRAWN
             fresh[start] = True
         fresh[go] = False
