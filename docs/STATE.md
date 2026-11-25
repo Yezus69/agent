@@ -6,10 +6,15 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (11-25 12:45): hour 1 of the v2 chain - learning beat its frozen start 3x on the mountain.** Standing on the path above 2,000 (telemetry, evaluation
-only): learning 63 by 45 bodies in 156 body-hours (0.40 a body-hour) vs the frozen start's 7 by 6 in 53 (0.13); foot -> lower spiral 0.43 vs 0.25. This
-morning's legs: 6 an hour (0.04). Gate PASS; hour 2 (from 12:44) adds press and redraw costs, a 0.002 button floor and the control reading with the learners'
-reader. Still 0 King stars; nobody has stood above ~3,150; nothing above the high turn (place 18) is labelled. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+**Latest (11-25 13:50): hour 2 of the v2 chain - learning again 2.2x its frozen start, which was itself hour 1's end; 0 King stars.** Standing on the
+mountain path above 2,000 (telemetry, evaluation only): hour 2's learning 1.20 a body-hour (189 by 122 of 192 bodies) vs the frozen control 0.54 (hour 1's
+end); hour 1's learning 0.40, this morning's legs 0.04. Gates PASS both hours. Highest learner ~3,190 (place 19 by the ladder); the frozen control warped once
+(lower hollow -> 3,835-4,030, beside the King). Three findings since: (1) nothing above place 17 was placed and Astra sits at its 96% cap, so Claude Opus agents
+now answer the coach's own film question through `Relay` (couch/agent/s2.py; 117 rows filed, checked by telemetry height as evaluation of the teacher; ~124k
+tokens a film); (2) the place pay is a potential change discounted per tick, so a later fall is a cheaper fall and a paused game cannot fall - the fleet toggled
+START on 26% of mountain ticks (the owner's other session's analysis); (3) the reader was never shown the pause screen and misread it as places - 120 pause
+frames are now filed 'off the way'. Hour 3 (from 13:45, 40 min) adds the death charge; hour 4 will run either the life's-record pay (no future loss to defer)
+or rarity-tempered exploration (--bold, the other session's), decided on hour 3's START by place. Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
 
