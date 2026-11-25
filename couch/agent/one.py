@@ -229,6 +229,17 @@ def where_at(logits):
     return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
 
 
+def heat(seen, most):
+    on = np.asarray(seen, np.float64)[1:]
+    reach = np.r_[1.0, on[::-1].cumsum()[::-1] / max(on.sum(), 1.0)]
+    w = (reach + 0.002) ** -0.5
+    return 1.0 + (most - 1.0) * (w - w.min()) / max(w.max() - w.min(), 1e-9)
+
+
+def tempered(logits, temp):
+    return torch.cat([logits[..., :NA] / temp[..., None], logits[..., NA:]], -1)
+
+
 class Progress:
     """Each body's progress on the goal's ladder: the place reader's soft reading (the expected place under its odds), eased (EASE_P a tick) and rate-limited
     (RATE places a tick). The pay is the change of that potential, both signs: going back and forth nets nothing, a fall costs what was gained, a brief misread

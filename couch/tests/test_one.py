@@ -1186,3 +1186,21 @@ def test_a_death_pays_back_on_its_row_all_the_progress_its_life_was_paid(tmp_pat
     assert abs(tp.charge(220, 90, 0) - 4.0) < 1e-2
     assert abs(float(np.asarray(tp.went[90:221, 0], np.float64).sum())) < 1e-2  # the dying life's progress nets zero
     assert float(tp.went[220, 1]) == 0.0 and tp.charge(250, 230, 1) == 0.0  # a life that gained nothing is charged nothing
+
+
+def test_a_body_draws_its_pad_more_boldly_the_less_the_fleet_has_played_at_or_beyond_its_place_and_the_tape_keeps_the_odds_drawn_from():
+    from couch.agent.one import heat, policy, probs, tempered
+    seen = np.zeros(PLACES)
+    seen[:8] = [50, 900, 20, 4000, 3000, 300, 30, 2]      # place 2 is passed in a moment on the way to places played for long; 6 and 7 are the edge of the fleet's play
+    h = heat(seen, 2.0)
+    assert h[0] == h[1] == 1.0 and h[2] < 1.02 and (np.diff(h[1:9]) >= 0).all() and 1.3 < h[6] < h[7] < 2.0 and h[8] == h[-1] == 2.0
+    assert np.allclose(heat(seen, 1.0), 1.0)
+    logits = torch.randn(5, NA + 1, generator=torch.Generator().manual_seed(0)) * 4
+    temp = torch.tensor([1.0, 1.0, 2.0, 2.0, 3.0])
+    hot = tempered(logits, temp)
+    assert torch.equal(hot[:2], logits[:2]) and torch.equal(hot[:, NA], logits[:, NA])
+    p0, b0, s0 = policy(logits)
+    p1, b1, s1 = policy(hot)
+    ent = lambda p: -(p * p.log()).sum(-1)
+    assert (ent(p1)[2:] > ent(p0)[2:]).all() and ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and torch.equal(s0, s1)
+    assert torch.allclose(probs(hot)[..., :STICK].sum(-1), torch.ones(5), atol=1e-5)
