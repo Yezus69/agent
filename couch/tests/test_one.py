@@ -1052,6 +1052,41 @@ def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_
     assert st_plain["bursts"] == 0.0 and st_plain["kl"] > st["kl"] + 1e-3
 
 
+def test_replayed_play_of_an_earlier_run_holds_the_policy_to_the_start_networks_odds_with_no_lean_and_keeps_its_taped_odds_for_the_correction():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    torch.nn.init.normal_(net.u[-1].weight, std=0.005)  # a credit head that leans
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        q = parts(net, th, bt, h, P, PRICES, 0.995)
+        own = probs(q["held"], net.floor)
+    start = torch.roll(own, 1, dims=-2)  # another network's odds on the same ticks
+    rp = torch.tensor([False, True])
+    bt["pg"] = ~rp
+    base = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q)[1]
+    st = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, ref=(rp, start))[1]
+    assert st["rho_mean"] == base["rho_mean"] and st["v_loss"] == base["v_loss"]  # the taped odds still correct the critic
+    want = kl_probs(start[1], q["held"][1], net.floor)[q["valid"][1] & q["f"][1]].mean()
+    assert abs(st["kl_ref"] - float(want)) < 1e-4  # no lean there: the target is the start network's odds
+    assert st["kl_ref"] > 0.05 and abs(st["kl"] - base["kl"]) > 1e-3
+
+
+def test_an_earlier_runs_replayed_play_never_moves_the_deepest_scene():
+    torch.manual_seed(0)
+    net = Net("S", ctx=32)
+    bt = random_window(2, 40)
+    net.depth.far.fill_(500.0)
+    net.depth.seen.fill_(5)
+    bt["rp"] = torch.tensor([True, True])
+    depth_loss(net, bt)
+    assert float(net.depth.far) == 500.0 and int(net.depth.seen) == 5
+    bt["rp"] = torch.tensor([True, False])
+    depth_loss(net, bt)
+    assert float(net.depth.far) < 500.0 and int(net.depth.seen) == 6
+
+
 def test_imagination_trains_only_its_correction_and_a_roll_blind_to_the_pads_gives_it_no_push():
     from couch.agent.one import dream_loss
     B, L = 2, 4 * SPAN

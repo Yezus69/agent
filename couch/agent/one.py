@@ -998,8 +998,9 @@ def depth_loss(net, bt):
         hops, into, known = scenes(lit, bt["first"], bt["age"], cut)
         timed = whole & known
         arrived = whole & (bt["ev"][..., 0] > 0)
-        if (whole & stayed).any():
-            edge = torch.quantile(come[whole & stayed], FAR)
+        live = whole & stayed & ~bt["rp"][:, None] if "rp" in bt else whole & stayed  # the deepest scene is the live fleet's: an earlier run's replayed play does not move it
+        if live.any():
+            edge = torch.quantile(come[live], FAR)
             net.depth.far.copy_(edge if net.depth.seen == 0 else net.depth.far.lerp(edge, 0.0005))
             net.depth.seen += 1
             if net.depth.seen > SETTLE:
@@ -1367,11 +1368,12 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0, q=None, w_dream=0.0, budget=2.0):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0, q=None, w_dream=0.0, budget=2.0, ref=None):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there. With w_dream > 0
     imagination's correction leans the anchor too, at every trained row of own tapes: w_dream * trust * tilt * delta / sigma, capped at budget logits (delta is
-    about an imagined advantage in pay units, as u * score is a real one over sigma)."""
+    about an imagined advantage in pay units, as u * score is a real one over sigma). ref = (mask over windows, odds): windows replayed from an earlier run, where
+    the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma, depth)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1388,6 +1390,8 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own_odds = probs(q["held"], net.floor).detach()
     burst = logged & q["sw"] & ((mu[..., NA] - DRAWN).abs() < 1e-3)
     played = torch.where(logged[..., None], torch.where(burst[..., None], torch.cat([own_odds[..., :NA], mu[..., NA:]], -1), mu), own_odds)
+    if ref is not None:
+        played = torch.where(ref[0][:, None, None], ref[1].float(), played)
     drew = q["sw"].float()
     drawn = torch.cat([F.one_hot(q["a"][..., 0].long(), STICK).float(), (q["a"][..., 1:1 + NB] > 0).float()], -1)
     score = torch.cat([(drawn - played[..., :NA]) * drew[..., None], torch.where(forced(played[..., NA]), 0.0, drew - played[..., NA])[..., None]], -1)
@@ -1428,6 +1432,9 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
               "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0, "vx_loss": float(l_vx), "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
+        if ref is not None:
+            dr = dm * ref[0][:, None].float()
+            st["kl_ref"], st["replayed"] = float(torch.where(dr > 0, kl, 0.0).sum() / dr.sum().clamp(min=1.0)), float(dr.sum())
         if depth is not None:
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
             st["went"] = float((q["went"] * vm).sum() / nv) * 600
