@@ -44,8 +44,10 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
   (`extern/sm64-port/src/menu/star_select.c:432-435`); with only star 6 in the save, star 1 and star 6 both load act 1 with King Bob-omb on the summit.
   The "act 6" read earlier (R1015, R1016) was the selected star's name on the screen. Every course entry of every leg played act 1. Leg 8 learned to
   keep the cursor on star 1 (frozen, same seed: 0.41 -> 1.00 of entries, R1019): a real change of behaviour that changes nothing in the game for this star.
-- **Leg 8's end beats leg 7's, frozen from power-on with the same seed** (64 bodies x 19 minutes each, R1019): climbs above 2,000 per course visit
-  0.019 -> 0.055 (4 -> 11), top 2,734 -> 2,999. Small counts; no summit.
+- **Leg 8's end climbs about twice as often as leg 7's, frozen from power-on with the same seed** (lock-step, 64 bodies x 19 minutes, ~34 body-hours
+  each; R1021, climbs.py): leg 7's end 15 and 13 climbs above 2,000 by 9 bodies in two runs (tops 2,887 and 2,734), leg 8's end 30 by 16 bodies (top
+  3,150; 4 by the plank against 1 and 1). No summit (the King stands near 4,240). The real-time exam of leg 8's end is owed. During leg 8 itself the
+  learning bodies climbed less than their frozen control (0.29 against 0.54 a body-hour), the reverse of leg 7: not explained.
 
 ## What One is now (since 11-24)
 
