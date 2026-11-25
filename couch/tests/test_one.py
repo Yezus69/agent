@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from couch.agent.one import (AWAY, BINS, CREDIT, DARK, DEPTH, EARLY, EASE, EFF, EVENTS, FAR, FIELDS, GRID, HOP, HORIZONS, K, LAGS, LEAD, NA, NB, NMEM, NSC, OUTCOMES, SETTLE, SPAN, STAY, STICK, UNIT, WORLD, Cache,
                              Kept, Net, Places, Tape, TwoHot, depth_loss, depths, eased, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, scenes, stack_windows, step, strides, tilted, unroll, vtrace)
-from couch.agent.one import HOLD, LONG, PLACES, RECENT, STUCK, Ladder, where_at, where_loss
+from couch.agent.one import HOLD, IMAG, LONG, PLACES, RECENT, STUCK, Ladder, where_at, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
@@ -90,7 +90,7 @@ def test_a_checkpoint_from_before_the_unification_plays_as_it_did_at_a_lifes_sta
     cfg = {"size": "S", "ctx": 256, "onpolicy": True, "button_floor": 0.002}
     torch.save({"cfg": cfg, "net": old, "rl_updates": 7}, tmp_path / "old.pt")
     new, state, fresh = load_net(tmp_path / "old.pt", "cpu")
-    assert new.floor == 0.002 and state["rl_updates"] == 7 and fresh and all(k.startswith(WORLD + DEPTH + CREDIT) for k in fresh)
+    assert new.floor == 0.002 and state["rl_updates"] == 7 and fresh and all(k.startswith(WORLD + DEPTH + CREDIT + IMAG) for k in fresh)
     h, ef, since = torch.randn(5, net.d), torch.rand(5, EFF * NB), torch.tensor([0, 1, 4, 9, 40])
     y = F.gelu(F.linear(h, old["pi.0.weight"], old["pi.0.bias"]) + F.linear(ef, old["eff.weight"], old["eff.bias"]) + old["rs_pi.bias"])
     pad = F.linear(y, old["pi.2.weight"], old["pi.2.bias"]) + 4 * torch.tanh((h @ old["fast_w"].T + old["fast_b"]) / 4)
@@ -980,6 +980,108 @@ def test_retiring_frontier_clips_under_a_drawing_learner_never_breaks_its_batch(
     ready = front.ready()
     (tmp_path / "a.ok").rename(tmp_path / "a.ok-0")
     assert len(front) == 0 and front.window(np.random.default_rng(0), 4, 4, ready)["lit"].shape[0] == 9
+
+
+def test_imagined_branches_start_from_the_real_decision_follow_the_actors_rules_and_a_flat_model_leans_nothing():
+    from couch.agent.one import DREAM, NBR, NSTICK, branches, imagine, lean_targets, near_cells, policy, rolled
+    torch.manual_seed(0)
+    net, th = Net("S"), TwoHot()
+    N = 6
+    h0, ef0, since0 = torch.randn(N, net.d), (torch.rand(N, EFF * NB) < 0.3).float(), torch.tensor([1, 3, 255, 7, 2, 40])
+    a = torch.cat([torch.tensor([[0], [7], [12], [25], [40], [3]]), (torch.rand(N, NB) < 0.5).long()], -1).to(torch.uint8)
+    prev = torch.cat([torch.randint(0, STICK, (N, 1)), (torch.rand(N, NB) < 0.5).long()], -1).to(torch.uint8)
+    mu = torch.cat([torch.softmax(torch.randn(N, STICK), -1), torch.rand(N, NB), torch.full((N, 1), 0.5)], -1)
+    sw = torch.tensor([True, False, True, True, False, True])
+    gen = torch.Generator().manual_seed(1)
+    first, redraw, kind, taped = branches(net, h0, a, prev, mu, sw, ef0, since0, gen)
+    near = near_cells()
+    assert first.shape == (N, NBR, 1 + NB) and list(kind[:NSTICK]) == [0] * NSTICK and int(kind[-1]) == 3 and int(kind[-2]) == 2
+    for i in range(N):
+        cells = set(first[i, :NSTICK, 0].tolist())
+        assert int(first[i, 0, 0]) == int(a[i, 0]) and len(cells) == NSTICK and all(int(c) in cells for c in near[int(a[i, 0])] if c >= 0)
+        assert all(int((first[i, NSTICK + j, 1:] != a[i, 1:]).sum()) == 1 and int(first[i, NSTICK + j, 0]) == int(a[i, 0]) for j in range(NB))
+        assert torch.equal(first[i, NSTICK + NB], prev[i]) and not redraw[i, NSTICK + NB]
+    assert list(taped) == [0 if bool(x) else NSTICK + NB for x in sw]
+    # a branch forced to the taped pads rolls as rolled() does, and constant pay, out and value heads give no lean
+    pads = torch.cat([first[:, :1], prev[:, None].expand(N, DREAM - 1, 1 + NB)], 1)
+    ref = rolled(net, h0, pads)
+    assert ref.shape == (N, DREAM, 512)
+    q, dis = imagine(net, th, h0, ef0, since0, first, redraw, torch.Generator().manual_seed(2), dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=0.5, depth=0.5))
+    assert q.shape == (N, NBR) and torch.isfinite(q).all()
+    w, st = lean_targets(torch.full_like(q, 0.7), dis, first, kind, mu, a, taped, torch.zeros(N, dtype=torch.bool), 1.0, 10.0)
+    assert float(w.abs().max()) < 1e-5
+    # common random numbers: two branches with the same first decision are worth the same
+    twin = first.clone()
+    twin[:, 1] = twin[:, 0]
+    r2 = redraw.clone()
+    r2[:, 1] = r2[:, 0]
+    q2, _ = imagine(net, th, h0, ef0, since0, twin, r2, torch.Generator().manual_seed(3), dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=0.5, depth=0.5))
+    assert torch.allclose(q2[:, 0], q2[:, 1])
+
+
+def test_imagination_moves_only_its_own_heads_and_at_no_lean_every_other_gradient_is_unchanged():
+    from couch.agent.one import bridge_loss, depth_loss, parts
+    torch.manual_seed(0)
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5)
+
+    def grads(roots, w_im):
+        torch.manual_seed(0)
+        net, th = Net("S"), TwoHot()
+        with torch.no_grad():
+            net.im.ux[-1].weight.normal_()
+            net.im.beta.fill_(1.0)
+        h = unroll(net, bt)
+        depth = depth_loss(net, bt)[1]
+        q = parts(net, th, bt, h, SPAN, star, 0.995, depth)
+        loss = rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, roots=roots, w_im=w_im, gen=torch.Generator().manual_seed(5))[0]
+        if roots:
+            loss = loss + bridge_loss(net, th, h, bt, SPAN, gen=torch.Generator().manual_seed(6))[0]
+        loss.backward()
+        return {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p)) for n, p in net.named_parameters()}
+
+    off, on, leaned = grads(0, 0.0), grads(8, 0.0), grads(8, 1.0)
+    old = [n for n in off if not n.startswith(IMAG)]
+    assert all(torch.allclose(off[n], on[n], atol=1e-6) for n in old)
+    assert any(float(on[n].abs().sum()) > 0 for n in on if n.startswith("im.bridge.")) and any(float(on[n].abs().sum()) > 0 for n in on if n.startswith("im.ux."))
+    assert any(not torch.allclose(off[n], leaned[n], atol=1e-6) for n in old if n.startswith(("pi.", "fast_")))
+    assert all(torch.equal(on[n], off[n]) for n in old if n.startswith(("roll", "dec.", "guess", "out.", "gain", "v.", "u.", "enc.", "blocks.")))
+
+
+def test_the_optimizer_carries_over_when_the_imagination_groups_are_new_and_refuses_a_mismatch():
+    from scripts.one import GROUPS, carry_opt
+    net = Net("S")
+    named = dict(net.named_parameters())
+    groups = [[p for n, p in named.items() if n.startswith(pre)] for pre in GROUPS]
+    old = torch.optim.Adam([{"params": g, "lr": 1e-3} for g in groups[:4]])
+    for g in groups[:4]:
+        for p in g:
+            p.grad = torch.ones_like(p)
+    old.step()
+    saved = old.state_dict()
+    new = torch.optim.Adam([{"params": g, "lr": 1e-3} for g in groups])
+    assert carry_opt(saved, new) == 4
+    p0 = groups[0][0]
+    assert torch.equal(new.state[p0]["exp_avg"], old.state[p0]["exp_avg"]) and len(new.param_groups) == 8 and groups[4][0] not in new.state
+    with pytest.raises(ValueError):
+        carry_opt({"state": {}, "param_groups": saved["param_groups"][:3]}, new)
+
+
+def test_held_out_bodies_are_never_drawn_for_training_and_only_they_are_read():
+    from couch.agent.one import pick_windows
+    tp = Tape("/tmp/none", 32, 4096, create=False) if False else None
+
+    class Fake:
+        n, oldest = 32, 0
+
+        def ready(self):
+            return np.full(32, 3000)
+
+    rng = np.random.default_rng(0)
+    train = pick_windows([Fake()], rng, 200, 192, 448, held=False, holdout=16)
+    read = pick_windows([Fake()], rng, 200, 192, 448, held=True, holdout=16)
+    assert all(b % 16 != 15 for _, b, _ in train) and {b for _, b, _ in read} <= {15, 31}
 
 
 def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_price():

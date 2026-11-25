@@ -9,7 +9,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.adapter.base import BETWEEN, CELLS
+import contextlib
+
+from couch.adapter.base import BETWEEN, CELLS, RING
 
 GRID, K = (15, 20), 64
 STICK, NB = CELLS, 9
@@ -23,6 +25,7 @@ HK = 32
 SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
+DREAM = 16
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
 LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
@@ -40,7 +43,10 @@ POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
 DEPTH = ("depth.", "where.")
-PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
+IMAG = ("im.",)
+IM_GROUPS = (("im.bridge.",), ("im.pay.",), ("im.vx.",), ("im.ux.",))
+PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH, "imagine": IMAG}
+HOLDOUT, CAP, NBR, NSTICK = 16, 3.0, 27, 16
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
           "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16), "rung": ((), np.int8)}
@@ -305,6 +311,45 @@ def scenes(lit, first, age, cut):
     return hops, torch.where(last >= 0, i - last, age[:, 1:2] + 1 + i), torch.where(born >= 0, dead == dead.gather(1, at), (age[:, :1] >= 0) & (dead == 0))
 
 
+def near_cells():
+    """Each stick cell's two neighbours by angle (the running ring interleaves the 16 outer cells and the 16 finer directions; the walking ring has 8 cells; the
+    centre has none): the pad's own geometry."""
+    run = [c for k in range(16) for c in (RING[k][1], 25 + k)]
+    walk = [c for _, c in sorted((math.atan2(j, i), 5 * (j + 2) + i + 2) for i in (-1, 0, 1) for j in (-1, 0, 1) if max(abs(i), abs(j)) == 1)]
+    near = torch.full((STICK, 2), -1, dtype=torch.long)
+    for ring in (run, walk):
+        for i, c in enumerate(ring):
+            near[c] = torch.tensor([ring[i - 1], ring[(i + 1) % len(ring)]])
+    return near
+
+
+class Imagine(nn.Module):
+    """Practice in imagination. bridge reads a rolled latent as the brain's state of the imagined tick (residual on the root's real state, so it starts as a copy);
+    pay prices the imagined ticks (ladder steps on and back as counts, the depth stride summed), at each horizon; vx is a critic of every pay but wonder (real rows
+    only), read at the end of an imagined branch; ux is the credit the imagined branches give each part of the pad, in the credit head's algebra. Buffers: copy_err
+    (how far the brain's state moves in k ticks), pay_sd, the trust statistics and beta (how far the imagined credit may lean the policy)."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.bridge = nn.Sequential(nn.Linear(ROLL, 512), nn.GELU(), nn.Linear(512, d))
+        self.pay = nn.Sequential(nn.Linear(ROLL, 256), nn.GELU(), nn.Linear(256, 3 * len(HORIZONS)))
+        self.vx = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
+        self.ux = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
+        for m in (self.bridge[-1], self.pay[-1], self.vx[-1], self.ux[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+        with torch.no_grad():
+            self.pay[-1].bias.view(len(HORIZONS), 3)[:, :2] = -3.0
+        self.register_buffer("copy_err", torch.zeros(DREAM + 1))
+        self.register_buffer("pay_sd", torch.ones(()))
+        self.register_buffer("stats", torch.zeros(2, 9))
+        self.register_buffer("beta", torch.zeros(()))
+        self.register_buffer("near", near_cells())
+
+    def lift(self, h0, s):
+        return h0 + self.bridge(s)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01):
         super().__init__()
@@ -339,6 +384,7 @@ class Net(nn.Module):
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
+        self.im = Imagine(d)  # last, so every older weight keeps its place (and a carried optimizer its order)
 
     def encode(self, x):
         B, T = x.shape[:2]
@@ -630,13 +676,14 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     return loss, st
 
 
-def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None, shuffle=False):
+def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None, shuffle=False, q=None):
     B, L = bt["lit"].shape
     T, dev, H = L - P - 1, h.device, max(HORIZONS)
     if T <= H:
         return h.sum() * 0, {}
     with torch.no_grad():
-        r = parts(net, th, bt, h, P, prices, gamma, depth)["r"].float()
+        q = q if q is not None else parts(net, th, bt, h, P, prices, gamma, depth)
+        r = q["r"].float()
         rows = P + torch.stack([torch.randperm(T - H, device=dev, generator=gen)[:anchors] for _ in range(B)])
         valid = forecast_pairs(bt, P, rows)[1]
         b = torch.arange(B, device=dev)
@@ -648,14 +695,284 @@ def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None
         if int(valid[..., -1].sum()) > 8:
             net.gain_sd.lerp_(paid[..., -1][valid[..., -1]].std().clamp(min=1e-4), 0.01)
         sd = net.gain_sd.clamp(min=1e-4)
-    said = net.gain(forecast(net, h[b[:, None], rows].detach().flatten(0, 1), pads)[1]).float().view(B, -1, len(HORIZONS), len(HORIZONS)).diagonal(dim1=-2, dim2=-1)
+    states = forecast(net, h[b[:, None], rows].detach().flatten(0, 1), pads)[1]
+    said = net.gain(states).float().view(B, -1, len(HORIZONS), len(HORIZONS)).diagonal(dim1=-2, dim2=-1)
     if not valid.any():
         return h.sum() * 0, {}
     loss = F.smooth_l1_loss(said[valid], (paid / sd)[valid])
+    # the pay imagination prices: ladder steps on and back as counts, the depth stride summed, up to the death; on the roll's states, which it does not move
+    with torch.no_grad():
+        n_on, n_back, dsum = pay_targets(bt, P, q, rows)
+        live = outcomes(bt, rows)[0]
+        if bool(live[..., -1].any()) and float(dsum[..., -1][live[..., -1]].std()) > 0:
+            net.im.pay_sd.lerp_(dsum[..., -1][live[..., -1]].std().clamp(min=1e-4), 0.01)
+    with torch.autocast(dev.type, enabled=False):
+        lr = net.im.pay(states.detach().float()).view(B, -1, len(HORIZONS), len(HORIZONS), 3).diagonal(dim1=2, dim2=3).transpose(-1, -2)
+        l_on, l_back = lr[..., 0].clamp(-10, 3), lr[..., 1].clamp(-10, 3)
+        dev_pay = (l_on.exp() - n_on * l_on) + (l_back.exp() - n_back * l_back) + (lr[..., 2] - dsum / net.im.pay_sd.clamp(min=1e-4)).square()
+        l_pay = dev_pay[live].mean() if live.any() else h.sum() * 0
+    loss = loss + l_pay
     with torch.no_grad():
         far, want = said[..., -1][valid[..., -1]] * sd, paid[..., -1][valid[..., -1]]
-        st = {"plan_loss": float(loss), "plan_sd": float(sd), "plan_r2": float(1 - (far - want).square().mean() / want.var().clamp(min=1e-9)) if len(want) > 8 else 0.0}
+        st = {"plan_loss": float(loss), "plan_sd": float(sd), "plan_r2": float(1 - (far - want).square().mean() / want.var().clamp(min=1e-9)) if len(want) > 8 else 0.0,
+              "pay_loss": float(l_pay), "pay_sd": float(net.im.pay_sd)}
+        if bool(live[..., -1].any()):
+            got = net.im.pay_sd * lr[..., -1, 2][live[..., -1]]
+            want_d = dsum[..., -1][live[..., -1]]
+            st["pay_depth_r2"] = float(1 - (got - want_d).square().mean() / want_d.var().clamp(min=1e-9)) if len(want_d) > 8 else 0.0
+            st["pay_on_rate"] = float(lr[..., -1, 0][live[..., -1]].clamp(-10, 3).exp().mean())
+            st["pay_on_seen"] = float(n_on[..., -1][live[..., -1]].mean())
     return loss, st
+
+
+def rolled(net, h, pads):
+    """The latent rolled one tick per pad from the brain's state h: [N, H, ROLL], the state after each pad (tick t+1 .. t+H)."""
+    s, out = torch.tanh(net.roll_in(h)), []
+    for i in range(pads.shape[1]):
+        s = net.roll(pad32(pads[:, i]).to(s.dtype), s)
+        out.append(s)
+    return torch.stack(out, 1)
+
+
+def dream_rows(bt, P, anchors, gen=None):
+    """Start ticks inside the trained part of the windows from which DREAM ticks of the real pads stay inside it; with each later tick and whether it is in the same
+    stretch of one life (no death, new life or gap between)."""
+    B, L = bt["lit"].shape
+    T, dev = L - P - 1, bt["lit"].device
+    rows = P + torch.stack([torch.randperm(T - DREAM, device=dev, generator=gen)[:anchors] for _ in range(B)])
+    at = rows[..., None] + torch.arange(1, DREAM + 1, device=dev)
+    before = seams(bt)
+    same = before.gather(1, at.flatten(1)).view_as(at) == before.gather(1, rows)[..., None]
+    return rows, at, same
+
+
+def kl_full(pp, logits, floor=0.01):
+    """KL of every part of the pad's odds (switch, stick, each button), not weighted by the switch: the bridge must carry what the policy reads even at hold ticks."""
+    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), pp[..., NA].float().clamp(1e-6, 1 - 1e-6)
+    p1, b1, s1 = policy(logits, floor)
+
+    def bern(a, b):
+        return a * (a.log() - b.clamp(1e-6, 1 - 1e-6).log()) + (1 - a) * ((1 - a).log() - (1 - b).clamp(1e-6, 1 - 1e-6).log())
+
+    return (p0 * (p0.log() - p1.clamp(min=1e-6).log())).sum(-1) + bern(b0, b1).sum(-1) + bern(s0, s1)
+
+
+@contextlib.contextmanager
+def frozen(net, prefixes):
+    """The named weights take no gradient inside the block (a loss reaches only what reads through them)."""
+    held = [p for n, p in net.named_parameters() if n.startswith(prefixes) and p.requires_grad]
+    for p in held:
+        p.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for p in held:
+            p.requires_grad_(True)
+
+
+def ef_at(bt, b, ticks):
+    """The last EFF ticks of button bits before each tick (oldest first), as the actor feeds the policy."""
+    bits = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)
+    return bits[b, (ticks - EFF).clamp(min=0)].transpose(-1, -2).flatten(-2)
+
+
+def bridge_loss(net, th, h, bt, P, anchors=24, gen=None):
+    """Teach the bridge to read the latent rolled along the real pads as the brain's real state there: the state (over what a copy of the start would miss), what
+    the policy would do in it and what the wonder-free critic would say of it (both through frozen heads, so only the bridge moves)."""
+    B, L = bt["lit"].shape
+    T, dev = L - P - 1, h.device
+    if T <= DREAM:
+        return h.sum() * 0, {}
+    rows, at, same = dream_rows(bt, P, anchors, gen)
+    b = torch.arange(B, device=dev)
+    lit = bt["lit"]
+    valid = same & lit.gather(1, rows)[..., None] & lit[b[:, None, None], at]
+    pads = bt["pad"][b[:, None, None], rows[..., None] + torch.arange(DREAM, device=dev)]
+    with torch.no_grad():
+        s = rolled(net, h[b[:, None], rows].detach().flatten(0, 1), pads.flatten(0, 1)).view(B, -1, DREAM, ROLL).float()
+        h0, target = h[b[:, None], rows].detach().float(), h[b[:, None, None], at].detach().float()
+        moved = (target - h0[:, :, None]).square().mean(-1)
+        for k in range(DREAM):
+            m = valid[..., k]
+            if m.any():
+                net.im.copy_err[k + 1] = moved[..., k][m].mean() if net.im.copy_err[k + 1] == 0 else net.im.copy_err[k + 1].lerp(moved[..., k][m].mean(), 0.01)
+        ef, since = ef_at(bt, b[:, None, None], at), bt["since"][b[:, None, None], at]
+        truth = probs(net.act(target, ef, since), net.floor)
+        worth = net.im.vx(target).float().softmax(-1)
+    with torch.autocast(dev.type, enabled=False):
+        guess = net.im.lift(h0[:, :, None], s)
+        err = (guess - target).square().mean(-1) / net.im.copy_err[1:].clamp(min=1e-6)
+        with frozen(net, POLICY + ("im.vx.",)):
+            kl = kl_full(truth, net.act(guess, ef, since), net.floor)
+            ce = -(worth * net.im.vx(guess).float().log_softmax(-1)).sum(-1)
+    loss = (err + kl + ce)[valid].mean() if valid.any() else h.sum() * 0
+    with torch.no_grad():
+        st = {"b_loss": float(loss), "b_pairs": int(valid.sum())}
+        copy_kl = kl_full(truth, net.act(h0[:, :, None].expand_as(target), ef, since), net.floor)
+        for k in (1, 4, 8, 16):
+            m = valid[..., k - 1]
+            if m.any():
+                st[f"b_err{k}"] = float(err[..., k - 1][m].mean())
+                st[f"b_kl{k}"], st[f"b_klcopy{k}"] = float(kl[..., k - 1][m].mean()), float(copy_kl[..., k - 1][m].mean())
+    return loss, st
+
+
+def pay_targets(bt, P, q, rows):
+    """What the pay head is taught at each horizon from a start tick, counted up to the death as outcomes() counts: ladder steps on, steps back, and the depth stride."""
+    B, L = bt["lit"].shape
+    dev = rows.device
+    i = torch.arange(L, device=dev)
+    ahead = F.pad(torch.where(bt["cut"], i, L).flip(1).cummin(1).values.flip(1)[:, 1:], (0, 1), value=L).gather(1, rows)[..., None]
+    end = torch.minimum(rows[..., None] + torch.tensor(HORIZONS, device=dev), ahead)
+    total = [F.pad(x.float().cumsum(1), (1, 0)) for x in (q["went"].clamp(min=0), (-q["went"]).clamp(min=0), q["gain"] if torch.is_tensor(q["gain"]) else torch.zeros_like(q["went"]))]
+    lo, hi = (rows - P)[..., None].expand_as(end), (end - P).clamp(max=total[0].shape[1] - 1)
+    b = torch.arange(B, device=dev)[:, None, None]
+    return [t[b, hi] - t[b, lo] for t in total]
+
+
+@torch.no_grad()
+def branches(net, h0, a, prev, mu, sw, ef0, since0, gen, cells=NSTICK):
+    """The first decisions imagined at each root: stick redraws (the applied cell, its neighbours, then cells drawn by the played odds without replacement), each
+    button flipped, the hold, and one draw of the policy's own. Returns the first pads [N, NBR, 1+NB], whether each redraws, the branch kinds and the taped branch."""
+    N, dev = len(h0), h0.device
+    stick = a[:, 0].long()
+    g = -torch.log(-torch.log(torch.rand(N, STICK, device=dev, generator=gen).clamp(1e-9, 1 - 1e-9)))
+    score = mu[:, :STICK].float().clamp(min=1e-9).log() + g
+    score.scatter_(1, stick[:, None], float("inf"))
+    near = net.im.near[stick]
+    score.scatter_(1, near.clamp(min=0), torch.where(near >= 0, torch.full_like(near, 1e9, dtype=score.dtype), score.gather(1, near.clamp(min=0))))
+    score.scatter_(1, stick[:, None], float("inf"))
+    picked = score.topk(cells, -1).indices
+    first = a[:, None].expand(N, NBR, 1 + NB).clone()
+    first[:, :cells, 0] = picked.to(first.dtype)
+    for j in range(NB):
+        first[:, cells + j, 1 + j] = 1 - (a[:, 1 + j] > 0).to(first.dtype)
+    hold = cells + NB
+    first[:, hold] = prev
+    lg0 = net.act(h0, ef0, since0)
+    ps, pb, pw = policy(lg0, net.floor)
+    u_sw, u_b = torch.rand(N, device=dev, generator=gen), torch.rand(N, NB, device=dev, generator=gen)
+    g0 = -torch.log(-torch.log(torch.rand(N, STICK, device=dev, generator=gen).clamp(1e-9, 1 - 1e-9)))
+    own = torch.cat([(ps.clamp(min=1e-9).log() + g0).argmax(-1, keepdim=True), (u_b < pb).long()], -1).to(first.dtype)
+    own_sw = u_sw < pw
+    first[:, hold + 1] = torch.where(own_sw[:, None], own, prev)
+    redraw = torch.ones(N, NBR, dtype=torch.bool, device=dev)
+    redraw[:, hold], redraw[:, hold + 1] = False, own_sw
+    kind = torch.tensor([0] * cells + [1] * NB + [2, 3], device=dev)
+    taped = torch.where(sw.bool(), 0, hold)
+    return first, redraw, kind, taped
+
+
+@torch.no_grad()
+def imagine(net, th, h0, ef0, since0, first, redraw, gen, prices, gamma=0.995):
+    """Roll every branch DREAM ticks: the first pad as chosen, then the policy reading each imagined state through the bridge and drawing as the actor does (switch
+    or hold, ef and since kept), all branches of a root sharing their random numbers. Price the end: ladder steps and depth from the pay head, objective, progress,
+    hurt and death from out, and the wonder-free critic on the lifted end state. Returns the branch values [N, NBR] and the guess heads' disagreement there."""
+    N, nb, dev = len(h0), first.shape[1], h0.device
+    u_sw, u_b = torch.rand(N, DREAM, device=dev, generator=gen), torch.rand(N, DREAM, NB, device=dev, generator=gen)
+    g = -torch.log(-torch.log(torch.rand(N, DREAM, STICK, device=dev, generator=gen).clamp(1e-9, 1 - 1e-9)))
+    root = h0[:, None].expand(N, nb, -1)
+    s = torch.tanh(net.roll_in(h0.to(net.roll_in.weight.dtype)))[:, None].expand(N, nb, -1).reshape(N * nb, -1)
+    pad, since = first.reshape(N * nb, -1), torch.where(redraw, 1, (since0.long()[:, None] + 1).clamp(max=255)).reshape(-1)
+    ef = torch.cat([ef0[:, None].expand(N, nb, -1).reshape(N * nb, -1)[:, NB:], (pad[:, 1:] > 0).float()], -1)
+    s = net.roll(pad32(pad).to(s.dtype), s)
+    for k in range(1, DREAM):
+        hk = net.im.lift(root.reshape(N * nb, -1), s.float())
+        p, bb, sw = policy(net.act(hk, ef, since.clamp(max=255)), net.floor)
+        switch = u_sw[:, k, None].expand(N, nb).reshape(-1) < sw
+        drawn = torch.cat([(p.clamp(min=1e-9).log() + g[:, k, None].expand(N, nb, STICK).reshape(N * nb, STICK)).argmax(-1, keepdim=True),
+                           (u_b[:, k, None].expand(N, nb, NB).reshape(N * nb, NB) < bb).long()], -1).to(pad.dtype)
+        pad = torch.where(switch[:, None], drawn, pad)
+        since = torch.where(switch, 1, (since + 1).clamp(max=255))
+        ef = torch.cat([ef[:, NB:], (pad[:, 1:] > 0).float()], -1)
+        s = net.roll(pad32(pad).to(s.dtype), s)
+    s = s.float()
+    lr = net.im.pay(s).view(-1, len(HORIZONS), 3)[:, -1]
+    on, back, depth = lr[:, 0].clamp(-10, 3).exp(), lr[:, 1].clamp(-10, 3).exp(), lr[:, 2] * net.im.pay_sd
+    o = torch.sigmoid(net.out(s).float()[:, :len(OUTCOMES)])
+    p = priced(prices)
+    q = (p["place"] * (on - back) + p["depth"] * depth + p["objective"] * o[:, 0] + p["progress"] * o[:, 1] - p["hurt"] * o[:, 2] - p["death"] * o[:, 3]
+         + gamma ** DREAM * (1 - o[:, 3]) * th.mean(net.im.vx(net.im.lift(root.reshape(N * nb, -1), s))))
+    return q.view(N, nb), guessed(net, s).var(-2).mean(-1).view(N, nb)
+
+
+@torch.no_grad()
+def lean_targets(q, dis, first, kind, mu, a, taped, sw_forced, sigma, tilt, cells=NSTICK):
+    """The lean the imagined branches give each part of the pad at a root, in the credit head's units, capped: stick cells by their completed value over the played
+    average, buttons by the flip against the applied pad, the switch by redrawing against holding. A branch the guess heads are less sure of than the taped one is
+    pulled toward the average (confidence completion); a flat dream gives no lean."""
+    N, dev = len(q), q.device
+    ref = dis.gather(1, taped[:, None])
+    conf = (ref / dis.clamp(min=1e-9)).clamp(max=1.0).square()
+    sc = first[:, :cells, 0].long()
+    m = mu[:, :STICK].float().gather(1, sc)
+    vbar = (m * q[:, :cells]).sum(-1) / m.sum(-1).clamp(min=1e-9)
+    qc = conf * q + (1 - conf) * vbar[:, None]
+    app = qc[:, 0]
+    qf = conf[:, cells:cells + NB] * q[:, cells:cells + NB] + (1 - conf[:, cells:cells + NB]) * app[:, None]
+    w = torch.zeros(N, NA + 1, device=dev)
+    w.scatter_(1, sc, (tilt * (qc[:, :cells] - vbar[:, None]) / sigma).clamp(-CAP, CAP))
+    sign = 2 * (first[:, cells:cells + NB, 1:].diagonal(dim1=1, dim2=2) > 0).float() - 1
+    w[:, STICK:NA] = (tilt * (qf - app[:, None]) * sign / sigma).clamp(-CAP, CAP)
+    hold = cells + NB
+    w[:, NA] = torch.where(sw_forced, 0.0, (tilt * (vbar - qc[:, hold]) / sigma).clamp(-CAP, CAP))
+    st = {"im_q_spread": float(((q[:, :cells].max(-1).values - q[:, :cells].min(-1).values) / sigma).mean()), "im_alt_win": float((q[:, :cells].argmax(-1) != 0).float().mean()),
+          "im_capped": float((w.abs() >= CAP - 1e-6).float().mean()), "im_conf": float(conf.mean())}
+    return w, st
+
+
+@torch.no_grad()
+def reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots=64, cells=NSTICK, gamma=0.995):
+    """Imagine at up to `roots` real decisions per window (eligible rows of the trained ticks): the branches, their values, and the lean each root's decision gets."""
+    B, L = bt["lit"].shape
+    T, dev = L - P - 1, h.device
+    pick = torch.rand(B, T, device=dev, generator=gen).masked_fill(~eligible, -1.0)
+    top = pick.topk(min(roots, T), -1)
+    b_i, j_i = torch.nonzero(top.values >= 0, as_tuple=True)
+    if not len(b_i):
+        return None
+    j = top.indices[b_i, j_i]
+    t = P + j
+    h0 = h[b_i, t].detach().float()
+    a, prev, sw = bt["pad"][b_i, t], bt["pad"][b_i, t - 1], bt["fresh"][b_i, t]
+    mu = played[b_i, j].float()
+    ef0, since0 = ef_at(bt, b_i, t), bt["since"][b_i, t].long()
+    with torch.autocast(dev.type, enabled=False):
+        first, redraw, kind, taped = branches(net, h0, a, prev, mu, sw, ef0, since0, gen, cells)
+        q, dis = imagine(net, th, h0, ef0, since0, first, redraw, gen, prices, gamma)
+        w, st = lean_targets(q, dis, first, kind, mu, a, taped, forced(mu[:, NA]), sigma, tilt, cells)
+        st["im_gap"] = float(((q[:, -1] - th.mean(net.im.vx(h0))) / sigma).mean())
+        st["im_roots"] = len(b_i)
+    return {"b": b_i, "j": j, "w": w, "q": q, "stats": st}
+
+
+def trust_update(net, k, x, y, cluster, decay=0.97):
+    """Fold one read of a held-out batch into the trust statistics of slope k (y, the realised wonder-free advantage, on x, what imagination says the taped decision
+    was worth): EMA sums for the slope and a window-clustered standard error."""
+    with torch.no_grad():
+        st = net.im.stats[k]
+        n, sx, sy, sxx, sxy = len(x), x.sum(), y.sum(), (x * x).sum(), (x * y).sum()
+        new = torch.stack([torch.tensor(float(n), device=x.device), sx, sy, sxx, sxy])
+        st[:5] = st[:5] * decay + new
+        mx, my = st[1] / st[0].clamp(min=1), st[2] / st[0].clamp(min=1)
+        varx = st[3] - st[0] * mx * mx
+        slope = (st[4] - st[0] * mx * my) / varx.clamp(min=1e-9)
+        e = (y - my) - slope * (x - mx)
+        meat = torch.zeros((), device=x.device)
+        for c in torch.unique(cluster):
+            meat = meat + ((x[cluster == c] - mx) * e[cluster == c]).sum().square()
+        st[5] = st[5] * decay ** 2 + meat
+        st[6] = slope
+        st[7] = st[5].sqrt() / varx.clamp(min=1e-9)
+        st[8] = varx
+
+
+def trust_beta(net):
+    """How far imagination may lean the policy: the smaller of the two slopes' lower bounds (slope - 2 SE), between 0 and 1."""
+    with torch.no_grad():
+        lo = net.im.stats[:, 6] - 2 * net.im.stats[:, 7]
+        net.im.beta.copy_(lo.min().clamp(0.0, 1.0) if bool((net.im.stats[:, 0] > 50).all()) else torch.zeros((), device=lo.device))
+    return float(net.im.beta)
 
 
 @torch.no_grad()
@@ -868,11 +1185,15 @@ def left_pad(win, L):
     return out
 
 
-def pick_windows(tapes, rng, B, T, P):
+def pick_windows(tapes, rng, B, T, P, held=None, holdout=HOLDOUT):
+    """Windows drawn by playable length; held=False leaves out the held-out bodies (body % holdout == holdout - 1), held=True draws only them."""
     spans = []
     for tp in tapes:
         lo, hi = tp.oldest + P + MARGIN, tp.ready() - T - 1
-        spans.append((lo, hi, np.maximum(hi - lo, 0)))
+        width = np.maximum(hi - lo, 0)
+        if held is not None and holdout:
+            width = np.where(((np.arange(tp.n) % holdout) == holdout - 1) == held, width, 0)
+        spans.append((lo, hi, width))
     w = np.array([s[2].sum() for s in spans], np.float64)
     if w.sum() <= 0:
         return None
@@ -1010,7 +1331,7 @@ def returns(rew, cut, lid, gamma, ok=None):
     return R
 
 
-def parts(net, th, bt, h, P, prices, gamma, depth=None):
+def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
@@ -1031,13 +1352,12 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None):
         with torch.no_grad():
             unsure, whole = wonders(net, still, pad, P, T)
             deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
-            if deep.any():
+            if deep.any() and track:
                 net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
             awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep
+    r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["depth"] * gain + priced(prices)["wonder"] * awe
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same,
-                r=(rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["depth"] * gain + priced(prices)["wonder"] * awe,
-                disc=gamma * continuing.float(), gain=gain, went=went, awe=awe)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, rx=r - priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), gain=gain, went=went, awe=awe)
 
 
 @torch.no_grad()
@@ -1049,8 +1369,12 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0):
-    q = parts(net, th, bt, h, P, prices, gamma, depth)
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0, q=None, w_im=0.0, budget=2.0, roots=0, gen=None,
+            keep=False, cells=NSTICK):
+    """The policy, critic and credit losses on a replayed window. With roots > 0 the learner also imagines at that many real decisions per window (reanalyse), fits
+    the imagined-credit head ux to their leans, and adds w_im * beta * budget * tanh(tilt * ux / budget) to the anchor's lean at every trained row; the wonder-free
+    critic vx is always fitted on the real rows. keep=True also returns what the trust read needs."""
+    q = q if q is not None else parts(net, th, bt, h, P, prices, gamma, depth)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
     lmu = logp_probs(mu, q["a"], q["sw"])
@@ -1070,19 +1394,44 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own = dm * bt["pg"][:, None]
     l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
     lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
+    with torch.autocast(h.device.type, enabled=False):
+        xlg = net.im.vx(h.float().detach()[:, P:])
+    vs_x, adv_x = vtrace(th.mean(xlg).detach(), q["rx"], q["disc"], rho * valid, lam)
+    l_vx = (th.loss(xlg[:, :-1], vs_x) * vm).sum() / nv
+    l_ux, im_st, aux = h.sum() * 0, {}, None
+    if roots > 0 and paid:
+        sigma = max(adv_sd, 0.05 * min(paid))
+        eligible = (own > 0) & logged & ~forced(played[..., NA].float())
+        im = reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots, cells, gamma)
+        if im is not None:
+            with torch.autocast(h.device.type, enabled=False):
+                ux = net.im.ux(h.float().detach()[:, P:P + T])
+            ux_r = ux[im["b"], im["j"]]
+            m = torch.ones_like(im["w"])
+            m[:, NA] = (~forced(played[im["b"], im["j"], NA].float())).float()
+            l_ux = (m * (ux_r - im["w"] / tilt).square()).sum() / m.sum().clamp(min=1.0)
+            beta = float(net.im.beta)
+            push = w_im * beta * budget * torch.tanh(tilt * ux.detach() / budget) * bt["pg"][:, None, None]
+            lean = lean + push
+            im_st = im["stats"] | {"ux_loss": float(l_ux), "im_beta": beta, "im_lean_abs": float((push.abs().mean(-1) * dm).sum() / nd),
+                                   "im_ux_abs": float(ux.detach().abs().mean())}
+            if keep:
+                score_r = score[im["b"], im["j"]]
+                aux = {"x1": ((im["w"] / tilt) * score_r).sum(-1), "x2": (ux_r.detach() * score_r).sum(-1), "y": (adv_x[im["b"], im["j"]] / sigma).clamp(-3, 3),
+                       "cluster": im["b"]}
     kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl
+    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + l_vx + l_ux
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
               "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
-              "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0}
+              "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0, "vx_loss": float(l_vx)} | im_st
         if depth is not None:
             st["gain"] = float((q["gain"] * vm).sum() / nv) * UNIT
             st["went"] = float((q["went"] * vm).sum() / nv) * 600
             st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
             st["awe"] = float((q["awe"] * vm).sum() / nv)
-    return loss, st
+    return (loss, st, aux) if keep else (loss, st)

@@ -18,16 +18,38 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Ladder, Net, Places, Tape, TwoHot, depth_loss, forecast_loss,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Ladder, Net, Places, Tape,
+                             TwoHot, bridge_loss, depth_loss, depths, forecast_loss, parts, trust_beta, trust_update,
                              follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash,
                              where_loss)
 
-GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
+GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH) + IM_GROUPS
 
 
 def jsonl(path, row):
     with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
+
+
+def carry_opt(saved, opt):
+    """Load an optimizer state saved with the same groups, or one saved before the imagination groups existed (its groups then carry over in order and the new
+    ones start empty). Anything else is refused: a silent cold start moves a trained network as if new."""
+    cur = opt.state_dict()
+    groups = saved["param_groups"]
+    if len(groups) == len(cur["param_groups"]) and all(len(g["params"]) == len(c["params"]) for g, c in zip(groups, cur["param_groups"], strict=True)):
+        opt.load_state_dict(saved)
+        return len(groups)
+    old = len(cur["param_groups"]) - len(IM_GROUPS)
+    if len(groups) != old or any(len(g["params"]) != len(c["params"]) for g, c in zip(groups, cur["param_groups"][:old], strict=True)):
+        raise ValueError(f"saved optimizer groups {[len(g['params']) for g in groups]} do not match {[len(c['params']) for c in cur['param_groups']]}")
+    state = {}
+    for g, c in zip(groups, cur["param_groups"][:old], strict=True):
+        for i_old, i_new in zip(g["params"], c["params"], strict=True):
+            if i_old in saved["state"]:
+                state[i_new] = saved["state"][i_old]
+    opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups, cur["param_groups"][:old], strict=True)]
+                         + cur["param_groups"][old:]})
+    return old
 
 
 def start_net(a, dev):
@@ -297,8 +319,9 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, held=None, holdout=0):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
+        self.held, self.holdout = held, holdout
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -307,7 +330,7 @@ class Loader:
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
         fronts = self.front.ready()
         k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
-        picks = pick_windows(live, self.rng, B - k - f, T, P) if live else None
+        picks = pick_windows(live, self.rng, B - k - f, T, P, held=self.held, holdout=self.holdout) if live else None
         if picks is None:
             return None
         return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
@@ -343,6 +366,29 @@ class Loader:
         self.pool.shutdown(wait=False)
 
 
+@torch.no_grad()
+def trust_read(net, th, live, rng, B, T, P, prices, a, adv_sd, gen, dev, half):
+    """One read of imagination's trust on windows of the held-out bodies (never trained on): at each root, what the imagined branches say the taped decision was worth
+    (x1) and what the imagined-credit head applies (x2), against the realised wonder-free advantage there (y). Updates the slopes and beta."""
+    picks = pick_windows(live, rng, B, T, P, held=True, holdout=a.im_holdout) if live else None
+    if not picks:
+        return {}
+    bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([read_window(*p, T, P) for p in picks]).items()}
+    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+        h = unroll(net, bt)
+        depth = depths(net, bt)
+        q = parts(net, th, bt, h, P, prices, a.gamma, depth, track=False)
+        aux = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd, depth, a.tilt, q=q, roots=2 * a.im_roots, gen=gen, keep=True, cells=a.im_cells)[2]
+    if aux is None or len(aux["y"]) < 8:
+        return {}
+    trust_update(net, 0, aux["x1"].float(), aux["y"].float(), aux["cluster"])
+    trust_update(net, 1, aux["x2"].float(), aux["y"].float(), aux["cluster"])
+    beta = trust_beta(net)
+    st = net.im.stats
+    return {"im_read_roots": float(len(aux["y"])), "im_slope_branch": float(st[0, 6]), "im_se_branch": float(st[0, 7]), "im_slope_head": float(st[1, 6]), "im_se_head": float(st[1, 7]),
+            "im_beta_read": beta}
+
+
 def learn(a):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
@@ -362,17 +408,19 @@ def learn(a):
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
         raise SystemExit("a weight of the network belongs to no learning group")
-    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
+    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.pi_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
-    if "opt" in s0 and not fresh:
+    if "opt" in s0 and all(k.startswith(IMAG) for k in fresh):
         try:
-            opt.load_state_dict(s0["opt"])
-            resumed = True
-        except ValueError:
-            pass
+            resumed = carry_opt(s0["opt"], opt)
+        except ValueError as why:
+            if not a.fresh_opt:
+                raise SystemExit(f"{why}: the optimizer would start cold (say --fresh-opt 1 to allow it)") from why
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
+    gen_im = torch.Generator(device=dev).manual_seed(a.seed + 7)  # imagination draws its own numbers: the rest of the update is the same with it on or off
+    held_out = (lambda b: a.im_holdout > 0 and int(b) % a.im_holdout == a.im_holdout - 1)
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
@@ -413,6 +461,8 @@ def learn(a):
             rows, budget = rows + new, budget + a.ratio * new
             for b in np.flatnonzero(hi > lo):
                 r = np.arange(lo[b], hi[b])
+                if held_out(b):
+                    continue
                 for at in r[np.asarray(tp.read("ev", r % tp.c, b))[:, 0] > 0]:
                     if kept.offer(tp, int(b), int(at), P + 4 * T):
                         jsonl(run / "learn.jsonl", {"kept_objective": name, "body": int(b), "at": int(at)})
@@ -438,7 +488,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P)
+    loader = Loader(tapes, kept, front, rng, B, T, P, held=False if a.im_holdout > 0 else None, holdout=a.im_holdout)
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -455,11 +505,14 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt)
-                    l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth)
+                    q = parts(net, th, bt, h, P, prices, a.gamma, depth)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt, q=q, w_im=a.imagine, budget=a.im_budget,
+                                          roots=a.im_roots, gen=gen_im, cells=a.im_cells)
+                    l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth, q=q)
+                    l_b, st_b = bridge_loss(net, th, h, bt, P, gen=gen_im) if a.im_roots > 0 else (0.0, {})
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
-                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w
+                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w + l_b
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -472,8 +525,13 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_d | st_rl | st_p | st_w | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
+                    for k, v in (st | st_d | st_rl | st_p | st_w | st_b | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
+                                 | {f"g_{n}": norms[4 + i] for i, n in enumerate(("im_bridge", "im_pay", "im_vx", "im_ux"))}).items():
                         acc[k] += v
+                    if a.im_roots > 0 and a.im_holdout > 0 and updates % a.im_read == 0:
+                        read = trust_read(net, th, live, rng, B, T, P, prices, a, adv_sd or 1.0, gen_im, dev, half)
+                        for k, v in read.items():
+                            acc[k] += v * a.im_read
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
             else:
@@ -547,6 +605,13 @@ def args(argv=None):
     g.add_argument("--pi-lr", type=float, default=5e-5, help="policy and credit head; at the critic's rate the credit head fits a short tape's noise as fast as its signal")
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
+    g.add_argument("--imagine", type=float, default=0.0, help="how much of imagination's lean reaches the policy (it is also scaled by the trust beta; 0: imagination is computed but leans nothing)")
+    g.add_argument("--im-roots", type=int, default=0, help="real decisions per window imagined at (27 branches each, 16 ticks, the policy continuing through the bridge); 0: no imagination")
+    g.add_argument("--im-budget", type=float, default=2.0, help="the most imagination may lean any part of the pad, in logits")
+    g.add_argument("--im-cells", type=int, default=16, help="stick cells imagined at a root (the applied one, its neighbours, then by the played odds)")
+    g.add_argument("--im-read", type=int, default=40, help="updates between reads of imagination's trust on held-out bodies")
+    g.add_argument("--im-holdout", type=int, default=0, help="one body in this many is never trained on and reads imagination's trust (0: none; beta then stays 0)")
+    g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
