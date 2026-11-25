@@ -1416,3 +1416,27 @@ def test_a_misread_jump_is_neither_paid_nor_charged_on_the_way_back_and_a_respaw
     lad, paid = Ladder(1), []
     see(0, 2, first=True)
     assert see(1, 3) == 1 and see(2, 3, died=True) == 2 and sum(paid) == 0 and see(3, 3) == 3 and sum(paid) == 1
+
+
+def test_windows_are_drawn_more_often_where_the_ladder_place_is_rare_in_play(tmp_path):
+    from scripts.one import Loader
+    tp = Tape(tmp_path / "A0", 4, 2000, create=True)
+    for t in range(1900):
+        tick(tp, t)
+    rung = np.zeros((2000, 4), np.int8)
+    rung[:, 3] = 7  # one body of four plays at a rare place the whole time
+    tp.rung[:] = rung
+    tp.meta["closed"] = True
+    tp.write_meta()
+    tp = Tape(tmp_path / "A0")
+    seen = np.zeros(32)
+    seen[0], seen[7] = 99.0, 1.0
+    T, P = 16, 32
+    for rare, lo, hi in ((0.0, 0.15, 0.35), (1.0, 0.6, 1.0)):
+        loader = Loader({}, Kept(tmp_path / "kept"), Kept(tmp_path / "front"), np.random.default_rng(3), 8, T, P, workers=1, seen=seen, rare=rare)
+        try:
+            picks = [p for _ in range(60) for p in loader.pick([tp], 4)]
+        finally:
+            loader.close()
+        share = np.mean([b == 3 for _, b, _ in picks])
+        assert lo <= share <= hi, (rare, share)

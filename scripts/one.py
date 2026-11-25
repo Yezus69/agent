@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
                              Tape, TwoHot, act_loss, bridge_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
@@ -326,9 +326,9 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
-        self.replay, self.share = list(replay), share
+        self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -338,13 +338,26 @@ class Loader:
         fronts = self.front.ready()
         k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
         r = min(int(round(B * self.share)), B - k - f - 1) if self.replay else 0
-        picks = pick_windows(live, self.rng, B - k - f - r, T, P) if live else None
-        old = pick_windows(self.replay, self.rng, r, T, P) if r > 0 else []
+        picks = self.pick(live, B - k - f - r) if live else None
+        old = self.pick(self.replay, r) if r > 0 else []
         if picks is None or old is None:
             return None
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
         return stack_windows([w | {"rp": np.bool_(False)} for w in wins] + [w | {"rp": np.bool_(True), "pg": np.bool_(False)} for w in olds])
+
+    def pick(self, tapes, n):
+        """n windows; with rare > 0, drawn from `choices` x n uniform candidates with odds that grow as their ladder places are rarer in play (a window weighs the
+        mean over its trained ticks of (share of play at that place + 0.002) ** -rare), so the frontier is trained many times its share of play"""
+        B, T, P = self.size
+        if self.rare <= 0 or self.seen is None or self.seen.sum() <= 0:
+            return pick_windows(tapes, self.rng, n, T, P)
+        cand = pick_windows(tapes, self.rng, n * self.choices, T, P)
+        if cand is None:
+            return None
+        share = (self.seen / self.seen.sum() + 0.002) ** -self.rare
+        w = np.array([share[np.clip(np.asarray(tp.read("rung", np.arange(s, s + T) % tp.c, b), np.int64), 0, len(share) - 1)].mean() for tp, b, s in cand])
+        return [cand[i] for i in self.rng.choice(len(cand), size=n, replace=False, p=w / w.sum())]
 
     def run(self):
         while not self.stop:
@@ -420,6 +433,7 @@ def learn(a):
     loaded.mem.flatten_parameters()
     kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
+    seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()  # ticks of play at each ladder place, for --rare
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
     replay = [Tape(p) for p in a.replay]
     for tp in replay:
@@ -463,6 +477,7 @@ def learn(a):
                     if kept.offer(tp, int(b), int(at), P + 4 * T):
                         jsonl(run / "learn.jsonl", {"kept_objective": name, "body": int(b), "at": int(at)})
                 went, rung = np.asarray(tp.read("went", r % tp.c, b), np.float32), np.asarray(tp.read("rung", r % tp.c, b), np.int64)
+                np.add.at(seen, np.clip(rung, 0, PLACES - 1), 1.0)
                 for at in r[went > 0]:
                     k = int(rung[at - r[0]])
                     stepped[k] += 1
@@ -473,7 +488,7 @@ def learn(a):
 
     def state():
         return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "adv_sd": adv_sd or 0.0, "prices": prices, "rows": rows,
-                "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "ladder": places.goal}
+                "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal}
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
@@ -485,7 +500,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share)
+    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -591,6 +606,7 @@ def args(argv=None):
     g.add_argument("--front", type=float, default=0.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
     g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: the anchor holds the policy there to the odds of the network this run started from, with no lean, so learning on new play cannot rewrite what it did elsewhere; the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
     g.add_argument("--replay-share", type=float, default=0.25, help="share of each batch drawn from --replay")
+    g.add_argument("--rare", type=float, default=0.0, help="draw windows by the rarity of their ladder places: odds (share of play at the place + 0.002) ** -RARE, averaged over a window's trained ticks (0.5: a place with 1%% of play is trained ~3-4x its share; 0: uniform)")
     g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
     g.add_argument("--front-cap", type=int, default=20, help="most clips --front keeps a place in one run")
     g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")
