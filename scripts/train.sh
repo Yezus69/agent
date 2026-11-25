@@ -2,7 +2,7 @@
 # One training run on the real game: a learner on cuda:0 and lock-step actors of 64 bodies, then the surgery read of what the run changed
 # and where each actor's bodies got to. Objectives the learner keeps go to the lineage's folder, runs/core/one/kept, and every run
 # rehearses them. CONTROL=n adds n actors that play CKPT frozen in the same session (RUN/C*) and keep their tapes, the control every rate and every pad is read beside.
-# Every game is switched off and on again each 15 game minutes, so a tape always holds a power-on to time depth from.
+# Every game is switched off and on again each RESTART game minutes (default 15; keep it under the tape ring, 30 minutes at --tape-cap 18000), so a tape always holds a power-on to time depth from.
 # The learning actors keep their frames at 320 px every 2 s (RUN/A*/archive) for the teacher (scripts/coach.py), whose placed frames, in the lineage's folder runs/core/one/places
 # (PLACES=dir for another), every run's learner fits the place reading on; frontier clips the teacher confirmed live in runs/core/one/front (FRONT=dir), rehearsed
 # by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
@@ -33,7 +33,7 @@ trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$i]}" \
-    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) --lineage "$run/lineage.sav" --restart-every 15 "${film[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) --lineage "$run/lineage.sav" --restart-every ${RESTART:-15} "${film[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
@@ -41,7 +41,7 @@ done
 for i in $(seq 0 $((${CONTROL:-0} - 1))); do
   cp runs/core/saves/one-star.sav "$run/control$i.sav"
   capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
-    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100 + i)) || echo $((RANDOM * 32768 + RANDOM + 100 + i))) --lineage "$run/control$i.sav" --restart-every 15 $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) ${CONTROL_ARGS:-} > "$run/C$i.log" 2>&1 &
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100 + i)) || echo $((RANDOM * 32768 + RANDOM + 100 + i))) --lineage "$run/control$i.sav" --restart-every ${RESTART:-15} $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) ${CONTROL_ARGS:-} > "$run/C$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
