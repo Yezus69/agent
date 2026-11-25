@@ -348,8 +348,12 @@ def test_asked_first_where_each_film_ends_the_teacher_places_in_full_only_a_life
     row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
     assert filed and all(int(np.load(f)["at"]) == 4 for f in filed) and row["placed"] == len(filed) and row["small_frames_at_places_already_read"] == 3
     assert row["ends"]["leg1-C0-1-1300"] == 4 and row["films"] == 1 and json.load(open(store / "films" / "leg1-C0-1-1300.json"))["small"] is True
+    assert json.load(open(store / "films" / "ends.json")) == {"leg1-C0-1-1300": 4}  # the life that read within one place of the top; body 0 never came near it and is not asked about
     asked.clear()
-    for f in store.glob("films/*.json"):
-        f.unlink()
-    coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=4))  # a place with 3 files is thinly read: with --past 4 the life that ends there is watched in full too
-    assert any(x["key"].startswith("film-leg1-C0-0-") for x in asked)
+    with pytest.raises(SystemExit):
+        coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=1))  # a life asked about before is not asked about again
+    assert not asked
+    (store / "films" / "ends.json").unlink()
+    (store / "films" / "leg1-C0-1-1300.json").unlink()
+    coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=100))  # place 4 now has a few files: it is read, not known, and with a higher bar the life is watched in full again
+    assert [x["key"] for x in asked][1:] == ["film-leg1-C0-1-1300"]
