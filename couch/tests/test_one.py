@@ -1224,7 +1224,8 @@ def test_a_body_draws_its_pad_more_boldly_the_less_the_fleet_has_played_at_or_be
     p0, b0, s0 = policy(logits)
     p1, b1, s1 = policy(hot)
     ent = lambda p: -(p * p.log()).sum(-1)
-    assert (ent(p1)[2:] > ent(p0)[2:]).all() and ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and torch.equal(s0, s1)
+    assert torch.equal(hot[:, :STICK], logits[:, :STICK]) and torch.allclose(p1, p0)  # the stick is not tempered
+    assert ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and ((b1 - 0.5).abs()[2:] < (b0 - 0.5).abs()[2:] - 1e-6).any() and torch.equal(s0, s1)
     assert torch.allclose(probs(hot)[..., :STICK].sum(-1), torch.ones(5), atol=1e-5)
 
 

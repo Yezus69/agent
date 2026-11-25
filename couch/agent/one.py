@@ -243,7 +243,9 @@ def sunk(logits, floor=0.01, margin=2.0):
 
 
 def tempered(logits, temp):
-    return torch.cat([logits[..., :NA] / temp[..., None], logits[..., NA:]], -1)
+    # the buttons only (11-25 review: the stick was half of tempering's distance from the policy, which the far rule reads as drift, and it gained nothing
+    # for B or Z; flattening the stick's top direction by 30-45% on the path risked falls)
+    return torch.cat([logits[..., :STICK], logits[..., STICK:NA] / temp[..., None], logits[..., NA:]], -1)
 
 
 class Progress:
