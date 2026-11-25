@@ -1078,6 +1078,29 @@ def test_progress_pays_the_change_of_the_eased_soft_reading_rate_limited_and_sta
     assert pr.top[0] == 2 and EASE_P == 0.2
 
 
+def test_the_record_pay_pays_only_progress_past_the_lifes_furthest_and_starts_a_new_record_at_a_death():
+    pr = Progress(1, record=True)
+    lit, no, yes = np.array([True]), np.array([False]), np.array([True])
+    assert pr.step(np.array([5.0]), lit, yes, no)[0] == 0 and np.allclose(pr.rec, 5.0)  # the first reading starts the record: no pay
+    up = sum(float(pr.step(np.array([9.0]), lit, no, no)[0]) for _ in range(200))
+    assert abs(up - 4.0) < 1e-3 and np.allclose(pr.rec, 9.0)  # new ground pays what it gains (once held for HOLD ticks)
+    back = [float(pr.step(np.array([7.0]), lit, no, no)[0]) for _ in range(200)]
+    assert min(back) == 0.0 and sum(back) == 0.0  # going back costs nothing
+    again = sum(float(pr.step(np.array([9.0]), lit, no, no)[0]) for _ in range(200))
+    assert again == 0.0  # climbing back to the record pays nothing
+    more = sum(float(pr.step(np.array([10.0]), lit, no, no)[0]) for _ in range(200))
+    assert abs(more - 1.0) < 1e-3 and pr.top[0] == 10  # only past the record
+    blip = sum(float(pr.step(np.array([10.0 + (20.0 if t == 3 else 0.0)]), lit, no, no)[0]) for t in range(100))
+    assert blip <= RATE + 1e-6  # a one-tick misread far ahead is barely ground held for HOLD ticks: it pays at most one rate step (it paid 0.5 without HOLD)
+    pr.step(np.array([1.0]), lit, no, yes)  # a death: the next reading starts a new record
+    assert np.allclose(pr.rec, 1.0) and pr.step(np.array([1.0]), lit, no, no)[0] == 0
+    life2 = sum(float(pr.step(np.array([3.0]), lit, no, no)[0]) for _ in range(200))
+    assert abs(life2 - 2.0) < 1e-3  # a new life's climb is new ground for that life
+    two = Progress(1)
+    two.step(np.array([5.0]), lit, yes, no)
+    assert abs(sum(float(two.step(np.array([3.0]), lit, no, no)[0]) for _ in range(200)) + 2.0) < 1e-3  # the default stays two-signed
+
+
 def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were_played_with():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()

@@ -148,7 +148,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
-    ladder = Progress(n)
+    ladder = Progress(n, record=bool(a.record_pay))
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
     readable[1:rungs + 1] = True  # the checkpoint's ladder (at 1..N); a learner's publication narrows it to the places with placed frames
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
@@ -209,8 +209,8 @@ def _play(a):
                     continue
                 died[i] = True
                 acc["deaths"] += 1
-                if tape is not None and tape.end(row, t, i) and row < t:
-                    acc["death_charge"] += tape.charge(row, start[i], i)  # before end() moves the life's start
+                if tape is not None and tape.end(row, t, i) and row < t and not a.record_pay:
+                    acc["death_charge"] += tape.charge(row, start[i], i)  # before end() moves the life's start (the record pay has nothing to pay back)
                 end(i, "death")
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)
@@ -587,6 +587,7 @@ def args(argv=None):
     g.add_argument("--rt", type=int, default=0, help="1: the real-time fleet at 10 Hz")
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
+    g.add_argument("--record-pay", type=int, default=0, help="1: the place pay is the life's record - progress past the furthest this life has been, nothing for going back, no charge at a death (11-25: a two-signed potential discounted per tick made stalling at height pay)")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
