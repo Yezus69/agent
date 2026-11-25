@@ -1262,19 +1262,25 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     lit[2, :100], cut[2, :100], lid[2, :100] = False, True, -1
     tok = torch.zeros(3, L, *GRID, K, dtype=torch.int8)
     tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
-    bt = {"tok": tok, "lit": torch.as_tensor(lit), "first": torch.as_tensor(first), "cut": torch.as_tensor(cut), "lid": torch.as_tensor(lid)}
+    bt = {"tok": tok, "lit": torch.as_tensor(lit), "first": torch.as_tensor(first), "cut": torch.as_tensor(cut), "lid": torch.as_tensor(lid), "rung": torch.zeros(3, L, dtype=torch.int8)}
     readable = torch.ones(PLACES, dtype=torch.bool)
-    went, at, born = reread(net, bt, readable, home=4.0)
+    went, born = reread(net, bt, readable, home=4.0)
     actor = Progress(1)
     want = np.array([float(actor.step(np.array([float(k)]), np.array([True]), np.array([False]), np.array([False]))[0]) for k in seen[0]])
-    assert np.allclose(went[0].numpy(), want, atol=1e-6) and abs(float(went[0].sum()) + 1.0) < 1e-3 and at[0, 139] == 3 and at[0, 279] == 5 and at[0, -1] == 2
-    assert abs(float(went[1, 199]) + 2.0) < 1e-3 and float(went[1, :199].abs().sum()) == 0 and float(went[1, 200:].abs().sum()) == 0 and born == [4.0] and at[1, -1] == 4
-    assert float(went[2].abs().sum()) == 0 and at[2, -1] == 9
-    free, _, _ = reread(net, bt, readable, home=4.0, charge=False)
-    assert float(free[1].abs().sum()) == 0
+    assert np.allclose(went[0].numpy(), want, atol=1e-6) and abs(float(went[0].sum()) + 1.0) < 1e-3
+    assert abs(float(went[1, 199]) + 2.0) < 1e-3 and float(went[1, :199].abs().sum()) == 0 and float(went[1, 200:].abs().sum()) == 0 and born == [4.0]
+    assert float(went[2].abs().sum()) == 0
+    free, seen_after = reread(net, bt, readable)
+    assert float(free[1].abs().sum()) == 0 and seen_after == [4.0]                           # until a restart has been seen nothing is charged at a death
     late = {k: v[:1, 60:] for k, v in bt.items()}                                             # the same life read from a window that begins later: the same pay once the potential has settled
-    again, _, _ = reread(net, late, readable)
+    again, _ = reread(net, late, readable)
     assert np.allclose(again[0, 100:].numpy(), want[160:], atol=1e-6)
+    owed = {k: v[:1, 150:].clone() for k, v in bt.items()}                                    # a window that begins while the potential still trails its reading: the tape's place at its first tick
+    owed["rung"][:, 0] = 3                                                                    # is where the potential starts, so the climb from 3 to 5 that the tape had only begun to pay is still paid
+    paid, _ = reread(net, owed, readable)
+    assert abs(float(paid[0, :130].sum()) - 2.0) < 1e-3 and abs(float(paid[0].sum()) + 1.0) < 1e-3
+    blind, _ = reread(net, {k: v[:1, 150:] for k, v in bt.items()}, readable)
+    assert float(blind[0, :130].abs().sum()) == 0                                             # with no place on tape there, the window begins at its own first reading
 
 
 def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_new_placement_reads_at_once(tmp_path):
@@ -1307,7 +1313,8 @@ def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_n
     assert np.allclose(soft.numpy(), 4, atol=0.05) and float(off.max()) < 0.05 and float(near.min()) > 0.8
     bt = {"tok": torch.as_tensor(np.stack([np.concatenate([frames(1, 150), frames(3, 150)])])), "lit": torch.ones(1, 300, dtype=torch.bool), "first": torch.zeros(1, 300, dtype=torch.bool),
           "cut": torch.zeros(1, 300, dtype=torch.bool), "lid": torch.zeros(1, 300, dtype=torch.int32)}
-    went, at, born = reread(None, bt, None, reader=reader)
-    assert abs(float(went.sum()) - 2.0) < 0.05 and at[0, 149] == 1 and at[0, -1] == 3 and born == []
+    bt["rung"] = torch.zeros(1, 300, dtype=torch.int8)
+    went, born = reread(None, bt, None, reader=reader)
+    assert abs(float(went.sum()) - 2.0) < 0.05 and born == []
     (tmp_path / "goal.json").write_text(json.dumps({"star": "a star", "know": {"places": [{"name": n} for n in ("lawn", "door")]}}))
     assert reader.scan() and len(reader) == 6 and reader.files[:5].tolist() == [0, 0, 0, 1, 0]   # the ladder changed: the memory is read again from the store, on the new numbers

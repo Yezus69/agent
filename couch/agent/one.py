@@ -354,33 +354,41 @@ class Reader:
 
 
 @torch.no_grad()
-def reread(net, bt, readable, home=1.0, charge=True, reader=None):
+def reads(net, bt, readable, reader=None):
     dev = bt["tok"].device
     if reader is not None:
         soft, off, _ = reader.read(bt["tok"].flatten(0, 1))
-        soft, off = soft.view(bt["tok"].shape[:2]).cpu().numpy(), off.view(bt["tok"].shape[:2]).cpu().numpy()
-    else:
-        place, ok = torch.arange(PLACES, device=dev), readable.to(dev).clone()
-        ok[0] = False
-        flat = bt["tok"].flatten(0, 1)
-        odds = torch.cat([net.where(flat[i:i + 2048]).float() for i in range(0, len(flat), 2048)]).masked_fill(~(ok | (place == 0)), -float("inf")).softmax(-1).view(*bt["tok"].shape[:2], PLACES)
-        way = odds * ok
-        soft, off = ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
-    lit, first, lid, cut = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut"))
+        return soft.view(bt["tok"].shape[:2]).cpu().numpy(), off.view(bt["tok"].shape[:2]).cpu().numpy()
+    place, ok = torch.arange(PLACES, device=dev), readable.to(dev).clone()
+    ok[0] = False
+    flat = bt["tok"].flatten(0, 1)
+    odds = torch.cat([net.where(flat[i:i + 2048]).float() for i in range(0, len(flat), 2048)]).masked_fill(~(ok | (place == 0)), -float("inf")).softmax(-1).view(*bt["tok"].shape[:2], PLACES)
+    way = odds * ok
+    return ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
+
+
+def repaid(bt, soft, off, home=None):
+    lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
-    ladder, went, at, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros((B, L), np.int8), np.zeros(B, bool), []
+    ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
+    known = rung[:, 0] > 0
+    ladder.phi[known] = ladder.psi[known] = rung[known, 0]
+    ladder.fresh[known] = False
     for j in range(L):
         died = (lid[:, j] != lid[:, j - 1]) & (lid[:, j - 1] >= 0) & ~first[:, j] if j else np.zeros(B, bool)
         after = (after | died) & ~first[:, j]
         on = lit[:, j] & (off[:, j] < 0.5)
         begins = on & (ladder.fresh | first[:, j] | died)
         went[:, j] = ladder.step(soft[:, j], on, first[:, j], died)
-        at[:, j] = ladder.at
         born += soft[begins & after, j].tolist()
         after &= ~begins
-        if charge:
+        if home is not None:
             went[:, j] -= np.where(cut[:, j] & ~ladder.fresh, np.maximum(ladder.psi - home, 0.0), 0.0)
-    return torch.as_tensor(went, device=dev), torch.as_tensor(at, device=dev), born
+    return torch.as_tensor(went, device=bt["tok"].device), born
+
+
+def reread(net, bt, readable, home=None, reader=None):
+    return repaid(bt, *reads(net, bt, readable, reader), home)
 
 
 def renumber(w, b, was=None):
