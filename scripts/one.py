@@ -19,8 +19,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress,
-                             Tape, TwoHot, forecast_loss, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
-                             publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
+                             Tape, TwoHot, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
+                             publish, read_window, rl_loss, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
@@ -134,6 +134,8 @@ def _play(a):
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
+    if a.bold > 1 and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--bold is for learning actors only: an exam or a control plays its policy as it is")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     sims = run / "sims"
@@ -148,7 +150,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
-    ladder = Progress(n)
+    ladder, hot = Progress(n), None
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
     readable[1:rungs + 1] = True  # the checkpoint's ladder (at 1..N); a learner's publication narrows it to the places with placed frames
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
@@ -221,6 +223,8 @@ def _play(a):
             lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                         torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             went = ladder.step(read[0], lit & (read[1] < 0.5), first, died)
+            if hot is not None:
+                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype))
             acc["went"] += float(went.sum())
             pa, sw = sample(lg, gen, net.floor)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
@@ -275,6 +279,8 @@ def _play(a):
                         if got.get("readable"):
                             readable[:] = False
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
+                        if a.bold > 1 and got.get("seen") is not None:
+                            hot = heat(got["seen"], a.bold)
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -487,7 +493,7 @@ def learn(a):
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
-                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)]}, pool / "policy.pt")
+                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)], "seen": seen.tolist()}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
     if s0.get("ladder") is not None:
@@ -587,6 +593,7 @@ def args(argv=None):
     g.add_argument("--rt", type=int, default=0, help="1: the real-time fleet at 10 Hz")
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
+    g.add_argument("--bold", type=float, default=1.0, help="learning actors only: the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
