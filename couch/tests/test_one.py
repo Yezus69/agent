@@ -1236,9 +1236,36 @@ def test_an_act_the_policy_never_makes_is_held_from_sinking_far_under_the_floor_
     logits[1, STICK + 2], logits[1, STICK + 1] = lo - 1.5, lo - 8.0      # Z a little under the floor, B far under it
     logits[2, :STICK] = torch.tensor([20.0] + [0.0] * (STICK - 1))       # every stick cell but one far under the stick's floor
     logits.requires_grad_(True)
-    cost = sunk(logits, floor)
-    assert float(cost[0]) == 0 and abs(float(cost[1]) - 36.0) < 1e-3 and float(cost[2]) > 0
-    cost.sum().backward()
+    buttons, cells = sunk(logits, floor)
+    assert float(buttons[0] + cells[0]) == 0 and abs(float(buttons[1]) - 36.0) < 1e-3 and float(cells[1]) == 0 and float(buttons[2]) == 0 and float(cells[2]) > 0
+    (buttons + cells).sum().backward()
     g = logits.grad
     assert float(g[1, STICK + 2]) == 0 and float(g[1, STICK + 1]) < 0 and float(g[1, STICK:NA].abs().sum()) == float(g[1, STICK + 1].abs()) and float(g[:, NA].abs().sum()) == 0
     assert (g[2, 1:STICK] < 0).all() and float(g[2, 0]) > 0
+
+
+def test_a_kept_clip_is_drawn_by_how_rare_the_place_it_ends_at_is_in_play(tmp_path):
+    from couch.agent.one import Kept
+    from scripts.one import Loader
+    front = Kept(tmp_path / "front", sure=True)
+    rng = np.random.default_rng(0)
+    for name, at in (("known", 3), ("edge", 9)):
+        clip = {k: np.zeros((40,) + shape, dt) for k, (shape, dt) in FIELDS.items()}
+        clip["lit"][:], clip["ok"][:], clip["rung"][:] = True, True, at
+        np.savez(tmp_path / "front" / f"{name}.npz", pg=True, **clip)
+        (tmp_path / "front" / f"{name}.ok").write_text(json.dumps({"claimed": at, "at": at}))
+    front.files = sorted((tmp_path / "front").glob("*.npz"))
+    assert [front.place(f) for f in front.ready()] == [9, 3]
+    seen = np.zeros(PLACES)
+    seen[3], seen[9] = 9990, 10
+    loader = object.__new__(Loader)
+    loader.tapes, loader.kept, loader.front, loader.rng, loader.size, loader.replay, loader.share, loader.seen, loader.rare, loader.choices = {"a tape": object()}, Kept(tmp_path / "kept"), front, rng, (8, 16, 8), [], 0.0, seen, 0.5, 4
+    drawn = []
+    front.window = lambda rng, T, P, files=None, odds=None: drawn.append(odds) or {"rung": np.zeros(1)}
+    loader.pick = lambda tapes, n: []
+    loader.pool = SimpleNamespace(map=lambda fn, xs: [])
+    try:
+        loader.batch()
+    except Exception:
+        pass
+    assert drawn and drawn[0] is not None and drawn[0][0] > 10 * drawn[0][1]            # the clip that ends at the edge of the fleet's play is drawn many times as often
