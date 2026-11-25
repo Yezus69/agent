@@ -33,6 +33,7 @@ SPAN = 27
 UNIT = 100.0
 BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
 EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
+STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
 PLACES, NAMED = 32, 3
 GUESS, VIEW = 6, 48
@@ -1149,7 +1150,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"place": 0.0, "wonder": 0.0} | prices
+    return {"place": 0.0, "wonder": 0.0, "effort": 0.0, "still": 0.0} | prices
 
 
 def returns(rew, cut, lid, gamma, ok=None):
@@ -1191,8 +1192,16 @@ def parts(net, th, bt, h, P, prices, gamma, track=True):
             typical = torch.quantile(moved[deep].float(), 0.75) if int(deep.sum()) > 8 else moved.new_ones(())
             awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep * (moved / typical.clamp(min=1e-6)).clamp(max=1.0)
     r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["wonder"] * awe
+    effort = torch.zeros_like(r)
+    if priced(prices)["effort"] > 0 or priced(prices)["still"] > 0:  # a person's play costs effort: a new stick draw, a button newly pressed, and time on a frozen picture
+        with torch.no_grad():
+            lit_now = bt["lit"][:, now].float()
+            pressed = ((pad[:, now, 1:] > 0) & ~(pad[:, P - 1:P + T - 1, 1:] > 0)).float().sum(-1)
+            frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
+            effort = priced(prices)["effort"] * (sw.float() + pressed) * lit_now + priced(prices)["still"] * frozen.float() * lit_now
+        r = r - effort
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, rx=r - priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), went=went, awe=awe)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, rx=r - priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), went=went, awe=awe, effort=effort)
 
 
 @torch.no_grad()
@@ -1288,4 +1297,5 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st["went"] = float((q["went"] * vm).sum() / nv) * 600
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
         st["awe"] = float((q["awe"] * vm).sum() / nv)
+        st["effort"] = float((q["effort"] * vm).sum() / nv)
     return loss, st

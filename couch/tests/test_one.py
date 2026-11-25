@@ -1355,3 +1355,22 @@ def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were
     assert abs(c["kl"] - a["kl"]) < 1e-5 and abs(c["kl_base"] - a["kl_base"]) < 1e-6
     off = rl_loss(net, th, bt2, h, P, PRICES, ent_w=0.0, q=q)[1]
     assert abs(off["kl"] - a["kl"]) > 1e-3 and "lean_k" not in off  # without a reference the old rule leans the played odds
+
+
+def test_a_new_draw_a_new_press_and_a_frozen_picture_cost_effort_when_asked():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 24
+    bt = random_window(1, P + T + 1)
+    bt["fresh"][:] = False
+    bt["pad"][..., 1:] = 0
+    bt["fresh"][0, P + 3] = True
+    bt["pad"][0, P + 5:, 1] = 1  # one button pressed at P+5 and held
+    bt["tok"][0, P + 10:] = bt["tok"][0, P + 10]  # the picture freezes from P+10
+    with torch.no_grad():
+        h = unroll(net, bt)
+        free = parts(net, th, bt, h, P, PRICES, 0.995)
+        q = parts(net, th, bt, h, P, PRICES | {"effort": 0.01, "still": 0.02}, 0.995)
+    cost = (free["r"] - q["r"])[0]
+    assert abs(float(cost[3]) - 0.01) < 1e-6 and abs(float(cost[5]) - 0.01) < 1e-6 and float(cost[4]) == 0.0 and float(cost[6]) == 0.0  # the draw, the press, not the hold
+    assert abs(float(cost[12]) - 0.02) < 1e-6 and float(cost[:9].abs().sum()) > 0 and float(free["effort"].abs().sum()) == 0.0  # a frozen picture costs; nothing by default
