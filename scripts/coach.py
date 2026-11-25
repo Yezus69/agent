@@ -1028,7 +1028,7 @@ def land(a):
 
 
 def shift(a):
-    """Carry a network's place reading and step counts over to the renumbered ladder (a new place starts unread until the store teaches it). Only a network on the
+    """Carry a network's place reading and its per-place counts (steps on, ticks of play) over to the renumbered ladder (a new place starts unread until the store teaches it). Only a network on the
     ladder before the last renumbering is shifted (one that records no ladder is taken to be on it); the output records the ladder it is on."""
     goal = json.load(open(Path(a.store) / "goal.json"))
     was, now = goal["was"], ladder_of(goal)
@@ -1042,9 +1042,10 @@ def shift(a):
     if s.get("ladder") is not None and (s["ladder"][0], tuple(s["ladder"][1])) != (now[0], tuple(before)):
         raise SystemExit(f"{a.ckpt} is on another ladder than the one before the last renumbering ({'the current one' if tuple(s['ladder'][1]) == now[1] else 'an older one'})")
     s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
-    if "stepped" in s:
-        st = np.asarray(s["stepped"])
-        s["stepped"] = np.array([st[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(st) - len(was)), st.dtype)
+    for counts in ("stepped", "seen"):  # every per-place count the learner keeps, as its follow() carries them (the stamp below keeps follow from firing again)
+        if counts in s:
+            st = np.asarray(s[counts])
+            s[counts] = np.array([st[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(st) - len(was)), st.dtype)
     s["ladder"] = now
     publish(s, a.out)
     print(json.dumps({"out": a.out, "was": was}))
