@@ -240,9 +240,16 @@ class Progress:
 
     def __init__(self, n):
         self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
+        self.base = np.zeros(n)  # the potential where each life began: a death costs what the life gained since
 
     def reset(self):
         self.top[:], self.fresh[:] = 0, True
+
+    def lost(self, i, at):
+        """What a life loses at a death at place `at` (the tape's rounded potential on the death row): the places gained since the life began. Charged on the
+        death row, it makes a death cost what a fall back to where the life began would (11-25 review: a death restarted the potential free, so to the critic
+        dying at a height cost less than surviving a fall)."""
+        return max(0.0, float(at) - float(np.floor(self.base[i] + 0.5)))
 
     @property
     def at(self):
@@ -256,6 +263,7 @@ class Progress:
         self.phi = np.where(start, soft, np.where(lit, self.phi + EASE_P * (soft - self.phi), self.phi))
         step = np.where(lit & ~start, np.clip(self.phi - self.psi, -RATE, RATE), 0.0)
         self.psi = np.where(start, self.phi, self.psi + step)
+        self.base = np.where(start, self.phi, self.base)
         self.fresh &= ~start
         self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
         return step.astype(np.float32)

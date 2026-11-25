@@ -1155,3 +1155,14 @@ def test_a_renumbered_ladder_carries_the_place_reading_and_every_per_place_count
     assert float(b[4]) == 3.0 and float(b[2]) == 2.0 and float(b[3]) == float(b.min()) and float(b[3]) < 0  # the new place is read nowhere until taught
     other = ("new star", ("x",))
     assert not follow(net, stepped, after, other, {}, seen) and stepped.sum() == 0 and seen.sum() == 0
+
+
+def test_a_death_costs_the_places_its_life_gained_as_a_fall_back_would():
+    pr = Progress(1)
+    lit, no = np.array([True]), np.array([False])
+    pr.step(np.array([4.0]), lit, np.array([True]), no)  # the life begins at place 4
+    for _ in range(400):
+        pr.step(np.array([14.0]), lit, no, no)
+    assert pr.at[0] == 14 and pr.lost(0, 14) == 10.0 and pr.lost(0, 3) == 0.0
+    pr.step(np.array([3.0]), lit, no, np.array([True]))  # a death: the next life begins where it is read
+    assert pr.lost(0, 3) == 0.0 and pr.base[0] == 3.0
