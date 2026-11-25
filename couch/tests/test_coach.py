@@ -51,7 +51,7 @@ def test_at_the_cap_the_loop_asks_nothing_and_keeps_only_the_top_of_the_play_and
     for meter, want in ((96, {"snap"}), (50, {"progress", "confirm", "snap", "ask"})):
         called = []
         monkeypatch.setattr(couch.agent.s2, "S2", teacher({}, meter=meter))
-        for name in ("progress", "confirm", "snap", "ask", "refine", "stages"):
+        for name in ("progress", "confirm", "snap", "ask", "stages", "debrief", "land"):
             monkeypatch.setattr(coach, name, lambda a, name=name: called.append((name, a.frontier)))
         monkeypatch.setattr(coach.time, "sleep", lambda s: None)
         run = tmp_path / f"run{meter}"
@@ -122,3 +122,105 @@ def test_a_step_is_a_rise_of_the_place_a_body_is_at_within_a_session_not_a_tick_
     level = np.array([[3, 3], [3, 4], [3, 4], [4, 2], [4, 3], [9, 3]], np.float32)
     first = np.array([[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [1, 0]], bool)
     assert coach.rises(level, first).tolist() == [[False, False], [False, True], [False, False], [True, False], [False, True], [False, False]]
+
+
+def films_of(store, run, lives=2):
+    (store / "films").mkdir(parents=True, exist_ok=True)
+    for i in range(lives):
+        name = f"{run}-A0-{i}-{1000 + i}"
+        for k in range(2):
+            (store / "films" / f"{name}-{k}.jpg").write_bytes(b"jpg")
+        (store / "films" / f"{name}.json").write_text(json.dumps({"run": run, "actor": "A0", "body": i, "peak": 3, "ladder": coach.names_of(json.load(open(store / "goal.json"))),
+                                                                  "ticks": [[1, 2, 3, 4]], "rows": [{"row": 1, "place": "hill", "at": 3, "sure": True}], "ended": "fell off the edge.",
+                                                                  "why": "ran straight on at the bend.", "missing": "a rail at the bend."}))
+
+
+def test_the_debrief_shows_the_teacher_the_films_and_its_notes_stand_before_later_questions_while_a_rewritten_ladder_waits_to_land(tmp_path, monkeypatch):
+    store, run = tmp_path / "store", tmp_path / "leg1"
+    (store / "pending").mkdir(parents=True)
+    (run / "A0").mkdir(parents=True)
+    (run / "A0" / "log.jsonl").write_text(json.dumps({"furthest": [10, 0, 30, 20, 4], "body_hours": 32.0, "deaths": 64}) + "\n")
+    (store / "goal.json").write_text(json.dumps(GOAL))
+    films_of(store, "leg1")
+    np.savez(store / "h.npz", tok=np.zeros((10, 15, 20, 64), np.int8), at=np.int16(3), goal=GOAL["star"], ladder=coach.names_of(GOAL), place="hill", run="gone", actor="A0", body=1, t=100, kind="even")
+    np.savez(store / "t.npz", tok=np.zeros((10, 15, 20, 64), np.int8), at=np.int16(4), goal=GOAL["star"], ladder=coach.names_of(GOAL), place="top", run="gone", actor="A0", body=1, t=100, kind="even")
+    asked, threads = [], []
+    finer = [{"name": "bend", "looks": "a rail", "do": "turn", "part": 3}, {"name": "shelf", "looks": "a drop", "do": "run", "part": 3}]
+    Teacher = teacher({"notes": ["At the hill 2 of 2 lives ran straight on at the bend; turn with the wall."], "stall": 3, "places": finer}, asked=asked)
+    Teacher.thread = lambda self, instructions=None, model=None, cwd=None: threads.append((instructions, str(cwd))) or "t1"
+    monkeypatch.setattr(couch.agent.s2, "S2", Teacher)
+    a = args(store, run=str(run), review="high", lives=2, mass=1, legs=[], dry=0)
+    coach.debrief(a)
+    assert asked[0]["images"] == 2 and "fell off the edge." in asked[0]["text"] and "sheets leg1-A0-1-1001-0.jpg to leg1-A0-1-1001-1.jpg" in asked[0]["text"] and "2.0 deaths a body-hour" in asked[0]["text"] and "2 (bridge) or further by 84% of bodies" in asked[0]["text"]
+    assert threads[0][0] == coach.LOOK and sorted(p.name for p in Path(threads[0][1]).iterdir()) == ["leg1-A0-0-1000-0.jpg", "leg1-A0-0-1000-1.jpg", "leg1-A0-1-1001-0.jpg", "leg1-A0-1-1001-1.jpg",
+                                                                                                    "lives.json", "results.txt"]
+    goal = json.load(open(store / "goal.json"))
+    assert coach.ladder_of(goal) == coach.ladder_of(GOAL) and goal["know"]["notes"] == ["At the hill 2 of 2 lives ran straight on at the bend; turn with the wall."]
+    assert "ran straight on at the bend; turn with the wall." in coach.question("ctx", goal, 3) and "ran straight on" not in coach.question("ctx", GOAL, 3)
+    staged = json.load(open(store / "staged.json"))
+    assert [p["name"] for p in staged["places"]] == ["lawn", "bridge", "hill", "shelf", "top"] and staged["was"] == [0, 1, 2, 3, 0, 4]
+    torch.save({"ladder": coach.ladder_of(GOAL)}, tmp_path / "net.pt")
+    coach.check(args(store, ckpt=str(tmp_path / "net.pt")))
+    coach.land(args(store, n=0))
+    goal = json.load(open(store / "goal.json"))
+    assert [p["name"] for p in goal["know"]["places"]] == ["lawn", "bridge", "hill", "shelf", "top"] and goal["know"]["notes"] and not (store / "staged.json").exists()
+    assert int(np.load(store / "t.npz")["at"]) == 5 and not (store / "h.npz").exists() and coach.carries(coach.ladder_of(GOAL), coach.ladder_of(goal), goal) == "carried"
+    with pytest.raises(SystemExit):
+        coach.land(args(store, n=0))
+
+
+def test_a_staged_ladder_does_not_land_on_a_store_whose_ladder_has_changed_since(tmp_path):
+    (tmp_path / "pending").mkdir()
+    (tmp_path / "goal.json").write_text(json.dumps(GOAL))
+    (tmp_path / "staged.json").write_text(json.dumps({"star": GOAL["star"], "ladder": json.dumps(["lawn", "hill"]), "top": 2, "upto": 2, "places": GOAL["know"]["places"], "was": [0, 1, 2, 3, 4]}))
+    with pytest.raises(SystemExit):
+        coach.land(args(tmp_path, n=0))
+    assert coach.ladder_of(json.load(open(tmp_path / "goal.json"))) == coach.ladder_of(GOAL) and (tmp_path / "staged.json").exists()
+
+
+def test_a_life_to_watch_climbed_in_the_ladders_order_and_one_under_a_stale_reading_is_not_ranked_first(tmp_path, monkeypatch):
+    from couch.agent.one import Tape
+    run = tmp_path / "leg1"
+    (run / "A0").mkdir(parents=True)
+    tp = Tape(run / "pool" / "A0-x", 3, 2000, create=True)
+    T = 1500
+    rung = np.zeros((T, 3), np.int8)
+    rung[:, 0] = 9                                   # sits under one reading the whole time (a body somewhere else)
+    rung[600:1500, 1] = np.repeat(np.arange(4, 10), 150)   # rises place by place to 9
+    rung[:, 2] = 2
+    tp.rung[:T], tp.lid[:T], tp.cut[:T], tp.lit[:T] = rung, 0, False, True
+    tp.cut[1480, 1] = True
+    tp.head[:] = T
+    monkeypatch.setattr(coach, "archive", lambda actor: {0: ("f", 3, 20, 75)})
+    picked, top = coach.lives(run, 5, mass=20)
+    assert top == 9 and [x["body"] for x in picked] == [1, 0] and picked[0]["climbed"] >= 5 and picked[1]["climbed"] == 1
+    assert picked[0]["reach"] == 1350 and picked[0]["death"] == 1480 and picked[0]["end"] == 1498 and picked[1]["death"] is None
+
+
+def test_the_same_places_in_better_words_hold_at_once_and_move_no_number(tmp_path, monkeypatch):
+    store, run = tmp_path / "store", tmp_path / "leg1"
+    (store / "pending").mkdir(parents=True)
+    (run / "A0").mkdir(parents=True)
+    (store / "goal.json").write_text(json.dumps(GOAL))
+    films_of(store, "leg1")
+    Teacher = teacher({"notes": ["n"], "stall": 3, "places": [{"name": "the bend", "looks": "a rail of loops", "do": "turn left", "part": 3}]})
+    Teacher.thread = lambda self, instructions=None, model=None, cwd=None: "t1"
+    monkeypatch.setattr(couch.agent.s2, "S2", Teacher)
+    coach.debrief(args(store, run=str(run), review="high", lives=2, mass=1, legs=[], dry=0))
+    goal = json.load(open(store / "goal.json"))
+    assert coach.ladder_of(goal) == coach.ladder_of(GOAL) and goal["know"]["places"][2] == {"name": "hill", "looks": "the bend: a rail of loops", "do": "turn left"}
+    assert not (store / "staged.json").exists() and len(list(store.glob("goal-*.json"))) == 1 and goal["know"]["notes"] == ["n"]
+
+
+def test_the_asks_fall_where_the_reader_has_been_confirmed_and_stay_where_it_has_been_wrong_or_never_asked(tmp_path):
+    (tmp_path / "goal.json").write_text(json.dumps(GOAL))
+    rate = coach.agreed(tmp_path, GOAL, [(2, 2)] * 18 + [(2, 0)] * 0 + [(3, 0)] * 10 + [(0, 0)] * 2 + [(0, 3)] * 8)
+    assert abs(rate[2] - 18 / 20) < 1e-9 and rate[3] == 0 and abs(rate[0] - 2 / 12) < 1e-9 and rate[1] == 0 and rate[4] == 0
+    assert json.load(open(tmp_path / "agree.json")) == {"bridge": [18, 18], "hill": [0, 10], "off the way": [2, 10]}
+    need = np.clip(1.0 - rate, 0.1, 1.0)
+    reads = np.array([2] * 80 + [3] * 80 + [1] * 80)
+    worth = need[reads]
+    assert coach.share(worth, list(range(0, 80)), 16) == 2 and coach.share(worth, list(range(80, 160)), 16) == 16 and coach.share(worth, list(range(160, 240)), 16) == 16
+    assert coach.share(worth, [], 16) == 0 and coach.share(worth, list(range(240)), 0) == 0 and coach.share(worth, list(range(0, 240, 3)), 48) == 33
+    finer = GOAL | {"know": GOAL["know"] | {"places": [{"name": n} for n in ("lawn", "ledge", "bridge", "hill", "top")]}}
+    assert abs(coach.agreed(tmp_path, finer)[3] - 18 / 20) < 1e-9 and coach.agreed(tmp_path, finer)[2] == 0
