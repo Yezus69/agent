@@ -234,8 +234,9 @@ def film_question(context, goal, rows, top, died, every=2.0, small=False, after=
             "Follow the player along the coach's list from row to row: a player moves along the way in order, so a row is usually at the place of the row before or at the next one on, and what "
             "was passed in earlier rows tells look-alike stretches apart. For every row say where the player is at its end in a few words (place), the number of that place in the coach's "
             f"list (at: 1 to {n}, or 0 when the player is at none of them, off the way) and whether you are sure of that number (sure: false when the frames could as well be another place "
-            "of the list; an answer you are not sure of teaches nothing and is set aside), and whether the row's LAST frame shows the player in play at that place (play: false when "
-            "that frame is a pause screen or its far overview, a menu, a fade or a message box: the row's place is then right for the row but that picture is not a picture of the place). "
+            "of the list; an answer you are not sure of teaches nothing and is set aside), and whether the row's LAST frame is a picture of that place (play: false when "
+            "that frame is a pause screen or its far overview, a menu or a fade: the row's place is then right for the row but that picture is not a picture of the place; a message box "
+            "or a character's speech over the scene still shows the place, play: true). "
             "Then say how the stretch ended, from what the last rows show (ended: fell off the outer "
             "edge, was hit, turned back, stood still, went on ...), what the player did with the controller that lost the ground, if it lost any, and what a player should do there instead "
             "(why), and any part of the way seen in these frames that the coach's list leaves out or describes wrongly (missing; empty when there is none). Answer with JSON {\"rows\": "
@@ -430,11 +431,15 @@ def films(a):
     goal = json.load(open(store / "goal.json"))
     cfg, out = load(a.game)["teach"], store / "films"
     out.mkdir(parents=True, exist_ok=True)
-    picked, top = lives(run, 4 * a.lives, a.mass)
+    past = getattr(a, "past", 0)
+    picked, top = lives(run, 100000 if past else 4 * a.lives, a.mass)
+    asked = json.load(open(out / "ends.json")) if (out / "ends.json").exists() else {}
+    if past:
+        picked = [x for x in picked if x["peak"] >= top - 1][:16 * a.lives]
     todo, watched, n = [], 0, len(goal["know"]["places"])
     for life in picked:
         name = f"{run.name}-{life['actor'].name}-{life['body']}-{life['reach']}"
-        if watched >= a.lives * (4 if getattr(a, "past", 0) else 1) or (out / f"{name}.json").exists():
+        if (not past and watched >= a.lives) or (out / f"{name}.json").exists() or name in asked:
             continue
         stride = next(iter(life["shots"].values()))[2]
         later = life["on"] - life["end"] >= 2 * FRAMES * stride
@@ -466,14 +471,39 @@ def films(a):
                 raise SystemExit(json.dumps({"asked_where_films_end": len(todo), "answered": sum(1 for x in got if x)}))
             ends = {part[int(e["row"]) - 1][0]: int(e["at"]) for part, ans in zip(parts, got, strict=True) for e in ans.get("rows", []) if 1 <= int(e["row"]) <= len(part) and 0 <= int(e["at"]) <= n}
             have = filed(store, goal)
-            new = {x[1]["whole"] for x in todo if ends.get(x[0], 0) > 0 and have[ends[x[0]]] < NAMED}
+            (out / "ends.tmp").write_text(json.dumps(asked | {x[1]["whole"]: max(ends.get(y[0], 0) for y in todo if y[1]["whole"] == x[1]["whole"]) for x in todo}))
+            os.replace(out / "ends.tmp", out / "ends.json")
+            new = {x[1]["whole"] for x in todo if ends.get(x[0], 0) > 0 and have[ends[x[0]]] < max(NAMED, a.past)}
             todo = [x for x in todo if x[1]["whole"] in new]
         jobs = [(x, s2.ask(film_question(cfg["context"], goal, len(x[2]["ticks"]), x[1]["peak"], None if x[1]["death"] is None else (x[1]["death"] - x[2]["ticks"][-1][-1]) / 10.0, x[1]["every"], x[1]["small"],
                                          x[1].get("after", False)), x[3], schema=FILM, key=f"film-{x[0]}", scale=1, timeout=900)) for x in todo]
         answers = [(x, f.result()) for x, f in jobs]
+        for _ in range(3 if past else 0):
+            more = []
+            for whole in dict.fromkeys(x[1]["whole"] for x, _ in answers):
+                films_of = [z for z in answers if z[0][1]["whole"] == whole]
+                (name, lf, fm, imgs), ans = films_of[-1]
+                rows = [e for e in (ans or {}).get("rows", []) if e.get("sure", True) and 1 <= int(e["row"]) <= len(fm["ticks"]) and 0 <= int(e["at"]) <= n]
+                if not rows or int(rows[-1]["at"]) <= 0 or have[int(rows[-1]["at"])] >= max(NAMED, past):
+                    continue
+                start, tp = fm["ticks"][-1][-1] + 1, lf["tp"]
+                ahead = np.arange(start, min(start + STAY, int(tp.t) - 2))
+                same = np.asarray(tp.lid)[ahead % tp.c, lf["body"]] == lf["life"]
+                on = lf | {"start": start, "end": start + int(same.argmin() if not same.all() else len(same)) - 1, "after": True, "peak": int(rows[-1]["at"])}
+                nxt = film(on) if on["end"] - start >= 2 * FRAMES * int(on["every"] * 10) else None
+                if nxt is None:
+                    continue
+                part = whole + ("-on" if len(films_of) == 1 else f"-on{len(films_of)}")
+                sheets = [film_sheet(nxt["frames"][i:i + PER], nxt["secs"][i:i + PER], first=i + 1) for i in range(0, len(nxt["frames"]), PER)]
+                for k, im in enumerate(sheets):
+                    cv2.imwrite(str(out / f"{part}-{k}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+                more.append(((part, on, nxt, sheets), s2.ask(film_question(cfg["context"], goal, len(nxt["ticks"]), on["peak"], None, on["every"], on["small"], True), sheets, schema=FILM, key=f"film-{part}", scale=1, timeout=900)))
+            if not more:
+                break
+            answers += [(x, f.result()) for x, f in more]
         if relay and todo and not any(ans for _, ans in answers):
             raise SystemExit(json.dumps({"relay": a.model[6:], "asked": len(answers)}))
-        row = {"time": time.strftime("%F %T"), "films": len(todo), "calls": len(jobs) + (0 if ends is None else -(-len(ends) // (3 * ROWS))), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()} | ({} if ends is None else {"ends": ends})
+        row = {"time": time.strftime("%F %T"), "films": len(answers), "calls": len(answers) + (0 if ends is None else -(-len(ends) // (3 * ROWS))), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()} | ({} if ends is None else {"ends": ends})
     finally:
         s2.close()
     placed, aside, known, pairs = 0, 0, 0, []
@@ -1337,7 +1367,7 @@ if __name__ == "__main__":
     ap.add_argument("--legs", nargs="*", default=[], help="debrief: the finished runs whose own-sense results the teacher is shown (default: the last six leg* folders beside --run)")
     ap.add_argument("--lives", type=int, default=12, help="films: the lives watched, those that held the furthest place longest")
     ap.add_argument("--dry", type=int, default=0, help="films: 1 writes the films to the store's films/ and asks nothing")
-    ap.add_argument("--past", type=int, default=0, help="films: 1 first asks, in one call, where each film ends, and has only the lives that end at a place the reader cannot read yet placed in full")
+    ap.add_argument("--past", type=int, default=0, help="films: N first asks where every life ends that read within one place of the fleet's top (its last row, 36 films a call, at most 16 x --lives lives; a life asked about before, films/ends.json, is not asked again), and has only the lives that end at a place with fewer than N placed files (at least the 3 a place needs to be read) placed in full, each watched on, up to three more films, for as long as the teacher places its end at such a place. 11-25: ranked by places climbed, the control's second warp was 112th of 334 lives, because the reader read the ledge under the King as places 11-17")
     ap.add_argument("--frontier", type=int, default=0, help="snap: 1 keeps only the top of the fleet's play (top, beyond, front, far), as the loop does while the teacher's meter is at its cap")
     ap.add_argument("--kinds", default="", help="ask: only pending moments of these kinds (a comma list of top, beyond, far, front, even, wonder, unsure, screen)")
     ap.add_argument("--least", type=float, default=0.0, help="ask: only pending moments the place reader read at least this far along when they were picked")
