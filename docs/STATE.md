@@ -58,11 +58,12 @@ and timing rules. It prices each ending (ladder steps, depth, objective, death, 
 existing policy anchor. The lean is scaled by a trust factor read in the run on bodies the learner never trains on: the slope of the real advantage of each
 decision on what imagination said it was worth. Nothing imagined trains the eyes, brain, world model or old critic.
 
-**It is not trusted yet (R1022, R1023).** The bridge works (error 0.5-0.6 of a copy's, the policy readable through it). But the choice test fails on 92,068
-decisions of a frozen run no learner read: imagined values for alternative decisions do not predict which one really did better (slope 0.036 +- 0.037,
-clustered by body), and imagination prefers actions the policy almost never plays (57% of decisions). Cause: the world model, trained only along the policy's
-own pads, barely responds to one changed decision. An action-contrast loss made it tell the real 16-tick pads from others 85-88% of the time (57% before), not
-enough to rank single choices. The imagined-credit head alone shows a real lead (slope 1.00 +- 0.25) but agrees on sign only 50.8% of the time. By the rule
+**It is not trusted yet (R1022-R1024).** The bridge works (error 0.5-0.6 of a copy's, the policy readable through it). On 92,068 decisions of a frozen run no
+learner read, single imagined branch values do not predict which decision really did better (slope 0.036 +- 0.037, clustered by body): the world model, trained only
+along the policy's own pads, barely responds to one changed decision. An action-contrast loss made it tell the real 16-tick pads from others 85-88% of the time (57%
+before) without fixing that. Imagination's credit head, which averages over states, does predict real advantages about as well as the real credit head (slope
+1.17 +- 0.42 against 0.45 +- 0.10, correlations 0.023 and 0.033), but no control tests it yet. The pre-registered 55% sign-agreement bar turned out unreachable even
+for the real head (50.3%), so that criterion needs replacing before the next read. By the rule
 set before the read, trust stays 0 and no leg ran on it. Offline gates: `scripts/dream_fit.py` (writes NET.gates.json).
 
 ## What One is now (since 11-24)

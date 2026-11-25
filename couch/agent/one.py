@@ -984,7 +984,8 @@ def reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roo
     sc = first[:, :cells, 0].long()
     top_mu = mu[:, :STICK].gather(1, sc.gather(1, q[:, :cells].argmax(-1, keepdim=True)))[:, 0]
     taped_mu = mu[:, :STICK].gather(1, a[:, :1].long())[:, 0]
-    return {"b": b_i, "j": j, "w": w, "q": q, "stats": st, "top_mu": top_mu, "taped_mu": taped_mu}
+    eval_low = (mu[:, :STICK].gather(1, sc) < 0.01).float().mean(-1)
+    return {"b": b_i, "j": j, "w": w, "q": q, "stats": st, "top_mu": top_mu, "taped_mu": taped_mu, "eval_low": eval_low}
 
 
 def trust_update(net, k, x, y, cluster, decay=0.97):
@@ -1459,7 +1460,8 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             if keep:
                 score_r = score[im["b"], im["j"]]
                 aux = {"x1": ((im["w"] / tilt) * score_r).sum(-1), "x2": (ux_r.detach() * score_r).sum(-1), "y": (adv_x[im["b"], im["j"]] / sigma).clamp(-3, 3),
-                       "cluster": im["b"], "top_mu": im["top_mu"], "taped_mu": im["taped_mu"]}
+                       "cluster": im["b"], "top_mu": im["top_mu"], "taped_mu": im["taped_mu"], "eval_low": im["eval_low"],
+                       "x_u": (q["u"][im["b"], im["j"]].detach() * score_r).sum(-1)}
     kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd

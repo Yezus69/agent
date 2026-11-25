@@ -1547,5 +1547,7 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
 
 - **Imagination through a world model taught only along the policy's own pads (R1022, R1023, 11-25)** — the rolled latent barely responds to one changed decision
   (16 imagined stick cells differ by a median 0.014 against real advantages of sd 0.24), so imagined values do not rank alternatives (choice test slope 0.036 +- 0.037
-  on 92,068 decisions of a frozen run, clustered by body) and prefer cells the policy plays under 1% (57% of decisions). An action-contrast loss raised telling the
-  real 16-tick pads from others to 85-88% without fixing single-choice ranking. Kept, off by default, behind a trust read; next: varied play and the contrast live.
+  on 92,068 decisions of a frozen run, clustered by body); the best imagined cell is unrelated to the played odds (R1024: chance, not a preference). An
+  action-contrast loss raised telling the real 16-tick pads from others to 85-88% without fixing single-choice ranking. The imagined credit head (averaged over
+  states) predicts real advantages about as well as the real head but is uncontrolled. Kept, off by default, behind a trust read; the 55% agreement bar of the gate
+  is unreachable even for the real head (R1024) and must be replaced.
