@@ -316,6 +316,15 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
   readers 0.37-0.41), a warp read from other bodies' visits. A new placement reads from the next scan, nothing can be shocked dead, a renumbering is a
   relabel of files, and the fourth optimizer group goes. It also chooses what the teacher is shown: of hour 4's 233 near-top lives it left 223 alone and
   showed 10 (`tools/novel_lives.py`), 43k tokens for the hour's end instead of about 250k.
+- **What is queued, by Opus's plan of 15:50 (one change an hour, each after its own adversarial review):** hour 6 (about 16:35) `--bold 2` on learners and
+  the control with `--alive 3e-4 --alive-stick 1e-4` and kept clips drawn by place rarity (branches `bold2`, `frontier`); hour 7 learn-time pay
+  (`lookup` at 6af7e999 with `--repay 1 --lookup 0`: after its review only went is replaced and a window's potential starts at the tape's place, which
+  took its agreement with a full-history re-read from 0.83 to 0.98); hour 8 `--lookup 1`; hour 10 shortened, then the frozen real-time exam before 22:15.
+  In hour 5 `--alive` brought the raw odds back to the floor's neighbourhood in 16 minutes (B -9.0 -> -7.3, Z -15.7 -> -8.4, the centred stick -12.3 -> -8.7).
+- **The teacher's routine runs by itself:** `runs/lab/One-teach/20261125/tools/hour_screen.sh LEG` (the lookup reader chooses the lives, the teacher places
+  the ones on thin ground and confirms the kept clips at the top places, rows filed under the lock, no call past 98% of the weekly meter); `screen_loop.sh`
+  runs it every 30 minutes on the newest hour until 22:15 (stop: `touch runs/lab/One-teach/20261125/STOP`), and the chain runs it at each boundary.
+  `tools/reader_health.py POLICY.PT` shows whether the trained reader reads its newest places or has gone dead on them.
 - **Teacher spend 11-25:** 1.35M Astra tokens by 15:40; the weekly meter reached 97% at 15:34; my calls stop at 98%.
 - **Wrong today, for the record:** the label at the ledge would "pay the next warp +3" (it was checked only on the life it was taught from); the death
   charge would raise pausing on the mountain (START fell from 0.24 to 0.16 of ticks; the pause screen's far view was being read as a place, which Opus
