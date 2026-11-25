@@ -240,16 +240,9 @@ class Progress:
 
     def __init__(self, n):
         self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
-        self.base = np.zeros(n)  # the potential where each life began: a death costs what the life gained since
 
     def reset(self):
         self.top[:], self.fresh[:] = 0, True
-
-    def lost(self, i, at):
-        """What a life loses at a death at place `at` (the tape's rounded potential on the death row): the places gained since the life began. Charged on the
-        death row, it makes a death cost what a fall back to where the life began would (11-25 review: a death restarted the potential free, so to the critic
-        dying at a height cost less than surviving a fall)."""
-        return max(0.0, float(at) - float(np.floor(self.base[i] + 0.5)))
 
     @property
     def at(self):
@@ -263,7 +256,6 @@ class Progress:
         self.phi = np.where(start, soft, np.where(lit, self.phi + EASE_P * (soft - self.phi), self.phi))
         step = np.where(lit & ~start, np.clip(self.phi - self.psi, -RATE, RATE), 0.0)
         self.psi = np.where(start, self.phi, self.psi + step)
-        self.base = np.where(start, self.phi, self.base)
         self.fresh &= ~start
         self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
         return step.astype(np.float32)
@@ -716,6 +708,18 @@ class Tape:
             rows = np.arange(a + 1, t) % self.c
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
+
+    def charge(self, a, since, i):
+        """A death at row a: the progress the life was paid from row `since` up to a is paid back on the death row, the life's last trained transition (the rows
+        after it are out of training), so a dying life's progress nets zero, as a fall back to where it began would (11-25 review: the potential restarted free
+        at a death, so to the critic dying at a height cost less than surviving a fall back). Returns the places charged."""
+        if not self.live(a):
+            return 0.0
+        rows = np.arange(max(int(since), self.oldest), a + 1) % self.c
+        gain = float(np.asarray(self.went[rows, i], np.float64).sum())
+        if gain > 0:
+            self.went[a % self.c, i] = np.float16(float(self.went[a % self.c, i]) - gain)
+        return max(gain, 0.0)
 
     def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0):
         k = t % self.c

@@ -209,10 +209,8 @@ def _play(a):
                     continue
                 died[i] = True
                 acc["deaths"] += 1
-                if tape is not None and tape.end(row, t, i):
-                    loss = ladder.lost(i, tape.rung[row % tape.c, i])
-                    if loss > 0 and row < t:  # the death row is written: the transition into the death pays the places the life gained, back
-                        tape.went[row % tape.c, i] = np.float16(float(tape.went[row % tape.c, i]) - loss)
+                if tape is not None and tape.end(row, t, i) and row < t:
+                    acc["death_charge"] += tape.charge(row, start[i], i)  # before end() moves the life's start
                 end(i, "death")
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)

@@ -1157,12 +1157,13 @@ def test_a_renumbered_ladder_carries_the_place_reading_and_every_per_place_count
     assert not follow(net, stepped, after, other, {}, seen) and stepped.sum() == 0 and seen.sum() == 0
 
 
-def test_a_death_costs_the_places_its_life_gained_as_a_fall_back_would():
-    pr = Progress(1)
-    lit, no = np.array([True]), np.array([False])
-    pr.step(np.array([4.0]), lit, np.array([True]), no)  # the life begins at place 4
-    for _ in range(400):
-        pr.step(np.array([14.0]), lit, no, no)
-    assert pr.at[0] == 14 and pr.lost(0, 14) == 10.0 and pr.lost(0, 3) == 0.0
-    pr.step(np.array([3.0]), lit, no, np.array([True]))  # a death: the next life begins where it is read
-    assert pr.lost(0, 3) == 0.0 and pr.base[0] == 3.0
+def test_a_death_pays_back_on_its_row_all_the_progress_its_life_was_paid(tmp_path):
+    tp = Tape(tmp_path / "A0", 2, 400, create=True)
+    for t in range(300):
+        tick(tp, t)
+    tp.went[:, :] = 0
+    tp.went[100:200, 0] = 0.05  # the life (from row 90) climbed five places
+    tp.went[205, 0] = -1.0  # and fell back one
+    assert abs(tp.charge(220, 90, 0) - 4.0) < 1e-2
+    assert abs(float(np.asarray(tp.went[90:221, 0], np.float64).sum())) < 1e-2  # the dying life's progress nets zero
+    assert float(tp.went[220, 1]) == 0.0 and tp.charge(250, 230, 1) == 0.0  # a life that gained nothing is charged nothing
