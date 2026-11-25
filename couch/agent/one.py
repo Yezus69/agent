@@ -231,7 +231,12 @@ def where_at(logits):
 class Ladder:
     def __init__(self, n):
         self.at, self.top, self.read, self.held = (np.zeros(n, np.int64) for _ in range(4))
-        self.fresh, self.other = np.ones(n, bool), np.zeros(n, np.int64)
+        self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
+
+    def reset(self):
+        """A new goal or a renumbered ladder: every body starts over, at the first place it is read at (once), and nothing is furthest yet."""
+        self.at[:], self.top[:], self.held[:], self.other[:] = 0, 0, 0, 0
+        self.fresh[:], self.anywhere[:] = True, True
 
     def step(self, read, lit, first, died):
         first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
@@ -242,7 +247,7 @@ class Ladder:
         self.held = np.where(seen, np.where(read == self.read, self.held + 1, 1), np.where(lit, 0, self.held))
         self.read = np.where(seen, read, self.read)
         r, firm = self.read, seen & (self.held >= HOLD)
-        start = firm & self.fresh & (r <= np.maximum(self.top, 1))
+        start = firm & self.fresh & ((r <= np.maximum(self.top, 1)) | self.anywhere)
         near = firm & ~self.fresh & ((r == self.at - 1) | ((r == self.at + 1) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < self.at - 1) & (self.held >= LONG)
         jump = firm & ~start & (r > self.at + 1) & (self.held >= STUCK)
@@ -250,8 +255,33 @@ class Ladder:
         self.at = np.where(start | near | down | jump, r, self.at)
         self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)
+        self.anywhere &= ~(start | jump | first)
         self.top = np.maximum(self.top, self.at)
         return went.astype(np.float32)
+
+
+def renumber(w, b, was=None):
+    """A place reading's last layer carried over to a new ladder: was[j] is the old number of new place j (0: a new place, read nowhere until the store teaches it);
+    without was (a new goal) every place is unread and every frame reads 0, off the way."""
+    if was is None:
+        return torch.zeros_like(w), torch.zeros_like(b)
+    W, B = w.clone(), b.clone()
+    for j, old in enumerate(was):
+        W[j], B[j] = (w[old], b[old]) if old > 0 or j == 0 else (torch.zeros_like(w[0]), b.min() - 1)
+    return W, B
+
+
+def follow(net, stepped, before, after, aim):
+    """The goal or its ladder changed under a running learner (before, after: the store's (goal, place names)): its place reading and its counts of steps on to each
+    place are carried over to the new numbers on the same goal (aim["was"]), and cleared for a new goal. True when renumbered."""
+    was = aim.get("was") if after[0] == before[0] and len(aim.get("was") or []) == len(after[1]) + 1 else None
+    last = net.where.eye[-1]
+    with torch.no_grad():
+        w, b = renumber(last.weight, last.bias, was)
+        last.weight.copy_(w)
+        last.bias.copy_(b)
+    stepped[:] = [stepped[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(stepped) - len(was)) if was else 0
+    return was is not None
 
 
 def eased(high, whole):

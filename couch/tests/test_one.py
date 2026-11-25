@@ -715,6 +715,80 @@ def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the
     assert float(w[4, 0]) == 3 and float(b[4]) == 3 and float(w[2, 0]) == 2 and float(w[3].abs().sum()) == 0 and float(b[3]) == -1 and list(s["stepped"][:5]) == [0, 1, 2, 0, 3]
 
 
+def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place_reading_on_the_same_goal_and_clears_it_for_a_new_one():
+    from couch.agent.one import follow
+    lad, paid = Ladder(1), []
+
+    def see(r, n=3, died=False, first=False):
+        for i in range(n):
+            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
+        return int(lad.at[0])
+
+    assert see(0, 2, first=True) == 0 and see(1) == 1 and see(2) == 2 and see(3) == 3 and sum(paid) == 2
+    lad.reset()
+    assert see(9) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9 and see(10) == 10 and sum(paid) == 3
+    assert see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
+    net, stepped = Net("S"), np.arange(256)
+    with torch.no_grad():
+        net.where.eye[-1].weight.normal_()
+        net.where.eye[-1].bias.normal_()
+    w = net.where.eye[-1].weight.detach().clone()
+    assert follow(net, stepped, ("a star", ("x", "y")), ("a star", ("x", "pick", "y")), {"was": [0, 1, 0, 2]})
+    assert torch.equal(net.where.eye[-1].weight[3], w[2]) and float(net.where.eye[-1].weight[2].abs().sum()) == 0 and list(stepped[:5]) == [0, 1, 0, 2, 0]
+    assert not follow(net, stepped, ("a star", ("x", "pick", "y")), ("next star", ("u", "v")), {"was": [0, 1, 0, 2]})
+    assert float(net.where.eye[-1].weight.abs().sum()) == 0 and stepped.sum() == 0
+    assert int(net.where(torch.zeros(2, *GRID, K, dtype=torch.int8)).argmax(-1).max()) == 0
+
+
+def test_when_the_star_counter_rises_the_teacher_names_the_next_goal_and_writes_its_way_and_the_old_goals_frontier_clips_retire(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    import couch.agent.s2
+    import scripts.coach as coach
+
+    asked = []
+
+    class Teacher:
+        def __init__(self, **kw):
+            self.tokens = 0
+
+        def ask(self, text, imgs, schema=None, key="", **kw):
+            asked.append(key)
+            ans = {"star": {"taken": "Big Bob-omb on the Summit", "star": "Footrace with Koopa the Quick", "course": "Bob-omb Battlefield", "why": "same course"},
+                   "know": {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "course")], "not_the_way": [], "last_step": "race"},
+                   "stages": {"stages": [{"after": "lawn", "name": "select", "looks": "star 2", "do": "A", "others": "another star"}]}}[key.rstrip("0123456789")]
+            f = concurrent.futures.Future()
+            f.set_result(ans)
+            return f
+
+        def meter(self):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(couch.agent.s2, "S2", Teacher)
+    monkeypatch.setattr(coach, "archive", lambda actor: {})
+    monkeypatch.setattr(coach, "frames", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
+    run, store = tmp_path / "run", tmp_path / "store"
+    (run / "A0").mkdir(parents=True)
+    (run / "pool" / "front").mkdir(parents=True)
+    (run / "pool" / "front" / "c.ok").write_text("{}")
+    store.mkdir()
+    (store / "goal.json").write_text(json.dumps({"star": "Big Bob-omb on the Summit", "held": ["Behind Chain Chomp's Gate"], "know": {"places": [], "not_the_way": [], "last_step": ""}}))
+    a = SimpleNamespace(run=str(run), store=str(store), game="sm64", model="m", effort="low", know="medium", max_weekly=96, rises=3)
+    with pytest.raises(SystemExit):
+        coach.progress(a)
+    (run / "A0" / "events.jsonl").write_text(json.dumps({"kind": "objective", "tick": 500, "body": 3, "at": 480, "held": 2, "life": 1}) + "\n")
+    coach.progress(a)
+    goal = json.load(open(store / "goal.json"))
+    assert goal["star"] == "Footrace with Koopa the Quick" and goal["held"] == ["Behind Chain Chomp's Gate", "Big Bob-omb on the Summit"]
+    assert [p["name"] for p in goal["know"]["places"]] == ["lawn", "select", "course"] and asked == ["star1", "know2", "stages2"]
+    assert len(list(store.glob("goal-*.json"))) == 1 and not (run / "pool" / "front" / "c.ok").exists() and (run / "pool" / "front" / "c.ok-1").exists()
+    with pytest.raises(SystemExit):
+        coach.progress(a)
+
+
 def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_price():
     torch.manual_seed(0)
     net = Net("S")

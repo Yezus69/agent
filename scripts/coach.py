@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import HOP, PLACES, Net, Places, Tape, depths, load_net, publish, read_window, stack_windows, unroll, where_at, where_loss, widen, wonders
+from couch.agent.one import HOP, PLACES, Net, Places, Tape, depths, load_net, publish, read_window, renumber, stack_windows, unroll, where_at, where_loss, widen, wonders
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -25,6 +25,11 @@ SCHEMA = {"type": "object", "properties": {"rows": {"type": "array", "items": {"
           "required": ["row", "place", "at"], "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False}
 STAGES = {"type": "object", "properties": {"stages": {"type": "array", "items": {"type": "object", "properties": {"after": {"type": "string"}, "name": {"type": "string"}, "looks": {"type": "string"},
           "do": {"type": "string"}, "others": {"type": "string"}}, "required": ["after", "name", "looks", "do", "others"], "additionalProperties": False}}}, "required": ["stages"], "additionalProperties": False}
+KNOW = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}, "do": {"type": "string"}},
+        "required": ["name", "looks", "do"], "additionalProperties": False}}, "not_the_way": {"type": "array", "items": {"type": "string"}}, "last_step": {"type": "string"}},
+        "required": ["places", "not_the_way", "last_step"], "additionalProperties": False}
+NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}}, "required": ["taken", "star", "course", "why"],
+        "additionalProperties": False}
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 
 
@@ -47,6 +52,22 @@ def choices(context, goal):
             "what the screen looks like with the option the coach names highlighted, so that it can be recognised in a single frame (looks), what to press there to take that option (do), "
             "and how a frame with another option highlighted, or with no option shown yet, differs from it (others). Leave out screens that ask nothing and places already on the list. "
             "Answer with JSON {\"stages\": [{\"after\": ..., \"name\": ..., \"looks\": ..., \"do\": ..., \"others\": ...}, ...]} ([] when the way has no such screen).")
+
+
+def brief(context, goal):
+    return (setting(context, goal) + " You know this game well. Write what a coach who has finished it would tell a new player before this goal. First the places on the way, in order, from where a "
+            "life begins to the moment the goal is reached: for each a short name, what it looks like on the screen so that it can be recognised in a single frame of the player's own play (looks), and "
+            "what to do there with the controller to get to the next one, with what hurts or throws the player back (do). Leave no step out: a new player gets lost between any two places that are far "
+            "apart, so name every stretch of ground, bridge, slope, turn and gate that is passed, and the stages of the last fight. Then the things that look like the way and are not, each with how to "
+            "tell it from the way and where to go instead (not_the_way). Then exactly how the last step is done, button by button, and what undoes it (last_step). Be concrete and complete: this text "
+            "will stand before every later question about the player's play. Answer with JSON {\"places\": [{\"name\": ..., \"looks\": ..., \"do\": ...}, ...], \"not_the_way\": [...], \"last_step\": ...}.")
+
+
+def what_next(context, goal):
+    return (setting(context, goal) + " The player's star counter has just risen. The image shows that moment of the player's own play: four frames in time order, one every two seconds. Say which star "
+            "the player has just taken, by the name the game gives it (taken; \"none\" when the frames do not show a star being taken). Then, counting that star as held, say which star the player "
+            "should go for next (star, by the name the game gives it, and course): the one that asks the least new ground and the fewest new skills beyond what getting the held stars has already "
+            "taught, and why. Answer with JSON {\"taken\": ..., \"star\": ..., \"course\": ..., \"why\": ...}.")
 
 
 def question(context, goal, n):
@@ -387,16 +408,77 @@ def shift(a):
     """Carry a network's place reading and step counts over to the renumbered ladder (a new place starts unread until the store teaches it)."""
     was = json.load(open(Path(a.store) / "goal.json"))["was"]
     s = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    w, b = s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"]
-    W, B = w.clone(), b.clone()
-    for j, old in enumerate(was):
-        W[j], B[j] = (w[old], b[old]) if old > 0 or j == 0 else (torch.zeros_like(w[0]), b.min() - 1)
-    s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = W, B
+    s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
     if "stepped" in s:
         st = np.asarray(s["stepped"])
         s["stepped"] = np.array([st[old] if old > 0 or j == 0 else 0 for j, old in enumerate(was)] + [0] * (len(st) - len(was)), st.dtype)
     publish(s, a.out)
     print(json.dumps({"out": a.out, "was": was}))
+
+
+def way_to(s2, a, goal):
+    """The teacher writes the way to a goal (its places in order, what is not the way, the last step), then names the choice screens on it; None when it does not answer."""
+    context = load(a.game)["teach"]["context"]
+    know = s2.ask(brief(context, goal), [], schema=KNOW, key=f"know{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
+    if not know or not know.get("places"):
+        return None
+    found = s2.ask(choices(context, goal | {"know": know}), [], schema=STAGES, key=f"stages{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
+    if found and found.get("stages"):
+        try:
+            know = know | {"places": splice(know, found["stages"])[0]}
+        except SystemExit:
+            pass
+    return goal | {"know": know}
+
+
+def progress(a):
+    """When the star counter of a body rises the teacher looks at that moment, says which star was taken and which to go for next, and writes the way to it; the store's new goal makes
+    every learner read its place reading afresh and every actor start its ladder over. The frontier clips of the goal before stop being rehearsed. With no goal yet, the game's own
+    first goal is written the same way."""
+    from couch.agent.s2 import S2
+    run, store = Path(a.run), Path(a.store)
+    aim, cfg = store / "goal.json", load(a.game)["teach"]
+    seen_at = run / "teach" / "objective.json"
+    seen = json.load(open(seen_at)) if seen_at.exists() else {}
+    goal = json.load(open(aim)) if aim.exists() else None
+    rises = []
+    for actor in sorted(run.glob("A[0-9]*")):
+        rows = [json.loads(x) for x in open(actor / "events.jsonl")] if (actor / "events.jsonl").exists() else []
+        rises += [(actor, i, e) for i, e in enumerate(e for e in rows if e.get("kind") == "objective") if i >= seen.get(actor.name, 0)]
+    if goal is not None and not rises:
+        raise SystemExit("no star taken")
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=2, max_weekly=a.max_weekly)
+    new, shown = None, 0
+    if goal is None:
+        new = way_to(s2, a, {"star": cfg.get("star") or json.load(open(REPO / cfg["goal"]))["answer"]["star"], "held": list(cfg.get("held", []))})
+    for actor, i, e in rises:
+        fs = None if new is not None or shown >= a.rises else frames(archive(actor), int(e["body"]), [(int(e["at"]) // STEP + j) * STEP for j in (-2, -1, 0, 1)])
+        if fs is None and new is None and shown < a.rises:
+            continue
+        seen[actor.name] = max(seen.get(actor.name, 0), i + 1)
+        if fs is None:
+            continue
+        shown += 1
+        ans = s2.ask(what_next(cfg["context"], goal), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know, scale=1, timeout=900).result()
+        with open(store / "rounds.jsonl", "a") as fh:
+            fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
+        if ans and ans["taken"].strip().lower() != "none" and ans["star"].strip() and ans["star"].strip() != goal["star"]:
+            new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
+    seen_at.parent.mkdir(parents=True, exist_ok=True)
+    seen_at.write_text(json.dumps(seen))
+    row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    s2.close()
+    with open(store / "rounds.jsonl", "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    if new is None:
+        raise SystemExit("no new goal")
+    if goal is not None:
+        (store / f"goal-{time.strftime('%m%d%H%M%S')}.json").write_text(json.dumps(goal, indent=1))
+        for ok in (run / "pool" / "front").glob("*.ok"):
+            ok.rename(ok.with_suffix(".ok-" + str(len(goal.get("held", [])))))
+    (store / "goal.tmp").write_text(json.dumps(new, indent=1))
+    os.replace(store / "goal.tmp", aim)
+    print(json.dumps(row | {"places": [p["name"] for p in new["know"]["places"]]}))
 
 
 def loop(a):
@@ -410,7 +492,7 @@ def loop(a):
             time.sleep(5)
         if stop.exists():
             break
-        for step in (confirm, snap, ask):
+        for step in (progress, confirm, snap, ask):
             try:
                 step(a)
             except (SystemExit, RuntimeError) as why:
@@ -441,7 +523,7 @@ if __name__ == "__main__":
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; seed files the placed stretches of an older teacher store")
-    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop", "stages", "shift"))
+    ap.add_argument("what", choices=("snap", "ask", "seed", "fit", "confirm", "loop", "stages", "shift", "progress"))
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
@@ -456,7 +538,8 @@ if __name__ == "__main__":
     ap.add_argument("--minutes", type=float, default=60.0, help="loop: minutes to run")
     ap.add_argument("--model", default="gpt-6.2-astra")
     ap.add_argument("--effort", default="low")
-    ap.add_argument("--know", default="medium", help="stages: effort of the call in which the teacher names the choice screens on the way")
+    ap.add_argument("--know", default="medium", help="stages, progress: effort of the calls in which the teacher writes the way to a goal and names the choice screens on it")
+    ap.add_argument("--rises", type=int, default=3, help="progress: star-counter rises shown to the teacher in a round (the first it confirms as a star taken sets the next goal)")
     ap.add_argument("--max-weekly", type=int, default=96)
     ap.add_argument("--device", default="cuda:2")
     ap.add_argument("--every", type=int, default=20, help="ticks between candidate moments of a body (a multiple of the archive's 20)")
@@ -471,4 +554,4 @@ if __name__ == "__main__":
     ap.add_argument("--closes", type=int, default=0, help="a screen just shown must also go dark again within this many ticks (a screen between two fades: menus, choice and title screens; 0: any)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift}[a.what](a)
+    {"snap": snap, "ask": ask, "seed": seed, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress}[a.what](a)

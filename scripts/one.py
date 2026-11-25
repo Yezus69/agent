@@ -19,7 +19,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Ladder, Net, Places, Tape, TwoHot, depth_loss, forecast_loss,
-                             load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
+                             follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash,
+                             where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
@@ -169,7 +170,7 @@ def _play(a):
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
-    pol_mt = 0
+    pol_mt, goal_seen = 0, None
     frames = env.initial_frames()
     try:
         while not stop(t, time.time() - t_wall):
@@ -247,6 +248,11 @@ def _play(a):
                         got = torch.load(f, map_location=dev, weights_only=False)
                         net.load_state_dict(got["net"])
                         pol_mt, pol_up = modified, got["updates"]
+                        if got.get("ladder") is not None and got["ladder"] != goal_seen:
+                            if goal_seen is not None:
+                                ladder.reset()
+                                jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": got["ladder"][0], "places": len(got["ladder"][1])})
+                            goal_seen = got["ladder"]
                     except Exception as error:
                         print(json.dumps({"policy_load_failed": repr(error)}), flush=True)
             if a.lineage and now - t_save >= 900:
@@ -375,7 +381,12 @@ def learn(a):
 
     def scan():
         nonlocal rows, budget
+        before = places.goal
         places.scan()
+        if before is not None and places.goal is not None and places.goal != before:
+            again = follow(net, stepped, before, places.goal, json.load(open(pool / "places" / "goal.json")))
+            fronts[:] = 0
+            jsonl(run / "learn.jsonl", {"goal_changed": places.goal[0], "places": list(places.goal[1]), "renumbered": again})
         for m in sorted(pool.glob("*/meta.json")):
             name = m.parent.name
             if name not in tapes:
@@ -416,7 +427,7 @@ def learn(a):
                 "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped}
 
     def pub():
-        publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg}, pool / "policy.pt")
+        publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
     pub()
