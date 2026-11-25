@@ -241,11 +241,12 @@ class Ladder:
         self.nxt, self.prv = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1)
 
     def readable(self, places):
-        """The places the reader can read (the store holds NAMED files of each, and 0): a step on or back goes to the next readable place, over the others."""
-        ok = np.zeros(PLACES, bool)
-        ok[[int(k) for k in places if 0 <= int(k) < PLACES]] = True
-        ok[0] = True
-        idx, ks = np.flatnonzero(ok), np.arange(PLACES)
+        """The places the reader can read (the store holds NAMED files of each): a step on or back goes to the nearest readable place, over the others; with none
+        readable on a side the step is to the next number, as before. 0 (off the way) is never a step."""
+        idx, ks = np.array(sorted({int(k) for k in places if 0 < int(k) < PLACES}), np.int64), np.arange(PLACES)
+        if not len(idx):
+            self.nxt, self.prv = ks + 1, ks - 1
+            return
         j, i = np.searchsorted(idx, ks, side="right"), np.searchsorted(idx, ks, side="left") - 1
         self.nxt = np.where(j < len(idx), idx[np.minimum(j, len(idx) - 1)], ks + 1)
         self.prv = np.where(i >= 0, idx[np.maximum(i, 0)], ks - 1)

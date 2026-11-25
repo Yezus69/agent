@@ -1360,6 +1360,10 @@ def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both_an
     assert see(4, 10) == 2 and sum(paid) == 1 and see(3, 3) == 3 and see(4, 3) == 4 and sum(paid) == 3
     plain = Ladder(1)
     assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
+    plain.readable([])
+    assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
+    plain.readable([0, 3])
+    assert list(plain.nxt[:5]) == [3, 3, 3, 4, 5] and list(plain.prv[:6]) == [-1, 0, 1, 2, 3, 3]
 
 
 def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
