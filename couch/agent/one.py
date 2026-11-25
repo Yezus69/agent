@@ -32,8 +32,9 @@ LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 SPAN = 27
 UNIT = 100.0
 BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
+EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
 MARGIN = 64
-PLACES, HOLD, LONG, STUCK, RECENT, NAMED = 32, 2, 50, 60, 50, 3
+PLACES, NAMED = 32, 3
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
@@ -110,6 +111,14 @@ def kl_probs(pp, logits, floor=0.01):
     p0, b0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6)
     p1, b1, s1 = policy(logits, floor)
     s0 = torch.where(forced(pp[..., NA].float()), s1.detach(), pp[..., NA].float().clamp(1e-6, 1 - 1e-6))
+    kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+    return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
+
+
+def kl_pp(pp, qq):
+    """KL of two sets of pad odds as kl_probs weighs them (stick and buttons by the first's switch odds), both given as odds."""
+    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), pp[..., NA].float().clamp(1e-6, 1 - 1e-6)
+    p1, b1, s1 = qq[..., :STICK].float().clamp(min=1e-6), qq[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), qq[..., NA].float().clamp(1e-6, 1 - 1e-6)
     kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
     return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
 
@@ -222,55 +231,34 @@ def where_at(logits):
     return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
 
 
-class Ladder:
-    def __init__(self, n):
-        self.at, self.top, self.read, self.held, self.paid = (np.zeros(n, np.int64) for _ in range(5))
-        self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
-        self.nxt, self.prv = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1)
+class Progress:
+    """Each body's progress on the goal's ladder: the place reader's soft reading (the expected place under its odds), eased (EASE_P a tick) and rate-limited
+    (RATE places a tick). The pay is the change of that potential, both signs: going back and forth nets nothing, a fall costs what was gained, a brief misread
+    moves little. A power-on or a death starts it again at the first reading (no pay); top is the furthest place since power-on (curiosity's frontier).
+    11-25 (v2): the one-place-at-a-time tracker's steps did not follow height on the mountain (corr 0.00 with height gained over 3 s; look-alike neighbours
+    flickered 13 steps on and 12 back a body-minute at the foot), while the eased soft reading did (+0.34, +0.44 on big changes)."""
 
-    def readable(self, places):
-        """The places the reader can read (the store holds NAMED files of each): a step on or back goes to the nearest readable place, over the others; with none
-        readable on a side the step is to the next number, as before. 0 (off the way) is never a step."""
-        idx, ks = np.array(sorted({int(k) for k in places if 0 < int(k) < PLACES}), np.int64), np.arange(PLACES)
-        if not len(idx):
-            self.nxt, self.prv = ks + 1, ks - 1
-            return
-        j, i = np.searchsorted(idx, ks, side="right"), np.searchsorted(idx, ks, side="left") - 1
-        self.nxt = np.where(j < len(idx), idx[np.minimum(j, len(idx) - 1)], ks + 1)
-        self.prv = np.where(i >= 0, idx[np.maximum(i, 0)], ks - 1)
+    def __init__(self, n):
+        self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
 
     def reset(self):
-        """A new goal or a renumbered ladder: every body starts over, once anywhere it is read steadily (LONG reads), and nothing is furthest yet."""
-        self.at[:], self.top[:], self.held[:], self.other[:], self.paid[:] = 0, 0, 0, 0, 0
-        self.fresh[:], self.anywhere[:] = True, True
+        self.top[:], self.fresh[:] = 0, True
 
-    def step(self, read, lit, first, died):
-        """One tick of every body's place on the ladder. Returns the step to pay, both signs, measured from the place the pay stands at (paid): a step on in the
-        ladder's order pays, a step back costs what was paid (within a life going back and forth nets nothing; a fall costs the places lost). A long misread moves the
-        tracker (a jump) but neither pays nor moves paid: going back from it costs nothing, and places truly skipped are paid at the next step on. top is the furthest
-        place since power-on (curiosity's frontier)."""
-        first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
-        self.at[first], self.top[first], self.paid[first] = 0, 0, 0
+    @property
+    def at(self):
+        return np.clip(np.floor(self.psi + 0.5), 0, PLACES - 1).astype(np.int64)
+
+    def step(self, soft, lit, first, died):
+        soft, lit, first, died = np.asarray(soft, np.float64), np.asarray(lit, bool), np.asarray(first, bool), np.asarray(died, bool)
+        self.top[first] = 0
         self.fresh |= first | died
-        self.other = np.where(lit, np.where(read == self.at, 0, self.other + 1), self.other)
-        seen = lit & (read > 0)
-        self.held = np.where(seen, np.where(read == self.read, self.held + 1, 1), np.where(lit, 0, self.held))
-        self.read = np.where(seen, read, self.read)
-        r, firm = self.read, seen & (self.held >= HOLD)
-        nx, pv = self.nxt[np.clip(self.at, 0, PLACES - 1)], self.prv[np.clip(self.at, 0, PLACES - 1)]
-        start = firm & self.fresh & ((r <= self.nxt[np.clip(np.maximum(self.top, 1), 0, PLACES - 1)]) | (self.anywhere & (self.held >= LONG)))
-        near = firm & ~self.fresh & ((r == pv) | ((r == nx) & (self.other <= RECENT)))
-        down = firm & ~self.fresh & (r < pv) & (self.held >= LONG)
-        jump = firm & ~start & (r > nx) & (self.held >= STUCK)
-        on = near & (r > self.at)
-        went = np.where(on, r - self.paid, np.where((near & ~on) | down, np.minimum(r - self.paid, 0), 0))
-        self.paid = np.where(start | on, r, np.where((near & ~on) | down, np.minimum(self.paid, r), self.paid))
-        self.at = np.where(start | near | down | jump, r, self.at)
-        self.other = np.where(start | near | down | jump, 0, self.other)
-        self.fresh &= ~(start | jump)
-        self.anywhere &= ~(start | jump | first)
-        self.top = np.where(start | near, np.maximum(self.top, self.at), self.top)  # only a start or a step in order moves the frontier; a long misread moves the tracker alone
-        return went.astype(np.float32)
+        start = lit & self.fresh
+        self.phi = np.where(start, soft, np.where(lit, self.phi + EASE_P * (soft - self.phi), self.phi))
+        step = np.where(lit & ~start, np.clip(self.phi - self.psi, -RATE, RATE), 0.0)
+        self.psi = np.where(start, self.phi, self.psi + step)
+        self.fresh &= ~start
+        self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
+        return step.astype(np.float32)
 
 
 def renumber(w, b, was=None):
@@ -1216,12 +1204,15 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, w_dream=0.0, budget=2.0, ref=None):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, w_dream=0.0, budget=2.0, ref=None, base=None, step=0.0, cap=1.5):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there. With w_dream > 0
     imagination's correction leans the anchor too, at every trained row of own tapes: w_dream * trust * tilt * delta / sigma, capped at budget logits (delta is
     about an imagined advantage in pay units, as u * score is a real one over sigma). ref = (mask over windows, odds): windows replayed from an earlier run, where
-    the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic."""
+    the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic.
+    base (odds of a reference network on every row) with step > 0: the anchor's target is base leaned by the credit head, the lean scaled so the target sits
+    `step` nats a decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of
+    re-leaning the odds just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start)."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1269,7 +1260,18 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             d_st = {"dr_delta_real": float((dl.abs().mean(-1) * dm).sum() / nd), "dr_lean_abs": float((push.abs().mean(-1) * dm).sum() / nd),
                     "dr_corr": float(c_d) if c_d is not None else 0.0, "u_corr": float(c_u) if c_u is not None else 0.0, "dr_agree": float(net.im.agree[0]),
                     "u_agree": float(net.im.agree[1]), "dr_trust": trust}
-    kl = kl_probs(tilted(played, lean), q["held"], net.floor)
+    if base is not None and step > 0:
+        base = base.float()
+        with torch.no_grad():
+            k = torch.ones((), device=lean.device)
+            for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
+                got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
+                k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0)
+            lean = (lean * k).clamp(-cap, cap)
+            d_st |= {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
+        kl = kl_probs(tilted(base, lean), q["held"], net.floor)
+    else:
+        kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + l_vx

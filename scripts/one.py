@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Net, Places, Progress,
                              Tape, TwoHot, act_loss, bridge_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
@@ -155,7 +155,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
-    ladder = Ladder(n)
+    ladder = Progress(n)
     bursts = Bursts(n, a.explore, a.explore_max, a.seed, bool(a.explore_half)) if a.explore > 0 else None
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
@@ -167,7 +167,7 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
-            return lg, m, was, net.where(tok).argmax(-1).cpu().numpy()
+            return lg, m, was, (net.where(tok).float().softmax(-1) @ torch.arange(PLACES, device=dev, dtype=torch.float32)).cpu().numpy()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -274,8 +274,6 @@ def _play(a):
                         got = torch.load(f, map_location=dev, weights_only=False)
                         net.load_state_dict(got["net"])
                         pol_mt, pol_up = modified, got["updates"]
-                        if got.get("readable") is not None:
-                            ladder.readable(got["readable"])
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -328,7 +326,7 @@ def _play(a):
 class Loader:
     def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
-        self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
+        self.replay, self.share, self.seen, self.rare, self.choices, self.lean_old = list(replay), share, seen, rare, choices, False
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -344,7 +342,7 @@ class Loader:
             return None
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
-        return stack_windows([w | {"rp": np.bool_(False)} for w in wins] + [w | {"rp": np.bool_(True), "pg": np.bool_(False)} for w in olds])
+        return stack_windows([w | {"rp": np.bool_(False)} for w in wins] + [w | {"rp": np.bool_(True)} | ({} if self.lean_old else {"pg": np.bool_(False)}) for w in olds])
 
     def pick(self, tapes, n):
         """n windows; with rare > 0, drawn from `choices` x n uniform candidates with odds that grow as their ladder places are rarer in play (a window weighs the
@@ -429,7 +427,7 @@ def learn(a):
     gen_im = torch.Generator(device=dev).manual_seed(a.seed + 7)  # imagination draws its own numbers: the rest of the update is the same with it on or off
     practice = a.dream > 0 or a.act > 0
     P, T, B = a.burn, a.T, a.bs
-    loaded = copy.deepcopy(net).eval()
+    loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base with --step, and the odds replayed windows are held to
     loaded.mem.flatten_parameters()
     kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
@@ -476,9 +474,12 @@ def learn(a):
                 for at in r[np.asarray(tp.read("ev", r % tp.c, b))[:, 0] > 0]:
                     if kept.offer(tp, int(b), int(at), P + 4 * T):
                         jsonl(run / "learn.jsonl", {"kept_objective": name, "body": int(b), "at": int(at)})
-                went, rung = np.asarray(tp.read("went", r % tp.c, b), np.float32), np.asarray(tp.read("rung", r % tp.c, b), np.int64)
+                both = np.asarray(tp.read("rung", np.r_[r[0] - 1, r] % tp.c, b), np.int64)
+                if r[0] <= tp.oldest:
+                    both[0] = both[1]
+                rung = both[1:]
                 np.add.at(seen, np.clip(rung, 0, PLACES - 1), 1.0)
-                for at in r[went > 0]:
+                for at in r[np.diff(both) > 0]:  # a step on: the place the potential rounds to rises
                     k = int(rung[at - r[0]])
                     stepped[k] += 1
                     if a.front and time.time() - t0 >= a.front_wait * 60 and fronts[k] < a.front_cap and stepped[k] * a.front <= stepped.max() and front.offer(tp, int(b), int(at), P + 4 * T):
@@ -501,6 +502,7 @@ def learn(a):
     scan()
     t_scan = time.time()
     loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)
+    loader.lean_old = a.step > 0  # with one reference for every window, replayed play is leaned and credited like the rest
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -512,17 +514,17 @@ def learn(a):
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                    ref = None
+                    ref, ref_odds = None, (own_policy(loaded, bt, P) if a.step > 0 else None)
                     if not bt["pg"].all():
                         rp = bt["rp"] if "rp" in bt else torch.zeros_like(bt["pg"])
                         odds = bt["mu"][:, P:P + T].clone()
-                        odds[~bt["pg"]] = own_policy(loaded, {k: v[~bt["pg"]] for k, v in bt.items()}, P).to(odds.dtype)
+                        odds[~bt["pg"]] = (ref_odds[~bt["pg"]] if ref_odds is not None else own_policy(loaded, {k: v[~bt["pg"]] for k, v in bt.items()}, P)).to(odds.dtype)
                         bt["mu"][:, P:P + T] = torch.where((bt["pg"] | rp)[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
                         ref = (rp, odds) if rp.any() else None
                     h, views = unroll(net, bt, P, views=True)
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget, ref=ref)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap)
                     l_b, st_b = bridge_loss(net, th, h, bt, P, q, gen=gen_im) if practice else (0.0, {})
                     l_a, st_a = act_loss(net, h, bt, P, gen=gen_im) if a.act > 0 else (0.0, {})
                     l_dr, st_dr = dream_loss(net, th, h, bt, P, q, a.gamma, a.lam, gen_im, a.dream_roots, a.dream_samples, a.dream_kl) if a.dream > 0 else (0.0, {})
@@ -633,6 +635,9 @@ def args(argv=None):
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
     g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
+    g.add_argument("--step", type=float, default=0.0, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them (0: the old rule, the played odds leaned by --tilt). 11-25: re-leaning the odds just played compounded each step on the last")
+    g.add_argument("--lean-cap", type=float, default=1.5, help="with --step: the most the lean moves any part of the pad, in logits")
+    g.add_argument("--ref", default="", help="the reference network for --step and for replayed windows (default: the checkpoint the run starts from)")
     g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")
     g.add_argument("--keep-min", type=float, default=30.0, help="minutes between checkpoints")
     return ap.parse_args(argv)

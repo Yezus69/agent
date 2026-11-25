@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from couch.agent.one import (BAND, BINS, CREDIT, DEPTH, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, OUTCOMES, STICK, WORLD, Cache,
                              Kept, Net, Places, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
-from couch.agent.one import HOLD, IMAG, LONG, PLACES, RECENT, STUCK, Ladder, where_at, where_loss
+from couch.agent.one import EASE_P, IMAG, PLACES, RATE, Progress, where_at, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 SPAN = 27  # a window length the tests share
@@ -509,6 +509,8 @@ def test_the_learner_keeps_the_play_that_first_stepped_on_a_rare_place_and_rehea
     for t in range(300):
         tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0)
     tp.went[:], tp.rung[:] = 0, 5
+    tp.rung[:, 0] = 4
+    tp.rung[60:240:6, 0] = 5  # thirty rises on to place 5 (the potential rounds from 4 to 5 and back)
     tp.went[60:240:6, 0] = 1.0
     tp.rung[250, 1], tp.went[250, 1] = 9, 1.0
     tp.meta["closed"] = True
@@ -544,49 +546,6 @@ def test_the_forecast_is_asked_what_the_pads_led_to_up_to_a_death_and_never_past
     assert valid[1, 0].all() and known[1, 0, :, dead].tolist() == [0, 0, 1, 1, 1] and not known[1, 0, :, hurt].any()
     assert valid[2, 0].tolist() == [True, False, False, False, False] and valid[3, 0].tolist() == [True, False, False, False, False] and not valid[4].any()
     assert outcomes(bt, torch.full((B, 1), L - 3))[0][0, 0].tolist() == [True, True, False, False, False]
-
-
-def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_a_loop_returns_what_it_paid():
-    lad, paid = Ladder(1), []
-
-    def see(r, n=1, lit=True, first=False, died=False):
-        for i in range(n):
-            paid.append(float(lad.step(np.array([r]), np.array([lit]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
-        return int(lad.at[0])
-
-    assert HOLD == 2 and LONG == 50 and STUCK == 60
-    assert see(0, 5, first=True) == 0 and see(1, 3) == 1 and sum(paid) == 0
-    assert see(2, 3) == 2 and see(3, 3) == 3 and see(4, 1) == 3 and see(4, 1) == 4 and sum(paid) == 3
-    assert see(9, 20) == 4 and see(0, 20) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
-    assert see(9, STUCK - 10) == 7 and sum(paid) == 6 and see(8, 2) == 7 and see(7, 1) == 7
-    assert see(8, 2) == 8 and see(0, 20) == 8 and see(9, 1, lit=False) == 8 and see(9, 2) == 9 and sum(paid) == 8 and RECENT == 50
-    assert see(0, 30) == 9 and see(7, LONG - 1) == 9 and see(7, 1) == 7 and sum(paid) == 6
-    assert see(8, 2) == 8 and see(9, 2) == 9 and see(10, 2) == 10 and sum(paid) == 9 and int(lad.top[0]) == 10
-    assert see(9, 2) == 9 and see(7, 1) == 9 and see(0, 60) == 9 and see(10, 5) == 9 and see(9, 1) == 9 and see(10, 2) == 10 and sum(paid) == 9
-    assert see(4, 3, died=True) == 4 and sum(paid) == 9 and see(5, 2) == 5 and sum(paid) == 10
-    assert see(12, 3, died=True) == 5 and see(6, 3) == 6 and sum(paid) == 10
-    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 15
-    lad, paid = Ladder(1), []
-    see(0, 2, first=True)
-    for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1):
-        see(r, 3)
-    assert int(lad.at[0]) == 1 and sum(paid) == 0
-
-
-def test_a_choice_on_the_ladder_pays_the_right_option_confirmed_two_steps_more_than_a_wrong_one_whatever_the_screen_opened_on():
-    # the star-select screen as leg 7 showed it at every course entry: a 4-tick dark run, ~11 lit ticks (the first before the stars show),
-    # a 3-tick dark run, the course. Stage 5 is the screen with the goal's option highlighted; any other option (or none yet) reads as the
-    # place before the choice (4), so the step on to the landing (6) is paid only from the right option
-    def entry(*screen):
-        lad, paid = Ladder(1), []
-        for r, n, lit in ((0, 2, True), (1, 3, True), (2, 3, True), (3, 3, True), (4, 20, True), (4, 4, False), *screen, (6, 3, False), (6, 30, True)):
-            for _ in range(n):
-                paid.append(float(lad.step(np.array([r]), np.array([lit]), np.array([not paid]), np.array([False]))[0]))
-        return sum(paid) - 3, int(lad.at[0])
-
-    right, wrong = entry((4, 2, True), (5, 9, True)), entry((4, 2, True), (5, 3, True), (4, 6, True))
-    fixed, stayed = entry((4, 2, True), (4, 3, True), (5, 6, True)), entry((4, 2, True), (4, 9, True))
-    assert right == (2.0, 6) and fixed == (2.0, 6) and wrong == (0.0, 4) and stayed == (0.0, 4)
 
 
 def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the_store_and_the_reading_and_its_frames_are_drawn_as_often_as_the_rest(tmp_path):
@@ -627,35 +586,6 @@ def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the
     s = torch.load(tmp_path / "out.pt", weights_only=False)
     w, b = s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"]
     assert float(w[4, 0]) == 3 and float(b[4]) == 3 and float(w[2, 0]) == 2 and float(w[3].abs().sum()) == 0 and float(b[3]) == -1 and list(s["stepped"][:5]) == [0, 1, 2, 0, 3]
-
-
-def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place_reading_on_the_same_goal_and_clears_it_for_a_new_one():
-    from couch.agent.one import follow
-    lad, paid = Ladder(1), []
-
-    def see(r, n=3, died=False, first=False):
-        for i in range(n):
-            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
-        return int(lad.at[0])
-
-    assert see(0, 2, first=True) == 0 and see(1) == 1 and see(2) == 2 and see(3) == 3 and sum(paid) == 2
-    lad.reset()
-    assert see(12, 3) == 0 and see(9, LONG - 3) == 0 and see(9, 3) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9
-    assert see(10) == 10 and sum(paid) == 3 and see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
-    net, stepped = Net("S"), np.arange(256)
-    with torch.no_grad():
-        net.where.eye[-1].weight.normal_()
-        net.where.eye[-1].bias.normal_()
-    w = net.where.eye[-1].weight.detach().clone()
-    assert follow(net, stepped, ("a star", ("x", "y")), ("a star", ("x", "pick", "y")), {"was": [0, 1, 0, 2]})
-    assert torch.equal(net.where.eye[-1].weight[3], w[2]) and float(net.where.eye[-1].weight[2].abs().sum()) == 0 and list(stepped[:5]) == [0, 1, 0, 2, 0]
-    w2 = net.where.eye[-1].weight.detach().clone()
-    assert not follow(net, stepped.copy(), ("a star", ("x", "q")), ("a star", ("x", "pick", "y")), {"was": [0, 1, 0, 2]}) and float(net.where.eye[-1].weight.abs().sum()) == 0
-    with torch.no_grad():
-        net.where.eye[-1].weight.copy_(w2)
-    assert not follow(net, stepped, ("a star", ("x", "pick", "y")), ("next star", ("u", "v")), {"was": [0, 1, 0, 2]})
-    assert float(net.where.eye[-1].weight.abs().sum()) == 0 and stepped.sum() == 0
-    assert int(net.where(torch.zeros(2, *GRID, K, dtype=torch.int8)).argmax(-1).max()) == 0
 
 
 def test_when_the_star_counter_rises_the_teacher_names_the_next_goal_and_writes_its_way_and_the_old_goals_frontier_clips_retire(tmp_path, monkeypatch):
@@ -1309,29 +1239,6 @@ def test_the_credit_head_names_the_drawn_button_that_was_paid_and_the_anchor_lea
     assert torch.allclose(leaned[..., :STICK].sum(-1), torch.ones(4, T), atol=1e-5) and torch.equal(tilted(played, torch.zeros_like(q["u"]))[..., STICK:], played[..., STICK:].clamp(1e-4, 1 - 1e-4))
 
 
-def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both_and_back_the_same_way():
-    lad, paid = Ladder(1), []
-
-    def see(r, n=1):
-        for _ in range(n):
-            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([False]), np.array([False]))[0]))
-        return int(lad.at[0])
-
-    lad.step(np.array([0]), np.array([True]), np.array([True]), np.array([False]))
-    lad.readable([1, 2, 4, 5])
-    assert see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 1
-    assert see(4, 3) == 4 and sum(paid) == 3 and see(5, 3) == 5 and sum(paid) == 4
-    assert see(4, 3) == 4 and see(2, 3) == 2 and sum(paid) == 1
-    lad.readable([1, 2, 3, 4, 5])
-    assert see(4, 10) == 2 and sum(paid) == 1 and see(3, 3) == 3 and see(4, 3) == 4 and sum(paid) == 3
-    plain = Ladder(1)
-    assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
-    plain.readable([])
-    assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
-    plain.readable([0, 3])
-    assert list(plain.nxt[:5]) == [3, 3, 3, 4, 5] and list(plain.prv[:6]) == [-1, 0, 1, 2, 3, 3]
-
-
 def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
@@ -1383,41 +1290,6 @@ def test_the_wonder_pay_is_paid_in_a_band_at_the_frontier_of_each_bodys_own_prog
     assert float(q0["awe"].abs().max()) == 0.0  # nothing is paid before the ladder reads a place
 
 
-def test_a_long_misread_moves_the_tracker_but_never_the_frontier():
-    lad = Ladder(1)
-
-    def see(r, n=1, first=False):
-        for i in range(n):
-            lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([False]))
-        return int(lad.at[0]), int(lad.top[0])
-
-    see(0, 2, first=True)
-    assert see(1, 3) == (1, 1) and see(2, 3) == (2, 2) and see(3, 3) == (3, 3)
-    assert see(9, STUCK + 2) == (9, 3)
-    assert see(10, 3) == (10, 10)
-
-
-def test_a_misread_jump_is_neither_paid_nor_charged_on_the_way_back_and_a_respawn_one_place_on_starts_the_tracker():
-    lad, paid = Ladder(1), []
-
-    def see(r, n=1, first=False, died=False):
-        for i in range(n):
-            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
-        return int(lad.at[0])
-
-    see(0, 2, first=True)
-    for k in range(1, 8):
-        see(k, 3)
-    assert int(lad.at[0]) == 7 and sum(paid) == 6
-    assert see(14, STUCK + 2) == 14 and sum(paid) == 6
-    assert see(7, LONG + 2) == 7 and sum(paid) == 6
-    assert see(14, STUCK + 2) == 14 and see(15, 3) == 15 and sum(paid) == 14
-    assert see(14, 3) == 14 and sum(paid) == 13
-    lad, paid = Ladder(1), []
-    see(0, 2, first=True)
-    assert see(1, 3) == 1 and see(2, 3, died=True) == 2 and sum(paid) == 0 and see(3, 3) == 3 and sum(paid) == 1
-
-
 def test_windows_are_drawn_more_often_where_the_ladder_place_is_rare_in_play(tmp_path):
     from scripts.one import Loader
     tp = Tape(tmp_path / "A0", 4, 2000, create=True)
@@ -1440,3 +1312,46 @@ def test_windows_are_drawn_more_often_where_the_ladder_place_is_rare_in_play(tmp
             loader.close()
         share = np.mean([b == 3 for _, b, _ in picks])
         assert lo <= share <= hi, (rare, share)
+
+
+
+def test_progress_pays_the_change_of_the_eased_soft_reading_rate_limited_and_starts_again_at_a_power_on_or_a_death():
+    pr = Progress(2)
+    lit, no = np.array([True, True]), np.array([False, False])
+    paid = [pr.step(np.array([5.0, 5.0]), lit, np.array([True, True]), no)]
+    assert np.all(paid[0] == 0) and np.allclose(pr.psi, 5.0)  # the first reading starts it: no pay
+    for _ in range(200):
+        paid.append(pr.step(np.array([9.0, 5.0]), lit, no, no))
+    w = np.array(paid)
+    assert w[:, 0].max() <= RATE + 1e-6 and abs(w[:, 0].sum() - 4.0) < 1e-3 and np.all(w[:, 1] == 0)  # rate-limited, and the steps add up to the change
+    assert pr.at[0] == 9 and pr.top[0] == 9
+    back = sum(float(pr.step(np.array([7.0, 5.0]), lit, no, no)[0]) for _ in range(200))
+    assert abs(back + 2.0) < 1e-3 and pr.top[0] == 9  # going back costs what it paid; the frontier stays
+    blip = sum(float(pr.step(np.array([7.0 + (20.0 if t == 3 else 0.0), 5.0]), lit, no, no)[0]) for t in range(100))
+    assert abs(blip) < 1e-3  # a one-tick misread far ahead pays nothing in the end
+    assert np.all(pr.step(np.array([1.0, 5.0]), np.array([False, True]), no, no) == 0) and np.allclose(pr.psi[0], 7.0)  # a dark tick holds it
+    pr.step(np.array([1.0, 5.0]), lit, no, np.array([True, False]))  # a death: the next reading starts it again
+    assert np.allclose(pr.psi[0], 1.0) and pr.top[0] == 9
+    pr.step(np.array([2.0, 5.0]), lit, np.array([True, False]), no)  # a power-on clears the frontier
+    assert pr.top[0] == 2 and EASE_P == 0.2
+
+
+def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were_played_with():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    torch.nn.init.normal_(net.u[-1].weight, std=0.01)
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        q = parts(net, th, bt, h, P, PRICES, 0.995)
+        base = torch.roll(probs(q["held"], net.floor), 2, dims=-2)
+    a = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.05)[1]
+    b = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.2)[1]
+    assert abs(a["kl_step"] - 0.05) < 0.01 and abs(b["kl_step"] - 0.2) < 0.04 and b["lean_k"] > a["lean_k"]
+    bt2 = dict(bt, mu=bt["mu"].clone())
+    bt2["mu"][..., :STICK] = torch.softmax(torch.randn(bt["mu"][..., :STICK].shape), -1)  # other played odds: the target does not move
+    c = rl_loss(net, th, bt2, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.05)[1]
+    assert abs(c["kl"] - a["kl"]) < 1e-5 and abs(c["kl_base"] - a["kl_base"]) < 1e-6
+    off = rl_loss(net, th, bt2, h, P, PRICES, ent_w=0.0, q=q)[1]
+    assert abs(off["kl"] - a["kl"]) > 1e-3 and "lean_k" not in off  # without a reference the old rule leans the played odds
