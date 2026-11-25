@@ -1495,3 +1495,17 @@ def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_th
         net.depth.far.fill_(0.0)
         q0 = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
     assert float(q0["awe"][0, behind].min()) > 0
+
+
+def test_a_long_misread_moves_the_tracker_but_never_the_frontier():
+    lad = Ladder(1)
+
+    def see(r, n=1, first=False):
+        for i in range(n):
+            lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([False]))
+        return int(lad.at[0]), int(lad.top[0])
+
+    see(0, 2, first=True)
+    assert see(1, 3) == (1, 1) and see(2, 3) == (2, 2) and see(3, 3) == (3, 3)
+    assert see(9, STUCK + 2) == (9, 3)
+    assert see(10, 3) == (10, 10)

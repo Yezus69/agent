@@ -277,7 +277,7 @@ class Ladder:
         self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)
         self.anywhere &= ~(start | jump | first)
-        self.top = np.maximum(self.top, self.at)
+        self.top = np.where(start | near, np.maximum(self.top, self.at), self.top)  # only a start or a step in order moves the frontier; a long misread moves the tracker alone
         return went.astype(np.float32)
 
 
