@@ -6,15 +6,15 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (11-25 13:50): hour 2 of the v2 chain - learning again 2.2x its frozen start, which was itself hour 1's end; 0 King stars.** Standing on the
-mountain path above 2,000 (telemetry, evaluation only): hour 2's learning 1.20 a body-hour (189 by 122 of 192 bodies) vs the frozen control 0.54 (hour 1's
-end); hour 1's learning 0.40, this morning's legs 0.04. Gates PASS both hours. Highest learner ~3,190 (place 19 by the ladder); the frozen control warped once
-(lower hollow -> 3,835-4,030, beside the King). Three findings since: (1) nothing above place 17 was placed and Astra sits at its 96% cap, so Claude Opus agents
-now answer the coach's own film question through `Relay` (couch/agent/s2.py; 117 rows filed, checked by telemetry height as evaluation of the teacher; ~124k
-tokens a film); (2) the place pay is a potential change discounted per tick, so a later fall is a cheaper fall and a paused game cannot fall - the fleet toggled
-START on 26% of mountain ticks (the owner's other session's analysis); (3) the reader was never shown the pause screen and misread it as places - 120 pause
-frames are now filed 'off the way'. Hour 3 (from 13:45, 40 min) adds the death charge; hour 4 will run either the life's-record pay (no future loss to defer)
-or rarity-tempered exploration (--bold, the other session's), decided on hour 3's START by place. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+**Latest (11-25 14:35): hour 3 of the v2 chain - learning doubled again; 0 King stars.** Standing on the mountain path above 2,000 (telemetry, evaluation
+only), learning fleet by the hour: 0.04 a body-hour this morning, 0.40 (hour 1), 1.20 (hour 2), 2.32 (hour 3, 246 by 129 of 192 bodies), each hour about
+2-3x its own frozen start (hour 3's control, hour 2's end: 1.14). Gates PASS every hour. START presses fell from 94 to 17 a body-minute (hour 3's control 30).
+Learners reach the lower hollow (2,683) and the shelf past it (places 17-18) routinely; highest ~3,190; the frozen control has warped twice (lower hollow ->
+3,835+, beside the King), the second time with full-resolution frames. Since 13:00: Claude Opus agents answer the coach's film question through `Relay`
+while Astra is capped (couch/agent/s2.py; ~200 rows filed, checked by telemetry height as evaluation of the teacher; ~60k tokens a film at effort high);
+the pause screen is taught as 'off the way' (120 frames, now half of place 0's reader draws) because a misread pause overview paid toggling START; the death
+charge ran in hour 3 (START fell under it). Hour 4 (from 14:27) changes only the pause draws; hour 5 candidate: --alive (keep the raw odds of unused acts -
+Z for the warp, B for the King's grab - within reach of the floor; they sank a logit an hour). Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
 
