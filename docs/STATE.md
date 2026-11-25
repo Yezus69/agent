@@ -70,6 +70,19 @@ model that cannot tell actions apart.
 - Dry run on leg 8's tapes (no bursts in them): the learner starts from leg 8 with its optimizer (4 groups carried, stamp cdfd3de77c70), 5.4 updates/s;
   futures from one moment differ by 1-2% of how moments differ, so delta stays at ~0.001 logits; the action contrast picks the real pads 72% of the time after
   two minutes (chance 12.5%).
+- **Leg 9 (32 minutes, stopped by hand; `runs/lab/One-practice/20261125/leg9`).** A five-reviewer adversarial review, still running at launch, found
+  imagination inert by construction: raw-unit advantages held by a full KL (at most ~0.1 logit against the credit head's ~1.2), and delta trained on the roll's
+  latent but read on another space. Fixed for leg 10 (below). Still measured: the action contrast picked the real pads 87%; futures from one moment came to
+  differ 5% of moments' spread (2.5% at minute 4); delta's credit agreed with what really happened at corr 0.031-0.034, as the real credit head does (0.033),
+  while leaning ~0.002 logits. **Learning bodies climbed above 2,000 2.8 times as often as the frozen control beside them** (51 climbs by 38 bodies in 81
+  body-hours, top 3,069, 11 by the plank, against 6 in 26.6, top 2,680, none by the plank; lock-step, by telemetry after the fact); bursting and non-bursting
+  bodies climbed alike (0.64 and 0.62 a body-hour), so varied play costs no progress. No summit. Training the roll with imagination's heads made the frame
+  forecast 15% worse and reshuffled where wonder fires; leg 10 lets only the action contrast teach the roll (`--model-roll 0`).
+- **Fixes for leg 10 (commits 87075c20..7eb8c2c8):** delta reads the brain's state everywhere; imagination stays near the policy and is converted to the
+  credit head's units where it leans real play (tilt x delta / sigma) times its trust (delta's running agreement with real outcomes over the credit head's),
+  capped at 2 logits; bursts no longer force the switch logits (holds are priced at the policy's own hold odds); the ladder steps over a place the reader cannot
+  read yet (the hollow had 2 placed files; the teacher's round in leg 9 brought it to 4); the wonder pay is withheld where the picture does not move (paused
+  frames change 0.9 token units a tick against 12.7 running; leg 8 paused 24% of its course ticks).
 
 ## What One is now (since 11-24)
 
