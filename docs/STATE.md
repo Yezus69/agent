@@ -49,22 +49,27 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
   3,150; 4 by the plank against 1 and 1). No summit (the King stands near 4,240). The real-time exam of leg 8's end is owed. During leg 8 itself the
   learning bodies climbed less than their frozen control (0.29 against 0.54 a body-hour), the reverse of leg 7: not explained.
 
-## Practice in imagination (11-25, card One-dream; built, gated, not yet trusted)
+## Practice in imagination (11-25, cards One-dream and One-practice)
 
-The learner can now practise in imagination (`couch/agent/one.py` `Imagine`, `reanalyse`; off by default: `--im-roots 0`). At real decisions it rolls the world
-model's latent 16 ticks under 27 alternative first decisions (the stick cell played, its two neighbours, cells by the played odds, each button flipped, the hold,
-the policy's own draw), with the policy continuing inside imagination through a bridge that reads the latent as the brain's state, under the actor's own hold
-and timing rules. It prices each ending (ladder steps, depth, objective, death, and a wonder-free critic) and turns the comparison into a bounded lean on the
-existing policy anchor. The lean is scaled by a trust factor read in the run on bodies the learner never trains on: the slope of the real advantage of each
-decision on what imagination said it was worth. Nothing imagined trains the eyes, brain, world model or old critic.
+**Why the first build could not work (R1022-R1024).** On 92,068 decisions of a frozen run, the world model's imagined alternatives did not predict which
+decision really did better: the roll, taught only along the policy's own pads, barely responds to a changed pad, because the fleet's play has almost no variety
+(about half of all ticks redraw, nine draws in ten land on one stick cell) and the brain's state already predicts the pads. No planner can improve a policy on a
+model that cannot tell actions apart.
 
-**It is not trusted yet (R1022-R1024).** The bridge works (error 0.5-0.6 of a copy's, the policy readable through it). On 92,068 decisions of a frozen run no
-learner read, single imagined branch values do not predict which decision really did better (slope 0.036 +- 0.037, clustered by body): the world model, trained only
-along the policy's own pads, barely responds to one changed decision. An action-contrast loss made it tell the real 16-tick pads from others 85-88% of the time (57%
-before) without fixing that. Imagination's credit head, which averages over states, does predict real advantages about as well as the real credit head (slope
-1.17 +- 0.42 against 0.45 +- 0.10, correlations 0.023 and 0.033), but no control tests it yet. The pre-registered 55% sign-agreement bar turned out unreachable even
-for the real head (50.3%), so that criterion needs replacing before the next read. By the rule
-set before the read, trust stays 0 and no leg ran on it. Offline gates: `scripts/dream_fit.py` (writes NET.gates.json).
+**The build (card `runs/lab/One-practice/20261125`):**
+- *Varied play* (`--explore`, learning actors only): temporally extended epsilon-greedy (Dabney et al. 2021). A body sometimes holds a uniformly drawn stick
+  cell, with the buttons its policy drew, for 1 to 32 ticks (zeta(2)). The tape marks the first tick as a forced draw (its true odds, for the off-policy
+  correction) and the rest as forced holds; the anchor and the credit score read the policy's own odds there. It feeds the world model what a pad does and
+  makes a body at the frontier try what its policy never would. `--explore-half 1`: even bodies only.
+- *A world model that must use the pads*: the action contrast in the learner (`--act`), and per-tick pay and survival heads (`im.rew`, `im.cont`) taught
+  along the real pads and into the roll.
+- *Dreamer's actor in the roll* (`--dream`): from real decisions the learner imagines 8 futures of 16 ticks each, the policy acting through the bridge plus
+  imagination's correction `im.delta`, priced by the roll's heads and the wonder-free critic. Delta learns by REINFORCE against the other futures of the same
+  moment (a roll blind to the pads gives every future the same return and delta nothing) and a KL to the policy; it leans the real policy's anchor (capped at
+  2 logits). Nothing gates it: it stays near zero until the model tells actions apart, and real play corrects what it gets wrong.
+- Dry run on leg 8's tapes (no bursts in them): the learner starts from leg 8 with its optimizer (4 groups carried, stamp cdfd3de77c70), 5.4 updates/s;
+  futures from one moment differ by 1-2% of how moments differ, so delta stays at ~0.001 logits; the action contrast picks the real pads 72% of the time after
+  two minutes (chance 12.5%).
 
 ## What One is now (since 11-24)
 

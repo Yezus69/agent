@@ -18,10 +18,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Ladder, Net, Places, Tape,
-                             TwoHot, bridge_loss, depth_loss, depths, forecast_loss, parts, trust_beta, trust_update,
-                             follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs, publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash,
-                             where_loss)
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
+                             Tape, TwoHot, act_loss, bridge_loss, depth_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs,
+                             publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH) + IM_GROUPS
 
@@ -142,6 +141,8 @@ def _play(a):
     pool = Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
+    if a.explore > 0 and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--explore is for learning actors only: an exam or a control plays its policy as it is")
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -156,6 +157,7 @@ def _play(a):
     planners = (torch.arange(n, device=dev) % 2 == 0).float() if a.plan_half else torch.ones(n, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     ladder = Ladder(n)
+    bursts = Bursts(n, a.explore, a.explore_max, a.seed, bool(a.explore_half)) if a.explore > 0 else None
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
@@ -227,9 +229,14 @@ def _play(a):
             went = ladder.step(read, lit, first, died)
             acc["went"] += float(went.sum())
             pa, sw = sample(lg, gen, net.floor)
-            fresh = sw.cpu().numpy()
+            fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
+            mu = None
+            if bursts is not None:
+                mu = probs(lg, net.floor).cpu().numpy().astype(np.float16)
+                pa, fresh, busy = bursts.step(pa, fresh, mu)
+                acc["burst_ticks"] += int(busy.sum())
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
-            hp = np.where(fresh[:, None], pa.cpu().numpy(), prev_pad).astype(np.uint8)
+            hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
@@ -251,7 +258,7 @@ def _play(a):
             if tape is not None:
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
-                tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
+                tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16) if mu is None else mu, m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
                           lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8))
             if shown is not None:
                 archive.add(t, shown, applied, first)
@@ -282,7 +289,8 @@ def _play(a):
                 print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
-                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
+                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS} \
+                    | ({"burst_ticks": acc["burst_ticks"]} if bursts is not None else {})
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -319,9 +327,8 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, held=None, holdout=0):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
-        self.held, self.holdout = held, holdout
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -330,7 +337,7 @@ class Loader:
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
         fronts = self.front.ready()
         k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
-        picks = pick_windows(live, self.rng, B - k - f, T, P, held=self.held, holdout=self.holdout) if live else None
+        picks = pick_windows(live, self.rng, B - k - f, T, P) if live else None
         if picks is None:
             return None
         return stack_windows(list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] +
@@ -366,29 +373,6 @@ class Loader:
         self.pool.shutdown(wait=False)
 
 
-@torch.no_grad()
-def trust_read(net, th, live, rng, B, T, P, prices, a, adv_sd, gen, dev, half):
-    """One read of imagination's trust on windows of the held-out bodies (never trained on): at each root, what the imagined branches say the taped decision was worth
-    (x1) and what the imagined-credit head applies (x2), against the realised wonder-free advantage there (y). Updates the slopes and beta."""
-    picks = pick_windows(live, rng, B, T, P, held=True, holdout=a.im_holdout) if live else None
-    if not picks:
-        return {}
-    bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([read_window(*p, T, P) for p in picks]).items()}
-    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-        h = unroll(net, bt)
-        depth = depths(net, bt)
-        q = parts(net, th, bt, h, P, prices, a.gamma, depth, track=False)
-        aux = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd, depth, a.tilt, q=q, roots=2 * a.im_roots, gen=gen, keep=True, cells=a.im_cells)[2]
-    if aux is None or len(aux["y"]) < 8:
-        return {}
-    trust_update(net, 0, aux["x1"].float(), aux["y"].float(), aux["cluster"])
-    trust_update(net, 1, aux["x2"].float(), aux["y"].float(), aux["cluster"])
-    beta = trust_beta(net)
-    st = net.im.stats
-    return {"im_read_roots": float(len(aux["y"])), "im_slope_branch": float(st[0, 6]), "im_se_branch": float(st[0, 7]), "im_slope_head": float(st[1, 6]), "im_se_head": float(st[1, 7]),
-            "im_beta_read": beta}
-
-
 def learn(a):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
@@ -408,11 +392,9 @@ def learn(a):
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
         raise SystemExit("a weight of the network belongs to no learning group")
-    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.pi_lr)
+    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.dream_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
-    if a.imagine > 0 and (a.im_roots <= 0 or a.im_holdout <= 0):
-        raise SystemExit("--imagine needs --im-roots > 0 (imagination computed) and --im-holdout > 0 (its trust read on held-out bodies)")
     if "opt" in s0 and any(not k.startswith(IMAG) for k in fresh) and not a.fresh_opt:
         raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
     if "opt" in s0 and all(k.startswith(IMAG) for k in fresh):
@@ -424,9 +406,7 @@ def learn(a):
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     gen_im = torch.Generator(device=dev).manual_seed(a.seed + 7)  # imagination draws its own numbers: the rest of the update is the same with it on or off
-    if a.im_holdout <= 0:
-        net.im.beta.zero_()  # no held-out read, no trust: a beta carried in the checkpoint must not lean a whole run unchecked
-    held_out = (lambda b: a.im_holdout > 0 and int(b) % a.im_holdout == a.im_holdout - 1)
+    practice = a.dream > 0 or a.act > 0
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()
     loaded.mem.flatten_parameters()
@@ -467,8 +447,6 @@ def learn(a):
             rows, budget = rows + new, budget + a.ratio * new
             for b in np.flatnonzero(hi > lo):
                 r = np.arange(lo[b], hi[b])
-                if held_out(b):
-                    continue
                 for at in r[np.asarray(tp.read("ev", r % tp.c, b))[:, 0] > 0]:
                     if kept.offer(tp, int(b), int(at), P + 4 * T):
                         jsonl(run / "learn.jsonl", {"kept_objective": name, "body": int(b), "at": int(at)})
@@ -494,8 +472,8 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, held=False if a.im_holdout > 0 else None, holdout=a.im_holdout)
-    acc, cnt, last_read, misses = collections.Counter(), 0, {}, 0
+    loader = Loader(tapes, kept, front, rng, B, T, P)
+    acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
             if time.time() - t_scan >= 20:
@@ -512,13 +490,14 @@ def learn(a):
                     l_d, depth, st_d = depth_loss(net, bt)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
                     q = parts(net, th, bt, h, P, prices, a.gamma, depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt, q=q, w_im=a.imagine, budget=a.im_budget,
-                                          roots=a.im_roots, gen=gen_im, cells=a.im_cells)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget)
                     l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth, q=q)
-                    l_b, st_b = bridge_loss(net, th, h, bt, P, gen=gen_im) if a.im_roots > 0 else (0.0, {})
+                    l_b, st_b = bridge_loss(net, th, h, bt, P, q, gen=gen_im, roll=True) if practice else (0.0, {})
+                    l_a, st_a = act_loss(net, h, bt, P, gen=gen_im) if a.act > 0 else (0.0, {})
+                    l_dr, st_dr = dream_loss(net, th, h, bt, P, q, a.gamma, a.lam, gen_im, a.dream_roots, a.dream_samples) if a.dream > 0 else (0.0, {})
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
-                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w + l_b
+                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w + l_b + a.act * l_a + l_dr
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -531,15 +510,9 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_d | st_rl | st_p | st_w | st_b | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
-                                 | {f"g_{n}": norms[4 + i] for i, n in enumerate(("im_bridge", "im_pay", "im_vx", "im_ux"))}).items():
+                    for k, v in (st | st_d | st_rl | st_p | st_w | st_b | st_a | st_dr | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
+                                 | {f"g_{n}": norms[4 + i] for i, n in enumerate(("im_bridge", "im_vx", "im_model", "im_delta"))}).items():
                         acc[k] += v
-                    if a.im_roots > 0 and a.im_holdout > 0 and updates % a.im_read == 0:
-                        read = trust_read(net, th, live, rng, B, T, P, prices, a, adv_sd or 1.0, gen_im, dev, half)
-                        misses = 0 if read else misses + 1
-                        if misses >= 3:
-                            net.im.beta.zero_()  # no read can be made (too few held-out bodies or roots): no trust
-                        last_read = read or last_read
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
             else:
@@ -553,8 +526,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} \
-                    | {k: round(v, 5) for k, v in last_read.items()} | ({"im_beta_now": round(float(net.im.beta), 5)} if a.im_roots > 0 else {})
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
@@ -593,6 +565,9 @@ def args(argv=None):
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
     g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies look ahead, so the odd ones are the same session's control")
+    g.add_argument("--explore", type=float, default=0.0, help="varied play (learning actors only): the chance a tick that a body not in a burst starts one, holding a stick cell drawn uniformly (with the buttons its policy drew) for a zeta(2) number of ticks; the tape marks it so the learner corrects for it and never anchors the policy on it (0: none)")
+    g.add_argument("--explore-max", type=int, default=32, help="the longest burst, in ticks")
+    g.add_argument("--explore-half", type=int, default=0, help="1: only the even-numbered bodies burst, so the odd ones are the same session's comparison")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
@@ -614,12 +589,12 @@ def args(argv=None):
     g.add_argument("--pi-lr", type=float, default=5e-5, help="policy and credit head; at the critic's rate the credit head fits a short tape's noise as fast as its signal")
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
-    g.add_argument("--imagine", type=float, default=0.0, help="how much of imagination's lean reaches the policy (it is also scaled by the trust beta; 0: imagination is computed but leans nothing)")
-    g.add_argument("--im-roots", type=int, default=0, help="real decisions per window imagined at (27 branches each, 16 ticks, the policy continuing through the bridge); 0: no imagination")
-    g.add_argument("--im-budget", type=float, default=2.0, help="the most imagination may lean any part of the pad, in logits")
-    g.add_argument("--im-cells", type=int, default=16, help="stick cells imagined at a root (the applied one, its neighbours, then by the played odds)")
-    g.add_argument("--im-read", type=int, default=40, help="updates between reads of imagination's trust on held-out bodies")
-    g.add_argument("--im-holdout", type=int, default=0, help="one body in this many is never trained on and reads imagination's trust (0: none; beta then stays 0)")
+    g.add_argument("--act", type=float, default=0.0, help="weight of the action contrast: from each start the real pads must explain the brain's real later state, read through the bridge, better than other starts' pads (a world model taught only along the policy's own pads can ignore them); with --act or --dream the bridge, rew and cont heads are taught along the real pads and into the roll")
+    g.add_argument("--dream", type=float, default=0.0, help="practice in imagination: from real decisions the learner imagines futures in its roll, the policy acting through the bridge with imagination's correction (delta) added, priced by the roll's pay and survival heads and the wonder-free critic; delta learns by REINFORCE with a leave-one-out baseline and a KL to the policy, and this much of it leans the real policy's anchor (0: none)")
+    g.add_argument("--dream-roots", type=int, default=32, help="real decisions a window imagines from")
+    g.add_argument("--dream-samples", type=int, default=8, help="futures imagined from each of them (the baseline leaves one out)")
+    g.add_argument("--dream-budget", type=float, default=2.0, help="the most imagination's correction may lean any part of the pad, in logits")
+    g.add_argument("--dream-lr", type=float, default=1e-4, help="learning rate of imagination's correction")
     g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
     g.add_argument("--clear-cursors", type=int, default=0, help="1: count every tape row as new (a dry run of the learner on tapes it has read before)")
     g.add_argument("--gamma", type=float, default=0.995)

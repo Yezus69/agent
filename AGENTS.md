@@ -190,10 +190,14 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     taken and the next goal and writes the way to it; the learner then clears its place reading, every actor starts its ladder over (`Ladder.reset`,
     `follow`) and the old goal's frontier clips retire; bodies play the next goal's act from the next run, when every actor starts from the lineage's
     save. The teacher says whether a star was taken and whether it was held; names are compared as it may rewrite them (`words`, `key`, `same`).
-  - Practice in imagination (since 11-25, off by default): `Imagine` in `couch/agent/one.py` (bridge, pay, vx, ux; `reanalyse` rolls 27 first decisions 16
-    ticks at real decisions, `lean_targets`, `trust_update`/`trust_beta`; `act_loss` makes the roll depend on the pads); learner flags `--im-roots`,
-    `--imagine`, `--im-holdout`, `--im-read`, `--im-budget`, `--im-cells`; `scripts/dream_fit.py` fits the heads and reads the gates (the choice test on a
-    frozen run no learner read). `--imagine` refuses to run without roots and held-out bodies; trust stays 0 until the held-out read earns it.
+  - Practice in imagination (since 11-25): varied play (`Bursts`, learning-actor flags `--explore`, `--explore-max`, `--explore-half`: temporally extended
+    epsilon-greedy, a uniformly drawn stick cell held for a zeta(2) number of ticks; a burst's first tick is taped as a forced draw and its rest as forced
+    holds, so the learner corrects for it and never anchors the policy on it; exams and controls refuse it); a world model that must use the pads
+    (`act_loss`, `--act`; with `--act` or `--dream` the bridge and the per-tick pay and survival heads `im.rew`, `im.cont` are taught along the real pads
+    and into the roll); and Dreamer's actor in the roll (`dream_loss`, `--dream`): from real decisions the learner imagines futures 16 ticks long, the
+    policy acting through the bridge plus imagination's correction `im.delta`, priced by `im.rew`, `im.cont` and the wonder-free critic `im.vx`; delta
+    learns by REINFORCE with a leave-one-out baseline (a roll blind to the pads gives it no push) and a KL to the policy, and leans the real policy's
+    anchor by `--dream` x delta, capped at `--dream-budget` logits. The single-decision branches and their trust reads of 11-25 morning are at 276782ca.
     The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.
