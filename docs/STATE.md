@@ -221,20 +221,24 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
   top of the fleet's play. `coach.py check --ckpt NET` says before a launch whether a learner would keep the checkpoint's place reading or clear it (exit 1).
 - **At the frontier the teacher watches lives, not moments** (`coach.py films --run LEG`). Asked about 12 single 6 s moments at the top it was sure of 6, none
   on the mountain (half the frames are pause overviews; the fine places differ only by their order). Shown 28 lives of legs 19-20 as films in time order it
-  was sure of 220 of 271 rows; by telemetry after the fact their median heights rise with the place named (10: 1,022; 11: 1,012; 12: 1,085; 13: 1,285;
+  was sure of 222 of 271 rows (220 filed; two ended on a dark tick); by telemetry after the fact their median heights rise with the place named (10: 1,022; 11: 1,012; 12: 1,085; 13: 1,285;
   14: 1,810; 15: 2,005). Lives are picked from the tape's own fields by a climb in the ladder's order (the lives that held the top longest were a body in
   the moat and one paused on the lawn). An answer the teacher is not sure of is never filed.
 - **The reader's record against the teacher** (`agree.json`, scored on frames before they teach it): where the reader reads a place 10-15 it agrees within
-  one place on 98 of 106 film rows; where its main reading is "off the way" the teacher puts the frame on the way 51 times of 96. Progress holds its
-  potential on those ticks, so about half of the on-the-way frontier ticks paid nothing until these labels were fitted. `snap` now asks in proportion to
-  how often the reader has been wrong where a moment reads (46 moments a round instead of 60 on leg 19's play).
+  one place on 98 of 106 film rows; where its main reading (argmax, the end networks of legs 19 and 20) is "off the way" the teacher puts the frame on
+  the way 51 times of 96 (39 of them at places 10-11, the upper field and the mountain's foot). Progress holds its potential where "off the way" is the
+  main reading; how much pay that withheld was not measured. `snap` now asks in proportion to how often the reader has been wrong where a moment reads
+  (46 moments a round instead of 60 on leg 19's play).
 - **The debrief** (`coach.py debrief --run LEG`, between legs; the blind `refine` is gone): the teacher reviews the run's films together, writes notes with
   counts that stand before every later question, and rewrites the list where the lives stall, from what it saw. First debrief (leg 20, 12 lives, 25k
   tokens): 5 of 12 turn back on the lower mountain road rather than fall, 3 leave the dirt over the outer edge at the unrailed bend, 2 are stopped by a
   ball on the shelf, 4 take damage in the ball trough by the fence, 1 exits to the lobby; the stall is place 14; the looks of 14-16 were rewritten from
-  the films. The same places in better words hold at once; new places are staged (`staged.json`) and `coach.py land` applies them between legs, after which
-  every network that plays on is shifted (`coach.py shift`).
-- The teacher opens a sheet of its folder by name; its shell does not start on this box. Not yet run: `films` on a chain hour, and `land` on a real split.
+  the films. The same places in better words hold at once; new places are staged (`staged.json`) and `coach.py land` applies them between legs, by hand,
+  after which every network that plays on is shifted (`coach.py shift`); `land` asks nothing (a split place's frames wait in pending for the next films).
+  `confirm` rehearses a frontier clip on the teacher's place as before and files the place only when the teacher is sure of it.
+- The teacher opens a sheet of its folder by name; its shell does not start on this box. Not yet run: `films` on a chain hour (a tape written under Progress),
+  and `land` on a real split. 409 single moments still wait in pending from the capped hours; asked, they would cost about 500k tokens and the mountain ones
+  mostly come back unsure; at the cap the loop now stops snapping once a round's worth waits.
 - **Unsolved:** before the first star the debrief's only outcomes are deaths and the teacher's own reading of the frames. Telemetry may grade it afterwards
   and may not feed it (H1).
 
@@ -260,7 +264,7 @@ TEACH=1 TEACH_ARGS="--n 48 --far 12 --screen 12 --closes 20 --round 30 --windows
 ~/venvs/gpu/bin/python scripts/coach.py fit --ckpt CKPT --out OUT  # fit the place reading on the store (the learner also fits it live)
 ~/venvs/gpu/bin/python scripts/coach.py films --run LEG --lives 12 --know medium   # the teacher watches a finished run's frontier lives as films and places them row by row (~14k tokens a life)
 ~/venvs/gpu/bin/python scripts/coach.py debrief --run LEG          # it reviews those films: notes, the stall, a rewritten list there (new places are staged, not landed)
-~/venvs/gpu/bin/python scripts/coach.py land                       # between legs: apply a staged ladder, then shift every network that plays on
+~/venvs/gpu/bin/python scripts/coach.py land                       # between legs, by hand: apply a staged ladder, then shift every network that plays on
 ~/venvs/gpu/bin/python scripts/coach.py check --ckpt CKPT          # before a launch: would a learner keep this checkpoint's place reading? (exit 1: cleared)
 ~/venvs/gpu/bin/python scripts/coach.py stages                     # the teacher names the choice screens on the way; the store is renumbered (old goal kept)
 ~/venvs/gpu/bin/python scripts/coach.py shift --ckpt CKPT --out OUT  # carry a network's place reading over to the renumbered ladder (--on before for an unstamped one), then fit

@@ -789,8 +789,8 @@ def confirm(a):
                 r, f, fs = part[int(e["row"]) - 1]
                 at, claimed = int(e["at"]), int(r["place"])
                 # the frame shown ends up to 19 ticks before the step: within one place, except on a choice, where the place before is the wrong option
-                sure = bool(e.get("sure", True))  # a placement the teacher is not sure of confirms nothing and is not filed
-                ok = sure and at >= max(1, claimed - (0 if choice(places, claimed) else 1))
+                sure = bool(e.get("sure", True))  # a clip is rehearsed on the teacher's place as before; only a place it is sure of is filed for the reader
+                ok = at >= max(1, claimed - (0 if choice(places, claimed) else 1))
                 f.with_suffix(".ok" if ok else ".no").write_text(json.dumps({"claimed": claimed, "at": at, "place": e["place"], "sure": sure}))
                 out["ok" if ok else "no"] += 1
                 if not sure:
@@ -1003,9 +1003,11 @@ def debrief(a):
 
 
 def land(a):
-    """Apply the ladder the debrief staged: the frames placed on the rewritten places go back to the teacher (pending), the store is renumbered, and with --n the
-    teacher places them again on the finer ladder. Run it only when nothing plays on the old numbers (between legs); afterwards every network that plays on
-    (the next leg's start, a reference, a control) is carried over with coach.py shift, or check refuses it."""
+    """Apply the ladder the debrief staged, by hand: the frames placed on the rewritten places go back to pending and the store is renumbered. Run it only when
+    nothing plays on the old numbers (between legs); afterwards every network that plays on (the next leg's start, a reference, a control) is carried over
+    with coach.py shift, or check refuses it. Nothing is asked here: a place split in two is unreadable until it holds NAMED frames again, and on a long climb
+    single moments mostly come back unsure, so its frames are best placed by the next films (or by coach.py ask, watching what comes back). Not yet run on a
+    real split (11-25)."""
     store = Path(a.store)
     if not (store / "staged.json").exists():
         raise SystemExit("no ladder is staged")
@@ -1021,10 +1023,8 @@ def land(a):
         (store / "goal.tmp").write_text(json.dumps(now, indent=1))
         os.replace(store / "goal.tmp", store / "goal.json")
         (store / "staged.json").rename(store / f"staged-{time.strftime('%m%d%H%M%S')}.json")
-    print(json.dumps({"places": [p["name"] for p in st["places"]], "was": st["was"], "requeued": back, "set_aside": lost, "relabelled": moved,
-                      "then": "coach.py shift --ckpt NET --out NET2 for every network that plays on (check tells)"}), flush=True)
-    if back and a.n > 0:
-        ask(SimpleNamespace(**(vars(a) | {"n": back, "only": names})))
+    print(json.dumps({"places": [p["name"] for p in st["places"]], "was": st["was"], "requeued_to_pending": back, "set_aside": lost, "relabelled": moved,
+                      "then": "coach.py shift --ckpt NET --out NET2 for every network that plays on (check tells); the requeued frames wait for films or ask"}), flush=True)
 
 
 def shift(a):
@@ -1222,9 +1222,10 @@ def loop(a):
             full, meter = capped(a)
         except Exception as why:
             full, meter = True, repr(why)[:200]
+        waits = len(list((Path(a.store) / "pending").glob("*.npz")))
         if full:
-            print(json.dumps({"capped": meter, "cap": a.max_weekly, "kept": "the top of the fleet's play only"}), flush=True)
-        for step in ((snap,) if full else (progress, confirm, snap, ask)):
+            print(json.dumps({"capped": meter, "cap": a.max_weekly, "kept": "the top of the fleet's play only" if waits < a.n else "nothing more", "pending": waits}), flush=True)
+        for step in (((snap,) if waits < a.n else ()) if full else (progress, confirm, snap, ask)):  # a round's worth already waits: single moments age, and films place the frontier
             try:
                 step(SimpleNamespace(**(vars(a) | {"frontier": full})))
             except (SystemExit, Exception) as why:
