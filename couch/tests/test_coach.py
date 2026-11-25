@@ -247,3 +247,19 @@ def test_a_frontier_clip_is_rehearsed_on_the_teachers_place_as_before_but_only_a
     front = run / "pool" / "front"
     assert (front / "a.ok").exists() and (front / "b.ok").exists() and json.load(open(front / "a.ok"))["sure"] is False
     assert [f.name for f in store.glob("front-*.npz")] == ["front-leg1-b.npz"]
+
+
+def test_shift_carries_every_per_place_count_a_checkpoint_keeps_as_the_learners_follow_does(tmp_path):
+    from couch.agent.one import Net
+    names, finer, was = ("lawn", "bridge", "hill", "top"), ("lawn", "bridge", "ledge", "hill", "top"), [0, 1, 2, 0, 3, 4]
+    goal = GOAL | {"know": GOAL["know"] | {"places": [{"name": n, "looks": "", "do": ""} for n in finer]}, "was": was}
+    (tmp_path / "goal.json").write_text(json.dumps(goal))
+    net = Net("S", ctx=32)
+    stepped, seen = np.arange(256), np.arange(PLACES, dtype=np.float64) * 10
+    torch.save({"net": net.state_dict(), "cfg": net.cfg, "ladder": (GOAL["star"], names), "stepped": stepped, "seen": seen}, tmp_path / "in.pt")
+    coach.shift(args(tmp_path, ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt"), on=""))
+    s = torch.load(tmp_path / "out.pt", weights_only=False)
+    a, b = stepped.copy(), seen.copy()
+    follow(SimpleNamespace(where=SimpleNamespace(eye=[torch.nn.Linear(4, PLACES)])), a, (GOAL["star"], names), (GOAL["star"], finer), goal, b)
+    assert list(s["stepped"]) == list(a) and list(s["seen"]) == list(b) and list(s["seen"][:6]) == [0, 10, 20, 0, 30, 40] and s["seen"].dtype == np.float64
+    assert tuple(s["ladder"][1]) == finer
