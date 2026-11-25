@@ -466,7 +466,7 @@ def films(a):
                 raise SystemExit(json.dumps({"asked_where_films_end": len(todo), "answered": sum(1 for x in got if x)}))
             ends = {part[int(e["row"]) - 1][0]: int(e["at"]) for part, ans in zip(parts, got, strict=True) for e in ans.get("rows", []) if 1 <= int(e["row"]) <= len(part) and 0 <= int(e["at"]) <= n}
             have = filed(store, goal)
-            new = {x[1]["whole"] for x in todo if ends.get(x[0], 0) > 0 and have[ends[x[0]]] < NAMED}
+            new = {x[1]["whole"] for x in todo if ends.get(x[0], 0) > 0 and have[ends[x[0]]] < max(NAMED, a.past)}
             todo = [x for x in todo if x[1]["whole"] in new]
         jobs = [(x, s2.ask(film_question(cfg["context"], goal, len(x[2]["ticks"]), x[1]["peak"], None if x[1]["death"] is None else (x[1]["death"] - x[2]["ticks"][-1][-1]) / 10.0, x[1]["every"], x[1]["small"],
                                          x[1].get("after", False)), x[3], schema=FILM, key=f"film-{x[0]}", scale=1, timeout=900)) for x in todo]
@@ -1337,7 +1337,7 @@ if __name__ == "__main__":
     ap.add_argument("--legs", nargs="*", default=[], help="debrief: the finished runs whose own-sense results the teacher is shown (default: the last six leg* folders beside --run)")
     ap.add_argument("--lives", type=int, default=12, help="films: the lives watched, those that held the furthest place longest")
     ap.add_argument("--dry", type=int, default=0, help="films: 1 writes the films to the store's films/ and asks nothing")
-    ap.add_argument("--past", type=int, default=0, help="films: 1 first asks, in one call, where each film ends, and has only the lives that end at a place the reader cannot read yet placed in full")
+    ap.add_argument("--past", type=int, default=0, help="films: N first asks where each of 4 x --lives films ends (its last row, 36 films a call), and has only the lives that end at a place with fewer than N placed files (at least the 3 a place needs to be read) placed in full")
     ap.add_argument("--frontier", type=int, default=0, help="snap: 1 keeps only the top of the fleet's play (top, beyond, front, far), as the loop does while the teacher's meter is at its cap")
     ap.add_argument("--kinds", default="", help="ask: only pending moments of these kinds (a comma list of top, beyond, far, front, even, wonder, unsure, screen)")
     ap.add_argument("--least", type=float, default=0.0, help="ask: only pending moments the place reader read at least this far along when they were picked")

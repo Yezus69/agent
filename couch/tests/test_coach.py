@@ -348,3 +348,8 @@ def test_asked_first_where_each_film_ends_the_teacher_places_in_full_only_a_life
     row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
     assert filed and all(int(np.load(f)["at"]) == 4 for f in filed) and row["placed"] == len(filed) and row["small_frames_at_places_already_read"] == 3
     assert row["ends"]["leg1-C0-1-1300"] == 4 and row["films"] == 1 and json.load(open(store / "films" / "leg1-C0-1-1300.json"))["small"] is True
+    asked.clear()
+    for f in store.glob("films/*.json"):
+        f.unlink()
+    coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=4))  # a place with 3 files is thinly read: with --past 4 the life that ends there is watched in full too
+    assert any(x["key"].startswith("film-leg1-C0-0-") for x in asked)
