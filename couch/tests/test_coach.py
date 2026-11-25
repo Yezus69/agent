@@ -167,7 +167,8 @@ def test_the_debrief_shows_the_teacher_the_films_and_its_notes_stand_before_late
     coach.land(args(store, n=0))
     goal = json.load(open(store / "goal.json"))
     assert [p["name"] for p in goal["know"]["places"]] == ["lawn", "bridge", "hill", "shelf", "top"] and goal["know"]["notes"] and not (store / "staged.json").exists()
-    assert int(np.load(store / "t.npz")["at"]) == 5 and not (store / "h.npz").exists() and coach.carries(coach.ladder_of(GOAL), coach.ladder_of(goal), goal) == "carried"
+    assert int(np.load(store / "t.npz")["at"]) == 5 and int(np.load(store / "h.npz")["at"]) == 3 and coach.carries(coach.ladder_of(GOAL), coach.ladder_of(goal), goal) == "carried"
+    assert not list((store / "pending").glob("*.npz"))
     with pytest.raises(SystemExit):
         coach.land(args(store, n=0))
 
@@ -263,3 +264,29 @@ def test_shift_carries_every_per_place_count_a_checkpoint_keeps_as_the_learners_
     follow(SimpleNamespace(where=SimpleNamespace(eye=[torch.nn.Linear(4, PLACES)])), a, (GOAL["star"], names), (GOAL["star"], finer), goal, b)
     assert list(s["stepped"]) == list(a) and list(s["seen"]) == list(b) and list(s["seen"][:6]) == [0, 10, 20, 0, 30, 40] and s["seen"].dtype == np.float64
     assert tuple(s["ladder"][1]) == finer
+
+
+def test_a_film_row_is_filed_only_when_the_teacher_is_sure_and_its_last_frame_shows_play(tmp_path, monkeypatch):
+    from couch.agent.one import Tape
+    run, store = tmp_path / "leg1", tmp_path / "store"
+    (run / "A0").mkdir(parents=True)
+    store.mkdir()
+    (store / "goal.json").write_text(json.dumps(GOAL))
+    tp = Tape(run / "pool" / "A0-x", 2, 3000, create=True)
+    T = 2000
+    rung = np.zeros((T, 2), np.int8)
+    rung[400:1600, 1] = np.repeat(np.arange(1, 5), 300)
+    rng = np.random.default_rng(0)
+    tp.tok[:T] = rng.integers(-100, 100, (T, 2, 15, 20, 64), dtype=np.int8)
+    tp.rung[:T], tp.lid[:T], tp.cut[:T], tp.lit[:T] = rung, 0, False, True
+    tp.head[:] = T
+    monkeypatch.setattr(coach, "archive", lambda actor: {0: ("f", 2, 20, 100)})
+    monkeypatch.setattr(coach, "shots_at", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
+    said = lambda key, text, imgs: {"rows": [{"row": i + 1, "place": "x", "at": 2, "sure": i != 1, "play": i != 2} for i in range(4)], "ended": "went on.", "why": "", "missing": ""}
+    asked = []
+    monkeypatch.setattr(couch.agent.s2, "S2", teacher(said, asked=asked))
+    coach.films(args(store, run=str(run), lives=1, mass=20, dry=0))
+    filed = sorted(store.glob("film-*.npz"))
+    row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
+    assert len(filed) == 2 and row["placed"] == 2 and row["set_aside_unsure"] == 2 and "play" in asked[0]["text"] and asked[0]["images"] >= 1
+    assert all(int(np.load(f)["at"]) == 2 and np.load(f)["tok"].shape == (10, 15, 20, 64) for f in filed)
