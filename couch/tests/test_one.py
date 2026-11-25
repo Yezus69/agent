@@ -760,7 +760,7 @@ def test_when_the_star_counter_rises_the_teacher_names_the_next_goal_and_writes_
 
         def ask(self, text, imgs, schema=None, key="", **kw):
             asked.append(key)
-            ans = {"star": {"taken": "Big Bob-omb on the Summit", "star": "Footrace with Koopa the Quick", "course": "Bob-omb Battlefield", "why": "same course"},
+            ans = {"star": {"star_taken": True, "taken": "Big Bob-omb on the Summit", "already_held": False, "star": "Footrace with Koopa the Quick", "course": "Bob-omb Battlefield", "why": "same course"},
                    "know": {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "course")], "not_the_way": [], "last_step": "race"},
                    "stages": {"stages": [{"after": "lawn", "name": "select", "looks": "star 2", "do": "A", "others": "another star"}]}}[key.rstrip("0123456789")]
             f = concurrent.futures.Future()
@@ -836,21 +836,28 @@ def test_the_teachers_unanswered_or_repeated_rises_never_move_the_goal_and_wait_
     with pytest.raises(SystemExit):
         coach.progress(a)
     assert json.load(open(run / "teach" / "objective.json")) == {}
-    replies[:] = [{"taken": "Big Bob-omb on the Summit", "star": "Shoot to the Island in the Sky", "course": "", "why": ""},
-                  {"taken": "Course 1: behind chain chomp\u2019s gate.", "star": "Shoot to the Island in the Sky", "course": "Bob-omb Battlefield", "why": ""},
-                  {"taken": "none", "star": "", "course": "", "why": ""}]
+    replies[:] = [{"star_taken": True, "taken": "Big Bob-omb on the Summit", "already_held": True, "star": "Shoot to the Island in the Sky", "course": "", "why": ""},
+                  {"star_taken": True, "taken": "Course 1: behind chain chomp\u2019s gate.", "taken_course": "BoB", "already_held": False, "star": "Shoot to the Island in the Sky",
+                   "course": "Bob-omb Battlefield", "why": ""},
+                  {"star_taken": False, "taken": "No star was taken", "already_held": False, "star": "Shoot to the Island in the Sky", "course": "", "why": ""}]
     with pytest.raises(SystemExit):
         coach.progress(a)
     assert json.load(open(run / "teach" / "objective.json")) == {"A0": 3} and json.load(open(store / "goal.json")) == goal and not replies
     with open(run / "A0" / "events.jsonl", "a") as fh:
         for t in (400, 500):
             fh.write(json.dumps({"kind": "objective", "tick": t, "body": 0, "at": t, "held": 3, "life": 2}) + "\n")
-    replies[:] = [{"taken": "Red Coins on the Floating Isle", "star": "Footrace With Koopa the Quick (Bob-omb Battlefield)", "course": "", "why": ""},
-                  {"taken": "Footrace with Koopa the Quick", "star": "footrace with koopa the quick", "course": "", "why": ""}]
+    replies[:] = [{"star_taken": True, "taken": "Red Coins on the Floating Isle", "already_held": False, "star": "Footrace With Koopa the Quick (Bob-omb Battlefield)", "course": "Course 1",
+                   "why": ""},
+                  {"star_taken": True, "taken": "Footrace with Koopa the Quick", "already_held": False, "star": "footrace with koopa the quick", "course": "", "why": ""}]
     with pytest.raises(SystemExit):
         coach.progress(a)
     after = json.load(open(store / "goal.json"))
     assert json.load(open(run / "teach" / "objective.json")) == {"A0": 4} and after["star"] == goal["star"] and after["held"] == goal["held"] + ["Red Coins on the Floating Isle"]
+    for left in (1, 0):
+        replies[:] = [{"star_taken": True, "taken": "Footrace with Koopa the Quick", "already_held": False, "star": "Footrace with Koopa the Quick", "course": "", "why": ""}]
+        with pytest.raises(SystemExit):
+            coach.progress(a)
+        assert json.load(open(run / "teach" / "objective.json")) == {"A0": 4 + (left == 0)}
 
 
 def test_a_confirmed_clip_files_only_the_frame_the_teacher_saw_and_a_choice_needs_its_own_number(tmp_path, monkeypatch):

@@ -32,8 +32,9 @@ STAGES = {"type": "object", "properties": {"stages": {"type": "array", "items": 
 KNOW = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}, "do": {"type": "string"}},
         "required": ["name", "looks", "do"], "additionalProperties": False}}, "not_the_way": {"type": "array", "items": {"type": "string"}}, "last_step": {"type": "string"}},
         "required": ["places", "not_the_way", "last_step"], "additionalProperties": False}
-NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "taken_course": {"type": "string"}, "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}},
-        "required": ["taken", "taken_course", "star", "course", "why"], "additionalProperties": False}
+NEXT = {"type": "object", "properties": {"star_taken": {"type": "boolean"}, "taken": {"type": "string"}, "taken_course": {"type": "string"}, "already_held": {"type": "boolean"},
+        "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}},
+        "required": ["star_taken", "taken", "taken_course", "already_held", "star", "course", "why"], "additionalProperties": False}
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 
 
@@ -48,17 +49,27 @@ def norm(s):
 
 
 def key(name, course=""):
-    """A star's name and course. A trailing bracket is the course unless the teacher gave another course, then it is part of the name."""
+    """A star's name and course. A trailing bracket is the course unless the teacher gave a course it cannot be (then it is part of the name)."""
     m = re.search(r"\(([^)]*)\)\s*$", str(name))
     bracket = words(m.group(1)) if m else ""
-    if course and bracket and bracket != words(course):
+    if course and bracket and not fits(bracket, words(course)):
         return words(re.sub(r"^\s*course[^:]*:\s*", "", str(name), flags=re.IGNORECASE)), words(course)
     return norm(name), words(course) or bracket
 
 
+GENERIC = {"course", "star", "act", "level", "world", "stage", "the", "of", "a"}
+
+
+def fits(c, d):
+    """Two courses (as words) that do not contradict each other: written two ways ('BoB', 'Course 1') they share a word or name no place at all;
+    'Jolly Roger Bay' and 'Dire, Dire Docks' do not."""
+    a, b = ({w for w in x.split() if w not in GENERIC and not w.isdigit()} for x in (c, d))
+    return not a or not b or bool(a & b) or any(u.startswith(v) or v.startswith(u) for u in a for v in b)
+
+
 def same(x, y):
-    """Two keys name the same star: the same name, and the same course whenever both give one."""
-    return bool(x[0]) and x[0] == y[0] and (not x[1] or not y[1] or x[1] == y[1])
+    """Two keys name the same star: the same name and courses that fit."""
+    return bool(x[0]) and x[0] == y[0] and (not x[1] or not y[1] or fits(x[1], y[1]))
 
 
 def ladder_of(goal):
@@ -125,10 +136,11 @@ def brief(context, goal):
 
 def what_next(context, goal):
     return (setting(context, goal) + " The player's star counter has just risen. The image shows that moment of the player's own play: four frames in time order, one every two seconds. Say which star "
-            "the player has just taken, by the name the game gives it (taken; \"none\" when the frames do not show a star being taken), and its course (taken_course). Then, counting that "
-            "star as held, say which star the player "
+            "the player has just taken, by the name the game gives it (taken), and its course (taken_course); star_taken false and taken \"none\" when the frames do not show "
+            "a star being taken; already_held true when it is one of the stars the player held before. Then, counting that star as held, say which star the player "
             "should go for next (star, by the name the game gives it, and course): the one that asks the least new ground and the fewest new skills beyond what getting the held stars has already "
-            "taught, and why. Answer with JSON {\"taken\": ..., \"taken_course\": ..., \"star\": ..., \"course\": ..., \"why\": ...}.")
+            "taught (never one already held), and why. Answer with JSON {\"star_taken\": ..., \"taken\": ..., \"taken_course\": ..., \"already_held\": ..., \"star\": ..., "
+            "\"course\": ..., \"why\": ...}.")
 
 
 def question(context, goal, n):
@@ -483,8 +495,9 @@ def relabel(store, goal, new, was, write_goal=True):
         save(f, **d)
         moved += 1
     if write_goal:
-        goal = goal | {"know": goal["know"] | {"places": new}, "was": was}
-        (store / "goal.tmp").write_text(json.dumps(goal, indent=1))
+        now = json.load(open(store / "goal.json"))
+        now = now | {"know": now["know"] | {"places": new}, "was": was}
+        (store / "goal.tmp").write_text(json.dumps(now, indent=1))
         os.replace(store / "goal.tmp", store / "goal.json")
     plan.unlink()
     if skipped:
@@ -565,13 +578,18 @@ def progress(a):
     store's new goal makes every learner clear its place reading and every actor start its ladder over; the old goal's frontier clips are retired. With no goal yet,
     the game's own first goal is written the same way. A rise is used up only once the teacher has answered it (a star taken that is not held already, and its next
     goal written, or nothing new); a rise it did not answer, or whose way it could not write, waits for the next round, and rises are taken in the order they came.
-    Bodies whose own save lacks the star taken still play the old act until their actor starts again with the lineage's save."""
+    Bodies whose own save lacks the star taken still play the old act until their actor starts again with the lineage's save (the next run); a rise the teacher keeps
+    answering without a usable next goal is used up after three tries and noted in rounds.jsonl."""
     from couch.agent.s2 import S2
     run, store = Path(a.run), Path(a.store)
     aim, cfg = store / "goal.json", load(a.game)["teach"]
     seen_at = run / "teach" / "objective.json"
     seen = json.load(open(seen_at)) if seen_at.exists() else {}
     goal = json.load(open(aim)) if aim.exists() else None
+    if (store / "relabel.json").exists():
+        raise SystemExit("a renumbering of the ladder waits to be finished (coach stages); star rises wait for it")
+    tried_at = run / "teach" / "tries.json"
+    tried = json.load(open(tried_at)) if tried_at.exists() else {}
     rises = []
     for actor in sorted(run.glob("A[0-9]*")):
         rows = [json.loads(x) for x in open(actor / "events.jsonl")] if (actor / "events.jsonl").exists() else []
@@ -598,18 +616,29 @@ def progress(a):
                 waiting.add(actor.name)
                 continue
             shown += 1
-            ans = s2.ask(what_next(cfg["context"], goal), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know, scale=1, timeout=900).result()
+            ans = s2.ask(what_next(cfg["context"], goal | {"held": goal.get("held", []) + extra}), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know,
+                         scale=1, timeout=900).result()
+            rid = f"{actor.name}:{i}"
+            tried[rid] = tried.get(rid, 0) + 1
             with open(store / "rounds.jsonl", "a") as fh:
                 fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
             if ans is None:
+                if tried[rid] >= 3:
+                    used[actor.name] = i + 1
+                    continue
                 break
             taken, star, aimed = key(ans["taken"], ans.get("taken_course", "")), key(ans["star"], ans.get("course", "")), key(goal["star"], goal.get("course", ""))
             named = ans["taken"].strip() + (f" ({ans['taken_course'].strip()})" if ans.get("taken_course", "").strip() and not re.search(r"\)\s*$", ans["taken"]) else "")
-            fresh = taken[0] not in ("", "none") and not any(same(taken, h) for h in held + [key(x) for x in extra])
-            if fresh and not (not star[0] or same(star, aimed) or same(star, taken) or any(same(star, h) for h in held)):
+            owned = held + [key(x) for x in extra]
+            fresh = bool(ans.get("star_taken")) and not ans.get("already_held") and taken[0] not in ("", "none") and not any(same(taken, h) for h in owned)
+            if fresh and not (not star[0] or same(star, aimed) or same(star, taken) or any(same(star, h) for h in owned)):
                 pass
+            elif fresh and same(taken, aimed) and tried[rid] < 3:
+                break                                  # the goal was taken but no next goal was named: asked again next round (three times at most)
             elif fresh and same(taken, aimed):
-                break                                  # the goal was taken but no next goal was named: asked again next round
+                used[actor.name] = i + 1                # the goal taken, three answers without a next goal: left for the owner (rounds.jsonl)
+                notes.append(f"goal taken by {rid}, no next goal named in {tried[rid]} answers")
+                continue
             else:
                 if fresh:
                     extra.append(named)  # another star taken, the goal stays: it is held now
@@ -620,6 +649,9 @@ def progress(a):
             except SystemExit as why:
                 notes.append(str(why))
             if new is None:
+                if tried[rid] >= 3:
+                    used[actor.name] = i + 1
+                    continue
                 break
             used[actor.name] = i + 1
         row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "also_held": extra, "notes": notes, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
@@ -655,6 +687,7 @@ def progress(a):
             os.replace(store / "goal.tmp", aim)
     seen_at.parent.mkdir(parents=True, exist_ok=True)
     seen_at.write_text(json.dumps(used))
+    tried_at.write_text(json.dumps(tried))
     if new is None:
         raise SystemExit("no new goal")
     print(json.dumps(row | {"places": [p["name"] for p in new["know"]["places"]]}), flush=True)
