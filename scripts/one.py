@@ -19,7 +19,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress, Reader,
-                             Tape, TwoHot, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
+                             Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, reads, repaid, rl_loss, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
@@ -146,7 +146,7 @@ def _play(a):
     senses = game.Senses(n, dev)
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True,
-                meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "record_pay": bool(a.record_pay)}) if tape_root is not None else None
+                meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "record_pay": bool(a.record_pay), "bold": float(a.bold)}) if tape_root is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
@@ -539,9 +539,14 @@ def learn(a):
                         read = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref, ref_odds = None, (own_policy(loaded, bt, P) if a.step > 0 else None)
+                    plain = None
+                    if bool((bt["bold"] > 1).any()) and seen.sum() > 0:  # a tape drawn boldly: the policy's own odds are taken back out of the taped ones, tick by tick, by the heat of its place
+                        with torch.no_grad():
+                            warm = torch.as_tensor(heat(seen, 2.0) - 1.0, device=dev, dtype=torch.float32)[bt["rung"][:, P:P + T].long().clamp(0, PLACES - 1)]
+                            plain = cooled(bt["mu"][:, P:P + T], 1.0 + (bt["bold"].float()[:, None] - 1.0).clamp(min=0.0) * warm, net.floor)
                     if ref_odds is not None:  # a window played far from the reference (an old rehearsal clip) is neither leaned nor credited; its taped odds still correct the critic
                         with torch.no_grad():
-                            m = bt["mu"][:, P:P + T].float()
+                            m = bt["mu"][:, P:P + T].float() if plain is None else plain
                             tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
                             far = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1) > a.far_kl
                             bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
@@ -563,7 +568,7 @@ def learn(a):
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w

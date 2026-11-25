@@ -360,7 +360,7 @@ def test_a_tape_from_before_the_unification_gives_the_same_fields_and_no_policy_
     assert not tp.native and tp.key == "before" and tp.ready().tolist() == [95]
     win = read_window(tp, 0, 70, 8, 4)
     assert win["ev"].tolist() == [[0, 0, 0]] * 4 + [[1, 0, 0], [0, 2, 0], [0, 0, 1]] + [[0, 0, 0]] * 6 and not win["pg"]
-    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg"}
+    assert set(win) == set(FIELDS) - {"m"} | {"m0", "pg", "bold"} and float(win["bold"]) == 1.0
     with pytest.raises(ValueError, match="frame tokens"):
         Tape(old_tape(tmp_path / "blind", tokens=False))
     with pytest.raises(ValueError, match="review"):
@@ -1346,3 +1346,18 @@ def test_a_kept_clip_is_drawn_by_how_rare_the_place_it_ends_at_is_in_play(tmp_pa
     except Exception:
         pass
     assert drawn and drawn[0] is not None and drawn[0][0] > 10 * drawn[0][1]            # the clip that ends at the edge of the fleet's play is drawn many times as often
+
+
+def test_a_bold_draws_tape_keeps_the_odds_drawn_from_and_the_learner_takes_the_policys_own_odds_back_out_of_them():
+    from couch.agent.one import cooled, tempered
+    floor = 0.002
+    logits = torch.randn(64, NA + 1, generator=torch.Generator().manual_seed(1)) * 3
+    logits[:, STICK + 2] = -7.5                                                       # Z near the floor, as the guard holds it
+    temp = torch.linspace(1.0, 2.0, 64)
+    own, drawn = probs(logits, floor), probs(tempered(logits, temp), floor)
+    back = cooled(drawn, temp, floor)
+    assert torch.equal(drawn[:, :STICK], own[:, :STICK]) and torch.equal(drawn[:, NA], own[:, NA])   # the stick and the switch are not tempered
+    assert float(drawn[-1, STICK + 2]) > 5 * float(own[-1, STICK + 2])               # at 2 a button near the floor is drawn several times as often
+    assert torch.allclose(back, own, atol=2e-5) and torch.allclose(cooled(own, torch.ones(64), floor), own, atol=1e-6)
+    half = cooled(drawn.half(), temp, floor)                                          # as taped, in half precision
+    assert float((half[:, STICK:NA] - own[:, STICK:NA]).abs().max()) < 5e-3 and float((half[:, STICK + 2] - own[:, STICK + 2]).abs().max()) < 5e-4

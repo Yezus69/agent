@@ -249,6 +249,11 @@ def tempered(logits, temp):
     return torch.cat([logits[..., :STICK], logits[..., STICK:NA] / temp[..., None], logits[..., NA:]], -1)
 
 
+def cooled(odds, temp, floor=0.01):
+    b = ((odds[..., STICK:NA].float() - floor) / (1 - 2 * floor)).clamp(1e-9, 1 - 1e-9)
+    return torch.cat([odds[..., :STICK].float(), (1 - 2 * floor) * torch.sigmoid(torch.logit(b) * temp[..., None]) + floor, odds[..., NA:].float()], -1)
+
+
 class Progress:
     """Each body's progress on the goal's ladder: the place reader's soft reading (the expected place under its odds), eased (EASE_P a tick) and rate-limited
     (RATE places a tick). The pay is the change of that potential, both signs: going back and forth nets nothing, a fall costs what was gained, a brief misread
@@ -866,7 +871,7 @@ def left_pad(win, L):
     n = L - len(win["lit"])
     if n <= 0:
         return win
-    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"])}
+    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"]), "bold": win.get("bold", np.float32(1.0))}
     for k, v in win.items():
         if k in out:
             continue
@@ -902,7 +907,7 @@ def pick_windows(tapes, rng, B, T, P):
 
 def read_window(tp, b, s, T, P):
     rows = np.arange(s - P, s + T + 1) % tp.c
-    return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native}
+    return {k: np.asarray(tp.read(k, rows, b)) for k in FIELDS if k not in ("m", "tok")} | {"tok": tp.frames(rows, b), "m0": np.asarray(tp.m[rows[1], b]), "pg": tp.native, "bold": np.float32(tp.meta.get("bold", 1.0))}
 
 
 def stack_windows(wins):
@@ -940,7 +945,7 @@ class Kept:
             return False
         tmp = name.with_suffix(".tmp")
         with tmp.open("wb") as f:
-            np.savez(f, pg=tp.native, **clip)
+            np.savez(f, pg=tp.native, bold=np.float32(tp.meta.get("bold", 1.0)), **clip)
         tmp.replace(name)
         self.files.append(name)
         return True
@@ -949,12 +954,12 @@ class Kept:
         files = self.ready() if files is None else files
         with np.load(files[rng.integers(len(files)) if odds is None else rng.choice(len(files), p=odds)]) as z:
             clip = {k: z[k] if k in z.files else np.zeros((len(z["lit"]),) + FIELDS[k][0], FIELDS[k][1]) for k in FIELDS}
-            pg = bool(z["pg"])
+            pg, bold = bool(z["pg"]), np.float32(z["bold"]) if "bold" in z.files else np.float32(1.0)
         clip["mu"] = wide_mu(clip["mu"])
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
         lo = max(0, end - L)
-        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg}, L)
+        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "bold": bold}, L)
 
 
 class Places:
@@ -1084,7 +1089,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
     ref = (mask over windows, odds): windows replayed from an earlier run, where
@@ -1107,7 +1112,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     credit = adv / max(adv_sd, 0.05 * min(paid)) if paid else torch.zeros_like(adv)
     own_odds = probs(q["held"], net.floor).detach()
     burst = logged & q["sw"] & ((mu[..., NA] - DRAWN).abs() < 1e-3)
-    played = torch.where(logged[..., None], torch.where(burst[..., None], torch.cat([own_odds[..., :NA], mu[..., NA:]], -1), mu), own_odds)
+    played = torch.where(logged[..., None], torch.where(burst[..., None], torch.cat([own_odds[..., :NA], mu[..., NA:]], -1), mu if plain is None else plain.float()), own_odds)
     if ref is not None:
         played = torch.where(ref[0][:, None, None], ref[1].float(), played)
     drew = q["sw"].float()
