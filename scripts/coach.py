@@ -565,8 +565,7 @@ def progress(a):
     store's new goal makes every learner clear its place reading and every actor start its ladder over; the old goal's frontier clips are retired. With no goal yet,
     the game's own first goal is written the same way. A rise is used up only once the teacher has answered it (a star taken that is not held already, and its next
     goal written, or nothing new); a rise it did not answer, or whose way it could not write, waits for the next round, and rises are taken in the order they came.
-    Bodies whose own save lacks the star taken play the old act until they hold it: actors merge every body's save with the lineage's every 15 minutes and each
-    game reboots from its save every 15 minutes, so within about half an hour."""
+    Bodies whose own save lacks the star taken still play the old act until their actor starts again with the lineage's save."""
     from couch.agent.s2 import S2
     run, store = Path(a.run), Path(a.store)
     aim, cfg = store / "goal.json", load(a.game)["teach"]
