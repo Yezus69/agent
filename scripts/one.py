@@ -257,7 +257,9 @@ def _play(a):
                         print(json.dumps({"policy_load_failed": repr(error)}), flush=True)
             if a.lineage and now - t_save >= 900:
                 t_save = now
-                print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
+                # every body's save gets the lineage's stars too, so a star one body took is held by every body after its next restart (a game reboot reads its save)
+                # (learning actors only: a frozen exam or control counts each body's own stars)
+                print(json.dumps({"t": t, "lineage_objectives": saves.merge(), "saves_given_the_lineage": len(saves.start()) if pool is not None and not a.frozen else 0}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
