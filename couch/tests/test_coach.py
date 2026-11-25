@@ -290,3 +290,61 @@ def test_a_film_row_is_filed_only_when_the_teacher_is_sure_and_its_last_frame_sh
     row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
     assert len(filed) == 2 and row["placed"] == 2 and row["set_aside_unsure"] == 2 and "play" in asked[0]["text"] and asked[0]["images"] >= 1
     assert all(int(np.load(f)["at"]) == 2 and np.load(f)["tok"].shape == (10, 15, 20, 64) for f in filed)
+
+
+def test_the_film_picker_watches_every_actor_that_keeps_a_tape_and_a_life_is_followed_while_it_stays_at_the_frontier(tmp_path, monkeypatch):
+    from couch.agent.one import Tape
+    run = tmp_path / "leg1"
+    for d in ("A0", "C0", "C1"):
+        (run / d).mkdir(parents=True)
+    (run / "A0.log").write_text("")
+    T = 1500
+    for path, hold in ((run / "pool" / "A0-x", 1100), (run / "C0" / "tapes" / "C0-y", 1500)):
+        tp = Tape(path, 1, 2000, create=True)
+        rung = np.zeros((T, 1), np.int8)
+        rung[300:900, 0] = np.repeat(np.arange(4, 10), 100)
+        rung[900:hold, 0] = 9                         # the control's body stays at the top to the end of the tape, the learner's leaves it at 1100
+        tp.rung[:T], tp.lid[:T], tp.cut[:T], tp.lit[:T] = rung, 0, False, True
+        tp.head[:] = T
+    monkeypatch.setattr(coach, "archive", lambda actor: {0: ("f", 1, 20, 75)})
+    assert [a.name for a, _ in coach.players(run)] == ["A0", "C0"]  # C1 keeps no tape
+    picked, top = coach.lives(run, 5, mass=20)
+    by = {x["actor"].name: x for x in picked}
+    assert top == 9 and set(by) == {"A0", "C0"} and by["A0"]["reach"] == by["C0"]["reach"] == 800
+    assert by["A0"]["end"] == by["C0"]["end"] == 1100 and by["A0"]["on"] == 1100 and by["C0"]["on"] == 1498
+
+
+def test_asked_first_where_each_film_ends_the_teacher_places_in_full_only_a_life_past_what_the_reader_reads_and_small_frames_teach_only_unread_places(tmp_path, monkeypatch):
+    from couch.agent.one import Tape
+    run, store = tmp_path / "leg1", tmp_path / "store"
+    (run / "C0").mkdir(parents=True)
+    store.mkdir()
+    (store / "goal.json").write_text(json.dumps(GOAL))
+    for k in (1, 2):
+        for i in range(3):
+            np.savez(store / f"old-{k}-{i}.npz", tok=np.zeros((1, 15, 20, 64), np.int8), at=np.int16(k), goal=GOAL["star"], ladder=coach.names_of(GOAL), place="", run="", actor="A0", body=0, t=0, kind="even")
+    tp = Tape(run / "C0" / "tapes" / "C0-x", 2, 3000, create=True)
+    T = 2000
+    rung = np.zeros((T, 2), np.int8)
+    rung[400:1000, 0], rung[1000:1300, 0] = 1, 2
+    rung[400:1600, 1] = np.repeat(np.arange(1, 5), 300)
+    tp.tok[:T] = np.random.default_rng(0).integers(-100, 100, (T, 2, 15, 20, 64), dtype=np.int8)
+    tp.rung[:T], tp.lid[:T], tp.cut[:T], tp.lit[:T] = rung, 0, False, True
+    tp.head[:] = T
+    monkeypatch.setattr(coach, "archive", lambda actor: {0: ("f", 2, 10, 200)})
+    monkeypatch.setattr(coach, "shots_at", lambda shots, body, ticks: [np.zeros((72, 96, 3), np.uint8)] * len(ticks))
+    asked = []
+
+    def said(key, text, imgs):
+        if key.startswith("ends-"):
+            return {"rows": [{"row": i + 1, "place": "x", "at": 4 if i == 0 else 2, "sure": i > 0} for i in range(8)]}
+        return {"rows": [{"row": i + 1, "place": "x", "at": 2 if i < 3 else 4, "sure": True, "play": True} for i in range(12)], "ended": "went on.", "why": "", "missing": ""}
+
+    monkeypatch.setattr(couch.agent.s2, "S2", teacher(said, asked=asked))
+    coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=1))
+    keys = [x["key"] for x in asked]
+    assert keys[0].startswith("ends-") and keys[1:] == ["film-leg1-C0-1-1300"] and "small recording" in asked[0]["text"] and "small recording" in asked[1]["text"] and "1 second apart" in asked[1]["text"]
+    filed = sorted(store.glob("film-*.npz"))
+    row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
+    assert filed and all(int(np.load(f)["at"]) == 4 for f in filed) and row["placed"] == len(filed) and row["small_frames_at_places_already_read"] == 3
+    assert row["ends"]["leg1-C0-1-1300"] == 4 and row["films"] == 1 and json.load(open(store / "films" / "leg1-C0-1-1300.json"))["small"] is True
