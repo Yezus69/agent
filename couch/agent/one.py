@@ -1020,6 +1020,18 @@ def vtrace(v, r, disc, rho, lam=0.95, rho_bar=1.0, c_bar=1.0):
     return vs, r + disc * torch.cat([vs[:, 1:], v[:, -1:]], 1) - v[:, :-1]
 
 
+def credited(v, r, disc, rho, valid, lam=0.95, near=None):
+    """V-trace's value targets (the critic's), and the advantage the credit head is fitted on: V-trace's, or on windows inside the trust region (near, a mask
+    over windows) the plain lambda-return, whose trace no importance weight cuts. 11-25: with a 51-way pad lam x min(1, rho) kept half of a pay 1 s after a
+    decision and a third 2 s after on ordinary play (medians 0.47 and 0.17), and one redraw the learner found unlikely zeroed everything behind it: the crouch
+    that fired each of five warps was credited -0.27 sd on average (uncut +1.8) and the credit head's worth of Z on the warp point stood at -0.27. Inside the
+    trust region the play is the policy's own to within the anchor's step, as in PPO; a seam or an unlogged row still ends the trace."""
+    vs, adv = vtrace(v, r, disc, rho * valid, lam)
+    if near is not None:
+        adv = torch.where(near[:, None], vtrace(v, r, disc, valid.float(), lam)[1], adv)
+    return vs, adv
+
+
 def rewards(ev, cut, prices):
     w = torch.tensor([prices["objective"], prices["progress"], -prices["hurt"]], device=ev.device)
     return ev.float() @ w - prices["death"] * cut.float()
@@ -1089,7 +1101,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None, reach=False):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
     ref = (mask over windows, odds): windows replayed from an earlier run, where
@@ -1106,7 +1118,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    vs, adv = vtrace(q["v"].detach(), q["r"], q["disc"], rho * valid, lam)
+    vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, bt["pg"] if reach else None)  # reach: credit reaches as far as lam lets it
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
     credit = adv / max(adv_sd, 0.05 * min(paid)) if paid else torch.zeros_like(adv)
