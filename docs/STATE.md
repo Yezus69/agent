@@ -282,6 +282,31 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
   pay explains the habit: the change of a potential with no discount on the next reading is a correct shaping plus a rent of (1 - gamma) x price x place
   for every tick at that place (0.0375 a tick at place 15; the press cost charges 0.0008), and where falls are charged and nothing higher is read, the
   continuation is negative and a stopped clock is the best move. Hour 4 tries paying the life's record instead (nothing charged).
+- **The first learner in front of the King (11-25 14:38, hour 4, A2 body 36; `runs/lab/One-teach/20261125/learner-meets-the-king.jpg`).** It warped (a draw of Z
+  at the floor, as all four warps of the day were), left the ledge after 30 s, ran up the last rise, crossed the summit grass and got the King's challenge
+  ("Can you pick me up from the back and hurl me to this royal turf?"), then went over the rim before any grab. The control did nearly the same that hour
+  (walked the last rise, turned back). As taped it was paid -7 places: the summit was unplaced. Ten minutes later places 20, 21 and 22 had 33, 6 and 3 files
+  (`films --past 12` on the running hour, 151k tokens). How the teacher's side got there, each step measured: the first label of the ledge (four files, one
+  visit) did not carry to the next visit, which read 11-17 and ranked 112th of 334 lives by places climbed, so the screen now asks once about every life
+  that read within one place of the top and watches a life on while the teacher places its end on thin ground; a message box over the scene counts as a
+  picture of the place. The debrief of those films staged a 27-place ladder with the fight as states one frame shows (the King facing Mario, on his feet
+  with his back as the grab side, held overhead, down on the grass, the star).
+- **Three defects found on the way (11-25 afternoon), each with its fix on a branch or in a tool:**
+  - *Pay taped once is pay by a stale reader.* The day's first three warps were taped at -5.0, unread and -2.7. `tools/repay_tape.py TAPE POLICY.PT --out DIR`
+    (card One-teach) re-reads a whole tape through the reader as it is now and the actor's own Progress class in two minutes of CPU and writes a folder
+    that replays as a tape; branch `learnpay` (38c85bec, `--repay 1`) does it in the learner on every window, with a death charged the fall to where
+    lives begin again. Not run on a GPU yet.
+  - *Acts the policy never makes sink without bound.* On the same mountain states the raw logit of B went -7.3, -8.2, -9.9, -10.2 over the day's networks and
+    Z -11.4 to -14.8, the floor at -6.2: the press cost prices every floor draw and nothing pays one. Branch `alive` (`--alive`; 3e-4 after review) holds
+    raw odds within 2 logits of the floor; branch `bold2` draws more boldly at places the fleet has rarely played, control included.
+  - *The place reader can go dead on a picture unlike any it has seen.* The King's speech close-up gave a loss of 435 and left the reader's hidden features
+    exactly zero on those frames, so it read 17 there whatever was trained, and its pay elsewhere tracked height less well (0.407 -> 0.366). A fresh Where
+    fitted on the store in two minutes of CPU reads them (`tools/refit_where.py`, `transplant_where.py`). Its features have norm ~400 and no
+    normalisation: a LayerNorm before the last layer is owed.
+- **Wrong today, for the record:** the label at the ledge would "pay the next warp +3" (it was checked only on the life it was taught from); the death
+  charge would raise pausing on the mountain (START fell from 0.24 to 0.16 of ticks; the pause screen's far view was being read as a place, which Opus
+  found and labelled away); "the potential is held on 0.65 of mountain ticks" (0.32: a settled potential also takes no step); the potential's lag
+  "matters most" (RATE 0.05 to 0.25 moves the pay's agreement with height from 0.41 to 0.43).
 - **Not run yet:** `--bold T` (branch `bold`): a learning body draws its pad at a temperature that rises with how little the fleet has played at or beyond
   its place. Offline at 2: in the hollow Z 0.0025 -> 0.0127, centre 0.0003 -> 0.0014, B 0.013 -> 0.047, 0.68 nats a decision from the policy's odds.
 - **Unsolved:** before the first star the debrief's only outcomes are deaths and the teacher's own reading of the frames. Telemetry may grade it afterwards
