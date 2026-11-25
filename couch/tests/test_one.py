@@ -9,13 +9,24 @@ import torch.nn.functional as F
 
 from couch.agent.one import (BAND, BINS, CREDIT, DEPTH, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, OUTCOMES, STICK, WORLD, Cache,
                              Kept, Net, Places, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
-                             policy, probs, read_window, returns, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
+                             policy, probs, read_window, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
 from couch.agent.one import credited
-from couch.agent.one import EASE_P, PLACES, RATE, Progress, where_at, where_loss
+from couch.agent.one import EASE_P, PLACES, RATE, Progress, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
 SPAN = 27  # a window length the tests share
 STILL_PAD = np.array([12] + [0] * NB, np.uint8)
+
+
+def returns(rew, cut, lid, gamma, ok=None):
+    R, acc = np.zeros(len(rew), np.float32), 0.0
+    for t in range(len(rew) - 1, -1, -1):
+        if t == len(rew) - 1 or cut[t] or lid[t + 1] != lid[t] or (ok is not None and not ok[t]):
+            acc = 0.0
+        else:
+            acc = rew[t + 1] + gamma * acc
+        R[t] = acc
+    return R
 
 
 def tick(tp, t, pad=None, lid=0, lit=True, fresh=True, received=True, settled=None, first=False, tok=None, since=0):
@@ -963,7 +974,7 @@ def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the
         opt.zero_grad()
         loss.backward()
         opt.step()
-    assert st["w_right"] == 1.0 and abs(float(where_at(net.where(torch.as_tensor(looks[9])[None]))[0]) - 9) < 0.5 and PLACES == 32
+    assert st["w_right"] == 1.0 and abs(float((net.where(torch.as_tensor(looks[9])[None]).softmax(-1) @ torch.arange(PLACES).float())[0]) - 9) < 0.5 and PLACES == 32
     (tmp_path / "goal.json").write_text(json.dumps({"star": "another star"}))
     places.scan()
     assert len(places) == 10 and places.batch(rng, 8) is None
@@ -1095,29 +1106,6 @@ def test_progress_pays_the_change_of_the_eased_soft_reading_rate_limited_and_sta
     assert np.allclose(pr.psi[0], 1.0) and pr.top[0] == 9
     pr.step(np.array([2.0, 5.0]), lit, np.array([True, False]), no)  # a power-on clears the frontier
     assert pr.top[0] == 2 and EASE_P == 0.2
-
-
-def test_the_record_pay_pays_only_progress_past_the_lifes_furthest_and_starts_a_new_record_at_a_death():
-    pr = Progress(1, record=True)
-    lit, no, yes = np.array([True]), np.array([False]), np.array([True])
-    assert pr.step(np.array([5.0]), lit, yes, no)[0] == 0 and np.allclose(pr.rec, 5.0)  # the first reading starts the record: no pay
-    up = sum(float(pr.step(np.array([9.0]), lit, no, no)[0]) for _ in range(200))
-    assert abs(up - 4.0) < 1e-3 and np.allclose(pr.rec, 9.0)  # new ground pays what it gains (once held for HOLD ticks)
-    back = [float(pr.step(np.array([7.0]), lit, no, no)[0]) for _ in range(200)]
-    assert min(back) == 0.0 and sum(back) == 0.0  # going back costs nothing
-    again = sum(float(pr.step(np.array([9.0]), lit, no, no)[0]) for _ in range(200))
-    assert again == 0.0  # climbing back to the record pays nothing
-    more = sum(float(pr.step(np.array([10.0]), lit, no, no)[0]) for _ in range(200))
-    assert abs(more - 1.0) < 1e-3 and pr.top[0] == 10  # only past the record
-    blip = sum(float(pr.step(np.array([10.0 + (20.0 if t == 3 else 0.0)]), lit, no, no)[0]) for t in range(100))
-    assert blip <= RATE + 1e-6  # a one-tick misread far ahead is barely ground held for HOLD ticks: it pays at most one rate step (it paid 0.5 without HOLD)
-    pr.step(np.array([1.0]), lit, no, yes)  # a death: the next reading starts a new record
-    assert np.allclose(pr.rec, 1.0) and pr.step(np.array([1.0]), lit, no, no)[0] == 0
-    life2 = sum(float(pr.step(np.array([3.0]), lit, no, no)[0]) for _ in range(200))
-    assert abs(life2 - 2.0) < 1e-3  # a new life's climb is new ground for that life
-    two = Progress(1)
-    two.step(np.array([5.0]), lit, yes, no)
-    assert abs(sum(float(two.step(np.array([3.0]), lit, no, no)[0]) for _ in range(200)) + 2.0) < 1e-3  # the default stays two-signed
 
 
 def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were_played_with():
