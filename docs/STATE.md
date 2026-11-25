@@ -52,6 +52,18 @@ there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold ev
   gate on the agent's own senses (`tools/gate.py`: the furthest place each body reached, learning vs control) makes the hour's end the next reference or keeps
   the old one; the telemetry funnel (`tools/routes3.py`, `tools/funnel.py`) is logged as evaluation only. Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
+**11:00-12:05:** the investigation's synthesis found two more defects, fixed before the chain ran: progress averaged "off the way" (0, 1,251 of the store's 2,988
+frames) into the expected place (a real plank crossing paid +0.20 net, 40% of crossings negative): it now reads places on the way only and holds where 0 is
+the main reading; and 152 of 188 rehearsal clips, played by networks 5-7 nats away, drew half of the anchor's pull: windows further than 1 nat (`--far-kl`)
+from the reference are neither leaned nor credited. Imagination and bursts were removed (no measured effect; `couch/agent/one.py` 1,443 -> 992 lines today).
+Leg 20 (replay only) closed most of the funnel gap (steps 0.86-0.89x the control, leg 19 0.50-0.64x). **Hour 1 of the chain** (from leg 20's end, 11:42; its
+first launch at 11:31 failed on my missing `env` prefix): at minute 20 the learning fleet stood on the mountain path above 2,000 14 times (0.26 a body-hour)
+against its frozen start's 4 (0.23): level or ahead, the first time today; with no power-cycles bodies reach the north field twice as often. Not a person's
+play yet: learning bodies press START 87 times a body-minute (frozen start 50); curiosity pays paused play nearly as much as running. Hour 2 (`chain3.sh`,
+from ~12:42) adds `--press-cost 0.004`, `--effort 0.0005`, `--still-cost 0.007`, a button floor of 0.002, the teacher harness of the owner's other session
+(films, debrief, check), and reads per-hour overrides from `runs/lab/One-v2/20261125/next.env`. Claude Haiku placed 50% of Astra's mountain frames within one
+place: not used as a teacher. Above the high turn (place 18, ~2,670) nothing is labelled yet: only curiosity pays there until the teacher places frames.
+
 ## Where it stands (11-24, card One-unify, `runs/lab/One-unify/20261124/RULE.txt`)
 
 **0 King stars. Nobody has stood on the summit.** The leg numbers below are lock-step training reads (192 learning bodies, 64 frozen control bodies
