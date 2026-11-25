@@ -19,7 +19,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress,
-                             Tape, TwoHot, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
+                             Tape, TwoHot, forecast_loss, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
@@ -149,8 +149,8 @@ def _play(a):
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     ladder = Progress(n)
-    readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
-    readable[:rungs] = True  # a learner's publication narrows it to the places with placed frames
+    readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
+    readable[1:rungs + 1] = True  # the checkpoint's ladder (at 1..N); a learner's publication narrows it to the places with placed frames
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
@@ -161,8 +161,10 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
-            seen_odds = net.where(tok).float().masked_fill(~readable, -float("inf")).softmax(-1)  # only places the reader can read (the ladder's, with placed frames)
-            return lg, m, was, (seen_odds @ torch.arange(PLACES, device=dev, dtype=torch.float32)).cpu().numpy()
+            odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
+            way = odds * readable  # the expected place over places on the way only; with "off the way" (0) the main reading, progress holds
+            soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
+            return lg, m, was, torch.stack([soft, odds[:, 0]]).cpu().numpy()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -218,7 +220,7 @@ def _play(a):
                 archive.counter(t, frames, *senses.objective)
             lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                         torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
-            went = ladder.step(read, lit, first, died)
+            went = ladder.step(read[0], lit & (read[1] < 0.5), first, died)
             acc["went"] += float(went.sum())
             pa, sw = sample(lg, gen, net.floor)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
@@ -267,7 +269,7 @@ def _play(a):
                         pol_mt, pol_up = modified, got["updates"]
                         if got.get("readable"):
                             readable[:] = False
-                            readable[[k for k in got["readable"] if 0 <= k < PLACES]] = True
+                            readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -502,6 +504,13 @@ def learn(a):
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref, ref_odds = None, (own_policy(loaded, bt, P) if a.step > 0 else None)
+                    if ref_odds is not None:  # a window played far from the reference (an old rehearsal clip) is neither leaned nor credited; its taped odds still correct the critic
+                        with torch.no_grad():
+                            m = bt["mu"][:, P:P + T].float()
+                            tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
+                            far = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1) > a.far_kl
+                            bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
+                            acc["far_windows"] += float(far.sum())
                     if not bt["pg"].all():
                         rp = bt["rp"] if "rp" in bt else torch.zeros_like(bt["pg"])
                         odds = bt["mu"][:, P:P + T].clone()
@@ -611,6 +620,7 @@ def args(argv=None):
     g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw and of each button newly pressed (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--still-cost", type=float, default=0.0, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
     g.add_argument("--step", type=float, default=0.0, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them (0: the old rule, the played odds leaned by --tilt). 11-25: re-leaning the odds just played compounded each step on the last")
+    g.add_argument("--far-kl", type=float, default=1.0, help="with --step: a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
     g.add_argument("--lean-cap", type=float, default=1.5, help="with --step: the most the lean moves any part of the pad, in logits")
     g.add_argument("--ref", default="", help="the reference network for --step and for replayed windows (default: the checkpoint the run starts from)")
     g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")

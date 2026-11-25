@@ -234,7 +234,9 @@ class Progress:
     (RATE places a tick). The pay is the change of that potential, both signs: going back and forth nets nothing, a fall costs what was gained, a brief misread
     moves little. A power-on or a death starts it again at the first reading (no pay); top is the furthest place since power-on (curiosity's frontier).
     11-25 (v2): the one-place-at-a-time tracker's steps did not follow height on the mountain (corr 0.00 with height gained over 3 s; look-alike neighbours
-    flickered 13 steps on and 12 back a body-minute at the foot), while the eased soft reading did (+0.34, +0.44 on big changes)."""
+    flickered 13 steps on and 12 back a body-minute at the foot), while the eased soft reading did (+0.34, +0.44 on big changes). The actor reads the expected
+    place over places on the way only and holds the potential (passes lit False) where "off the way" (0) is the reader's main reading: averaged in, it made
+    a real plank crossing pay +0.20 net and 40% of crossings negative."""
 
     def __init__(self, n):
         self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
