@@ -400,8 +400,13 @@ def learn(a):
     if "opt" in s0 and any(not k.startswith(IMAG) for k in fresh) and not a.fresh_opt:
         raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
     if "opt" in s0 and all(k.startswith(IMAG) for k in fresh):
+        saved, drawn = s0["opt"], [k for k in fresh if k in named]
+        if drawn and len(saved["param_groups"]) == len(GROUPS):  # imagination weights drawn anew: the old groups carry, imagination's moments do not
+            keep = saved["param_groups"][:len(GROUPS) - len(IM_GROUPS)]
+            ids = {i for g in keep for i in g["params"]}
+            saved = {"state": {i: v for i, v in saved["state"].items() if i in ids}, "param_groups": keep}
         try:
-            resumed = carry_opt(s0["opt"], opt)
+            resumed = carry_opt(saved, opt)
         except ValueError as why:
             if not a.fresh_opt:
                 raise SystemExit(f"{why}: the optimizer would start cold (say --fresh-opt 1 to allow it)") from why

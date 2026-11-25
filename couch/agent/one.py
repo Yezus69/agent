@@ -505,6 +505,9 @@ def load_net(path, dev):
         keep = [i for i in range(len(OUTCOMES) + 4) if i != len(OUTCOMES)]
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
+    cur = net.state_dict()
+    redrawn = {".".join(k.split(".")[:2]) + "." for k, v in state.items() if k.startswith(IMAG) and k in cur and tuple(v.shape) != tuple(cur[k].shape)}
+    state = {k: v for k, v in state.items() if not k.startswith(tuple(redrawn))}  # an imagination head whose shape changed is drawn anew whole
     fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide + ["the stick's 16 finer directions (from their neighbours)"] * widened
     if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
