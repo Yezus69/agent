@@ -19,7 +19,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (BRAIN, CREDIT, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Ladder, Net, Places,
-                             Tape, TwoHot, act_loss, bridge_loss, depth_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, plan, plan_loss, probs,
+                             Tape, TwoHot, act_loss, bridge_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH) + IM_GROUPS
@@ -58,7 +58,7 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, depth=a.depth_pay, place=a.place_pay, wonder=a.wonder_pay)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, wonder=a.wonder_pay)
 
 
 class RecordingWriter:
@@ -154,7 +154,6 @@ def _play(a):
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None}) if tape_root is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
-    planners = (torch.arange(n, device=dev) % 2 == 0).float() if a.plan_half else torch.ones(n, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     ladder = Ladder(n)
     bursts = Bursts(n, a.explore, a.explore_max, a.seed, bool(a.explore_half)) if a.explore > 0 else None
@@ -168,8 +167,6 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
-            if a.plan > 0:
-                lg[:, :STICK] += a.plan * plan(net, h.float()) * planners[:, None]
             return lg, m, was, net.where(tok).argmax(-1).cpu().numpy()
 
     def pay(row, i, channel, amount):
@@ -508,17 +505,15 @@ def learn(a):
                         bt["mu"][:, P:P + T] = torch.where((bt["pg"] | rp)[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
                         ref = (rp, odds) if rp.any() else None
                     h, views = unroll(net, bt, P, views=True)
-                    l_d, depth, st_d = depth_loss(net, bt)
-                    l_f, st = forecast_loss(net, h, bt, P, views=views, depth=depth)
-                    q = parts(net, th, bt, h, P, prices, a.gamma, depth)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, depth, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget, ref=ref)
-                    l_p, st_p = plan_loss(net, th, h, bt, P, prices, a.gamma, depth, q=q)
+                    l_f, st = forecast_loss(net, h, bt, P, views=views)
+                    q = parts(net, th, bt, h, P, prices, a.gamma)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget, ref=ref)
                     l_b, st_b = bridge_loss(net, th, h, bt, P, q, gen=gen_im) if practice else (0.0, {})
                     l_a, st_a = act_loss(net, h, bt, P, gen=gen_im) if a.act > 0 else (0.0, {})
                     l_dr, st_dr = dream_loss(net, th, h, bt, P, q, a.gamma, a.lam, gen_im, a.dream_roots, a.dream_samples, a.dream_kl) if a.dream > 0 else (0.0, {})
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
-                loss = a.forecast * l_f + l_rl + l_d + l_p + l_w + l_b + a.act * l_a + l_dr
+                loss = a.forecast * l_f + l_rl + l_w + l_b + a.act * l_a + l_dr
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -531,7 +526,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_d | st_rl | st_p | st_w | st_b | st_a | st_dr | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
+                    for k, v in (st | st_rl | st_w | st_b | st_a | st_dr | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
                                  | {f"g_{n}": norms[4 + i] for i, n in enumerate(("im_bridge", "im_vx", "im_model", "im_delta"))}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -584,8 +579,6 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
-    g.add_argument("--plan", type=float, default=0.0, help="how far a look ahead leans the stick, in logits per sd of the pay over 1.6 s: the network rolls its own latent forward under each stick cell held that long and its forecast of the pay there leans the odds the pad is drawn from (the tape records the leaned odds)")
-    g.add_argument("--plan-half", type=int, default=0, help="1: only the even-numbered bodies look ahead, so the odd ones are the same session's control")
     g.add_argument("--explore", type=float, default=0.0, help="varied play (learning actors only): the chance a tick that a body not in a burst starts one, holding a stick cell drawn uniformly (with the buttons its policy drew) for a zeta(2) number of ticks; the tape marks it so the learner corrects for it and never anchors the policy on it (0: none)")
     g.add_argument("--explore-max", type=int, default=32, help="the longest burst, in ticks")
     g.add_argument("--explore-half", type=int, default=0, help="1: only the even-numbered bodies burst, so the odd ones are the same session's comparison")
@@ -594,10 +587,9 @@ def args(argv=None):
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
-    g.add_argument("--depth-pay", type=float, default=0.0, help="price of ten seconds nearer the deepest scene the lineage's play reaches, by the change of the depth read's way there from tick to tick; a way back costs what the way there paid")
     g.add_argument("--place-pay", type=float, default=0.0, help="price of new ground on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places); the actor tracks each body one place at a time in the ladder's order, and every step pays both ways: a step on pays the price, a step back costs it (within a life going back and forth nets nothing; a fall costs the places lost). 11-25: paying only new ground (once per power-on, then once a life) left the known way unpaid; the policy's entropy drifted up and learning bodies fell behind their frozen start")
     g.add_argument("--front", type=float, default=0.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
-    g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: the anchor holds the policy there to the odds of the network this run started from, with no lean, so learning on new play cannot rewrite what it did elsewhere; the critic (corrected by the taped odds), the world model and the depth model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
+    g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: the anchor holds the policy there to the odds of the network this run started from, with no lean, so learning on new play cannot rewrite what it did elsewhere; the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
     g.add_argument("--replay-share", type=float, default=0.25, help="share of each batch drawn from --replay")
     g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
     g.add_argument("--front-cap", type=int, default=20, help="most clips --front keeps a place in one run")

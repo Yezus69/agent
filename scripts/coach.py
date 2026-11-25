@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import HOP, PLACES, Net, Places, Tape, depths, load_net, publish, read_window, renumber, stack_windows, unroll, where_at, where_loss, widen, wonders
+from couch.agent.one import BAND, PLACES, Net, Places, Tape, load_net, publish, read_window, renumber, stack_windows, unroll, where_at, where_loss, widen, wonders
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -355,9 +355,9 @@ def snap(a):
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
             h = unroll(net, bt)
         unsure, whole = wonders(net, h.float(), bt["pad"], P, T)
-        y, clear, _, _ = depths(net, bt)
-        deep = clear & (net.depth.read(y)[0] >= HOP * (net.depth.far / HOP).round())
-        unsure = torch.where(whole & bt["lit"][:, P:P + T] & deep[:, P:P + T], unsure, -float("inf")).cpu().numpy()
+        top, rung = bt["top"][:, P:P + T].long(), bt["rung"][:, P:P + T].long()
+        deep = (top > 0) & (rung >= top - BAND)  # the curiosity pay's own mask: the body's frontier on the goal's ladder
+        unsure = torch.where(whole & bt["lit"][:, P:P + T] & deep, unsure, -float("inf")).cpu().numpy()
         for (actor, tp, b, s0), u in zip(picks, unsure, strict=True):
             for k in range(T):
                 i = index.get((actor.name, b, s0 + k))

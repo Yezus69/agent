@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (HORIZONS, OUTCOMES, PARTS, STICK, Tape, TwoHot, depths, entropy, forced, forecast_loss, kl_probs, load_net, parts, pick_windows, policy, priced, probs,
+from couch.agent.one import (HORIZONS, OUTCOMES, PARTS, STICK, Tape, TwoHot, entropy, forced, forecast_loss, kl_probs, load_net, parts, pick_windows, policy, priced, probs,
                              read_window, stack_windows, unroll)
 
 PRICES = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
@@ -40,9 +40,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         bt["fresh"] = bt["fresh"] & ~forced(bt["mu"][..., -1].float())  # a burst's draw is not the policy's: the hindsight read scores the policy's own draws
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
             h, views = unroll(end, bt, P, views=True)
-            depth = depths(end, bt)
             for arm in f:
-                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views, depth=depth)[1]
+                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views)[1]
                 for k in OUTCOMES:
                     if f"o_{k}" in st:
                         told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * st["o_pairs"], told[arm][k][1] + st[f"o_{k}_rate"] * st["o_pairs"], told[arm][k][2] + st["o_pairs"]]
@@ -53,7 +52,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                 if "hind" in st:
                     back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
             h0 = unroll(start, bt, P) if start is not None else None
-        q = parts(end, th, bt, h.float(), P, prices, gamma, depth)
+        q = parts(end, th, bt, h.float(), P, prices, gamma)
         mu = bt["mu"][:, P:P + T].float()
         m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
         acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor)[m & ~forced(mu[..., -1])].cpu())
