@@ -85,11 +85,11 @@ def main(a):
         p.requires_grad_(True)
 
     gates = {}
-    with torch.no_grad():
-        # G1, G2 on held-out bodies of the run
+
+    def read_g12(pool, held):
         g1, g2 = {}, {}
         for _ in range(a.reads):
-            bt, h, depth, q = batch(train, True)
+            bt, h, depth, q = batch(pool, held)
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                 st_b = bridge_loss(net, th, h, bt, P, gen=gen)[1] | act_loss(net, h, bt, P, gen=gen)[1]
                 st_p = plan_loss(net, th, h, bt, P, prices, 0.995, depth, q=q)[1]
@@ -97,46 +97,64 @@ def main(a):
                 g1[k] = g1.get(k, 0.0) + v / a.reads
             for k, v in st_p.items():
                 g2[k] = g2.get(k, 0.0) + v / a.reads
-        gates["G1"] = {k: round(v, 4) for k, v in g1.items()} | {f"err_over_copy_{k}_pass": bool(g1.get(f"b_err{k}", 9) <= bar) for k, bar in ((4, 0.8), (8, 0.7), (16, 0.6))} \
+        g1 = {k: round(v, 4) for k, v in g1.items()} | {f"err_over_copy_{k}_pass": bool(g1.get(f"b_err{k}", 9) <= bar) for k, bar in ((4, 0.8), (8, 0.7), (16, 0.6))} \
             | {f"kl_half_copy_{k}_pass": bool(g1.get(f"b_kl{k}", 9) <= 0.5 * g1.get(f"b_klcopy{k}", 0)) for k in (4, 8, 16)}
-        gates["G2"] = {k: round(v, 4) for k, v in g2.items() if k.startswith("pay")}
-        # G3, G4 on the frozen tape (no learner read it): every body is out of sample
-        net.im.stats.zero_()
-        x1s, x2s, ys, wins, top_low = [], [], [], [], []
+        return g1, {k: round(v, 4) for k, v in g2.items() if k.startswith("pay")}
+
+    def choice(shuffle=False):
+        """x1 (imagined worth of the taped decision), x2 (the head's lean), y (realised wonder-free advantage), the window and body of each root, and the played odds of the
+        best imagined stick cell and of the taped one, on the frozen tape."""
+        out = {k: [] for k in ("x1", "x2", "y", "window", "body", "top_mu", "taped_mu")}
+        rng_c, gen_c = np.random.default_rng(a.seed + 11), torch.Generator(device=dev).manual_seed(a.seed + 11)
         for r in range(a.choice_reads):
-            picks = pick_windows(frozen_tape, rng, B, T, P)
+            picks = pick_windows(frozen_tape, rng_c, B, T, P)
             bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([read_window(*p, T, P) for p in picks]).items()}
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                 h = unroll(net, bt)
                 depth = depths(net, bt)
                 q = parts(net, th, bt, h, P, prices, 0.995, depth, track=False)
-                aux = rl_loss(net, th, bt, h, P, prices, depth=depth, tilt=tilt, adv_sd=adv_sd, q=q, roots=2 * a.roots, gen=gen, keep=True, commit=a.commit)[2]
+                aux = rl_loss(net, th, bt, h, P, prices, depth=depth, tilt=tilt, adv_sd=adv_sd, q=q, roots=2 * a.roots, gen=gen_c, keep=True, commit=a.commit, shuffle=shuffle)[2]
             if aux is None:
                 continue
-            x1s.append(aux["x1"].float().cpu())
-            x2s.append(aux["x2"].float().cpu())
-            ys.append(aux["y"].float().cpu())
-            wins.append(aux["cluster"].cpu() + r * B)
-        x1, x2, y, w = torch.cat(x1s), torch.cat(x2s), torch.cat(ys), torch.cat(wins)
+            body = torch.tensor([frozen_tape.index(pk[0]) * 1000 + pk[1] for pk in picks])
+            for k in ("x1", "x2", "y", "top_mu", "taped_mu"):
+                out[k].append(aux[k].float().cpu())
+            out["window"].append(aux["cluster"].cpu() + r * B)
+            out["body"].append(body[aux["cluster"].cpu()])
+        return {k: torch.cat(v) for k, v in out.items()}
 
-        def slope(x):
-            xm, ym = x - x.mean(), y - y.mean()
-            b = float((xm * ym).sum() / (xm * xm).sum().clamp(min=1e-12))
-            e = ym - b * xm
-            meat = sum(float(((xm[w == c]) * e[w == c]).sum()) ** 2 for c in torch.unique(w))
-            se = meat ** 0.5 / float((xm * xm).sum().clamp(min=1e-12))
-            top = x.abs() >= x.abs().quantile(0.8)
-            agree = float(((x[top] > 0) == (y[top] > 0)).float().mean()) if bool(top.any()) else 0.0
-            return {"slope": round(b, 4), "se": round(se, 4), "lower": round(b - 2 * se, 4), "agree_top_quintile": round(agree, 3)}
+    def slope(x, y, cluster):
+        xm, ym = x - x.mean(), y - y.mean()
+        b = float((xm * ym).sum() / (xm * xm).sum().clamp(min=1e-12))
+        e = ym - b * xm
+        se = sum(float((xm[cluster == c] * e[cluster == c]).sum()) ** 2 for c in torch.unique(cluster)) ** 0.5 / float((xm * xm).sum().clamp(min=1e-12))
+        top = x.abs() >= x.abs().quantile(0.8)
+        return {"slope": round(b, 4), "se": round(se, 4), "lower": round(b - 2 * se, 4), "upper": round(b + 2 * se, 4),
+                "agree_top_quintile": round(float(((x[top] > 0) == (y[top] > 0)).float().mean()), 3) if bool(top.any()) else 0.0, "n": len(x)}
 
-        s1, s2 = slope(x1), slope(x2)
+    with torch.no_grad():
+        gates["G1_frozen"], gates["G2_frozen"] = read_g12(frozen_tape, None)
+        gates["G1_heldout"], gates["G2_heldout"] = read_g12(train, True)
+        c = choice()
+        sh = choice(shuffle=True)
+        low = c["taped_mu"] < 0.1
+        s1, s2 = slope(c["x1"], c["y"], c["body"]), slope(c["x2"], c["y"], c["body"])
+        s1w = slope(c["x1"], c["y"], c["window"])
+        s_low = slope(c["x1"][low], c["y"][low], c["body"][low]) if int(low.sum()) > 100 else {"n": int(low.sum())}
+        s_sh = slope(sh["x1"], sh["y"], sh["body"])
         beta0 = max(0.0, min(1.0, min(s1["lower"], s2["lower"])))
-        gates["G3"] = {"roots": len(y), "windows": int(len(torch.unique(w))), "branches_x1": s1, "head_x2": s2, "beta0": round(beta0, 4),
-                       "pass": bool(s1["lower"] > 0 and s2["lower"] > 0 and s1["agree_top_quintile"] >= 0.55)}
-        # seed the trust statistics with the frozen read
-        trust_update(net, 0, x1.to(dev), y.to(dev), w.to(dev))
-        trust_update(net, 1, x2.to(dev), y.to(dev), w.to(dev))
-        gates["G3"]["beta_from_stats"] = round(trust_beta(net), 4)
+        passed = (len(c["y"]) >= 20000 and s1["lower"] > 0 and s2["lower"] > 0 and s1["agree_top_quintile"] >= 0.55 and s_low.get("lower", -1) > 0
+                  and s_sh["lower"] <= 0 <= s_sh["upper"] and s_sh["slope"] < s1["slope"])
+        gates["G3"] = {"commit": a.commit, "roots": len(c["y"]), "bodies": int(len(torch.unique(c["body"]))), "branches_x1_by_body": s1, "branches_x1_by_window": s1w,
+                       "head_x2_by_body": s2, "low_odds_x1": s_low, "shuffled_twin_x1": s_sh, "beta0": round(beta0, 4) if passed else 0.0, "pass": bool(passed)}
+        top_low = float((c["top_mu"] < 0.01).float().mean())
+        gates["G4"] = {"share_top_cell_odds_under_1pct": round(top_low, 4), "pass": bool(top_low <= 0.05)}
+        net.im.stats.zero_()
+        net.im.beta.zero_()
+        if passed:
+            trust_update(net, 0, c["x1"].to(dev), c["y"].to(dev), c["body"].to(dev))
+            trust_update(net, 1, c["x2"].to(dev), c["y"].to(dev), c["body"].to(dev))
+            gates["G3"]["beta_from_stats"] = round(trust_beta(net), 4)
     s["net"] = net.state_dict()
     s.pop("cursors", None)
     publish(s, a.out)

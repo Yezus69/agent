@@ -957,7 +957,7 @@ def lean_targets(q, dis, first, kind, mu, a, taped, sw_forced, sigma, tilt, cell
 
 
 @torch.no_grad()
-def reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots=64, cells=NSTICK, gamma=0.995, commit=0):
+def reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots=64, cells=NSTICK, gamma=0.995, commit=0, shuffle=False):
     """Imagine at up to `roots` real decisions per window (eligible rows of the trained ticks): the branches, their values, and the lean each root's decision gets."""
     B, L = bt["lit"].shape
     T, dev = L - P - 1, h.device
@@ -974,11 +974,17 @@ def reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roo
     ef0, since0 = ef_at(bt, b_i, t), bt["since"][b_i, t].long()
     with torch.autocast(dev.type, enabled=False):
         first, redraw, kind, taped = branches(net, h0, a, prev, mu, sw, ef0, since0, gen, cells)
+        if shuffle:  # the control: every root imagines another root's first decisions (its slope must vanish)
+            mix = torch.randperm(len(first), device=dev, generator=gen)
+            first, redraw = first[mix], redraw[mix]
         q, dis = imagine(net, th, h0, ef0, since0, first, redraw, gen, prices, gamma, commit)
         w, st = lean_targets(q, dis, first, kind, mu, a, taped, forced(mu[:, NA]), sigma, tilt, cells)
         st["im_gap"] = float(((q[:, -1] - th.mean(net.im.vx(h0))) / sigma).mean())
         st["im_roots"] = len(b_i)
-    return {"b": b_i, "j": j, "w": w, "q": q, "stats": st}
+    sc = first[:, :cells, 0].long()
+    top_mu = mu[:, :STICK].gather(1, sc.gather(1, q[:, :cells].argmax(-1, keepdim=True)))[:, 0]
+    taped_mu = mu[:, :STICK].gather(1, a[:, :1].long())[:, 0]
+    return {"b": b_i, "j": j, "w": w, "q": q, "stats": st, "top_mu": top_mu, "taped_mu": taped_mu}
 
 
 def trust_update(net, k, x, y, cluster, decay=0.97):
@@ -1405,7 +1411,7 @@ def own_policy(net, bt, P):
 
 
 def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0, q=None, w_im=0.0, budget=2.0, roots=0, gen=None,
-            keep=False, cells=NSTICK, commit=0):
+            keep=False, cells=NSTICK, commit=0, shuffle=False):
     """The policy, critic and credit losses on a replayed window. With roots > 0 the learner also imagines at that many real decisions per window (reanalyse), fits
     the imagined-credit head ux to their leans, and adds w_im * beta * budget * tanh(tilt * ux / budget) to the anchor's lean at every trained row; the wonder-free
     critic vx is always fitted on the real rows. keep=True also returns what the trust read needs."""
@@ -1437,7 +1443,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     if roots > 0 and paid:
         sigma = max(adv_sd, 0.05 * min(paid))
         eligible = (own > 0) & logged & ~forced(played[..., NA].float())
-        im = reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots, cells, gamma, commit)
+        im = reanalyse(net, th, h, bt, P, played, eligible, sigma, prices, tilt, gen, roots, cells, gamma, commit, shuffle)
         if im is not None:
             with torch.autocast(h.device.type, enabled=False):
                 ux = net.im.ux(h.float().detach()[:, P:P + T])
@@ -1453,7 +1459,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             if keep:
                 score_r = score[im["b"], im["j"]]
                 aux = {"x1": ((im["w"] / tilt) * score_r).sum(-1), "x2": (ux_r.detach() * score_r).sum(-1), "y": (adv_x[im["b"], im["j"]] / sigma).clamp(-3, 3),
-                       "cluster": im["b"]}
+                       "cluster": im["b"], "top_mu": im["top_mu"], "taped_mu": im["taped_mu"]}
     kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd

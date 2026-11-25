@@ -1087,21 +1087,52 @@ def test_imagination_moves_only_its_own_heads_and_at_no_lean_every_other_gradien
     assert all(torch.equal(on[n], off[n]) for n in old if n.startswith(("roll", "dec.", "guess", "out.", "gain", "v.", "u.", "enc.", "blocks.")))
 
 
+def test_with_its_heads_drawn_anew_imagination_still_moves_no_old_weight():
+    from couch.agent.one import bridge_loss, depth_loss, parts, plan_loss
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5, wonder=0.01)
+
+    def grads(seed):
+        torch.manual_seed(0)
+        net, th = Net("S"), TwoHot()
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(seed)
+            for m in (net.im.bridge[-1], net.im.pay[-1], net.im.vx[-1], net.im.ux[-1]):
+                m.weight.copy_(torch.randn(m.weight.shape, generator=g) * 0.1)
+            net.im.copy_err.fill_(1.0)
+        h = unroll(net, bt)
+        depth = depth_loss(net, bt)[1]
+        q = parts(net, th, bt, h, SPAN, star, 0.995, depth)
+        loss = (rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, roots=8, w_im=1.0, gen=torch.Generator().manual_seed(5))[0]
+                + plan_loss(net, th, h, bt, SPAN, star, 0.995, depth, q=q)[0] + bridge_loss(net, th, h, bt, SPAN, gen=torch.Generator().manual_seed(6))[0])
+        loss.backward()
+        return {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p)) for n, p in net.named_parameters()}
+
+    a, b = grads(1), grads(2)
+    moved = [n for n in a if not n.startswith(IMAG) and not n.startswith(("pi.", "fast_", "eff.", "sw.", "hold_b")) and not torch.allclose(a[n], b[n], atol=1e-6)]
+    assert moved == [], moved
+
+
 def test_the_optimizer_carries_over_when_the_imagination_groups_are_new_and_refuses_a_mismatch():
     from scripts.one import GROUPS, carry_opt
     net = Net("S")
     named = dict(net.named_parameters())
     groups = [[p for n, p in named.items() if n.startswith(pre)] for pre in GROUPS]
     old = torch.optim.Adam([{"params": g, "lr": 1e-3} for g in groups[:4]])
-    for g in groups[:4]:
-        for p in g:
-            p.grad = torch.ones_like(p)
-    old.step()
+    torch.manual_seed(3)
+    for _ in range(3):
+        for g in groups[:4]:
+            for p in g:
+                p.grad = torch.randn_like(p)
+        old.step()
     saved = old.state_dict()
     new = torch.optim.Adam([{"params": g, "lr": 1e-3} for g in groups])
-    assert carry_opt(saved, new) == 4
-    p0 = groups[0][0]
-    assert torch.equal(new.state[p0]["exp_avg"], old.state[p0]["exp_avg"]) and len(new.param_groups) == 8 and groups[4][0] not in new.state
+    assert carry_opt(saved, new) == 4 and len(new.param_groups) == 8
+    for g in groups[:4]:
+        for p in g:
+            assert all(torch.equal(torch.as_tensor(new.state[p][k]), torch.as_tensor(old.state[p][k])) for k in ("exp_avg", "exp_avg_sq", "step"))
+    assert all(p not in new.state for g in groups[4:] for p in g)
     with pytest.raises(ValueError):
         carry_opt({"state": {}, "param_groups": saved["param_groups"][:3]}, new)
 

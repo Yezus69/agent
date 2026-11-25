@@ -134,9 +134,9 @@ def _play(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     gen = torch.Generator(device=dev).manual_seed(a.seed)
-    net, s0, _ = start_net(a, "cpu")
+    net, s0, held_fresh = start_net(a, "cpu")
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
-    weights = weights_hash(net.state_dict())[:12]
+    weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
@@ -411,6 +411,10 @@ def learn(a):
     rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.pi_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
+    if a.imagine > 0 and (a.im_roots <= 0 or a.im_holdout <= 0):
+        raise SystemExit("--imagine needs --im-roots > 0 (imagination computed) and --im-holdout > 0 (its trust read on held-out bodies)")
+    if "opt" in s0 and any(not k.startswith(IMAG) for k in fresh) and not a.fresh_opt:
+        raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
     if "opt" in s0 and all(k.startswith(IMAG) for k in fresh):
         try:
             resumed = carry_opt(s0["opt"], opt)
@@ -430,7 +434,7 @@ def learn(a):
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
-    json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash(net.state_dict())[:12]}, open(run / "config.json", "w"), indent=1)
+    json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash({k: v for k, v in net.state_dict().items() if k not in fresh})[:12]}, open(run / "config.json", "w"), indent=1)
 
     def scan():
         nonlocal rows, budget
@@ -491,7 +495,7 @@ def learn(a):
     scan()
     t_scan = time.time()
     loader = Loader(tapes, kept, front, rng, B, T, P, held=False if a.im_holdout > 0 else None, holdout=a.im_holdout)
-    acc, cnt = collections.Counter(), 0
+    acc, cnt, last_read, misses = collections.Counter(), 0, {}, 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
             if time.time() - t_scan >= 20:
@@ -532,8 +536,10 @@ def learn(a):
                         acc[k] += v
                     if a.im_roots > 0 and a.im_holdout > 0 and updates % a.im_read == 0:
                         read = trust_read(net, th, live, rng, B, T, P, prices, a, adv_sd or 1.0, gen_im, dev, half)
-                        for k, v in read.items():
-                            acc[k] += v * a.im_read
+                        misses = 0 if read else misses + 1
+                        if misses >= 3:
+                            net.im.beta.zero_()  # no read can be made (too few held-out bodies or roots): no trust
+                        last_read = read or last_read
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
             else:
@@ -547,7 +553,8 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()} \
+                    | {k: round(v, 5) for k, v in last_read.items()} | ({"im_beta_now": round(float(net.im.beta), 5)} if a.im_roots > 0 else {})
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, cnt, t_log = collections.Counter(), 0, now
