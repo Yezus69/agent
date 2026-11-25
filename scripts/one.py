@@ -434,7 +434,7 @@ def learn(a):
         before = places.goal
         places.scan()
         if before is not None and places.goal is not None and places.goal != before:
-            again = follow(net, stepped, before, places.goal, json.load(open(pool / "places" / "goal.json")))
+            again = follow(net, stepped, before, places.goal, json.load(open(pool / "places" / "goal.json")), seen)
             fronts[:] = 0
             jsonl(run / "learn.jsonl", {"goal_changed": places.goal[0], "places": list(places.goal[1]), "renumbered": again})
         for m in sorted(pool.glob("*/meta.json")):

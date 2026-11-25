@@ -1139,3 +1139,19 @@ def test_the_optimizer_carries_over_from_a_checkpoint_saved_with_imagination_gro
     short = {"state": saved["state"], "param_groups": saved["param_groups"][:2]}
     with pytest.raises(ValueError):
         carry_opt(short, torch.optim.Adam([{"params": g, "lr": 1e-4} for g in groups]))
+
+
+def test_a_renumbered_ladder_carries_the_place_reading_and_every_per_place_count_by_name():
+    from couch.agent.one import follow
+    net = Net("S", ctx=32)
+    with torch.no_grad():
+        net.where.eye[-1].bias.copy_(torch.arange(PLACES, dtype=torch.float32))
+    before = ("star", ("a", "b", "c"))
+    after = ("star", ("a", "b", "b2", "c"))  # b split in two: the new b2 is place 3, c moves from 3 to 4
+    stepped, seen = np.arange(256, dtype=np.int64), np.arange(PLACES, dtype=np.float64)
+    assert follow(net, stepped, before, after, {"was": [0, 1, 2, 0, 3]}, seen)
+    assert stepped[:5].tolist() == [0, 1, 2, 0, 3] and seen[:5].tolist() == [0.0, 1.0, 2.0, 0.0, 3.0] and stepped[5] == 0 and seen[5] == 0.0
+    b = net.where.eye[-1].bias
+    assert float(b[4]) == 3.0 and float(b[2]) == 2.0 and float(b[3]) == float(b.min()) and float(b[3]) < 0  # the new place is read nowhere until taught
+    other = ("new star", ("x",))
+    assert not follow(net, stepped, after, other, {}, seen) and stepped.sum() == 0 and seen.sum() == 0

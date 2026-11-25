@@ -272,9 +272,9 @@ def renumber(w, b, was=None):
     return W, B
 
 
-def follow(net, stepped, before, after, aim):
+def follow(net, stepped, before, after, aim, *more):
     """The goal or its ladder changed under a running learner (before, after: the store's (goal, place names)): its place reading and its counts of steps on to each
-    place are carried over to the new numbers on the same goal (aim["was"]), and cleared for a new goal. True when renumbered."""
+    place (and any other per-place counts in `more`) are carried over to the new numbers on the same goal (aim["was"]), and cleared for a new goal. True when renumbered."""
     was = aim.get("was") if after[0] == before[0] and len(aim.get("was") or []) == len(after[1]) + 1 else None
     if was is not None and [after[1][j - 1] for j, o in sorted(enumerate(was), key=lambda x: x[1]) if o > 0] != list(before[1]):
         was = None
@@ -283,7 +283,8 @@ def follow(net, stepped, before, after, aim):
         w, b = renumber(last.weight, last.bias, was)
         last.weight.copy_(w)
         last.bias.copy_(b)
-    stepped[:] = [stepped[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(stepped) - len(was)) if was else 0
+    for counts in (stepped, *more):
+        counts[:] = [counts[o] if o > 0 or j == 0 else 0 for j, o in enumerate(was)] + [0] * (len(counts) - len(was)) if was else 0
     return was is not None
 
 
