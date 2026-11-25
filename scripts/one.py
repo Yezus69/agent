@@ -18,11 +18,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, IM_GROUPS, IMAG, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Bursts, Cache, Kept, Net, Places, Progress,
-                             Tape, TwoHot, act_loss, bridge_loss, dream_loss, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress,
+                             Tape, TwoHot, forecast_loss, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, rl_loss, sample, stack_windows, step, unroll, weights_hash, where_loss)
 
-GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH) + IM_GROUPS
+GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
 
 def jsonl(path, row):
@@ -31,24 +31,18 @@ def jsonl(path, row):
 
 
 def carry_opt(saved, opt):
-    """Load an optimizer state saved with the same groups, or one saved before the imagination groups existed (its groups then carry over in order and the new
-    ones start empty). Anything else is refused: a silent cold start moves a trained network as if new."""
-    cur = opt.state_dict()
-    groups = saved["param_groups"]
-    if len(groups) == len(cur["param_groups"]) and all(len(g["params"]) == len(c["params"]) for g, c in zip(groups, cur["param_groups"], strict=True)):
-        opt.load_state_dict(saved)
-        return len(groups)
-    old = len(cur["param_groups"]) - len(IM_GROUPS)
-    if len(groups) != old or any(len(g["params"]) != len(c["params"]) for g, c in zip(groups, cur["param_groups"][:old], strict=True)):
+    """Load an optimizer state saved with the same groups, or one saved with more groups after them (the imagination groups removed 11-25: the shared groups
+    carry over in order, the rest is dropped). Anything else is refused: a silent cold start moves a trained network as if new."""
+    cur, groups = opt.state_dict(), saved["param_groups"]
+    n = len(cur["param_groups"])
+    if len(groups) < n or any(len(g["params"]) != len(c["params"]) for g, c in zip(groups[:n], cur["param_groups"], strict=True)):
         raise ValueError(f"saved optimizer groups {[len(g['params']) for g in groups]} do not match {[len(c['params']) for c in cur['param_groups']]}")
-    state = {}
-    for g, c in zip(groups, cur["param_groups"][:old], strict=True):
-        for i_old, i_new in zip(g["params"], c["params"], strict=True):
-            if i_old in saved["state"]:
-                state[i_new] = saved["state"][i_old]
-    opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups, cur["param_groups"][:old], strict=True)]
-                         + cur["param_groups"][old:]})
-    return old
+    if len(groups) == n:
+        opt.load_state_dict(saved)
+        return n
+    state = {i_new: saved["state"][i_old] for g, c in zip(groups[:n], cur["param_groups"], strict=True) for i_old, i_new in zip(g["params"], c["params"], strict=True) if i_old in saved["state"]}
+    opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups[:n], cur["param_groups"], strict=True)]})
+    return n
 
 
 def start_net(a, dev):
@@ -142,8 +136,6 @@ def _play(a):
     pool = Path(a.pool) if a.pool else None
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
-    if a.explore > 0 and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--explore is for learning actors only: an exam or a control plays its policy as it is")
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -159,7 +151,6 @@ def _play(a):
     ladder = Progress(n)
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
     readable[:rungs] = True  # a learner's publication narrows it to the places with placed frames
-    bursts = Bursts(n, a.explore, a.explore_max, a.seed, bool(a.explore_half)) if a.explore > 0 else None
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
@@ -232,10 +223,6 @@ def _play(a):
             pa, sw = sample(lg, gen, net.floor)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             mu = None
-            if bursts is not None:
-                mu = probs(lg, net.floor).cpu().numpy().astype(np.float16)
-                pa, fresh, busy = bursts.step(pa, fresh, mu)
-                acc["burst_ticks"] += int(busy.sum())
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             if stuck.any():
@@ -294,7 +281,7 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS} \
-                    | ({"burst_ticks": acc["burst_ticks"]} if bursts is not None else {})
+
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -413,26 +400,19 @@ def learn(a):
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
         raise SystemExit("a weight of the network belongs to no learning group")
-    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.v_lr, a.dream_lr)
+    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
-    if "opt" in s0 and any(not k.startswith(IMAG) for k in fresh) and not a.fresh_opt:
+    if "opt" in s0 and fresh and not a.fresh_opt:
         raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
-    if "opt" in s0 and all(k.startswith(IMAG) for k in fresh):
-        saved, drawn = s0["opt"], [k for k in fresh if k in named]
-        if drawn and len(saved["param_groups"]) == len(GROUPS):  # imagination weights drawn anew: the old groups carry, imagination's moments do not
-            keep = saved["param_groups"][:len(GROUPS) - len(IM_GROUPS)]
-            ids = {i for g in keep for i in g["params"]}
-            saved = {"state": {i: v for i, v in saved["state"].items() if i in ids}, "param_groups": keep}
+    if "opt" in s0 and not fresh:
         try:
-            resumed = carry_opt(saved, opt)
+            resumed = carry_opt(s0["opt"], opt)
         except ValueError as why:
             if not a.fresh_opt:
                 raise SystemExit(f"{why}: the optimizer would start cold (say --fresh-opt 1 to allow it)") from why
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
-    gen_im = torch.Generator(device=dev).manual_seed(a.seed + 7)  # imagination draws its own numbers: the rest of the update is the same with it on or off
-    practice = a.dream > 0 or a.act > 0
     P, T, B = a.burn, a.T, a.bs
     loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base with --step, and the odds replayed windows are held to
     loaded.mem.flatten_parameters()
@@ -531,13 +511,10 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, w_dream=a.dream, budget=a.dream_budget, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap)
-                    l_b, st_b = bridge_loss(net, th, h, bt, P, q, gen=gen_im) if practice else (0.0, {})
-                    l_a, st_a = act_loss(net, h, bt, P, gen=gen_im) if a.act > 0 else (0.0, {})
-                    l_dr, st_dr = dream_loss(net, th, h, bt, P, q, a.gamma, a.lam, gen_im, a.dream_roots, a.dream_samples, a.dream_kl) if a.dream > 0 else (0.0, {})
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
-                loss = a.forecast * l_f + l_rl + l_w + l_b + a.act * l_a + l_dr
+                loss = a.forecast * l_f + l_rl + l_w
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -550,8 +527,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_rl | st_w | st_b | st_a | st_dr | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}
-                                 | {f"g_{n}": norms[4 + i] for i, n in enumerate(("im_bridge", "im_vx", "im_model", "im_delta"))}).items():
+                    for k, v in (st | st_rl | st_w | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
@@ -603,9 +579,6 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
-    g.add_argument("--explore", type=float, default=0.0, help="varied play (learning actors only): the chance a tick that a body not in a burst starts one, holding a stick cell drawn uniformly (with the buttons its policy drew) for a zeta(2) number of ticks; the tape marks it so the learner corrects for it and never anchors the policy on it (0: none)")
-    g.add_argument("--explore-max", type=int, default=32, help="the longest burst, in ticks")
-    g.add_argument("--explore-half", type=int, default=0, help="1: only the even-numbered bodies burst, so the odd ones are the same session's comparison")
     g = ap.add_argument_group("learner")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
@@ -629,13 +602,6 @@ def args(argv=None):
     g.add_argument("--pi-lr", type=float, default=5e-5, help="policy and credit head; at the critic's rate the credit head fits a short tape's noise as fast as its signal")
     g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
     g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
-    g.add_argument("--act", type=float, default=0.0, help="weight of the action contrast: from each start the real pads must explain the brain's real later state, read through the bridge, better than other starts' pads (a world model taught only along the policy's own pads can ignore them); with --act or --dream the bridge, rew and cont heads are taught along the real pads; all of these teach imagination's own roll, never the world model's")
-    g.add_argument("--dream", type=float, default=0.0, help="practice in imagination: from real decisions the learner imagines futures in its roll, the policy acting through the bridge with imagination's correction (delta) added, priced by the roll's pay and survival heads and the wonder-free critic; delta learns by REINFORCE with a leave-one-out baseline and a KL to the policy, and this much of it, times its trust (how well the credit it implies has agreed with what really happened, against the real credit head's agreement), leans the real policy's anchor (0: none)")
-    g.add_argument("--dream-roots", type=int, default=32, help="real decisions a window imagines from")
-    g.add_argument("--dream-samples", type=int, default=8, help="futures imagined from each of them (the baseline leaves one out)")
-    g.add_argument("--dream-budget", type=float, default=2.0, help="the most imagination's correction may lean any part of the pad, in logits")
-    g.add_argument("--dream-lr", type=float, default=1e-4, help="learning rate of imagination's correction")
-    g.add_argument("--dream-kl", type=float, default=1.0, help="how hard imagination's correction is held to the policy inside imagination (at 1 it is about the imagined advantage in pay units; the lean on real play converts it to the credit head's units)")
     g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
     g.add_argument("--clear-cursors", type=int, default=0, help="1: count every tape row as new (a dry run of the learner on tapes it has read before)")
     g.add_argument("--gamma", type=float, default=0.995)

@@ -25,7 +25,6 @@ HK = 32
 SW0 = -1.126
 ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
-DREAM = 16
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
 LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
@@ -45,9 +44,7 @@ POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
 DEPTH = ("depth.", "where.")
-IMAG = ("im.",)
-IM_GROUPS = (("im.bridge.",), ("im.vx.",), ("im.rew.", "im.cont.", "im.roll_in.", "im.roll."), ("im.delta.",))
-PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH, "imagine": IMAG}
+PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
 DRAWN, HELD = 0.995, 0.005
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -288,79 +285,6 @@ def follow(net, stepped, before, after, aim):
     return was is not None
 
 
-class Bursts:
-    """Varied play (temporally extended epsilon-greedy, Dabney et al. 2021): a body not in a burst starts one with chance `rate` a tick and holds a stick cell drawn
-    uniformly, with every button released, for a zeta(2) number of ticks (1 to `most`; a held button would hold a menu or a pause open the whole burst). A world model taught only on the policy's own pads cannot learn what a
-    pad does (the brain's state already predicts them); a body at the frontier tries what its policy never would. The tape marks a burst's first tick as a forced
-    draw (switch DRAWN, the stick's odds uniform and the buttons' 0: the truth for the off-policy correction) and its other ticks as forced holds (HELD), so the learner never anchors
-    the policy on them. The tick after a burst is a forced redraw of the policy's own (its hold would keep the burst's random pad: holding there always loses, and
-    taught as the policy's choice it made the policy redraw on 92% of ticks by leg 16). half: only even-numbered bodies burst (the odd ones are the same session's
-    comparison)."""
-
-    def __init__(self, n, rate, most, seed, half=False):
-        self.rate, self.left, self.rng = rate, np.zeros(n, np.int64), np.random.default_rng([seed, 61])
-        self.after = np.zeros(n, bool)
-        self.can = np.arange(n) % 2 == 0 if half else np.ones(n, bool)
-        k = np.arange(1, most + 1)
-        self.cdf = np.cumsum(1.0 / k ** 2) / np.sum(1.0 / k ** 2)
-
-    def step(self, pad, fresh, mu):
-        """pad: the pads the policy drew [n, 1+NB], fresh: whether it redraws, mu: the odds for the tape (edited in place). Returns the pads and redraws to apply, and
-        which bodies are in a burst."""
-        go = self.left > 0
-        start = self.can & ~go & (self.rng.random(len(pad)) < self.rate)
-        pad, fresh = pad.copy(), fresh.copy()
-        redo = self.after & ~start & ~go
-        fresh[redo] = True
-        mu[redo, NA] = DRAWN
-        if start.any():
-            pad[start, 0] = self.rng.integers(0, STICK, int(start.sum()))
-            pad[start, 1:] = 0
-            self.left[start] = np.searchsorted(self.cdf, self.rng.random(int(start.sum()))) + 1
-            mu[start, :STICK] = 1.0 / STICK
-            mu[start, STICK:NA] = 0.0
-            mu[start, NA] = DRAWN
-            fresh[start] = True
-        fresh[go] = False
-        mu[go, NA] = HELD
-        self.left[start | go] -= 1
-        self.after = (start | go) & (self.left == 0)
-        return pad, fresh, start | go
-
-
-class Imagine(nn.Module):
-    """Practice in imagination, in a roll of its own (roll_in, roll: a copy of the world model's roll when a network without one loads, then taught only by
-    imagination's losses, so they never reshape the roll the frame forecast, the wonder heads and the brain learn through). bridge reads a rolled latent as the
-    brain's state of the imagined tick (residual on the root's real state, so it starts as a copy);
-    vx is a critic of every pay but wonder (real rows only); rew and cont read, at each rolled tick, the pay of the tick and whether the life goes on (taught along the
-    real pads and into the roll, so the roll must carry what the pads do to the pay); delta is imagination's correction of the policy's odds, zero at first, read on
-    the brain's state as the policy is (the real state at real rows, the bridge's at imagined ticks): it is trained on imagined play only and leans the real
-    policy's anchor. Buffers: copy_err (how far the brain's state moves in k ticks); agree (running correlations, with what really happened at each trained row, of
-    the credit delta implies and of the credit the real credit head gives: how far delta may lean real play is the first over the second)."""
-
-    def __init__(self, d):
-        super().__init__()
-        self.roll_in, self.roll = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL)
-        self.bridge = nn.Sequential(nn.Linear(ROLL, 512), nn.GELU(), nn.Linear(512, d))
-        self.vx = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
-        self.rew = nn.Sequential(nn.Linear(ROLL, 256), nn.GELU(), nn.Linear(256, BINS))
-        self.cont = nn.Sequential(nn.Linear(ROLL, 128), nn.GELU(), nn.Linear(128, 1))
-        self.delta = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
-        for m in (self.bridge[-1], self.vx[-1], self.rew[-1], self.cont[-1], self.delta[-1]):
-            nn.init.zeros_(m.weight)
-            nn.init.zeros_(m.bias)
-        with torch.no_grad():
-            self.cont[-1].bias.fill_(5.0)
-        self.register_buffer("copy_err", torch.zeros(DREAM + 1))
-        self.register_buffer("agree", torch.zeros(2))
-
-    def trust(self):
-        return float((self.agree[0] / self.agree[1].clamp(min=0.01)).clamp(0.0, 1.0))
-
-    def lift(self, h0, s):
-        return h0 + self.bridge(s)
-
-
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01):
         super().__init__()
@@ -395,7 +319,6 @@ class Net(nn.Module):
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
-        self.im = Imagine(d)  # last, so every older weight keeps its place (and a carried optimizer its order)
 
     def encode(self, x):
         B, T = x.shape[:2]
@@ -483,11 +406,7 @@ def load_net(path, dev):
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
     cur = net.state_dict()
-    copied = [k for k in cur if k.startswith(("im.roll_in.", "im.roll.")) and k not in state and k[3:] in state]
-    redrawn = {".".join(k.split(".")[:2]) + "." for k, v in state.items() if k.startswith(IMAG) and k in cur and tuple(v.shape) != tuple(cur[k].shape)}
-    state = {k: v for k, v in state.items() if not k.startswith(tuple(redrawn))}  # an imagination head whose shape changed is drawn anew whole
     fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide + ["the stick's 16 finer directions (from their neighbours)"] * widened
-    state = state | {k: state[k[3:]].clone() for k in copied}  # imagination's roll starts as the world model's (still listed as new: its optimizer moments start fresh)
     if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
@@ -683,211 +602,6 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             st |= {f"o_{name}_rate": float(-(rate[j] * rate[j].log() + (1 - rate[j]) * (1 - rate[j]).log())) for j, name in enumerate(OUTCOMES)}
         if len(apart):
             st["g_loss"] = float(apart.mean())
-    return loss, st
-
-
-def rolled(net, h, pads):
-    """Imagination's latent rolled one tick per pad from the brain's state h: [N, H, ROLL], the state after each pad (tick t+1 .. t+H)."""
-    s, out = torch.tanh(net.im.roll_in(h)), []
-    for i in range(pads.shape[1]):
-        s = net.im.roll(pad32(pads[:, i]).to(s.dtype), s)
-        out.append(s)
-    return torch.stack(out, 1)
-
-
-def dream_rows(bt, P, anchors, gen=None):
-    """Start ticks inside the trained part of the windows from which DREAM ticks of the real pads stay inside it; with each later tick and whether it is in the same
-    stretch of one life (no death, new life or gap between)."""
-    B, L = bt["lit"].shape
-    T, dev = L - P - 1, bt["lit"].device
-    rows = P + torch.stack([torch.randperm(T - DREAM, device=dev, generator=gen)[:anchors] for _ in range(B)])
-    at = rows[..., None] + torch.arange(1, DREAM + 1, device=dev)
-    before = seams(bt)
-    same = before.gather(1, at.flatten(1)).view_as(at) == before.gather(1, rows)[..., None]
-    return rows, at, same
-
-
-def kl_full(pp, logits, floor=0.01):
-    """KL of every part of the pad's odds (switch, stick, each button), not weighted by the switch: the bridge must carry what the policy reads even at hold ticks."""
-    p0, b0, s0 = pp[..., :STICK].float().clamp(min=1e-6), pp[..., STICK:NA].float().clamp(1e-6, 1 - 1e-6), pp[..., NA].float().clamp(1e-6, 1 - 1e-6)
-    p1, b1, s1 = policy(logits, floor)
-
-    def bern(a, b):
-        return a * (a.log() - b.clamp(1e-6, 1 - 1e-6).log()) + (1 - a) * ((1 - a).log() - (1 - b).clamp(1e-6, 1 - 1e-6).log())
-
-    return (p0 * (p0.log() - p1.clamp(min=1e-6).log())).sum(-1) + bern(b0, b1).sum(-1) + bern(s0, s1)
-
-
-@contextlib.contextmanager
-def frozen(net, prefixes):
-    """The named weights take no gradient inside the block (a loss reaches only what reads through them)."""
-    held = [p for n, p in net.named_parameters() if n.startswith(prefixes) and p.requires_grad]
-    for p in held:
-        p.requires_grad_(False)
-    try:
-        yield
-    finally:
-        for p in held:
-            p.requires_grad_(True)
-
-
-def ef_at(bt, b, ticks):
-    """The last EFF ticks of button bits before each tick (oldest first), as the actor feeds the policy."""
-    bits = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)
-    return bits[b, (ticks - EFF).clamp(min=0)].transpose(-1, -2).flatten(-2)
-
-
-def bridge_loss(net, th, h, bt, P, q, anchors=24, gen=None, roll=True):
-    """Teach the model of imagination along the real pads: the bridge reads the rolled latent as the brain's real state there (the state, over what a copy of the
-    start would miss; what the policy would do in it and what the wonder-free critic would say of it, both through frozen heads), rew the pay of each rolled tick
-    (every pay but wonder) and cont whether the life went on into it. With roll (always in the learner), these also teach imagination's roll."""
-    B, L = bt["lit"].shape
-    T, dev = L - P - 1, h.device
-    if T <= DREAM:
-        return h.sum() * 0, {}
-    rows, at, same = dream_rows(bt, P, anchors, gen)
-    b = torch.arange(B, device=dev)
-    lit = bt["lit"]
-    valid = same & lit.gather(1, rows)[..., None] & lit[b[:, None, None], at]
-    j = at - 1 - P
-    rx, went_on = q["rx"].detach().float()[b[:, None, None], j], (q["disc"] > 0).float()[b[:, None, None], j]
-    pads = bt["pad"][b[:, None, None], rows[..., None] + torch.arange(DREAM, device=dev)]
-    with torch.set_grad_enabled(roll and torch.is_grad_enabled()):
-        s = rolled(net, h[b[:, None], rows].detach().flatten(0, 1), pads.flatten(0, 1)).view(B, -1, DREAM, ROLL).float()
-    with torch.no_grad():
-        h0, target = h[b[:, None], rows].detach().float(), h[b[:, None, None], at].detach().float()
-        moved = (target - h0[:, :, None]).square().mean(-1)
-        for k in range(DREAM):
-            m = valid[..., k]
-            if m.any():
-                net.im.copy_err[k + 1] = moved[..., k][m].mean() if net.im.copy_err[k + 1] == 0 else net.im.copy_err[k + 1].lerp(moved[..., k][m].mean(), 0.01)
-        ef, since = ef_at(bt, b[:, None, None], at), bt["since"][b[:, None, None], at]
-        truth = probs(net.act(target, ef, since), net.floor)
-        worth = net.im.vx(target).float().softmax(-1)
-    with torch.autocast(dev.type, enabled=False):
-        guess = net.im.lift(h0[:, :, None], s)
-        err = (guess - target).square().mean(-1) / net.im.copy_err[1:].clamp(min=1e-6)
-        with frozen(net, POLICY + ("im.vx.",)):
-            kl = kl_full(truth, net.act(guess, ef, since), net.floor)
-            ce = -(worth * net.im.vx(guess).float().log_softmax(-1)).sum(-1)
-        r_lg = net.im.rew(s)
-        l_rew, l_cont = th.loss(r_lg, rx), F.binary_cross_entropy_with_logits(net.im.cont(s)[..., 0], went_on, reduction="none")
-    loss = (err + kl + ce)[valid].mean() if valid.any() else h.sum() * 0
-    loss = loss + ((l_rew + l_cont)[same].mean() if same.any() else 0.0)
-    with torch.no_grad():
-        st = {"b_loss": float(loss), "b_pairs": int(valid.sum())}
-        if same.any():
-            got = th.mean(r_lg)[same]
-            st |= {"m_rew": float(l_rew[same].mean()), "m_cont": float(l_cont[same].mean()), "m_rew_r2": float(1 - (got - rx[same]).square().mean() / rx[same].var().clamp(min=1e-9)),
-                   "m_ends": float(1 - went_on[same].mean())}
-            whole16 = same.all(-1)
-            if int(whole16.sum()) > 8:
-                g16, w16 = th.mean(r_lg).sum(-1)[whole16], rx.sum(-1)[whole16]
-                st["m_rew16_r2"] = float(1 - (g16 - w16).square().mean() / w16.var().clamp(min=1e-9))
-        copy_kl = kl_full(truth, net.act(h0[:, :, None].expand_as(target), ef, since), net.floor)
-        for k in (1, 4, 8, 16):
-            m = valid[..., k - 1]
-            if m.any():
-                st[f"b_err{k}"] = float(err[..., k - 1][m].mean())
-                st[f"b_kl{k}"], st[f"b_klcopy{k}"] = float(kl[..., k - 1][m].mean()), float(copy_kl[..., k - 1][m].mean())
-    return loss, st
-
-
-def act_loss(net, h, bt, P, anchors=24, others=7, gen=None, temp=1.0, ticks=(4, 8, 16)):
-    """Make the rolled latent depend on the pads (a world model taught only along the policy's own pads can ignore them: the brain's state already predicts them).
-    From each start, the real pads of the next ticks and `others` pad sequences of other starts in the batch are rolled from the same state; read through the bridge,
-    the real pads must explain the brain's real later state best (a cross-entropy over the candidates, by distance over a copy's). Trains imagination's roll and the bridge."""
-    B, L = bt["lit"].shape
-    T, dev = L - P - 1, h.device
-    if T <= DREAM:
-        return h.sum() * 0, {}
-    rows, at, same = dream_rows(bt, P, anchors, gen)
-    b = torch.arange(B, device=dev)
-    pads = bt["pad"][b[:, None, None], rows[..., None] + torch.arange(DREAM, device=dev)].flatten(0, 1)
-    N = len(pads)
-    pick = (torch.arange(N, device=dev)[:, None] + torch.randint(1, max(N, 2), (N, others), device=dev, generator=gen)) % N
-    cand = torch.cat([pads[:, None], pads[pick]], 1)
-    h0 = h[b[:, None], rows].detach().flatten(0, 1).float()
-    with torch.autocast(dev.type, enabled=False):
-        s = torch.tanh(net.im.roll_in(h0))[:, None].expand(N, others + 1, -1).reshape(N * (others + 1), -1)
-        loss, right, n = torch.zeros((), device=dev), 0.0, 0
-        for i in range(DREAM):
-            s = net.im.roll(pad32(cand[:, :, i].reshape(N * (others + 1), -1)).float(), s)
-            if i + 1 in ticks:
-                k = i + 1
-                guess = net.im.lift(h0[:, None], s.view(N, others + 1, -1))
-                target = h[b[:, None], at[..., i]].detach().flatten(0, 1).float()
-                d2 = (guess - target[:, None]).square().mean(-1) / net.im.copy_err[k].clamp(min=1e-6)
-                ok = same[..., i].flatten()
-                if ok.any():
-                    loss = loss + F.cross_entropy(-d2[ok] / temp, torch.zeros(int(ok.sum()), dtype=torch.long, device=dev))
-                    right, n = right + float((d2[ok][:, 0] < d2[ok][:, 1:].min(-1).values).float().sum()), n + int(ok.sum())
-    return loss / len(ticks), {"a_loss": float(loss) / len(ticks), "a_right": right / max(n, 1), "a_chance": 1.0 / (others + 1)}
-
-
-def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, samples=8, kl_w=1.0):
-    """Practice in imagination (Dreamer's actor in the roll; the baseline leaves one out, as RLOO does). From real decisions of the trained ticks, `samples` futures
-    of DREAM ticks each are imagined: the policy reads the bridge's state of each imagined tick, imagination's correction (delta) is added to its odds, and the pad is
-    drawn as the actor draws it (switch or hold, ef and since kept). rew and cont price each tick, the wonder-free critic the end; lambda-returns. Only delta learns:
-    each imagined decision by its return over its critic, less the same over the other futures from its root (a roll blind to the pads gives every future the same
-    return and delta no push), held to the policy by their KL weighed as the anchor's is (the stick and buttons by the switch): delta stays about the imagined
-    advantage in pay units, so imagined play stays near the policy the critic and the pay head were fitted under; rl_loss converts it to the credit head's units."""
-    B, L = bt["lit"].shape
-    T, dev = L - P - 1, h.device
-    elig = q["valid"] & q["f"] & bt["pg"][:, None]
-    pick = torch.rand(B, T, device=dev, generator=gen).masked_fill(~elig, -1.0)
-    top = pick.topk(min(roots, T), -1)
-    bi, ji = torch.nonzero(top.values >= 0, as_tuple=True)
-    if len(bi) < 2 or samples < 2:
-        return h.sum() * 0, {}
-    b, t = bi, P + top.indices[bi, ji]
-    R, S = len(b), samples
-    with torch.no_grad(), torch.autocast(dev.type, enabled=False):
-        h0 = h[b, t].detach().float().repeat_interleave(S, 0)
-        s = torch.tanh(net.im.roll_in(h0))
-        pad, since, ef = bt["pad"][b, t - 1].repeat_interleave(S, 0), bt["since"][b, t].long().repeat_interleave(S, 0), ef_at(bt, b, t).repeat_interleave(S, 0)
-    lps, kls, rs, cs, vs, dl0 = [], [], [], [], [], None
-    for k in range(DREAM):
-        with torch.no_grad(), torch.autocast(dev.type, enabled=False):
-            hk = h0 if k == 0 else net.im.lift(h0, s)
-            base = net.act(hk, ef, since.clamp(max=255)).float()
-            vs.append(th.mean(net.im.vx(hk)))
-        with torch.autocast(dev.type, enabled=False):
-            dl = net.im.delta(hk).float()
-            lg = base + dl
-            p, bb, sw = policy(lg, net.floor)
-        with torch.no_grad():
-            switch = torch.rand(len(s), device=dev, generator=gen) < sw
-            drawn = torch.cat([torch.multinomial(p, 1, generator=gen), (torch.rand(len(s), NB, device=dev, generator=gen) < bb).long()], -1).to(pad.dtype)
-            pad = torch.where(switch[:, None], drawn, pad)
-        lps.append(choice_logp(p, bb, sw, pad, switch))
-        kls.append(kl_probs(probs(base, net.floor), lg, net.floor))
-        dl0 = dl if k == 0 else dl0
-        with torch.no_grad(), torch.autocast(dev.type, enabled=False):
-            since = torch.where(switch, 1, since + 1)
-            ef = torch.cat([ef[:, NB:], (pad[:, 1:] > 0).float()], -1)
-            s = net.im.roll(pad32(pad).float(), s)
-            rs.append(th.mean(net.im.rew(s)))
-            cs.append(torch.sigmoid(net.im.cont(s)[:, 0].float()))
-    with torch.no_grad(), torch.autocast(dev.type, enabled=False):
-        vs.append(th.mean(net.im.vx(net.im.lift(h0, s))))
-        v, r, c = torch.stack(vs, 1), torch.stack(rs, 1), torch.stack(cs, 1)
-        ret, out = v[:, -1], []
-        for k in reversed(range(DREAM)):
-            ret = r[:, k] + gamma * c[:, k] * ((1 - lam) * v[:, k + 1] + lam * ret)
-            out.append(ret)
-        ret = torch.stack(out[::-1], 1)
-        g = (ret - v[:, :-1]).view(R, S, DREAM)
-        g = g - g[:, :1]  # measured from one future of the root first: the leave-one-out mean is then exactly 0 where the futures cannot differ
-        adv = (g - (g.sum(1, keepdim=True) - g) / (S - 1)).view(R * S, DREAM)
-        reach = torch.cat([torch.ones_like(c[:, :1]), (gamma * c[:, :-1]).cumprod(1)], 1)
-        first = ret[:, 0].view(R, S)
-    lp, kl = torch.stack(lps, 1), torch.stack(kls, 1)
-    loss = (reach * (kl_w * kl - adv * lp)).mean()
-    with torch.no_grad():
-        st = {"dr_loss": float(loss), "dr_kl": float((reach * kl).mean()), "dr_adv_abs": float((adv.abs() * reach).mean()), "dr_roots": R,
-              "dr_spread": float(first.std(1).mean() / first.mean(1).std().clamp(min=1e-9)), "dr_delta_abs": float(dl0.detach().abs().mean()), "dr_ret": float(ret[:, 0].mean()),
-              "dr_rew": float(r.sum(1).mean()), "dr_ends": float(1 - c.prod(1).mean())}
     return loss, st
 
 
@@ -1213,11 +927,10 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, w_dream=0.0, budget=2.0, ref=None, base=None, step=0.0, cap=1.5):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
-    drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there. With w_dream > 0
-    imagination's correction leans the anchor too, at every trained row of own tapes: w_dream * trust * tilt * delta / sigma, capped at budget logits (delta is
-    about an imagined advantage in pay units, as u * score is a real one over sigma). ref = (mask over windows, odds): windows replayed from an earlier run, where
+    drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
+    ref = (mask over windows, odds): windows replayed from an earlier run, where
     the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic.
     base (odds of a reference network on every row) with step > 0: the anchor's target is base leaned by the credit head, the lean scaled so the target sits
     `step` nats a decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of
@@ -1246,29 +959,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own = dm * bt["pg"][:, None]
     l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
     lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
-    with torch.autocast(h.device.type, enabled=False):
-        xlg = net.im.vx(h.float().detach()[:, P:])
-    vs_x, adv_x = vtrace(th.mean(xlg).detach(), q["rx"], q["disc"], rho * valid, lam)
-    l_vx = (th.loss(xlg[:, :-1], vs_x) * vm).sum() / nv
     d_st = {}
-    if w_dream > 0 and paid:
-        with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
-            sigma = max(adv_sd, 0.05 * min(paid))
-            dl = net.im.delta(h.float().detach()[:, P:P + T]).float() * bt["pg"][:, None, None]
-            y, m = adv_x / sigma, own * drew > 0
-
-            def corr(x):
-                return torch.corrcoef(torch.stack([x[m], y[m]]))[0, 1] if int(m.sum()) > 8 and float(x[m].std()) > 0 and float(y[m].std()) > 0 else None
-
-            c_d, c_u = corr((dl * score).sum(-1)), corr((q["u"].detach() * score).sum(-1))
-            if c_d is not None and c_u is not None and bool(torch.isfinite(c_d) & torch.isfinite(c_u)):
-                net.im.agree.lerp_(torch.stack([c_d, c_u]).float(), 0.002)
-            trust = net.im.trust()
-            push = (w_dream * trust * tilt * dl / sigma).clamp(-budget, budget)
-            lean = lean + push
-            d_st = {"dr_delta_real": float((dl.abs().mean(-1) * dm).sum() / nd), "dr_lean_abs": float((push.abs().mean(-1) * dm).sum() / nd),
-                    "dr_corr": float(c_d) if c_d is not None else 0.0, "u_corr": float(c_u) if c_u is not None else 0.0, "dr_agree": float(net.im.agree[0]),
-                    "u_agree": float(net.im.agree[1]), "dr_trust": trust}
     if base is not None and step > 0:
         base = base.float()
         with torch.no_grad():
@@ -1283,13 +974,13 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + l_vx
+    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
               "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
-              "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0, "vx_loss": float(l_vx), "bursts": float((burst.float() * dm).sum()),
+              "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
         if ref is not None:
             dr = dm * ref[0][:, None].float()
