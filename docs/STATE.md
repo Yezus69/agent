@@ -84,6 +84,24 @@ model that cannot tell actions apart.
   read yet (the hollow had 2 placed files; the teacher's round in leg 9 brought it to 4); the wonder pay is withheld where the picture does not move (paused
   frames change 0.9 token units a tick against 12.7 running; leg 8 paused 24% of its course ticks).
 
+## Legs 10-13 and what stops the climb (11-25, card One-practice)
+
+- **Leg 10** (12 min): imagination leaned for the first time (0.03-0.04 logits at trust 0.40-0.45); the wonder gate cut the course's paused ticks from 21% to 16%;
+  but with only the action contrast teaching the shared roll the frame forecast got worse every minute. **Leg 11** (60 min): with imagination's heads teaching
+  the shared roll again the forecast recovered, and learning bodies climbed above 2,000 less than the frozen control beside them (0.26 against 0.42 a body-hour),
+  as in leg 8. Imagination now has a roll of its own (copied from the world model's at load); the world model's roll is taught only by the forecast again.
+- **What stops the climb** (a five-agent investigation of legs 7-10, 655 body-hours, telemetry grading only; scratchpad `summit/final/`): nobody has stood above
+  2,930 or entered the hollow. 69 of 93 climbs above 2,400 ended with the body walking, sliding or jumping off the path's outer edge unhit - the policy runs
+  screen-forward and overshoots the left turns, the end of the south stretch and the gaps. The binding constraint is the ladder up there: place 12 ("lower
+  spiral") covers the whole spiral from the ramp to the hollow and place 14 everything from the hollow to the summit; 18 of 2,033 placed frames were shot above
+  2,400; so nothing pays going on and a fall costs about the same anywhere (the same habit was trained out on the plank once the ladder paid crossing it). The
+  two-signed ladder also re-paid the castle chain after every death or exit. The pause screen takes ~43% of mountain game time. The hollow's warp fires only
+  when Mario stands still or crouches, which the policy never does (centre stick odds 0.002-0.006).
+- **Fixes:** the ladder pays only new ground since power-on; the teacher is shown what lies past the furthest place the reader knows; **the teacher refines the
+  place where the fleet stalls** (`coach refine --top K`; `loop --refine R`) into stretches of about ten seconds of running, the store's frames there go back
+  to it and a learner keeps its place reading; pause screens are placed where the player stands; bursts release every button; game sessions of 25 minutes
+  (`RESTART=25`); `--death-cost 0.5`. Leg 13 (06:18-07:19) runs with all of it; the refine of places 12-17 ran during it.
+
 ## What One is now (since 11-24)
 
 One network (`couch/agent/one.py`), resumed and never re-initialised; actors play, a learner trains every part from their tapes and publishes the
