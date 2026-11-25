@@ -343,11 +343,12 @@ def test_asked_first_where_each_film_ends_the_teacher_places_in_full_only_a_life
     monkeypatch.setattr(couch.agent.s2, "S2", teacher(said, asked=asked))
     coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=1))
     keys = [x["key"] for x in asked]
-    assert keys[0].startswith("ends-") and keys[1:] == ["film-leg1-C0-1-1300"] and "small recording" in asked[0]["text"] and "small recording" in asked[1]["text"] and "1 second apart" in asked[1]["text"]
+    assert keys[0].startswith("ends-") and keys[1:] == ["film-leg1-C0-1-1300", "film-leg1-C0-1-1300-on"] and "small recording" in asked[0]["text"] and "small recording" in asked[1]["text"] and "1 second apart" in asked[1]["text"]
+    assert "follows directly on an earlier stretch of the same life" in asked[2]["text"]  # the life is watched on while the teacher places its end at a place the reader hardly knows
     filed = sorted(store.glob("film-*.npz"))
     row = json.loads(open(store / "rounds.jsonl").read().splitlines()[-1])
-    assert filed and all(int(np.load(f)["at"]) == 4 for f in filed) and row["placed"] == len(filed) and row["small_frames_at_places_already_read"] == 3
-    assert row["ends"]["leg1-C0-1-1300"] == 4 and row["films"] == 1 and json.load(open(store / "films" / "leg1-C0-1-1300.json"))["small"] is True
+    assert filed and all(int(np.load(f)["at"]) == 4 for f in filed) and row["placed"] == len(filed) and row["small_frames_at_places_already_read"] == 6
+    assert row["ends"]["leg1-C0-1-1300"] == 4 and row["films"] == 2 and json.load(open(store / "films" / "leg1-C0-1-1300.json"))["small"] is True
     assert json.load(open(store / "films" / "ends.json")) == {"leg1-C0-1-1300": 4}  # the life that read within one place of the top; body 0 never came near it and is not asked about
     asked.clear()
     with pytest.raises(SystemExit):
@@ -356,4 +357,4 @@ def test_asked_first_where_each_film_ends_the_teacher_places_in_full_only_a_life
     (store / "films" / "ends.json").unlink()
     (store / "films" / "leg1-C0-1-1300.json").unlink()
     coach.films(args(store, run=str(run), lives=1, mass=10, dry=0, past=100))  # place 4 now has a few files: it is read, not known, and with a higher bar the life is watched in full again
-    assert [x["key"] for x in asked][1:] == ["film-leg1-C0-1-1300"]
+    assert [x["key"] for x in asked][1:2] == ["film-leg1-C0-1-1300"]
