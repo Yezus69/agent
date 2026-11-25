@@ -420,6 +420,8 @@ def learn(a):
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     gen_im = torch.Generator(device=dev).manual_seed(a.seed + 7)  # imagination draws its own numbers: the rest of the update is the same with it on or off
+    if a.im_holdout <= 0:
+        net.im.beta.zero_()  # no held-out read, no trust: a beta carried in the checkpoint must not lean a whole run unchecked
     held_out = (lambda b: a.im_holdout > 0 and int(b) % a.im_holdout == a.im_holdout - 1)
     P, T, B = a.burn, a.T, a.bs
     loaded = copy.deepcopy(net).eval()

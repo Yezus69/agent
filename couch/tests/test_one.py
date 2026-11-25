@@ -1019,6 +1019,44 @@ def test_imagined_branches_start_from_the_real_decision_follow_the_actors_rules_
     assert torch.allclose(q2[:, 0], q2[:, 1])
 
 
+def test_a_held_imagined_decision_rolls_as_the_world_model_does_wonder_is_never_priced_and_a_dream_flat_in_buttons_leans_none():
+    from couch.agent.one import DREAM, NSTICK, OUTCOMES, branches, guessed, imagine, lean_targets, rolled
+    torch.manual_seed(0)
+    net, th = Net("S"), TwoHot()
+    with torch.no_grad():
+        for m in (net.im.bridge[-1], net.im.pay[-1], net.im.vx[-1], net.out, net.pi[2], net.eff):
+            m.weight.normal_(0, 0.2)
+            m.bias.normal_(0, 0.2)
+        net.hold_b.normal_(0, 1.0)
+    N = 4
+    h0, ef0, since0 = torch.randn(N, net.d), (torch.rand(N, EFF * NB) < 0.3).float(), torch.tensor([1, 5, 30, 255])
+    a = torch.cat([torch.tensor([[0], [7], [25], [3]]), (torch.rand(N, NB) < 0.5).long()], -1).to(torch.uint8)
+    prev = torch.cat([torch.randint(0, STICK, (N, 1)), (torch.rand(N, NB) < 0.5).long()], -1).to(torch.uint8)
+    mu = torch.cat([torch.softmax(torch.randn(N, STICK), -1), torch.rand(N, NB), torch.full((N, 1), 0.5)], -1)
+    first, redraw, kind, taped = branches(net, h0, a, prev, mu, torch.ones(N, dtype=torch.bool), ef0, since0, torch.Generator().manual_seed(1))
+    prices = dict(objective=50.0, progress=1.0, hurt=2.0, death=3.0, place=0.5, depth=0.5, wonder=0.0)
+    q, dis = imagine(net, th, h0, ef0, since0, first, redraw, torch.Generator().manual_seed(2), prices, commit=DREAM)
+    # held 16 ticks, a branch is the world model rolled under that pad: price it by hand
+    s = rolled(net, h0, first[:, :1].expand(N, DREAM, 1 + NB))[:, -1]
+    lr = net.im.pay(s).view(-1, len(HORIZONS), 3)[:, -1]
+    o = torch.sigmoid(net.out(s)[:, :len(OUTCOMES)])
+    want = (0.5 * (lr[:, 0].clamp(-10, 3).exp() - lr[:, 1].clamp(-10, 3).exp()) + 0.5 * lr[:, 2] * net.im.pay_sd + 50 * o[:, 0] + 1.0 * o[:, 1] - 2.0 * o[:, 2] - 3.0 * o[:, 3]
+            + 0.995 ** DREAM * (1 - o[:, 3]) * th.mean(net.im.vx(net.im.lift(h0, s))))
+    assert torch.allclose(q[:, 0], want, atol=1e-4)
+    assert torch.allclose(dis[:, 0], guessed(net, s).var(-2).mean(-1), atol=1e-5)
+    q_w, _ = imagine(net, th, h0, ef0, since0, first, redraw, torch.Generator().manual_seed(2), prices | {"wonder": 10.0}, commit=DREAM)
+    assert torch.equal(q, q_w)
+    q_p, _ = imagine(net, th, h0, ef0, since0, first, redraw, torch.Generator().manual_seed(2), prices, commit=0)
+    assert not torch.allclose(q_p, q)
+    # at a hold root whose applied redraw is less sure than the hold, a dream flat in buttons leans no button
+    flat = q.clone()
+    flat[:, NSTICK:NSTICK + NB] = flat[:, :1]
+    d = torch.ones_like(dis)
+    d[:, 0] = 2.0
+    w, _ = lean_targets(flat, d, first, kind, mu, a, torch.full((N,), NSTICK + NB), torch.zeros(N, dtype=torch.bool), 0.1, 10.0)
+    assert float(w[:, STICK:NA].abs().max()) < 1e-5
+
+
 def test_imagination_moves_only_its_own_heads_and_at_no_lean_every_other_gradient_is_unchanged():
     from couch.agent.one import bridge_loss, depth_loss, parts
     torch.manual_seed(0)

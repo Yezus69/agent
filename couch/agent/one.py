@@ -876,7 +876,8 @@ def branches(net, h0, a, prev, mu, sw, ef0, since0, gen, cells=NSTICK):
     score.scatter_(1, near.clamp(min=0), torch.where(near >= 0, torch.full_like(near, 1e9, dtype=score.dtype), score.gather(1, near.clamp(min=0))))
     score.scatter_(1, stick[:, None], float("inf"))
     picked = score.topk(cells, -1).indices
-    first = a[:, None].expand(N, NBR, 1 + NB).clone()
+    nbr = cells + NB + 2
+    first = a[:, None].expand(N, nbr, 1 + NB).clone()
     first[:, :cells, 0] = picked.to(first.dtype)
     for j in range(NB):
         first[:, cells + j, 1 + j] = 1 - (a[:, 1 + j] > 0).to(first.dtype)
@@ -889,7 +890,7 @@ def branches(net, h0, a, prev, mu, sw, ef0, since0, gen, cells=NSTICK):
     own = torch.cat([(ps.clamp(min=1e-9).log() + g0).argmax(-1, keepdim=True), (u_b < pb).long()], -1).to(first.dtype)
     own_sw = u_sw < pw
     first[:, hold + 1] = torch.where(own_sw[:, None], own, prev)
-    redraw = torch.ones(N, NBR, dtype=torch.bool, device=dev)
+    redraw = torch.ones(N, nbr, dtype=torch.bool, device=dev)
     redraw[:, hold], redraw[:, hold + 1] = False, own_sw
     kind = torch.tensor([0] * cells + [1] * NB + [2, 3], device=dev)
     taped = torch.where(sw.bool(), 0, hold)
@@ -942,7 +943,7 @@ def lean_targets(q, dis, first, kind, mu, a, taped, sw_forced, sigma, tilt, cell
     m = mu[:, :STICK].float().gather(1, sc)
     vbar = (m * q[:, :cells]).sum(-1) / m.sum(-1).clamp(min=1e-9)
     qc = conf * q + (1 - conf) * vbar[:, None]
-    app = qc[:, 0]
+    app = q[:, 0]
     qf = conf[:, cells:cells + NB] * q[:, cells:cells + NB] + (1 - conf[:, cells:cells + NB]) * app[:, None]
     w = torch.zeros(N, NA + 1, device=dev)
     w.scatter_(1, sc, (tilt * (qc[:, :cells] - vbar[:, None]) / sigma).clamp(-CAP, CAP))
