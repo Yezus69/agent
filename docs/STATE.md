@@ -35,6 +35,23 @@ there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold ev
 - **Scoreboard every hour:** the funnel (north field -> foot -> lower spiral -> above 2,000 -> high turn -> summit), path climbs a body-hour, learning vs its
   frozen start; pause share and START odds; kl_ref. Every claim stays the frozen real-time exam.
 
+**What 11-25 10:15-11:00 found, and what was built (commits d0129d43..aa4499bd, branch practice):**
+- *Nothing paid climbing.* On mountain frames the one-place-at-a-time tracker's steps had no relation to height (corr 0.00 with height gained over 3 s; at the
+  foot 13 steps on and 12 back a body-minute between look-alike places; hysteresis removed the flicker but not the noise), while the place reader's eased
+  soft reading followed height (+0.34; +0.44 on big changes). **Progress** (`Progress` in one.py) now pays the change of that soft reading, eased and
+  rate-limited, over readable places only; the tracker and its rules are gone.
+- *The policy step compounded.* The anchor's target was the odds just played, re-leaned each update, so each step stacked on the last. **The target is now a
+  reference network's odds leaned by the credit head within a KL budget** (`--step 0.1`, `--lean-cap 1.5`, `--ref`), on every window.
+- *Retention:* `--replay` (a third of each batch from the last hour's tapes, its control's included), `--rare 0.5` (windows drawn by the rarity of their
+  ladder place). In leg 20 (replay only) the policy's distance from its start on replayed play held at ~0.07 nats a decision for 26 minutes.
+- *Removed:* the depth pay, its scene counts and power-cycles, the look-ahead head (~600 lines). Curiosity is paid in a band of 3 places at each body's
+  frontier. Optional, off: `--effort` and `--still-cost` (a person's effort and time on a paused screen).
+- *Measured on a frozen pair* (leg 10's end vs leg 19's end, two seeds): learning had doubled how often bodies reach the north field but weakened foot ->
+  spiral (0.34 -> 0.21); path climbs frozen alike (7 vs 6 in 54 body-hours).
+- *The run:* `runs/lab/One-v2/20261125/chain2.sh` - hour after hour from the last hour's end; the frozen control plays the reference; at each hour's end a
+  gate on the agent's own senses (`tools/gate.py`: the furthest place each body reached, learning vs control) makes the hour's end the next reference or keeps
+  the old one; the telemetry funnel (`tools/routes3.py`, `tools/funnel.py`) is logged as evaluation only. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+
 ## Where it stands (11-24, card One-unify, `runs/lab/One-unify/20261124/RULE.txt`)
 
 **0 King stars. Nobody has stood on the summit.** The leg numbers below are lock-step training reads (192 learning bodies, 64 frozen control bodies
