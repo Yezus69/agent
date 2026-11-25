@@ -530,7 +530,7 @@ def learn(a):
                     h, views = unroll(net, bt, P, views=True)
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -629,6 +629,7 @@ def args(argv=None):
     g.add_argument("--gamma", type=float, default=0.995)
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
+    g.add_argument("--alive", type=float, default=0.0, help="weight of keeping every act learnable: the policy's own odds of a button or a stick cell are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them")
     g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
     g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.0, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")

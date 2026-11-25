@@ -236,6 +236,12 @@ def heat(seen, most):
     return 1.0 + (most - 1.0) * (w - w.min()) / max(w.max() - w.min(), 1e-9)
 
 
+def sunk(logits, floor=0.01, margin=2.0):
+    lo = math.log(floor / (1 - floor)) - margin
+    cells = logits[..., :STICK].float().log_softmax(-1)
+    return F.relu(lo - logits[..., STICK:NA].float()).square().sum(-1) + F.relu(math.log(0.01 / STICK) - margin - cells).square().sum(-1)
+
+
 def tempered(logits, temp):
     return torch.cat([logits[..., :NA] / temp[..., None], logits[..., NA:]], -1)
 
@@ -967,7 +973,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
     ref = (mask over windows, odds): windows replayed from an earlier run, where
@@ -1014,7 +1020,8 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         kl = kl_probs(tilted(played, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
-    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl
+    l_alive = (sunk(q["lg"], net.floor) * dm).sum() / nd
+    loss = l_v + l_u + ent_w * l_ent + kl_w * l_kl + alive_w * l_alive
     with torch.no_grad():
         ps = policy(q["lg"], net.floor)[0]
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
@@ -1029,4 +1036,5 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
         st["awe"] = float((q["awe"] * vm).sum() / nv)
         st["effort"] = float((q["effort"] * vm).sum() / nv)
+        st["sunk"] = float(l_alive)
     return loss, st
