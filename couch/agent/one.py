@@ -49,7 +49,7 @@ PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic
 DRAWN, HELD = 0.995, 0.005
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
-          "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16), "rung": ((), np.int8)}
+          "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16), "rung": ((), np.int8), "top": ((), np.int8)}
 
 
 def tok(x):
@@ -1138,9 +1138,9 @@ class Tape:
             self.ok[rows[self.lid[rows, i] == self.lid[a % self.c, i]], i] = False
         return True
 
-    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0):
+    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0):
         k = t % self.c
-        self.went[k], self.rung[k] = went, rung
+        self.went[k], self.rung[k], self.top[k] = went, rung, top
         self.ok[k] &= received
         self.tok[k], self.pad[k], self.mu[k], self.m[k], self.sc[k], self.first[k], self.lit[k], self.fresh[k], self.lid[k], self.since[k] = tok, pad, mu, m, sc, first, lit, fresh, lid, since
         self.head[1:] = t + 1 if settled is None else settled
@@ -1156,7 +1156,7 @@ def left_pad(win, L):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first", "went", "rung"):
+        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top"):
             fill[:] = 0
         elif k == "cut":
             fill[:] = True
@@ -1329,7 +1329,11 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
     if priced(prices)["wonder"] > 0 and depth is not None:
         with torch.no_grad():
             unsure, whole = wonders(net, still, pad, P, T)
-            deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
+            top = bt["top"][:, now].long() if "top" in bt else None
+            if top is not None and bool((top > 0).any()):  # the goal's ladder is in use: curiosity at the frontier of the body's own progress (its place at or one behind the furthest since power-on)
+                deep = (top > 0) & (bt["rung"][:, now].long() >= top - 1) & bt["lit"][:, now] & whole & same
+            else:  # no ladder: inside the deepest scene by scene changes since power-on (fragile once lives end and re-enter: 11-25)
+                deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
             if deep.any() and track:
                 net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
             moved = (bt["tok"][:, nxt].float() - bt["tok"][:, now].float()).abs().mean((-3, -2, -1))

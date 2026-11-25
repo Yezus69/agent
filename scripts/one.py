@@ -259,7 +259,7 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16) if mu is None else mu, m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8))
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())

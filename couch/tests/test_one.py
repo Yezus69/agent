@@ -1446,3 +1446,29 @@ def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
     moving_rows = [j for j in range(T - 16) if not (L // 2 - 1 <= SPAN + j < L // 2 + 20)]
     assert len(frozen_rows) > 5 and float(q["awe"][0, frozen_rows].abs().max()) == 0.0
     assert float(q["awe"][0, moving_rows].min()) > 0 and float(q["awe"][1, :T - 16].min()) > 0
+
+
+def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_the_ladder():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    bt["rung"] = torch.full((B, L), 9, dtype=torch.int8)
+    bt["top"] = torch.full((B, L), 9, dtype=torch.int8)
+    bt["rung"][0, L // 2:] = 4
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5, wonder=1.0)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        y, whole, before, high = depths(net, bt)
+        net.guess_mean.fill_(1.0)
+        q = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
+    T = q["awe"].shape[1]
+    behind = [j for j in range(T - 16) if SPAN + j >= L // 2]
+    ahead = [j for j in range(T - 16) if SPAN + j < L // 2 - 1]
+    assert behind and ahead and float(q["awe"][0, behind].abs().max()) == 0.0 and float(q["awe"][0, ahead].min()) > 0 and float(q["awe"][1, :T - 16].min()) > 0
+    bt["top"][:] = 0
+    bt["rung"][:] = 0
+    with torch.no_grad():
+        net.depth.far.fill_(0.0)
+        q0 = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
+    assert float(q0["awe"][0, behind].min()) > 0
