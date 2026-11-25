@@ -1100,14 +1100,14 @@ def test_imagination_pushes_its_correction_toward_the_cell_whose_imagined_pay_is
 
     net.im.rew = Rew()
     net.roll = Roll(True)
-    loss, st = dream_loss(net, th, h, bt, SPAN, q, sigma=0.1, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
+    loss, st = dream_loss(net, th, h, bt, SPAN, q, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
     g, = torch.autograd.grad(loss, net.im.delta[-1].bias)
     assert st["dr_adv_abs"] > 0 and float(g[c]) < 0 and int(g[:STICK].argmin()) == c, (g[c], g[:STICK].min())
     net.roll = Roll(False)
     with torch.no_grad():
         net.im.delta[-1].bias.normal_()
     b0 = net.im.delta[-1].bias.detach().clone()
-    loss, st = dream_loss(net, th, h, bt, SPAN, q, sigma=0.1, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
+    loss, st = dream_loss(net, th, h, bt, SPAN, q, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
     g, = torch.autograd.grad(loss, net.im.delta[-1].bias)
     assert st["dr_adv_abs"] < 1e-6 and float((g[:STICK] * (b0[:STICK] - b0[:STICK].mean())).sum()) > 0 and float((g[STICK:] * b0[STICK:]).sum()) > 0
 
@@ -1154,7 +1154,7 @@ def test_imagination_leans_real_play_only_as_far_as_its_credit_has_agreed_with_w
     depth = depth_loss(net, bt)[1]
     q = parts(net, th, bt, h, SPAN, star, 0.995, depth)
     st = rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, w_dream=1.0)[1]
-    assert 0.0 <= st["dr_trust"] < 0.05 and st["dr_lean_abs"] <= st["dr_trust"] * st["dr_delta_real"] + 1e-6 and st["dr_delta_real"] > 0 and float(net.im.agree.abs().sum()) > 0
+    assert 0.0 <= st["dr_trust"] < 0.05 and st["dr_lean_abs"] <= 10.0 * st["dr_trust"] * st["dr_delta_real"] + 1e-6 and st["dr_delta_real"] > 0 and float(net.im.agree.abs().sum()) > 0
     with torch.no_grad():
         net.im.agree.copy_(torch.tensor([-0.04, 0.03]))
     st = rl_loss(net, th, bt, h, SPAN, star, depth=depth, q=q, w_dream=1.0)[1]

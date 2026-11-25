@@ -882,13 +882,13 @@ def act_loss(net, h, bt, P, anchors=24, others=7, gen=None, temp=1.0, ticks=(4, 
     return loss / len(ticks), {"a_loss": float(loss) / len(ticks), "a_right": right / max(n, 1), "a_chance": 1.0 / (others + 1)}
 
 
-def dream_loss(net, th, h, bt, P, q, sigma=1.0, gamma=0.995, lam=0.95, gen=None, roots=32, samples=8, kl_w=0.1):
+def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, samples=8, kl_w=1.0):
     """Practice in imagination (Dreamer's actor in the roll; the baseline leaves one out, as RLOO does). From real decisions of the trained ticks, `samples` futures
     of DREAM ticks each are imagined: the policy reads the bridge's state of each imagined tick, imagination's correction (delta) is added to its odds, and the pad is
     drawn as the actor draws it (switch or hold, ef and since kept). rew and cont price each tick, the wonder-free critic the end; lambda-returns. Only delta learns:
     each imagined decision by its return over its critic, less the same over the other futures from its root (a roll blind to the pads gives every future the same
-    return and delta no push), in the credit head's units (sigma, the learner's spread of real advantages), held to the policy by their KL as the anchor holds it
-    (kl_w 0.1 = 1/tilt: a decision imagined one sd better leans as far as the credit head leans one really one sd better)."""
+    return and delta no push), held to the policy by their KL weighed as the anchor's is (the stick and buttons by the switch): delta stays about the imagined
+    advantage in pay units, so imagined play stays near the policy the critic and the pay head were fitted under; rl_loss converts it to the credit head's units."""
     B, L = bt["lit"].shape
     T, dev = L - P - 1, h.device
     elig = q["valid"] & q["f"] & bt["pg"][:, None]
@@ -937,12 +937,11 @@ def dream_loss(net, th, h, bt, P, q, sigma=1.0, gamma=0.995, lam=0.95, gen=None,
         g = (ret - v[:, :-1]).view(R, S, DREAM)
         adv = (g - (g.sum(1, keepdim=True) - g) / (S - 1)).view(R * S, DREAM)
         reach = torch.cat([torch.ones_like(c[:, :1]), (gamma * c[:, :-1]).cumprod(1)], 1)
-        scale = float(sigma)
         first = ret[:, 0].view(R, S)
     lp, kl = torch.stack(lps, 1), torch.stack(kls, 1)
-    loss = (reach * (kl_w * kl - adv / scale * lp)).mean()
+    loss = (reach * (kl_w * kl - adv * lp)).mean()
     with torch.no_grad():
-        st = {"dr_loss": float(loss), "dr_kl": float((reach * kl).mean()), "dr_adv_abs": float((adv.abs() * reach).mean() / scale), "dr_roots": R,
+        st = {"dr_loss": float(loss), "dr_kl": float((reach * kl).mean()), "dr_adv_abs": float((adv.abs() * reach).mean()), "dr_roots": R,
               "dr_spread": float(first.std(1).mean() / first.mean(1).std().clamp(min=1e-9)), "dr_delta_abs": float(dl0.detach().abs().mean()), "dr_ret": float(ret[:, 0].mean()),
               "dr_rew": float(r.sum(1).mean()), "dr_ends": float(1 - c.prod(1).mean())}
     return loss, st
@@ -1341,7 +1340,8 @@ def own_policy(net, bt, P):
 def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, depth=None, tilt=10.0, q=None, w_dream=0.0, budget=2.0):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there. With w_dream > 0
-    imagination's correction leans the anchor too, by w_dream * delta (capped at budget logits) at every trained row."""
+    imagination's correction leans the anchor too, at every trained row of own tapes: w_dream * trust * tilt * delta / sigma, capped at budget logits (delta is
+    about an imagined advantage in pay units, as u * score is a real one over sigma)."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma, depth)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1371,8 +1371,9 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     d_st = {}
     if w_dream > 0 and paid:
         with torch.no_grad(), torch.autocast(h.device.type, enabled=False):
+            sigma = max(adv_sd, 0.05 * min(paid))
             dl = net.im.delta(h.float().detach()[:, P:P + T]).float() * bt["pg"][:, None, None]
-            y, m = adv_x / max(adv_sd, 0.05 * min(paid)), own * drew > 0
+            y, m = adv_x / sigma, own * drew > 0
 
             def corr(x):
                 return torch.corrcoef(torch.stack([x[m], y[m]]))[0, 1] if int(m.sum()) > 8 and float(x[m].std()) > 0 and float(y[m].std()) > 0 else None
@@ -1381,7 +1382,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             if c_d is not None and c_u is not None and bool(torch.isfinite(c_d) & torch.isfinite(c_u)):
                 net.im.agree.lerp_(torch.stack([c_d, c_u]).float(), 0.002)
             trust = net.im.trust()
-            push = (w_dream * trust * dl).clamp(-budget, budget)
+            push = (w_dream * trust * tilt * dl / sigma).clamp(-budget, budget)
             lean = lean + push
             d_st = {"dr_delta_real": float((dl.abs().mean(-1) * dm).sum() / nd), "dr_lean_abs": float((push.abs().mean(-1) * dm).sum() / nd),
                     "dr_corr": float(c_d) if c_d is not None else 0.0, "u_corr": float(c_u) if c_u is not None else 0.0, "dr_agree": float(net.im.agree[0]),
