@@ -257,8 +257,11 @@ class Ladder:
         self.fresh[:], self.anywhere[:] = True, True
 
     def step(self, read, lit, first, died):
+        """One tick of every body's place on the ladder. Returns the progress to pay: how far a step in the ladder's order goes past the furthest place reached since
+        power-on. A way back, a fall, a death or the walk back to where the body had been pays nothing and costs nothing: only new ground pays."""
         first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
         self.at[first], self.top[first] = 0, 0
+        best = self.top.copy()
         self.fresh |= first | died
         self.other = np.where(lit, np.where(read == self.at, 0, self.other + 1), self.other)
         seen = lit & (read > 0)
@@ -270,7 +273,7 @@ class Ladder:
         near = firm & ~self.fresh & ((r == pv) | ((r == nx) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < pv) & (self.held >= LONG)
         jump = firm & ~start & (r > nx) & (self.held >= STUCK)
-        went = np.where(near | down, r - self.at, 0)
+        went = np.where(near & (r > best), r - best, 0)
         self.at = np.where(start | near | down | jump, r, self.at)
         self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)
