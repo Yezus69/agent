@@ -199,7 +199,9 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     `im.cont` and the wonder-free critic `im.vx`; delta learns by REINFORCE with a leave-one-out baseline (a roll blind to the pads gives it no push),
     held near the policy by `--dream-kl` (imagined play stays near the policy the critic was fitted under), and leans the real policy's anchor by
     `--dream` x trust x tilt x delta / sigma (the credit head's units), capped at `--dream-budget` logits; trust is the running correlation of the credit
-    delta implies with what really happened, over the real credit head's (`im.agree`). `--model-roll 1` lets imagination's heads teach the roll too. The single-decision branches and their trust reads of 11-25 morning are at 276782ca. Two general fixes of 11-25: the actor's ladder
+    delta implies with what really happened, over the real credit head's (`im.agree`). Imagination rolls in a roll of its own (`im.roll_in`, `im.roll`:
+    a copy of the world model's roll when a network without one loads), taught only by the action contrast and imagination's heads; legs 9-11 showed that
+    teaching the shared roll with them makes the frame forecast worse and moves the wonder pay. The single-decision branches and their trust reads of 11-25 morning are at 276782ca. Two general fixes of 11-25: the actor's ladder
     steps over a place the reader cannot read yet (fewer than 3 placed files; the learner publishes the readable places), and the wonder pay is withheld
     in proportion to how little the picture moves (a pause, a menu or a load is a frozen picture: leg 8 paused 24% of its course ticks).
     The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was

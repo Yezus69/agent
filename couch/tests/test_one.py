@@ -1059,7 +1059,7 @@ def test_imagination_trains_only_its_correction_and_a_roll_blind_to_the_pads_giv
             g = torch.Generator().manual_seed(4)
             for m in (net.im.bridge[-1], net.im.vx[-1], net.im.rew[-1], net.im.cont[-1]):
                 m.weight.copy_(torch.randn(m.weight.shape, generator=g) * 0.3)
-            net.roll.weight_ih.mul_(0.0 if blind else 30.0)
+            net.im.roll.weight_ih.mul_(0.0 if blind else 30.0)
         h = unroll(net, bt)
         q = parts(net, th, bt, h, SPAN, star, 0.995, depth_loss(net, bt)[1])
         loss, st = dream_loss(net, th, h, bt, SPAN, q, gen=torch.Generator().manual_seed(5), roots=6, samples=4)
@@ -1099,11 +1099,11 @@ def test_imagination_pushes_its_correction_toward_the_cell_whose_imagined_pay_is
             return -(th.bins - torch.log1p(s[..., :1].clamp(min=0) / 4.0)).square() * 50.0
 
     net.im.rew = Rew()
-    net.roll = Roll(True)
+    net.im.roll = Roll(True)
     loss, st = dream_loss(net, th, h, bt, SPAN, q, gen=torch.Generator().manual_seed(5), roots=8, samples=8)
     g, = torch.autograd.grad(loss, net.im.delta[-1].bias)
     assert st["dr_adv_abs"] > 0 and float(g[c]) < 0 and int(g[:STICK].argmin()) == c, (g[c], g[:STICK].min())
-    net.roll = Roll(False)
+    net.im.roll = Roll(False)
     with torch.no_grad():
         net.im.delta[-1].bias.normal_()
     b0 = net.im.delta[-1].bias.detach().clone()
@@ -1194,10 +1194,34 @@ def test_the_model_of_imagination_is_taught_along_the_real_pads_the_pay_of_each_
     x = seen["x"]
     want = (rows - P)[..., None] + torch.arange(DREAM) + 1000 * torch.arange(B)[:, None, None]
     assert torch.equal(x, want.float())
-    assert {"roll.weight_ih", "roll_in.weight"} <= moved and any(n.startswith("im.rew.") for n in moved) and any(n.startswith("im.cont.") for n in moved)
-    assert not any(n.startswith(("blocks.", "enc.", "pi.", "im.delta.", "v.", "u.")) for n in moved), moved
+    assert {"im.roll.weight_ih", "im.roll_in.weight"} <= moved and any(n.startswith("im.rew.") for n in moved) and any(n.startswith("im.cont.") for n in moved)
+    assert not any(n.startswith(("blocks.", "enc.", "pi.", "im.delta.", "v.", "u.", "roll", "dec.", "guess", "gain", "out.")) for n in moved), moved
     fixed, _ = run(False)
-    assert not any(n.startswith(("roll", "roll_in")) for n in fixed) and any(n.startswith("im.rew.") for n in fixed)
+    assert not any(n.startswith(("roll", "im.roll")) for n in fixed) and any(n.startswith("im.rew.") for n in fixed)
+
+
+def test_imagination_rolls_in_a_copy_of_the_world_models_roll_that_only_its_own_losses_teach(tmp_path):
+    from couch.agent.one import act_loss, bridge_loss
+    torch.manual_seed(0)
+    old = lively(Net("S"))
+    state = {k: v for k, v in old.state_dict().items() if not k.startswith(("im.roll_in.", "im.roll."))}
+    torch.save({"cfg": old.cfg, "net": state}, tmp_path / "old.pt")
+    net, _, fresh = load_net(tmp_path / "old.pt", "cpu")
+    assert {"im.roll.weight_ih", "im.roll_in.weight"} <= set(fresh) and torch.equal(net.im.roll.weight_hh, old.roll.weight_hh) and torch.equal(net.im.roll_in.bias, old.roll_in.bias)
+    B, L = 2, 4 * SPAN
+    bt = random_window(B, L)
+    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, depth=0.5, place=0.5)
+    th = TwoHot()
+    with torch.no_grad():
+        for m in (net.im.bridge[-1], net.im.rew[-1], net.im.cont[-1]):
+            m.weight.normal_(0.0, 0.1)
+        net.im.copy_err.fill_(1.0)
+    h = unroll(net, bt)
+    q = parts(net, th, bt, h, SPAN, star, 0.995, depth_loss(net, bt)[1])
+    loss = bridge_loss(net, th, h, bt, SPAN, q, gen=torch.Generator().manual_seed(1))[0] + act_loss(net, h, bt, SPAN, gen=torch.Generator().manual_seed(2))[0]
+    loss.backward()
+    moved = {n for n, p in net.named_parameters() if p.grad is not None and float(p.grad.abs().sum()) > 0}
+    assert {"im.roll.weight_ih", "im.roll_in.weight"} <= moved and not any(n.startswith(("roll", "dec.", "guess", "gain", "out.", "blocks.", "enc.")) for n in moved), moved
 
 
 def test_the_optimizer_carries_over_when_the_imagination_groups_are_new_and_refuses_a_mismatch():

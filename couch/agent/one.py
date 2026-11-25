@@ -44,7 +44,7 @@ CRITIC = ("v.",)
 CREDIT = ("u.",)
 DEPTH = ("depth.", "where.")
 IMAG = ("im.",)
-IM_GROUPS = (("im.bridge.",), ("im.vx.",), ("im.rew.", "im.cont."), ("im.delta.",))
+IM_GROUPS = (("im.bridge.",), ("im.vx.",), ("im.rew.", "im.cont.", "im.roll_in.", "im.roll."), ("im.delta.",))
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH, "imagine": IMAG}
 DRAWN, HELD = 0.995, 0.005
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
@@ -356,7 +356,9 @@ class Bursts:
 
 
 class Imagine(nn.Module):
-    """Practice in imagination. bridge reads a rolled latent as the brain's state of the imagined tick (residual on the root's real state, so it starts as a copy);
+    """Practice in imagination, in a roll of its own (roll_in, roll: a copy of the world model's roll when a network without one loads, then taught only by
+    imagination's losses, so they never reshape the roll the frame forecast, the wonder heads and the brain learn through). bridge reads a rolled latent as the
+    brain's state of the imagined tick (residual on the root's real state, so it starts as a copy);
     vx is a critic of every pay but wonder (real rows only); rew and cont read, at each rolled tick, the pay of the tick and whether the life goes on (taught along the
     real pads and into the roll, so the roll must carry what the pads do to the pay); delta is imagination's correction of the policy's odds, zero at first, read on
     the brain's state as the policy is (the real state at real rows, the bridge's at imagined ticks): it is trained on imagined play only and leans the real
@@ -365,6 +367,7 @@ class Imagine(nn.Module):
 
     def __init__(self, d):
         super().__init__()
+        self.roll_in, self.roll = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL)
         self.bridge = nn.Sequential(nn.Linear(ROLL, 512), nn.GELU(), nn.Linear(512, d))
         self.vx = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         self.rew = nn.Sequential(nn.Linear(ROLL, 256), nn.GELU(), nn.Linear(256, BINS))
@@ -507,9 +510,11 @@ def load_net(path, dev):
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
     cur = net.state_dict()
+    copied = [k for k in cur if k.startswith(("im.roll_in.", "im.roll.")) and k not in state and k[3:] in state]
     redrawn = {".".join(k.split(".")[:2]) + "." for k, v in state.items() if k.startswith(IMAG) and k in cur and tuple(v.shape) != tuple(cur[k].shape)}
     state = {k: v for k, v in state.items() if not k.startswith(tuple(redrawn))}  # an imagination head whose shape changed is drawn anew whole
     fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide + ["the stick's 16 finer directions (from their neighbours)"] * widened
+    state = state | {k: state[k[3:]].clone() for k in copied}  # imagination's roll starts as the world model's (still listed as new: its optimizer moments start fresh)
     if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
@@ -745,10 +750,10 @@ def plan_loss(net, th, h, bt, P, prices, gamma, depth=None, anchors=48, gen=None
 
 
 def rolled(net, h, pads):
-    """The latent rolled one tick per pad from the brain's state h: [N, H, ROLL], the state after each pad (tick t+1 .. t+H)."""
-    s, out = torch.tanh(net.roll_in(h)), []
+    """Imagination's latent rolled one tick per pad from the brain's state h: [N, H, ROLL], the state after each pad (tick t+1 .. t+H)."""
+    s, out = torch.tanh(net.im.roll_in(h)), []
     for i in range(pads.shape[1]):
-        s = net.roll(pad32(pads[:, i]).to(s.dtype), s)
+        s = net.im.roll(pad32(pads[:, i]).to(s.dtype), s)
         out.append(s)
     return torch.stack(out, 1)
 
@@ -795,10 +800,10 @@ def ef_at(bt, b, ticks):
     return bits[b, (ticks - EFF).clamp(min=0)].transpose(-1, -2).flatten(-2)
 
 
-def bridge_loss(net, th, h, bt, P, q, anchors=24, gen=None, roll=False):
+def bridge_loss(net, th, h, bt, P, q, anchors=24, gen=None, roll=True):
     """Teach the model of imagination along the real pads: the bridge reads the rolled latent as the brain's real state there (the state, over what a copy of the
     start would miss; what the policy would do in it and what the wonder-free critic would say of it, both through frozen heads), rew the pay of each rolled tick
-    (every pay but wonder) and cont whether the life went on into it. With roll, these also teach the roll (what a pad does to the pay must be in the latent)."""
+    (every pay but wonder) and cont whether the life went on into it. With roll (always in the learner), these also teach imagination's roll."""
     B, L = bt["lit"].shape
     T, dev = L - P - 1, h.device
     if T <= DREAM:
@@ -854,7 +859,7 @@ def bridge_loss(net, th, h, bt, P, q, anchors=24, gen=None, roll=False):
 def act_loss(net, h, bt, P, anchors=24, others=7, gen=None, temp=1.0, ticks=(4, 8, 16)):
     """Make the rolled latent depend on the pads (a world model taught only along the policy's own pads can ignore them: the brain's state already predicts them).
     From each start, the real pads of the next ticks and `others` pad sequences of other starts in the batch are rolled from the same state; read through the bridge,
-    the real pads must explain the brain's real later state best (a cross-entropy over the candidates, by distance over a copy's). Trains roll, roll_in and the bridge."""
+    the real pads must explain the brain's real later state best (a cross-entropy over the candidates, by distance over a copy's). Trains imagination's roll and the bridge."""
     B, L = bt["lit"].shape
     T, dev = L - P - 1, h.device
     if T <= DREAM:
@@ -867,10 +872,10 @@ def act_loss(net, h, bt, P, anchors=24, others=7, gen=None, temp=1.0, ticks=(4, 
     cand = torch.cat([pads[:, None], pads[pick]], 1)
     h0 = h[b[:, None], rows].detach().flatten(0, 1).float()
     with torch.autocast(dev.type, enabled=False):
-        s = torch.tanh(net.roll_in(h0))[:, None].expand(N, others + 1, -1).reshape(N * (others + 1), -1)
+        s = torch.tanh(net.im.roll_in(h0))[:, None].expand(N, others + 1, -1).reshape(N * (others + 1), -1)
         loss, right, n = torch.zeros((), device=dev), 0.0, 0
         for i in range(DREAM):
-            s = net.roll(pad32(cand[:, :, i].reshape(N * (others + 1), -1)).float(), s)
+            s = net.im.roll(pad32(cand[:, :, i].reshape(N * (others + 1), -1)).float(), s)
             if i + 1 in ticks:
                 k = i + 1
                 guess = net.im.lift(h0[:, None], s.view(N, others + 1, -1))
@@ -902,7 +907,7 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
     R, S = len(b), samples
     with torch.no_grad(), torch.autocast(dev.type, enabled=False):
         h0 = h[b, t].detach().float().repeat_interleave(S, 0)
-        s = torch.tanh(net.roll_in(h0))
+        s = torch.tanh(net.im.roll_in(h0))
         pad, since, ef = bt["pad"][b, t - 1].repeat_interleave(S, 0), bt["since"][b, t].long().repeat_interleave(S, 0), ef_at(bt, b, t).repeat_interleave(S, 0)
     lps, kls, rs, cs, vs, dl0 = [], [], [], [], [], None
     for k in range(DREAM):
@@ -924,7 +929,7 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
         with torch.no_grad(), torch.autocast(dev.type, enabled=False):
             since = torch.where(switch, 1, since + 1)
             ef = torch.cat([ef[:, NB:], (pad[:, 1:] > 0).float()], -1)
-            s = net.roll(pad32(pad).float(), s)
+            s = net.im.roll(pad32(pad).float(), s)
             rs.append(th.mean(net.im.rew(s)))
             cs.append(torch.sigmoid(net.im.cont(s)[:, 0].float()))
     with torch.no_grad(), torch.autocast(dev.type, enabled=False):
@@ -936,6 +941,7 @@ def dream_loss(net, th, h, bt, P, q, gamma=0.995, lam=0.95, gen=None, roots=32, 
             out.append(ret)
         ret = torch.stack(out[::-1], 1)
         g = (ret - v[:, :-1]).view(R, S, DREAM)
+        g = g - g[:, :1]  # measured from one future of the root first: the leave-one-out mean is then exactly 0 where the futures cannot differ
         adv = (g - (g.sum(1, keepdim=True) - g) / (S - 1)).view(R * S, DREAM)
         reach = torch.cat([torch.ones_like(c[:, :1]), (gamma * c[:, :-1]).cumprod(1)], 1)
         first = ret[:, 0].view(R, S)
