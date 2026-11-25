@@ -231,3 +231,45 @@ class S2:
             except subprocess.TimeoutExpired:
                 os.killpg(self.p.pid, signal.SIGKILL)
                 self.p.wait(5)
+
+class Relay:
+    """S2's surface for a teacher that answers through files (11-25: Astra's weekly meter sat at its cap and Claude agents in a workflow answered the same
+    questions). ask() writes the question, its schema and its images to DIR/asks/<key>/ and returns, already done, the answer in DIR/answers/<key>.json when
+    that file exists and None when it does not: a first pass writes the asks, the agents answer each into answers/, a second pass reads them."""
+
+    def __init__(self, folder, log=None, **_):
+        self.dir, self.log, self.tokens, self.weekly = Path(folder), log, 0, None
+        for d in ("asks", "answers"):
+            (self.dir / d).mkdir(parents=True, exist_ok=True)
+
+    def ask(self, text, frames=(), schema=None, key=None, **_):
+        name, done = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key)), Future()
+        got = self.dir / "answers" / f"{name}.json"
+        if got.exists():
+            done.set_result(parse(got.read_text()))
+            if self.log:
+                with open(self.log, "a") as fh:
+                    fh.write(json.dumps({"key": key, "status": "relay", "answer": done.result()}) + "\n")
+            return done
+        d = self.dir / "asks" / name
+        d.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for i, x in enumerate(frames):
+            out = d / f"{i}.jpg"
+            if isinstance(x, np.ndarray):
+                cv2.imwrite(str(out), np.ascontiguousarray(x[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
+            else:
+                shutil.copyfile(x, out)
+            paths.append(str(out.resolve()))
+        (d / "ask.json").write_text(json.dumps({"key": key, "text": text, "schema": schema, "images": paths, "answer_to": str(got.resolve())}, indent=1))
+        done.set_result(None)
+        return done
+
+    def meter(self):
+        return None
+
+    def stats(self):
+        return {"relay_tokens": self.tokens}
+
+    def close(self, final=True):
+        pass

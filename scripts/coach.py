@@ -420,7 +420,7 @@ def films(a):
     single moment cannot be placed on a long climb whose stretches differ only by their order, and half of such moments show a pause screen (11-25: 6 of 12 moments
     at the top came back unsure, all of them on the mountain road); a life in order can. The answers are kept in the store's films/ for the debrief.
     --dry 1 writes the films and asks nothing."""
-    from couch.agent.s2 import S2
+    from couch.agent.s2 import S2, Relay
     run, store = Path(a.run), Path(a.store)
     goal = json.load(open(store / "goal.json"))
     cfg, out = load(a.game)["teach"], store / "films"
@@ -443,10 +443,13 @@ def films(a):
     print(json.dumps({"top": top, "lives": len(todo), "rows": sum(len(x[2]["ticks"]) for x in todo), "peak": [x[1]["peak"] for x in todo], "climbed": [x[1]["climbed"] for x in todo]}), flush=True)
     if getattr(a, "dry", 0):
         return
-    s2 = S2(model=a.model, effort=a.know, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
-    jobs = [(x, s2.ask(film_question(cfg["context"], goal, len(x[2]["ticks"]), x[1]["peak"], None if x[1]["death"] is None else (x[1]["death"] - x[2]["ticks"][-1][-1]) / 10.0), x[3], schema=FILM, key=f"film{i}", scale=1, timeout=900)) for i, x in enumerate(todo)]
+    relay = a.model.startswith("relay:")  # relay:DIR - the questions go to files that agents answer (Relay in s2.py); run once to ask, again to file the answers
+    s2 = Relay(a.model[6:], log=str(store / "s2.jsonl")) if relay else S2(model=a.model, effort=a.know, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
+    jobs = [(x, s2.ask(film_question(cfg["context"], goal, len(x[2]["ticks"]), x[1]["peak"], None if x[1]["death"] is None else (x[1]["death"] - x[2]["ticks"][-1][-1]) / 10.0), x[3], schema=FILM, key=f"film-{x[0]}", scale=1, timeout=900)) for i, x in enumerate(todo)]
     try:
         answers = [(x, f.result()) for x, f in jobs]
+        if relay and not any(ans for _, ans in answers):
+            raise SystemExit(json.dumps({"relay": a.model[6:], "asked": len(answers)}))
         row = {"time": time.strftime("%F %T"), "films": len(todo), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
     finally:
         s2.close()
