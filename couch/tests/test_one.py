@@ -1112,7 +1112,7 @@ def test_a_new_draw_a_new_press_and_a_frozen_picture_cost_effort_when_asked():
     with torch.no_grad():
         h = unroll(net, bt)
         free = parts(net, th, bt, h, P, PRICES, 0.995)
-        q = parts(net, th, bt, h, P, PRICES | {"effort": 0.01, "still": 0.02}, 0.995)
+        q = parts(net, th, bt, h, P, PRICES | {"effort": 0.01, "press": 0.01, "still": 0.02}, 0.995)
     cost = (free["r"] - q["r"])[0]
     assert abs(float(cost[3]) - 0.01) < 1e-6 and abs(float(cost[5]) - 0.01) < 1e-6 and float(cost[4]) == 0.0 and float(cost[6]) == 0.0  # the draw, the press, not the hold
     assert abs(float(cost[12]) - 0.02) < 1e-6 and float(cost[:9].abs().sum()) > 0 and float(free["effort"].abs().sum()) == 0.0  # a frozen picture costs; nothing by default

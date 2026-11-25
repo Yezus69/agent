@@ -52,7 +52,7 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, wonder=a.wonder_pay, effort=a.effort, still=a.still_cost)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, wonder=a.wonder_pay, effort=a.effort, press=a.press_cost, still=a.still_cost)
 
 
 class RecordingWriter:
@@ -617,7 +617,8 @@ def args(argv=None):
     g.add_argument("--lam", type=float, default=0.95)
     g.add_argument("--ent", type=float, default=3e-3)
     g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
-    g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw and of each button newly pressed (a person's play costs effort; general: stamina, attention)")
+    g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
+    g.add_argument("--press-cost", type=float, default=0.0, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")
     g.add_argument("--still-cost", type=float, default=0.0, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
     g.add_argument("--step", type=float, default=0.0, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them (0: the old rule, the played odds leaned by --tilt). 11-25: re-leaning the odds just played compounded each step on the last")
     g.add_argument("--far-kl", type=float, default=1.0, help="with --step: a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
