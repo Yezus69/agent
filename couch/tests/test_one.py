@@ -926,6 +926,29 @@ def test_a_relabel_can_be_run_again_or_resumed_without_moving_a_frame_twice_and_
     assert tuple(torch.load(tmp_path / "out.pt", weights_only=False)["ladder"][1]) == ("lawn", "room", "select", "field")
 
 
+def test_stars_and_places_are_named_as_the_teacher_may_rewrite_them_without_merging_different_ones():
+    import concurrent.futures
+
+    from scripts.coach import PLACES, key, same, splice, way_to
+    gate = key("Behind Chain Chomp's Gate (Bob-omb Battlefield)")
+    assert same(key("Behind Chain Chomp\u2019s Gate", "Bob-omb Battlefield"), gate) and same(key("Course 1: behind chain chomp\u2019s gate."), gate)
+    assert not same(key("100 Coins (Bob-omb Battlefield)"), key("100 Coins (Whomp's Fortress)"))
+    assert not same(key("Princess's Secret Slide (under 21 seconds)", "Castle Secret Stars"), key("Princess's Secret Slide"))
+    assert not same(key("none"), key("")) and not same(key(""), key(""))
+    know = {"places": [{"name": n, "looks": "", "do": ""} for n in ("Wooden bridge (first)", "Wooden bridge (second)", "Field")], "not_the_way": [], "last_step": ""}
+    new, was = splice(know, [{"after": "wooden bridge (SECOND)", "name": "gate", "looks": "", "do": "", "others": "x"}])
+    assert [p["name"] for p in new] == ["Wooden bridge (first)", "Wooden bridge (second)", "gate", "Field"] and was == [0, 1, 2, 0, 3]
+
+    class Teacher:
+        def ask(self, text, imgs, schema=None, key="", **kw):
+            f = concurrent.futures.Future()
+            f.set_result({"places": [{"name": f"p{i}", "looks": "", "do": ""} for i in range(PLACES - 1)], "not_the_way": [], "last_step": ""} if key.startswith("know") else {"stages": []})
+            return f
+
+    a = SimpleNamespace(game="sm64", know="medium")
+    assert len(way_to(Teacher(), a, {"star": "s", "held": []})["know"]["places"]) == PLACES - 1
+
+
 def test_a_resumed_renumbering_finishes_the_frames_but_never_overwrites_a_goal_written_meanwhile(tmp_path):
     from scripts.coach import ladder_of, relabel, splice
     know = {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "room", "field")], "not_the_way": [], "last_step": ""}

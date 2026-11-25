@@ -32,22 +32,28 @@ STAGES = {"type": "object", "properties": {"stages": {"type": "array", "items": 
 KNOW = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}, "do": {"type": "string"}},
         "required": ["name", "looks", "do"], "additionalProperties": False}}, "not_the_way": {"type": "array", "items": {"type": "string"}}, "last_step": {"type": "string"}},
         "required": ["places", "not_the_way", "last_step"], "additionalProperties": False}
-NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}}, "required": ["taken", "star", "course", "why"],
-        "additionalProperties": False}
+NEXT = {"type": "object", "properties": {"taken": {"type": "string"}, "taken_course": {"type": "string"}, "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}},
+        "required": ["taken", "taken_course", "star", "course", "why"], "additionalProperties": False}
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 
 
+def words(s):
+    """A name as the teacher may write it again: case, apostrophes, punctuation and spacing ignored (brackets kept as words)."""
+    return " ".join(re.sub(r"[^0-9a-z ]+", " ", re.sub(r"['\u2018\u2019`]", "", str(s).casefold())).split())
+
+
 def norm(s):
-    """A name as the teacher may write it again: no trailing course in brackets, no leading "Course ...:", case, apostrophes, punctuation and spacing ignored."""
-    s = re.sub(r"\s*\([^)]*\)\s*$", "", str(s)).casefold()
-    s = re.sub(r"^course[^:]*:\s*", "", s)
-    return " ".join(re.sub(r"[^0-9a-z ]+", " ", re.sub(r"['\u2018\u2019`]", "", s)).split())
+    """A star's name without a trailing course in brackets or a leading "Course ...:"."""
+    return words(re.sub(r"^\s*course[^:]*:\s*", "", re.sub(r"\s*\([^)]*\)\s*$", "", str(s)), flags=re.IGNORECASE))
 
 
 def key(name, course=""):
-    """A star's name and, when given (in brackets after it or as the teacher's course), its course."""
+    """A star's name and course. A trailing bracket is the course unless the teacher gave another course, then it is part of the name."""
     m = re.search(r"\(([^)]*)\)\s*$", str(name))
-    return norm(name), norm(course or (m.group(1) if m else ""))
+    bracket = words(m.group(1)) if m else ""
+    if course and bracket and bracket != words(course):
+        return words(re.sub(r"^\s*course[^:]*:\s*", "", str(name), flags=re.IGNORECASE)), words(course)
+    return norm(name), words(course) or bracket
 
 
 def same(x, y):
@@ -119,9 +125,10 @@ def brief(context, goal):
 
 def what_next(context, goal):
     return (setting(context, goal) + " The player's star counter has just risen. The image shows that moment of the player's own play: four frames in time order, one every two seconds. Say which star "
-            "the player has just taken, by the name the game gives it (taken; \"none\" when the frames do not show a star being taken). Then, counting that star as held, say which star the player "
+            "the player has just taken, by the name the game gives it (taken; \"none\" when the frames do not show a star being taken), and its course (taken_course). Then, counting that "
+            "star as held, say which star the player "
             "should go for next (star, by the name the game gives it, and course): the one that asks the least new ground and the fewest new skills beyond what getting the held stars has already "
-            "taught, and why. Answer with JSON {\"taken\": ..., \"star\": ..., \"course\": ..., \"why\": ...}.")
+            "taught, and why. Answer with JSON {\"taken\": ..., \"taken_course\": ..., \"star\": ..., \"course\": ..., \"why\": ...}.")
 
 
 def question(context, goal, n):
@@ -430,10 +437,10 @@ def confirm(a):
 
 
 def splice(know, found):
-    """The coach's ladder with the choice screens the teacher named put in right after the places they follow (names compared by norm); was[j] is the old number of
+    """The coach's ladder with the choice screens the teacher named put in right after the places they follow (names compared as words); was[j] is the old number of
     new place j (0: new or off the way)."""
-    keys = [norm(p["name"]) for p in know["places"]]
-    lost = [x["after"] for x in found if norm(x["after"]) != "start" and norm(x["after"]) not in keys]
+    keys = [words(p["name"]) for p in know["places"]]
+    lost = [x["after"] for x in found if words(x["after"]) != "start" and words(x["after"]) not in keys]
     if lost:
         raise SystemExit(f"choice screens after places not on the list: {lost}")
     new, was, seen = [], [0], set(keys)
@@ -442,8 +449,8 @@ def splice(know, found):
             new.append(p)
             was.append(i)
         for x in found:
-            if norm(x["after"]) == ("start" if p is None else norm(p["name"])) and norm(x["name"]) not in seen:
-                seen.add(norm(x["name"]))
+            if words(x["after"]) == ("start" if p is None else words(p["name"])) and words(x["name"]) not in seen:
+                seen.add(words(x["name"]))
                 new.append({k: x[k] for k in ("name", "looks", "do", "others")})
                 was.append(0)
     if len(new) >= PLACES:
@@ -543,7 +550,7 @@ def way_to(s2, a, goal):
     answer or writes a ladder the place reading cannot hold; a choice screen that cannot be placed stops it (SystemExit), so a goal is never written without its choices."""
     context = load(a.game)["teach"]["context"]
     know = s2.ask(brief(context, goal), [], schema=KNOW, key=f"know{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
-    if not know or not know.get("places") or len(know["places"]) >= PLACES - 1:
+    if not know or not know.get("places") or len(know["places"]) >= PLACES:
         return None
     found = s2.ask(choices(context, goal | {"know": know}), [], schema=STAGES, key=f"stages{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
     if found is None:
@@ -597,7 +604,8 @@ def progress(a):
                 fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
             if ans is None:
                 break
-            taken, star, aimed = key(ans["taken"]), key(ans["star"], ans.get("course", "")), key(goal["star"], goal.get("course", ""))
+            taken, star, aimed = key(ans["taken"], ans.get("taken_course", "")), key(ans["star"], ans.get("course", "")), key(goal["star"], goal.get("course", ""))
+            named = ans["taken"].strip() + (f" ({ans['taken_course'].strip()})" if ans.get("taken_course", "").strip() and not re.search(r"\)\s*$", ans["taken"]) else "")
             fresh = taken[0] not in ("", "none") and not any(same(taken, h) for h in held + [key(x) for x in extra])
             if fresh and not (not star[0] or same(star, aimed) or same(star, taken) or any(same(star, h) for h in held)):
                 pass
@@ -605,11 +613,11 @@ def progress(a):
                 break                                  # the goal was taken but no next goal was named: asked again next round
             else:
                 if fresh:
-                    extra.append(ans["taken"].strip())  # another star taken, the goal stays: it is held now
+                    extra.append(named)  # another star taken, the goal stays: it is held now
                 used[actor.name] = i + 1
                 continue
             try:
-                new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + extra + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
+                new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + extra + [named], "course": ans["course"], "why": ans["why"]})
             except SystemExit as why:
                 notes.append(str(why))
             if new is None:
@@ -680,7 +688,7 @@ def seed(a):
         goal = json.load(open(src / "goal.json"))
         (store / "goal.json").write_text(json.dumps({"star": goal["star"], "held": goal.get("held", []), "know": goal["know"]}, indent=1))
     goal = json.load(open(store / "goal.json"))
-    mine, theirs = [norm(p["name"]) for p in goal["know"]["places"]], [norm(p["name"]) for p in json.load(open(src / "goal.json"))["know"]["places"]]
+    mine, theirs = [words(p["name"]) for p in goal["know"]["places"]], [words(p["name"]) for p in json.load(open(src / "goal.json"))["know"]["places"]]
     made = 0
     with locked(store):
         for f in sorted(src.glob("*.npz")):
