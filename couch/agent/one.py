@@ -31,7 +31,7 @@ LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 SPAN = 27
 UNIT = 100.0
 BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
-EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
+EASE_P, RATE, HOLD = 0.2, 0.05, 20  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
 PLACES, NAMED = 32, 3
@@ -238,8 +238,10 @@ class Progress:
     place over places on the way only and holds the potential (passes lit False) where "off the way" (0) is the reader's main reading: averaged in, it made
     a real plank crossing pay +0.20 net and 40% of crossings negative."""
 
-    def __init__(self, n):
+    def __init__(self, n, record=False):
         self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
+        self.record, self.rec = record, np.zeros(n)  # record: pay only progress past the furthest this life has been (rec), nothing for going back
+        self.held = np.zeros((HOLD, n))  # the potential's last HOLD ticks: the record moves only to ground held that long, so a brief misread pays nothing
 
     def reset(self):
         self.top[:], self.fresh[:] = 0, True
@@ -258,6 +260,16 @@ class Progress:
         self.psi = np.where(start, self.phi, self.psi + step)
         self.fresh &= ~start
         self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
+        if self.record:
+            # 11-25: a two-signed potential discounted per tick prices a fall or a death charge that comes later as a smaller loss, and a paused game cannot fall:
+            # the fleet held START down on 15-34% of mountain ticks. Paying the life's record leaves nothing negative ahead to defer; a fall still costs through
+            # the critic (new ground is further away). A death or a power-on starts a new record at the first reading.
+            self.held = np.where(start[None], self.psi[None], np.where(lit[None], np.concatenate([self.held[1:], self.psi[None]]), self.held))
+            self.rec = np.where(start, self.psi, self.rec)
+            floor = self.held.min(0)
+            pay = np.maximum(floor - self.rec, 0.0)
+            self.rec = np.maximum(self.rec, floor)
+            return pay.astype(np.float32)
         return step.astype(np.float32)
 
 
