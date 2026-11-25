@@ -1480,6 +1480,7 @@ def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_th
         h = unroll(net, bt)
         y, whole, before, high = depths(net, bt)
         net.guess_mean.fill_(1.0)
+        net.depth.far.fill_(10_000.0)
         q = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
     T = q["awe"].shape[1]
     behind = [j for j in range(T - 16) if SPAN + j >= L // 2]
@@ -1489,10 +1490,13 @@ def test_the_wonder_pay_is_paid_at_the_frontier_of_each_bodys_own_progress_on_th
     with torch.no_grad():
         q7 = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
     assert float(q7["awe"][1].abs().max()) == 0.0
+    with torch.no_grad():
+        net.depth.far.fill_(0.0)
+        qu = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
+    assert float(qu["awe"][1].abs().max()) > 0
     bt["top"][:] = 0
     bt["rung"][:] = 0
     with torch.no_grad():
-        net.depth.far.fill_(0.0)
         q0 = parts(net, th, bt, h, SPAN, star, 0.995, (y, torch.ones_like(whole), before, high))
     assert float(q0["awe"][0, behind].min()) > 0
 

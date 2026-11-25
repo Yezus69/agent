@@ -1339,11 +1339,14 @@ def parts(net, th, bt, h, P, prices, gamma, depth=None, track=True):
     if priced(prices)["wonder"] > 0 and depth is not None:
         with torch.no_grad():
             unsure, whole = wonders(net, still, pad, P, T)
+            # inside the deepest scene by scene changes since power-on, rounded down (rounded, the threshold flipped from 4 to 5 scenes as sessions aged and lives
+            # re-entered, and the course stopped counting: legs 7, 8, 11, 13), or at the frontier of the body's own progress on the goal's ladder (its place at or one
+            # behind the furthest since power-on), which holds wherever the scene count fails
+            deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).floor())
             top = bt["top"][:, now].long() if "top" in bt else None
-            if top is not None and bool((top > 0).any()):  # the goal's ladder is in use: curiosity at the frontier of the body's own progress (its place at or one behind the furthest since power-on)
-                deep = (top > 0) & (bt["rung"][:, now].long() >= top - 1) & bt["lit"][:, now] & whole & same
-            else:  # no ladder: inside the deepest scene by scene changes since power-on (fragile once lives end and re-enter: 11-25)
-                deep = depth[1][:, now] & (net.depth.read(depth[0])[0][:, now] >= HOP * (net.depth.far / HOP).round()) & bt["lit"][:, now] & whole & same
+            if top is not None:
+                deep = deep | ((top > 0) & (bt["rung"][:, now].long() >= top - 1))
+            deep = deep & bt["lit"][:, now] & whole & same
             if deep.any() and track:
                 net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
             change = (bt["tok"][:, 1:].float() - bt["tok"][:, :-1].float()).abs().mean((-3, -2, -1))
