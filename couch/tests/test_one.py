@@ -912,6 +912,27 @@ def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_pr
     assert rl_loss(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0})[1]["went_abs"] > 0
 
 
+def test_pause_frames_get_half_of_the_off_the_way_draws(tmp_path):
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "a star"}))
+    g = torch.Generator().manual_seed(0)
+    look = lambda: torch.randint(-60, 60, (*GRID, K), generator=g, dtype=torch.int8).numpy()
+    for j in range(200):
+        np.savez(tmp_path / f"off-{j}.npz", tok=np.stack([look()] * 10), at=np.int16(0), goal="a star", place="off the way")
+    for j in range(5):
+        np.savez(tmp_path / f"pause-{j}.npz", tok=look()[None], at=np.int16(0), goal="a star", place="the pause screen", kind="pause")
+    for j in range(4):
+        np.savez(tmp_path / f"on-{j}.npz", tok=np.stack([look()] * 10), at=np.int16(3), goal="a star", place="somewhere")
+    places = Places(tmp_path)
+    places.scan()
+    at, shown = np.concatenate(places.at), np.concatenate(places.shown)
+    assert int(shown.sum()) == 5 and int((at == 0).sum()) == 2005
+    lb = places.batch(np.random.default_rng(0), 400)
+    tok0 = lb["tok"][lb["at"] == 0]
+    pause = np.concatenate([np.asarray(np.load(tmp_path / f"pause-{j}.npz")["tok"]) for j in range(5)])
+    hits = sum(int(any(np.array_equal(t, q) for q in pause)) for t in tok0)
+    assert 0.35 < hits / len(tok0) < 0.65  # about half of place 0's draws, against 5 in 2,005 frames
+
+
 def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the_places(tmp_path):
     (tmp_path / "goal.json").write_text(json.dumps({"star": "a star"}))
     g = torch.Generator().manual_seed(0)

@@ -867,7 +867,7 @@ class Places:
                     if (goal is None or str(z["goal"]) == goal[0]) and on and 0 <= int(z["at"]) < PLACES:
                         self.tok.append(np.asarray(z["tok"]))
                         self.at.append(np.full(len(z["tok"]), int(z["at"]), np.int64))
-                        self.shown.append(np.full(len(z["tok"]), "kind" in z.files and str(z["kind"]) == "screen"))
+                        self.shown.append(np.full(len(z["tok"]), "kind" in z.files and str(z["kind"]) in ("screen", "pause")))  # a look of its own that ordinary frames would swamp
                         self.files[int(z["at"])] += 1
 
     def batch(self, rng, n):
@@ -882,7 +882,9 @@ class Places:
         pick = []
         for k in kinds:
             rest, scr = np.flatnonzero((at == k) & ~shown), np.flatnonzero((at == k) & shown)
-            looks = [rest, scr] if (k in self.choices or k + 1 in self.choices) and len(scr) >= NAMED and len(rest) else [np.flatnonzero(at == k)]
+            # a choice screen, and the pause screen 'off the way' (11-25: 120 pause frames among ~13,000 at place 0 were drawn 0.1 times an update and the
+            # potential still moved on 3 of 4 ticks after a START press), get half of their place's draws
+            looks = [rest, scr] if (k in self.choices or k + 1 in self.choices or k == 0) and len(scr) >= NAMED and len(rest) else [np.flatnonzero(at == k)]
             pick += [rng.choice(g, size=(n // len(kinds) + 1) // len(looks) + 1) for g in looks]
         pick = rng.permutation(np.concatenate(pick))[:n]
         return {"tok": tok[pick], "at": at[pick]}
