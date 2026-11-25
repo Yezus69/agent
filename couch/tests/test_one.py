@@ -1242,3 +1242,36 @@ def test_an_act_the_policy_never_makes_is_held_from_sinking_far_under_the_floor_
     g = logits.grad
     assert float(g[1, STICK + 2]) == 0 and float(g[1, STICK + 1]) < 0 and float(g[1, STICK:NA].abs().sum()) == float(g[1, STICK + 1].abs()) and float(g[:, NA].abs().sum()) == 0
     assert (g[2, 1:STICK] < 0).all() and float(g[2, 0]) > 0
+
+
+def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_as_it_is_now_as_the_actor_would_and_a_death_costs_the_fall_to_where_lives_begin():
+    from couch.agent.one import reread
+
+    class Reads(torch.nn.Module):
+        def forward(self, x):
+            return 30.0 * torch.nn.functional.one_hot(x[..., 0, 0, 0].long().clamp(0, PLACES - 1), PLACES).float()
+
+    net = SimpleNamespace(where=Reads())
+    L = 420
+    seen = np.zeros((3, L), np.int64)
+    seen[0] = np.r_[np.full(140, 3), np.full(140, 5), np.full(140, 2)]                       # a climb of two places, then a fall of three
+    seen[1] = np.r_[np.full(200, 6), np.full(220, 4)]                                        # dies at 6 on row 199, begins again at 4
+    seen[2] = np.r_[np.full(100, 0), np.full(320, 9)]                                        # a window padded on the left: its life begins at row 100
+    lit, first, cut, lid = np.ones((3, L), bool), np.zeros((3, L), bool), np.zeros((3, L), bool), np.zeros((3, L), np.int32)
+    cut[1, 199], lit[1, 200:230], lid[1, 215:] = True, False, 1
+    lit[2, :100], cut[2, :100], lid[2, :100] = False, True, -1
+    tok = torch.zeros(3, L, *GRID, K, dtype=torch.int8)
+    tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
+    bt = {"tok": tok, "lit": torch.as_tensor(lit), "first": torch.as_tensor(first), "cut": torch.as_tensor(cut), "lid": torch.as_tensor(lid)}
+    readable = torch.ones(PLACES, dtype=torch.bool)
+    went, at, born = reread(net, bt, readable, home=4.0)
+    actor = Progress(1)
+    want = np.array([float(actor.step(np.array([float(k)]), np.array([True]), np.array([False]), np.array([False]))[0]) for k in seen[0]])
+    assert np.allclose(went[0].numpy(), want, atol=1e-6) and abs(float(went[0].sum()) + 1.0) < 1e-3 and at[0, 139] == 3 and at[0, 279] == 5 and at[0, -1] == 2
+    assert abs(float(went[1, 199]) + 2.0) < 1e-3 and float(went[1, :199].abs().sum()) == 0 and float(went[1, 200:].abs().sum()) == 0 and born == [4.0] and at[1, -1] == 4
+    assert float(went[2].abs().sum()) == 0 and at[2, -1] == 9
+    free, _, _ = reread(net, bt, readable, home=4.0, charge=False)
+    assert float(free[1].abs().sum()) == 0
+    late = {k: v[:1, 60:] for k, v in bt.items()}                                             # the same life read from a window that begins later: the same pay once the potential has settled
+    again, _, _ = reread(net, late, readable)
+    assert np.allclose(again[0, 100:].numpy(), want[160:], atol=1e-6)
