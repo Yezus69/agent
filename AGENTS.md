@@ -182,6 +182,11 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     claimed (exactly, on a choice stage), filing only the frame the teacher saw; `loop` does progress, confirm, snap and ask every `--round` minutes beside
     a run (`TEACH=1 scripts/train.sh`) and survives any failed step; `fit` fits the place reading on the store; `seed` files an older store by place name.
     Every filed frame carries the ladder it is numbered on (`ladder`), the store has one writer at a time (`.lock`), and checkpoints record their ladder.
+    Since 11-25 (branch `teach`): the teacher says whether it is sure of a place and an unsure answer is never filed; `films` shows it the lives that climbed
+    to the frontier of a finished run, each in time order with the standing pictures left out, and it places them row by row and says how each ended; `debrief`
+    has it review those films between legs, write notes that stand before every later question, and rewrite the list where the lives stall (new places are
+    staged, `land` applies them when nothing plays on the old numbers; the loop never rewrites the ladder); `check` tells before a launch whether a checkpoint's
+    place reading would be kept; `agree.json` keeps the reader's record against the teacher and `snap` asks less where the reader has been confirmed.
     Choices are stages (since 11-24 evening): `stages` has the teacher name the choice screens on the way (which act or star, where to travel, which
     answer) and puts each in after its place; on such a screen a frame is at the stage only while an option that leads to the goal, given what the
     player holds, is highlighted, otherwise at the place before; the store is renumbered (resumable, `relabel.json`) and `shift` carries a network's

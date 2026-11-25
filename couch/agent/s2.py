@@ -127,8 +127,8 @@ class S2:
             self.weekly = None
         return self.weekly
 
-    def thread(self, instructions=None, model=None):
-        p = {"model": model or self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}
+    def thread(self, instructions=None, model=None, cwd=None):
+        p = {"model": model or self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(cwd or self.dir), "developerInstructions": instructions or self.instructions}
         p |= ({"baseInstructions": self.base} if self.base else {}) | ({"serviceTier": self.tier} if self.tier else {})
         r = self.rpc("thread/start", p).result(20)
         return r["result"]["thread"]["id"]
