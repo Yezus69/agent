@@ -49,6 +49,22 @@ w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the 
   3,150; 4 by the plank against 1 and 1). No summit (the King stands near 4,240). The real-time exam of leg 8's end is owed. During leg 8 itself the
   learning bodies climbed less than their frozen control (0.29 against 0.54 a body-hour), the reverse of leg 7: not explained.
 
+## Practice in imagination (11-25, card One-dream; built, gated, not yet trusted)
+
+The learner can now practise in imagination (`couch/agent/one.py` `Imagine`, `reanalyse`; off by default: `--im-roots 0`). At real decisions it rolls the world
+model's latent 16 ticks under 27 alternative first decisions (the stick cell played, its two neighbours, cells by the played odds, each button flipped, the hold,
+the policy's own draw), with the policy continuing inside imagination through a bridge that reads the latent as the brain's state, under the actor's own hold
+and timing rules. It prices each ending (ladder steps, depth, objective, death, and a wonder-free critic) and turns the comparison into a bounded lean on the
+existing policy anchor. The lean is scaled by a trust factor read in the run on bodies the learner never trains on: the slope of the real advantage of each
+decision on what imagination said it was worth. Nothing imagined trains the eyes, brain, world model or old critic.
+
+**It is not trusted yet (R1022, R1023).** The bridge works (error 0.5-0.6 of a copy's, the policy readable through it). But the choice test fails on 92,068
+decisions of a frozen run no learner read: imagined values for alternative decisions do not predict which one really did better (slope 0.036 +- 0.037,
+clustered by body), and imagination prefers actions the policy almost never plays (57% of decisions). Cause: the world model, trained only along the policy's
+own pads, barely responds to one changed decision. An action-contrast loss made it tell the real 16-tick pads from others 85-88% of the time (57% before), not
+enough to rank single choices. The imagined-credit head alone shows a real lead (slope 1.00 +- 0.25) but agrees on sign only 50.8% of the time. By the rule
+set before the read, trust stays 0 and no leg ran on it. Offline gates: `scripts/dream_fit.py` (writes NET.gates.json).
+
 ## What One is now (since 11-24)
 
 One network (`couch/agent/one.py`), resumed and never re-initialised; actors play, a learner trains every part from their tapes and publishes the
@@ -98,6 +114,9 @@ What is known about the teacher (R1003, R1004): it places the plank, the Chomp's
   and critic of its own, trained on imagined rollouts started from real states (pads from the dream policy, pays and deaths from the roll's heads,
   lambda-returns over 16-32 imagined ticks), anchor the dream policy to the real one, and let the real policy lean on the dream critic's advantage
   the way `--plan` leans on the gain head now. Measure it the only way that counts: the frozen exam at equal real experience.
+- **Make the world model know what actions cause, then let imagination earn its trust.** Train with the action contrast live
+  (`act_loss`, and bridge and pay losses into the roll) on play with short bursts of exploratory actions (on-policy pads alone confound action and state), read
+  the choice test again (`dream_fit.py`), and run the twin (`runs/lab/One-dream/20261125/twin.sh`) only when it passes; or pre-register a head-only trust test.
 - **Goals advance** has never fired (no star yet) and has run only in mocked unit tests. When the first King star is taken the coach loop will name the next
   goal; watch its first round. Then re-stage the current goal under the new choice rule (`coach stages` again; the live stage 5 still carries the old text).
 - **Keep it running.** The recipe of leg 8 (`TEACH=1`, place 0.5, `--front 20`, `TEACH_ARGS` below) resumes from

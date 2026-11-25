@@ -190,6 +190,10 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     taken and the next goal and writes the way to it; the learner then clears its place reading, every actor starts its ladder over (`Ladder.reset`,
     `follow`) and the old goal's frontier clips retire; bodies play the next goal's act from the next run, when every actor starts from the lineage's
     save. The teacher says whether a star was taken and whether it was held; names are compared as it may rewrite them (`words`, `key`, `same`).
+  - Practice in imagination (since 11-25, off by default): `Imagine` in `couch/agent/one.py` (bridge, pay, vx, ux; `reanalyse` rolls 27 first decisions 16
+    ticks at real decisions, `lean_targets`, `trust_update`/`trust_beta`; `act_loss` makes the roll depend on the pads); learner flags `--im-roots`,
+    `--imagine`, `--im-holdout`, `--im-read`, `--im-budget`, `--im-cells`; `scripts/dream_fit.py` fits the heads and reads the gates (the choice test on a
+    frozen run no learner read). `--imagine` refuses to run without roots and held-out bodies; trust stays 0 until the held-out read earns it.
     The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.
