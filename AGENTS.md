@@ -164,9 +164,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
       ladder the body is (`net.where`, fitted in the learner on the frames the teacher has placed, `pool/places` -> `runs/core/one/places`); the
       actor tracks each body along the ladder one place at a time (`Ladder`): a step on to the next place needs the present place read in the
       last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
-      a step is paid only as far as it goes past the furthest place this life has reached (11-25: two-signed steps were farmed back and forth; paying the way
-      once per power-on left the known way unpaid and it decayed), and goes on the tape (`went`, the place in `rung`, the furthest since power-on in `top`,
-      where the wonder pay is paid);
+      the step, both signs, goes on the tape (`went`, the place in `rung`, the furthest since power-on in `top`, where the wonder pay is paid); 11-25: paying
+      only new ground left the known way unpaid and the policy's entropy drifted up;
     - **wonder**: inside the deepest scene, what the model cannot agree on (`--wonder-pay`).
     `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front` -> `runs/core/one/front`) and rehearses
     those the teacher confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try, in every later run. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each

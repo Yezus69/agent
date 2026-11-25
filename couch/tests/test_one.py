@@ -634,7 +634,7 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     assert quiet["r_sum"] == 0 and abs(paid["gain"] - quiet["gain"]) < 1e-6 and LAGS[-1] == 256 and UNIT == 100.0
 
 
-def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_pays_new_ground_once_a_life():
+def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_a_loop_returns_what_it_paid():
     lad, paid = Ladder(1), []
 
     def see(r, n=1, lit=True, first=False, died=False):
@@ -646,19 +646,22 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
     assert see(0, 5, first=True) == 0 and see(1, 3) == 1 and sum(paid) == 0
     assert see(2, 3) == 2 and see(3, 3) == 3 and see(4, 1) == 3 and see(4, 1) == 4 and sum(paid) == 3
     assert see(9, 20) == 4 and see(0, 20) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
-    assert see(9, STUCK - 10) == 7 and sum(paid) == 6 and see(6, 3) == 6 and sum(paid) == 6
-    assert see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 7 and see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 7
-    assert see(4, 3, died=True) == 4 and sum(paid) == 7 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 11
-    assert see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 11 and see(9, 3) == 9 and sum(paid) == 12 and int(lad.top[0]) == 9
-    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 13
+    assert see(9, STUCK - 10) == 7 and sum(paid) == 6 and see(8, 2) == 7 and see(7, 1) == 7
+    assert see(8, 2) == 8 and see(0, 20) == 8 and see(9, 1, lit=False) == 8 and see(9, 2) == 9 and sum(paid) == 8 and RECENT == 50
+    assert see(0, 30) == 9 and see(7, LONG - 1) == 9 and see(7, 1) == 7 and sum(paid) == 6
+    assert see(8, 2) == 8 and see(9, 2) == 9 and see(10, 2) == 10 and sum(paid) == 9 and int(lad.top[0]) == 10
+    assert see(9, 2) == 9 and see(7, 1) == 9 and see(0, 60) == 9 and see(10, 5) == 9 and see(9, 1) == 9 and see(10, 2) == 10 and sum(paid) == 9
+    assert see(4, 3, died=True) == 4 and sum(paid) == 9 and see(5, 2) == 5 and sum(paid) == 10
+    assert see(12, 3, died=True) == 5 and see(6, 3) == 6 and sum(paid) == 10
+    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 11
     lad, paid = Ladder(1), []
     see(0, 2, first=True)
-    for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3):
+    for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1):
         see(r, 3)
-    assert int(lad.at[0]) == 3 and sum(paid) == 8 and min(paid) == 0
+    assert int(lad.at[0]) == 1 and sum(paid) == 0
 
 
-def test_a_choice_on_the_ladder_pays_the_right_option_confirmed_more_than_a_wrong_one_whatever_the_screen_opened_on():
+def test_a_choice_on_the_ladder_pays_the_right_option_confirmed_two_steps_more_than_a_wrong_one_whatever_the_screen_opened_on():
     # the star-select screen as leg 7 showed it at every course entry: a 4-tick dark run, ~11 lit ticks (the first before the stars show),
     # a 3-tick dark run, the course. Stage 5 is the screen with the goal's option highlighted; any other option (or none yet) reads as the
     # place before the choice (4), so the step on to the landing (6) is paid only from the right option
@@ -671,7 +674,7 @@ def test_a_choice_on_the_ladder_pays_the_right_option_confirmed_more_than_a_wron
 
     right, wrong = entry((4, 2, True), (5, 9, True)), entry((4, 2, True), (5, 3, True), (4, 6, True))
     fixed, stayed = entry((4, 2, True), (4, 3, True), (5, 6, True)), entry((4, 2, True), (4, 9, True))
-    assert right == (2.0, 6) and fixed == (2.0, 6) and wrong == (1.0, 4) and stayed == (0.0, 4)
+    assert right == (2.0, 6) and fixed == (2.0, 6) and wrong == (0.0, 4) and stayed == (0.0, 4)
 
 
 def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the_store_and_the_reading_and_its_frames_are_drawn_as_often_as_the_rest(tmp_path):
@@ -727,7 +730,6 @@ def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place
     lad.reset()
     assert see(12, 3) == 0 and see(9, LONG - 3) == 0 and see(9, 3) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9
     assert see(10) == 10 and sum(paid) == 3 and see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
-    assert all(see(k) == k for k in range(6, 11)) and sum(paid) == 9 and see(9) == 9 and see(10) == 10 and sum(paid) == 9 and see(11) == 11 and sum(paid) == 10
     net, stepped = Net("S"), np.arange(256)
     with torch.no_grad():
         net.where.eye[-1].weight.normal_()
@@ -1404,7 +1406,7 @@ def test_the_credit_head_names_the_drawn_button_that_was_paid_and_the_anchor_lea
     assert torch.allclose(leaned[..., :STICK].sum(-1), torch.ones(4, T), atol=1e-5) and torch.equal(tilted(played, torch.zeros_like(q["u"]))[..., STICK:], played[..., STICK:].clamp(1e-4, 1 - 1e-4))
 
 
-def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both():
+def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both_and_back_the_same_way():
     lad, paid = Ladder(1), []
 
     def see(r, n=1):
@@ -1416,9 +1418,9 @@ def test_the_ladder_steps_over_a_place_the_reader_cannot_read_yet_paying_both():
     lad.readable([1, 2, 4, 5])
     assert see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 1
     assert see(4, 3) == 4 and sum(paid) == 3 and see(5, 3) == 5 and sum(paid) == 4
-    assert see(4, 3) == 4 and see(2, 3) == 2 and sum(paid) == 4
-    lad.readable([1, 2, 3, 4, 5, 6])
-    assert see(4, 10) == 2 and see(3, 3) == 3 and see(4, 3) == 4 and see(5, 3) == 5 and sum(paid) == 4 and see(6, 3) == 6 and sum(paid) == 5
+    assert see(4, 3) == 4 and see(2, 3) == 2 and sum(paid) == 1
+    lad.readable([1, 2, 3, 4, 5])
+    assert see(4, 10) == 2 and sum(paid) == 1 and see(3, 3) == 3 and see(4, 3) == 4 and sum(paid) == 3
     plain = Ladder(1)
     assert list(plain.nxt[:4]) == [1, 2, 3, 4] and list(plain.prv[:4]) == [-1, 0, 1, 2]
     plain.readable([])

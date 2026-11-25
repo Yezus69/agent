@@ -238,7 +238,7 @@ class Ladder:
     def __init__(self, n):
         self.at, self.top, self.read, self.held = (np.zeros(n, np.int64) for _ in range(4))
         self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
-        self.nxt, self.prv, self.mark = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1), np.zeros(n, np.int64)
+        self.nxt, self.prv = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1)
 
     def readable(self, places):
         """The places the reader can read (the store holds NAMED files of each): a step on or back goes to the nearest readable place, over the others; with none
@@ -253,17 +253,14 @@ class Ladder:
 
     def reset(self):
         """A new goal or a renumbered ladder: every body starts over, once anywhere it is read steadily (LONG reads), and nothing is furthest yet."""
-        self.at[:], self.top[:], self.held[:], self.other[:], self.mark[:] = 0, 0, 0, 0, 0
+        self.at[:], self.top[:], self.held[:], self.other[:] = 0, 0, 0, 0
         self.fresh[:], self.anywhere[:] = True, True
 
     def step(self, read, lit, first, died):
-        """One tick of every body's place on the ladder. Returns the progress to pay: how far a step in the ladder's order goes past the furthest place this life has
-        reached (mark). A way back, a fall, an exit or the walk back to where the life had been pays nothing and costs nothing; a new life (a death) earns the way again,
-        so what is known keeps being paid when it is done. top is the furthest place since power-on (curiosity's frontier)."""
+        """One tick of every body's place on the ladder. Returns the step to pay, both signs: a step on in the ladder's order pays, a step back costs what it paid
+        (within a life going back and forth nets nothing; a fall costs the places lost). top is the furthest place since power-on (curiosity's frontier)."""
         first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
         self.at[first], self.top[first] = 0, 0
-        self.mark[first | died] = 0
-        best = self.mark.copy()
         self.fresh |= first | died
         self.other = np.where(lit, np.where(read == self.at, 0, self.other + 1), self.other)
         seen = lit & (read > 0)
@@ -275,13 +272,12 @@ class Ladder:
         near = firm & ~self.fresh & ((r == pv) | ((r == nx) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < pv) & (self.held >= LONG)
         jump = firm & ~start & (r > nx) & (self.held >= STUCK)
-        went = np.where(near & (r > best), r - best, 0)
+        went = np.where(near | down, r - self.at, 0)
         self.at = np.where(start | near | down | jump, r, self.at)
         self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)
         self.anywhere &= ~(start | jump | first)
         self.top = np.maximum(self.top, self.at)
-        self.mark = np.where(self.fresh, self.mark, np.maximum(self.mark, self.at))
         return went.astype(np.float32)
 
 
