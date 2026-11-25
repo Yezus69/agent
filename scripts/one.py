@@ -136,6 +136,7 @@ def _play(a):
     net, s0, held_fresh = start_net(a, "cpu")
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
+    rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES  # the checkpoint's ladder
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
@@ -156,6 +157,8 @@ def _play(a):
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     ladder = Progress(n)
+    readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
+    readable[:rungs] = True  # a learner's publication narrows it to the places with placed frames
     bursts = Bursts(n, a.explore, a.explore_max, a.seed, bool(a.explore_half)) if a.explore > 0 else None
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
@@ -167,7 +170,8 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             lg = net.act(h.float(), ef, held).float()
-            return lg, m, was, (net.where(tok).float().softmax(-1) @ torch.arange(PLACES, device=dev, dtype=torch.float32)).cpu().numpy()
+            seen_odds = net.where(tok).float().masked_fill(~readable, -float("inf")).softmax(-1)  # only places the reader can read (the ladder's, with placed frames)
+            return lg, m, was, (seen_odds @ torch.arange(PLACES, device=dev, dtype=torch.float32)).cpu().numpy()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -274,6 +278,9 @@ def _play(a):
                         got = torch.load(f, map_location=dev, weights_only=False)
                         net.load_state_dict(got["net"])
                         pol_mt, pol_up = modified, got["updates"]
+                        if got.get("readable"):
+                            readable[:] = False
+                            readable[[k for k in got["readable"] if 0 <= k < PLACES]] = True
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
