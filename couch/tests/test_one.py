@@ -634,7 +634,7 @@ def test_depth_counts_scenes_and_the_way_to_the_furthest_is_paid_as_a_stride_tha
     assert quiet["r_sum"] == 0 and abs(paid["gain"] - quiet["gain"]) < 1e-6 and LAGS[-1] == 256 and UNIT == 100.0
 
 
-def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_pays_only_new_ground_since_power_on():
+def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_turn_and_pays_new_ground_once_a_life():
     lad, paid = Ladder(1), []
 
     def see(r, n=1, lit=True, first=False, died=False):
@@ -648,9 +648,9 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
     assert see(9, 20) == 4 and see(0, 20) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and sum(paid) == 6
     assert see(9, STUCK - 10) == 7 and sum(paid) == 6 and see(6, 3) == 6 and sum(paid) == 6
     assert see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 7 and see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 7
-    assert see(4, 3, died=True) == 4 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 7
-    assert see(9, 3) == 9 and sum(paid) == 8 and int(lad.top[0]) == 9
-    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 9
+    assert see(4, 3, died=True) == 4 and sum(paid) == 7 and see(5, 3) == 5 and see(6, 3) == 6 and see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 11
+    assert see(7, 3) == 7 and see(8, 3) == 8 and sum(paid) == 11 and see(9, 3) == 9 and sum(paid) == 12 and int(lad.top[0]) == 9
+    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(1, 3) == 1 and see(2, 3) == 2 and sum(paid) == 13
     lad, paid = Ladder(1), []
     see(0, 2, first=True)
     for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3):
@@ -726,8 +726,8 @@ def test_a_new_goal_starts_every_ladder_over_and_the_learner_renumbers_its_place
     assert see(0, 2, first=True) == 0 and see(1) == 1 and see(2) == 2 and see(3) == 3 and sum(paid) == 2
     lad.reset()
     assert see(12, 3) == 0 and see(9, LONG - 3) == 0 and see(9, 3) == 9 and sum(paid) == 2 and int(lad.top[0]) == 9
-    assert see(10) == 10 and sum(paid) == 3 and see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 3
-    assert all(see(k) == k for k in range(6, 11)) and sum(paid) == 3 and see(11) == 11 and sum(paid) == 4
+    assert see(10) == 10 and sum(paid) == 3 and see(12, died=True) == 10 and see(4) == 4 and sum(paid) == 3 and see(5) == 5 and sum(paid) == 4
+    assert all(see(k) == k for k in range(6, 11)) and sum(paid) == 9 and see(9) == 9 and see(10) == 10 and sum(paid) == 9 and see(11) == 11 and sum(paid) == 10
     net, stepped = Net("S"), np.arange(256)
     with torch.no_grad():
         net.where.eye[-1].weight.normal_()
