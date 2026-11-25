@@ -1,3 +1,4 @@
+import math
 import json
 from types import SimpleNamespace
 
@@ -1225,3 +1226,19 @@ def test_a_body_draws_its_pad_more_boldly_the_less_the_fleet_has_played_at_or_be
     ent = lambda p: -(p * p.log()).sum(-1)
     assert (ent(p1)[2:] > ent(p0)[2:]).all() and ((b1 - 0.5).abs()[2:] <= (b0 - 0.5).abs()[2:] + 1e-6).all() and torch.equal(s0, s1)
     assert torch.allclose(probs(hot)[..., :STICK].sum(-1), torch.ones(5), atol=1e-5)
+
+
+def test_an_act_the_policy_never_makes_is_held_from_sinking_far_under_the_floor_it_is_drawn_with():
+    from couch.agent.one import sunk
+    floor = 0.002
+    lo = math.log(floor / (1 - floor))
+    logits = torch.zeros(3, NA + 1)
+    logits[1, STICK + 2], logits[1, STICK + 1] = lo - 1.5, lo - 8.0      # Z a little under the floor, B far under it
+    logits[2, :STICK] = torch.tensor([20.0] + [0.0] * (STICK - 1))       # every stick cell but one far under the stick's floor
+    logits.requires_grad_(True)
+    cost = sunk(logits, floor)
+    assert float(cost[0]) == 0 and abs(float(cost[1]) - 36.0) < 1e-3 and float(cost[2]) > 0
+    cost.sum().backward()
+    g = logits.grad
+    assert float(g[1, STICK + 2]) == 0 and float(g[1, STICK + 1]) < 0 and float(g[1, STICK:NA].abs().sum()) == float(g[1, STICK + 1].abs()) and float(g[:, NA].abs().sum()) == 0
+    assert (g[2, 1:STICK] < 0).all() and float(g[2, 0]) > 0
