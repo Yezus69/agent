@@ -303,6 +303,20 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
     exactly zero on those frames, so it read 17 there whatever was trained, and its pay elsewhere tracked height less well (0.407 -> 0.366). A fresh Where
     fitted on the store in two minutes of CPU reads them (`tools/refit_where.py`, `transplant_where.py`). Its features have norm ~400 and no
     normalisation: a LayerNorm before the last layer is owed.
+- **Hour 5 (15:33) and after.** It started from hour 4's end with a reader refitted from a fresh start on the whole store (the one in use could no longer
+  learn the King frames), on the landed 27-place ladder, with `--alive 3e-4` and six tapes re-paid with that reader. Its first warp (A0 body 46, minute 5)
+  was read 20 within six seconds and paid +3.3 places as it played: the first of the day paid right at play time, on a body none of the reader's files came
+  from. The life that reached the King is not replayable: a tape's ring holds 37 minutes of a 60-minute hour and it played in minute 12-15. The learner's
+  own front clips of it survive; the teacher confirmed six clips at places 19-21 (the first since 09:17) and the draw of kept clips by place rarity is on
+  branch `frontier`. By the game's action codes (evaluation) that body was not thrown by the King: after 24 s in his speech it ran 645 units in 0.7 s and
+  off the plateau.
+- **A place reader that is not trained (branch `lookup`, e51a1534, `--lookup 1`; not run on a GPU).** A frame is looked up among the teacher's placed frames:
+  tokens pooled to 5x5 patches, the 15 nearest by cosine, places weighed by similarity^8. Held-out tenth of the store's files 0.74 exact, 0.85 within one
+  (a fresh trained reader 0.76, 0.85); a whole tape with its own files out of the memory: pay against height gained in the same 3 s 0.45 (the trained
+  readers 0.37-0.41), a warp read from other bodies' visits. A new placement reads from the next scan, nothing can be shocked dead, a renumbering is a
+  relabel of files, and the fourth optimizer group goes. It also chooses what the teacher is shown: of hour 4's 233 near-top lives it left 223 alone and
+  showed 10 (`tools/novel_lives.py`), 43k tokens for the hour's end instead of about 250k.
+- **Teacher spend 11-25:** 1.35M Astra tokens by 15:40; the weekly meter reached 97% at 15:34; my calls stop at 98%.
 - **Wrong today, for the record:** the label at the ledge would "pay the next warp +3" (it was checked only on the life it was taught from); the death
   charge would raise pausing on the mountain (START fell from 0.24 to 0.16 of ticks; the pause screen's far view was being read as a place, which Opus
   found and labelled away); "the potential is held on 0.65 of mountain ticks" (0.32: a settled potential also takes no step); the potential's lag
