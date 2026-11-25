@@ -935,12 +935,13 @@ class Kept:
 
 
 class Places:
-    """The frames the teacher placed on the goal's ladder. A batch draws evenly over the places, and within a place evenly over frames of a screen just shown
-    (a menu or choice screen: a look of its own that ordinary play would swamp, once it has NAMED frames) and the rest. The store is read again whenever the goal
+    """The frames the teacher placed on the goal's ladder. A batch draws evenly over the places, and within a choice stage and the place before it evenly over
+    frames of a screen just shown (the choice screen: a look of its own that ordinary play would swamp, once it has NAMED frames) and the rest. The store is read again whenever the goal
     or its ladder changes; a frame numbered on another ladder (its "ladder" stamp) is not read."""
 
     def __init__(self, path):
         self.dir, self.known, self.goal, self.tok, self.at, self.shown, self.files = Path(path), set(), None, [], [], [], np.zeros(PLACES, np.int64)
+        self.choices = set()
 
     def __len__(self):
         return sum(map(len, self.at))
@@ -949,6 +950,7 @@ class Places:
         aim = self.dir / "goal.json"
         g = json.load(open(aim)) if aim.exists() else None
         goal = (g["star"], tuple(p["name"] for p in g.get("know", {}).get("places", []))) if g else None
+        self.choices = {k for k, p in enumerate(g.get("know", {}).get("places", []) if g else [], 1) if p.get("others")}
         if goal != self.goal:
             self.goal, self.known, self.tok, self.at, self.shown, self.files = goal, set(), [], [], [], np.zeros(PLACES, np.int64)
         for f in sorted(self.dir.glob("*.npz")):
@@ -974,7 +976,7 @@ class Places:
         pick = []
         for k in kinds:
             rest, scr = np.flatnonzero((at == k) & ~shown), np.flatnonzero((at == k) & shown)
-            looks = [rest, scr] if len(scr) >= NAMED and len(rest) else [np.flatnonzero(at == k)]
+            looks = [rest, scr] if (k in self.choices or k + 1 in self.choices) and len(scr) >= NAMED and len(rest) else [np.flatnonzero(at == k)]
             pick += [rng.choice(g, size=(n // len(kinds) + 1) // len(looks) + 1) for g in looks]
         pick = rng.permutation(np.concatenate(pick))[:n]
         return {"tok": tok[pick], "at": at[pick]}

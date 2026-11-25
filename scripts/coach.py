@@ -38,8 +38,21 @@ STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 
 
 def norm(s):
-    """A name as the teacher may write it again: no trailing course in brackets, case and spacing ignored."""
-    return " ".join(re.sub(r"\s*\([^)]*\)\s*$", "", str(s)).casefold().split())
+    """A name as the teacher may write it again: no trailing course in brackets, no leading "Course ...:", case, apostrophes, punctuation and spacing ignored."""
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", str(s)).casefold()
+    s = re.sub(r"^course[^:]*:\s*", "", s)
+    return " ".join(re.sub(r"[^0-9a-z ]+", " ", re.sub(r"['\u2018\u2019`]", "", s)).split())
+
+
+def key(name, course=""):
+    """A star's name and, when given (in brackets after it or as the teacher's course), its course."""
+    m = re.search(r"\(([^)]*)\)\s*$", str(name))
+    return norm(name), norm(course or (m.group(1) if m else ""))
+
+
+def same(x, y):
+    """Two keys name the same star: the same name, and the same course whenever both give one."""
+    return bool(x[0]) and x[0] == y[0] and (not x[1] or not y[1] or x[1] == y[1])
 
 
 def ladder_of(goal):
@@ -330,6 +343,9 @@ def fit(a):
     net, s, _ = load_net(a.ckpt, dev)
     places = Places(a.store)
     places.scan()
+    on = (s["ladder"][0], tuple(s["ladder"][1])) if s.get("ladder") is not None else places.goal if a.on == "current" else None
+    if on != places.goal:
+        raise SystemExit(f"{a.ckpt} is on {'no recorded ladder (say --on current if it is the store’s)' if on is None else 'another ladder'}: shift it first")
     names = sorted(f.name for f in Path(a.store).glob("*.npz") if f.name in places.known)
     held = {f for f in names if zlib.crc32(f.rsplit("-", 1)[0].encode()) % 10 == 0}
     test, train = Places(a.store), Places(a.store)
@@ -435,7 +451,7 @@ def splice(know, found):
     return new, was
 
 
-def relabel(store, goal, new, was):
+def relabel(store, goal, new, was, write_goal=True):
     """Write the new ladder and renumber every frame placed on the old one (call it holding the store's lock). Resumable: the change waits in relabel.json until
     goal.json holds it, and each renumbered file carries the ladder it is numbered on, so a second pass never moves it again."""
     plan, old, fresh = store / "relabel.json", names_of(goal), json.dumps([p["name"] for p in new])
@@ -459,9 +475,10 @@ def relabel(store, goal, new, was):
         d["at"], d["ladder"] = np.int16(back.get(int(d["at"]), 0)), fresh
         save(f, **d)
         moved += 1
-    goal = goal | {"know": goal["know"] | {"places": new}, "was": was}
-    (store / "goal.tmp").write_text(json.dumps(goal, indent=1))
-    os.replace(store / "goal.tmp", store / "goal.json")
+    if write_goal:
+        goal = goal | {"know": goal["know"] | {"places": new}, "was": was}
+        (store / "goal.tmp").write_text(json.dumps(goal, indent=1))
+        os.replace(store / "goal.tmp", store / "goal.json")
     plan.unlink()
     if skipped:
         print(json.dumps({"relabel_skipped_unreadable": skipped}), flush=True)
@@ -474,7 +491,8 @@ def stages(a):
     if (store / "relabel.json").exists():
         p = json.load(open(store / "relabel.json"))
         with locked(store):
-            print(json.dumps({"resumed_relabel": relabel(store, p["goal"], p["new"], p["was"])}), flush=True)
+            now = json.load(open(store / "goal.json"))
+            print(json.dumps({"resumed_relabel": relabel(store, p["goal"], p["new"], p["was"], write_goal=ladder_of(now) == ladder_of(p["goal"]))}), flush=True)
         return
     goal = json.load(open(store / "goal.json"))
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(store / "s2.jsonl"), timeout=900, workers=1, max_weekly=a.max_weekly)
@@ -507,6 +525,8 @@ def shift(a):
         if o > 0:
             before[o - 1] = now[1][j - 1]
     s = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+    if s.get("ladder") is None and a.on != "before":
+        raise SystemExit(f"{a.ckpt} records no ladder: say which it is on (--on before: the ladder before the last renumbering, then it is shifted; --on current: nothing to shift)")
     if s.get("ladder") is not None and (s["ladder"][0], tuple(s["ladder"][1])) != (now[0], tuple(before)):
         raise SystemExit(f"{a.ckpt} is on another ladder than the one before the last renumbering ({'the current one' if tuple(s['ladder'][1]) == now[1] else 'an older one'})")
     s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
@@ -561,7 +581,7 @@ def progress(a):
                 new = way_to(s2, a, {"star": cfg.get("star") or json.load(open(REPO / cfg["goal"]))["answer"]["star"], "held": list(cfg.get("held", []))})
             except SystemExit as why:
                 notes.append(str(why))
-        held, waiting, shown = {norm(h) for h in (goal or {}).get("held", [])}, set(), 0
+        held, waiting, shown, extra = [key(h) for h in (goal or {}).get("held", [])], set(), 0, []
         for _, actor, i, e in rises:
             if goal is None or new is not None or shown >= a.rises:
                 break
@@ -577,24 +597,41 @@ def progress(a):
                 fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
             if ans is None:
                 break
-            taken, star = norm(ans["taken"]), norm(ans["star"])
-            if taken in ("", "none") or taken in held or not star or star == norm(goal["star"]) or star in held:
+            taken, star, aimed = key(ans["taken"]), key(ans["star"], ans.get("course", "")), key(goal["star"], goal.get("course", ""))
+            fresh = taken[0] not in ("", "none") and not any(same(taken, h) for h in held + [key(x) for x in extra])
+            if fresh and not (not star[0] or same(star, aimed) or same(star, taken) or any(same(star, h) for h in held)):
+                pass
+            elif fresh and same(taken, aimed):
+                break                                  # the goal was taken but no next goal was named: asked again next round
+            else:
+                if fresh:
+                    extra.append(ans["taken"].strip())  # another star taken, the goal stays: it is held now
                 used[actor.name] = i + 1
                 continue
             try:
-                new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
+                new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + extra + [ans["taken"].strip()], "course": ans["course"], "why": ans["why"]})
             except SystemExit as why:
                 notes.append(str(why))
             if new is None:
                 break
             used[actor.name] = i + 1
-        row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "notes": notes, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+        row = {"time": time.strftime("%F %T"), "goal": None if new is None else new["star"], "also_held": extra, "notes": notes, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
     finally:
         s2.close()
     with open(store / "rounds.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")
+    if new is None and extra and goal is not None:
+        with locked(store):
+            now = json.load(open(aim))
+            if ladder_of(now) == ladder_of(goal) and not (store / "relabel.json").exists():
+                (store / "goal.tmp").write_text(json.dumps(now | {"held": now.get("held", []) + extra}, indent=1))
+                os.replace(store / "goal.tmp", aim)
+            else:
+                extra, used = [], dict(seen)
     if new is not None:
         with locked(store):
+            if (store / "relabel.json").exists():
+                raise SystemExit("a renumbering of the ladder waits to be finished (coach stages); the rise waits for the next round")
             now = json.load(open(aim)) if aim.exists() else None
             if (now is None) != (goal is None) or (now is not None and ladder_of(now) != ladder_of(goal)):
                 raise SystemExit("the goal changed while the teacher answered; the rise waits for the next round")
@@ -682,6 +719,7 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="gpt-6.2-astra")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--know", default="medium", help="stages, progress: effort of the calls in which the teacher writes the way to a goal and names the choice screens on it")
+    ap.add_argument("--on", default="", choices=("", "before", "current"), help="shift, fit: the ladder of a network that records none (before: the one before the last renumbering)")
     ap.add_argument("--rises", type=int, default=3, help="progress: star-counter rises shown to the teacher in a round (the first it confirms as a star taken sets the next goal)")
     ap.add_argument("--max-weekly", type=int, default=96)
     ap.add_argument("--device", default="cuda:2")

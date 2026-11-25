@@ -709,7 +709,9 @@ def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the
         net.where.eye[-1].weight.copy_(torch.arange(PLACES, dtype=torch.float32)[:, None].expand_as(net.where.eye[-1].weight))
         net.where.eye[-1].bias.copy_(torch.arange(PLACES, dtype=torch.float32))
     torch.save({"net": net.state_dict(), "cfg": net.cfg, "stepped": np.arange(256)}, tmp_path / "in.pt")
-    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+    with pytest.raises(SystemExit):
+        shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt"), on=""))
+    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt"), on="before"))
     s = torch.load(tmp_path / "out.pt", weights_only=False)
     w, b = s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"]
     assert float(w[4, 0]) == 3 and float(b[4]) == 3 and float(w[2, 0]) == 2 and float(w[3].abs().sum()) == 0 and float(b[3]) == -1 and list(s["stepped"][:5]) == [0, 1, 2, 0, 3]
@@ -825,7 +827,8 @@ def test_the_teachers_unanswered_or_repeated_rises_never_move_the_goal_and_wait_
     run, store = tmp_path / "run", tmp_path / "store"
     (run / "A0").mkdir(parents=True)
     store.mkdir()
-    goal = {"star": "Footrace with Koopa the Quick", "held": ["Big Bob-omb on the Summit (Bob-omb Battlefield)"], "know": {"places": [{"name": "lawn", "looks": "", "do": ""}], "not_the_way": [], "last_step": ""}}
+    goal = {"star": "Footrace with Koopa the Quick", "held": ["Big Bob-omb on the Summit (Bob-omb Battlefield)", "Behind Chain Chomp's Gate (Bob-omb Battlefield)"],
+            "know": {"places": [{"name": "lawn", "looks": "", "do": ""}], "not_the_way": [], "last_step": ""}}
     (store / "goal.json").write_text(json.dumps(goal))
     (run / "A0" / "events.jsonl").write_text("".join(json.dumps({"kind": "objective", "tick": t, "body": 0, "at": t, "held": 2, "life": 1}) + "\n" for t in (100, 200, 300)))
     a = SimpleNamespace(run=str(run), store=str(store), game="sm64", model="m", effort="low", know="medium", max_weekly=96, rises=3)
@@ -834,11 +837,20 @@ def test_the_teachers_unanswered_or_repeated_rises_never_move_the_goal_and_wait_
         coach.progress(a)
     assert json.load(open(run / "teach" / "objective.json")) == {}
     replies[:] = [{"taken": "Big Bob-omb on the Summit", "star": "Shoot to the Island in the Sky", "course": "", "why": ""},
-                  {"taken": "Footrace With Koopa the Quick (Bob-omb Battlefield)", "star": "footrace with koopa the quick", "course": "", "why": ""},
+                  {"taken": "Course 1: behind chain chomp\u2019s gate.", "star": "Shoot to the Island in the Sky", "course": "Bob-omb Battlefield", "why": ""},
                   {"taken": "none", "star": "", "course": "", "why": ""}]
     with pytest.raises(SystemExit):
         coach.progress(a)
     assert json.load(open(run / "teach" / "objective.json")) == {"A0": 3} and json.load(open(store / "goal.json")) == goal and not replies
+    with open(run / "A0" / "events.jsonl", "a") as fh:
+        for t in (400, 500):
+            fh.write(json.dumps({"kind": "objective", "tick": t, "body": 0, "at": t, "held": 3, "life": 2}) + "\n")
+    replies[:] = [{"taken": "Red Coins on the Floating Isle", "star": "Footrace With Koopa the Quick (Bob-omb Battlefield)", "course": "", "why": ""},
+                  {"taken": "Footrace with Koopa the Quick", "star": "footrace with koopa the quick", "course": "", "why": ""}]
+    with pytest.raises(SystemExit):
+        coach.progress(a)
+    after = json.load(open(store / "goal.json"))
+    assert json.load(open(run / "teach" / "objective.json")) == {"A0": 4} and after["star"] == goal["star"] and after["held"] == goal["held"] + ["Red Coins on the Floating Isle"]
 
 
 def test_a_confirmed_clip_files_only_the_frame_the_teacher_saw_and_a_choice_needs_its_own_number(tmp_path, monkeypatch):
@@ -908,10 +920,24 @@ def test_a_relabel_can_be_run_again_or_resumed_without_moving_a_frame_twice_and_
     net = Net("S")
     torch.save({"net": net.state_dict(), "cfg": net.cfg, "ladder": ("a star", ("lawn", "room", "select", "field"))}, tmp_path / "in.pt")
     with pytest.raises(SystemExit):
-        shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+        shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt"), on=""))
     torch.save({"net": net.state_dict(), "cfg": net.cfg, "ladder": ("a star", ("lawn", "room", "field"))}, tmp_path / "in.pt")
-    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt"), on=""))
     assert tuple(torch.load(tmp_path / "out.pt", weights_only=False)["ladder"][1]) == ("lawn", "room", "select", "field")
+
+
+def test_a_resumed_renumbering_finishes_the_frames_but_never_overwrites_a_goal_written_meanwhile(tmp_path):
+    from scripts.coach import ladder_of, relabel, splice
+    know = {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "room", "field")], "not_the_way": [], "last_step": ""}
+    goal = {"star": "a star", "held": [], "know": know}
+    for at in (1, 2, 3):
+        np.savez(tmp_path / f"f{at}.npz", tok=np.full((1, *GRID, K), at, np.int8), at=np.int16(at), goal="a star", place="", kind="even")
+    new, was = splice(know, [{"after": "room", "name": "select", "looks": "", "do": "", "others": "x"}])
+    (tmp_path / "relabel.json").write_text(json.dumps({"goal": goal, "new": new, "was": was}))
+    other = {"star": "next star", "held": ["a star"], "know": {"places": [{"name": "lawn", "looks": "", "do": ""}], "not_the_way": [], "last_step": ""}}
+    (tmp_path / "goal.json").write_text(json.dumps(other))
+    assert relabel(tmp_path, goal, new, was, write_goal=ladder_of(other) == ladder_of(goal)) == 3
+    assert json.load(open(tmp_path / "goal.json")) == other and not (tmp_path / "relabel.json").exists() and int(np.load(tmp_path / "f3.npz")["at"]) == 4
 
 
 def test_retiring_frontier_clips_under_a_drawing_learner_never_breaks_its_batch(tmp_path):
