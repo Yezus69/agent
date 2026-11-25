@@ -6,6 +6,35 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
+## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
+
+**Why One does not get further (measured 11-25, card `runs/lab/One-practice/20261125/RULE.txt`).**
+1. *Learning loses what the network could do.* In leg 19 (from leg 10's end) the learning fleet was below its own frozen start at every step from about minute
+   5: north field -> mountain's foot 0.29 vs 0.45, foot -> lower spiral 0.22 vs 0.35, lower spiral -> standing on the path above 2,000 0.25 vs 0.50 (the
+   frozen policy's rates replicate across sessions); standing above 2,000: 6 in 157 body-hours vs 12 in 52. The policy moved ~0.5 nats a decision everywhere
+   within 30 minutes; the credit head's lean explains 13% of the stick change and the entropy bonus 5%; swapping parts between the start and end networks
+   shows the brain carried it. Every leg began with an empty replay (its first ten minutes train on the castle walk alone), the pays changed under the learner
+   (the depth scale and the curiosity mask flip as game sessions age; teacher rounds), and nothing held the network to what it did where it no longer played.
+2. *Even the frozen network is weak up the mountain* (0.45 x 0.35 x 0.50 from the north field to standing above 2,000) and nothing pays above the high turn:
+   places 17 and 19-25 have 0-2 placed frames, and Astra's weekly meter sits at the client's 96% cap until 11-26 07:17.
+3. *The play is not a person's:* START on 13-18% of redraws on the mountain, C-down on 50-60%, R on 20-37%, a new stick draw on 50-70% of ticks.
+4. *Too many fragile parts:* depth (scene counts since power-on, which forces a power-cycle every 25 minutes), bursts, a look-ahead head that is off, imagination's
+   lean (0.03-0.07 logits, no measured effect), one-hour legs that each start cold.
+
+**v2, landed in stages in one chained run (each hour starts from the last hour's end, replays its play, and is measured against its own frozen start):**
+- **Stage 1, keep what is learned (built, d0129d43; leg 20 tests it):** every batch replays earlier play (a third), where the policy is held to the hour's start
+  network's odds with no lean; the critic and world model learn from it. The chain makes the reference advance an hour at a time. Replay the frozen control's
+  tape too (the start network's own play: three times leg 19's mountain time).
+- **Stage 2, fewer and steadier pays:** remove the depth pay and its module; curiosity is paid in a band at the body's frontier on the goal's ladder (place >= its
+  furthest - 3); no scheduled power-cycles (only stuck recovery): a body walks from power-on once an hour instead of 2.4 times. Pays left: the star, the
+  ladder's two-signed steps, curiosity.
+- **Stage 3, practise the frontier and play steadily:** windows drawn by the rarity of their ladder place (the mountain gets many times its share); exploration
+  as a population of temperatures (some bodies near the policy's mode, some broad) instead of bursts, after a within-actor A/B on the frozen control.
+- **Stage 4, a teacher for the top:** Claude Haiku (allowed) graded offline against Astra's mountain placements; if it agrees within one place on most of them,
+  it places the frontier moments above the high turn until Astra's meter resets.
+- **Scoreboard every hour:** the funnel (north field -> foot -> lower spiral -> above 2,000 -> high turn -> summit), path climbs a body-hour, learning vs its
+  frozen start; pause share and START odds; kl_ref. Every claim stays the frozen real-time exam.
+
 ## Where it stands (11-24, card One-unify, `runs/lab/One-unify/20261124/RULE.txt`)
 
 **0 King stars. Nobody has stood on the summit.** The leg numbers below are lock-step training reads (192 learning bodies, 64 frozen control bodies
