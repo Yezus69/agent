@@ -236,7 +236,7 @@ def where_at(logits):
 
 class Ladder:
     def __init__(self, n):
-        self.at, self.top, self.read, self.held = (np.zeros(n, np.int64) for _ in range(4))
+        self.at, self.top, self.read, self.held, self.paid = (np.zeros(n, np.int64) for _ in range(5))
         self.fresh, self.other, self.anywhere = np.ones(n, bool), np.zeros(n, np.int64), np.zeros(n, bool)
         self.nxt, self.prv = np.arange(1, PLACES + 1), np.arange(-1, PLACES - 1)
 
@@ -253,14 +253,16 @@ class Ladder:
 
     def reset(self):
         """A new goal or a renumbered ladder: every body starts over, once anywhere it is read steadily (LONG reads), and nothing is furthest yet."""
-        self.at[:], self.top[:], self.held[:], self.other[:] = 0, 0, 0, 0
+        self.at[:], self.top[:], self.held[:], self.other[:], self.paid[:] = 0, 0, 0, 0, 0
         self.fresh[:], self.anywhere[:] = True, True
 
     def step(self, read, lit, first, died):
-        """One tick of every body's place on the ladder. Returns the step to pay, both signs: a step on in the ladder's order pays, a step back costs what it paid
-        (within a life going back and forth nets nothing; a fall costs the places lost). top is the furthest place since power-on (curiosity's frontier)."""
+        """One tick of every body's place on the ladder. Returns the step to pay, both signs, measured from the place the pay stands at (paid): a step on in the
+        ladder's order pays, a step back costs what was paid (within a life going back and forth nets nothing; a fall costs the places lost). A long misread moves the
+        tracker (a jump) but neither pays nor moves paid: going back from it costs nothing, and places truly skipped are paid at the next step on. top is the furthest
+        place since power-on (curiosity's frontier)."""
         first, died, lit = np.asarray(first, bool), np.asarray(died, bool), np.asarray(lit, bool)
-        self.at[first], self.top[first] = 0, 0
+        self.at[first], self.top[first], self.paid[first] = 0, 0, 0
         self.fresh |= first | died
         self.other = np.where(lit, np.where(read == self.at, 0, self.other + 1), self.other)
         seen = lit & (read > 0)
@@ -268,11 +270,13 @@ class Ladder:
         self.read = np.where(seen, read, self.read)
         r, firm = self.read, seen & (self.held >= HOLD)
         nx, pv = self.nxt[np.clip(self.at, 0, PLACES - 1)], self.prv[np.clip(self.at, 0, PLACES - 1)]
-        start = firm & self.fresh & ((r <= np.maximum(self.top, 1)) | (self.anywhere & (self.held >= LONG)))
+        start = firm & self.fresh & ((r <= self.nxt[np.clip(np.maximum(self.top, 1), 0, PLACES - 1)]) | (self.anywhere & (self.held >= LONG)))
         near = firm & ~self.fresh & ((r == pv) | ((r == nx) & (self.other <= RECENT)))
         down = firm & ~self.fresh & (r < pv) & (self.held >= LONG)
         jump = firm & ~start & (r > nx) & (self.held >= STUCK)
-        went = np.where(near | down, r - self.at, 0)
+        on = near & (r > self.at)
+        went = np.where(on, r - self.paid, np.where((near & ~on) | down, np.minimum(r - self.paid, 0), 0))
+        self.paid = np.where(start | on, r, np.where((near & ~on) | down, np.minimum(self.paid, r), self.paid))
         self.at = np.where(start | near | down | jump, r, self.at)
         self.other = np.where(start | near | down | jump, 0, self.other)
         self.fresh &= ~(start | jump)

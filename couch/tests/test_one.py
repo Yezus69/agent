@@ -653,7 +653,7 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
     assert see(9, 2) == 9 and see(7, 1) == 9 and see(0, 60) == 9 and see(10, 5) == 9 and see(9, 1) == 9 and see(10, 2) == 10 and sum(paid) == 9
     assert see(4, 3, died=True) == 4 and sum(paid) == 9 and see(5, 2) == 5 and sum(paid) == 10
     assert see(12, 3, died=True) == 5 and see(6, 3) == 6 and sum(paid) == 10
-    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 11
+    assert see(4, 3, first=True) == 0 and int(lad.top[0]) == 0 and see(4, STUCK) == 4 and sum(paid) == 10 and see(5, 2) == 5 and sum(paid) == 15
     lad, paid = Ladder(1), []
     see(0, 2, first=True)
     for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1):
@@ -1509,3 +1509,24 @@ def test_a_long_misread_moves_the_tracker_but_never_the_frontier():
     assert see(1, 3) == (1, 1) and see(2, 3) == (2, 2) and see(3, 3) == (3, 3)
     assert see(9, STUCK + 2) == (9, 3)
     assert see(10, 3) == (10, 10)
+
+
+def test_a_misread_jump_is_neither_paid_nor_charged_on_the_way_back_and_a_respawn_one_place_on_starts_the_tracker():
+    lad, paid = Ladder(1), []
+
+    def see(r, n=1, first=False, died=False):
+        for i in range(n):
+            paid.append(float(lad.step(np.array([r]), np.array([True]), np.array([first and i == 0]), np.array([died and i == 0]))[0]))
+        return int(lad.at[0])
+
+    see(0, 2, first=True)
+    for k in range(1, 8):
+        see(k, 3)
+    assert int(lad.at[0]) == 7 and sum(paid) == 6
+    assert see(14, STUCK + 2) == 14 and sum(paid) == 6
+    assert see(7, LONG + 2) == 7 and sum(paid) == 6
+    assert see(14, STUCK + 2) == 14 and see(15, 3) == 15 and sum(paid) == 14
+    assert see(14, 3) == 14 and sum(paid) == 13
+    lad, paid = Ladder(1), []
+    see(0, 2, first=True)
+    assert see(1, 3) == 1 and see(2, 3, died=True) == 2 and sum(paid) == 0 and see(3, 3) == 3 and sum(paid) == 1
