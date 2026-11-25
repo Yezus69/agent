@@ -134,8 +134,8 @@ def _play(a):
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
-    if a.bold > 1 and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--bold is for learning actors only: an exam or a control plays its policy as it is")
+    if a.bold > 1 and (a.rt or (pool is None and not a.reader_from)):
+        raise SystemExit("--bold needs the fleet's count of play at each place: a learning actor, or a frozen control that reads the learners' pool (--reader-from), so that an hour's gate compares like with like; an exam plays its policy as it is")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     sims = run / "sims"
@@ -598,7 +598,7 @@ def args(argv=None):
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
     g.add_argument("--record-pay", type=int, default=0, help="1: the place pay is the life's record - progress past the furthest this life has been, nothing for going back, no charge at a death (11-25: a two-signed potential discounted per tick made stalling at height pay)")
-    g.add_argument("--bold", type=float, default=1.0, help="learning actors only: the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
+    g.add_argument("--bold", type=float, default=1.0, help="learning actors, and the hour's frozen control with --reader-from (never an exam): the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
