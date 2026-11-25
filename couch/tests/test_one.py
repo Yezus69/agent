@@ -832,10 +832,11 @@ def test_the_teachers_unanswered_or_repeated_rises_never_move_the_goal_and_wait_
     (store / "goal.json").write_text(json.dumps(goal))
     (run / "A0" / "events.jsonl").write_text("".join(json.dumps({"kind": "objective", "tick": t, "body": 0, "at": t, "held": 2, "life": 1}) + "\n" for t in (100, 200, 300)))
     a = SimpleNamespace(run=str(run), store=str(store), game="sm64", model="m", effort="low", know="medium", max_weekly=96, rises=3)
-    replies[:] = [None]
-    with pytest.raises(SystemExit):
-        coach.progress(a)
-    assert json.load(open(run / "teach" / "objective.json")) == {}
+    for _ in range(4):
+        replies[:] = [None]
+        with pytest.raises(SystemExit):
+            coach.progress(a)
+        assert json.load(open(run / "teach" / "objective.json")) == {} and json.load(open(run / "teach" / "tries.json")) == {}
     replies[:] = [{"star_taken": True, "taken": "Big Bob-omb on the Summit", "already_held": True, "star": "Shoot to the Island in the Sky", "course": "", "why": ""},
                   {"star_taken": True, "taken": "Course 1: behind chain chomp\u2019s gate.", "taken_course": "BoB", "already_held": False, "star": "Shoot to the Island in the Sky",
                    "course": "Bob-omb Battlefield", "why": ""},

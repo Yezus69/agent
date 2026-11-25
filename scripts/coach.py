@@ -560,11 +560,13 @@ def shift(a):
 
 def way_to(s2, a, goal):
     """The teacher writes the way to a goal (its places in order, what is not the way, the last step), then names the choice screens on it. None when it does not
-    answer or writes a ladder the place reading cannot hold; a choice screen that cannot be placed stops it (SystemExit), so a goal is never written without its choices."""
+    answer; SystemExit when it writes a ladder the place reading cannot hold or a choice screen that cannot be placed, so a goal is never written without its choices."""
     context = load(a.game)["teach"]["context"]
     know = s2.ask(brief(context, goal), [], schema=KNOW, key=f"know{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
-    if not know or not know.get("places") or len(know["places"]) >= PLACES:
+    if know is None:
         return None
+    if not know.get("places") or len(know["places"]) >= PLACES:
+        raise SystemExit(f"a way of {len(know.get('places') or [])} places does not fit the place reading's {PLACES - 1}")
     found = s2.ask(choices(context, goal | {"know": know}), [], schema=STAGES, key=f"stages{len(goal.get('held', []))}", effort=a.know, timeout=900).result()
     if found is None:
         return None
@@ -619,23 +621,21 @@ def progress(a):
             ans = s2.ask(what_next(cfg["context"], goal | {"held": goal.get("held", []) + extra}), [sheet([fs])], schema=NEXT, key=f"star{len(goal.get('held', []))}", effort=a.know,
                          scale=1, timeout=900).result()
             rid = f"{actor.name}:{i}"
-            tried[rid] = tried.get(rid, 0) + 1
             with open(store / "rounds.jsonl", "a") as fh:
                 fh.write(json.dumps({"time": time.strftime("%F %T"), "star_counter_rose": actor.name, "body": int(e["body"]), "at": int(e["at"]), "teacher": ans}) + "\n")
             if ans is None:
-                if tried[rid] >= 3:
-                    used[actor.name] = i + 1
-                    continue
-                break
+                break                                  # the teacher did not answer (weekly cap, failure): the rise waits, and that is no try
             taken, star, aimed = key(ans["taken"], ans.get("taken_course", "")), key(ans["star"], ans.get("course", "")), key(goal["star"], goal.get("course", ""))
             named = ans["taken"].strip() + (f" ({ans['taken_course'].strip()})" if ans.get("taken_course", "").strip() and not re.search(r"\)\s*$", ans["taken"]) else "")
             owned = held + [key(x) for x in extra]
             fresh = bool(ans.get("star_taken")) and not ans.get("already_held") and taken[0] not in ("", "none") and not any(same(taken, h) for h in owned)
             if fresh and not (not star[0] or same(star, aimed) or same(star, taken) or any(same(star, h) for h in owned)):
                 pass
-            elif fresh and same(taken, aimed) and tried[rid] < 3:
-                break                                  # the goal was taken but no next goal was named: asked again next round (three times at most)
+            elif fresh and same(taken, aimed) and tried.get(rid, 0) + 1 < 3:
+                tried[rid] = tried.get(rid, 0) + 1
+                break                                  # the goal was taken but no next goal was named: asked again next round (three answers at most)
             elif fresh and same(taken, aimed):
+                tried[rid] = tried.get(rid, 0) + 1
                 used[actor.name] = i + 1                # the goal taken, three answers without a next goal: left for the owner (rounds.jsonl)
                 notes.append(f"goal taken by {rid}, no next goal named in {tried[rid]} answers")
                 continue
@@ -644,13 +644,17 @@ def progress(a):
                     extra.append(named)  # another star taken, the goal stays: it is held now
                 used[actor.name] = i + 1
                 continue
+            unusable = False
             try:
                 new = way_to(s2, a, {"star": ans["star"].strip(), "held": goal.get("held", []) + extra + [named], "course": ans["course"], "why": ans["why"]})
             except SystemExit as why:
                 notes.append(str(why))
+                unusable = True
             if new is None:
+                tried[rid] = tried.get(rid, 0) + unusable  # only a way the teacher wrote and the ladder cannot take is a try; no answer is none
                 if tried[rid] >= 3:
                     used[actor.name] = i + 1
+                    notes.append(f"the way to {ans['star'].strip()} could not be written in {tried[rid]} answers")
                     continue
                 break
             used[actor.name] = i + 1
