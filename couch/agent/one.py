@@ -903,36 +903,45 @@ class Kept:
 
 
 class Places:
+    """The frames the teacher placed on the goal's ladder. A batch draws evenly over the places, and within a place evenly over frames of a screen just shown
+    (a menu or choice screen: a look of its own that ordinary play would swamp) and the rest. The store is read again whenever the goal or its ladder changes."""
+
     def __init__(self, path):
-        self.dir, self.known, self.goal, self.tok, self.at, self.files = Path(path), set(), None, [], [], np.zeros(PLACES, np.int64)
+        self.dir, self.known, self.goal, self.tok, self.at, self.shown, self.files = Path(path), set(), None, [], [], [], np.zeros(PLACES, np.int64)
 
     def __len__(self):
         return sum(map(len, self.at))
 
     def scan(self):
         aim = self.dir / "goal.json"
-        goal = json.load(open(aim))["star"] if aim.exists() else None
+        g = json.load(open(aim)) if aim.exists() else None
+        goal = (g["star"], tuple(p["name"] for p in g.get("know", {}).get("places", []))) if g else None
         if goal != self.goal:
-            self.goal, self.known, self.tok, self.at, self.files = goal, set(), [], [], np.zeros(PLACES, np.int64)
+            self.goal, self.known, self.tok, self.at, self.shown, self.files = goal, set(), [], [], [], np.zeros(PLACES, np.int64)
         for f in sorted(self.dir.glob("*.npz")):
-            if f.name not in self.known:
+            if f.name not in self.known and not f.name.endswith(".tmp.npz"):
                 self.known.add(f.name)
                 with np.load(f) as z:
-                    if goal is None or str(z["goal"]) == goal:
+                    if goal is None or str(z["goal"]) == goal[0]:
                         self.tok.append(np.asarray(z["tok"]))
                         self.at.append(np.full(len(z["tok"]), int(z["at"]), np.int64))
+                        self.shown.append(np.full(len(z["tok"]), "kind" in z.files and str(z["kind"]) == "screen"))
                         self.files[int(z["at"])] += 1
 
     def batch(self, rng, n):
         if not self.at:
             return None
-        at = np.concatenate(self.at)
+        at, shown = np.concatenate(self.at), np.concatenate(self.shown)
         tok = np.concatenate(self.tok) if len(self.tok) > 1 else self.tok[0]
-        self.tok, self.at = [tok], [at]
+        self.tok, self.at, self.shown = [tok], [at], [shown]
         kinds = [k for k in np.unique(at) if self.files[k] >= NAMED]
         if not kinds:
             return None
-        pick = np.concatenate([rng.choice(np.flatnonzero(at == k), size=n // len(kinds) + 1) for k in kinds])[:n]
+        pick = []
+        for k in kinds:
+            looks = [g for g in (np.flatnonzero((at == k) & ~shown), np.flatnonzero((at == k) & shown)) if len(g)]
+            pick += [rng.choice(g, size=(n // len(kinds) + 1) // len(looks) + 1) for g in looks]
+        pick = rng.permutation(np.concatenate(pick))[:n]
         return {"tok": tok[pick], "at": at[pick]}
 
 

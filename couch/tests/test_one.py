@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -658,6 +659,60 @@ def test_the_ladder_moves_one_place_at_a_time_never_pays_a_look_alike_out_of_tur
     for r in (1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 7, 8, 9, 8, 7, 6, 5, 4, 3, 2, 1):
         see(r, 3)
     assert int(lad.at[0]) == 1 and sum(paid) == 0
+
+
+def test_a_choice_on_the_ladder_pays_the_right_option_confirmed_two_steps_more_than_a_wrong_one_whatever_the_screen_opened_on():
+    # the star-select screen as leg 7 showed it at every course entry: a 4-tick dark run, ~11 lit ticks (the first before the stars show),
+    # a 3-tick dark run, the course. Stage 5 is the screen with the goal's option highlighted; any other option (or none yet) reads as the
+    # place before the choice (4), so the step on to the landing (6) is paid only from the right option
+    def entry(*screen):
+        lad, paid = Ladder(1), []
+        for r, n, lit in ((0, 2, True), (1, 3, True), (2, 3, True), (3, 3, True), (4, 20, True), (4, 4, False), *screen, (6, 3, False), (6, 30, True)):
+            for _ in range(n):
+                paid.append(float(lad.step(np.array([r]), np.array([lit]), np.array([not paid]), np.array([False]))[0]))
+        return sum(paid) - 3, int(lad.at[0])
+
+    right, wrong = entry((4, 2, True), (5, 9, True)), entry((4, 2, True), (5, 3, True), (4, 6, True))
+    fixed, stayed = entry((4, 2, True), (4, 3, True), (5, 6, True)), entry((4, 2, True), (4, 9, True))
+    assert right == (2.0, 6) and fixed == (2.0, 6) and wrong == (0.0, 4) and stayed == (0.0, 4)
+
+
+def test_a_choice_screen_the_teacher_names_goes_in_after_its_place_renumbers_the_store_and_the_reading_and_its_frames_are_drawn_as_often_as_the_rest(tmp_path):
+    from scripts.coach import relabel, shift, splice
+    know = {"places": [{"name": n, "looks": "", "do": ""} for n in ("lawn", "room", "field")], "not_the_way": [], "last_step": ""}
+    pick = {"after": "room", "name": "select", "looks": "star 1 big", "do": "A", "others": "another star big"}
+    with pytest.raises(SystemExit):
+        splice(know, [pick | {"after": "nowhere"}])
+    new, was = splice(know, [pick, pick | {"name": "room"}])
+    assert [p["name"] for p in new] == ["lawn", "room", "select", "field"] and was == [0, 1, 2, 0, 3] and new[2]["others"] == "another star big"
+    goal = {"star": "a star", "held": [], "know": know}
+    (tmp_path / "goal.json").write_text(json.dumps(goal))
+    def look(v):
+        return np.full((1, *GRID, K), v, np.int8)
+
+    for at, n, kind in ((1, 4, "even"), (2, 40, "even"), (2, 3, "screen"), (3, 4, "even")):
+        for j in range(n):
+            np.savez(tmp_path / f"{at}-{kind}-{j}.npz", tok=look(10 * at + (kind == "screen")), at=np.int16(at), goal="a star", place="", kind=kind)
+    np.savez(tmp_path / "other.npz", tok=look(0), at=np.int16(3), goal="another star", place="", kind="even")
+    places = Places(tmp_path)
+    places.scan()
+    assert places.files[3] == 4
+    assert relabel(tmp_path, goal, new, was) == 51 and int(np.load(tmp_path / "3-even-0.npz")["at"]) == 4 and int(np.load(tmp_path / "other.npz")["at"]) == 3
+    assert json.load(open(tmp_path / "goal.json"))["was"] == was and len(list(tmp_path.glob("goal-*.json"))) == 1
+    places.scan()
+    assert places.files[3] == 0 and places.files[4] == 4
+    lb = places.batch(np.random.default_rng(0), 600)
+    two = lb["at"] == 2
+    assert 0.35 < (lb["tok"][two, 0, 0, 0] == 21).mean() < 0.65 and 150 < two.sum() < 250
+    net = Net("S")
+    with torch.no_grad():
+        net.where.eye[-1].weight.copy_(torch.arange(PLACES, dtype=torch.float32)[:, None].expand_as(net.where.eye[-1].weight))
+        net.where.eye[-1].bias.copy_(torch.arange(PLACES, dtype=torch.float32))
+    torch.save({"net": net.state_dict(), "cfg": net.cfg, "stepped": np.arange(256)}, tmp_path / "in.pt")
+    shift(SimpleNamespace(store=str(tmp_path), ckpt=str(tmp_path / "in.pt"), out=str(tmp_path / "out.pt")))
+    s = torch.load(tmp_path / "out.pt", weights_only=False)
+    w, b = s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"]
+    assert float(w[4, 0]) == 3 and float(b[4]) == 3 and float(w[2, 0]) == 2 and float(w[3].abs().sum()) == 0 and float(b[3]) == -1 and list(s["stepped"][:5]) == [0, 1, 2, 0, 3]
 
 
 def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_price():
