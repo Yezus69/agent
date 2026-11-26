@@ -362,7 +362,8 @@ class Loader:
             odds = w / w.sum()
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
-        return stack_windows([w | {"rp": np.bool_(False)} for w in wins] + [w | {"rp": np.bool_(True)} | ({} if self.lean_old else {"pg": np.bool_(False)}) for w in olds])
+        return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +  # clip: a rehearsed window (a kept objective, a frontier clip)
+                             [w | {"rp": np.bool_(True), "clip": np.bool_(False)} | ({} if self.lean_old else {"pg": np.bool_(False)}) for w in olds])
 
     def pick(self, tapes, n):
         """n windows; with rare > 0, drawn from `choices` x n uniform candidates with odds that grow as their ladder places are rarer in play (a window weighs the
@@ -420,6 +421,8 @@ def learn(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, fresh = start_net(a, dev)
+    if a.reach and a.step <= 0:
+        raise SystemExit("--reach needs --step: the trust region it reads is the reference's")
     prices = prices_of(a)
     net.mem.train()
     named = dict(net.named_parameters())
@@ -568,7 +571,7 @@ def learn(a):
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain, reach=bool(a.reach))
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -671,6 +674,7 @@ def args(argv=None):
     g.add_argument("--ent", type=float, default=3e-3)
     g.add_argument("--alive", type=float, default=0.0, help="weight of keeping every button learnable: the policy's own odds of a button are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them. Under Adam the rate the sunk rows climb back is set by --pi-lr, not by this weight, which only has to stay small beside the anchor: at 3e-4 B and Z reach the margin within 1-3k updates, the played odds move about 0.01 nats and the bulk overshoots the margin by about a logit; at 1e-3 the term was 0.82 of the policy group's gradient against the anchor's 0.44 and updates clipped")
     g.add_argument("--alive-stick", type=float, default=None, help="the same for the stick's cells (default: --alive). The stick's part does most of the flattening (at 1e-3 the centre came 2-4x over the anchor's target): at most 1e-4")
+    g.add_argument("--reach", type=int, default=0, help="1: on a window inside the trust region (played within --far-kl of the reference) the credit head's advantage is the plain lambda-return: no importance weight cuts its trace, on the run's own fresh play only (a window replayed from an earlier hour, a rehearsed clip and a forced draw keep V-trace's weights); the critic's target stays V-trace's. Needs --step. 11-25: V-trace's trace, lam x min(1, rho) with rho the ratio of the joint odds of a 51-way pad, kept 0.51 of a pay 10 ticks after a decision and 0.30 at 20 on ordinary play (medians 0.47, 0.17), and the crouch that fired a warp, paid over the 7 s after it, was credited 0.10, -0.28, -0.29, -1.15 and 0.26 sd on five warps (uncut: 3.40, 1.81, 2.55, -0.05, 1.29), so the credit head held Z worth -0.27 on the warp point")
     g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
     g.add_argument("--effort", type=float, default=0.0, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.0, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")

@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from couch.agent.one import (BAND, BINS, CREDIT, DEPTH, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, OUTCOMES, STICK, WORLD, Cache,
                              Kept, Net, Places, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
                              policy, probs, read_window, returns, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
+from couch.agent.one import credited
 from couch.agent.one import EASE_P, PLACES, RATE, Progress, where_at, where_loss
 
 PRICES = dict(objective=50.0, progress=0.1, hurt=0.2, death=1.0)
@@ -1361,3 +1362,54 @@ def test_a_bold_draws_tape_keeps_the_odds_drawn_from_and_the_learner_takes_the_p
     assert torch.allclose(back, own, atol=2e-5) and torch.allclose(cooled(own, torch.ones(64), floor), own, atol=1e-6)
     half = cooled(drawn.half(), temp, floor)                                          # as taped, in half precision
     assert float((half[:, STICK:NA] - own[:, STICK:NA]).abs().max()) < 5e-3 and float((half[:, STICK + 2] - own[:, STICK + 2]).abs().max()) < 5e-4
+
+
+def test_a_pay_two_seconds_after_a_decision_reaches_it_inside_the_trust_region_whatever_one_unlikely_redraw_between_weighs():
+    T = 24
+    v, r, disc, rho, valid = torch.zeros(3, T + 1), torch.zeros(3, T), torch.full((3, T), 0.995), torch.ones(3, T), torch.ones(3, T, dtype=torch.bool)
+    r[:, 15] = 1.0   # the pay, 15 ticks after the decision at tick 0
+    rho[:, 8] = 0.05  # one redraw between that the learner now finds unlikely
+    valid[2, 11] = False  # in the third window a seam lies between
+    near = torch.tensor([True, False, True])
+    full = 0.995 ** 15 * 0.95 ** 14  # the pay's own tick is not weighed by lam
+    vs, cut = credited(v, r, disc, rho, valid)
+    assert (cut[:2, 0] < 0.06 * full).all()  # V-trace: the weight of that one redraw is all that is left of the pay
+    vs2, adv = credited(v, r, disc, rho, valid, near=near)
+    assert torch.equal(vs, vs2)  # the critic's target is V-trace's either way
+    assert abs(float(adv[0, 0]) - full) < 1e-5 and abs(float(adv[0, 9]) - 0.995 ** 6 * 0.95 ** 5) < 1e-5  # inside the trust region the lambda-return
+    assert torch.equal(adv[1], cut[1])  # a window played far from the reference keeps V-trace's
+    assert float(adv[2, 0]) == 0 and float(adv[2, 12]) > 0.8  # a seam still ends the trace
+    assert float(adv[0, 16]) == 0  # and nothing is credited after the pay
+    free = valid.float()
+    free[0, 8] = rho[0, 8]  # that redraw was a forced draw: its weight stays V-trace's
+    assert float(credited(v, r, disc, rho, valid, near=near, free=free)[1][0, 0]) < 0.06 * full
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P = EFF
+    bt = random_window(2, P + T + 1)
+    bt["ev"][:, P + 16, 0] = 1
+    bt["pg"][1] = False
+    with torch.no_grad():
+        h = unroll(net, bt)
+        q = parts(net, th, bt, h, P, PRICES, 0.995)
+        as_run, reached = (rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, reach=x)[1] for x in (False, True))
+        bt["pg"][:] = False
+        outside = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
+        both_out = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q)[1]
+    assert as_run["v_loss"] == reached["v_loss"] and reached["adv_sd_batch"] != as_run["adv_sd_batch"] and reached["u_loss"] != as_run["u_loss"]  # the learner's loss: the critic's part unmoved, the credit's moved
+    assert outside["adv_sd_batch"] == 0 and outside["u_loss"] == both_out["u_loss"] and outside["v_loss"] == both_out["v_loss"]  # no window the credit is fitted on: its spread is not read
+    # the run's own fresh play only: a window replayed from an earlier hour and a rehearsed clip keep V-trace's advantage, and a boldly drawn tape's buttons are
+    # scored against the odds they were drawn with, whatever the policy's own odds taken back out of them are
+    from couch.agent.one import cooled
+    bt["pg"][:] = True
+    with torch.no_grad():
+        bt["mu"][:, P:P + T] = probs(q["held"], net.floor)
+        bt["mu"][:, P:P + T, :STICK] = bt["mu"][:, P:P + T, :STICK].roll(5, -1)  # the taped stick odds are another network's, so V-trace cuts at every redraw
+        q = parts(net, th, bt, h, P, PRICES, 0.995)
+        off, on = (rl_loss(net, th, bt | {"rp": torch.zeros(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=x)[1] for x in (False, True))
+        old = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
+        clip = rl_loss(net, th, bt | {"rp": torch.zeros(2, dtype=torch.bool), "clip": torch.ones(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
+        one = rl_loss(net, th, bt | {"rp": torch.tensor([True, False]), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
+        cool = [rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, plain=cooled(bt["mu"][:, P:P + T], torch.full((2, T), t), net.floor))[1]["u_loss"] for t in (1.3, 2.0)]
+    assert on["u_loss"] != off["u_loss"] and old["u_loss"] == off["u_loss"] and clip["u_loss"] == off["u_loss"] and one["u_loss"] not in (off["u_loss"], on["u_loss"])
+    assert cool[0] == cool[1] == off["u_loss"]
