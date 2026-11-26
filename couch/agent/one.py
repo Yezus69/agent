@@ -1323,10 +1323,10 @@ def own_policy(net, bt, P):
     return probs(own_logits(net, bt, P), net.floor)
 
 
-def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.6, kl_ema_w=0.25, kl_ref_w=0.25, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
-                   h_v_scale=0.25, h_pi_scale=0.25, paused=None, *, ema_lg, ref_lg=None):
-    """Direct PPO + positive-advantage AWR on pure policy logits (no floor gradient choke) with hybrid EMA+Ref pure KL,
-    gentle critic & policy gradients into the brain h, and pause-immune discounting."""
+def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.35, kl_ema_w=0.4, kl_ref_w=0.4, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
+                   h_v_scale=0.05, h_pi_scale=0.05, paused=None, *, ema_lg, ref_lg=None):
+    """Direct PPO + bounded focal AWR on pure policy logits (no floor gradient choke) with zero-centered advantages,
+    hybrid EMA+Ref pure KL, gentle critic/policy grad into brain h, and pause-immune discounting."""
     q = parts(net, th, bt, h, P, prices, gamma, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1341,21 +1341,37 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(~free_sw, rho * valid, vm))
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
-    credit = (adv / max(adv_sd, 0.05 * min(paid))).clamp(-6.0, 6.0) if paid else torch.zeros_like(adv)
+    own = dm * bt["pg"][:, None]
+    n_own = own.sum().clamp(min=1.0)
+    if paid:
+        adv_mean = (adv * own).sum() / n_own
+        credit = ((adv - adv_mean) / max(adv_sd, 0.05 * min(paid))).clamp(-4.0, 4.0)
+    else:
+        credit = torch.zeros_like(adv)
     lg = q["lg"]
     lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw)
     lp_ema = pure_logp_choice(ema_lg.detach(), q["a"], q["sw"], free_sw).detach()
     ratio = (lp_cur - lp_ema).clamp(-8.0, 8.0).exp()
     ppo_obj = torch.minimum(ratio * credit, ratio.clamp(0.8, 1.25) * credit)
-    own = dm * bt["pg"][:, None]
+    l_ppo = -(ppo_obj * own).sum() / n_own
+    kl_ema_t = pure_kl_logits(ema_lg, lg, free_sw)
+    kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw) if ref_lg is not None else torch.zeros_like(kl_ema_t)
+    # Bounded focal AWR: distills high-advantage discoveries (including frontier clips & rare pressed buttons) without
+    # saturating logits into the floor or overfitting repeated clips past KL headroom
     awr_elig = dm * ((bt["pg"] | bt["clip"]) if "clip" in bt else bt["pg"])[:, None]
-    w_pos = torch.where((credit > 1.0) & q["sw"], torch.exp((credit - 1.0) * 0.7).clamp(max=12.0) - 1.0, 0.0)
-    l_ppo = -(ppo_obj * own).sum() / own.sum().clamp(min=1.0)
-    l_awr = -(w_pos * pure_logp_pad(lg, q["a"]) * awr_elig).sum() / awr_elig.sum().clamp(min=1.0)
+    p_s, p_b, p_sw = pure_policy(lg)
+    s_idx = q["a"][..., 0].long()
+    bits = (q["a"][..., 1:1 + NB] > 0).float()
+    p_s_chosen = p_s.detach().gather(-1, s_idx.unsqueeze(-1)).squeeze(-1)
+    lp_s = F.log_softmax(lg[..., :STICK].float(), dim=-1).gather(-1, s_idx.unsqueeze(-1)).squeeze(-1)
+    lp_b_pos = (bits * (p_b.detach() < 0.65).float() * F.logsigmoid(lg[..., STICK:NA].float())).sum(-1)
+    awr_lp = torch.where(p_s_chosen < 0.65, lp_s, torch.zeros_like(lp_s)) + lp_b_pos
+    headroom = (kl_ref_t.detach() < 0.6).float()
+    w_pos = torch.where((credit > 1.0) & q["sw"], (credit - 1.0).clamp(max=3.0), torch.zeros_like(credit)) * headroom
+    l_awr = -(w_pos * awr_lp * awr_elig).sum() / awr_elig.sum().clamp(min=1.0)
     l_pg = l_ppo + awr_w * l_awr
-    l_kl_ema = (pure_kl_logits(ema_lg, lg, free_sw) * dm).sum() / nd
-    l_kl_ref = (pure_kl_logits(ref_lg, lg, free_sw) * dm).sum() / nd if ref_lg is not None else torch.zeros((), device=lg.device)
-    p_s, _, p_sw = pure_policy(lg)
+    l_kl_ema = (kl_ema_t * dm).sum() / nd
+    l_kl_ref = (kl_ref_t * dm).sum() / nd
     l_ent = -((p_sw.detach() * -(p_s * p_s.log()).sum(-1)) * dm).sum() / nd
     buttons, cells = sunk(lg, net.floor)
     l_alive, l_cells = (buttons * dm).sum() / nd, (cells * dm).sum() / nd

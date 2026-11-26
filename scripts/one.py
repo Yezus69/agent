@@ -141,6 +141,11 @@ class Archive:
 
 
 def play(a):
+    pool = Path(a.pool) if a.pool else None
+    if a.hints and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
+    if a.anti_stuck and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--anti-stuck is for learning actors only (H7: frozen exams and controls play their policy as it is)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -302,7 +307,7 @@ def _play(a):
                     if cand.any():
                         c15 = (emb_now.float() * emb_ring[(slot - 15) % 16].float()).sum(-1).cpu().numpy()
                         c5 = (emb_now.float() * emb_ring[(slot - 5) % 16].float()).sum(-1).cpu().numpy()
-                        trig = cand & (c15 > 0.88) & (c5 > 0.90)
+                        trig = cand & (c15 > 0.95) & (c5 > 0.96)
                         if trig.any():
                             esc_t[trig] = 10
                             esc_cell[trig] = prev_pad[trig, 0]
@@ -314,8 +319,6 @@ def _play(a):
                         for bi in idx_e:
                             cone = _STICK_CONE[int(esc_cell[bi])]
                             lg[bi, :STICK][torch.as_tensor(cone, device=dev)] -= 3.5
-                            if action_mask is None or action_mask[0]:
-                                lg[bi, STICK] += 1.5
                             if esc_t[bi] == 10:
                                 lg[bi, NA] += 1.5
                         acc["anti_stuck"] += int(active_esc.sum())
@@ -753,12 +756,12 @@ def args(argv=None):
     g = ap.add_argument_group("learner")
     g.add_argument("--rl", default="direct", choices=("direct", "legacy"), help="direct: PPO + positive-advantage AWR on pure policy logits with hybrid EMA+Ref KL and gentle critic/policy grad into h; legacy: credit head u + forward KL")
     g.add_argument("--pg-w", type=float, default=1.0, help="direct RL: weight of PPO+AWR policy gradient loss")
-    g.add_argument("--awr-w", type=float, default=0.6, help="direct RL: weight of positive-advantage AWR boost on redraws")
-    g.add_argument("--kl-ema", type=float, default=0.25, help="direct RL: pure-logit KL tether to EMA policy")
-    g.add_argument("--kl-ref", type=float, default=0.25, help="direct RL: pure-logit KL tether to starting reference checkpoint")
+    g.add_argument("--awr-w", type=float, default=0.35, help="direct RL: weight of bounded focal AWR boost on high-advantage redraws")
+    g.add_argument("--kl-ema", type=float, default=0.4, help="direct RL: pure-logit KL tether to EMA policy")
+    g.add_argument("--kl-ref", type=float, default=0.4, help="direct RL: pure-logit KL tether to starting reference checkpoint")
     g.add_argument("--ema-tau", type=float, default=0.005, help="direct RL: EMA update rate per learner step")
-    g.add_argument("--h-v", type=float, default=0.25, help="direct RL: critic gradient scale into brain h")
-    g.add_argument("--h-pi", type=float, default=0.25, help="direct RL: policy gradient scale into brain h")
+    g.add_argument("--h-v", type=float, default=0.05, help="direct RL: critic gradient scale into brain h")
+    g.add_argument("--h-pi", type=float, default=0.05, help="direct RL: policy gradient scale into brain h")
     g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
     g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
     g.add_argument("--death-cost", type=float, default=0.0)
