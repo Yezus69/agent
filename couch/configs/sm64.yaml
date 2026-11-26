@@ -92,6 +92,8 @@ counters:
   coins: progress
   lives: loss
   health: hurt
+action_buttons: [A, B, Z]
+meta_buttons: [START]
 senses:
   dir: runs/core/senses
   tokens: tokens_start.pt

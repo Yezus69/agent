@@ -19,7 +19,9 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import HORIZONS, NAMED, PLACES, Net, Places, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, where_loss, widen
+from couch import adapter
+from couch.adapter.base import stick_dir
+from couch.agent.one import HORIZONS, NA, NAMED, NB, PLACES, STICK, STILL, Net, Places, Reader, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, where_loss, widen
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -307,10 +309,7 @@ def rises(level, first):
 
 
 def read_net(path, dev):
-    s = torch.load(path, map_location="cpu", weights_only=False)
-    net = Net(s["cfg"]["size"], s["cfg"]["ctx"], s["cfg"].get("button_floor", 0.01))
-    net.load_state_dict(widen(s["net"])[0], strict=False)
-    return net.to(dev).eval()
+    return load_net(path, dev)[0]
 
 
 def archive(actor):
@@ -1345,12 +1344,176 @@ def check(a):
         raise SystemExit(1)
 
 
+ADVISE = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {
+    "row": {"type": "integer"}, "useful": {"type": "boolean"},
+    "stick": {"type": "string", "enum": ["none", "up", "up_right", "right", "down_right", "down", "down_left", "left", "up_left", "center"]},
+    "buttons": {"type": "array", "items": {"type": "string"}},
+    "hold_longer": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["row", "useful", "stick", "buttons", "hold_longer", "reason"], "additionalProperties": False}}},
+    "required": ["rows"], "additionalProperties": False}
+
+_DIRS = {"up": (0.0, 1.0), "up_right": (0.7071, 0.7071), "right": (1.0, 0.0), "down_right": (0.7071, -0.7071),
+         "down": (0.0, -1.0), "down_left": (-0.7071, -0.7071), "left": (-1.0, 0.0), "up_left": (-0.7071, 0.7071)}
+
+
+def hint_bias(stick, buttons, hold_longer, all_buttons, action_buttons, stick_gain=2.0, btn_gain=4.5):
+    """Turn qualitative teacher control advice into a smooth [NA+1] exploration logit bias (only action_buttons, never meta buttons)."""
+    b = np.zeros(NA + 1, np.float32)
+    if stick == "center":
+        b[STILL] = stick_gain
+    elif stick in _DIRS:
+        tx, ty = _DIRS[stick]
+        for c in range(STICK):
+            if c == STILL:
+                continue
+            dx, dy, mag = stick_dir(c)
+            dot = dx * tx + dy * ty
+            if dot > 0.5:
+                b[c] = stick_gain * (dot ** 2) * (1.0 if mag == 2 else 0.6)
+    allowed = set(action_buttons)
+    for name in buttons:
+        name = str(name).strip().upper()
+        if name in allowed and name in all_buttons:
+            b[STICK + list(all_buttons).index(name)] = btn_gain
+    if hold_longer:
+        b[NA] = -1.0
+    return b
+
+
+def advise_question(context, goal, n, action_buttons):
+    btns = ", ".join(action_buttons)
+    return (setting(context, goal) + coach(goal["know"]) +
+            f" The images show {n} frontier moments of this player's own play, one per row, numbered at the left. Each row is 4 frames in time order, 2 seconds apart, oldest on the left. "
+            "For each row, look carefully at the LAST frame (rightmost) and what the player is trying to do or stuck on. Give a coarse exploration hint to help a learning player discover the right "
+            "next physical maneuver from that exact camera view (the trained agent will learn from its own outcomes and later play without hints): "
+            "useful (true only if the last frame shows a clear gameplay situation—NOT a pause screen, menu, or fade—where a specific controller action clearly helps progress or combat), "
+            "stick (direction to push the control stick relative to the screen at the last frame: up, up_right, right, down_right, down, down_left, left, up_left, center, or none), "
+            f"buttons (list of action buttons to press among [{btns}], or [] if none; e.g. jump, punch/grab/throw, crouch/ground-pound, or advance dialogue; NEVER pause/camera buttons), "
+            "hold_longer (true if the player should hold the stick steady instead of jittering), and reason (one short sentence). "
+            "Answer with JSON {\"rows\": [{\"row\": ..., \"useful\": ..., \"stick\": ..., \"buttons\": [...], \"hold_longer\": ..., \"reason\": ...}, ...]}.")
+
+
+def advise(a):
+    """Show frontier moments from a run's own tapes (no telemetry) to the teacher and write visual exploration hints into --hints-dir."""
+    from couch.agent.s2 import S2
+    run, store, out = Path(a.run), Path(a.store), Path(a.hints_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "preview").mkdir(exist_ok=True)
+    goal = json.load(open(store / "goal.json"))
+    cfg = load(a.game)
+    game = adapter.game(a.game)
+    action_buttons = cfg.get("action_buttons", list(game.BUTTONS))
+    reader = Reader(store, torch.device(a.device))
+    reader.scan()
+    want_places = {int(x) for x in a.target_places.split(",") if x.strip()} if a.target_places else set()
+    cands = []
+    for actor, tape_path in players(run):
+        tp, shots = Tape(tape_path), archive(actor)
+        if not shots:
+            continue
+        stride = next(iter(shots.values()))[2]
+        lo = max(tp.oldest + STEP * FRAMES, min(shots))
+        hi = min(int(tp.t) - 1, max(t0 + v[3] * v[2] for t0, v in shots.items()) - 1)
+        if hi <= lo:
+            continue
+        ticks = np.arange(-(-lo // stride) * stride, hi, stride)
+        lit = np.asarray(tp.lit)[ticks % tp.c]
+        cut = np.asarray(tp.cut)[ticks % tp.c]
+        # Re-read archived ticks with the clean kNN Reader (no telemetry) so stale taped rungs never miss summit moments
+        rung = np.asarray(tp.rung)[ticks % tp.c].copy()
+        if len(reader) > 0:
+            for ti, t in enumerate(ticks):
+                active_b = np.flatnonzero(lit[ti] & ~cut[ti])
+                if not len(active_b):
+                    continue
+                tks = np.asarray(tp.tok[int(t) % tp.c, active_b])
+                soft, off, _, paused = reader.read(torch.as_tensor(tks), return_paused=True)
+                ok_m = (~paused.cpu().numpy()) & (off.cpu().numpy() < 0.5)
+                rung[ti, active_b] = np.where(ok_m, np.rint(soft.cpu().numpy()).astype(np.int8), 0)
+        if not want_places:
+            high_vals = rung[lit & (rung > 0)]
+            top = int(np.quantile(high_vals, 0.99)) if len(high_vals) else 0
+            want = set(range(max(1, top - 6), top + 4))
+        else:
+            want = want_places
+        for ti, t in enumerate(ticks):
+            for b in np.flatnonzero(lit[ti] & ~cut[ti] & np.isin(rung[ti], list(want))):
+                cands.append((int(rung[ti, b]), actor, tp, shots, int(b), int(t)))
+    if not cands:
+        raise SystemExit("no frontier candidate moments found for advise")
+    rng = np.random.default_rng(a.seed)
+    by_place = {}
+    for c in cands:
+        by_place.setdefault(c[0], []).append(c)
+    picked, embs = [], []
+    per_place = max(2, a.n // max(len(by_place), 1))
+    for pl in sorted(by_place, reverse=True):
+        pool_pl = by_place[pl]
+        order = rng.permutation(len(pool_pl))
+        got_pl = 0
+        for idx in order:
+            if got_pl >= per_place or len(picked) >= a.n:
+                break
+            _, actor, tp, shots, b, t = pool_pl[idx]
+            tk = tp.frames([t % tp.c], b)
+            emb = Reader.see(torch.as_tensor(tk).to(a.device))
+            if reader.pause_prob_emb(emb)[0] > 0.5:
+                continue
+            emb_cpu = emb[0].cpu()
+            if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.88:
+                continue
+            fs = frames(shots, b, [t - STEP * j for j in range(FRAMES - 1, -1, -1)])
+            if fs is None:
+                continue
+            embs.append(emb_cpu)
+            picked.append((pl, actor, tp, b, t, tk, fs))
+            got_pl += 1
+    if not picked:
+        raise SystemExit("no clean unpaused frontier frames found for advise")
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(out / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
+    jobs = []
+    for i in range(0, len(picked), ROWS):
+        part = picked[i:i + ROWS]
+        imgs = [sheet([x[6] for x in part[j:j + PER]], first=j + 1) for j in range(0, len(part), PER)]
+        jobs.append((part, s2.ask(advise_question(cfg["teach"]["context"], goal, len(part), action_buttons), imgs, schema=ADVISE, key=f"advise{i // ROWS}", scale=1, timeout=900)))
+    try:
+        answers = [(part, (f.result() or {}).get("rows", [])) for part, f in jobs]
+        meta_row = {"time": time.strftime("%F %T"), "asked": len(picked), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
+    stamp, saved = time.strftime("%m%d%H%M%S"), []
+    for part, rows in answers:
+        for e in rows:
+            r_i = int(e["row"]) - 1
+            if not (0 <= r_i < len(part)) or not e.get("useful"):
+                continue
+            bias = hint_bias(e["stick"], e["buttons"], e["hold_longer"], game.BUTTONS, action_buttons)
+            if not np.any(bias != 0):
+                continue
+            pl, actor, tp, b, t, tk, fs = part[r_i]
+            fname = f"hint-{stamp}-p{pl}-{actor.name}-b{b}-t{t}.npz"
+            save(out / fname, tok=tk, bias=bias, thresh=np.float32(a.hint_thresh), goal=goal["star"], place=np.int16(pl),
+                 stick=e["stick"], buttons=json.dumps(e["buttons"]), hold_longer=np.bool_(e["hold_longer"]), note=e["reason"])
+            im = sheet([fs], first=pl)
+            cv2.putText(im, f"p{pl} stick={e['stick']} btn={e['buttons']} hold={e['hold_longer']} | {e['reason'][:72]}",
+                        (60, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2, cv2.LINE_AA)
+            cv2.imwrite(str(out / "preview" / f"{Path(fname).stem}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88])
+            saved.append({"file": fname, "place": pl, "stick": e["stick"], "buttons": e["buttons"], "hold_longer": e["hold_longer"], "reason": e["reason"]})
+    meta_row |= {"saved": len(saved), "hints": saved}
+    with open(out / "advise.jsonl", "a") as fh:
+        fh.write(json.dumps(meta_row) + "\n")
+    print(json.dumps(meta_row, indent=1), flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="The teacher places frames of the agent's own play on its ladder of places to the goal (the places from where a life begins to the star, in order, written "
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; films has it watch the lives that climbed furthest, of every actor that keeps a tape")
-    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land"))
+    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise"))
+    ap.add_argument("--hints-dir", default=str(REPO / "runs/core/one/hints"), help="advise: folder where exploration hint .npz files are written")
+    ap.add_argument("--target-places", default="", help="advise: comma-separated ladder place numbers to sample moments from (empty: auto-select top frontier)")
+    ap.add_argument("--hint-thresh", type=float, default=0.78, help="advise: cosine similarity threshold for hint activation")
     ap.add_argument("--refine", type=int, default=0, help="loop: accepted and ignored (the ladder is rewritten between legs, coach.py debrief, never under a running learner)")
     ap.add_argument("--front-for", type=int, default=60, help="snap: the front is a body's moments 2 to this many seconds after a paid step at the edge")
     ap.add_argument("--run", default="")
@@ -1391,4 +1554,4 @@ if __name__ == "__main__":
     ap.add_argument("--least", type=float, default=0.0, help="ask: only pending moments the place reader read at least this far along when they were picked")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land}[a.what](a)
+    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land, "advise": advise}[a.what](a)

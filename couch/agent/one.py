@@ -32,13 +32,13 @@ EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the 
 JUMP, SURE = 2.5, 10  # a step of the reading further than the rate limit pays in 5 s, held by most readings from SURE ticks before to SURE after, is taken at once
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
-PLACES, NAMED = 32, 3
+PLACES, NAMED = 64, 3
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "blocks.", "norm.", "mem.", "mem_out.")
 WORLD = ("roll", "dec.", "hind.", "out.", "gain", "guess")
-POLICY = ("pi.", "eff.", "fast_", "sw.", "hold_b")
+POLICY = ("pi.", "eff.", "prev_s.", "fast_", "sw.", "hold_b")
 CRITIC = ("v.",)
 CREDIT = ("u.",)
 DEPTH = ("depth.", "where.")
@@ -56,6 +56,40 @@ def tok(x):
 def pad32(p):
     p = torch.as_tensor(p)
     return torch.cat([F.one_hot(p[..., 0].long(), STICK).float(), (p[..., 1:1 + NB] > 0).float()], -1)
+
+
+def pure_policy(logits):
+    p = logits[..., :STICK].float().softmax(-1).clamp(min=1e-6)
+    b = torch.sigmoid(logits[..., STICK:NA].float()).clamp(min=1e-6, max=1 - 1e-6)
+    s = torch.sigmoid(logits[..., NA].float()).clamp(min=1e-6, max=1 - 1e-6)
+    return p, b, s
+
+
+def pure_logp_pad(logits, a):
+    s, bits = a[..., 0].long(), (a[..., 1:1 + NB] > 0).float()
+    lp_s = F.log_softmax(logits[..., :STICK].float(), dim=-1).gather(-1, s.unsqueeze(-1)).squeeze(-1)
+    lp_b = -F.binary_cross_entropy_with_logits(logits[..., STICK:NA].float(), bits, reduction="none").sum(-1)
+    return lp_s + lp_b
+
+
+def pure_logp_choice(logits, a, sw, free_sw=None):
+    lp_sw = -F.binary_cross_entropy_with_logits(logits[..., NA].float(), sw.float(), reduction="none")
+    if free_sw is not None:
+        lp_sw = torch.where(free_sw, lp_sw, torch.zeros_like(lp_sw))
+    return lp_sw + torch.where(sw, pure_logp_pad(logits, a), torch.zeros_like(lp_sw))
+
+
+def pure_kl_logits(ref_logits, cur_logits, free_sw=None):
+    p0, b0, s0 = pure_policy(ref_logits.detach())
+    lp1_s = F.log_softmax(cur_logits[..., :STICK].float(), dim=-1)
+    kl_s = (p0 * (p0.log() - lp1_s)).sum(-1)
+    z1_b = cur_logits[..., STICK:NA].float()
+    kl_b = (b0 * (b0.log() - F.logsigmoid(z1_b)) + (1 - b0) * ((1 - b0).log() - F.logsigmoid(-z1_b))).sum(-1)
+    z1_sw = cur_logits[..., NA].float()
+    kl_sw = s0 * (s0.log() - F.logsigmoid(z1_sw)) + (1 - s0) * ((1 - s0).log() - F.logsigmoid(-z1_sw))
+    if free_sw is not None:
+        kl_sw = torch.where(free_sw, kl_sw, torch.zeros_like(kl_sw))
+    return kl_sw + s0 * (kl_s + kl_b)
 
 
 def policy(logits, floor=0.01):
@@ -236,15 +270,24 @@ def sunk(logits, floor=0.01, margin=2.0):
     return F.relu(lo - logits[..., STICK:NA].float()).square().sum(-1), F.relu(math.log(0.01 / STICK) - margin - cells).square().sum(-1)
 
 
-def tempered(logits, temp):
-    # the buttons only (11-25 review: the stick was half of tempering's distance from the policy, which the far rule reads as drift, and it gained nothing
-    # for B or Z; flattening the stick's top direction by 30-45% on the path risked falls)
-    return torch.cat([logits[..., :STICK], logits[..., STICK:NA] / temp[..., None], logits[..., NA:]], -1)
+def tempered(logits, temp, mask=None):
+    b = logits[..., STICK:NA]
+    t = temp[..., None]
+    if mask is not None:
+        m = torch.as_tensor(mask, device=b.device, dtype=torch.bool)
+        b_hot = torch.where(m, b / t, b)
+    else:
+        b_hot = b / t
+    return torch.cat([logits[..., :STICK], b_hot, logits[..., NA:]], -1)
 
 
-def cooled(odds, temp, floor=0.01):
+def cooled(odds, temp, floor=0.01, mask=None):
     b = ((odds[..., STICK:NA].float() - floor) / (1 - 2 * floor)).clamp(1e-9, 1 - 1e-9)
-    return torch.cat([odds[..., :STICK].float(), (1 - 2 * floor) * torch.sigmoid(torch.logit(b) * temp[..., None]) + floor, odds[..., NA:].float()], -1)
+    b_cool = (1 - 2 * floor) * torch.sigmoid(torch.logit(b) * temp[..., None]) + floor
+    if mask is not None:
+        m = torch.as_tensor(mask, device=b.device, dtype=torch.bool)
+        b_cool = torch.where(m, b_cool, odds[..., STICK:NA].float())
+    return torch.cat([odds[..., :STICK].float(), b_cool, odds[..., NA:].float()], -1)
 
 
 class Progress:
@@ -287,10 +330,14 @@ class Progress:
         return step.astype(np.float32)
 
 
+PAUSE_THR = 0.75
+
+
 class Reader:
     def __init__(self, path, dev="cpu", k=15):
         self.dir, self.dev, self.k = Path(path), torch.device(dev), k
         self.known, self.goal, self.mem, self.at, self.files = set(), None, None, None, np.zeros(PLACES, np.int64)
+        self.pause_w, self.pause_b, self._p_pos, self._p_neg = None, None, [], []
 
     def __len__(self):
         return 0 if self.at is None else len(self.at)
@@ -298,6 +345,43 @@ class Reader:
     @staticmethod
     def see(x):
         return F.normalize(F.avg_pool2d(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2), (3, 4)).flatten(1), dim=1)
+
+    def _fit_pause(self):
+        if not self._p_pos or not self._p_neg:
+            return
+        xp, xn = torch.cat(self._p_pos), torch.cat(self._p_neg)
+        if len(xp) < 10 or len(xn) < 30:
+            return
+        self._p_pos, self._p_neg = [xp], [xn]
+        x = torch.cat([xp, xn]).float().to(self.dev)
+        y = torch.cat([torch.ones(len(xp), device=self.dev), torch.zeros(len(xn), device=self.dev)])
+        wt = torch.cat([torch.full((len(xp),), 0.5 / len(xp), device=self.dev), torch.full((len(xn),), 0.5 / len(xn), device=self.dev)])
+        w = torch.zeros(x.shape[1], device=self.dev, requires_grad=True)
+        b = torch.zeros(1, device=self.dev, requires_grad=True)
+        opt = torch.optim.Adam([w, b], lr=0.15)
+        with torch.enable_grad(), torch.autocast(self.dev.type, enabled=False):
+            for _ in range(250):
+                opt.zero_grad()
+                loss = (F.binary_cross_entropy_with_logits(x @ w + b, y, reduction="none") * wt).sum() + 1e-5 * (w @ w)
+                loss.backward()
+                opt.step()
+        self.pause_w, self.pause_b = w.detach(), b.detach()
+
+    @torch.no_grad()
+    def pause_prob_emb(self, q):
+        if self.pause_w is None:
+            return torch.zeros(len(q), device=q.device, dtype=torch.float32)
+        return torch.sigmoid(q.float() @ self.pause_w + self.pause_b)
+
+    @torch.no_grad()
+    def pause_prob(self, x):
+        x = x.reshape(-1, *GRID, K)
+        if self.pause_w is None:
+            return torch.zeros(len(x), device=self.dev, dtype=torch.float32)
+        out = []
+        for i in range(0, len(x), 1024):
+            out.append(self.pause_prob_emb(self.see(x[i:i + 1024].to(self.dev))))
+        return torch.cat(out)
 
     def scan(self):
         aim = self.dir / "goal.json"
@@ -309,7 +393,8 @@ class Reader:
         changed = goal != self.goal
         if changed:
             self.goal, self.known, self.mem, self.at, self.files = goal, set(), None, None, np.zeros(PLACES, np.int64)
-        new, at = [], []
+            self.pause_w, self.pause_b, self._p_pos, self._p_neg = None, None, [], []
+        new, at, new_pos, new_neg = [], [], [], []
         for f in sorted(self.dir.glob("*.npz")):
             if f.name in self.known or f.name.endswith(".tmp.npz"):
                 continue
@@ -317,50 +402,149 @@ class Reader:
                 with np.load(f) as z:
                     on = "ladder" not in z.files or goal is None or str(z["ladder"]) == json.dumps(list(goal[1]))
                     if (goal is None or str(z["goal"]) == goal[0]) and on and 0 <= int(z["at"]) < PLACES:
-                        new.append(np.asarray(z["tok"]))
-                        at += [int(z["at"])] * len(z["tok"])
-                        self.files[int(z["at"])] += 1
+                        tk = np.asarray(z["tok"])
+                        k_at = int(z["at"])
+                        kind = str(z["kind"]) if "kind" in z.files else ""
+                        new.append(tk)
+                        at += [k_at] * len(tk)
+                        self.files[k_at] += 1
+                        if kind == "pause":
+                            new_pos.append(tk)
+                        elif k_at > 0 and kind == "film":
+                            new_neg.append(tk[-1:])
             except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
                 continue
             self.known.add(f.name)
+        if new_pos:
+            with torch.no_grad():
+                x = torch.as_tensor(np.concatenate(new_pos))
+                self._p_pos.append(torch.cat([self.see(x[i:i + 2048].to(self.dev)).cpu() for i in range(0, len(x), 2048)]))
+        if new_neg:
+            with torch.no_grad():
+                x = torch.as_tensor(np.concatenate(new_neg))
+                self._p_neg.append(torch.cat([self.see(x[i:i + 2048].to(self.dev)).cpu() for i in range(0, len(x), 2048)]))
+        refit = bool(new_pos) or (self.pause_w is None and bool(self._p_pos) and bool(self._p_neg))
+        if refit:
+            self._fit_pause()
         if new:
             x = torch.as_tensor(np.concatenate(new))
             with torch.no_grad():
                 mem = torch.cat([self.see(x[i:i + 4096].to(self.dev)) for i in range(0, len(x), 4096)]).to(torch.float16 if self.dev.type == "cuda" else torch.float32)
-            at = torch.as_tensor(at, device=self.dev)
-            self.mem, self.at = (mem, at) if self.mem is None else (torch.cat([self.mem, mem]), torch.cat([self.at, at]))
+            at_t = torch.as_tensor(at, device=self.dev)
+            if self.pause_w is not None:
+                keep = (at_t == 0) | (self.pause_prob_emb(mem) <= PAUSE_THR)
+                mem, at_t = mem[keep], at_t[keep]
+            self.mem, self.at = (mem, at_t) if self.mem is None else (torch.cat([self.mem, mem]), torch.cat([self.at, at_t]))
+        elif refit and self.pause_w is not None and self.mem is not None:
+            keep = (self.at == 0) | (self.pause_prob_emb(self.mem) <= PAUSE_THR)
+            self.mem, self.at = self.mem[keep], self.at[keep]
         return changed
 
     @torch.no_grad()
-    def read(self, x):
+    def read(self, x, return_paused=False):
         x = x.reshape(-1, *GRID, K)
         if self.mem is None:
             z = torch.zeros(len(x), device=self.dev)
-            return z, z + 1.0, z
-        k, vals, idx = min(self.k, len(self.at)), [], []
+            return (z, z + 1.0, z, torch.zeros(len(x), device=self.dev, dtype=torch.bool)) if return_paused else (z, z + 1.0, z)
+        k, vals, idx, ps = min(self.k, len(self.at)), [], [], []
         for i in range(0, len(x), 1024):
-            top = (self.see(x[i:i + 1024].to(self.dev)).to(self.mem.dtype) @ self.mem.T).float().topk(k, dim=1)
+            q = self.see(x[i:i + 1024].to(self.dev))
+            top = (q.to(self.mem.dtype) @ self.mem.T).float().topk(k, dim=1)
             vals.append(top.values)
             idx.append(top.indices)
-        vals, idx = torch.cat(vals), torch.cat(idx)
+            ps.append(self.pause_prob_emb(q) > PAUSE_THR)
+        vals, idx, paused = torch.cat(vals), torch.cat(idx), torch.cat(ps)
         p = torch.zeros(len(x), PLACES, device=self.dev).scatter_add_(1, self.at[idx], vals.clamp(min=0) ** 8)
         p = p / p.sum(1, keepdim=True).clamp(min=1e-9)
         way = p[:, 1:].sum(1)
-        return (p[:, 1:] @ torch.arange(1, PLACES, device=self.dev, dtype=torch.float32)) / way.clamp(min=1e-9), 1.0 - way, vals[:, 0]
+        soft = (p[:, 1:] @ torch.arange(1, PLACES, device=self.dev, dtype=torch.float32)) / way.clamp(min=1e-9)
+        off = torch.where(paused, torch.ones_like(way), 1.0 - way)
+        return (soft, off, vals[:, 0], paused) if return_paused else (soft, off, vals[:, 0])
+
+
+class HintGuide:
+    """Teacher-guided frontier exploration hints for learning actors only (never loaded on frozen controls or exams, H7).
+    Each hint file (*.npz) holds visual anchor frame tokens `tok`, an exploration logit bias `bias` [NA+1], a cosine
+    similarity threshold `thresh`, and `goal`. When a learning body sees a frame matching an anchor, its sampling logits
+    are biased so it can discover novel control sequences; the learner trains net.pi only on experienced RL outcomes."""
+
+    def __init__(self, path, dev="cpu", goal=None):
+        self.dir, self.dev, self.goal = Path(path), torch.device(dev), goal
+        self.known, self.mem, self.biases, self.thresh = set(), None, None, None
+
+    def __len__(self):
+        return 0 if self.mem is None else len(self.mem)
+
+    def scan(self, goal=None):
+        if goal is not None and goal != self.goal:
+            self.goal, self.known, self.mem, self.biases, self.thresh = goal, set(), None, None, None
+        if not self.dir.exists():
+            return 0
+        toks, biases, thrs = [], [], []
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name in self.known or f.name.endswith(".tmp.npz"):
+                continue
+            try:
+                with np.load(f) as z:
+                    if self.goal is not None and "goal" in z.files and str(z["goal"]) != self.goal:
+                        self.known.add(f.name)
+                        continue
+                    tk = np.asarray(z["tok"])
+                    if tk.ndim == 3:
+                        tk = tk[None]
+                    b = np.asarray(z["bias"], np.float32)
+                    if b.shape != (NA + 1,):
+                        continue
+                    thr = float(z["thresh"]) if "thresh" in z.files else 0.78
+                    toks.append(tk)
+                    biases.append(np.repeat(b[None], len(tk), 0))
+                    thrs.append(np.full(len(tk), thr, np.float32))
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            self.known.add(f.name)
+        if toks:
+            x = torch.as_tensor(np.concatenate(toks))
+            with torch.no_grad():
+                mem = Reader.see(x.to(self.dev)).float()
+            b_t = torch.as_tensor(np.concatenate(biases), device=self.dev, dtype=torch.float32)
+            t_t = torch.as_tensor(np.concatenate(thrs), device=self.dev, dtype=torch.float32)
+            if self.mem is None:
+                self.mem, self.biases, self.thresh = mem, b_t, t_t
+            else:
+                self.mem = torch.cat([self.mem, mem])
+                self.biases = torch.cat([self.biases, b_t])
+                self.thresh = torch.cat([self.thresh, t_t])
+        return len(self)
+
+    @torch.no_grad()
+    def guide(self, x, mask=None):
+        n = x.shape[0]
+        zero = torch.zeros(n, NA + 1, device=self.dev, dtype=torch.float32)
+        if self.mem is None or len(self.mem) == 0:
+            return zero, torch.zeros(n, device=self.dev, dtype=torch.bool)
+        q = Reader.see(x.to(self.dev)).float()
+        margin = q @ self.mem.T - self.thresh[None]
+        best_m, best_i = margin.max(1)
+        gate = (best_m / 0.12).clamp(0.0, 1.0)
+        if mask is not None:
+            gate = gate * torch.as_tensor(mask, device=self.dev, dtype=torch.float32)
+        return gate[:, None] * self.biases[best_i], gate > 0.05
 
 
 @torch.no_grad()
-def reads(net, bt, readable, reader=None):
+def reads(net, bt, readable, reader=None, return_paused=False):
     dev = bt["tok"].device
     if reader is not None:
-        soft, off, _ = reader.read(bt["tok"].flatten(0, 1))
-        return soft.view(bt["tok"].shape[:2]).cpu().numpy(), off.view(bt["tok"].shape[:2]).cpu().numpy()
+        soft, off, _, paused = reader.read(bt["tok"].flatten(0, 1), return_paused=True)
+        out = (soft.view(bt["tok"].shape[:2]).cpu().numpy(), off.view(bt["tok"].shape[:2]).cpu().numpy())
+        return (*out, paused.view(bt["tok"].shape[:2])) if return_paused else out
     place, ok = torch.arange(PLACES, device=dev), readable.to(dev).clone()
     ok[0] = False
     flat = bt["tok"].flatten(0, 1)
     odds = torch.cat([net.where(flat[i:i + 2048]).float() for i in range(0, len(flat), 2048)]).masked_fill(~(ok | (place == 0)), -float("inf")).softmax(-1).view(*bt["tok"].shape[:2], PLACES)
     way = odds * ok
-    return ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
+    out = (((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy())
+    return (*out, torch.zeros(bt["tok"].shape[:2], device=dev, dtype=torch.bool)) if return_paused else out
 
 
 def settled(soft, on, lid, H=SURE):
@@ -380,12 +564,12 @@ def moving(tok):
     return F.pad((t[:, 1:] - t[:, :-1]).abs().mean((-3, -2, -1)) >= STILL_PICTURE, (1, 0), value=True)
 
 
-def repaid(bt, soft, off, home=None):
+def repaid(bt, soft, off, home=None, paused=None):
     lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
-    # the place is read only off a picture that moved. 11-26: a body paused the game low on the mountain; the paused picture (a dimmed close view of the road
-    # and wall) read as the summit wall's foot, ten places up, for 90 s: +5.5 of pay taken at once and kept for as long as the game stayed paused
     lit = lit & moving(bt["tok"]).cpu().numpy()
+    if paused is not None:
+        lit = lit & ~np.asarray(paused.cpu() if torch.is_tensor(paused) else paused, bool)
     ahead = settled(soft, lit & (off < 0.5), lid)
     ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
     known = rung[:, 0] > 0
@@ -441,7 +625,7 @@ class Net(nn.Module):
         c = SIZES[size]
         d = c["d"]
         self.cfg, self.ctx, self.heads, self.d, self.floor = {"one": 2, "size": size, "ctx": ctx, "button_floor": floor}, ctx, c["heads"], d, floor
-        self.enc = nn.Sequential(nn.Conv2d(K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 512, 3, 2, 1), nn.GELU(), nn.Flatten(),
+        self.enc = nn.Sequential(nn.Conv2d(2 * K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 512, 3, 2, 1), nn.GELU(), nn.Flatten(),
                                  nn.Linear(512 * 4 * 5, d))
         self.inp_a, self.inp_s, self.inp_f = nn.Linear(NA, d), nn.Linear(NSC, d), nn.Parameter(torch.zeros(d))
         self.blocks = nn.ModuleList(Block(d, self.heads) for _ in range(c["layers"]))
@@ -450,12 +634,14 @@ class Net(nn.Module):
         self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         self.pi = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA))
         self.eff = nn.Linear(EFF * NB, 512)
+        self.prev_s = nn.Linear(STICK, 512)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
         self.sw = nn.Linear(512, 1)
         self.hold_b = nn.Parameter(torch.zeros(HK))
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
         self.u = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
+        self.roll_h, self.roll_m = nn.Linear(ROLL, d), nn.Linear(ROLL, 1)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth, self.where = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth(), Where()
         self.gain = nn.Linear(ROLL, len(HORIZONS))
@@ -466,13 +652,23 @@ class Net(nn.Module):
         self.register_buffer("guess_mean", torch.zeros(()))  # read by nothing since the curiosity pay went (11-26): kept so a checkpoint written now resumes under older code
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
+        for m in (self.mem_out, self.eff, self.prev_s, self.v[-1], self.u[-1], self.roll_h, self.roll_m, self.hind[-1], self.out, self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
-    def encode(self, x):
+    def encode(self, x, prev=None, first=None):
         B, T = x.shape[:2]
-        return self.enc(tok(x.reshape(B * T, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)).view(B, T, -1)
+        t = tok(x)
+        if prev is not None:
+            dt = t - tok(prev)
+        elif T > 1:
+            dt = F.pad(t[:, 1:] - t[:, :-1], (0, 0, 0, 0, 0, 0, 1, 0))
+        else:
+            dt = torch.zeros_like(t)
+        if first is not None:
+            dt = dt * ~first[..., None, None, None]
+        z = torch.cat([t, dt], -1).reshape(B * T, *GRID, 2 * K).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)
+        return self.enc(z).view(B, T, -1)
 
     def embed(self, a, sc, f, e):
         return e + self.inp_a(pad32(a)) + self.inp_s(sc.float()) + f.float().unsqueeze(-1) * self.inp_f
@@ -493,8 +689,11 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def act(self, h, e, since=None):
-        y = self.pi[1](self.pi[0](h) + self.eff(e.to(h.dtype)))
+    def act(self, h, e, since=None, prev_stick=None):
+        pre = self.pi[0](h) + self.eff(e.to(h.dtype))
+        if prev_stick is not None:
+            pre = pre + self.prev_s(F.one_hot(prev_stick.long().clamp(0, STICK - 1), STICK).to(h.dtype))
+        y = self.pi[1](pre)
         pad = self.pi[2](y).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
         sw = self.sw(y).float()
         if since is not None:
@@ -554,10 +753,24 @@ def load_net(path, dev):
     if wide:
         keep = [i for i in range(len(OUTCOMES) + 4) if i != len(OUTCOMES)]
         state = state | {"out.weight": state["out.weight"][keep], "out.bias": state["out.bias"][keep]}
+    enc_wide = "enc.0.weight" in state and state["enc.0.weight"].shape[1] == K
+    if enc_wide:
+        w = state["enc.0.weight"]
+        state = state | {"enc.0.weight": torch.cat([w, torch.zeros_like(w)], 1)}
+    where_wide = "where.eye.9.weight" in state and state["where.eye.9.weight"].shape[0] < PLACES
+    if where_wide:
+        w, b = state["where.eye.9.weight"], state["where.eye.9.bias"]
+        pad_n = PLACES - w.shape[0]
+        state = state | {
+            "where.eye.9.weight": torch.cat([w, torch.zeros(pad_n, w.shape[1], dtype=w.dtype)], 0),
+            "where.eye.9.bias": torch.cat([b, torch.full((pad_n,), float(b.min()) - 1.0, dtype=b.dtype)], 0),
+        }
     net = Net(cfg["size"], cfg["ctx"], cfg.get("button_floor", 0.01))
-    cur = net.state_dict()
-    fresh = sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide + ["the stick's 16 finer directions (from their neighbours)"] * widened
-    if any(k.startswith(EYES + BRAIN + POLICY) for k in fresh):
+    fresh = (sorted(k for k in net.state_dict() if k not in state) + ["out (one output dropped)"] * wide +
+             ["the stick's 16 finer directions (from their neighbours)"] * widened +
+             ["spatial motion channels zero-padded in enc.0"] * enc_wide +
+             [f"place reader widened to {PLACES} places"] * where_wide)
+    if any(k.startswith(EYES + BRAIN + POLICY) and not k.startswith("prev_s.") for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
     net.to(dev).eval().mem.flatten_parameters()
@@ -577,6 +790,8 @@ class Cache:
         self.v = torch.zeros_like(self.k)
         self.tick = torch.full((net.ctx,), -10 ** 9, device=dev, dtype=torch.long)
         self.born = torch.zeros(n, device=dev, dtype=torch.long)
+        self.prev_tok = torch.zeros(n, *GRID, K, device=dev, dtype=torch.int8)
+        self.has_prev = torch.zeros(n, device=dev, dtype=torch.bool)
         self.t = 0
 
     def bias(self, net, dtype):
@@ -600,7 +815,10 @@ def mem_tick(net, y, m, f):
 
 @torch.no_grad()
 def step(net, cache, x, a, sc, f):
-    z = net.embed(a[:, None], sc[:, None], f[:, None], net.encode(x[:, None]))
+    e = net.encode(x[:, None], prev=cache.prev_tok[:, None], first=(f | ~cache.has_prev)[:, None])
+    cache.prev_tok.copy_(x)
+    cache.has_prev[:] = True
+    z = net.embed(a[:, None], sc[:, None], f[:, None], e)
     slot = cache.t % net.ctx
     cache.tick[slot] = cache.t
     cache.born[f] = cache.t
@@ -613,13 +831,13 @@ def step(net, cache, x, a, sc, f):
 
 def unroll(net, bt, warm=0, views=False):
     x = bt["tok"][:, 1:]
+    first = bt["first"][:, 1:]
     if warm > 1:
         with torch.no_grad():
-            before = net.encode(x[:, :warm - 1])
-        e = torch.cat([before, net.encode(x[:, warm - 1:])], 1)
+            before = net.encode(x[:, :warm - 1], first=first[:, :warm - 1])
+        e = torch.cat([before, net.encode(x[:, warm - 1:], prev=x[:, warm - 2:-1], first=first[:, warm - 1:])], 1)
     else:
-        e = net.encode(x)
-    first = bt["first"][:, 1:]
+        e = net.encode(x, first=first)
     y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], first, e)
     m0 = bt["m0"].float() * ~first[:, :1]
     with torch.autocast(y.device.type, enabled=False):
@@ -678,11 +896,13 @@ def guessed(net, s):
     return torch.stack([g(s) for g in net.guess], -2)
 
 
-def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None):
+def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, paused=None):
     B, L = bt["lit"].shape
     T, dev, H = L - P - 1, h.device, max(HORIZONS)
     rows = P + torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
     at, valid = forecast_pairs(bt, P, rows)
+    if paused is not None:
+        valid = valid & ~paused.gather(1, rows)[..., None] & ~paused.gather(1, at.flatten(1)).view_as(at)
     b = torch.arange(B, device=dev)
     pads = bt["pad"][b[:, None, None], (rows[..., None] + torch.arange(H, device=dev)).clamp(max=L - 1)].flatten(0, 1)
     if shuffle:
@@ -695,7 +915,18 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         target, now = tok(bt["tok"][who, at[valid]]), tok(bt["tok"][who, rows[..., None].expand_as(at)[valid]])
     err = (pred - target).square().mean((1, 2, 3))
     loss = err.mean() if len(err) else h.sum() * 0
+    rh_loss, rm_loss = 0.0, 0.0
+    if len(err):
+        with torch.no_grad():
+            h_tgt = F.layer_norm(h[who, at[valid]].detach().float(), (net.d,))
+            m_tgt = (target - now).abs().mean((1, 2, 3))
+        l_rh = (net.roll_h(states).float() - h_tgt).square().mean()
+        l_rm = (net.roll_m(states).float().squeeze(-1) - m_tgt).square().mean()
+        loss = loss + 0.25 * l_rh + 0.5 * l_rm
+        rh_loss, rm_loss = float(l_rh.detach()), float(l_rm.detach())
     live, known = outcomes(bt, rows)
+    if paused is not None:
+        live = live & ~paused.gather(1, rows)[..., None]
     miss = F.binary_cross_entropy_with_logits(net.out(rolled).float().view(B, -1, len(HORIZONS), len(OUTCOMES) + 3)[..., :len(OUTCOMES)], known, reduction="none")[live]
     if len(miss):
         loss = loss + miss.sum(-1).mean()
@@ -721,7 +952,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         pad = bt["pad"][who, row]
         with torch.no_grad(), torch.autocast(dev.type, enabled=False):
             ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[who, row - EFF].transpose(-1, -2).flatten(-2)
-            expected = net.act(h[who, row].float(), ef, bt["since"][who, row])
+            expected = net.act(h[who, row].float(), ef, bt["since"][who, row], bt["pad"][who, row - 1, 0])
             prior = pad_logp(*policy(expected, net.floor)[:2], pad)
         hint = F.pad(net.hind(torch.cat([h[who, row], views[other, later]], -1)).float(), (0, 1))
         back = pad_logp(*policy(expected + hint, net.floor)[:2], pad)
@@ -729,7 +960,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     with torch.no_grad():
         k = torch.arange(len(HORIZONS), device=dev).expand_as(at)[valid]
         copy = (now - target).square().mean((1, 2, 3))
-        st = {"f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err), "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0}
+        st = {"f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err), "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0,
+              "rh_loss": rh_loss, "rm_loss": rm_loss}
         if looked:
             st |= {"hind": float(-back.mean()), "hind_prior": float(-prior.mean()), "hind_pairs": len(back)}
         for j, horizon in enumerate(HORIZONS):
@@ -1041,40 +1273,103 @@ def priced(prices):
     return {"place": 0.0, "effort": 0.0, "press": 0.0, "still": 0.0} | prices
 
 
-def parts(net, th, bt, h, P, prices, gamma):
+def parts(net, th, bt, h, P, prices, gamma, paused=None, h_v_scale=0.0, h_pi_scale=0.0):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
     ef = (pad[..., 1:] > 0).float().unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
+    prev_s = pad[:, P - 1:P + T - 1, 0]
     sw = bt["fresh"][:, now]
     with torch.autocast(h.device.type, enabled=False):
         h = h.float()
         still = h.detach()
-        vlg, worth = net.v(still[:, P:]), net.u(still[:, now])
-        lg, held = net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])
+        h_v = h_v_scale * h + (1.0 - h_v_scale) * still if h_v_scale > 0 else still
+        h_pi = h_pi_scale * h + (1.0 - h_pi_scale) * still if h_pi_scale > 0 else still
+        vlg, worth = net.v(h_v[:, P:]), net.u(still[:, now])
+        lg = net.act(h_pi[:, now], ef, bt["since"][:, now], prev_s)
+        held = net.act(h[:, now], ef, bt["since"][:, now], prev_s)
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     went = bt["went"][:, nxt].float() * same
     r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same
+    p_now = paused[:, now] if paused is not None else None
     effort = torch.zeros_like(r)
     if priced(prices)["effort"] > 0 or priced(prices)["press"] > 0 or priced(prices)["still"] > 0:  # a person's play costs effort: a new stick draw, a button newly pressed, time on a frozen picture
         with torch.no_grad():
             lit_now = bt["lit"][:, now].float()
             pressed = ((pad[:, now, 1:] > 0) & ~(pad[:, P - 1:P + T - 1, 1:] > 0)).float().sum(-1)
             frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
+            if p_now is not None:
+                frozen = frozen | p_now
             effort = (priced(prices)["effort"] * sw.float() + priced(prices)["press"] * pressed + priced(prices)["still"] * frozen.float()) * lit_now
         r = r - effort
+    disc = torch.where(p_now & continuing, torch.ones_like(continuing, dtype=torch.float32), gamma * continuing.float()) if p_now is not None else gamma * continuing.float()
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=gamma * continuing.float(), went=went, effort=effort)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=disc, went=went, effort=effort)
+
+
+@torch.no_grad()
+def own_logits(net, bt, P):
+    T = bt["pad"].shape[1] - P - 1
+    ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
+    prev_s = bt["pad"][:, P - 1:P + T - 1, 0]
+    h = unroll(net, bt)[:, P:P + T].float()
+    with torch.autocast(h.device.type, enabled=False):
+        return net.act(h, ef, bt["since"][:, P:P + T], prev_s)
 
 
 @torch.no_grad()
 def own_policy(net, bt, P):
-    T = bt["pad"].shape[1] - P - 1
-    ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
-    h = unroll(net, bt)[:, P:P + T].float()
-    with torch.autocast(h.device.type, enabled=False):
-        return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
+    return probs(own_logits(net, bt, P), net.floor)
+
+
+def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.6, kl_ema_w=0.25, kl_ref_w=0.25, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
+                   h_v_scale=0.25, h_pi_scale=0.25, paused=None, *, ema_lg, ref_lg=None):
+    """Direct PPO + positive-advantage AWR on pure policy logits (no floor gradient choke) with hybrid EMA+Ref pure KL,
+    gentle critic & policy gradients into the brain h, and pause-immune discounting."""
+    q = parts(net, th, bt, h, P, prices, gamma, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale)
+    T = q["lp"].shape[1]
+    mu = bt["mu"][:, P:P + T].float()
+    lmu = logp_probs(mu, q["a"], q["sw"])
+    logged = torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0) & lmu.isfinite() & q["lp"].isfinite()
+    valid = q["valid"] & logged
+    rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
+    vm, dm = valid.float(), (valid & q["f"]).float()
+    nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
+    near = bt["pg"] & ~bt["clip"] if "clip" in bt else bt["pg"]
+    free_sw = ~forced(mu[..., NA])
+    vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(~free_sw, rho * valid, vm))
+    l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
+    paid = [p for p in prices.values() if p > 0]
+    credit = (adv / max(adv_sd, 0.05 * min(paid))).clamp(-6.0, 6.0) if paid else torch.zeros_like(adv)
+    lg = q["lg"]
+    lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw)
+    lp_ema = pure_logp_choice(ema_lg.detach(), q["a"], q["sw"], free_sw).detach()
+    ratio = (lp_cur - lp_ema).clamp(-8.0, 8.0).exp()
+    ppo_obj = torch.minimum(ratio * credit, ratio.clamp(0.8, 1.25) * credit)
+    own = dm * bt["pg"][:, None]
+    awr_elig = dm * ((bt["pg"] | bt["clip"]) if "clip" in bt else bt["pg"])[:, None]
+    w_pos = torch.where((credit > 1.0) & q["sw"], torch.exp((credit - 1.0) * 0.7).clamp(max=12.0) - 1.0, 0.0)
+    l_ppo = -(ppo_obj * own).sum() / own.sum().clamp(min=1.0)
+    l_awr = -(w_pos * pure_logp_pad(lg, q["a"]) * awr_elig).sum() / awr_elig.sum().clamp(min=1.0)
+    l_pg = l_ppo + awr_w * l_awr
+    l_kl_ema = (pure_kl_logits(ema_lg, lg, free_sw) * dm).sum() / nd
+    l_kl_ref = (pure_kl_logits(ref_lg, lg, free_sw) * dm).sum() / nd if ref_lg is not None else torch.zeros((), device=lg.device)
+    p_s, _, p_sw = pure_policy(lg)
+    l_ent = -((p_sw.detach() * -(p_s * p_s.log()).sum(-1)) * dm).sum() / nd
+    buttons, cells = sunk(lg, net.floor)
+    l_alive, l_cells = (buttons * dm).sum() / nd, (cells * dm).sum() / nd
+    loss = l_v + pg_w * l_pg + kl_ema_w * l_kl_ema + kl_ref_w * l_kl_ref + ent_w * l_ent + alive_w * l_alive + (alive_w if stick_w is None else stick_w) * l_cells
+    with torch.no_grad():
+        st = {"v_loss": float(l_v), "pg_loss": float(l_ppo), "awr_loss": float(l_awr), "ent": float(-l_ent),
+              "kl": float(l_kl_ema), "kl_base": float(l_kl_ref), "rho_mean": float((rho * dm).sum() / nd),
+              "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
+              "p_still": float((p_s[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
+              "adv_sd_batch": float(adv[own > 0].std()) if int((own > 0).sum()) > 1 else 0.0,
+              "awr_hits": float(((w_pos > 0) * awr_elig).sum()),
+              "went": float((q["went"] * vm).sum() / nv) * 600, "went_abs": float((q["went"].abs() * vm).sum() / nv) * 600,
+              "effort": float((q["effort"] * vm).sum() / nv), "sunk": float(l_alive), "sunk_stick": float(l_cells)}
+    return loss, st
 
 
 def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None):

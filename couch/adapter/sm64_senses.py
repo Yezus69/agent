@@ -12,6 +12,8 @@ from couch.configs import load
 REPO = Path(__file__).resolve().parents[2]
 CFG = load("sm64")
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R")
+ACTION_MASK = np.array([b in CFG.get("action_buttons", BUTTONS) for b in BUTTONS], bool)
+META_MASK = np.array([b in CFG.get("meta_buttons", ()) for b in BUTTONS], bool)
 ROLE = {role: name for name, role in CFG["counters"].items()}
 OBJECTIVE, PROGRESS, HURT = (EVENTS.index(k) for k in ("objective", "progress", "hurt"))
 PERIOD = 3600.0
