@@ -155,7 +155,11 @@ def _play(a):
     if reader is not None:
         reader.scan()
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
-    readable[1:rungs + 1] = True  # the checkpoint's ladder (at 1..N); a learner's publication narrows it to the places with placed frames
+    # the checkpoint's ladder (at 1..N) only for an actor with no pool to hear from; one that has a pool or a reader_from reads nothing ("off the way", the
+    # potential not started) until the learner's first publication says which places have placed frames. 11-26: starting with all 27 places readable, the
+    # untrained outputs of places with no frames (22, 24-27) made the title screen's expected place ~8, the potential started there and the learner charged
+    # every body the fall to the lawn's 1 at once (-5.9 to -7.0 places in its first 10-17 s, every hour)
+    readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
