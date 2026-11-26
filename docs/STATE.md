@@ -290,6 +290,54 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
   pay explains the habit: the change of a potential with no discount on the next reading is a correct shaping plus a rent of (1 - gamma) x price x place
   for every tick at that place (0.0375 a tick at place 15; the press cost charges 0.0008), and where falls are charged and nothing higher is read, the
   continuation is negative and a stopped clock is the best move. Hour 4 tries paying the life's record instead (nothing charged).
+- **The first learner in front of the King (11-25 14:38, hour 4, A2 body 36; `runs/lab/One-teach/20261125/learner-meets-the-king.jpg`).** It warped (a draw of Z
+  at the floor, as all four warps of the day were), left the ledge after 30 s, ran up the last rise, crossed the summit grass and got the King's challenge
+  ("Can you pick me up from the back and hurl me to this royal turf?"), then went over the rim before any grab. The control did nearly the same that hour
+  (walked the last rise, turned back). As taped it was paid -7 places: the summit was unplaced. Ten minutes later places 20, 21 and 22 had 33, 6 and 3 files
+  (`films --past 12` on the running hour, 151k tokens). How the teacher's side got there, each step measured: the first label of the ledge (four files, one
+  visit) did not carry to the next visit, which read 11-17 and ranked 112th of 334 lives by places climbed, so the screen now asks once about every life
+  that read within one place of the top and watches a life on while the teacher places its end on thin ground; a message box over the scene counts as a
+  picture of the place. The debrief of those films staged a 27-place ladder with the fight as states one frame shows (the King facing Mario, on his feet
+  with his back as the grab side, held overhead, down on the grass, the star).
+- **Three defects found on the way (11-25 afternoon), each with its fix on a branch or in a tool:**
+  - *Pay taped once is pay by a stale reader.* The day's first three warps were taped at -5.0, unread and -2.7. `tools/repay_tape.py TAPE POLICY.PT --out DIR`
+    (card One-teach) re-reads a whole tape through the reader as it is now and the actor's own Progress class in two minutes of CPU and writes a folder
+    that replays as a tape; branch `learnpay` (38c85bec, `--repay 1`) does it in the learner on every window, with a death charged the fall to where
+    lives begin again. Not run on a GPU yet.
+  - *Acts the policy never makes sink without bound.* On the same mountain states the raw logit of B went -7.3, -8.2, -9.9, -10.2 over the day's networks and
+    Z -11.4 to -14.8, the floor at -6.2: the press cost prices every floor draw and nothing pays one. Branch `alive` (`--alive`; 3e-4 after review) holds
+    raw odds within 2 logits of the floor; branch `bold2` draws more boldly at places the fleet has rarely played, control included.
+  - *The place reader can go dead on a picture unlike any it has seen.* The King's speech close-up gave a loss of 435 and left the reader's hidden features
+    exactly zero on those frames, so it read 17 there whatever was trained, and its pay elsewhere tracked height less well (0.407 -> 0.366). A fresh Where
+    fitted on the store in two minutes of CPU reads them (`tools/refit_where.py`, `transplant_where.py`). Its features have norm ~400 and no
+    normalisation: a LayerNorm before the last layer is owed.
+- **Hour 5 (15:33) and after.** It started from hour 4's end with a reader refitted from a fresh start on the whole store (the one in use could no longer
+  learn the King frames), on the landed 27-place ladder, with `--alive 3e-4` and six tapes re-paid with that reader. Its first warp (A0 body 46, minute 5)
+  was read 20 within six seconds and paid +3.3 places as it played: the first of the day paid right at play time, on a body none of the reader's files came
+  from. The life that reached the King is not replayable: a tape's ring holds 37 minutes of a 60-minute hour and it played in minute 12-15. The learner's
+  own front clips of it survive; the teacher confirmed six clips at places 19-21 (the first since 09:17) and the draw of kept clips by place rarity is on
+  branch `frontier`. By the game's action codes (evaluation) that body was not thrown by the King: after 24 s in his speech it ran 645 units in 0.7 s and
+  off the plateau.
+- **A place reader that is not trained (branch `lookup`, e51a1534, `--lookup 1`; not run on a GPU).** A frame is looked up among the teacher's placed frames:
+  tokens pooled to 5x5 patches, the 15 nearest by cosine, places weighed by similarity^8. Held-out tenth of the store's files 0.74 exact, 0.85 within one
+  (a fresh trained reader 0.76, 0.85); a whole tape with its own files out of the memory: pay against height gained in the same 3 s 0.45 (the trained
+  readers 0.37-0.41), a warp read from other bodies' visits. A new placement reads from the next scan, nothing can be shocked dead, a renumbering is a
+  relabel of files, and the fourth optimizer group goes. It also chooses what the teacher is shown: of hour 4's 233 near-top lives it left 223 alone and
+  showed 10 (`tools/novel_lives.py`), 43k tokens for the hour's end instead of about 250k.
+- **What is queued, by Opus's plan of 15:50 (one change an hour, each after its own adversarial review):** hour 6 (about 16:35) `--bold 2` on learners and
+  the control with `--alive 3e-4 --alive-stick 1e-4` and kept clips drawn by place rarity (branches `bold2`, `frontier`); hour 7 learn-time pay
+  (`lookup` at 6af7e999 with `--repay 1 --lookup 0`: after its review only went is replaced and a window's potential starts at the tape's place, which
+  took its agreement with a full-history re-read from 0.83 to 0.98); hour 8 `--lookup 1`; hour 10 shortened, then the frozen real-time exam before 22:15.
+  In hour 5 `--alive` brought the raw odds back to the floor's neighbourhood in 16 minutes (B -9.0 -> -7.3, Z -15.7 -> -8.4, the centred stick -12.3 -> -8.7).
+- **The teacher's routine runs by itself:** `runs/lab/One-teach/20261125/tools/hour_screen.sh LEG` (the lookup reader chooses the lives, the teacher places
+  the ones on thin ground and confirms the kept clips at the top places, rows filed under the lock, no call past 98% of the weekly meter); `screen_loop.sh`
+  runs it every 30 minutes on the newest hour until 22:15 (stop: `touch runs/lab/One-teach/20261125/STOP`), and the chain runs it at each boundary.
+  `tools/reader_health.py POLICY.PT` shows whether the trained reader reads its newest places or has gone dead on them.
+- **Teacher spend 11-25:** 1.35M Astra tokens by 15:40; the weekly meter reached 97% at 15:34; my calls stop at 98%.
+- **Wrong today, for the record:** the label at the ledge would "pay the next warp +3" (it was checked only on the life it was taught from); the death
+  charge would raise pausing on the mountain (START fell from 0.24 to 0.16 of ticks; the pause screen's far view was being read as a place, which Opus
+  found and labelled away); "the potential is held on 0.65 of mountain ticks" (0.32: a settled potential also takes no step); the potential's lag
+  "matters most" (RATE 0.05 to 0.25 moves the pay's agreement with height from 0.41 to 0.43).
 - **Not run yet:** `--bold T` (branch `bold`): a learning body draws its pad at a temperature that rises with how little the fleet has played at or beyond
   its place. Offline at 2: in the hollow Z 0.0025 -> 0.0127, centre 0.0003 -> 0.0014, B 0.013 -> 0.047, 0.68 nats a decision from the policy's odds.
 - **Unsolved:** before the first star the debrief's only outcomes are deaths and the teacher's own reading of the frames. Telemetry may grade it afterwards
