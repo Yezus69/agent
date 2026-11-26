@@ -234,7 +234,9 @@ def _play(a):
             lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                         torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             went = ladder.step(read[0], lit & (read[1] < 0.5), first, died)
-            away = np.where((lit & (read[1] < 0.5)) | np.asarray(first, bool), 0, away + 1)
+            # a frame read on the way takes ten ticks back and does not clear the count: in the water the reader calls one frame in fifty to a hundred on the way,
+            # so the longest unbroken run of 25 lake bodies was 174-927 ticks and a count that restarted at every such frame never reached three minutes (11-26)
+            away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5), np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
             stuck, away[lost] = stuck | lost, 0
             if hot is not None:
