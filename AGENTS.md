@@ -164,9 +164,11 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
       ladder the body is (`net.where`, fitted in the learner on the frames the teacher has placed, `pool/places` -> `runs/core/one/places`); the
       actor tracks each body along the ladder one place at a time (`Ladder`): a step on to the next place needs the present place read in the
       last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
-      the step, both signs, goes on the tape (`went`, the place in `rung`, the furthest since power-on in `top`, where the wonder pay is paid); 11-25: paying
+      the step, both signs, goes on the tape (`went`, the place in `rung`, the furthest since power-on in `top`); 11-25: paying
       only new ground left the known way unpaid and the policy's entropy drifted up;
-    - **wonder**: inside the deepest scene, what the model cannot agree on (`--wonder-pay`).
+    - (11-26: the **wonder** pay - the model's disagreement, paid each tick within 3 places of the furthest reached - is gone: at the top it was ~90% of all
+      pay and a rent for staying there, paid as much while paused (0.011-0.013 a tick against 0.001-0.007 of place pay), and the fleet camped and paused;
+      `--wonder-pay` accepts only 0. The forecast heads stay for the world model; `wonders()` lives in coach.py for the teacher's snap.)
     `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front` -> `runs/core/one/front`) and rehearses
     those the teacher confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try, in every later run. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
     stick cell held 1.6 s; off unless asked for. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and the learner
@@ -208,8 +210,8 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
     delta implies with what really happened, over the real credit head's (`im.agree`). Imagination rolls in a roll of its own (`im.roll_in`, `im.roll`:
     a copy of the world model's roll when a network without one loads), taught only by the action contrast and imagination's heads; legs 9-11 showed that
     teaching the shared roll with them makes the frame forecast worse and moves the wonder pay. The single-decision branches and their trust reads of 11-25 morning are at 276782ca. Two general fixes of 11-25: the actor's ladder
-    steps over a place the reader cannot read yet (fewer than 3 placed files; the learner publishes the readable places), and the wonder pay is withheld
-    in proportion to how little the picture moves (a pause, a menu or a load is a frozen picture: leg 8 paused 24% of its course ticks).
+    steps over a place the reader cannot read yet (fewer than 3 placed files; the learner publishes the readable places), and (until 11-26, when the
+    wonder pay went) it was withheld in proportion to how little the picture moves (a pause, a menu or a load is a frozen picture: leg 8 paused 24% of its course ticks).
     The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
     graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
     the lift leads to the far bank: only the ladder's order keeps it from being paid.

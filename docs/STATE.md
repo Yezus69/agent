@@ -54,7 +54,8 @@ crossing of the point; promote on own senses: share holding >= 20 for 30 ticks);
   soft reading followed height (+0.34; +0.44 on big changes). **Progress** (`Progress` in one.py) now pays the change of that soft reading, eased and
   rate-limited, over readable places only; the tracker and its rules are gone.
 - *The policy step compounded.* The anchor's target was the odds just played, re-leaned each update, so each step stacked on the last. **The target is now a
-  reference network's odds leaned by the credit head within a KL budget** (`--step 0.1`, `--lean-cap 1.5`, `--ref`), on every window.
+  reference network's odds leaned by the credit head within a KL budget** (`--step 0.1`, `--ref`; since 11-26 the one rule: `--lean-cap 3 --fill 0` - the lean scaled down to the budget only, in proportion to the worth -
+  with `--reach 2 --repay 2` - credit uncut inside the trust region, the pay read at learn time and a sustained step paid at once - and no curiosity pay), on every window.
 - *Retention:* `--replay` (a third of each batch from the last hour's tapes, its control's included), `--rare 0.5` (windows drawn by the rarity of their
   ladder place). In leg 20 (replay only) the policy's distance from its start on replayed play held at ~0.07 nats a decision for 26 minutes.
 - *Removed:* the depth pay, its scene counts and power-cycles, the look-ahead head (~600 lines). Curiosity is paid in a band of 3 places at each body's
@@ -196,7 +197,7 @@ redraw), the critic, the credit head and the world model sit on top. Every tick 
     (measured on SM64's star select only; for star 1 under this save every option leads there, see below). **Goals advance** (`coach.py progress`, built, run only in mocked unit tests so far): when the
     star counter rises the teacher names the star taken and the next goal and writes its ladder; the learner clears its place reading and every
     actor starts its ladder over;
-  - *wonder*: inside the deepest scene, the model's disagreement over its typical value (`--wonder-pay`).
+  - *wonder* (gone 11-26): the model's disagreement, paid each tick near the furthest place reached - a rent for camping at the frontier; `--wonder-pay` accepts only 0.
 - **What to do:** the critic learns the pays; the credit head says which drawn pads did better than the odds they were played with and leans the
   anchor that moves the policy. `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on and rehearses them
   (an eighth of a batch), as the lineage's star clips are rehearsed (`runs/core/one/kept`): a first success changes the next try.
@@ -358,7 +359,7 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
 
 ```bash
 TEACH=1 TEACH_ARGS="--n 48 --far 12 --screen 12 --closes 20 --round 30 --windows 120" CONTROL=1 CONTROL_TAPE=0 GPUS=1,2 \
-  scripts/train.sh RUN CKPT 60 3 --depth-pay 0.5 --wonder-pay 0.01 --place-pay 0.5 --front 20 --ratio 8    # as leg 8 (runs/lab/One-unify/20261124/leg.sh)
+  scripts/train.sh RUN CKPT 60 3 --depth-pay 0.5 --wonder-pay 0.01 --place-pay 0.5 --front 20 --ratio 8    # as leg 8 (runs/lab/One-unify/20261124/leg.sh); HISTORICAL - refused since 11-26 (no wonder pay; the learner's defaults are the one rule)
 ~/venvs/gpu/bin/python scripts/coach.py snap --run RUN --n 192     # moments to place, picked without telemetry
 ~/venvs/gpu/bin/python scripts/coach.py ask --n 192                # the teacher places them (tokens and the weekly meter in runs/core/one/places/rounds.jsonl)
 ~/venvs/gpu/bin/python scripts/coach.py confirm --run RUN          # the teacher confirms the frontier clips the learner kept (TEACH=1 does it every round)
