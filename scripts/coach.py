@@ -593,8 +593,11 @@ def snap(a):
         raise SystemExit("no candidate moments on tape")
     toks = np.stack([c[1].frames([c[4] % c[1].c], c[3])[0] for c in cands])
     phi, ent, argmax = [], [], []
+    aim_s = Path(a.store) / "goal.json"
+    n_pl = len(json.load(open(aim_s))["know"]["places"]) if aim_s.exists() else PLACES - 1
+    mask_pl = torch.arange(PLACES, device=dev) > n_pl
     for i in range(0, len(toks), 512):
-        y = net.where(torch.as_tensor(toks[i:i + 512]).to(dev)).float()
+        y = net.where(torch.as_tensor(toks[i:i + 512]).to(dev)).float().masked_fill(mask_pl, -float("inf"))
         p = y.softmax(-1)
         phi.append(where_at(y).cpu().numpy())
         ent.append(-(p * p.clamp(min=1e-9).log()).sum(-1).cpu().numpy())
