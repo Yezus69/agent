@@ -1020,15 +1020,16 @@ def vtrace(v, r, disc, rho, lam=0.95, rho_bar=1.0, c_bar=1.0):
     return vs, r + disc * torch.cat([vs[:, 1:], v[:, -1:]], 1) - v[:, :-1]
 
 
-def credited(v, r, disc, rho, valid, lam=0.95, near=None):
+def credited(v, r, disc, rho, valid, lam=0.95, near=None, free=None):
     """V-trace's value targets (the critic's), and the advantage the credit head is fitted on: V-trace's, or on windows inside the trust region (near, a mask
     over windows) the plain lambda-return, whose trace no importance weight cuts. 11-25: with a 51-way pad lam x min(1, rho) kept half of a pay 1 s after a
     decision and a third 2 s after on ordinary play (medians 0.47 and 0.17), and one redraw the learner found unlikely zeroed everything behind it: the crouch
     that fired each of five warps was credited -0.27 sd on average (uncut +1.8) and the credit head's worth of Z on the warp point stood at -0.27. Inside the
-    trust region the play is the policy's own to within the anchor's step, as in PPO; a seam or an unlogged row still ends the trace."""
+    trust region the play is the policy's own to within the anchor's step, as in PPO; a seam or an unlogged row still ends the trace. free: the weights of
+    that return (default 1 on valid rows; the caller keeps V-trace's weight on a forced draw, which was never the policy's)."""
     vs, adv = vtrace(v, r, disc, rho * valid, lam)
     if near is not None:
-        adv = torch.where(near[:, None], vtrace(v, r, disc, valid.float(), lam)[1], adv)
+        adv = torch.where(near[:, None], vtrace(v, r, disc, valid.float() if free is None else free, lam)[1], adv)
     return vs, adv
 
 
@@ -1118,7 +1119,9 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, bt["pg"] if reach else None)  # reach: credit reaches as far as lam lets it
+    # reach: on the run's own fresh play inside the trust region (not far, not replayed from an earlier hour, not a rehearsed clip) credit reaches as far as lam lets it
+    near = bt["pg"] & ~bt["rp"] & ~bt["clip"] if reach and "rp" in bt and "clip" in bt else bt["pg"] if reach else None
+    vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(forced(mu[..., NA]), rho * valid, vm))
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
     credit = adv / max(adv_sd, 0.05 * min(paid)) if paid else torch.zeros_like(adv)
@@ -1129,7 +1132,11 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         played = torch.where(ref[0][:, None, None], ref[1].float(), played)
     drew = q["sw"].float()
     drawn = torch.cat([F.one_hot(q["a"][..., 0].long(), STICK).float(), (q["a"][..., 1:1 + NB] > 0).float()], -1)
-    score = torch.cat([(drawn - played[..., :NA]) * drew[..., None], torch.where(forced(played[..., NA]), 0.0, drew - played[..., NA])[..., None]], -1)
+    # a button's score is the draw less the odds it was drawn with: on a boldly drawn tape the taped (tempered) odds, not the policy's own taken back out of them
+    # (11-25 review: against the cooled odds a rare button's score had a positive mean where play is tempered, and the credit head's worth of B and Z took up
+    # the average credit there)
+    faced = played if plain is None else torch.where((logged & ~burst)[..., None], torch.cat([played[..., :STICK], mu[..., STICK:NA], played[..., NA:]], -1), played)
+    score = torch.cat([(drawn - faced[..., :NA]) * drew[..., None], torch.where(forced(played[..., NA]), 0.0, drew - played[..., NA])[..., None]], -1)
     own = dm * bt["pg"][:, None]
     l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
     lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
@@ -1156,7 +1163,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
               "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
-              "adv_sd_batch": float(adv[dm > 0].std()) if int(dm.sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
+              "adv_sd_batch": float(adv[(own if reach else dm) > 0].std()) if int(((own if reach else dm) > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
         if ref is not None:
             dr = dm * ref[0][:, None].float()
