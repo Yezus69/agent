@@ -1359,7 +1359,7 @@ _DIRS = {"up": (0.0, 1.0), "up_right": (0.7071, 0.7071), "right": (1.0, 0.0), "d
          "down": (0.0, -1.0), "down_left": (-0.7071, -0.7071), "left": (-1.0, 0.0), "up_left": (-0.7071, 0.7071)}
 
 
-def hint_bias(stick, buttons, hold_longer, all_buttons, action_buttons, stick_gain=2.0, btn_gain=4.5):
+def hint_bias(stick, buttons, hold_longer, all_buttons, action_buttons, stick_gain=4.0, btn_gain=4.5):
     """Turn qualitative teacher control advice into a smooth [NA+1] exploration logit bias (only action_buttons, never meta buttons)."""
     b = np.zeros(NA + 1, np.float32)
     if stick == "center":
@@ -1373,6 +1373,8 @@ def hint_bias(stick, buttons, hold_longer, all_buttons, action_buttons, stick_ga
             dot = dx * tx + dy * ty
             if dot > 0.5:
                 b[c] = stick_gain * (dot ** 2) * (1.0 if mag == 2 else 0.6)
+            elif dot < -0.3:
+                b[c] = -0.5 * stick_gain * abs(dot)
     allowed = set(action_buttons)
     for name in buttons:
         name = str(name).strip().upper()
