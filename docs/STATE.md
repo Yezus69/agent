@@ -6,17 +6,17 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (11-25 21:20): the agent now FITS a rare decisive act where it trained (36x on the bench); carrying it to new visits is the open problem; 0
-King stars.** The v2 chain: hours 1-6 passed (standing on the mountain path above 2,000, telemetry for evaluation only: 0.13 a body-hour at the frozen start,
+**Latest (11-25 21:20): paying the warp at once raises crouching through the lower hollow ~3x on held-out moments; generalising from a few
+successes is the open problem; the hourly gate is near a coin flip at tonight's margins; 0 King stars.** The v2 chain: hours 1-6 passed (standing on the mountain path above 2,000, telemetry for evaluation only: 0.13 a body-hour at the frozen start,
 0.40, 1.20, 2.32, 3.39, 3.31, 4.61 - the climb learned in hours 1-4, level since); hours 7-8 failed; hour 9 (from hour 6's end, --press-cost 0.001) failed by
 0.10 with the climb and warps level. Two learners met King Bob-omb (hour 4 ~14:40; hour 9, 946 ticks in his dialogue). EXAM: _(pending: frozen, real time,
 24 bodies x 20 min, the newest gate-PASS net - exam_final2.sh; exam_final.sh's pass test was buggy, fixed before it ran)_. **The peer's held-out bench**
 (runs/lab/One-teach/20261125/bench: 16 rules x 600 updates from hour 6's end, read on hour 8's decisive moments): the warp's crouch needed (1) pay on time -
 the warp paid as a 6-s drip, so the crouch looked no better than the ticks after it; --repay 2 pays a held jump at once - and (2) a push that can move an
-act near its floor - the anchor's is ~60x weaker a tick than cross-entropy; --sil (branch sil 7baccad4). Together with --reach: Z at the pool's own crouches
-0.58% -> 21% at drift 0.018 (= hour 6's rule). On new visits to the warp point only 0.26% -> 0.48-0.60%: the state separates the room easily and the spot
-weakly, and the network memorizes the 19 moments. **Next:** seeds and 1,800 updates on the best rows; a fleet A/B of the best row vs hour 6's end on
-lower-hollow warps a body-hour; a position probe of the brain's state, then an auxiliary from the agent's own senses if needed. Write-up:
+act near its floor - the anchor's is ~60x weaker a tick than cross-entropy; --sil (branch sil 7baccad4). --repay 2 --reach 1 alone (j1): held-out warp point
+0.26% -> 0.60%, lower hollow 0.41% -> 1.32%, at drift 0.016 (= hour 6's rule) - room-level, where the state's knowledge stops; adding --sil memorises the trained
+windows (in-pool 0.58% -> 21%) and moves nothing held out. The gate's learning-minus-control sd is ~0.34 places: a rule equal to its control fails ~38%. **Next:** one 1,800-update j1 on the bench; a live attended A/B of j1 vs hour 6's end (report: warps per
+crossing of the point; promote on own senses: share holding >= 20 for 30 ticks); a position probe of the brain's state; the King fight (no grabs yet). Write-up:
 `runs/lab/One-v2/20261125/REPORT.md`. Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
