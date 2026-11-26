@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import BAND, NAMED, PLACES, Net, Places, Tape, load_net, publish, read_window, renumber, stack_windows, unroll, where_at, where_loss, widen, wonders
+from couch.agent.one import BAND, NAMED, PLACES, Net, Places, Tape, load_net, publish, read_window, renumber, stack_windows, unroll, where_loss, widen, wonders
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,6 +49,10 @@ NEXT = {"type": "object", "properties": {"star_taken": {"type": "boolean"}, "tak
         "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}},
         "required": ["star_taken", "taken", "taken_course", "already_held", "star", "course", "why"], "additionalProperties": False}
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
+
+
+def where_at(logits):
+    return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
 
 
 def words(s):

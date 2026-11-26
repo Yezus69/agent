@@ -28,11 +28,8 @@ ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
-LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
-SPAN = 27
-UNIT = 100.0
 BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
-EASE_P, RATE, HOLD = 0.2, 0.05, 20  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
+EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
 JUMP, SURE = 2.5, 10  # a step of the reading further than the rate limit pays in 5 s, held by most readings from SURE ticks before to SURE after, is taken at once
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
@@ -227,10 +224,6 @@ class Where(nn.Module):
             return y.float().view(*lead, PLACES)
 
 
-def where_at(logits):
-    return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
-
-
 def heat(seen, most):
     on = np.asarray(seen, np.float64)[1:]
     reach = np.r_[1.0, on[::-1].cumsum()[::-1] / max(on.sum(), 1.0)]
@@ -264,10 +257,8 @@ class Progress:
     place over places on the way only and holds the potential (passes lit False) where "off the way" (0) is the reader's main reading: averaged in, it made
     a real plank crossing pay +0.20 net and 40% of crossings negative."""
 
-    def __init__(self, n, record=False):
+    def __init__(self, n):
         self.phi, self.psi, self.top, self.fresh = np.zeros(n), np.zeros(n), np.zeros(n, np.int64), np.ones(n, bool)
-        self.record, self.rec = record, np.zeros(n)  # record: pay only progress past the furthest this life has been (rec), nothing for going back
-        self.held = np.zeros((HOLD, n))  # the potential's last HOLD ticks: the record moves only to ground held that long, so a brief misread pays nothing
 
     def reset(self):
         self.top[:], self.fresh[:] = 0, True
@@ -294,16 +285,6 @@ class Progress:
             self.phi, self.psi = np.where(far, ahead, self.phi), np.where(far, ahead, self.psi)
         self.fresh &= ~start
         self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
-        if self.record:
-            # 11-25: a two-signed potential discounted per tick prices a fall or a death charge that comes later as a smaller loss, and a paused game cannot fall:
-            # the fleet held START down on 15-34% of mountain ticks. Paying the life's record leaves nothing negative ahead to defer; a fall still costs through
-            # the critic (new ground is further away). A death or a power-on starts a new record at the first reading.
-            self.held = np.where(start[None], self.psi[None], np.where(lit[None], np.concatenate([self.held[1:], self.psi[None]]), self.held))
-            self.rec = np.where(start, self.psi, self.rec)
-            floor = self.held.min(0)
-            pay = np.maximum(floor - self.rec, 0.0)
-            self.rec = np.maximum(self.rec, floor)
-            return pay.astype(np.float32)
         return step.astype(np.float32)
 
 
@@ -1063,17 +1044,6 @@ def priced(prices):
     return {"place": 0.0, "wonder": 0.0, "effort": 0.0, "press": 0.0, "still": 0.0} | prices
 
 
-def returns(rew, cut, lid, gamma, ok=None):
-    R, acc = np.zeros(len(rew), np.float32), 0.0
-    for t in range(len(rew) - 1, -1, -1):
-        if t == len(rew) - 1 or cut[t] or lid[t + 1] != lid[t] or (ok is not None and not ok[t]):
-            acc = 0.0
-        else:
-            acc = rew[t + 1] + gamma * acc
-        R[t] = acc
-    return R
-
-
 def parts(net, th, bt, h, P, prices, gamma, track=True):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
@@ -1111,7 +1081,7 @@ def parts(net, th, bt, h, P, prices, gamma, track=True):
             effort = (priced(prices)["effort"] * sw.float() + priced(prices)["press"] * pressed + priced(prices)["still"] * frozen.float()) * lit_now
         r = r - effort
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, rx=r - priced(prices)["wonder"] * awe, disc=gamma * continuing.float(), went=went, awe=awe, effort=effort)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=gamma * continuing.float(), went=went, awe=awe, effort=effort)
 
 
 @torch.no_grad()
