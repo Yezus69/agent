@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import BAND, NAMED, PLACES, Net, Places, Tape, load_net, publish, read_window, renumber, stack_windows, unroll, where_loss, widen, wonders
+from couch.agent.one import HORIZONS, NAMED, PLACES, Net, Places, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, where_loss, widen
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,10 +49,24 @@ NEXT = {"type": "object", "properties": {"star_taken": {"type": "boolean"}, "tak
         "star": {"type": "string"}, "course": {"type": "string"}, "why": {"type": "string"}},
         "required": ["star_taken", "taken", "taken_course", "already_held", "star", "course", "why"], "additionalProperties": False}
 STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
+BAND = 3  # the frontier of the fleet's play: the places at most this far behind the furthest one its reading holds (films; snap's wonder moments)
 
 
 def where_at(logits):
     return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
+
+
+@torch.no_grad()
+def wonders(net, h, pad, P, T):
+    """What the network's own model cannot agree on at each of a window's T trained ticks: the spread of its six guesses of how its state will have changed
+    16 ticks on under the taped pads, and whether those ticks lie inside the window."""
+    L, H = pad.shape[1], max(HORIZONS)
+    rows = torch.arange(P, P + T, device=h.device)
+    with torch.autocast(h.device.type, enabled=False):
+        s = torch.tanh(net.roll_in(h[:, P:P + T].float())).flatten(0, 1)
+        for i in range(H):
+            s = net.roll(pad32(pad[:, (rows + i).clamp(max=L - 1)]).flatten(0, 1), s)
+        return guessed(net, s).var(-2).mean(-1).view(-1, T), (rows + H <= L - 1)[None]
 
 
 def words(s):
@@ -641,7 +655,7 @@ def snap(a):
             h = unroll(net, bt)
         unsure, whole = wonders(net, h.float(), bt["pad"], P, T)
         top, rung = bt["top"][:, P:P + T].long(), bt["rung"][:, P:P + T].long()
-        deep = (top > 0) & (rung >= top - BAND)  # the curiosity pay's own mask: the body's frontier on the goal's ladder
+        deep = (top > 0) & (rung >= top - BAND)  # the body's frontier on the goal's ladder
         unsure = torch.where(whole & bt["lit"][:, P:P + T] & deep, unsure, -float("inf")).cpu().numpy()
         for (actor, tp, b, s0), u in zip(picks, unsure, strict=True):
             for k in range(T):

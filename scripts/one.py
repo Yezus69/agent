@@ -52,7 +52,7 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, wonder=a.wonder_pay, effort=a.effort, press=a.press_cost, still=a.still_cost)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, effort=a.effort, press=a.press_cost, still=a.still_cost)
 
 
 class RecordingWriter:
@@ -649,7 +649,7 @@ def args(argv=None):
     g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
     g.add_argument("--front-cap", type=int, default=20, help="most clips --front keeps a place in one run")
     g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")
-    g.add_argument("--wonder-pay", type=float, default=0.0, help="price a tick of what the network's own model cannot agree on, inside the deepest scene only: six small heads on the rolled latent each forecast how the network's state will have changed 1.6 s on under the pads on the tape (fitted in the learner beside the forecast, on a fixed random view of that change), and a tick is paid their disagreement over its typical value there. The parking spots read lowest (the pit under the lift 0.42 of a running tick), a camera turn on the spot under running (0.75), the tilting bridge and the far bank highest (1.2 to 1.6; R999). Outside the deepest scene the model knows least and nothing is paid, or the fleet would go back out")
+    g.add_argument("--wonder-pay", type=float, default=0.0, help="accepts 0 only: the curiosity pay (a tick paid what the network's own model could not agree on, at the body's frontier on the ladder) is gone (11-25: at the top it was ~90%% of all pay, a rent for staying within 3 places of the furthest reached, paid as much with START down: what it taught was camping)")
     g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
     g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
     g.add_argument("--bs", type=int, default=12)
@@ -681,7 +681,8 @@ def args(argv=None):
     a = ap.parse_args(argv)
     for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),
                      (a.fill != 0, "--fill accepts 0 only: the lean is scaled down to the --step budget, never up to it (the filled lean, 1, is gone)"),
-                     (a.reach != 2, "--reach accepts 2 only: inside the trust region the credit head's advantage is the uncut lambda-return on the run's own and replayed play alike (V-trace's trace there, 0, and the uncut return on fresh play only, 1, are gone)")):
+                     (a.reach != 2, "--reach accepts 2 only: inside the trust region the credit head's advantage is the uncut lambda-return on the run's own and replayed play alike (V-trace's trace there, 0, and the uncut return on fresh play only, 1, are gone)"),
+                     (a.wonder_pay != 0, "--wonder-pay accepts 0 only: the curiosity pay is gone")):
         if bad:
             ap.error(why)
     return a
