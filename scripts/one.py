@@ -150,6 +150,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
+    away = np.zeros(n, np.int64)  # ticks in a row the place reader has called the frame off the way (or the screen was dark)
     ladder, hot = Progress(n), None
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
@@ -233,6 +234,9 @@ def _play(a):
             lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                         torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             went = ladder.step(read[0], lit & (read[1] < 0.5), first, died)
+            away = np.where((lit & (read[1] < 0.5)) | np.asarray(first, bool), 0, away + 1)
+            lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
+            stuck, away[lost] = stuck | lost, 0
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype))
             acc["went"] += float(went.sum())
@@ -244,7 +248,7 @@ def _play(a):
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
-                    jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "lives unreadable"})
+                    jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "off the way" if lost[i] else "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
             env.send(hp)
             for row, i, channel, amount in senses.late(t):
@@ -632,6 +636,7 @@ def args(argv=None):
     g.add_argument("--bold", type=float, default=1.0, help="learning actors, and the hour's frozen control with --reader-from (never an exam): the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
     g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and the learner (its place pay is read at learn time). 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
+    g.add_argument("--lost", type=int, default=0, help="restart a game after this many ticks in a row that the place reader calls off the way (0: never), as a person resets a console when stuck somewhere that leads nowhere. 11-26: 19-28%% of the fleet's bodies trod water in the lake on the castle grounds for the whole hour (the reader says off the way there, the potential is held, nothing is paid or charged and no skill gets them out); a power-on puts a body back on the lawn in a minute")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
