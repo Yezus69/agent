@@ -28,7 +28,6 @@ ROLL = 512
 HORIZONS = (1, 2, 4, 8, 16)
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
-BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
 EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
 JUMP, SURE = 2.5, 10  # a step of the reading further than the rate limit pays in 5 s, held by most readings from SURE ticks before to SURE after, is taken at once
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
@@ -251,7 +250,7 @@ def cooled(odds, temp, floor=0.01):
 class Progress:
     """Each body's progress on the goal's ladder: the place reader's soft reading (the expected place under its odds), eased (EASE_P a tick) and rate-limited
     (RATE places a tick). The pay is the change of that potential, both signs: going back and forth nets nothing, a fall costs what was gained, a brief misread
-    moves little. A power-on or a death starts it again at the first reading (no pay); top is the furthest place since power-on (curiosity's frontier).
+    moves little. A power-on or a death starts it again at the first reading (no pay); top is the furthest place since power-on.
     11-25 (v2): the one-place-at-a-time tracker's steps did not follow height on the mountain (corr 0.00 with height gained over 3 s; look-alike neighbours
     flickered 13 steps on and 12 back a body-minute at the foot), while the eased soft reading did (+0.34, +0.44 on big changes). The actor reads the expected
     place over places on the way only and holds the potential (passes lit False) where "off the way" (0) is the reader's main reading: averaged in, it made
@@ -375,10 +374,10 @@ def settled(soft, on, lid, H=SURE):
     return np.where(n > H, np.nanmedian(np.where((n > 0)[..., None], w, 0.0), -1), np.nan)
 
 
-def repaid(bt, soft, off, home=None, jump=False):
+def repaid(bt, soft, off, home=None):
     lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
-    ahead = settled(soft, lit & (off < 0.5), lid) if jump else None
+    ahead = settled(soft, lit & (off < 0.5), lid)
     ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
     known = rung[:, 0] > 0
     ladder.phi[known] = ladder.psi[known] = rung[known, 0]
@@ -388,7 +387,7 @@ def repaid(bt, soft, off, home=None, jump=False):
         after = (after | died) & ~first[:, j]
         on = lit[:, j] & (off[:, j] < 0.5)
         begins = on & (ladder.fresh | first[:, j] | died)
-        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died, None if ahead is None else ahead[:, j])
+        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died, ahead[:, j])
         born += soft[begins & after, j].tolist()
         after &= ~begins
         if home is not None:
@@ -396,8 +395,8 @@ def repaid(bt, soft, off, home=None, jump=False):
     return torch.as_tensor(went, device=bt["tok"].device), born
 
 
-def reread(net, bt, readable, home=None, reader=None, jump=False):
-    return repaid(bt, *reads(net, bt, readable, reader), home, jump)
+def reread(net, bt, readable, home=None, reader=None):
+    return repaid(bt, *reads(net, bt, readable, reader), home)
 
 
 def renumber(w, b, was=None):
@@ -455,7 +454,7 @@ class Net(nn.Module):
         self.guess = nn.ModuleList(nn.Sequential(nn.Linear(ROLL, 128), nn.GELU(), nn.Linear(128, VIEW)) for _ in range(GUESS))
         self.register_buffer("guess_view", torch.randn(d, VIEW, generator=torch.Generator().manual_seed(7)) / d ** 0.5)
         self.register_buffer("guess_scale", torch.zeros(()))
-        self.register_buffer("guess_mean", torch.zeros(()))
+        self.register_buffer("guess_mean", torch.zeros(()))  # read by nothing since the curiosity pay went (11-26): kept so a checkpoint written now resumes under older code
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
         for m in (self.mem_out, self.eff, self.v[-1], self.u[-1], self.hind[-1], self.out, self.gain):
@@ -668,17 +667,6 @@ def outcomes(bt, rows):
 
 def guessed(net, s):
     return torch.stack([g(s) for g in net.guess], -2)
-
-
-@torch.no_grad()
-def wonders(net, h, pad, P, T):
-    L, H = pad.shape[1], max(HORIZONS)
-    rows = torch.arange(P, P + T, device=h.device)
-    with torch.autocast(h.device.type, enabled=False):
-        s = torch.tanh(net.roll_in(h[:, P:P + T].float())).flatten(0, 1)
-        for i in range(H):
-            s = net.roll(pad32(pad[:, (rows + i).clamp(max=L - 1)]).flatten(0, 1), s)
-        return guessed(net, s).var(-2).mean(-1).view(-1, T), (rows + H <= L - 1)[None]
 
 
 def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None):
@@ -1041,10 +1029,10 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"place": 0.0, "wonder": 0.0, "effort": 0.0, "press": 0.0, "still": 0.0} | prices
+    return {"place": 0.0, "effort": 0.0, "press": 0.0, "still": 0.0} | prices
 
 
-def parts(net, th, bt, h, P, prices, gamma, track=True):
+def parts(net, th, bt, h, P, prices, gamma):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
@@ -1057,21 +1045,8 @@ def parts(net, th, bt, h, P, prices, gamma, track=True):
         lg, held = net.act(still[:, now], ef, bt["since"][:, now]), net.act(h[:, now], ef, bt["since"][:, now])
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
-    went, awe = bt["went"][:, nxt].float() * same, torch.zeros_like(same, dtype=torch.float32)
-    if priced(prices)["wonder"] > 0:
-        with torch.no_grad():
-            unsure, whole = wonders(net, still, pad, P, T)
-            # paid at the body's frontier on the goal's ladder: a place at most BAND behind the furthest it has reached since power-on (11-25 v2: the mask by scene
-            # changes since power-on flipped off and on as game sessions aged; the ladder's frontier needs no clock)
-            top, rung = bt["top"][:, now].long(), bt["rung"][:, now].long()
-            deep = (top > 0) & (rung >= top - BAND) & bt["lit"][:, now] & whole & same
-            if deep.any() and track:
-                net.guess_mean.copy_(unsure[deep].mean() if net.guess_mean == 0 else net.guess_mean.lerp(unsure[deep].mean(), 0.01))
-            change = (bt["tok"][:, 1:].float() - bt["tok"][:, :-1].float()).abs().mean((-3, -2, -1))
-            moved = torch.minimum(change[:, P:P + T], change[:, P - 1:P + T - 1])  # into the next tick and into this one: a pause toggle sits between frozen frames
-            typical = torch.quantile(moved[deep].float(), 0.75) if int(deep.sum()) > 8 else moved.new_ones(())
-            awe = (unsure / net.guess_mean.clamp(min=1e-9)).clamp(max=5.0) * deep * (moved / typical.clamp(min=1e-6)).clamp(max=1.0)
-    r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same + priced(prices)["wonder"] * awe
+    went = bt["went"][:, nxt].float() * same
+    r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same
     effort = torch.zeros_like(r)
     if priced(prices)["effort"] > 0 or priced(prices)["press"] > 0 or priced(prices)["still"] > 0:  # a person's play costs effort: a new stick draw, a button newly pressed, time on a frozen picture
         with torch.no_grad():
@@ -1081,7 +1056,7 @@ def parts(net, th, bt, h, P, prices, gamma, track=True):
             effort = (priced(prices)["effort"] * sw.float() + priced(prices)["press"] * pressed + priced(prices)["still"] * frozen.float()) * lit_now
         r = r - effort
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
-                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=gamma * continuing.float(), went=went, awe=awe, effort=effort)
+                valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=gamma * continuing.float(), went=went, effort=effort)
 
 
 @torch.no_grad()
@@ -1093,18 +1068,16 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None, reach=False, fill=True):
-    """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
-    drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
-    ref = (mask over windows, odds): windows replayed from an earlier run, where
-    the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic.
-    base (odds of a reference network on every row) with step > 0: the anchor's target is base leaned by the credit head, the lean scaled so the target sits
-    `step` nats a decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of
-    re-leaning the odds just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start).
-    fill False: the lean is tilt times the credit head's worth, scaled DOWN to the budget where it exceeds it and never up to it. 11-25: scaled up to fill the
-    budget (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened
-    strong evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09,
-    and the target raised Z 4x in both."""
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None):
+    """The policy, critic and credit losses on a replayed window. A burst's first tick (a forced draw: the actor drew the pad at random) keeps its odds for the
+    off-policy correction, while the credit score reads the policy's own odds there.
+    base (odds of the reference network on every row): the anchor's target is base leaned by the credit head, tilt times its worth (each part capped at `cap`
+    logits), scaled down where the target would sit more than `step` nats a decision from base on average and never up to it, so a part of the pad moves in
+    proportion to the credit head's worth of it: every update moves toward one reference by a bounded step, instead of re-leaning the odds just played by tilt
+    (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start). 11-25: scaled up to fill the budget
+    (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened strong
+    evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09, and the
+    target raised Z 4x in both."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1114,11 +1087,10 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    # reach: on the run's own fresh play inside the trust region (not far, not replayed from an earlier hour, not a rehearsed clip) credit reaches as far as lam lets it;
-    # reach 2: on a window replayed from the last hour as well, where it sits inside the trust region (the far rule moved the rest out of pg). 11-25: on 32 saved
-    # warps the crouch's advantage with the pay at once was +0.73..+0.88 uncut and +0.04..+0.22 under V-trace's cut trace, which is what a third of every batch
-    # (the replay) got; a rehearsed clip stays V-trace's, it was chosen for how it ended
-    near = None if not reach else bt["pg"] if "rp" not in bt or "clip" not in bt else bt["pg"] & ~bt["clip"] & (~bt["rp"] if int(reach) < 2 else True)
+    # inside the trust region (pg: the far rule moved the rest out), on the run's own play and on a window replayed from the last hour alike, credit reaches as far
+    # as lam lets it; a rehearsed clip stays V-trace's, it was chosen for how it ended. 11-25: on 32 saved warps the crouch's advantage with the pay at once was
+    # +0.73..+0.88 uncut and +0.04..+0.22 under V-trace's cut trace, which is what a third of every batch (the replay) got
+    near = bt["pg"] & ~bt["clip"] if "clip" in bt else bt["pg"]
     vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(forced(mu[..., NA]), rho * valid, vm))
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
@@ -1126,8 +1098,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own_odds = probs(q["held"], net.floor).detach()
     burst = logged & q["sw"] & ((mu[..., NA] - DRAWN).abs() < 1e-3)
     played = torch.where(logged[..., None], torch.where(burst[..., None], torch.cat([own_odds[..., :NA], mu[..., NA:]], -1), mu if plain is None else plain.float()), own_odds)
-    if ref is not None:
-        played = torch.where(ref[0][:, None, None], ref[1].float(), played)
     drew = q["sw"].float()
     drawn = torch.cat([F.one_hot(q["a"][..., 0].long(), STICK).float(), (q["a"][..., 1:1 + NB] > 0).float()], -1)
     # a button's score is the draw less the odds it was drawn with: on a boldly drawn tape the taped (tempered) odds, not the policy's own taken back out of them
@@ -1138,19 +1108,15 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own = dm * bt["pg"][:, None]
     l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
     lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
-    d_st = {}
-    if base is not None and step > 0:
-        base = base.float()
-        with torch.no_grad():
-            k = torch.ones((), device=lean.device)
-            for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
-                got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
-                k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0 if fill else 1.0)
-            lean = (lean * k).clamp(-cap, cap)
-            d_st |= {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
-        kl = kl_probs(tilted(base, lean), q["held"], net.floor)
-    else:
-        kl = kl_probs(tilted(played, lean), q["held"], net.floor)
+    base = base.float()
+    with torch.no_grad():
+        k = torch.ones((), device=lean.device)
+        for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
+            got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
+            k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=1.0)
+        lean = (lean * k).clamp(-cap, cap)
+        d_st = {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
+    kl = kl_probs(tilted(base, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     buttons, cells = sunk(q["lg"], net.floor)
@@ -1161,14 +1127,10 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
               "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
-              "adv_sd_batch": float(adv[(own if reach else dm) > 0].std()) if int(((own if reach else dm) > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
+              "adv_sd_batch": float(adv[own > 0].std()) if int((own > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
-        if ref is not None:
-            dr = dm * ref[0][:, None].float()
-            st["kl_ref"], st["replayed"] = float(torch.where(dr > 0, kl, 0.0).sum() / dr.sum().clamp(min=1.0)), float(dr.sum())
         st["went"] = float((q["went"] * vm).sum() / nv) * 600
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
-        st["awe"] = float((q["awe"] * vm).sum() / nv)
         st["effort"] = float((q["effort"] * vm).sum() / nv)
         st["sunk"], st["sunk_stick"] = float(l_alive), float(l_cells)
     return loss, st

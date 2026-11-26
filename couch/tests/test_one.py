@@ -7,9 +7,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from couch.agent.one import (BAND, BINS, CREDIT, DEPTH, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, OUTCOMES, STICK, WORLD, Cache,
-                             Kept, Net, Places, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, parts, pick_windows,
-                             policy, probs, read_window, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
+from couch.agent.one import (BINS, CREDIT, DEPTH, EFF, EVENTS, FIELDS, GRID, HORIZONS, K, NA, NB, NMEM, NSC, OUTCOMES, STICK, WORLD, Cache,
+                             Kept, Net, Places, Tape, TwoHot, forecast_loss, forecast_pairs, kl_probs, load_net, logp, logp_probs, mem_tick, outcomes, own_policy, parts,
+                             pick_windows, policy, probs, read_window, rewards, rl_loss, sample, stack_windows, step, tilted, unroll, vtrace)
 from couch.agent.one import credited
 from couch.agent.one import EASE_P, PLACES, RATE, Progress, where_loss
 
@@ -340,19 +340,20 @@ def test_the_forecast_teaches_the_body_the_reward_teaches_the_critic_and_the_cre
     assert all(f"f{k}" in st and f"c{k}" in st for k in HORIZONS[:4]) and st["f_var"] > 0
     heads["credit"] = net.u[2].weight
     bt["mu"][..., :STICK] = 1 / STICK
-    loss, st = rl_loss(net, th, bt, h, P, PRICES)
+    base = own_policy(net, bt, P).roll(1, -2)  # a reference network's odds on the same ticks
+    loss, st = rl_loss(net, th, bt, h, P, PRICES, base=base)
     grads = torch.autograd.grad(loss, list(body.values())[:4] + list(heads.values()), allow_unused=True, retain_graph=True)
     assert all(g is not None and float(g.abs().sum()) > 0 for g in grads) and st["r_sum"] == 50.0 and st["u_loss"] > 0
-    unanchored = rl_loss(net, th, bt, h, P, PRICES, kl_w=0.0)[0]
+    unanchored = rl_loss(net, th, bt, h, P, PRICES, kl_w=0.0, base=base)[0]
     grads = torch.autograd.grad(unanchored, list(body.values())[:4] + list(heads.values()), allow_unused=True)
     assert all(g is None or not g.any() for g in grads[:4]) and all(g is not None and float(g.abs().sum()) > 0 for g in grads[4:])
     with torch.no_grad():
         net.u[2].bias.fill_(0.3)
-    leaned = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0)[1]
-    assert abs(leaned["kl"] - leaned["kl_played"]) > 0.1
+    leaned = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, base=base)[1]
+    assert abs(leaned["kl_step"] - 0.1) < 0.02 and leaned["lean_k"] < 1  # the credit head leans the target off the reference, as far as the budget lets it
     bt["pg"][:] = False
-    blind = rl_loss(net, th, bt, unroll(net, bt), P, PRICES, ent_w=0.0)[1]
-    assert blind["u_loss"] == 0 and abs(blind["kl"] - blind["kl_played"]) < 1e-4
+    blind = rl_loss(net, th, bt, unroll(net, bt), P, PRICES, ent_w=0.0, base=base)[1]
+    assert blind["u_loss"] == 0 and blind["kl_step"] < 1e-6  # play that is not the policy's own leans nothing: the target is the reference's odds
 
 
 def test_a_shuffled_pad_is_another_anchors_pad():
@@ -420,7 +421,7 @@ def test_an_objective_outlives_the_ring_and_its_rehearsal_ends_at_the_award(tmp_
     assert len(win["lit"]) == P + T + 1 and not win["lit"][:P + T - 4].any() and win["lit"][-5:].all() and (win["lid"][:P + T - 4] == -1).all() and not win["m0"].any()
     bt = {k: torch.as_tensor(v) for k, v in stack_windows([win, win]).items()}
     net = Net("S")
-    assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, PRICES)[0].isfinite()
+    assert rl_loss(net, TwoHot(), bt, unroll(net, bt), P, PRICES, base=own_policy(net, bt, P))[0].isfinite()
 
 
 def test_hindsight_names_the_drawn_pad_from_a_later_frame_and_teaches_the_eyes_through_that_frame():
@@ -457,12 +458,13 @@ def test_when_nothing_is_paid_the_policy_is_not_credited_with_the_critics_noise(
         net.u[2].bias.fill_(0.3)
         bt["mu"][..., :STICK] = 1 / STICK
         nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0)
-        st = rl_loss(net, th, bt, h, P, nothing, ent_w=0.0, adv_sd=1e-6)[1]
-        assert st["r_sum"] == 0 and st["adv_sd_batch"] > 0 and abs(st["kl"] - st["kl_played"]) < 1e-4
-        quiet = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=1e-6)[1]
-        assert quiet["r_sum"] == 0 and quiet["u_loss"] < (40 * quiet["adv_sd_batch"] / (0.05 * 0.1)) ** 2 and abs(quiet["kl"] - quiet["kl_played"]) > 0.1
+        base = own_policy(net, bt, P)
+        st = rl_loss(net, th, bt, h, P, nothing, ent_w=0.0, adv_sd=1e-6, base=base)[1]
+        assert st["r_sum"] == 0 and st["adv_sd_batch"] > 0 and st["kl_step"] < 1e-6  # nothing priced: no lean, the target is the reference's odds
+        quiet = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=1e-6, base=base)[1]
+        assert quiet["r_sum"] == 0 and quiet["u_loss"] < (40 * quiet["adv_sd_batch"] / (0.05 * 0.1)) ** 2 and quiet["kl_step"] > 0.05
         bt["ev"][0, P + 5, 0] = 1
-        paid = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=5.0)[1]
+        paid = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, adv_sd=5.0, base=base)[1]
         assert paid["r_sum"] == 50.0 and paid["u_loss"] > 1e-3
 
 
@@ -478,6 +480,7 @@ def test_the_learner_keeps_an_objective_it_finds_on_a_tape_rehearses_it_and_resu
     for t in range(260):
         tick(tp, t, tok=rng.integers(-90, 90, (2, *GRID, K), dtype=np.int8), fresh=t % 3 == 0)
     tp.pay(200, 1, EVENTS.index("objective"))
+    tp.mu[:] = np.r_[np.full(STICK, 1 / STICK), np.full(NB, 0.5), 0.25]  # the odds a fresh network plays with: its windows sit inside the trust region
     tp.meta["closed"] = True
     tp.write_meta()
     common = ["--learn", "1", "--device", "cpu", "--pool", str(pool), "--burn", "48", "--T", "8", "--bs", "8", "--ratio", "100", "--log-every", "0"]
@@ -823,7 +826,7 @@ def test_retiring_frontier_clips_under_a_drawing_learner_never_breaks_its_batch(
     assert len(front) == 0 and front.window(np.random.default_rng(0), 4, 4, ready)["lit"].shape[0] == 9
 
 
-def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_reads_the_policys_own():
+def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_credit_score_reads_the_policys_own():
     from couch.agent.one import DRAWN
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
@@ -849,38 +852,17 @@ def test_a_bursts_first_tick_keeps_its_odds_for_the_correction_while_the_anchor_
         w["mu"][:, P:P + T] = mu.to(torch.float16).float()
         with torch.no_grad():
             q = parts(net, th, w, h, P, PRICES, 0.995)
-            return rl_loss(net, th, w, h, P, PRICES, kl_w=1.0, ent_w=0.0, tilt=0.0, q=q)[1], q
+            return rl_loss(net, th, w, h, P, PRICES, kl_w=1.0, ent_w=0.0, tilt=0.0, q=q, base=own)[1], q
 
     uniform = torch.full((STICK,), 1.0 / STICK)
     st, q = run(uniform, DRAWN)
     s_pi = policy(q["lg"][b, j])[2]
     want = float(s_pi * own[b, j, cell] * (1 - own[b, j, STICK:NA]).prod() * STICK / DRAWN)
     assert st["bursts"] == 1.0 and abs(st["burst_rho"] - want) / want < 0.03 and st["burst_rho"] < 0.5
-    st_own, _ = run(own[b, j, :STICK], DRAWN)
-    assert abs(st_own["kl"] - st["kl"]) < 1e-6 and st["kl"] < 1e-3
+    st_own, _ = run(own[b, j, :STICK], DRAWN)  # the odds the credit's score is taken against (kl_played reads them) are the policy's own at a burst
+    assert abs(st_own["kl_played"] - st["kl_played"]) < 1e-6 and st["kl_played"] < 1e-3
     st_plain, _ = run(uniform, 0.6)
-    assert st_plain["bursts"] == 0.0 and st_plain["kl"] > st["kl"] + 1e-3
-
-
-def test_replayed_play_of_an_earlier_run_holds_the_policy_to_the_start_networks_odds_with_no_lean_and_keeps_its_taped_odds_for_the_correction():
-    torch.manual_seed(0)
-    net, th = lively(Net("S", ctx=32)), TwoHot()
-    torch.nn.init.normal_(net.u[-1].weight, std=0.005)  # a credit head that leans
-    P, T = EFF, 24
-    bt = random_window(2, P + T + 1)
-    with torch.no_grad():
-        h = unroll(net, bt)
-        q = parts(net, th, bt, h, P, PRICES, 0.995)
-        own = probs(q["held"], net.floor)
-    start = torch.roll(own, 1, dims=-2)  # another network's odds on the same ticks
-    rp = torch.tensor([False, True])
-    bt["pg"] = ~rp
-    base = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q)[1]
-    st = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, ref=(rp, start))[1]
-    assert st["rho_mean"] == base["rho_mean"] and st["v_loss"] == base["v_loss"]  # the taped odds still correct the critic
-    want = kl_probs(start[1], q["held"][1], net.floor)[q["valid"][1] & q["f"][1]].mean()
-    assert abs(st["kl_ref"] - float(want)) < 1e-4  # no lean there: the target is the start network's odds
-    assert st["kl_ref"] > 0.05 and abs(st["kl"] - base["kl"]) > 1e-3
+    assert st_plain["bursts"] == 0.0 and st_plain["kl_played"] > st["kl_played"] + 1e-3
 
 
 def test_the_teacher_refines_the_place_where_the_fleet_stalls_its_frames_go_back_to_it_and_a_learner_keeps_its_place_reading(tmp_path):
@@ -936,7 +918,7 @@ def test_the_learner_pays_the_steps_the_actor_took_on_the_ladder_at_the_place_pr
     q = parts(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0}, 0.995)
     assert float(q["r"][0, 9]) == 2.0 and float(q["r"][0, 19]) == -2.0 and float(q["r"][0].abs().sum()) == 4.0 and float(q["r"][1].abs().sum()) == 0
     assert float(parts(net, TwoHot(), bt, h, SPAN, star_only, 0.995)["r"].abs().sum()) == 0
-    assert rl_loss(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0})[1]["went_abs"] > 0
+    assert rl_loss(net, TwoHot(), bt, h, SPAN, star_only | {"place": 2.0}, base=own_policy(net, bt, SPAN))[1]["went_abs"] > 0
 
 
 def test_pause_frames_get_half_of_the_off_the_way_draws(tmp_path):
@@ -997,83 +979,37 @@ def test_placed_frames_of_the_goal_teach_the_place_reading_drawn_evenly_over_the
 def test_the_credit_head_names_the_drawn_button_that_was_paid_and_the_anchor_leans_only_its_odds():
     P, T = EFF, 40
     learned = {}
-    for name in ("paid when A is drawn", "the same pay at other ticks"):
-        torch.manual_seed(0)
-        net, th = lively(Net("S", ctx=32)), TwoHot()
-        with torch.no_grad():
-            net.v[2].weight.zero_()
-        bt = random_window(4, P + T + 1)
-        bt["fresh"][:] = True
-        pay = (bt["pad"][:, P:P + T, 1] > 0).float() / 50
-        bt["ev"][:, P + 1:P + T + 1, 0] = pay if name == "paid when A is drawn" else pay[:, torch.randperm(T, generator=torch.Generator().manual_seed(1))]
-        h = unroll(net, bt).detach()
-        opt = torch.optim.Adam(net.u.parameters(), 1e-2)
-        for _ in range(300):
-            opt.zero_grad()
-            rl_loss(net, th, bt, h, P, PRICES, lam=0.0, kl_w=0.0, ent_w=0.0)[0].backward()
-            opt.step()
-        with torch.no_grad():
-            q = parts(net, th, bt, h, P, PRICES, 0.995)
-        learned[name] = q["u"].mean((0, 1))
-        if name == "paid when A is drawn":
-            played = bt["mu"][:, P:P + T].float()
-            leaned = tilted(played, 2.0 * q["u"])
-    u, shuffled = learned["paid when A is drawn"], learned["the same pay at other ticks"]
-    others = torch.cat([u[:STICK], u[STICK + 1:NA]])
-    assert u[STICK] > 0.6 and others.abs().max() < 0.3 and shuffled[STICK].abs() < 0.3, (u, shuffled)
+    for clip in (True, False):  # a rehearsed clip's V-trace target (one tick here), and the uncut return the run's own play gets (a tick of later pay more)
+        for name in ("paid when A is drawn", "the same pay at other ticks"):
+            torch.manual_seed(0)
+            net, th = lively(Net("S", ctx=32)), TwoHot()
+            with torch.no_grad():
+                net.v[2].weight.zero_()
+            bt = random_window(4, P + T + 1)
+            bt["fresh"][:] = True
+            if clip:
+                bt["clip"] = torch.ones(4, dtype=torch.bool)
+            pay = (bt["pad"][:, P:P + T, 1] > 0).float() / 50
+            bt["ev"][:, P + 1:P + T + 1, 0] = pay if name == "paid when A is drawn" else pay[:, torch.randperm(T, generator=torch.Generator().manual_seed(1))]
+            h = unroll(net, bt).detach()
+            base = own_policy(net, bt, P)
+            opt = torch.optim.Adam(net.u.parameters(), 1e-2)
+            for _ in range(300):
+                opt.zero_grad()
+                rl_loss(net, th, bt, h, P, PRICES, lam=0.0, kl_w=0.0, ent_w=0.0, base=base)[0].backward()
+                opt.step()
+            with torch.no_grad():
+                q = parts(net, th, bt, h, P, PRICES, 0.995)
+            learned[clip, name] = q["u"].mean((0, 1))
+            if clip and name == "paid when A is drawn":
+                played = bt["mu"][:, P:P + T].float()
+                leaned = tilted(played, 2.0 * q["u"])
+    for clip in (True, False):
+        u, shuffled = learned[clip, "paid when A is drawn"], learned[clip, "the same pay at other ticks"]
+        others = torch.cat([u[:STICK], u[STICK + 1:NA]]) if clip else u[STICK + 1:NA]  # the uncut return's later tick of pay, over 160 draws, is noise on the stick's cells
+        assert u[STICK] > 0.6 and others.abs().max() < 0.3 and shuffled[STICK].abs() < 0.3, (clip, u, shuffled)
     assert (leaned[..., STICK] > played[..., STICK] + 0.1).all() and (leaned[..., STICK + 1:NA] - played[..., STICK + 1:NA]).abs().max() < 0.15
     assert torch.allclose(leaned[..., :STICK].sum(-1), torch.ones(4, T), atol=1e-5) and torch.equal(tilted(played, torch.zeros_like(q["u"]))[..., STICK:], played[..., STICK:].clamp(1e-4, 1 - 1e-4))
-
-
-def test_the_wonder_pay_is_withheld_where_the_picture_does_not_move():
-    torch.manual_seed(0)
-    net, th = lively(Net("S", ctx=32)), TwoHot()
-    B, L = 2, 4 * SPAN
-    bt = random_window(B, L)
-    bt["rung"], bt["top"] = torch.full((B, L), 9, dtype=torch.int8), torch.full((B, L), 9, dtype=torch.int8)
-    still = slice(L // 2, L // 2 + 20)
-    bt["tok"][0, still] = bt["tok"][0, L // 2 - 1]
-    bt["tok"][1, L // 2:L // 2 + 30] = bt["tok"][1, L // 2 - 1]
-    bt["tok"][1, L // 2 + 10] = bt["tok"][1, L // 2 + 10] - 50
-    bt["tok"][1, L // 2 + 11:L // 2 + 30] = bt["tok"][1, L // 2 + 10]
-    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=0.5, wonder=1.0)
-    with torch.no_grad():
-        h = unroll(net, bt)
-        net.guess_mean.fill_(1.0)
-        q = parts(net, th, bt, h, SPAN, star, 0.995)
-    T = q["awe"].shape[1]
-    frozen_rows = [j for j in range(T) if L // 2 <= SPAN + j < L // 2 + 19]
-    moving_rows = [j for j in range(T - 16) if not (L // 2 - 1 <= SPAN + j < L // 2 + 20)]
-    assert len(frozen_rows) > 5 and float(q["awe"][0, frozen_rows].abs().max()) == 0.0
-    assert float(q["awe"][0, moving_rows].min()) > 0
-    toggle = [j for j in range(T) if L // 2 + 9 <= SPAN + j <= L // 2 + 11]
-    assert len(toggle) == 3 and float(q["awe"][1, toggle].abs().max()) == 0.0
-
-
-def test_the_wonder_pay_is_paid_in_a_band_at_the_frontier_of_each_bodys_own_progress_on_the_ladder():
-    torch.manual_seed(0)
-    net, th = lively(Net("S", ctx=32)), TwoHot()
-    B, L = 2, 4 * SPAN
-    bt = random_window(B, L)
-    bt["top"] = torch.full((B, L), 9, dtype=torch.int8)
-    bt["rung"] = torch.full((B, L), 9, dtype=torch.int8)
-    bt["rung"][0, L // 2:] = 9 - BAND - 1
-    bt["rung"][1, :] = 9 - BAND
-    star = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=0.5, wonder=1.0)
-    with torch.no_grad():
-        h = unroll(net, bt)
-        net.guess_mean.fill_(1.0)
-        q = parts(net, th, bt, h, SPAN, star, 0.995)
-    T = q["awe"].shape[1]
-    behind = [j for j in range(T - 16) if SPAN + j >= L // 2]
-    ahead = [j for j in range(T - 16) if SPAN + j < L // 2 - 1]
-    assert BAND == 3 and behind and ahead and float(q["awe"][0, behind].abs().max()) == 0.0 and float(q["awe"][0, ahead].min()) > 0
-    assert float(q["awe"][1, :T - 16].min()) > 0  # BAND places behind still pays
-    bt["top"][:] = 0
-    bt["rung"][:] = 0
-    with torch.no_grad():
-        q0 = parts(net, th, bt, h, SPAN, star, 0.995)
-    assert float(q0["awe"].abs().max()) == 0.0  # nothing is paid before the ladder reads a place
 
 
 def test_windows_are_drawn_more_often_where_the_ladder_place_is_rare_in_play(tmp_path):
@@ -1125,7 +1061,7 @@ def test_progress_pays_the_change_of_the_eased_soft_reading_rate_limited_and_sta
 def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were_played_with():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
-    torch.nn.init.normal_(net.u[-1].weight, std=0.01)
+    torch.nn.init.normal_(net.u[-1].weight, std=0.02)  # a credit head whose lean is over either budget
     P, T = EFF, 24
     bt = random_window(2, P + T + 1)
     with torch.no_grad():
@@ -1134,16 +1070,14 @@ def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were
         base = torch.roll(probs(q["held"], net.floor), 2, dims=-2)
     a = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.05)[1]
     b = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.2)[1]
-    assert abs(a["kl_step"] - 0.05) < 0.01 and abs(b["kl_step"] - 0.2) < 0.04 and b["lean_k"] > a["lean_k"]
+    assert abs(a["kl_step"] - 0.05) < 0.01 and abs(b["kl_step"] - 0.2) < 0.04 and a["lean_k"] < b["lean_k"] < 1
     bt2 = dict(bt, mu=bt["mu"].clone())
     bt2["mu"][..., :STICK] = torch.softmax(torch.randn(bt["mu"][..., :STICK].shape), -1)  # other played odds: the target does not move
     c = rl_loss(net, th, bt2, h, P, PRICES, ent_w=0.0, q=q, base=base, step=0.05)[1]
     assert abs(c["kl"] - a["kl"]) < 1e-5 and abs(c["kl_base"] - a["kl_base"]) < 1e-6
-    off = rl_loss(net, th, bt2, h, P, PRICES, ent_w=0.0, q=q)[1]
-    assert abs(off["kl"] - a["kl"]) > 1e-3 and "lean_k" not in off  # without a reference the old rule leans the played odds
 
 
-def test_an_unfilled_lean_is_scaled_down_to_the_budget_and_never_up_to_it():
+def test_the_lean_is_scaled_down_to_the_budget_and_never_up_to_it():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
     torch.nn.init.normal_(net.u[-1].weight, std=0.01)
@@ -1153,14 +1087,12 @@ def test_an_unfilled_lean_is_scaled_down_to_the_budget_and_never_up_to_it():
         h = unroll(net, bt)
         q = parts(net, th, bt, h, P, PRICES, 0.995)
         base = torch.roll(probs(q["held"], net.floor), 2, dims=-2)
-    natural = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=50.0, fill=False)[1]
+    natural = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=50.0)[1]
     assert natural["lean_k"] == 1.0 and natural["kl_step"] < 50.0  # a budget the lean does not reach: the lean is tilt times the worth, as it stands
-    filled = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=4 * natural["kl_step"])[1]
-    loose = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=4 * natural["kl_step"], fill=False)[1]
-    assert filled["lean_k"] > 1.2 and loose["lean_k"] == 1.0 and abs(loose["kl_step"] - natural["kl_step"]) < 1e-6
-    tight = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=natural["kl_step"] / 4, fill=False)[1]
-    same = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=natural["kl_step"] / 4)[1]
-    assert tight["lean_k"] < 0.8 and abs(tight["lean_k"] - same["lean_k"]) < 1e-6 and abs(tight["kl"] - same["kl"]) < 1e-6  # over the budget both scale down alike
+    loose = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=4 * natural["kl_step"])[1]
+    assert loose["lean_k"] == 1.0 and abs(loose["kl_step"] - natural["kl_step"]) < 1e-6  # never scaled up to the budget
+    tight = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=natural["kl_step"] / 4)[1]
+    assert tight["lean_k"] < 0.8 and abs(tight["kl_step"] / (natural["kl_step"] / 4) - 1) < 0.2  # over the budget it is scaled down to it
 
 
 def test_a_new_draw_a_new_press_and_a_frozen_picture_cost_effort_when_asked():
@@ -1203,6 +1135,19 @@ def test_the_optimizer_carries_over_from_a_checkpoint_saved_with_imagination_gro
     short = {"state": saved["state"], "param_groups": saved["param_groups"][:2]}
     with pytest.raises(ValueError):
         carry_opt(short, torch.optim.Adam([{"params": g, "lr": 1e-4} for g in groups]))
+
+
+def test_the_learners_flags_default_to_the_one_rule_and_refuse_the_rules_it_replaced(capsys):
+    from scripts.one import args
+    rule = dict(step=0.1, lean_cap=3.0, fill=0, reach=2, repay=2, wonder_pay=0.0, place_pay=0.5, effort=0.0005, press_cost=0.001, still_cost=0.007, alive=3e-4, alive_stick=1e-4,
+                ent=1e-3, rare=0.5, replay_share=0.33, ratio=8.0, front=20.0)
+    a = args(["--run", "x", "--learn", "1"])
+    assert {k: getattr(a, k) for k in rule} == rule
+    assert args(["--run", "x", "--step", "0.05", "--lean-cap", "3", "--fill", "0", "--reach", "2", "--repay", "2", "--wonder-pay", "0"]).step == 0.05  # the rule spelled out is accepted
+    for flag, value in (("--step", "0"), ("--step", "-0.1"), ("--fill", "1"), ("--reach", "0"), ("--reach", "1"), ("--wonder-pay", "0.01"), ("--repay", "0"), ("--repay", "1"), ("--repay", "3")):
+        with pytest.raises(SystemExit):
+            args(["--run", "x", flag, value])
+        assert flag in capsys.readouterr().err
 
 
 def test_a_renumbered_ladder_carries_the_place_reading_and_every_per_place_count_by_name():
@@ -1278,7 +1223,7 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     net = SimpleNamespace(where=Reads())
     L = 420
     seen = np.zeros((3, L), np.int64)
-    seen[0] = np.r_[np.full(140, 3), np.full(140, 5), np.full(140, 2)]                       # a climb of two places, then a fall of three
+    seen[0] = np.r_[np.full(140, 3), np.full(140, 5), np.full(140, 3)]                       # a climb of two places, then a fall of two: steps the rate limit pays
     seen[1] = np.r_[np.full(200, 6), np.full(220, 4)]                                        # dies at 6 on row 199, begins again at 4
     seen[2] = np.r_[np.full(100, 0), np.full(320, 9)]                                        # a window padded on the left: its life begins at row 100
     lit, first, cut, lid = np.ones((3, L), bool), np.zeros((3, L), bool), np.zeros((3, L), bool), np.zeros((3, L), np.int32)
@@ -1291,7 +1236,7 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     went, born = reread(net, bt, readable, home=4.0)
     actor = Progress(1)
     want = np.array([float(actor.step(np.array([float(k)]), np.array([True]), np.array([False]), np.array([False]))[0]) for k in seen[0]])
-    assert np.allclose(went[0].numpy(), want, atol=1e-6) and abs(float(went[0].sum()) + 1.0) < 1e-3
+    assert np.allclose(went[0].numpy(), want, atol=1e-6) and abs(float(went[0].sum())) < 1e-3
     assert abs(float(went[1, 199]) + 2.0) < 1e-3 and float(went[1, :199].abs().sum()) == 0 and float(went[1, 200:].abs().sum()) == 0 and born == [4.0]
     assert float(went[2].abs().sum()) == 0
     free, seen_after = reread(net, bt, readable)
@@ -1302,19 +1247,20 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     owed = {k: v[:1, 150:].clone() for k, v in bt.items()}                                    # a window that begins while the potential still trails its reading: the tape's place at its first tick
     owed["rung"][:, 0] = 3                                                                    # is where the potential starts, so the climb from 3 to 5 that the tape had only begun to pay is still paid
     paid, _ = reread(net, owed, readable)
-    assert abs(float(paid[0, :130].sum()) - 2.0) < 1e-3 and abs(float(paid[0].sum()) + 1.0) < 1e-3
+    assert abs(float(paid[0, :130].sum()) - 2.0) < 1e-3 and abs(float(paid[0].sum())) < 1e-3
     blind, _ = reread(net, {k: v[:1, 150:] for k, v in bt.items()}, readable)
     assert float(blind[0, :130].abs().sum()) == 0                                             # with no place on tape there, the window begins at its own first reading
     seen[0] = np.r_[np.full(140, 3), np.full(140, 9), np.full(140, 5)]                       # a warp of six places, then a fall of four
     seen[0, 60:66] = 9                                                                       # and before it a misread of the far place for six ticks
     seen[1] = np.r_[np.full(200, 9), np.full(220, 4)]                                        # dies high: the reading after the death is another life's
     tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
-    slow, _ = reread(net, bt, readable, home=4.0)
-    fast, _ = reread(net, bt, readable, home=4.0, jump=True)
+    fast, _ = reread(net, bt, readable, home=4.0)
+    actor = Progress(1)
+    slow = np.array([float(actor.step(np.array([float(k)]), np.array([True]), np.array([False]), np.array([False]))[0]) for k in seen[0, :140]])
     assert abs(float(fast[0, 140]) - 6.0) < 1e-6 and abs(float(fast[0, 280]) + 4.0) < 1e-6 and float(fast[0, 141:280].abs().sum()) < 1e-6  # each step whole, on the tick the reading changes
-    assert float(slow[0, 140:160].sum()) < 1.01 and abs(float(slow[0].sum()) - float(fast[0].sum())) < 1e-3                               # which the rate limit spread over seconds; the sum is the same
-    assert np.allclose(fast[0, :140].numpy(), slow[0, :140].numpy()) and float(fast[0, 60:80].abs().max()) <= 0.0501                      # a short misread is no step
-    assert np.allclose(fast[1].numpy(), slow[1].numpy()) and abs(float(fast[1, 199]) + 5.0) < 1e-3                                         # a death is charged as before: no step is read across it
+    assert abs(float(fast[0].sum()) - 2.0) < 1e-3                                                                                           # the sum is the potential's change, 3 to 5
+    assert np.allclose(fast[0, :140].numpy(), slow, atol=1e-6) and float(fast[0, 60:80].abs().max()) <= 0.0501                            # a short misread is no step: the actor's pay
+    assert abs(float(fast[1, 199]) + 5.0) < 1e-3 and float(fast[1, :199].abs().sum()) == 0 and float(fast[1, 200:].abs().sum()) == 0       # a death is charged as before: no step is read across it
 
 
 def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_new_placement_reads_at_once(tmp_path):
@@ -1421,34 +1367,28 @@ def test_a_pay_two_seconds_after_a_decision_reaches_it_inside_the_trust_region_w
     bt = random_window(2, P + T + 1)
     bt["ev"][:, P + 16, 0] = 1
     bt["pg"][1] = False
+    flags = lambda rp, clip: {"rp": torch.tensor(rp), "clip": torch.tensor(clip)}  # replayed from the last hour; a rehearsed clip
     with torch.no_grad():
         h = unroll(net, bt)
         q = parts(net, th, bt, h, P, PRICES, 0.995)
-        as_run, reached = (rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, reach=x)[1] for x in (False, True))
+        base = probs(q["held"], net.floor)
+        cut, reached = (rl_loss(net, th, bt | flags([False, False], [x, x]), h, P, PRICES, ent_w=0.0, q=q, base=base)[1] for x in (True, False))
         bt["pg"][:] = False
-        outside = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
-        both_out = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q)[1]
-    assert as_run["v_loss"] == reached["v_loss"] and reached["adv_sd_batch"] != as_run["adv_sd_batch"] and reached["u_loss"] != as_run["u_loss"]  # the learner's loss: the critic's part unmoved, the credit's moved
-    assert outside["adv_sd_batch"] == 0 and outside["u_loss"] == both_out["u_loss"] and outside["v_loss"] == both_out["v_loss"]  # no window the credit is fitted on: its spread is not read
-    # the run's own fresh play only: a window replayed from an earlier hour and a rehearsed clip keep V-trace's advantage, and a boldly drawn tape's buttons are
-    # scored against the odds they were drawn with, whatever the policy's own odds taken back out of them are
+        outside = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base)[1]
+    assert cut["v_loss"] == reached["v_loss"] and reached["adv_sd_batch"] != cut["adv_sd_batch"] and reached["u_loss"] != cut["u_loss"]  # the learner's loss: the critic's part unmoved, the credit's moved
+    assert outside["adv_sd_batch"] == 0 and outside["u_loss"] == 0  # no window the credit is fitted on: its spread is not read
+    # inside the trust region a window replayed from the last hour is credited as the run's own play is; a rehearsed clip keeps V-trace's advantage, and a boldly
+    # drawn tape's buttons are scored against the odds they were drawn with, whatever the policy's own odds taken back out of them are
     from couch.agent.one import cooled
     bt["pg"][:] = True
     with torch.no_grad():
         bt["mu"][:, P:P + T] = probs(q["held"], net.floor)
         bt["mu"][:, P:P + T, :STICK] = bt["mu"][:, P:P + T, :STICK].roll(5, -1)  # the taped stick odds are another network's, so V-trace cuts at every redraw
         q = parts(net, th, bt, h, P, PRICES, 0.995)
-        off, on = (rl_loss(net, th, bt | {"rp": torch.zeros(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=x)[1] for x in (False, True))
-        old = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
-        clip = rl_loss(net, th, bt | {"rp": torch.zeros(2, dtype=torch.bool), "clip": torch.ones(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
-        one = rl_loss(net, th, bt | {"rp": torch.tensor([True, False]), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=True)[1]
-        cool = [rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, plain=cooled(bt["mu"][:, P:P + T], torch.full((2, T), t), net.floor))[1]["u_loss"] for t in (1.3, 2.0)]
-    assert on["u_loss"] != off["u_loss"] and old["u_loss"] == off["u_loss"] and clip["u_loss"] == off["u_loss"] and one["u_loss"] not in (off["u_loss"], on["u_loss"])
-    assert cool[0] == cool[1] == off["u_loss"]
-    # reach 2: a window replayed from the last hour inside the trust region is credited as the fresh play is; a rehearsed clip still keeps V-trace's
-    with torch.no_grad():
-        two = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
-        two_clip = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.ones(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
+        own, replayed, clip, one = (rl_loss(net, th, bt | flags(r, c), h, P, PRICES, ent_w=0.0, q=q, base=base)[1]
+                                    for r, c in (([False, False], [False, False]), ([True, True], [False, False]), ([False, False], [True, True]), ([False, False], [True, False])))
+        cool = [rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, plain=cooled(bt["mu"][:, P:P + T], torch.full((2, T), t), net.floor))[1]["u_loss"] for t in (1.3, 2.0)]
         bt["pg"][:] = False
-        two_far = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
-    assert two["u_loss"] == on["u_loss"] and two_clip["u_loss"] == off["u_loss"] and two_far["adv_sd_batch"] == 0  # and a far window is outside either way
+        far = rl_loss(net, th, bt | flags([True, True], [False, False]), h, P, PRICES, ent_w=0.0, q=q, base=base)[1]
+    assert replayed["u_loss"] == own["u_loss"] and clip["u_loss"] != own["u_loss"] and one["u_loss"] not in (own["u_loss"], clip["u_loss"]) and clip["v_loss"] == own["v_loss"]
+    assert cool[0] == cool[1] == own["u_loss"] and far["adv_sd_batch"] == 0  # and a window the far rule moved out is outside
