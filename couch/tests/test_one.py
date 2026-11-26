@@ -1141,6 +1141,26 @@ def test_the_anchor_leans_one_reference_by_a_bounded_step_whatever_the_odds_were
     assert abs(off["kl"] - a["kl"]) > 1e-3 and "lean_k" not in off  # without a reference the old rule leans the played odds
 
 
+def test_an_unfilled_lean_is_scaled_down_to_the_budget_and_never_up_to_it():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    torch.nn.init.normal_(net.u[-1].weight, std=0.01)
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1)
+    with torch.no_grad():
+        h = unroll(net, bt)
+        q = parts(net, th, bt, h, P, PRICES, 0.995)
+        base = torch.roll(probs(q["held"], net.floor), 2, dims=-2)
+    natural = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=50.0, fill=False)[1]
+    assert natural["lean_k"] == 1.0 and natural["kl_step"] < 50.0  # a budget the lean does not reach: the lean is tilt times the worth, as it stands
+    filled = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=4 * natural["kl_step"])[1]
+    loose = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=4 * natural["kl_step"], fill=False)[1]
+    assert filled["lean_k"] > 1.2 and loose["lean_k"] == 1.0 and abs(loose["kl_step"] - natural["kl_step"]) < 1e-6
+    tight = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=natural["kl_step"] / 4, fill=False)[1]
+    same = rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, base=base, step=natural["kl_step"] / 4)[1]
+    assert tight["lean_k"] < 0.8 and abs(tight["lean_k"] - same["lean_k"]) < 1e-6 and abs(tight["kl"] - same["kl"]) < 1e-6  # over the budget both scale down alike
+
+
 def test_a_new_draw_a_new_press_and_a_frozen_picture_cost_effort_when_asked():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
