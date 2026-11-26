@@ -1283,6 +1283,16 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     assert abs(float(paid[0, :130].sum()) - 2.0) < 1e-3 and abs(float(paid[0].sum()) + 1.0) < 1e-3
     blind, _ = reread(net, {k: v[:1, 150:] for k, v in bt.items()}, readable)
     assert float(blind[0, :130].abs().sum()) == 0                                             # with no place on tape there, the window begins at its own first reading
+    seen[0] = np.r_[np.full(140, 3), np.full(140, 9), np.full(140, 5)]                       # a warp of six places, then a fall of four
+    seen[0, 60:66] = 9                                                                       # and before it a misread of the far place for six ticks
+    seen[1] = np.r_[np.full(200, 9), np.full(220, 4)]                                        # dies high: the reading after the death is another life's
+    tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
+    slow, _ = reread(net, bt, readable, home=4.0)
+    fast, _ = reread(net, bt, readable, home=4.0, jump=True)
+    assert abs(float(fast[0, 140]) - 6.0) < 1e-6 and abs(float(fast[0, 280]) + 4.0) < 1e-6 and float(fast[0, 141:280].abs().sum()) < 1e-6  # each step whole, on the tick the reading changes
+    assert float(slow[0, 140:160].sum()) < 1.01 and abs(float(slow[0].sum()) - float(fast[0].sum())) < 1e-3                               # which the rate limit spread over seconds; the sum is the same
+    assert np.allclose(fast[0, :140].numpy(), slow[0, :140].numpy()) and float(fast[0, 60:80].abs().max()) <= 0.0501                      # a short misread is no step
+    assert np.allclose(fast[1].numpy(), slow[1].numpy()) and abs(float(fast[1, 199]) + 5.0) < 1e-3                                         # a death is charged as before: no step is read across it
 
 
 def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_new_placement_reads_at_once(tmp_path):
