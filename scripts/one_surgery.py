@@ -30,7 +30,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
     back = {arm: [0.0, 0.0, 0] for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
-    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret")}
+    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret", "act_acc", "rc_loss")}
     n = 0
     for i in range(batches):
         picks = pick_windows(tapes, rng, B, T, P)
@@ -39,9 +39,12 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         bt = {k: torch.as_tensor(x).to(dev) for k, x in stack_windows([read_window(*p, T, P) for p in picks]).items()}
         bt["fresh"] = bt["fresh"] & ~forced(bt["mu"][..., -1].float())  # a burst's draw is not the policy's: the hindsight read scores the policy's own draws
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-            h, views = unroll(end, bt, P, views=True)
+            h, views, prop = unroll(end, bt, P, views=True, return_prop=True)
             for arm in f:
-                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views)[1]
+                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views, prop=prop)[1]
+                if arm == "true" and "act_acc" in st:
+                    acc["act_acc"].append(st["act_acc"])
+                    acc["rc_loss"].append(st["rc_loss"])
                 for k in OUTCOMES:
                     if f"o_{k}" in st:
                         told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * st["o_pairs"], told[arm][k][1] + st[f"o_{k}_rate"] * st["o_pairs"], told[arm][k][2] + st["o_pairs"]]
@@ -52,14 +55,14 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                 if "hind" in st:
                     back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
             h0 = unroll(start, bt, P) if start is not None else None
-        q = parts(end, th, bt, h.float(), P, prices, gamma)
+        q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop)
         mu = bt["mu"][:, P:P + T].float()
         m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
         acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor)[m & ~forced(mu[..., -1])].cpu())
         acc["ent"].append(entropy(q["lg"], end.floor)[m].cpu())
         acc["sw"].append(policy(q["lg"], end.floor)[2][m].cpu())
         if start is not None:
-            q0 = parts(start, th, bt, h0.float(), P, prices, gamma)
+            q0 = parts(start, th, bt, h0.float(), P, prices, gamma, prop=prop)
             acc["drift"].append(kl_probs(probs(q0["lg"], start.floor), q["lg"], end.floor)[m].cpu())
             acc["ent0"].append(entropy(q0["lg"], start.floor)[m].cpu())
             acc["sw0"].append(policy(q0["lg"], start.floor)[2][m].cpu())
@@ -93,6 +96,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     v, ret = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
     out["critic"] = {"rows": len(v), "corr": round(float(np.corrcoef(v, ret)[0, 1]), 4) if len(v) > 1 and np.ptp(v) > 0 and np.ptp(ret) > 0 else None, "v_mean": round(float(v.mean()), 4),
                      "return_mean": round(float(ret.mean()), 4)}
+    if acc["act_acc"]:
+        out["world_model"] = {"act_contrast_acc4": round(float(np.mean(acc["act_acc"])), 4), "rc_loss": round(float(np.mean(acc["rc_loss"])), 5)}
     return out
 
 

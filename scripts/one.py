@@ -19,7 +19,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.adapter.base import stick_dir
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NA, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, HintGuide, Kept, Net, Places, Progress, Reader,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NA, NAMED, NB, NMEM, NSC, OFF_SIM, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, HintGuide, Kept, Net, Places, Progress, Reader,
                              Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_logits, own_policy, pick_windows, probs,
                              publish, read_window, reads, repaid, rl_loss, rl_loss_direct, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
 
@@ -86,7 +86,7 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, effort=a.effort, press=a.press_cost, still=a.still_cost)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, effort=a.effort, press=a.press_cost, still=a.still_cost, stuck=a.stuck_cost)
 
 
 class RecordingWriter:
@@ -217,14 +217,15 @@ def _play(a):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
-            lg = net.act(h.float(), ef, held, pad[:, 0]).float()
+            hf = h.float()
+            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop).float()
             if reader is not None:
-                soft, off, _, paused = reader.read(tok, return_paused=True)
-                return lg, m, was, torch.stack([soft, off]).cpu().numpy(), paused.cpu().numpy()
+                soft, off, sim, paused = reader.read(tok, return_paused=True)
+                return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
             odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
             way = odds * readable  # the expected place over places on the way only; with "off the way" (0) the main reading, progress holds
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
-            return lg, m, was, torch.stack([soft, odds[:, 0]]).cpu().numpy(), np.zeros(n, bool)
+            return lg, hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool)
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -248,7 +249,7 @@ def _play(a):
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
-    pol_mt, goal_seen = 0, None
+    pol_mt, goal_seen, home_ref = 0, None, 4.0
     frames = env.initial_frames()
     try:
         while not stop(t, time.time() - t_wall):
@@ -278,16 +279,32 @@ def _play(a):
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
-            lg, mem, m_in, read, paused_np = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                                                   torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
+            lg, h_now, mem, m_in, read, paused_np = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
+                                                          torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
-            went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died)  # the place is read only off a moving unpaused picture
+            off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
+            went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)  # the place is read only off a moving unpaused picture
             # a frame read on the way takes ten ticks back and does not clear the count: in the water the reader calls one frame in fifty to a hundred on the way,
             # so the longest unbroken run of 25 lake bodies was 174-927 ticks and a count that restarted at every such frame never reached three minutes (11-26)
             away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
             stuck, away[lost] = stuck | lost, 0
+            if a.wm_escape > 0:
+                blk_wm = (cache.blk_streak >= 10).cpu().numpy() & lit & ~paused_np & ~np.asarray(first, bool)
+                if blk_wm.any():
+                    idx_w = torch.as_tensor(np.flatnonzero(blk_wm), device=dev, dtype=torch.long)
+                    mot, haz = net.affordance(h_now[idx_w], H=8)
+                    sc_w = mot - 0.5 * haz
+                    non_s = torch.arange(STICK, device=dev) != STILL
+                    mu_w = sc_w[:, non_s].mean(1, keepdim=True)
+                    sd_w = sc_w[:, non_s].std(1, keepdim=True).clamp(min=0.05)
+                    adv_w = ((sc_w - mu_w) / sd_w).clamp(-2.0, 2.0)
+                    adv_w[:, STILL] = -1.0
+                    lg = lg.clone()
+                    lg[idx_w, :STICK] += a.wm_escape * adv_w
+                    lg[idx_w, NA] += 2.0
+                    acc["wm_escape"] += int(blk_wm.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask)
             if hints is not None:
@@ -383,6 +400,8 @@ def _play(a):
                         if got.get("readable"):
                             readable[:] = False
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
+                        if got.get("home") is not None:
+                            home_ref = float(got["home"])
                         if a.bold > 1 and got.get("seen") is not None:
                             hot = heat(got["seen"], a.bold)
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
@@ -398,7 +417,7 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"], "anti_stuck": acc["anti_stuck"],
-                       "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
+                       "wm_escape": acc["wm_escape"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
 
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -453,8 +472,10 @@ class Loader:
         if picks is None or old is None:
             return None
         odds = None
-        if f and self.rare > 0 and self.seen is not None and self.seen.sum() > 0:  # a kept clip is drawn as tape windows are: by how rare the place it ends at is in play
-            w = ((self.seen / self.seen.sum() + 0.002) ** -self.rare)[np.clip([self.front.place(x) for x in fronts], 0, len(self.seen) - 1)]
+        if f and self.rare > 0 and self.seen is not None and self.seen.sum() > 0:  # place-balanced rarity draw: each place gets weight by play rarity, split evenly across its clips (prevents 188 clips at one place drowning rare summit clips)
+            pls = np.clip([self.front.place(x) for x in fronts], 0, len(self.seen) - 1)
+            cnts = np.bincount(pls, minlength=len(self.seen)).astype(np.float64)
+            w = ((self.seen / self.seen.sum() + 0.002) ** -self.rare)[pls] / np.maximum(cnts[pls], 1.0)
             odds = w / w.sum()
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
@@ -528,7 +549,7 @@ def learn(a):
     rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
-    compat_fresh = all(k.startswith(("prev_s.", "roll_h.", "roll_m.", "spatial motion", "place reader widened")) for k in fresh)
+    compat_fresh = all(k.startswith(("prev_s.", "inp_p.", "prop_pi.", "roll_h.", "roll_m.", "roll_c.", "spatial motion", "place reader widened")) for k in fresh)
     if "opt" in s0 and fresh and not compat_fresh and not a.fresh_opt:
         raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
     if "opt" in s0 and (not fresh or compat_fresh):
@@ -618,7 +639,7 @@ def learn(a):
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
-                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)], "seen": seen.tolist()}, pool / "policy.pt")
+                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)], "seen": seen.tolist(), "home": home}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
     if s0.get("ladder") is not None:
@@ -638,7 +659,7 @@ def learn(a):
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
-                    soft_r, off_r, paused = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader, return_paused=True)
+                    soft_r, off_r, sim_r, paused = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader, return_paused=True, return_sim=True)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref_lg = own_logits(loaded, bt, P)
                     ref_odds = probs(ref_lg, loaded.floor)
@@ -648,33 +669,35 @@ def learn(a):
                         with torch.no_grad():
                             warm = torch.as_tensor(heat(seen, 2.0) - 1.0, device=dev, dtype=torch.float32)[bt["rung"][:, P:P + T].long().clamp(0, PLACES - 1)]
                             plain = cooled(bt["mu"][:, P:P + T], 1.0 + (bt["bold"].float()[:, None] - 1.0).clamp(min=0.0) * warm, net.floor, mask=action_mask)
-                    with torch.no_grad():  # old replay/rehearsal windows far from ref are neither leaned nor credited; live exploration windows get a generous cap so hinted/bold discoveries are learned
+                    with torch.no_grad():  # old replay windows far from ref are neither leaned nor credited; confirmed frontier/star clips are never dropped so rare breakthroughs distill via uncut AWR
                         m = bt["mu"][:, P:P + T].float() if plain is None else plain
                         tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
                         kl_w_win = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1)
-                        cap_win = torch.where(bt["rp"] | bt["clip"], torch.full_like(kl_w_win, a.far_kl), torch.full_like(kl_w_win, max(a.far_kl, 4.0)))
-                        far = kl_w_win > cap_win
+                        cap_win = torch.where(bt["rp"], torch.full_like(kl_w_win, a.far_kl), torch.full_like(kl_w_win, max(a.far_kl, 4.0)))
+                        far = (kl_w_win > cap_win) & ~bt["clip"]
                         bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
                         acc["far_windows"] += float(far.sum())
                     if not bt["pg"].all():
                         odds = bt["mu"][:, P:P + T].clone()
                         odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
                         bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
-                    h, views = unroll(net, bt, P, views=True)
+                    h, views, prop = unroll(net, bt, P, views=True, return_prop=True)
                     taped = bt["went"][:, P + 1:].float()  # on the CPU while the unroll runs: the taped went gives way to the place pay as the reader reads the window now
-                    bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused)
+                    bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused, sim=sim_r if reader is not None else None)
                     home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
                     acc["went_taped"] += float(taped.mean()) * 600
                     steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
                     acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
                     acc["home"] += home or 0.0
-                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused)
                     if a.rl == "direct":
-                        l_rl, st_rl = rl_loss_direct(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.pg_w, a.awr_w, a.kl_ema, a.kl_ref, adv_sd or 1.0,
-                                                     a.alive, a.alive_stick, a.h_v, a.h_pi, paused=paused, ema_lg=ema_lg, ref_lg=ref_lg)
+                        l_rl, st_rl, q_out = rl_loss_direct(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.pg_w, a.awr_w, a.kl_ema, a.kl_ref, adv_sd or 1.0,
+                                                            a.alive, a.alive_stick, a.h_v, a.h_pi, paused=paused, prop=prop, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                        q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
                     else:
-                        q = parts(net, th, bt, h, P, prices, a.gamma, paused=paused)
-                        l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
+                        q_out = parts(net, th, bt, h, P, prices, a.gamma, paused=paused, prop=prop)
+                        l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q_out, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
+                        q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
+                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, q_ret=q_ret)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -751,6 +774,7 @@ def args(argv=None):
     g.add_argument("--hints", type=int, default=0, help="1: load teacher exploration hints from pool/hints on learning actors only (refused on frozen/rt)")
     g.add_argument("--hint-half", type=int, default=0, help="1: apply hints only to even-indexed bodies so unhinted bodies provide an in-run control")
     g.add_argument("--anti-stuck", type=int, default=0, help="1: pixel-only wall-stuck exploration escape on learning actors only (refused on frozen/rt)")
+    g.add_argument("--wm-escape", type=float, default=0.0, help="weight of frozen-compatible world-model affordance escape when proprioceptively blocked (pure network weights, H1/H5/H6/H7)")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g = ap.add_argument_group("learner")
@@ -797,6 +821,7 @@ def args(argv=None):
     g.add_argument("--effort", type=float, default=0.0005, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.001, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")
     g.add_argument("--still-cost", type=float, default=0.007, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
+    g.add_argument("--stuck-cost", type=float, default=0.0, help="cost of a tick actively pushing stick into a solid obstacle with zero 1.5s visual scene translation (pure pixels+pad, 0 on menus/still/paused/moving)")
     g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled down where it would sit further than this many nats a decision from them; above 0 (11-25: the rule at 0, the odds just played re-leaned by --tilt, compounded each step on the last; it is gone)")
     g.add_argument("--far-kl", type=float, default=1.0, help="a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
     g.add_argument("--lean-cap", type=float, default=3.0, help="the most the lean moves any part of the pad, in logits")

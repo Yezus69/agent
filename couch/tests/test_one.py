@@ -1432,8 +1432,8 @@ def test_resuming_legacy_checkpoint_preserves_logits_and_carries_adam_state(tmp_
     from scripts.one import GROUPS, carry_opt
     torch.manual_seed(0)
     net_new = lively(Net("S", ctx=32)).eval()
-    # Build a legacy state dict: 64-channel enc.0, 32-place where, no prev_s/roll_h/roll_m
-    sd = {k: v.clone() for k, v in net_new.state_dict().items() if not k.startswith(("prev_s.", "roll_h.", "roll_m."))}
+    # Build a legacy state dict: 64-channel enc.0, 32-place where, no prev_s/inp_p/prop_pi/roll_h/roll_m/roll_c
+    sd = {k: v.clone() for k, v in net_new.state_dict().items() if not k.startswith(("prev_s.", "inp_p.", "prop_pi.", "roll_h.", "roll_m.", "roll_c."))}
     sd["enc.0.weight"] = sd["enc.0.weight"][:, :K].contiguous()
     sd["where.eye.9.weight"] = sd["where.eye.9.weight"][:32].contiguous()
     sd["where.eye.9.bias"] = sd["where.eye.9.bias"][:32].contiguous()
@@ -1565,3 +1565,165 @@ def test_hint_guide_matches_visual_anchors_retires_on_goal_change_and_refuses_fr
                 ["--run", str(tmp_path / "r2"), "--rt", "1", "--anti-stuck", "1"]):
         with pytest.raises(SystemExit):
             play(args(bad))
+
+
+def test_step_and_unroll_exact_parity_with_proprioception_and_blockage_penalty():
+    from couch.agent.one import STILL
+    torch.manual_seed(2)
+    net = lively(Net("S", ctx=32)).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(net.inp_p.weight, std=0.05)
+        torch.nn.init.normal_(net.prop_pi.weight, std=0.05)
+    n, L = 2, 48
+    bt = random_window(n, L, seed=13)
+    # Body 0: frozen wall scene (identical tokens) + pushing stick != STILL for ticks 1..30 -> triggers blockage at tick >= 16; resets at first=True on tick 35
+    base_wall = torch.randint(-80, 80, (*GRID, K), generator=torch.Generator().manual_seed(9), dtype=torch.int8)
+    bt["tok"][0, :35] = base_wall
+    bt["pad"][0, :35, 0] = 22  # pushing forward
+    bt["pad"][0, 35:, 0] = STILL
+    bt["first"][0, 35] = True
+    # Body 1: genuinely moving scene (distinct random tokens every tick) + pushing stick
+    bt["pad"][1, :, 0] = 22
+    cache, m, states, props_step = Cache(net, n, "cpu", dtype=torch.float32), bt["m0"].clone(), [], []
+    for t in range(1, L):
+        h, m, _ = mem_tick(net, step(net, cache, bt["tok"][:, t], bt["pad"][:, t - 1], bt["sc"][:, t], bt["first"][:, t]), m, bt["first"][:, t])
+        states.append(h)
+        props_step.append(cache.last_prop.clone())
+    with torch.no_grad():
+        u, prop_u = unroll(net, bt, return_prop=True)
+    played = torch.stack(states, 1)
+    p_step = torch.stack(props_step, 1)
+    assert torch.allclose(prop_u[:, 1:], p_step, atol=1e-5)
+    assert torch.allclose(u[:, 1:], played, atol=2e-4)
+    # Blockage channel prop[..., 5]: fires on body 0 during stuck wall-push (ticks 17..34), NEVER on body 1 (moving) or body 0 after STILL/reset!
+    assert (prop_u[0, 18:35, 5] > 0).all() and (prop_u[0, 35:, 5] == 0).all() and (prop_u[1, :, 5] == 0).all()
+    # parts() charges stuck_cost ONLY on blocked unpaused lit ticks
+    P = 12
+    paused = torch.zeros(n, L, dtype=torch.bool)
+    paused[0, 20:24] = True
+    q_free = parts(net, TwoHot(), bt, u, P, PRICES, 0.995, paused=paused, prop=prop_u)
+    q_stk = parts(net, TwoHot(), bt, u, P, PRICES | {"stuck": 0.05}, 0.995, paused=paused, prop=prop_u)
+    diff = (q_free["r"] - q_stk["r"])
+    assert (diff[0, 18 - P:20 - P] > 0.049).all() and (diff[0, 20 - P:24 - P] == 0).all()  # paused ticks not double-charged as wall-stuck
+    assert (diff[0, 35 - P:] == 0).all() and (diff[1] == 0).all()  # moving & STILL ticks charged 0
+
+
+def test_progress_decays_sustained_off_the_way_after_grace_and_guards_false_upward_jumps():
+    from couch.agent.one import OFF_GRACE, repaid
+    B, L = 3, 320
+    # Body 0: climbs to 20, then falls off-the-way (sim=0.95) for 200 ticks -> decays below 14 toward home=4, then lands on 14 -> POSITIVE pay!
+    # Body 1: stands at 12, gets low-sim (0.75) false read of 24 with no fade -> upward JUMP rejected!
+    # Body 2: stands at 17, warps to 24 with high-sim (0.95, off=0.05) -> upward JUMP accepted at once!
+    soft = np.zeros((B, L), np.float32)
+    off = np.zeros((B, L), np.float32)
+    sim = np.full((B, L), 0.95, np.float32)
+    soft[0, :40], soft[0, 40:240], soft[0, 240:] = 20.0, 0.0, 14.0
+    off[0, 40:240] = 0.95
+    soft[1, :80], soft[1, 80:] = 12.0, 24.0
+    sim[1, 80:] = 0.75  # ambiguous brown wall close-up
+    soft[2, :80], soft[2, 80:] = 17.0, 24.0
+    off[2, 80:] = 0.05
+    tok = torch.zeros(B, L, *GRID, K, dtype=torch.int8)
+    tok[:, :, 0] = torch.as_tensor((np.arange(L) % 2) * 80 - 40, dtype=torch.int8)[None, :, None, None]
+    bt = {"tok": tok, "lit": torch.ones(B, L, dtype=torch.bool), "first": torch.zeros(B, L, dtype=torch.bool),
+          "cut": torch.zeros(B, L, dtype=torch.bool), "lid": torch.zeros(B, L, dtype=torch.int32), "rung": torch.zeros(B, L, dtype=torch.int8)}
+    went, _ = repaid(bt, soft, off, home=4.0, sim=sim)
+    w = went.numpy()
+    # Body 0: during first OFF_GRACE ticks (40..40+OFF_GRACE-1) psi holds (0 pay); after grace it decays negatively; returning to 14 pays POSITIVE!
+    assert np.allclose(w[0, 40:40 + OFF_GRACE], 0.0, atol=1e-6)
+    assert w[0, 40 + OFF_GRACE:240].sum() < -8.0
+    assert w[0, 240:].sum() > 2.5
+    # Body 1: false low-sim upward jump rejected (no +12 spike!)
+    assert w[1].max() <= RATE + 1e-5
+    # Body 2: true high-sim warp jump accepted immediately (+7 on the tick!)
+    assert w[2, 80] > 6.5
+
+
+def test_reader_caps_positive_places_while_keeping_all_off_the_way_frames(tmp_path):
+    from couch.agent.one import Reader
+    rng = np.random.default_rng(7)
+    (tmp_path / "goal.json").write_text(json.dumps({"star": "s", "know": {"places": [{"name": "a"}, {"name": "b"}]}}))
+    lad = json.dumps(["a", "b"])
+    for k in (0, 1):
+        arr = rng.integers(-100, 100, (60, *GRID, K), dtype=np.int8)
+        np.savez(tmp_path / f"p{k}.npz", tok=arr, at=np.int16(k), goal="s", ladder=lad, kind="film")
+    r = Reader(tmp_path)
+    r.scan()
+    r._cap_positive(cap=20)
+    assert int((r.at == 0).sum()) == 60 and int((r.at == 1).sum()) == 20
+
+
+def test_direct_rl_learns_frontier_clips_past_ref_kl_and_retains_replayed_states():
+    from couch.agent.one import own_logits, rl_loss_direct
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32, floor=0.002)), TwoHot()
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1, seed=5)
+    bt["fresh"][:] = True
+    bt["pad"][:, P:P + T, 0] = 5  # rare stick direction 5 achieved reward on frontier clip (row 0)
+    bt["pad"][:, P:P + T, 1:] = 0
+    bt["ev"][0, P + 12, 0] = 1.0  # objective at +12 ticks (beyond V-trace cut!)
+    bt["clip"] = torch.tensor([True, False])
+    bt["rp"] = torch.tensor([False, True])
+    # Set mu far from current policy so V-trace rho would crush credit, AND set ref_lg >1.5 nats away from cur!
+    bt["mu"][0, :, :STICK] = 0.001
+    bt["mu"][0, :, 5] = 0.96
+    with torch.no_grad():
+        net.pi[2].bias.zero_()
+        net.pi[2].bias[3] = 3.0  # current policy favors cell 3
+        net.pi[2].bias[5] = -3.0  # cell 5 is rare
+    h, prop = unroll(net, bt, return_prop=True)
+    ema_lg = own_logits(net, bt, P)
+    ref_lg = ema_lg.clone()
+    ref_lg[..., :STICK] = 0.0
+    ref_lg[..., 0] = 6.0  # ref favors cell 0 -> kl_ref > 2.5 nats (> old 0.6 ceiling!)
+    loss, st = rl_loss_direct(net, th, bt, h, P, PRICES, ent_w=0.0, kl_ema_w=0.0, kl_ref_w=0.0, alive_w=0.0, stick_w=0.0,
+                              prop=prop, ema_lg=ema_lg, ref_lg=ref_lg)
+    g, = torch.autograd.grad(loss, net.pi[2].bias)
+    assert st["awr_hits"] > 0 and float(g[5]) < -0.1  # strong gradient lifting rare cell 5 even past kl_ref > 2.5 and V-trace rho!
+
+
+def test_front_clip_sampling_balances_by_place_not_file_count(tmp_path):
+    from scripts.one import Loader
+    front = Kept(tmp_path / "front", sure=True)
+    clip = {k: np.zeros((40,) + shape, dt) for k, (shape, dt) in FIELDS.items()}
+    clip["lit"][:], clip["ok"][:] = True, True
+    for i in range(40):
+        np.savez(tmp_path / "front" / f"p24-{i:02d}.npz", pg=True, **clip)
+        (tmp_path / "front" / f"p24-{i:02d}.ok").write_text(json.dumps({"claimed": 24, "at": 24}))
+    np.savez(tmp_path / "front" / "p27-00.npz", pg=True, **clip)
+    (tmp_path / "front" / "p27-00.ok").write_text(json.dumps({"claimed": 27, "at": 27}))
+    front.files = sorted((tmp_path / "front").glob("*.npz"))
+    seen = np.zeros(PLACES)
+    seen[24], seen[27] = 100.0, 100.0  # equal play rarity, 40x file imbalance
+    loader = object.__new__(Loader)
+    loader.tapes, loader.kept, loader.front, loader.rng, loader.size, loader.replay, loader.share, loader.seen, loader.rare, loader.choices = {"t": object()}, Kept(tmp_path / "kept"), front, np.random.default_rng(0), (8, 16, 8), [], 0.0, seen, 0.5, 4
+    drawn = []
+    front.window = lambda rng, T, P, files=None, odds=None: drawn.append((files, odds)) or {"rung": np.zeros(1)}
+    loader.pick = lambda tapes, n: []
+    loader.pool = SimpleNamespace(map=lambda fn, xs: [])
+    try:
+        loader.batch()
+    except Exception:
+        pass
+    files, odds = drawn[0]
+    p27_i = [i for i, f in enumerate(files) if f.name.startswith("p27")][0]
+    assert abs(float(odds[p27_i]) - 0.5) < 1e-5  # 1 clip at p27 gets 50% total mass against 40 clips at p24
+
+
+def test_world_model_affordance_and_action_contrast_and_gain_head():
+    torch.manual_seed(0)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1, seed=9)
+    h, views, prop = unroll(net, bt, P, views=True, return_prop=True)
+    q = parts(net, th, bt, h, P, PRICES, 0.995, prop=prop)
+    q_ret = (q["r"].detach(), q["v"].detach(), q["disc"].detach(), 1.0)
+    loss, st = forecast_loss(net, h, bt, P, anchors=10, views=views, prop=prop, q_ret=q_ret)
+    assert "rc_loss" in st and "act_acc" in st and "gain_loss" in st and st["rc_loss"] > 0 and st["act_loss"] > 0
+    # forecast_loss must NOT backprop into policy or critic
+    g_pi, g_v, g_rc, g_g = torch.autograd.grad(loss, [net.pi[2].weight, net.v[2].weight, net.roll_c.weight, net.gain.weight], allow_unused=True)
+    assert g_pi is None and g_v is None and g_rc is not None and g_g is not None
+    # affordance() returns [B, STICK] motion & hazard
+    mot, haz = net.affordance(h[:, -1], H=4)
+    assert mot.shape == (2, STICK) and haz.shape == (2, STICK) and mot.isfinite().all() and haz.isfinite().all()
