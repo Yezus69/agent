@@ -1230,6 +1230,7 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     cut[1, 199], lit[1, 200:230], lid[1, 215:] = True, False, 1
     lit[2, :100], cut[2, :100], lid[2, :100] = False, True, -1
     tok = torch.zeros(3, L, *GRID, K, dtype=torch.int8)
+    tok[:, :, 2] = torch.as_tensor(np.arange(L) % 2 * 80 - 40, dtype=torch.int8)[None, :, None, None]  # the picture moves on every tick (a standing picture is read nowhere)
     tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
     bt = {"tok": tok, "lit": torch.as_tensor(lit), "first": torch.as_tensor(first), "cut": torch.as_tensor(cut), "lid": torch.as_tensor(lid), "rung": torch.zeros(3, L, dtype=torch.int8)}
     readable = torch.ones(PLACES, dtype=torch.bool)
@@ -1261,6 +1262,14 @@ def test_the_learner_reads_the_place_pay_from_a_windows_frames_with_its_reader_a
     assert abs(float(fast[0].sum()) - 2.0) < 1e-3                                                                                           # the sum is the potential's change, 3 to 5
     assert np.allclose(fast[0, :140].numpy(), slow, atol=1e-6) and float(fast[0, 60:80].abs().max()) <= 0.0501                            # a short misread is no step: the actor's pay
     assert abs(float(fast[1, 199]) + 5.0) < 1e-3 and float(fast[1, :199].abs().sum()) == 0 and float(fast[1, 200:].abs().sum()) == 0       # a death is charged as before: no step is read across it
+    # a standing picture is no place: a body pauses for 10 s and the paused picture reads as a place nine up; nothing is paid for it, on the way in or out
+    seen[0] = np.r_[np.full(100, 3), np.full(100, 12), np.full(220, 3)]
+    tok[..., 0, 0, 0] = torch.as_tensor(seen, dtype=torch.int8)
+    moved, _ = reread(net, bt, readable)
+    assert abs(float(moved[0, 100]) - 9.0) < 1e-6 and abs(float(moved[0, 200]) + 9.0) < 1e-6           # read off moving pictures the same readings are a step up and a step back
+    tok[0, 100:200, 2] = 40                                                                        # the same 10 s with the picture standing
+    paused, _ = reread(net, bt, readable)
+    assert float(paused[0].abs().sum()) < 0.11 and float(paused[0, 110:195].abs().sum()) == 0    # at most the rate limit's one tick as the picture stops and as it starts again
 
 
 def test_the_place_is_read_by_looking_a_frame_up_among_the_placed_frames_and_a_new_placement_reads_at_once(tmp_path):

@@ -374,9 +374,18 @@ def settled(soft, on, lid, H=SURE):
     return np.where(n > H, np.nanmedian(np.where((n > 0)[..., None], w, 0.0), -1), np.nan)
 
 
+def moving(tok):
+    """Per tick of a window: the picture is not the one before it (a standing picture - a pause screen, a menu, a body at rest - shows no progress)."""
+    t = torch.as_tensor(tok).float()
+    return F.pad((t[:, 1:] - t[:, :-1]).abs().mean((-3, -2, -1)) >= STILL_PICTURE, (1, 0), value=True)
+
+
 def repaid(bt, soft, off, home=None):
     lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
+    # the place is read only off a picture that moved. 11-26: a body paused the game low on the mountain; the paused picture (a dimmed close view of the road
+    # and wall) read as the summit wall's foot, ten places up, for 90 s: +5.5 of pay taken at once and kept for as long as the game stayed paused
+    lit = lit & moving(bt["tok"]).cpu().numpy()
     ahead = settled(soft, lit & (off < 0.5), lid)
     ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
     known = rung[:, 0] > 0

@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, WORLD, Cache, Kept, Net, Places, Progress, Reader,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, Kept, Net, Places, Progress, Reader,
                              Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_policy, pick_windows, probs,
                              publish, read_window, reads, repaid, rl_loss, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
 
@@ -150,6 +150,7 @@ def _play(a):
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
+    prev_tok = None
     away = np.zeros(n, np.int64)  # ticks in a row the place reader has called the frame off the way (or the screen was dark)
     ladder, hot = Progress(n), None
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
@@ -233,7 +234,9 @@ def _play(a):
                 archive.counter(t, frames, *senses.objective)
             lg, mem, m_in, read = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
                                         torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
-            went = ladder.step(read[0], lit & (read[1] < 0.5), first, died)
+            moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
+            prev_tok = tok
+            went = ladder.step(read[0], lit & (read[1] < 0.5) & moved, first, died)  # the place is read only off a picture that moved (a pause screen is no place)
             # a frame read on the way takes ten ticks back and does not clear the count: in the water the reader calls one frame in fifty to a hundred on the way,
             # so the longest unbroken run of 25 lake bodies was 174-927 ticks and a count that restarted at every such frame never reached three minutes (11-26)
             away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5), np.maximum(away - 10, 0), away + 1))
