@@ -11,6 +11,7 @@ FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 33,
 SLOTS = {"coins": 3, "stars": 3, "lives": 2}
 OBJECTIVE_HOLD = 5
 OBJECTIVE_STABLE = 300
+OBJECTIVE_CALIBRATE = 3000  # ticks after a power-on in which the objective count is only being learned: the highest count held in them is the session's start
 
 
 def digits(value, slots):
@@ -234,8 +235,13 @@ def accuracy(out, T):
 
 
 class Ledger:
-    def __init__(self, n, hold=3, star_hold=OBJECTIVE_HOLD, step=5, gap=30, star_sure=OBJECTIVE_STABLE):
+    def __init__(self, n, hold=3, star_hold=OBJECTIVE_HOLD, step=5, gap=30, star_sure=OBJECTIVE_STABLE, calibrate=OBJECTIVE_CALIBRATE):
         self.n, self.hold, self.star_hold, self.step_max, self.gap, self.star_sure = n, hold, star_hold, step, gap, star_sure
+        # 11-26: a body paused on the castle grounds for its first half minute and the count reader read the pause page's own "x 0" for 300 ticks, so the session
+        # settled at 0 before the HUD's 1 had been held once, and the 1 that followed was sensed as a star: 50 of pay on a kept window rehearsed in half of an
+        # hour's batches (the spread of the credit rose sixfold and the fleet fell behind its control). The session's start count is now the highest count held
+        # in the first `calibrate` ticks after a power-on, however long one count was held in them; no objective is sensed inside that time
+        self.calibrate, self.born = calibrate, np.full(n, -1, np.int64)
         self.coin_ref = np.full(n, -1, np.int64)
         self.star_ref = np.full(n, -1, np.int64)
         self.star_high = np.full(n, -1, np.int64)
@@ -251,7 +257,7 @@ class Ledger:
         for i in np.flatnonzero(first):
             self.coin_ref[i] = self.star_ref[i] = self.star_high[i] = self.alt[i] = self.last_read[i] = -1
             self.off[i] = self.star_for[i] = self.alt_for[i] = 0
-            self.calibrating[i] = True
+            self.calibrating[i], self.born[i] = True, -1
             self.hist[i].clear()
             self.pending[i].clear()
 
@@ -259,6 +265,8 @@ class Ledger:
         out = []
         for i in range(self.n):
             h = self.hist[i]
+            if self.born[i] < 0:
+                self.born[i] = t
             h.append((t, int(coins[i]) if shown[i] and not dark[i] else -1, int(stars[i]) if not dark[i] else -1))
             self.off[i] = 0 if h[-1][1] >= 0 else self.off[i] + 1
             if self.off[i] >= self.gap:
@@ -293,7 +301,7 @@ class Ledger:
                     self.star_for[i], self.alt_for[i], self.alt[i] = 0, self.alt_for[i] + 1 if v == self.alt[i] else 1, v
                     if v < self.star_ref[i] and self.alt_for[i] >= self.star_sure:
                         self.star_ref[i], self.star_for[i], self.alt_for[i] = v, self.alt_for[i], 0
-                if self.star_for[i] >= self.star_sure:
+                if self.star_for[i] >= self.star_sure and (not self.calibrating[i] or t - self.born[i] >= self.calibrate):
                     self.calibrating[i] = False
                     out.extend((i, tick, "star", value if with_levels else 1) for value, tick in self.pending[i] if self.star_high[i] < value <= self.star_ref[i])
                     self.star_high[i] = max(self.star_high[i], self.star_ref[i])

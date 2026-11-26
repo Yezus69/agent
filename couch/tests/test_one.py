@@ -185,7 +185,7 @@ def test_delayed_counter_credit_keeps_play_between_award_and_confirmation(tmp_pa
 def test_objective_rebound_needs_a_new_session_record():
     from couch.agent.hud import Ledger
 
-    hud = Ledger(1, star_hold=2, star_sure=4)
+    hud = Ledger(1, star_hold=2, star_sure=4, calibrate=0)
     awards = []
     for t, count in enumerate(np.repeat([1, 0, 1, 2, 0, 1], 6)):
         if t in (0, 24):
@@ -201,12 +201,26 @@ def test_objective_rebound_needs_a_new_session_record():
 def test_a_count_read_before_the_session_settled_is_not_a_gain_later():
     from couch.agent.hud import Ledger
 
-    hud = Ledger(1, star_hold=2, star_sure=8)
+    hud = Ledger(1, star_hold=2, star_sure=8, calibrate=0)
     hud.reset([True])
     awards = []
     for t, count in enumerate(np.r_[np.repeat(1, 5), np.repeat(0, 20), np.repeat(1, 20), np.repeat(2, 20)]):
         awards.extend(hud.step(t, [0], [count], [False], [False], with_levels=True))
     assert awards == [(0, 45, "star", 2)]
+
+
+def test_a_count_held_on_a_pause_page_at_power_on_is_not_the_sessions_start_and_the_huds_count_after_it_is_no_objective():
+    from couch.agent.hud import Ledger
+
+    reads = np.r_[np.repeat(-1, 30), np.repeat(0, 400), np.repeat(1, 3000), np.repeat(2, 400)]  # the intro unread, a pause page's 0 for 40 s, the HUD's 1, then a real star
+    old, new = Ledger(1, star_hold=2, star_sure=300, calibrate=0), Ledger(1, star_hold=2, star_sure=300)
+    got = {}
+    for name, hud in (("old", old), ("new", new)):
+        hud.reset([True])
+        got[name] = [e for t, c in enumerate(reads) for e in hud.step(t, [0], [c], [False], [c < 0], with_levels=True)]
+    assert [(e[2], e[3]) for e in got["old"]][:1] == [("star", 1)]  # as it was: the session settled on the page's 0 and the HUD's 1 was sensed as a star
+    assert [(e[1], e[2], e[3]) for e in got["new"]] == [(3430, "star", 2)]  # now only the star taken after the session's start count was learned
+    assert new.star_high[0] == 2 and not new.calibrating[0]
 
 
 def test_unconfirmed_counter_only_holds_its_own_replay_until_wrap(tmp_path):
