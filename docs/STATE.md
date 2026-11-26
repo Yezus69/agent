@@ -6,20 +6,18 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (11-25 20:45): climbing is learned, rare decisive acts are not, and tonight we measured why; 0 King stars.** The v2 chain's hours 1-6 passed
-(standing on the mountain path above 2,000, telemetry for evaluation only: 0.13 a body-hour at the frozen start, then 0.40, 1.20, 2.32, 3.40, 3.31, 4.61);
-hours 7 (--repay) and 8 (+--reach) failed with timid learners; hour 9 restarted from hour 6's end with --press-cost 0.001 and put a learner on the summit
-plateau again (1,007 ticks, the King's dialogue; the first was 14:38). EXAM: _(pending: frozen, real time, 24 bodies x 20 min, the newest passing net)_.
-**The core problem, measured on the peer's held-out bench** (runs/lab/One-teach/20261125/bench: ten learning rules, 600 updates from hour 6's end, read on
-hour 8's decisive moments that no rule trained on): no rule makes the warp's crouch a habit (Z on the warp point 0.26% -> at most 0.40%). (1) *Credit*: G - V
-at the crouch that fired each of the pool's 19 warps is noise (-0.7..+0.6 of a spread): the critic values both sides of the warp ~2.0 (jitter +-0.3-0.5 a
-tick) and the warp pays as a 6-s drip, so every tick after the warp looks as good as the act. (2) *Push*: the anchor's KL on a rare act's odds is ~0.02 nats
-and the button sigmoid's slope at raw -8 is 3e-4; a cross-entropy push (self-imitation, --sil on branch sil 7baccad4) is the only rule that moved the
-in-sample row (0.58% -> 1.20%). (3) *Representation*: the frozen tokens and the brain's state hold the room (lower hollow vs ordinary play, AUC 0.96-0.985)
-but not the spot (0.43-0.54). An act-outcome memory read offline from the agent's own outcomes learns "crouch in the lower hollow (+0.4 places in 8 s), not
-on the path (-1.2..-1.8)" and nothing finer. **Direction:** keep the slow learner for continuous skills; add events paid at once, a counterfactual act value
-(outcomes with vs without the act at similar states - a memory or a Q head) acted on with a bound and absorbed by cross-entropy, a brain that learns
-position, and bench every rule first. Write-up: `runs/lab/One-v2/20261125/REPORT.md`. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+**Latest (11-25 21:20): the agent now FITS a rare decisive act where it trained (36x on the bench); carrying it to new visits is the open problem; 0
+King stars.** The v2 chain: hours 1-6 passed (standing on the mountain path above 2,000, telemetry for evaluation only: 0.13 a body-hour at the frozen start,
+0.40, 1.20, 2.32, 3.39, 3.31, 4.61 - the climb learned in hours 1-4, level since); hours 7-8 failed; hour 9 (from hour 6's end, --press-cost 0.001) failed by
+0.10 with the climb and warps level. Two learners met King Bob-omb (hour 4 ~14:40; hour 9, 946 ticks in his dialogue). EXAM: _(pending: frozen, real time,
+24 bodies x 20 min, the newest gate-PASS net - exam_final2.sh; exam_final.sh's pass test was buggy, fixed before it ran)_. **The peer's held-out bench**
+(runs/lab/One-teach/20261125/bench: 16 rules x 600 updates from hour 6's end, read on hour 8's decisive moments): the warp's crouch needed (1) pay on time -
+the warp paid as a 6-s drip, so the crouch looked no better than the ticks after it; --repay 2 pays a held jump at once - and (2) a push that can move an
+act near its floor - the anchor's is ~60x weaker a tick than cross-entropy; --sil (branch sil 7baccad4). Together with --reach: Z at the pool's own crouches
+0.58% -> 21% at drift 0.018 (= hour 6's rule). On new visits to the warp point only 0.26% -> 0.48-0.60%: the state separates the room easily and the spot
+weakly, and the network memorizes the 19 moments. **Next:** seeds and 1,800 updates on the best rows; a fleet A/B of the best row vs hour 6's end on
+lower-hollow warps a body-hour; a position probe of the brain's state, then an auxiliary from the agent's own senses if needed. Write-up:
+`runs/lab/One-v2/20261125/REPORT.md`. Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
 
