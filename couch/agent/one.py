@@ -1093,7 +1093,7 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None, reach=False):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the credit score reads the policy's own odds there.
     base (odds of the reference network on every row): the anchor's target is base leaned by the credit head, tilt times its worth (each part capped at `cap`
@@ -1112,11 +1112,10 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    # reach: on the run's own fresh play inside the trust region (not far, not replayed from an earlier hour, not a rehearsed clip) credit reaches as far as lam lets it;
-    # reach 2: on a window replayed from the last hour as well, where it sits inside the trust region (the far rule moved the rest out of pg). 11-25: on 32 saved
-    # warps the crouch's advantage with the pay at once was +0.73..+0.88 uncut and +0.04..+0.22 under V-trace's cut trace, which is what a third of every batch
-    # (the replay) got; a rehearsed clip stays V-trace's, it was chosen for how it ended
-    near = None if not reach else bt["pg"] if "rp" not in bt or "clip" not in bt else bt["pg"] & ~bt["clip"] & (~bt["rp"] if int(reach) < 2 else True)
+    # inside the trust region (pg: the far rule moved the rest out), on the run's own play and on a window replayed from the last hour alike, credit reaches as far
+    # as lam lets it; a rehearsed clip stays V-trace's, it was chosen for how it ended. 11-25: on 32 saved warps the crouch's advantage with the pay at once was
+    # +0.73..+0.88 uncut and +0.04..+0.22 under V-trace's cut trace, which is what a third of every batch (the replay) got
+    near = bt["pg"] & ~bt["clip"] if "clip" in bt else bt["pg"]
     vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(forced(mu[..., NA]), rho * valid, vm))
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
@@ -1153,7 +1152,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         st = {"v_loss": float(l_v), "u_loss": float(l_u), "u_abs": float((q["u"].abs().mean(-1) * dm).sum() / nd), "ent": float(-l_ent), "kl": float(l_kl),
               "kl_played": float((kl_probs(played, q["held"], net.floor) * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd), "v_mean": float((q["v"][:, :-1] * vm).sum() / nv),
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
-              "adv_sd_batch": float(adv[(own if reach else dm) > 0].std()) if int(((own if reach else dm) > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
+              "adv_sd_batch": float(adv[own > 0].std()) if int((own > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
         st["went"] = float((q["went"] * vm).sum() / nv) * 600
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
