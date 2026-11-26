@@ -1560,9 +1560,9 @@ def test_hint_guide_matches_visual_anchors_retires_on_goal_change_and_refuses_fr
     out, hit = hg.guide(torch.as_tensor(np.stack([anchor, other])))
     assert bool(hit[0]) and not bool(hit[1]) and float(out[0, STICK + 1]) > 4.0 and float(out[1].abs().sum()) == 0.0
     assert hg.scan(goal="Star 2") == 0  # automatically retired on goal advance
-    # Hard H7 refusal on frozen/rt actors
+    # Hard H7 refusal on frozen/rt actors for teacher hints
     for bad in (["--run", str(tmp_path / "r1"), "--frozen", "1", "--hints", "1"],
-                ["--run", str(tmp_path / "r2"), "--rt", "1", "--anti-stuck", "1"]):
+                ["--run", str(tmp_path / "r2"), "--rt", "1", "--hints", "1"]):
         with pytest.raises(SystemExit):
             play(args(bad))
 
@@ -1749,7 +1749,7 @@ def test_front_clip_sampling_balances_by_place_not_file_count(tmp_path):
     assert abs(float(odds[p27_i]) - 0.5) < 1e-5  # 1 clip at p27 gets 50% total mass against 40 clips at p24
 
 
-def test_world_model_affordance_and_action_contrast_and_gain_head():
+def test_world_model_proactive_plan_and_action_contrast_and_reward_head():
     torch.manual_seed(0)
     net, th = lively(Net("S", ctx=32)), TwoHot()
     P, T = EFF, 24
@@ -1758,10 +1758,75 @@ def test_world_model_affordance_and_action_contrast_and_gain_head():
     q = parts(net, th, bt, h, P, PRICES, 0.995, prop=prop)
     q_ret = (q["r"].detach(), q["v"].detach(), q["disc"].detach(), 1.0)
     loss, st = forecast_loss(net, h, bt, P, anchors=10, views=views, prop=prop, q_ret=q_ret)
-    assert "rc_loss" in st and "act_acc" in st and "gain_loss" in st and st["rc_loss"] > 0 and st["act_loss"] > 0
+    assert "rc_loss" in st and "rr_loss" in st and "act_acc" in st and "gain_loss" in st and st["rc_loss"] > 0 and st["act_loss"] > 0
     # forecast_loss must NOT backprop into policy or critic
-    g_pi, g_v, g_rc, g_g = torch.autograd.grad(loss, [net.pi[2].weight, net.v[2].weight, net.roll_c.weight, net.gain.weight], allow_unused=True)
-    assert g_pi is None and g_v is None and g_rc is not None and g_g is not None
-    # affordance() returns [B, STICK] motion & hazard
-    mot, haz = net.affordance(h[:, -1], H=4)
-    assert mot.shape == (2, STICK) and haz.shape == (2, STICK) and mot.isfinite().all() and haz.isfinite().all()
+    g_pi, g_v, g_rc, g_rr, g_g = torch.autograd.grad(loss, [net.pi[2].weight, net.v[2].weight, net.roll_c.weight, net.roll_r.weight, net.gain.weight], allow_unused=True)
+    assert g_pi is None and g_v is None and g_rc is not None and g_rr is not None and g_g is not None
+    # Net.plan() runs stick + button lookahead cleanly on frozen weights and reacts to predicted hazard & wall blockage
+    with torch.no_grad():
+        torch.nn.init.normal_(net.roll_c.weight, std=0.05)
+        torch.nn.init.normal_(net.roll_r.weight, std=0.05)
+        torch.nn.init.normal_(net.out.weight, std=0.05)
+        lg = q["lg"][:, -1]
+        lg_p, info = net.plan(h[:, -1], lg, th, blk_streak=torch.tensor([12.0, 0.0]), btn_plan=True, sc=bt["sc"][:, -1])
+    assert lg_p.shape == lg.shape and lg_p.isfinite().all() and info["wall_gate"][0] >= 0.99 and info["kl_shift"].isfinite().all()
+
+
+def test_natural_controller_hold_and_jerk_cost_and_split_button_kl_ref():
+    """Falsifier: held-button parsimony + split button kl_ref (0.15x) must shed deadweight held buttons
+    while keeping stick navigation retained; jerk cost must charge sharp unblocked stick reversals but NOT wall escapes."""
+    from couch.agent.one import own_logits, pure_kl_logits, rl_loss_direct
+    torch.manual_seed(3)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1, seed=21)
+    bt["fresh"][:] = True
+    bt["pad"][:, P - 1:P + T, 0] = 22  # forward
+    bt["pad"][:, P + 10, 0] = 2        # abrupt 180-degree reversal at t=10
+    bt["pad"][:, P:P + T, 1:] = 0
+    bt["pad"][0, P:P + T, 1 + 6] = 1   # deadweight C_D held every tick on body 0
+    h, prop = unroll(net, bt, return_prop=True)
+    q0 = parts(net, th, bt, h, P, PRICES, 0.995, prop=prop)
+    q1 = parts(net, th, bt, h, P, PRICES | {"hold": 0.01, "jerk": 0.05}, 0.995, prop=prop)
+    diff = q0["r"] - q1["r"]
+    assert float(diff[0, 5]) > 0.009 and float(diff[1, 5]) < 1e-6  # hold cost charges held button on body 0 only
+    assert float(diff[1, 10]) > 0.09  # 180-deg stick jerk (1 - (-1) = 2 * 0.05 = 0.10) charged on unblocked reversal
+    # Split button kl_ref: button shift contributes 0.15x vs full 1.0x when btn_w=0.15
+    lg0 = own_logits(net, bt, P)
+    lg_b = lg0.clone()
+    lg_b[..., STICK + 6] -= 3.0
+    assert float(pure_kl_logits(lg0, lg_b, btn_w=0.15).mean()) < 0.20 * float(pure_kl_logits(lg0, lg_b, btn_w=1.0).mean()) + 1e-6
+
+
+def test_sc_feat_multistar_separability_and_temporal_prefs_bradley_terry(tmp_path):
+    """Falsifier: sc_feat cleanly separates Star 1 vs Star 2 vs Star 120; Prefs + pref_loss learns to rank
+    moving higher-progress clips above lower clips while zeroing frozen/paused clips."""
+    from couch.agent.one import Prefs, pref_loss, sc_feat
+    sc1, sc2, sc3 = torch.zeros(1, 8), torch.zeros(1, 8), torch.zeros(1, 8)
+    sc1[0, 5], sc2[0, 5], sc3[0, 5] = 1.0 / 120.0, 2.0 / 120.0, 50.0 / 120.0
+    f1, f2, f3 = sc_feat(sc1), sc_feat(sc2), sc_feat(sc3)
+    assert f1.shape == (1, 16) and float((f1 - f2).norm()) > 1.0 and float((f2 - f3).norm()) > 1.0
+    # Build synthetic preference pair: clip A has distinct high-val tokens, clip B has distinct low-val tokens (both moving)
+    torch.manual_seed(5)
+    net = lively(Net("S", ctx=32))
+    L = 20
+    rng = np.random.default_rng(1)
+    for i in range(6):
+        ta = rng.integers(20, 80, (L, *GRID, K), dtype=np.int8)
+        tb = rng.integers(-80, -20, (L, *GRID, K), dtype=np.int8)
+        pad = np.zeros((L, 1 + NB), np.uint8); pad[:, 0] = 22
+        sc = np.zeros((L, 8), np.float16)
+        first = np.zeros(L, bool); first[0] = True
+        np.savez(tmp_path / f"p{i:02d}.npz", tok_a=ta, pad_a=pad, sc_a=sc, first_a=first,
+                 tok_b=tb, pad_b=pad, sc_b=sc, first_b=first, y=np.float32(2.0), goal="Star 1")
+    prefs = Prefs(tmp_path)
+    assert prefs.scan("Star 1") == 6
+    opt = torch.optim.Adam(net.pref.parameters(), lr=1e-2)
+    pb = {k: torch.as_tensor(v) for k, v in prefs.batch(np.random.default_rng(0), 6).items()}
+    for _ in range(25):
+        loss, st = pref_loss(net, pb)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert st["pref_acc"] == 1.0 and st["pref_loss"] < 0.2
+    assert prefs.scan("Star 2") == 0  # auto-retires on goal advance

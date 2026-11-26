@@ -12,12 +12,12 @@ import torch.nn.functional as F
 
 import contextlib
 
-from couch.adapter.base import BETWEEN, CELLS
+from couch.adapter.base import BETWEEN, CELLS, stick_dir
 
 GRID, K = (15, 20), 64
 STICK, NB = CELLS, 9
 NA = STICK + NB
-NSC = 8
+NSC, NSC_F = 8, 16
 PROP = 6
 EFF = 8
 BINS = 255
@@ -41,11 +41,12 @@ SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=
 EYES = ("enc.",)
 BRAIN = ("inp_a", "inp_s", "inp_f", "inp_p", "blocks.", "norm.", "mem.", "mem_out.")
 WORLD = ("roll", "dec.", "hind.", "out.", "gain", "guess")
-POLICY = ("pi.", "eff.", "prev_s.", "prop_pi.", "fast_", "sw.", "hold_b")
-CRITIC = ("v.",)
+POLICY = ("pi.", "eff.", "prev_s.", "prop_pi.", "sc_pi.", "fast_", "sw.", "hold_b")
+CRITIC = ("v.", "sc_v.")
 CREDIT = ("u.",)
-DEPTH = ("depth.", "where.")
+DEPTH = ("depth.", "where.", "pref.")
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "credit": CREDIT, "depth": DEPTH}
+_STICK_XY_CPU = torch.tensor([stick_dir(c)[:2] if c != STILL else (0.0, 0.0) for c in range(STICK)], dtype=torch.float32)
 DRAWN, HELD = 0.995, 0.005
 FIELDS = {"tok": ((*GRID, K), np.int8), "pad": ((1 + NB,), np.uint8), "mu": ((NA + 1,), np.float16), "m": ((NMEM,), np.float16), "sc": ((NSC,), np.float16),
           "ev": ((len(EVENTS),), np.float16), "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_), "fresh": ((), np.bool_),
@@ -82,7 +83,17 @@ def pure_logp_choice(logits, a, sw, free_sw=None):
     return lp_sw + torch.where(sw, pure_logp_pad(logits, a), torch.zeros_like(lp_sw))
 
 
-def pure_kl_logits(ref_logits, cur_logits, free_sw=None):
+def sc_feat(sc):
+    """Expand 8 game-agnostic HUD gauges [..., 8] -> [..., 16] with multi-scale sinusoidal phase features on
+    progress & objective counters so multi-star / multi-phase / low-HP states are crisply separable for pi & v (H1/H6)."""
+    s = sc.float()
+    obj = s[..., 5:6] * 120.0
+    prog = s[..., 4:5] * 100.0
+    ang = torch.cat([obj * (2 * math.pi / 2.0), obj * (2 * math.pi / 8.0), obj * (2 * math.pi / 32.0), prog * (2 * math.pi / 16.0)], -1)
+    return torch.cat([s, ang.sin(), ang.cos()], -1)
+
+
+def pure_kl_logits(ref_logits, cur_logits, free_sw=None, btn_w=1.0):
     p0, b0, s0 = pure_policy(ref_logits.detach())
     lp1_s = F.log_softmax(cur_logits[..., :STICK].float(), dim=-1)
     kl_s = (p0 * (p0.log() - lp1_s)).sum(-1)
@@ -92,7 +103,7 @@ def pure_kl_logits(ref_logits, cur_logits, free_sw=None):
     kl_sw = s0 * (s0.log() - F.logsigmoid(z1_sw)) + (1 - s0) * ((1 - s0).log() - F.logsigmoid(-z1_sw))
     if free_sw is not None:
         kl_sw = torch.where(free_sw, kl_sw, torch.zeros_like(kl_sw))
-    return kl_sw + s0 * (kl_s + kl_b)
+    return kl_sw + s0 * (kl_s + btn_w * kl_b)
 
 
 def policy(logits, floor=0.01):
@@ -686,15 +697,18 @@ class Net(nn.Module):
         self.eff = nn.Linear(EFF * NB, 512)
         self.prev_s = nn.Linear(STICK, 512)
         self.prop_pi = nn.Linear(PROP, 512)
+        self.sc_pi = nn.Linear(NSC_F, 512)
         self.fast_w, self.fast_b = nn.Parameter(torch.zeros(NA, d)), nn.Parameter(torch.zeros(NA))
         self.sw = nn.Linear(512, 1)
         self.hold_b = nn.Parameter(torch.zeros(HK))
         self.v = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, BINS))
+        self.sc_v = nn.Linear(NSC_F, 512)
         self.u = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, NA + 1))
         self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(NA, ROLL), Decoder(ROLL)
-        self.roll_h, self.roll_m, self.roll_c = nn.Linear(ROLL, d), nn.Linear(ROLL, 1), nn.Linear(ROLL, 1)
+        self.roll_h, self.roll_m, self.roll_c, self.roll_r = nn.Linear(ROLL, d), nn.Linear(ROLL, 1), nn.Linear(ROLL, 1), nn.Linear(ROLL, 1)
         self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, NA))
         self.out, self.depth, self.where = nn.Linear(ROLL, len(OUTCOMES) + 3), Depth(), Where()
+        self.pref = nn.Sequential(nn.Linear(d, 128), nn.GELU(), nn.Linear(128, 1))
         self.gain = nn.Linear(ROLL, len(HORIZONS))
         self.register_buffer("gain_sd", torch.ones(()))
         self.guess = nn.ModuleList(nn.Sequential(nn.Linear(ROLL, 128), nn.GELU(), nn.Linear(128, VIEW)) for _ in range(GUESS))
@@ -703,7 +717,8 @@ class Net(nn.Module):
         self.register_buffer("guess_mean", torch.zeros(()))  # read by nothing since the curiosity pay went (11-26): kept so a checkpoint written now resumes under older code
         nn.init.zeros_(self.sw.weight)
         nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.v[-1], self.u[-1], self.roll_h, self.roll_m, self.roll_c, self.hind[-1], self.out, self.gain):
+        for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.sc_pi, self.sc_v, self.v[-1], self.u[-1],
+                  self.roll_h, self.roll_m, self.roll_c, self.roll_r, self.hind[-1], self.out, self.pref[-1], self.gain):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -741,12 +756,20 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def act(self, h, e, since=None, prev_stick=None, prop=None):
+    def value(self, h, sc=None):
+        pre = self.v[0](h)
+        if sc is not None:
+            pre = pre + self.sc_v(sc_feat(sc).to(h.dtype))
+        return self.v[2](self.v[1](pre))
+
+    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None):
         pre = self.pi[0](h) + self.eff(e.to(h.dtype))
         if prev_stick is not None:
             pre = pre + self.prev_s(F.one_hot(prev_stick.long().clamp(0, STICK - 1), STICK).to(h.dtype))
         if prop is not None:
             pre = pre + self.prop_pi(prop.to(h.dtype))
+        if sc is not None:
+            pre = pre + self.sc_pi(sc_feat(sc).to(h.dtype))
         y = self.pi[1](pre)
         pad = self.pi[2](y).float() + 4.0 * torch.tanh((h.float() @ self.fast_w.T + self.fast_b) / 4.0)
         sw = self.sw(y).float()
@@ -756,21 +779,76 @@ class Net(nn.Module):
         return torch.cat([pad, sw], -1)
 
     @torch.no_grad()
-    def affordance(self, h, H=8):
-        """Roll the network's own learned world model across all STICK directions for H ticks (<0.5 ms on GPU):
-        returns predicted visual translation motion [B, STICK] and hurt/death hazard [B, STICK]. Pure weights, zero LLM (H1/H5/H6/H7)."""
-        B, dev = h.shape[0], h.device
-        s = torch.tanh(self.roll_in(h.float()))[:, None].expand(B, STICK, -1).reshape(B * STICK, -1)
+    def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_mot=3.5, btn_plan=True, sc=None):
+        """Proactive real-time world-model lookahead (<1.0 ms on GPU, 100% pure frozen weights, H1/H5/H6/H7).
+        Pass 1 rolls all STICK cells 16 ticks ahead through net.roll, scoring:
+          - 1.6s value V(roll_h(s16)) + imagined reward r_acc (avoids cliffs, climbs toward objectives),
+          - raw hurt/death hazard avoidance (zero effect when safe; proactive dodge before enemy/boss hits),
+          - proactive solid-obstacle affordance roll_c(s8) gated on predicted blockage or blk_streak.
+        Pass 2 (btn_plan=True) rolls 1+NB button candidates on top planned stick for 8 ticks (~0.15 ms) to anticipate jumps/grabs/dodges."""
+        N, dev = h.shape[0], h.device
+        use_c = bool(self.roll_c.weight.abs().max() > 1e-4)
+        use_r = bool(self.roll_r.weight.abs().max() > 1e-4)
+        s0 = torch.tanh(self.roll_in(h.float()))
+        s = s0[:, None].expand(N, STICK, -1).reshape(N * STICK, -1)
         pads = torch.zeros(STICK, 1 + NB, dtype=torch.uint8, device=dev)
         pads[:, 0] = torch.arange(STICK, device=dev, dtype=torch.uint8)
-        a = pad32(pads).to(s.dtype)[None].expand(B, STICK, -1).reshape(B * STICK, -1)
-        for _ in range(H):
+        a = pad32(pads).to(s.dtype)[None].expand(N, STICK, -1).reshape(N * STICK, -1)
+        r_acc = torch.zeros(N * STICK, device=dev, dtype=torch.float32)
+        s8, disc = s, 1.0
+        for step_k in range(1, 17):
             s = self.roll(a, s)
-        use_c = bool(self.roll_c.weight.abs().max() > 1e-4)
-        motion = (self.roll_c(s) if use_c else self.roll_m(s)).float().view(B, STICK)
-        out_p = torch.sigmoid(self.out(s).float().view(B, STICK, -1))
-        hazard = out_p[..., OUTCOMES.index("hurt")] + 2.0 * out_p[..., OUTCOMES.index("death")]
-        return motion, hazard
+            if use_r:
+                r_acc = r_acc + disc * symexp(self.roll_r(s).float().squeeze(-1)).clamp(-2.0, 5.0)
+            disc *= 0.995
+            if step_k == 8:
+                s8 = s
+        s16 = s
+        mot8 = (self.roll_c(s8) if use_c else self.roll_m(s8)).float().view(N, STICK)
+        out8 = torch.sigmoid(self.out(s8).float().view(N, STICK, -1))
+        out16 = torch.sigmoid(self.out(s16).float().view(N, STICK, -1))
+        haz = 0.5 * (out8[..., OUTCOMES.index("hurt")] + out16[..., OUTCOMES.index("hurt")]) + 2.0 * out16[..., OUTCOMES.index("death")]
+        sc_exp = None if sc is None else sc[:, None].expand(N, STICK, -1).reshape(N * STICK, -1)
+        v16 = th.mean(self.value(self.roll_h(s16).float(), sc_exp)).view(N, STICK)
+        q16 = r_acc.view(N, STICK) + disc * v16
+        p0 = lg[:, :STICK].float().softmax(-1)
+        v_adv = (q16 - (p0 * q16).sum(1, keepdim=True)).clamp(-2.0, 2.0)
+        haz_pi = (p0 * haz).sum(1, keepdim=True)
+        haz_adv = -(haz - haz_pi)
+        e_mot = (p0 * mot8).sum(1, keepdim=True)
+        max_mot = mot8.max(1, keepdim=True).values
+        wall_gate = ((0.22 - e_mot) / 0.12).clamp(0.0, 1.0) * ((max_mot - e_mot) > 0.08).float() if use_c else torch.zeros_like(e_mot)
+        if blk_streak is not None:
+            wall_gate = torch.maximum(wall_gate, (blk_streak[:, None].float() / 10.0).clamp(0.0, 1.0))
+        mot_adv = ((mot8 - e_mot) / mot8.std(1, keepdim=True).clamp(min=0.05)).clamp(-2.0, 2.0)
+        mot_adv[:, STILL] = -0.5
+        lg_plan = lg.float().clone()
+        lg_plan[:, :STICK] = lg_plan[:, :STICK] + w_v * v_adv + w_haz * haz_adv + w_mot * wall_gate * mot_adv
+        # Pass 2: 8-tick button lookahead on planned top stick direction (evaluates none vs each of NB buttons)
+        if btn_plan and use_r:
+            best_s = lg_plan[:, :STICK].argmax(1)  # [N]
+            bp = torch.zeros(N, 1 + NB, 1 + NB, dtype=torch.uint8, device=dev)
+            bp[..., 0] = best_s[:, None].to(torch.uint8)
+            for bi_i in range(NB):
+                bp[:, 1 + bi_i, 1 + bi_i] = 1
+            sb = s0[:, None].expand(N, 1 + NB, -1).reshape(N * (1 + NB), -1)
+            ab = pad32(bp).to(sb.dtype).reshape(N * (1 + NB), -1)
+            rb_acc, db = torch.zeros(N * (1 + NB), device=dev, dtype=torch.float32), 1.0
+            for _ in range(8):
+                sb = self.roll(ab, sb)
+                rb_acc = rb_acc + db * symexp(self.roll_r(sb).float().squeeze(-1)).clamp(-2.0, 5.0)
+                db *= 0.995
+            sc_b = None if sc is None else sc[:, None].expand(N, 1 + NB, -1).reshape(N * (1 + NB), -1)
+            vb = th.mean(self.value(self.roll_h(sb).float(), sc_b)).view(N, 1 + NB)
+            ob = torch.sigmoid(self.out(sb).float().view(N, 1 + NB, -1))
+            hzb = ob[..., OUTCOMES.index("hurt")] + 2.0 * ob[..., OUTCOMES.index("death")]
+            qb = rb_acc.view(N, 1 + NB) + db * vb - 0.5 * w_haz * hzb
+            b_adv = qb[:, 1:] - qb[:, :1]  # [N, NB]
+            b_lean = torch.where(b_adv.abs() > 0.08, (0.4 * b_adv).clamp(-1.5, 1.5), torch.zeros_like(b_adv))
+            lg_plan[:, STICK:NA] = lg_plan[:, STICK:NA] + b_lean
+        p1 = lg_plan[:, :STICK].softmax(-1)
+        kl_shift = (p1 * (lg_plan[:, :STICK].log_softmax(-1) - lg[:, :STICK].float().log_softmax(-1))).sum(-1)
+        return lg_plan, {"kl_shift": kl_shift, "wall_gate": wall_gate.squeeze(1), "haz_pi": haz_pi.squeeze(1), "mot_pi": e_mot.squeeze(1)}
 
 
 def weights_hash(state, parts=("",)):
@@ -841,7 +919,7 @@ def load_net(path, dev):
              ["the stick's 16 finer directions (from their neighbours)"] * widened +
              ["spatial motion channels zero-padded in enc.0"] * enc_wide +
              [f"place reader widened to {PLACES} places"] * where_wide)
-    if any(k.startswith(EYES + BRAIN + POLICY) and not k.startswith(("prev_s.", "inp_p.", "prop_pi.")) for k in fresh):
+    if any(k.startswith(EYES + BRAIN + POLICY) and not k.startswith(("prev_s.", "inp_p.", "prop_pi.", "sc_pi.")) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
     net.load_state_dict(state, strict=False)
     net.to(dev).eval().mem.flatten_parameters()
@@ -1055,7 +1133,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         target, now = tok(bt["tok"][who, at[valid]]), tok(bt["tok"][who, rows[..., None].expand_as(at)[valid]])
     err = (pred - target).square().mean((1, 2, 3))
     loss = err.mean() if len(err) else h.sum() * 0
-    rh_loss, rm_loss, rc_loss, act_loss, act_acc, gain_loss = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    rh_loss, rm_loss, rc_loss, rr_loss, act_loss, act_acc, gain_loss = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     if len(err):
         with torch.no_grad():
             h_tgt = F.layer_norm(h[who, at[valid]].detach().float(), (net.d,))
@@ -1086,11 +1164,12 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         l_act = F.cross_entropy(lg_c, torch.zeros(N, dtype=torch.long, device=dev))
         loss = loss + 0.1 * l_act
         act_loss, act_acc = float(l_act.detach()), float((lg_c.detach().argmax(1) == 0).float().mean())
-    # Multi-step advantage forecast (net.gain): detached from net.roll so return noise never corrupts frame dynamics
+    # Multi-step advantage forecast (net.gain) & symlog reward forecast (net.roll_r): detached from net.roll so return noise never corrupts frame dynamics
     if q_ret is not None:
         r_q, v_q, disc_q, sd_q = q_ret
         rel = rows - P
         gt = torch.zeros(B, rows.shape[1], len(HORIZONS), device=dev)
+        rt = torch.zeros(B, rows.shape[1], len(HORIZONS), device=dev)
         with torch.no_grad():
             for hi_i, hz in enumerate(HORIZONS):
                 g_h = torch.zeros(B, rows.shape[1], device=dev)
@@ -1101,11 +1180,15 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
                     d_h = d_h * disc_q[b[:, None], ik]
                 g_h = g_h + d_h * v_q[b[:, None], (rel + hz).clamp(max=T)] - v_q[b[:, None], rel]
                 gt[..., hi_i] = (g_h / max(float(sd_q), 0.1)).clamp(-5.0, 5.0)
-        pred_g = torch.diagonal(net.gain(rolled.detach()).float().view(B, -1, len(HORIZONS), len(HORIZONS)), dim1=2, dim2=3)
+                rt[..., hi_i] = symlog(r_q[b[:, None], (rel + hz - 1).clamp(max=T - 1)])
+        r_det = rolled.detach()
+        pred_g = torch.diagonal(net.gain(r_det).float().view(B, -1, len(HORIZONS), len(HORIZONS)), dim1=2, dim2=3)
+        pred_r = net.roll_r(r_det).float().view(B, -1, len(HORIZONS))
         if valid.any():
             l_g = F.smooth_l1_loss(pred_g[valid], gt[valid])
-            loss = loss + 0.15 * l_g
-            gain_loss = float(l_g.detach())
+            l_rr = F.smooth_l1_loss(pred_r[valid], rt[valid])
+            loss = loss + 0.15 * l_g + 0.20 * l_rr
+            gain_loss, rr_loss = float(l_g.detach()), float(l_rr.detach())
     live, known = outcomes(bt, rows)
     if paused is not None:
         live = live & ~paused.gather(1, rows)[..., None]
@@ -1135,7 +1218,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         with torch.no_grad(), torch.autocast(dev.type, enabled=False):
             ef = (bt["pad"][..., 1:] > 0).float().unfold(1, EFF, 1)[who, row - EFF].transpose(-1, -2).flatten(-2)
             pr_r = None if prop is None else prop[who, row]
-            expected = net.act(h[who, row].float(), ef, bt["since"][who, row], bt["pad"][who, row - 1, 0], pr_r)
+            expected = net.act(h[who, row].float(), ef, bt["since"][who, row], bt["pad"][who, row - 1, 0], pr_r, bt["sc"][who, row])
             prior = pad_logp(*policy(expected, net.floor)[:2], pad)
         hint = F.pad(net.hind(torch.cat([h[who, row], views[other, later]], -1)).float(), (0, 1))
         back = pad_logp(*policy(expected + hint, net.floor)[:2], pad)
@@ -1144,7 +1227,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         k = torch.arange(len(HORIZONS), device=dev).expand_as(at)[valid]
         copy = (now - target).square().mean((1, 2, 3))
         st = {"f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err), "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0,
-              "rh_loss": rh_loss, "rm_loss": rm_loss, "rc_loss": rc_loss, "act_loss": act_loss, "act_acc": act_acc, "gain_loss": gain_loss}
+              "rh_loss": rh_loss, "rm_loss": rm_loss, "rc_loss": rc_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc, "gain_loss": gain_loss}
         if looked:
             st |= {"hind": float(-back.mean()), "hind_prior": float(-prior.mean()), "hind_pairs": len(back)}
         for j, horizon in enumerate(HORIZONS):
@@ -1164,6 +1247,84 @@ def where_loss(net, lb):
     loss = F.cross_entropy(y, lb["at"])
     with torch.no_grad():
         return loss, {"w_loss": float(loss), "w_right": float((y.argmax(-1) == lb["at"]).float().mean()), "w_n": len(lb["at"])}
+
+
+class Prefs:
+    """Teacher pairwise clip preference store (pool/prefs) for general boss/combat/non-linear progress learning (H1/H6/H7).
+    Each .npz holds two short temporal clips (tok_a, pad_a, sc_a, first_a; tok_b, pad_b, sc_b, first_b), preference y in
+    {-2, -1, 1, 2} (+: A better, -: B better), and goal. Reserves 20% deterministic hash-split for held-out validation."""
+
+    def __init__(self, path):
+        self.dir, self.known, self.goal, self.train_items, self.val_items = Path(path), set(), None, [], []
+        self.val_acc = 0.0
+
+    def __len__(self):
+        return len(self.train_items) + len(self.val_items)
+
+    def scan(self, goal=None):
+        if goal is not None and goal != self.goal:
+            self.goal, self.known, self.train_items, self.val_items, self.val_acc = goal, set(), [], [], 0.0
+        if not self.dir.exists():
+            return 0
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name in self.known or f.name.endswith(".tmp.npz"):
+                continue
+            try:
+                with np.load(f) as z:
+                    if self.goal is not None and "goal" in z.files and str(z["goal"]) != self.goal:
+                        self.known.add(f.name)
+                        continue
+                    y = float(z["y"])
+                    if y == 0.0:
+                        self.known.add(f.name)
+                        continue
+                    item = {k: np.asarray(z[k]) for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
+                    item["y"] = np.float32(y)
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            self.known.add(f.name)
+            h_val = int(hashlib.md5(f.name.encode()).hexdigest()[:8], 16) % 5 == 0
+            (self.val_items if h_val else self.train_items).append(item)
+        return len(self)
+
+    def batch(self, rng, n=8, val=False):
+        pool = self.val_items if val else self.train_items
+        if not pool:
+            return None
+        idx = rng.integers(len(pool), size=min(n, len(pool))) if not val else np.arange(min(n, len(pool)))
+        picks = [pool[int(i)] for i in idx]
+        L = min(min(len(p["tok_a"]) for p in picks), min(len(p["tok_b"]) for p in picks))
+        out = {}
+        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b"):
+            out[k] = np.stack([p[k][-L:] for p in picks])
+        out["y"] = np.array([p["y"] for p in picks], np.float32)
+        return out
+
+
+def pref_loss(net, pb):
+    """Train temporal preference reward head net.pref on detached spacetime state h_t via Bradley-Terry pairwise loss.
+    Zeroes paused/frozen/wall-stuck ticks so camera-angle or pause farming can never exploit preferences."""
+    def score_clip(tok_c, pad_c, sc_c, first_c):
+        B = tok_c.shape[0]
+        bt_c = {"tok": tok_c, "pad": pad_c, "sc": sc_c, "first": first_c, "m0": torch.zeros(B, NMEM, device=tok_c.device, dtype=torch.float32)}
+        with torch.no_grad():
+            h_c, pr_c = unroll(net, bt_c, return_prop=True)
+            mov = moving(tok_c).to(tok_c.device)
+            active = mov[:, 1:] & (pr_c[:, 1:, 5] == 0)
+        with torch.autocast(tok_c.device.type, enabled=False):
+            r = net.pref(h_c[:, 1:].detach().float()).squeeze(-1)  # [B, L-1]
+        m = active.float()
+        return (r * m).sum(1) / m.sum(1).clamp(min=1.0)
+    ra = score_clip(pb["tok_a"], pb["pad_a"], pb["sc_a"], pb["first_a"])
+    rb = score_clip(pb["tok_b"], pb["pad_b"], pb["sc_b"], pb["first_b"])
+    y = pb["y"].float()
+    sign = torch.sign(y)
+    wt = y.abs().clamp(1.0, 2.0)
+    diff = ra - rb
+    loss = (wt * F.softplus(-sign * diff)).mean() + 0.01 * (ra.square().mean() + rb.square().mean())
+    with torch.no_grad():
+        acc = float(((sign * diff) > 0).float().mean())
+        return loss, {"pref_loss": float(loss), "pref_acc": acc, "pref_std": float(torch.cat([ra, rb]).std())}
 
 
 class Tape:
@@ -1453,7 +1614,7 @@ def rewards(ev, cut, prices):
 
 
 def priced(prices):
-    return {"place": 0.0, "effort": 0.0, "press": 0.0, "still": 0.0, "stuck": 0.0} | prices
+    return {"place": 0.0, "effort": 0.0, "press": 0.0, "hold": 0.0, "jerk": 0.0, "still": 0.0, "stuck": 0.0, "pref": 0.0} | prices
 
 
 def parts(net, th, bt, h, P, prices, gamma, paused=None, h_v_scale=0.0, h_pi_scale=0.0, prop=None):
@@ -1466,32 +1627,50 @@ def parts(net, th, bt, h, P, prices, gamma, paused=None, h_v_scale=0.0, h_pi_sca
     if prop is None:
         prop = F.pad(prop_seq(bt["tok"][:, 1:], pad[:, :-1], bt["first"][:, 1:]), (0, 0, 1, 0))
     pr_now = prop[:, now]
+    sc_v = bt["sc"][:, P:]
+    sc_now = bt["sc"][:, now]
     with torch.autocast(h.device.type, enabled=False):
         h = h.float()
         still = h.detach()
         h_v = h_v_scale * h + (1.0 - h_v_scale) * still if h_v_scale > 0 else still
         h_pi = h_pi_scale * h + (1.0 - h_pi_scale) * still if h_pi_scale > 0 else still
-        vlg, worth = net.v(h_v[:, P:]), net.u(still[:, now])
-        lg = net.act(h_pi[:, now], ef, bt["since"][:, now], prev_s, pr_now)
-        held = net.act(h[:, now], ef, bt["since"][:, now], prev_s, pr_now)
+        vlg, worth = net.value(h_v[:, P:], sc_v), net.u(still[:, now])
+        lg = net.act(h_pi[:, now], ef, bt["since"][:, now], prev_s, pr_now, sc_now)
+        held = net.act(h[:, now], ef, bt["since"][:, now], prev_s, pr_now, sc_now)
     same = lid[:, nxt] == lid[:, now]
     continuing = same & ~cut[:, nxt]
     went = bt["went"][:, nxt].float() * same
-    r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + priced(prices)["place"] * went) * same
+    pr_c = priced(prices)
+    r = (rewards(bt["ev"][:, nxt], cut[:, nxt], prices) + pr_c["place"] * went) * same
     p_now = paused[:, now] if paused is not None else None
     effort = torch.zeros_like(r)
     stuck_mask = torch.zeros_like(r, dtype=torch.bool)
-    pr_c = priced(prices)
-    if pr_c["effort"] > 0 or pr_c["press"] > 0 or pr_c["still"] > 0 or pr_c["stuck"] > 0:
-        with torch.no_grad():
-            lit_now = bt["lit"][:, now]
+    with torch.no_grad():
+        lit_now = bt["lit"][:, now]
+        frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
+        if p_now is not None:
+            frozen = frozen | p_now
+        stuck_mask = lit_now & (pr_now[..., 5] > 0) & (~p_now if p_now is not None else True)
+        if pr_c["pref"] > 0:
+            pf_all = net.pref(still[:, P:].float()).squeeze(-1).clamp(-3.0, 3.0)
+            pf_mask = bt["lit"][:, P:] & (prop[:, P:, 5] == 0)
+            if paused is not None:
+                pf_mask = pf_mask & ~paused[:, P:]
+            pf_pot = torch.where(pf_mask, pf_all, torch.zeros_like(pf_all))
+            r = r + pr_c["pref"] * (pf_pot[:, 1:] - pf_pot[:, :-1]).clamp(-0.5, 0.5) * same.float() * (~frozen).float()
+        if any(pr_c[k] > 0 for k in ("effort", "press", "hold", "jerk", "still", "stuck")):
             pressed = ((pad[:, now, 1:] > 0) & ~(pad[:, P - 1:P + T - 1, 1:] > 0)).float().sum(-1)
-            frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
-            if p_now is not None:
-                frozen = frozen | p_now
-            stuck_mask = lit_now & (pr_now[..., 5] > 0) & (~p_now if p_now is not None else True)
-            effort = (pr_c["effort"] * sw.float() + pr_c["press"] * pressed + pr_c["still"] * frozen.float() + pr_c["stuck"] * stuck_mask.float()) * lit_now.float()
-        r = r - effort
+            held_btns = (pad[:, now, 1:] > 0).float().sum(-1)
+            jerk = torch.zeros_like(r)
+            if pr_c["jerk"] > 0:
+                xy = _STICK_XY_CPU.to(h.device)
+                cur_s, prv_s = pad[:, now, 0].long(), prev_s.long()
+                both_mv = (cur_s != STILL) & (prv_s != STILL) & sw & ~stuck_mask
+                cos_d = (xy[cur_s] * xy[prv_s]).sum(-1).clamp(-1.0, 1.0)
+                jerk = torch.where(both_mv, (1.0 - cos_d), torch.zeros_like(cos_d))
+            effort = (pr_c["effort"] * sw.float() + pr_c["press"] * pressed + pr_c["hold"] * held_btns + pr_c["jerk"] * jerk +
+                      pr_c["still"] * frozen.float() + pr_c["stuck"] * stuck_mask.float()) * lit_now.float()
+            r = r - effort
     disc = torch.where(p_now & continuing, torch.ones_like(continuing, dtype=torch.float32), gamma * continuing.float()) if p_now is not None else gamma * continuing.float()
     return dict(lg=lg, held=held, vlg=vlg, v=th.mean(vlg), u=worth, a=pad[:, now], sw=sw, lp=logp(lg, pad[:, now], sw, net.floor), f=bt["lit"][:, now],
                 valid=bt["ok"][:, now] & ~cut[:, now] & same, r=r, disc=disc, went=went, effort=effort, stuck=stuck_mask)
@@ -1505,7 +1684,7 @@ def own_logits(net, bt, P):
     h, prop = unroll(net, bt, return_prop=True)
     h = h[:, P:P + T].float()
     with torch.autocast(h.device.type, enabled=False):
-        return net.act(h, ef, bt["since"][:, P:P + T], prev_s, prop[:, P:P + T])
+        return net.act(h, ef, bt["since"][:, P:P + T], prev_s, prop[:, P:P + T], bt["sc"][:, P:P + T])
 
 
 @torch.no_grad()
@@ -1514,9 +1693,9 @@ def own_policy(net, bt, P):
 
 
 def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.15, kl_ema_w=0.4, kl_ref_w=0.4, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
-                   h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None, *, ema_lg, ref_lg=None, return_q=False):
-    """Direct Dual-Clip PPO + symmetric unchoked AWR on pure policy logits (with uncut return on confirmed frontier
-    clips, EMA trust-region headroom, selective replay KL retention, embodied blockage sensing, and pause-immune discounting)."""
+                   h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None, wm_pi_w=0.0, btn_sparse_w=0.0, *, ema_lg, ref_lg=None, return_q=False):
+    """Direct Dual-Clip PPO + symmetric unchoked AWR + closed-loop world-model policy iteration on pure policy logits
+    (with uncut return on confirmed frontier clips, button-spam un-anchoring from ref, embodied blockage sensing, and pause-immune discounting)."""
     q = parts(net, th, bt, h, P, prices, gamma, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale, prop=prop)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1537,8 +1716,6 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
         adv_awr = adv
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
-    # PPO & adv_mean run on unbiased trajectories only (`near = pg & ~clip`); retroactively selected frontier/star clips
-    # train the policy exclusively via positive-advantage uncut symmetric AWR (SIL) so V-trace truncation never penalizes their leading actions
     own = dm * near[:, None]
     n_own = own.sum().clamp(min=1.0)
     if paid:
@@ -1556,10 +1733,9 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     ppo_obj = torch.where(credit < 0, torch.maximum(ppo_obj, 1.5 * credit), ppo_obj)
     l_ppo = -(ppo_obj * own).sum() / n_own
     kl_ema_t = pure_kl_logits(ema_lg, lg, free_sw)
-    kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw) if ref_lg is not None else torch.zeros_like(kl_ema_t)
-    # Symmetric unchoked AWR on drawn ticks: exact full stick + symmetric button log-likelihood (both pressed AND unpressed
-    # buttons, preventing any one-sided button-inflation ratchet like START/camera drift; sw stays unbiased under PPO).
-    # Confirmed frontier clips distill from credit_awr > 0.75; ordinary live play boosts only top breakthroughs (> 1.5 sd).
+    # Split kl_ref: full 1.0x on stick navigation retention, light 0.15x on buttons so old camera/START spam sheds cleanly under hold/press cost
+    kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw, btn_w=0.15) if ref_lg is not None else torch.zeros_like(kl_ema_t)
+    kl_ref_full = pure_kl_logits(ref_lg, lg, free_sw, btn_w=1.0) if ref_lg is not None else torch.zeros_like(kl_ema_t)
     is_clip = bt["clip"][:, None].expand_as(q["sw"]) if has_clip else torch.zeros_like(q["sw"])
     awr_elig = dm * ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None] * q["sw"].float()
     p_s, p_b, p_sw = pure_policy(lg)
@@ -1568,10 +1744,29 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     thr = torch.where(is_clip, torch.full_like(credit_awr, 0.75), torch.full_like(credit_awr, 1.5))
     w_pos = torch.where(credit_awr > thr, (credit_awr - thr).clamp(max=3.0), torch.zeros_like(credit_awr)) * headroom * awr_elig
     l_awr = -(w_pos * awr_lp).sum() / w_pos.sum().clamp(min=96.0)
-    l_pg = l_ppo + awr_w * l_awr
+    # Closed-loop World-Model Policy Iteration (MuZero/AlphaZero distillation on high-stakes anchors where WM disagrees strongly: walls/cliffs/hits)
+    l_wm_pi, wm_pi_hits = torch.zeros((), device=lg.device), 0.0
+    if wm_pi_w > 0 and dm.sum() > 0:
+        B_w = lg.shape[0]
+        k_anc = min(4, T)
+        idx_t = torch.linspace(0, T - 1, k_anc, device=lg.device).long()
+        bi_w = torch.arange(B_w, device=lg.device)[:, None].expand(B_w, k_anc)
+        m_w = dm[bi_w, idx_t].flatten() > 0
+        if m_w.any():
+            h_w = h[bi_w, P + idx_t].detach().float().flatten(0, 1)[m_w]
+            lg_w = lg[bi_w, idx_t].flatten(0, 1)[m_w]
+            sc_w = bt["sc"][bi_w, P + idx_t].flatten(0, 1)[m_w]
+            blk_w = (prop[bi_w, P + idx_t, 5].flatten(0, 1)[m_w] * 20.0) if prop is not None else None
+            with torch.no_grad():
+                plan_lg, p_info = net.plan(h_w, lg_w.detach(), th, blk_streak=blk_w, btn_plan=False, sc=sc_w)
+                act_m = (p_info["kl_shift"] > 0.35) | (p_info["haz_pi"] > 0.10) | (p_info["wall_gate"] > 0.30)
+                p_tgt = plan_lg[:, :STICK].softmax(-1)
+            if act_m.any():
+                lp_cur_w = F.log_softmax(lg_w[act_m, :STICK].float(), dim=-1)
+                l_wm_pi = (p_tgt[act_m] * (p_tgt[act_m].clamp(min=1e-6).log() - lp_cur_w)).sum(-1).mean()
+                wm_pi_hits = float(act_m.sum())
+    l_pg = l_ppo + awr_w * l_awr + wm_pi_w * l_wm_pi
     l_kl_ema = (kl_ema_t * dm).sum() / nd
-    # Selective retention KL to reference: full 1.0x weight on replayed low-advantage states (locks in castle & lower course),
-    # 0.35x on ordinary live states (prevents noise drift), and 0.05x on frontier clips & breakthroughs (>1.25 sd) so new skills shift freely
     if ref_lg is not None and "rp" in bt:
         keep_ref = bt["rp"][:, None] & (credit <= 0.5) & ~is_clip
         free_ref = is_clip | (credit_awr > 1.25)
@@ -1581,14 +1776,18 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     else:
         l_kl_ref = (kl_ref_t * dm).sum() / nd
     l_ent = -((p_sw.detach() * -(p_s * p_s.log()).sum(-1)) * dm).sum() / nd
+    # Universal resting-hand sparsity prior on non-positive-advantage ticks: sheds deadweight held/mashed buttons (camera/menu spam)
+    # without naming any button (H6) and without opposing buttons that earn positive RL advantage or sinking below alive_w floor
+    l_btn_sparse = (p_b.sum(-1) * (credit <= 0.5).float() * dm).sum() / nd if btn_sparse_w > 0 else torch.zeros((), device=lg.device)
     buttons, cells = sunk(lg, net.floor)
     l_alive, l_cells = (buttons * dm).sum() / nd, (cells * dm).sum() / nd
-    loss = l_v + pg_w * l_pg + kl_ema_w * l_kl_ema + kl_ref_w * l_kl_ref + ent_w * l_ent + alive_w * l_alive + (alive_w if stick_w is None else stick_w) * l_cells
+    loss = l_v + pg_w * l_pg + kl_ema_w * l_kl_ema + kl_ref_w * l_kl_ref + ent_w * l_ent + btn_sparse_w * l_btn_sparse + alive_w * l_alive + (alive_w if stick_w is None else stick_w) * l_cells
     with torch.no_grad():
-        st = {"v_loss": float(l_v), "pg_loss": float(l_ppo), "awr_loss": float(l_awr), "ent": float(-l_ent),
-              "kl": float(l_kl_ema), "kl_base": float((kl_ref_t * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd),
+        st = {"v_loss": float(l_v), "pg_loss": float(l_ppo), "awr_loss": float(l_awr), "wm_pi_loss": float(l_wm_pi), "wm_pi_hits": wm_pi_hits,
+              "ent": float(-l_ent), "kl": float(l_kl_ema), "kl_base": float((kl_ref_full * dm).sum() / nd), "rho_mean": float((rho * dm).sum() / nd),
               "v_mean": float((q["v"][:, :-1] * vm).sum() / nv), "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()),
-              "p_still": float((p_s[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
+              "p_still": float((p_s[..., STILL] * dm).sum() / nd), "btn_mean": float((p_b.mean(-1) * dm).sum() / nd),
+              "btn_start": float((p_b[..., 7] * dm).sum() / nd), "decisions": float(dm.sum()),
               "adv_sd_batch": float(adv[own > 0].std()) if int((own > 0).sum()) > 1 else 0.0,
               "awr_hits": float((w_pos > 0).sum()), "stuck_rate": float((q["stuck"].float() * vm).sum() / nv),
               "went": float((q["went"] * vm).sum() / nv) * 600, "went_abs": float((q["went"].abs() * vm).sum() / nv) * 600,

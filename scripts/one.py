@@ -18,13 +18,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.adapter.base import stick_dir
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NA, NAMED, NB, NMEM, NSC, OFF_SIM, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, HintGuide, Kept, Net, Places, Progress, Reader,
-                             Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_logits, own_policy, pick_windows, probs,
+from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NA, NAMED, NB, NMEM, NSC, OFF_SIM, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, HintGuide, Kept, Net, Places, Prefs, Progress, Reader,
+                             Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_logits, own_policy, pick_windows, pref_loss, probs,
                              publish, read_window, reads, repaid, rl_loss, rl_loss_direct, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
-
-_STICK_XY = np.array([stick_dir(c)[:2] if c != STILL else (0.0, 0.0) for c in range(STICK)], np.float32)
-_STICK_CONE = (_STICK_XY @ _STICK_XY.T) > 0.70  # ±45° cone around each non-center stick cell
 
 GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
 
@@ -86,7 +82,8 @@ def start_net(a, dev):
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, effort=a.effort, press=a.press_cost, still=a.still_cost, stuck=a.stuck_cost)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay,
+                effort=a.effort, press=a.press_cost, hold=a.hold_cost, jerk=a.jerk_cost, still=a.still_cost, stuck=a.stuck_cost, pref=a.pref_pay)
 
 
 class RecordingWriter:
@@ -144,8 +141,6 @@ def play(a):
     pool = Path(a.pool) if a.pool else None
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
-    if a.anti_stuck and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--anti-stuck is for learning actors only (H7: frozen exams and controls play their policy as it is)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -180,8 +175,6 @@ def _play(a):
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
-    if a.anti_stuck and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--anti-stuck is for learning actors only (H7: frozen exams and controls play their policy as it is)")
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -204,8 +197,7 @@ def _play(a):
     if hints is not None:
         hints.scan()
     hint_mask = (np.arange(n) % 2 == 0) if a.hint_half else np.ones(n, bool)
-    emb_ring = torch.zeros(16, n, 1600, device=dev, dtype=torch.float16 if half else torch.float32) if a.anti_stuck else None
-    emb_len, push_run, esc_t, esc_cell = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.full(n, STILL, np.int64)
+    th = TwoHot().to(dev) if a.plan > 0 else None
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
@@ -218,7 +210,7 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             hf = h.float()
-            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop).float()
+            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc).float()
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
                 return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
@@ -290,59 +282,27 @@ def _play(a):
             away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
             stuck, away[lost] = stuck | lost, 0
-            if a.wm_escape > 0:
-                blk_wm = (cache.blk_streak >= 10).cpu().numpy() & lit & ~paused_np & ~np.asarray(first, bool)
-                if blk_wm.any():
-                    idx_w = torch.as_tensor(np.flatnonzero(blk_wm), device=dev, dtype=torch.long)
-                    mot, haz = net.affordance(h_now[idx_w], H=8)
-                    sc_w = mot - 0.5 * haz
-                    non_s = torch.arange(STICK, device=dev) != STILL
-                    mu_w = sc_w[:, non_s].mean(1, keepdim=True)
-                    sd_w = sc_w[:, non_s].std(1, keepdim=True).clamp(min=0.05)
-                    adv_w = ((sc_w - mu_w) / sd_w).clamp(-2.0, 2.0)
-                    adv_w[:, STILL] = -1.0
+            if a.plan > 0:
+                plan_m = lit & ~paused_np & ~np.asarray(first, bool)
+                if plan_m.any():
+                    idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
+                    sc_p = torch.as_tensor(sc[plan_m], device=dev)
+                    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                        lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
+                                                w_v=0.6 * a.plan, w_haz=8.0 * a.plan, w_mot=3.5 * a.plan, sc=sc_p)
                     lg = lg.clone()
-                    lg[idx_w, :STICK] += a.wm_escape * adv_w
-                    # Trigger a decisive escape redraw on blockage onset and every 0.8s thereafter, letting the chosen escape direction hold smoothly
-                    redraw_w = ((cache.blk_streak[idx_w] - 10) % 8 == 0)
-                    if redraw_w.any():
-                        lg[idx_w[redraw_w], NA] += 2.0
-                    acc["wm_escape"] += int(blk_wm.sum())
+                    lg[idx_p, :NA] = lg_p[:, :NA].to(lg.dtype)
+                    since_p = torch.as_tensor(since[plan_m], device=dev)
+                    need_sw = (p_info["haz_pi"] > 0.12) | ((p_info["kl_shift"] > 0.45) & (since_p >= 6))
+                    if need_sw.any():
+                        lg[idx_p[need_sw], NA] += 1.8
+                    acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask)
             if hints is not None:
                 h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
                 lg = lg + h_bias.to(lg.dtype)
                 acc["hint_hits"] += int(h_hit.sum())
-            if emb_ring is not None:
-                with torch.no_grad():
-                    emb_now = Reader.see(tok).to(emb_ring.dtype)
-                    slot = t % 16
-                    emb_ring[slot] = emb_now
-                    reset_m = np.asarray(first, bool) | died | ~lit | paused_np
-                    emb_len = np.where(reset_m, 0, emb_len + 1)
-                    push_run = np.where(reset_m | (prev_pad[:, 0] == STILL), 0, push_run + 1)
-                    esc_t = np.where(reset_m, 0, esc_t)
-                    cand = (push_run >= 15) & (emb_len >= 16) & (esc_t == 0)
-                    if cand.any():
-                        c15 = (emb_now.float() * emb_ring[(slot - 15) % 16].float()).sum(-1).cpu().numpy()
-                        c5 = (emb_now.float() * emb_ring[(slot - 5) % 16].float()).sum(-1).cpu().numpy()
-                        trig = cand & (c15 > 0.95) & (c5 > 0.96)
-                        if trig.any():
-                            esc_t[trig] = 10
-                            esc_cell[trig] = prev_pad[trig, 0]
-                            push_run[trig] = 0
-                    active_esc = esc_t > 0
-                    if active_esc.any():
-                        idx_e = np.flatnonzero(active_esc)
-                        lg = lg.clone()
-                        for bi in idx_e:
-                            cone = _STICK_CONE[int(esc_cell[bi])]
-                            lg[bi, :STICK][torch.as_tensor(cone, device=dev)] -= 3.5
-                            if esc_t[bi] == 10:
-                                lg[bi, NA] += 1.5
-                        acc["anti_stuck"] += int(active_esc.sum())
-                        esc_t[active_esc] -= 1
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
             pa, sw = sample(lg, gen, net.floor)
@@ -419,8 +379,8 @@ def _play(a):
                 print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
-                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"], "anti_stuck": acc["anti_stuck"],
-                       "wm_escape": acc["wm_escape"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
+                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
+                       "wm_plan": acc["wm_plan"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
 
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -552,7 +512,7 @@ def learn(a):
     rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
     opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
     resumed = False
-    compat_fresh = all(k.startswith(("prev_s.", "inp_p.", "prop_pi.", "roll_h.", "roll_m.", "roll_c.", "spatial motion", "place reader widened")) for k in fresh)
+    compat_fresh = all(k.startswith(("prev_s.", "inp_p.", "prop_pi.", "sc_pi.", "sc_v.", "roll_h.", "roll_m.", "roll_c.", "roll_r.", "pref.", "spatial motion", "place reader widened")) for k in fresh)
     if "opt" in s0 and fresh and not compat_fresh and not a.fresh_opt:
         raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
     if "opt" in s0 and (not fresh or compat_fresh):
@@ -569,8 +529,9 @@ def learn(a):
     ema = copy.deepcopy(net).eval() if a.rl == "direct" else None
     if ema is not None:
         ema.mem.flatten_parameters()
-    kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
+    kept, places, front, prefs = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True), Prefs(pool / "prefs")
     reader = Reader(pool / "places", dev) if a.lookup else None
+    act_acc_ema = 0.0
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
     seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()  # ticks of play at each ladder place, for --rare
     if len(seen) < PLACES:
@@ -588,6 +549,7 @@ def learn(a):
         nonlocal rows, budget, home
         before = places.goal
         places.scan()
+        prefs.scan(goal=places.goal[0] if places.goal else None)
         if reader is not None:
             reader.scan()
         if before is not None and places.goal is not None and places.goal != before:
@@ -692,18 +654,32 @@ def learn(a):
                     steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
                     acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
                     acc["home"] += home or 0.0
+                    eff_prices = dict(prices)
+                    if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < 0.75):
+                        eff_prices["pref"] = 0.0
                     if a.rl == "direct":
-                        l_rl, st_rl, q_out = rl_loss_direct(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.pg_w, a.awr_w, a.kl_ema, a.kl_ref, adv_sd or 1.0,
-                                                            a.alive, a.alive_stick, a.h_v, a.h_pi, paused=paused, prop=prop, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                        wm_w = a.wm_pi if (a.wm_pi > 0 and act_acc_ema >= 0.70) else 0.0
+                        l_rl, st_rl, q_out = rl_loss_direct(net, th, bt, h, P, eff_prices, a.gamma, a.lam, a.ent, a.pg_w, a.awr_w, a.kl_ema, a.kl_ref, adv_sd or 1.0,
+                                                            a.alive, a.alive_stick, a.h_v, a.h_pi, paused=paused, prop=prop, wm_pi_w=wm_w, btn_sparse_w=a.btn_sparse, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
                         q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
                     else:
-                        q_out = parts(net, th, bt, h, P, prices, a.gamma, paused=paused, prop=prop)
-                        l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q_out, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
+                        q_out = parts(net, th, bt, h, P, eff_prices, a.gamma, paused=paused, prop=prop)
+                        l_rl, st_rl = rl_loss(net, th, bt, h, P, eff_prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q_out, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
                         q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
                     l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, q_ret=q_ret)
+                    if st.get("act_acc", 0.0) > 0:
+                        act_acc_ema = st["act_acc"] if act_acc_ema == 0.0 else 0.95 * act_acc_ema + 0.05 * st["act_acc"]
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
-                loss = a.forecast * l_f + l_rl + l_w
+                    pb = prefs.batch(rng, 6)
+                    l_pf, st_pf = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in pb.items()}) if pb is not None else (0.0, {})
+                    if pb is not None and updates % 20 == 0 and prefs.val_items:
+                        with torch.no_grad():
+                            vb = prefs.batch(rng, 16, val=True)
+                            if vb is not None:
+                                prefs.val_acc = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()})[1]["pref_acc"]
+                                st_pf["pref_val_acc"] = prefs.val_acc
+                loss = a.forecast * l_f + l_rl + l_w + l_pf
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -720,7 +696,7 @@ def learn(a):
                     if st_rl["adv_sd_batch"] > 0:
                         adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_rl | st_w | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
+                    for k, v in (st | st_rl | st_w | st_pf | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
                         acc[k] += v
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
@@ -776,14 +752,18 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
     g.add_argument("--hints", type=int, default=0, help="1: load teacher exploration hints from pool/hints on learning actors only (refused on frozen/rt)")
     g.add_argument("--hint-half", type=int, default=0, help="1: apply hints only to even-indexed bodies so unhinted bodies provide an in-run control")
-    g.add_argument("--anti-stuck", type=int, default=0, help="1: pixel-only wall-stuck exploration escape on learning actors only (refused on frozen/rt)")
-    g.add_argument("--wm-escape", type=float, default=0.0, help="weight of frozen-compatible world-model affordance escape when proprioceptively blocked (pure network weights, H1/H5/H6/H7)")
+    g.add_argument("--plan", type=float, default=0.0, help="proactive real-time world-model lookahead weight (pure frozen weights <1ms, H1/H5/H6/H7: value + hazard dodge + wall affordance + button lookahead)")
     g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
     g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
     g = ap.add_argument_group("learner")
     g.add_argument("--rl", default="direct", choices=("direct", "legacy"), help="direct: PPO + positive-advantage AWR on pure policy logits with hybrid EMA+Ref KL and gentle critic/policy grad into h; legacy: credit head u + forward KL")
     g.add_argument("--pg-w", type=float, default=1.0, help="direct RL: weight of PPO+AWR policy gradient loss")
     g.add_argument("--awr-w", type=float, default=0.15, help="direct RL: weight of symmetric AWR boost on frontier clips and top breakthroughs")
+    g.add_argument("--wm-pi", type=float, default=0.05, help="direct RL: closed-loop world-model policy iteration weight (distills Net.plan corrections into net.pi when act_acc >= 0.70)")
+    g.add_argument("--btn-sparse", type=float, default=0.0, help="direct RL: universal resting-hand button sparsity prior on non-positive-advantage ticks (sheds deadweight button spam without naming buttons, H6)")
+    g.add_argument("--hold-cost", type=float, default=0.0, help="per-tick stamina cost per held button (game-agnostic: eliminates deadweight camera/menu holding while preserving purposeful jumps/grabs/dodges)")
+    g.add_argument("--jerk-cost", type=float, default=0.0, help="stick-angle jerk cost (1 - cos(s_t, s_{t-1})) on unblocked redraws (smooth human trajectories, zero cost on wall escapes)")
+    g.add_argument("--pref-pay", type=float, default=0.0, help="potential shaping weight on temporal pairwise preference head net.pref (active only once >=16 pairs and >=75%% held-out accuracy)")
     g.add_argument("--kl-ema", type=float, default=0.4, help="direct RL: pure-logit KL tether to EMA policy")
     g.add_argument("--kl-ref", type=float, default=0.4, help="direct RL: pure-logit KL tether to starting reference checkpoint")
     g.add_argument("--ema-tau", type=float, default=0.005, help="direct RL: EMA update rate per learner step")

@@ -1510,13 +1510,127 @@ def advise(a):
     print(json.dumps(meta_row, indent=1), flush=True)
 
 
+PREF_SCHEMA = {"type": "object", "properties": {"pairs": {"type": "array", "items": {"type": "object", "properties": {
+    "pair": {"type": "integer"}, "winner": {"type": "string", "enum": ["A", "B", "tie"]}, "strength": {"type": "integer", "enum": [1, 2]},
+    "why": {"type": "string"}}, "required": ["pair", "winner", "strength", "why"], "additionalProperties": False}}},
+    "required": ["pairs"], "additionalProperties": False}
+
+
+def pref_question(context, goal, n):
+    return (setting(context, goal) + coach(goal["know"]) +
+            f" You are shown {n} PAIRS of short 6-second clips from this player's own gameplay, numbered 1 to {n}. "
+            "Each pair has TWO consecutive rows: the odd row is Clip A and the even row right below it is Clip B (each row is 4 frames in time order, oldest on the left, 2 seconds apart). "
+            "For EVERY pair, decide which clip shows better genuine progress, purposeful skill, or combat/objective execution toward the current goal — "
+            "rewarding: moving decisively toward the objective or higher ground, recovering smoothly around obstacles/walls, dodging enemies/hazards, engaging/grabbing/damaging bosses, or collecting goal items; "
+            "and PENALIZING: running into walls or shut bars, standing still, spamming pause/camera menus, wandering in circles, falling off ledges, or taking avoidable damage. "
+            "Answer 'A' or 'B' with strength 2 (clear/decisive difference) or 1 (slight advantage), or 'tie' if both clips are equally stuck, paused, or indistinguishable. "
+            "Answer with JSON {\"pairs\": [{\"pair\": 1, \"winner\": \"A\"|\"B\"|\"tie\", \"strength\": 1|2, \"why\": \"...\"}, ...]}.")
+
+
+def prefs(a):
+    """Sample pairs of short temporal clips from a run's own tapes (zero telemetry, H1/H6) — prioritizing frontier,
+    hurt-adjacent, and diverse clips — ask the teacher pairwise which shows cleaner progress/skill/combat, and file
+    verified clip pairs into --prefs-dir to train net.pref (works for bosses, collectathons, and navigation alike)."""
+    from couch.agent.s2 import S2
+    run, store, out = Path(a.run), Path(a.store), Path(a.prefs_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    goal = json.load(open(store / "goal.json"))
+    cfg = load(a.game)
+    reader = Reader(store, torch.device(a.device))
+    reader.scan()
+    span = STEP * FRAMES  # 80 ticks = 8.0s clip window for temporal h_t scoring
+    cands = []
+    for actor, tape_path in players(run):
+        tp, shots = Tape(tape_path), archive(actor)
+        if not shots:
+            continue
+        stride = next(iter(shots.values()))[2]
+        lo = max(tp.oldest + span + 2, min(shots) + span)
+        hi = min(int(tp.t) - 1, max(t0 + v[3] * v[2] for t0, v in shots.items()) - 1)
+        if hi <= lo:
+            continue
+        ticks = np.arange(-(-lo // stride) * stride, hi, stride * 2)
+        lit = np.asarray(tp.lit)[ticks % tp.c]
+        cut = np.asarray(tp.cut)[ticks % tp.c]
+        rung = np.asarray(tp.rung)[ticks % tp.c]
+        ev = np.asarray(tp.ev)[ticks % tp.c]
+        for ti, t in enumerate(ticks):
+            for b in np.flatnonzero(lit[ti] & ~cut[ti]):
+                prio = int(rung[ti, b]) + (8 if ev[ti, b, 2] > 0 else 0) + (12 if ev[ti, b, 1] > 0 else 0)
+                cands.append((prio, actor, tp, shots, int(b), int(t)))
+    if len(cands) < 4:
+        raise SystemExit("not enough candidate clips for prefs")
+    rng = np.random.default_rng(a.seed)
+    cands.sort(key=lambda x: x[0], reverse=True)
+    top_pool = cands[:max(len(cands) // 3, 200)]
+    mix_pool = top_pool + [cands[int(i)] for i in rng.integers(len(cands), size=min(len(cands), 200))]
+    rng.shuffle(mix_pool)
+    clips, embs = [], []
+    need = 2 * a.n
+    for prio, actor, tp, shots, b, t in mix_pool:
+        if len(clips) >= need:
+            break
+        rows = np.arange(t - span, t + 1) % tp.c
+        if not bool(np.asarray(tp.lit[rows, b]).mean() > 0.85):
+            continue
+        tk = tp.frames(rows, b)
+        emb = Reader.see(torch.as_tensor(tk[-1:]).to(a.device))
+        if len(reader) > 0 and reader.pause_prob_emb(emb)[0] > 0.5:
+            continue
+        emb_cpu = emb[0].cpu()
+        if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.94:
+            continue
+        fs = frames(shots, b, [t - STEP * j for j in range(FRAMES - 1, -1, -1)])
+        if fs is None:
+            continue
+        embs.append(emb_cpu)
+        clips.append({"prio": prio, "actor": actor.name, "body": b, "t": t, "fs": fs, "tok": tk,
+                      "pad": np.asarray(tp.pad[rows, b]), "sc": np.asarray(tp.sc[rows, b]), "first": np.asarray(tp.first[rows, b])})
+    # Pair clips with mixed frontier/general contrast (different clips, shuffled A/B order)
+    pairs = []
+    for i in range(0, len(clips) - 1, 2):
+        pairs.append((clips[i], clips[i + 1]))
+    if not pairs:
+        raise SystemExit("no clean unpaused clip pairs assembled for prefs")
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(out / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
+    jobs, per_call = [], 6  # 6 pairs = 12 rows per call
+    for i in range(0, len(pairs), per_call):
+        part = pairs[i:i + per_call]
+        rows_fs = [c["fs"] for pair in part for c in pair]
+        imgs = [sheet(rows_fs[j:j + 2], first=j + 1) for j in range(0, len(rows_fs), 2)]
+        jobs.append((part, s2.ask(pref_question(cfg["teach"]["context"], goal, len(part)), imgs, schema=PREF_SCHEMA, key=f"prefs{i // per_call}", scale=1, timeout=900)))
+    try:
+        answers = [(part, (f.result() or {}).get("pairs", [])) for part, f in jobs]
+        meta = {"time": time.strftime("%F %T"), "pairs_asked": len(pairs), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+    finally:
+        s2.close()
+    stamp, saved = time.strftime("%m%d%H%M%S"), 0
+    for ci, (part, ans_rows) in enumerate(answers):
+        for e in ans_rows:
+            pi = int(e["pair"]) - 1
+            if not (0 <= pi < len(part)) or e["winner"] == "tie":
+                continue
+            ca, cb = part[pi]
+            y = float(e["strength"]) * (1.0 if e["winner"] == "A" else -1.0)
+            fname = f"pref-{stamp}-{ci:02d}-{pi:02d}-{ca['actor']}_b{ca['body']}_vs_{cb['actor']}_b{cb['body']}.npz"
+            save(out / fname, tok_a=ca["tok"], pad_a=ca["pad"], sc_a=ca["sc"], first_a=ca["first"],
+                 tok_b=cb["tok"], pad_b=cb["pad"], sc_b=cb["sc"], first_b=cb["first"],
+                 y=np.float32(y), goal=goal["star"], why=e["why"])
+            saved += 1
+    meta["saved"] = saved
+    with open(out / "prefs.jsonl", "a") as fh:
+        fh.write(json.dumps(meta) + "\n")
+    print(json.dumps(meta, indent=1), flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="The teacher places frames of the agent's own play on its ladder of places to the goal (the places from where a life begins to the star, in order, written "
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; films has it watch the lives that climbed furthest, of every actor that keeps a tape")
-    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise"))
+    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise", "prefs"))
     ap.add_argument("--hints-dir", default=str(REPO / "runs/core/one/hints"), help="advise: folder where exploration hint .npz files are written")
+    ap.add_argument("--prefs-dir", default=str(REPO / "runs/core/one/prefs"), help="prefs: folder where pairwise temporal preference clips .npz are written")
     ap.add_argument("--target-places", default="", help="advise: comma-separated ladder place numbers to sample moments from (empty: auto-select top frontier)")
     ap.add_argument("--hint-thresh", type=float, default=0.78, help="advise: cosine similarity threshold for hint activation")
     ap.add_argument("--refine", type=int, default=0, help="loop: accepted and ignored (the ladder is rewritten between legs, coach.py debrief, never under a running learner)")
@@ -1559,4 +1673,4 @@ if __name__ == "__main__":
     ap.add_argument("--least", type=float, default=0.0, help="ask: only pending moments the place reader read at least this far along when they were picked")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land, "advise": advise}[a.what](a)
+    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land, "advise": advise, "prefs": prefs}[a.what](a)

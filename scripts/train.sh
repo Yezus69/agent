@@ -17,12 +17,13 @@ run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
 devices=(${DEVICES:-cuda:1 cuda:2 cuda:0})
 [ ! -e "$run/learn" ]
-places=${PLACES:-runs/core/one/places}; front=${FRONT:-runs/core/one/front}; hints=${HINTS:-runs/core/one/hints}
-mkdir -p "$run/pool" runs/core/one/kept "$places" "$front" "$hints"
+places=${PLACES:-runs/core/one/places}; front=${FRONT:-runs/core/one/front}; hints=${HINTS:-runs/core/one/hints}; prefs=${PREFS:-runs/core/one/prefs}
+mkdir -p "$run/pool" runs/core/one/kept "$places" "$front" "$hints" "$prefs"
 ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
 ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
 [ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
+[ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
 film=(--archive 20 --archive-size 320)
 cp runs/core/saves/one-star.sav "$run/lineage.sav"
 echo "$(date +%F_%T) train.sh ckpt=$ck minutes=$minutes actors=$actors learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"

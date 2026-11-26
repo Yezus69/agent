@@ -30,7 +30,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
     back = {arm: [0.0, 0.0, 0] for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
-    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "v", "ret", "act_acc", "rc_loss")}
+    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_st", "v", "ret", "act_acc", "rc_loss", "rr_loss")}
     n = 0
     for i in range(batches):
         picks = pick_windows(tapes, rng, B, T, P)
@@ -45,6 +45,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                 if arm == "true" and "act_acc" in st:
                     acc["act_acc"].append(st["act_acc"])
                     acc["rc_loss"].append(st["rc_loss"])
+                    if "rr_loss" in st:
+                        acc["rr_loss"].append(st["rr_loss"])
                 for k in OUTCOMES:
                     if f"o_{k}" in st:
                         told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * st["o_pairs"], told[arm][k][1] + st[f"o_{k}_rate"] * st["o_pairs"], told[arm][k][2] + st["o_pairs"]]
@@ -60,7 +62,10 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
         acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor)[m & ~forced(mu[..., -1])].cpu())
         acc["ent"].append(entropy(q["lg"], end.floor)[m].cpu())
-        acc["sw"].append(policy(q["lg"], end.floor)[2][m].cpu())
+        _, pb_end, sw_end = policy(q["lg"], end.floor)
+        acc["sw"].append(sw_end[m].cpu())
+        acc["btn_m"].append(pb_end.mean(-1)[m].cpu())
+        acc["btn_st"].append(pb_end[..., 7][m].cpu())
         if start is not None:
             q0 = parts(start, th, bt, h0.float(), P, prices, gamma, prop=prop)
             acc["drift"].append(kl_probs(probs(q0["lg"], start.floor), q["lg"], end.floor)[m].cpu())
@@ -89,7 +94,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                            "pads_explain": round(1 - told["true"][k][0] / max(told["shuffled"][k][0], 1e-9), 4)} for k in OUTCOMES}
     cat = {k: torch.cat(v) for k, v in acc.items() if v and torch.is_tensor(v[0])}
     out["policy"] = {"decisions": len(cat["taped"]), "kl_from_taped": round(float(cat["taped"].mean()), 5), "kl_from_taped_p95": round(float(cat["taped"].quantile(0.95)), 5),
-                     "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4)}
+                     "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4),
+                     "btn_mean": round(float(cat["btn_m"].mean()), 4), "btn_START": round(float(cat["btn_st"].mean()), 4)}
     if start is not None:
         out["policy"] |= {"kl_from_start": round(float(cat["drift"].mean()), 5), "kl_from_start_p95": round(float(cat["drift"].quantile(0.95)), 5),
                           "start_stick_entropy": round(float(cat["ent0"].mean()), 4), "start_switch": round(float(cat["sw0"].mean()), 4)}
