@@ -1093,17 +1093,16 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None, reach=False,
-            fill=True):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None, reach=False):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the credit score reads the policy's own odds there.
-    base (odds of the reference network on every row): the anchor's target is base leaned by the credit head, the lean scaled so the target sits `step` nats a
-    decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of re-leaning the odds
-    just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start).
-    fill False: the lean is tilt times the credit head's worth, scaled DOWN to the budget where it exceeds it and never up to it. 11-25: scaled up to fill the
-    budget (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened
-    strong evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09,
-    and the target raised Z 4x in both."""
+    base (odds of the reference network on every row): the anchor's target is base leaned by the credit head, tilt times its worth (each part capped at `cap`
+    logits), scaled down where the target would sit more than `step` nats a decision from base on average and never up to it, so a part of the pad moves in
+    proportion to the credit head's worth of it: every update moves toward one reference by a bounded step, instead of re-leaning the odds just played by tilt
+    (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start). 11-25: scaled up to fill the budget
+    (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened strong
+    evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09, and the
+    target raised Z 4x in both."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1140,7 +1139,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
         k = torch.ones((), device=lean.device)
         for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
             got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
-            k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0 if fill else 1.0)
+            k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=1.0)
         lean = (lean * k).clamp(-cap, cap)
         d_st = {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
     kl = kl_probs(tilted(base, lean), q["held"], net.floor)

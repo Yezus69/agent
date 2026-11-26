@@ -564,7 +564,7 @@ def learn(a):
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, base=ref_odds, step=a.step, cap=a.lean_cap, fill=bool(a.fill), alive_w=a.alive, stick_w=a.alive_stick, plain=plain, reach=a.reach)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain, reach=a.reach)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -671,15 +671,16 @@ def args(argv=None):
     g.add_argument("--effort", type=float, default=0.0005, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.001, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")
     g.add_argument("--still-cost", type=float, default=0.007, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
-    g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them; above 0 (11-25: the rule at 0, the odds just played re-leaned by --tilt, compounded each step on the last; it is gone)")
+    g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled down where it would sit further than this many nats a decision from them; above 0 (11-25: the rule at 0, the odds just played re-leaned by --tilt, compounded each step on the last; it is gone)")
     g.add_argument("--far-kl", type=float, default=1.0, help="a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
     g.add_argument("--lean-cap", type=float, default=3.0, help="the most the lean moves any part of the pad, in logits")
-    g.add_argument("--fill", type=int, default=0, help="1 scales the lean up or down until the target sits --step nats from the reference; 0 scales it down to that budget only, so a part of the pad moves in proportion to the credit head's worth of it (11-25: filled, the lean was the sign of the worth times --lean-cap, the same step for strong evidence and weak)")
+    g.add_argument("--fill", type=int, default=0, help="accepts 0 only: the lean is scaled down to the --step budget and never up to it, so a part of the pad moves in proportion to the credit head's worth of it (11-25: filled to the budget, 1, the lean was the sign of the worth times --lean-cap, the same step for strong evidence and weak; it is gone)")
     g.add_argument("--ref", default="", help="the reference network, the anchor's base (default: the checkpoint the run starts from)")
     g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")
     g.add_argument("--keep-min", type=float, default=30.0, help="minutes between checkpoints")
     a = ap.parse_args(argv)
-    for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),):
+    for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),
+                     (a.fill != 0, "--fill accepts 0 only: the lean is scaled down to the --step budget, never up to it (the filled lean, 1, is gone)")):
         if bad:
             ap.error(why)
     return a
