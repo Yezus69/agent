@@ -340,9 +340,9 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, lean_old=False):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
-        self.replay, self.share, self.seen, self.rare, self.choices, self.lean_old = list(replay), share, seen, rare, choices, lean_old
+        self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -363,7 +363,7 @@ class Loader:
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
         return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +  # clip: a rehearsed window (a kept objective, a frontier clip)
-                             [w | {"rp": np.bool_(True), "clip": np.bool_(False)} | ({} if self.lean_old else {"pg": np.bool_(False)}) for w in olds])
+                             [w | {"rp": np.bool_(True), "clip": np.bool_(False)} for w in olds])
 
     def pick(self, tapes, n):
         """n windows; with rare > 0, drawn from `choices` x n uniform candidates with odds that grow as their ladder places are rarer in play (a window weighs the
@@ -421,8 +421,6 @@ def learn(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     net, s0, fresh = start_net(a, dev)
-    if a.reach and a.step <= 0:
-        raise SystemExit("--reach needs --step: the trust region it reads is the reference's")
     prices = prices_of(a)
     net.mem.train()
     named = dict(net.named_parameters())
@@ -443,7 +441,7 @@ def learn(a):
     adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = a.burn, a.T, a.bs
-    loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base with --step, and the odds replayed windows are held to
+    loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base, and the odds of play taped without this network's (a tape from before the unification)
     loaded.mem.flatten_parameters()
     kept, places, front = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True)
     reader = Reader(pool / "places", dev) if a.lookup else None
@@ -524,7 +522,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare, lean_old=a.step > 0)  # with one reference, replayed play is leaned and credited like the rest
+    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)  # with one reference, replayed play is leaned and credited like the rest
     acc, cnt = collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -539,25 +537,22 @@ def learn(a):
                     with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
                         read = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                    ref, ref_odds = None, (own_policy(loaded, bt, P) if a.step > 0 else None)
+                    ref_odds = own_policy(loaded, bt, P)
                     plain = None
                     if bool((bt["bold"] > 1).any()) and seen.sum() > 0:  # a tape drawn boldly: the policy's own odds are taken back out of the taped ones, tick by tick, by the heat of its place
                         with torch.no_grad():
                             warm = torch.as_tensor(heat(seen, 2.0) - 1.0, device=dev, dtype=torch.float32)[bt["rung"][:, P:P + T].long().clamp(0, PLACES - 1)]
                             plain = cooled(bt["mu"][:, P:P + T], 1.0 + (bt["bold"].float()[:, None] - 1.0).clamp(min=0.0) * warm, net.floor)
-                    if ref_odds is not None:  # a window played far from the reference (an old rehearsal clip) is neither leaned nor credited; its taped odds still correct the critic
-                        with torch.no_grad():
-                            m = bt["mu"][:, P:P + T].float() if plain is None else plain
-                            tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
-                            far = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1) > a.far_kl
-                            bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
-                            acc["far_windows"] += float(far.sum())
+                    with torch.no_grad():  # a window played far from the reference (an old rehearsal clip) is neither leaned nor credited; its taped odds still correct the critic
+                        m = bt["mu"][:, P:P + T].float() if plain is None else plain
+                        tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
+                        far = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1) > a.far_kl
+                        bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
+                        acc["far_windows"] += float(far.sum())
                     if not bt["pg"].all():
-                        rp = bt["rp"] if "rp" in bt else torch.zeros_like(bt["pg"])
                         odds = bt["mu"][:, P:P + T].clone()
-                        odds[~bt["pg"]] = (ref_odds[~bt["pg"]] if ref_odds is not None else own_policy(loaded, {k: v[~bt["pg"]] for k, v in bt.items()}, P)).to(odds.dtype)
-                        bt["mu"][:, P:P + T] = torch.where((bt["pg"] | rp)[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
-                        ref = (rp, odds) if rp.any() else None
+                        odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
+                        bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
                     h, views = unroll(net, bt, P, views=True)
                     if a.repay:  # on the CPU while the unroll runs: the taped went gives way to the place pay as the reader reads the window now
                         taped = bt["went"][:, P + 1:].float()
@@ -569,7 +564,7 @@ def learn(a):
                         acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
-                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, ref=None if a.step > 0 else ref, base=ref_odds, step=a.step, cap=a.lean_cap, fill=bool(a.fill), alive_w=a.alive, stick_w=a.alive_stick, plain=plain, reach=a.reach)
+                    l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, base=ref_odds, step=a.step, cap=a.lean_cap, fill=bool(a.fill), alive_w=a.alive, stick_w=a.alive_stick, plain=plain, reach=a.reach)
                     lb = places.batch(rng, a.place_bs)
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                 loss = a.forecast * l_f + l_rl + l_w
@@ -648,7 +643,7 @@ def args(argv=None):
     g.add_argument("--place-pay", type=float, default=0.5, help="price of new ground on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places); the actor tracks each body one place at a time in the ladder's order, and every step pays both ways: a step on pays the price, a step back costs it (within a life going back and forth nets nothing; a fall costs the places lost). 11-25: paying only new ground (once per power-on, then once a life) left the known way unpaid; the policy's entropy drifted up and learning bodies fell behind their frozen start")
     g.add_argument("--repay", type=int, default=2, help="2: as 1, and a sustained step of the reading further than 2.5 places (what the rate limit pays in 5 s: a warp, a scene change, a fall) is paid on the tick it happens, known at learn time from the readings 1 s either side within the same life. 1: the place pay is read at learn time: every window's frames go through the place reader as it is now and through Progress, begun at the place the tape holds at the window's first tick and warmed over the burn-in, and that replaces the went the actor taped (the taped rung and top stay: curiosity's band and the rarity draw read them); a death is charged the fall from where the body died to where lives begin again (a running mean of the first reading after a death, none until one has been seen). 11-25: the day's first warps were all paid wrong on tape (-5.0, unread, -2.7), because the reader was taught the ledge after the play, and a replayed tape kept the pay of the reader of its hour")
     g.add_argument("--front", type=float, default=20.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
-    g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: the anchor holds the policy there to the odds of the network this run started from, with no lean, so learning on new play cannot rewrite what it did elsewhere; the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
+    g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: inside the trust region (--far-kl) their play is leaned and credited as the run's own is, and the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
     g.add_argument("--replay-share", type=float, default=0.33, help="share of each batch drawn from --replay")
     g.add_argument("--rare", type=float, default=0.5, help="draw windows by the rarity of their ladder places: odds (share of play at the place + 0.002) ** -RARE, averaged over a window's trained ticks (0.5: a place with 1%% of play is trained ~3-4x its share; 0: uniform)")
     g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
@@ -672,18 +667,22 @@ def args(argv=None):
     g.add_argument("--alive", type=float, default=3e-4, help="weight of keeping every button learnable: the policy's own odds of a button are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them. Under Adam the rate the sunk rows climb back is set by --pi-lr, not by this weight, which only has to stay small beside the anchor: at 3e-4 B and Z reach the margin within 1-3k updates, the played odds move about 0.01 nats and the bulk overshoots the margin by about a logit; at 1e-3 the term was 0.82 of the policy group's gradient against the anchor's 0.44 and updates clipped")
     g.add_argument("--alive-stick", type=float, default=1e-4, help="the same for the stick's cells. The stick's part does most of the flattening (at 1e-3 the centre came 2-4x over the anchor's target): at most 1e-4")
     g.add_argument("--reach", type=int, default=2, help="1: on a window inside the trust region (played within --far-kl of the reference) the credit head's advantage is the plain lambda-return: no importance weight cuts its trace, on the run's own fresh play only (a window replayed from an earlier hour, a rehearsed clip and a forced draw keep V-trace's weights); the critic's target stays V-trace's. Needs --step. 11-25: V-trace's trace, lam x min(1, rho) with rho the ratio of the joint odds of a 51-way pad, kept 0.51 of a pay 10 ticks after a decision and 0.30 at 20 on ordinary play (medians 0.47, 0.17), and the crouch that fired a warp, paid over the 7 s after it, was credited 0.10, -0.28, -0.29, -1.15 and 0.26 sd on five warps (uncut: 3.40, 1.81, 2.55, -0.05, 1.29), so the credit head held Z worth -0.27 on the warp point; 2: the same on a window replayed from the last hour that sits inside the trust region (a rehearsed clip still keeps V-trace's: it was chosen for how it ended)")
-    g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the odds the replayed decisions were played with, leaned by the credit head; it is what keeps the brain readable to the policy")
+    g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the reference network's odds leaned by the credit head (--step); it is what keeps the brain readable to the policy")
     g.add_argument("--effort", type=float, default=0.0005, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
     g.add_argument("--press-cost", type=float, default=0.001, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")
     g.add_argument("--still-cost", type=float, default=0.007, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
-    g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them (0: the old rule, the played odds leaned by --tilt). 11-25: re-leaning the odds just played compounded each step on the last")
-    g.add_argument("--far-kl", type=float, default=1.0, help="with --step: a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
-    g.add_argument("--lean-cap", type=float, default=3.0, help="with --step: the most the lean moves any part of the pad, in logits")
-    g.add_argument("--fill", type=int, default=0, help="with --step: 1 scales the lean up or down until the target sits --step nats from the reference; 0 scales it down to that budget only, so a part of the pad moves in proportion to the credit head's worth of it (11-25: filled, the lean was the sign of the worth times --lean-cap, the same step for strong evidence and weak)")
-    g.add_argument("--ref", default="", help="the reference network for --step and for replayed windows (default: the checkpoint the run starts from)")
+    g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled so it sits this many nats a decision from them; above 0 (11-25: the rule at 0, the odds just played re-leaned by --tilt, compounded each step on the last; it is gone)")
+    g.add_argument("--far-kl", type=float, default=1.0, help="a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
+    g.add_argument("--lean-cap", type=float, default=3.0, help="the most the lean moves any part of the pad, in logits")
+    g.add_argument("--fill", type=int, default=0, help="1 scales the lean up or down until the target sits --step nats from the reference; 0 scales it down to that budget only, so a part of the pad moves in proportion to the credit head's worth of it (11-25: filled, the lean was the sign of the worth times --lean-cap, the same step for strong evidence and weak)")
+    g.add_argument("--ref", default="", help="the reference network, the anchor's base (default: the checkpoint the run starts from)")
     g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")
     g.add_argument("--keep-min", type=float, default=30.0, help="minutes between checkpoints")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),):
+        if bad:
+            ap.error(why)
+    return a
 
 
 if __name__ == "__main__":

@@ -1093,14 +1093,13 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None, reach=False, fill=True):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, *, base, step=0.1, cap=3.0, alive_w=0.0, stick_w=None, plain=None, reach=False,
+            fill=True):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
-    drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
-    ref = (mask over windows, odds): windows replayed from an earlier run, where
-    the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic.
-    base (odds of a reference network on every row) with step > 0: the anchor's target is base leaned by the credit head, the lean scaled so the target sits
-    `step` nats a decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of
-    re-leaning the odds just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start).
+    drew the pad at random) keeps its odds for the off-policy correction, while the credit score reads the policy's own odds there.
+    base (odds of the reference network on every row): the anchor's target is base leaned by the credit head, the lean scaled so the target sits `step` nats a
+    decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of re-leaning the odds
+    just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start).
     fill False: the lean is tilt times the credit head's worth, scaled DOWN to the budget where it exceeds it and never up to it. 11-25: scaled up to fill the
     budget (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened
     strong evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09,
@@ -1126,8 +1125,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own_odds = probs(q["held"], net.floor).detach()
     burst = logged & q["sw"] & ((mu[..., NA] - DRAWN).abs() < 1e-3)
     played = torch.where(logged[..., None], torch.where(burst[..., None], torch.cat([own_odds[..., :NA], mu[..., NA:]], -1), mu if plain is None else plain.float()), own_odds)
-    if ref is not None:
-        played = torch.where(ref[0][:, None, None], ref[1].float(), played)
     drew = q["sw"].float()
     drawn = torch.cat([F.one_hot(q["a"][..., 0].long(), STICK).float(), (q["a"][..., 1:1 + NB] > 0).float()], -1)
     # a button's score is the draw less the odds it was drawn with: on a boldly drawn tape the taped (tempered) odds, not the policy's own taken back out of them
@@ -1138,19 +1135,15 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     own = dm * bt["pg"][:, None]
     l_u = (((q["u"] * score).sum(-1) - credit).square() * own).sum() / own.sum().clamp(min=1.0)
     lean = tilt * q["u"].detach() * bt["pg"][:, None, None] if paid else torch.zeros_like(q["u"])
-    d_st = {}
-    if base is not None and step > 0:
-        base = base.float()
-        with torch.no_grad():
-            k = torch.ones((), device=lean.device)
-            for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
-                got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
-                k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0 if fill else 1.0)
-            lean = (lean * k).clamp(-cap, cap)
-            d_st |= {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
-        kl = kl_probs(tilted(base, lean), q["held"], net.floor)
-    else:
-        kl = kl_probs(tilted(played, lean), q["held"], net.floor)
+    base = base.float()
+    with torch.no_grad():
+        k = torch.ones((), device=lean.device)
+        for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
+            got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
+            k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0 if fill else 1.0)
+        lean = (lean * k).clamp(-cap, cap)
+        d_st = {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
+    kl = kl_probs(tilted(base, lean), q["held"], net.floor)
     ent = entropy(q["lg"], net.floor)
     l_ent, l_kl = -(ent * dm).sum() / nd, (kl * dm).sum() / nd
     buttons, cells = sunk(q["lg"], net.floor)
@@ -1163,9 +1156,6 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
               "vs_max": float(vs.max()), "r_sum": float((q["r"] * vm).sum()), "p_still": float((ps[..., STILL] * dm).sum() / nd), "decisions": float(dm.sum()),
               "adv_sd_batch": float(adv[(own if reach else dm) > 0].std()) if int(((own if reach else dm) > 0).sum()) > 1 else 0.0, "bursts": float((burst.float() * dm).sum()),
               "burst_rho": float((rho * burst * dm).sum() / (burst.float() * dm).sum().clamp(min=1.0))} | d_st
-        if ref is not None:
-            dr = dm * ref[0][:, None].float()
-            st["kl_ref"], st["replayed"] = float(torch.where(dr > 0, kl, 0.0).sum() / dr.sum().clamp(min=1.0)), float(dr.sum())
         st["went"] = float((q["went"] * vm).sum() / nv) * 600
         st["went_abs"] = float((q["went"].abs() * vm).sum() / nv) * 600
         st["awe"] = float((q["awe"] * vm).sum() / nv)
