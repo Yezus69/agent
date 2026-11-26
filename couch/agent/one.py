@@ -1351,8 +1351,10 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     lg = q["lg"]
     lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw)
     lp_ema = pure_logp_choice(ema_lg.detach(), q["a"], q["sw"], free_sw).detach()
-    ratio = (lp_cur - lp_ema).clamp(-8.0, 8.0).exp()
+    # Dual-clip PPO (Ye et al.): bounds negative-advantage updates when off-policy ratio > 1.25 so rare-action shifts never explode g_pi
+    ratio = (lp_cur - lp_ema).clamp(-2.0, 2.0).exp()
     ppo_obj = torch.minimum(ratio * credit, ratio.clamp(0.8, 1.25) * credit)
+    ppo_obj = torch.where(credit < 0, torch.maximum(ppo_obj, 1.5 * credit), ppo_obj)
     l_ppo = -(ppo_obj * own).sum() / n_own
     kl_ema_t = pure_kl_logits(ema_lg, lg, free_sw)
     kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw) if ref_lg is not None else torch.zeros_like(kl_ema_t)

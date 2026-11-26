@@ -1491,6 +1491,13 @@ def test_pure_logit_direct_rl_lifts_rare_button_without_floor_gradient_choke():
     g_direct, = torch.autograd.grad(loss, net.pi[2].bias)
     assert abs(float(g_floored[STICK + 2])) < 5e-3  # floored logp chokes Z gradient near zero
     assert float(g_direct[STICK + 2]) < -0.5 and st["awr_hits"] > 0  # direct pure-logit PPO+AWR pulls Z up with O(1) gradient
+    # Dual-clip falsifier: large off-policy ratio with negative advantage must NOT explode pg_loss or g_pi
+    ema_shifted = ema_lg.clone()
+    ema_shifted[..., STICK + 2] = -20.0  # huge lp_cur - lp_ema = +8 on Z
+    bt_neg = dict(bt, ev=torch.zeros_like(bt["ev"]))
+    bt_neg["ev"][:, P + 1:P + 8, 2] = 5.0  # strong negative hurt on early ticks -> negative credit
+    loss_dc, st_dc = rl_loss_direct(net, th, bt_neg, unroll(net, bt_neg), P, PRICES, ent_w=0.0, kl_ema_w=0.0, kl_ref_w=0.0, alive_w=0.0, stick_w=0.0, ema_lg=ema_shifted)
+    assert abs(st_dc["pg_loss"]) < 6.0 and float(torch.autograd.grad(loss_dc, net.pi[2].bias)[0].abs().max()) < 5.0
 
 
 def test_reader_pause_detector_purges_poisoned_frames_and_blocks_pause_discount_hack(tmp_path):
