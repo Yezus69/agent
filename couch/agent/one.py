@@ -1114,8 +1114,11 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
     rho = torch.where(logged, (q["lp"].detach() - lmu).clamp(max=20).exp(), 0.0)
     vm, dm = valid.float(), (valid & q["f"]).float()
     nv, nd = vm.sum().clamp(min=1.0), dm.sum().clamp(min=1.0)
-    # reach: on the run's own fresh play inside the trust region (not far, not replayed from an earlier hour, not a rehearsed clip) credit reaches as far as lam lets it
-    near = bt["pg"] & ~bt["rp"] & ~bt["clip"] if reach and "rp" in bt and "clip" in bt else bt["pg"] if reach else None
+    # reach: on the run's own fresh play inside the trust region (not far, not replayed from an earlier hour, not a rehearsed clip) credit reaches as far as lam lets it;
+    # reach 2: on a window replayed from the last hour as well, where it sits inside the trust region (the far rule moved the rest out of pg). 11-25: on 32 saved
+    # warps the crouch's advantage with the pay at once was +0.73..+0.88 uncut and +0.04..+0.22 under V-trace's cut trace, which is what a third of every batch
+    # (the replay) got; a rehearsed clip stays V-trace's, it was chosen for how it ended
+    near = None if not reach else bt["pg"] if "rp" not in bt or "clip" not in bt else bt["pg"] & ~bt["clip"] & (~bt["rp"] if int(reach) < 2 else True)
     vs, adv = credited(q["v"].detach(), q["r"], q["disc"], rho, valid, lam, near, torch.where(forced(mu[..., NA]), rho * valid, vm))
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]

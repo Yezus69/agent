@@ -1431,3 +1431,10 @@ def test_a_pay_two_seconds_after_a_decision_reaches_it_inside_the_trust_region_w
         cool = [rl_loss(net, th, bt, h, P, PRICES, ent_w=0.0, q=q, plain=cooled(bt["mu"][:, P:P + T], torch.full((2, T), t), net.floor))[1]["u_loss"] for t in (1.3, 2.0)]
     assert on["u_loss"] != off["u_loss"] and old["u_loss"] == off["u_loss"] and clip["u_loss"] == off["u_loss"] and one["u_loss"] not in (off["u_loss"], on["u_loss"])
     assert cool[0] == cool[1] == off["u_loss"]
+    # reach 2: a window replayed from the last hour inside the trust region is credited as the fresh play is; a rehearsed clip still keeps V-trace's
+    with torch.no_grad():
+        two = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
+        two_clip = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.ones(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
+        bt["pg"][:] = False
+        two_far = rl_loss(net, th, bt | {"rp": torch.ones(2, dtype=torch.bool), "clip": torch.zeros(2, dtype=torch.bool)}, h, P, PRICES, ent_w=0.0, q=q, reach=2)[1]
+    assert two["u_loss"] == on["u_loss"] and two_clip["u_loss"] == off["u_loss"] and two_far["adv_sd_batch"] == 0  # and a far window is outside either way
