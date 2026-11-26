@@ -33,6 +33,7 @@ SPAN = 27
 UNIT = 100.0
 BAND = 3  # curiosity is paid at a place at most this far behind the furthest a body has reached since power-on
 EASE_P, RATE, HOLD = 0.2, 0.05, 20  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
+JUMP, SURE = 2.5, 10  # a step of the reading further than the rate limit pays in 5 s, held by most readings from SURE ticks before to SURE after, is taken at once
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
 PLACES, NAMED = 32, 3
@@ -275,7 +276,7 @@ class Progress:
     def at(self):
         return np.clip(np.floor(self.psi + 0.5), 0, PLACES - 1).astype(np.int64)
 
-    def step(self, soft, lit, first, died):
+    def step(self, soft, lit, first, died, ahead=None):
         soft, lit, first, died = np.asarray(soft, np.float64), np.asarray(lit, bool), np.asarray(first, bool), np.asarray(died, bool)
         self.top[first] = 0
         self.fresh |= first | died
@@ -283,6 +284,14 @@ class Progress:
         self.phi = np.where(start, soft, np.where(lit, self.phi + EASE_P * (soft - self.phi), self.phi))
         step = np.where(lit & ~start, np.clip(self.phi - self.psi, -RATE, RATE), 0.0)
         self.psi = np.where(start, self.phi, self.psi + step)
+        if ahead is not None:
+            # where the reading has made a sustained step further than JUMP (a warp, a door, a scene change, a fall: `ahead`, the reading the window settles at,
+            # known at learn time) the potential takes it when it happens. 11-25: a warp is three places and the rate limit paid it over 7 s, so the crouch
+            # that fired it had 0.2-0.6 of its 1.5 inside the two seconds credit reaches; on seven fresh warps its uncut credit was -0.3 sd, with the step
+            # taken at once +1.7 (a Z press there that did nothing +0.04), and the potential moved a place within 2 s in 4 of 33 other visits (3 without)
+            far = lit & ~start & np.isfinite(ahead) & (np.abs(np.where(np.isfinite(ahead), ahead, self.psi) - self.psi) > JUMP)
+            step = np.where(far, ahead - (self.psi - step), step)
+            self.phi, self.psi = np.where(far, ahead, self.phi), np.where(far, ahead, self.psi)
         self.fresh &= ~start
         self.top = np.where(lit, np.maximum(self.top, self.at), self.top)
         if self.record:
@@ -374,9 +383,21 @@ def reads(net, bt, readable, reader=None):
     return ((way @ place.float()) / way.sum(-1).clamp(min=1e-9)).cpu().numpy(), odds[..., 0].cpu().numpy()
 
 
-def repaid(bt, soft, off, home=None):
+def settled(soft, on, lid, H=SURE):
+    """The reading each tick's surroundings agree on: the median of the readable readings from H ticks before to H after it within the same life; nan where
+    fewer than half of them can be read."""
+    v = np.pad(np.where(on, soft, np.nan), ((0, 0), (H, H)), constant_values=np.nan)
+    life = np.pad(lid, ((0, 0), (H, H)), constant_values=-2)
+    w = np.lib.stride_tricks.sliding_window_view(v, 2 * H + 1, axis=1)
+    w = np.where(np.lib.stride_tricks.sliding_window_view(life, 2 * H + 1, axis=1) == lid[..., None], w, np.nan)
+    n = np.isfinite(w).sum(-1)
+    return np.where(n > H, np.nanmedian(np.where((n > 0)[..., None], w, 0.0), -1), np.nan)
+
+
+def repaid(bt, soft, off, home=None, jump=False):
     lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
+    ahead = settled(soft, lit & (off < 0.5), lid) if jump else None
     ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
     known = rung[:, 0] > 0
     ladder.phi[known] = ladder.psi[known] = rung[known, 0]
@@ -386,7 +407,7 @@ def repaid(bt, soft, off, home=None):
         after = (after | died) & ~first[:, j]
         on = lit[:, j] & (off[:, j] < 0.5)
         begins = on & (ladder.fresh | first[:, j] | died)
-        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died)
+        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died, None if ahead is None else ahead[:, j])
         born += soft[begins & after, j].tolist()
         after &= ~begins
         if home is not None:
@@ -394,8 +415,8 @@ def repaid(bt, soft, off, home=None):
     return torch.as_tensor(went, device=bt["tok"].device), born
 
 
-def reread(net, bt, readable, home=None, reader=None):
-    return repaid(bt, *reads(net, bt, readable, reader), home)
+def reread(net, bt, readable, home=None, reader=None, jump=False):
+    return repaid(bt, *reads(net, bt, readable, reader), home, jump)
 
 
 def renumber(w, b, was=None):
@@ -1102,14 +1123,18 @@ def own_policy(net, bt, P):
         return probs(net.act(h, ef, bt["since"][:, P:P + T]), net.floor)
 
 
-def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None, reach=False):
+def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1.0, adv_sd=1.0, tilt=10.0, q=None, ref=None, base=None, step=0.0, cap=1.5, alive_w=0.0, stick_w=None, plain=None, reach=False, fill=True):
     """The policy, critic and credit losses on a replayed window; the wonder-free critic vx is fitted on the real rows. A burst's first tick (a forced draw: the actor
     drew the pad at random) keeps its odds for the off-policy correction, while the anchor and the credit score read the policy's own odds there.
     ref = (mask over windows, odds): windows replayed from an earlier run, where
     the anchor's target is those odds (the network the run started from) with no lean, while the taped odds still correct the critic.
     base (odds of a reference network on every row) with step > 0: the anchor's target is base leaned by the credit head, the lean scaled so the target sits
     `step` nats a decision from base on average (each part capped at `cap` logits): every update moves toward one reference by a bounded step, instead of
-    re-leaning the odds just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start)."""
+    re-leaning the odds just played by tilt (11-25: that compounded each step on the last, 0.5 nats a decision in 30 minutes, the learning fleet below its start).
+    fill False: the lean is tilt times the credit head's worth, scaled DOWN to the budget where it exceeds it and never up to it. 11-25: scaled up to fill the
+    budget (1.5-1.75x in the fleet) the lean was the sign of the credit head's worth times the cap on every part it had any opinion of, so the cap flattened
+    strong evidence and weak into the same step: on held-out visits the credit head put a crouch in the hollow at +0.25 spreads and on ordinary play at +0.09,
+    and the target raised Z 4x in both."""
     q = q if q is not None else parts(net, th, bt, h, P, prices, gamma)
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
@@ -1147,7 +1172,7 @@ def rl_loss(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=3e-3, kl_w=1
             k = torch.ones((), device=lean.device)
             for _ in range(3):  # the KL grows about as the square of the lean's scale: three rescalings land near the budget
                 got = (kl_pp(tilted(base, (lean * k).clamp(-cap, cap)), base) * dm).sum() / nd
-                k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0)
+                k = (k * (step / got.clamp(min=1e-9)).sqrt()).clamp(max=50.0 if fill else 1.0)
             lean = (lean * k).clamp(-cap, cap)
             d_st |= {"lean_k": float(k), "kl_step": float((kl_pp(tilted(base, lean), base) * dm).sum() / nd), "kl_base": float((kl_probs(base, q["held"], net.floor) * dm).sum() / nd)}
         kl = kl_probs(tilted(base, lean), q["held"], net.floor)
