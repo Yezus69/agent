@@ -31,7 +31,7 @@ EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
 EASE_P, RATE = 0.2, 0.05  # progress: the soft reading's easing a tick, and the most the potential moves a tick (places)
 JUMP, SURE = 2.5, 10  # a step of the reading further than the rate limit pays in 5 s, held by most readings from SURE ticks before to SURE after, is taken at once
-OFF_GRACE, OFF_SIM, JUMP_SIM, JUMP_OFF = 15, 0.72, 0.86, 0.25  # off-the-way decay grace & certainty; upward jump visual certainty
+OFF_GRACE, OFF_SIM, JUMP_SIM, JUMP_OFF = 45, 0.72, 0.86, 0.25  # off-the-way decay grace (4.5s) & certainty; upward jump visual certainty
 MAX_PER_PLACE = 500  # diverse embedding cap per positive place in Reader (keeps all place-0 frames; stops over-recorded places swamping neighbors)
 STILL_PICTURE = 2.0  # mean token change a tick under which the picture is frozen (a paused screen changes ~0.9, running ~12.7)
 MARGIN = 64
@@ -1066,7 +1066,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         l_rh = (net.roll_h(states).float() - h_tgt).square().mean()
         l_rm = (net.roll_m(states).float().squeeze(-1) - m_tgt).square().mean()
         l_rc = (net.roll_c(states).float().squeeze(-1) - c_tgt).square().mean()
-        loss = loss + 0.25 * l_rh + 0.5 * l_rm + 1.0 * l_rc
+        loss = loss + 0.25 * l_rh + 0.5 * l_rm + 0.5 * l_rc
         rh_loss, rm_loss, rc_loss = float(l_rh.detach()), float(l_rm.detach()), float(l_rc.detach())
     # Action-contrastive loss on 16-tick roll: real pads must predict h[t+16] better than 3 other anchors' pads (deterministic negatives)
     v16 = valid[..., -1].flatten()
@@ -1084,9 +1084,9 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         hp_c = F.normalize(net.roll_h(r_c[:, -1]).float(), dim=-1).view(N, 4, -1)
         lg_c = (hp_c * t_sub[:, None]).sum(-1) * 10.0
         l_act = F.cross_entropy(lg_c, torch.zeros(N, dtype=torch.long, device=dev))
-        loss = loss + 0.2 * l_act
+        loss = loss + 0.1 * l_act
         act_loss, act_acc = float(l_act.detach()), float((lg_c.detach().argmax(1) == 0).float().mean())
-    # Multi-step advantage forecast (net.gain): trained when caller supplies detached q_ret=(r, v, disc, adv_sd)
+    # Multi-step advantage forecast (net.gain): detached from net.roll so return noise never corrupts frame dynamics
     if q_ret is not None:
         r_q, v_q, disc_q, sd_q = q_ret
         rel = rows - P
@@ -1101,10 +1101,10 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
                     d_h = d_h * disc_q[b[:, None], ik]
                 g_h = g_h + d_h * v_q[b[:, None], (rel + hz).clamp(max=T)] - v_q[b[:, None], rel]
                 gt[..., hi_i] = (g_h / max(float(sd_q), 0.1)).clamp(-5.0, 5.0)
-        pred_g = torch.diagonal(net.gain(rolled).float().view(B, -1, len(HORIZONS), len(HORIZONS)), dim1=2, dim2=3)
+        pred_g = torch.diagonal(net.gain(rolled.detach()).float().view(B, -1, len(HORIZONS), len(HORIZONS)), dim1=2, dim2=3)
         if valid.any():
             l_g = F.smooth_l1_loss(pred_g[valid], gt[valid])
-            loss = loss + 0.25 * l_g
+            loss = loss + 0.15 * l_g
             gain_loss = float(l_g.detach())
     live, known = outcomes(bt, rows)
     if paused is not None:
@@ -1513,9 +1513,9 @@ def own_policy(net, bt, P):
     return probs(own_logits(net, bt, P), net.floor)
 
 
-def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.35, kl_ema_w=0.4, kl_ref_w=0.4, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
+def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3, pg_w=1.0, awr_w=0.15, kl_ema_w=0.4, kl_ref_w=0.4, adv_sd=1.0, alive_w=3e-4, stick_w=1e-4,
                    h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None, *, ema_lg, ref_lg=None, return_q=False):
-    """Direct Dual-Clip PPO + unchoked normalized focal AWR on pure policy logits (with uncut return on confirmed frontier
+    """Direct Dual-Clip PPO + symmetric unchoked AWR on pure policy logits (with uncut return on confirmed frontier
     clips, EMA trust-region headroom, selective replay KL retention, embodied blockage sensing, and pause-immune discounting)."""
     q = parts(net, th, bt, h, P, prices, gamma, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale, prop=prop)
     T = q["lp"].shape[1]
@@ -1538,7 +1538,7 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     l_v = (th.loss(q["vlg"][:, :-1], vs) * vm).sum() / nv
     paid = [p for p in prices.values() if p > 0]
     # PPO & adv_mean run on unbiased trajectories only (`near = pg & ~clip`); retroactively selected frontier/star clips
-    # train the policy exclusively via positive-advantage uncut AWR (SIL) so V-trace truncation never penalizes their leading actions
+    # train the policy exclusively via positive-advantage uncut symmetric AWR (SIL) so V-trace truncation never penalizes their leading actions
     own = dm * near[:, None]
     n_own = own.sum().clamp(min=1.0)
     if paid:
@@ -1557,29 +1557,26 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     l_ppo = -(ppo_obj * own).sum() / n_own
     kl_ema_t = pure_kl_logits(ema_lg, lg, free_sw)
     kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw) if ref_lg is not None else torch.zeros_like(kl_ema_t)
-    # Unchoked normalized focal AWR: distills high-advantage discoveries (live + confirmed frontier/star clips) using EMA
-    # trust-region headroom (never locked to ref<0.6) and normalized by active positive weight so rare breakthroughs aren't diluted 70x
-    awr_elig = dm * ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None]
+    # Symmetric unchoked AWR on drawn ticks: exact full stick + symmetric button log-likelihood (both pressed AND unpressed
+    # buttons, preventing any one-sided button-inflation ratchet like START/camera drift; sw stays unbiased under PPO).
+    # Confirmed frontier clips distill from credit_awr > 0.75; ordinary live play boosts only top breakthroughs (> 1.5 sd).
+    is_clip = bt["clip"][:, None].expand_as(q["sw"]) if has_clip else torch.zeros_like(q["sw"])
+    awr_elig = dm * ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None] * q["sw"].float()
     p_s, p_b, p_sw = pure_policy(lg)
-    s_idx = q["a"][..., 0].long()
-    bits = (q["a"][..., 1:1 + NB] > 0).float()
-    p_s_chosen = p_s.detach().gather(-1, s_idx.unsqueeze(-1)).squeeze(-1)
-    lp_s = F.log_softmax(lg[..., :STICK].float(), dim=-1).gather(-1, s_idx.unsqueeze(-1)).squeeze(-1)
-    lp_b_pos = (bits * (p_b.detach() < 0.75).float() * F.logsigmoid(lg[..., STICK:NA].float())).sum(-1)
-    lp_sw_pos = torch.where(q["sw"], (p_sw.detach() < 0.85).float() * F.logsigmoid(lg[..., NA].float()),
-                            (p_sw.detach() > 0.15).float() * F.logsigmoid(-lg[..., NA].float()))
-    lp_sw_pos = torch.where(free_sw, lp_sw_pos, torch.zeros_like(lp_sw_pos))
-    awr_lp = torch.where(q["sw"], torch.where(p_s_chosen < 0.75, lp_s, torch.zeros_like(lp_s)) + lp_b_pos, torch.zeros_like(lp_s)) + 0.35 * lp_sw_pos
-    headroom = (kl_ema_t.detach() < 1.5).float()
-    w_pos = torch.where(credit_awr > 0.75, (credit_awr - 0.75).clamp(max=3.25), torch.zeros_like(credit_awr)) * headroom * awr_elig
-    l_awr = -(w_pos * awr_lp).sum() / w_pos.sum().clamp(min=24.0)
+    awr_lp = pure_logp_pad(lg, q["a"])
+    headroom = (kl_ema_t.detach() < 1.2).float()
+    thr = torch.where(is_clip, torch.full_like(credit_awr, 0.75), torch.full_like(credit_awr, 1.5))
+    w_pos = torch.where(credit_awr > thr, (credit_awr - thr).clamp(max=3.0), torch.zeros_like(credit_awr)) * headroom * awr_elig
+    l_awr = -(w_pos * awr_lp).sum() / w_pos.sum().clamp(min=96.0)
     l_pg = l_ppo + awr_w * l_awr
     l_kl_ema = (kl_ema_t * dm).sum() / nd
-    # Selective retention KL to reference: full weight on replayed low-advantage states (locks in mastered skills like castle walk),
-    # gentle 0.1x weight on live/frontier/high-advantage states so new skills can shift 3-5 nats freely
+    # Selective retention KL to reference: full 1.0x weight on replayed low-advantage states (locks in castle & lower course),
+    # 0.35x on ordinary live states (prevents noise drift), and 0.05x on frontier clips & breakthroughs (>1.25 sd) so new skills shift freely
     if ref_lg is not None and "rp" in bt:
-        keep_ref = bt["rp"][:, None] & (credit <= 0.5) & ~(bt["clip"][:, None] if has_clip else False)
-        ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.full_like(kl_ref_t, 0.10))
+        keep_ref = bt["rp"][:, None] & (credit <= 0.5) & ~is_clip
+        free_ref = is_clip | (credit_awr > 1.25)
+        ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t),
+                            torch.where(free_ref, torch.full_like(kl_ref_t, 0.05), torch.full_like(kl_ref_t, 0.35)))
         l_kl_ref = (kl_ref_t * ref_w * dm).sum() / nd
     else:
         l_kl_ref = (kl_ref_t * dm).sum() / nd

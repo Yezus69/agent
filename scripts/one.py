@@ -303,7 +303,10 @@ def _play(a):
                     adv_w[:, STILL] = -1.0
                     lg = lg.clone()
                     lg[idx_w, :STICK] += a.wm_escape * adv_w
-                    lg[idx_w, NA] += 2.0
+                    # Trigger a decisive escape redraw on blockage onset and every 0.8s thereafter, letting the chosen escape direction hold smoothly
+                    redraw_w = ((cache.blk_streak[idx_w] - 10) % 8 == 0)
+                    if redraw_w.any():
+                        lg[idx_w[redraw_w], NA] += 2.0
                     acc["wm_escape"] += int(blk_wm.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask)
@@ -780,7 +783,7 @@ def args(argv=None):
     g = ap.add_argument_group("learner")
     g.add_argument("--rl", default="direct", choices=("direct", "legacy"), help="direct: PPO + positive-advantage AWR on pure policy logits with hybrid EMA+Ref KL and gentle critic/policy grad into h; legacy: credit head u + forward KL")
     g.add_argument("--pg-w", type=float, default=1.0, help="direct RL: weight of PPO+AWR policy gradient loss")
-    g.add_argument("--awr-w", type=float, default=0.35, help="direct RL: weight of bounded focal AWR boost on high-advantage redraws")
+    g.add_argument("--awr-w", type=float, default=0.15, help="direct RL: weight of symmetric AWR boost on frontier clips and top breakthroughs")
     g.add_argument("--kl-ema", type=float, default=0.4, help="direct RL: pure-logit KL tether to EMA policy")
     g.add_argument("--kl-ref", type=float, default=0.4, help="direct RL: pure-logit KL tether to starting reference checkpoint")
     g.add_argument("--ema-tau", type=float, default=0.005, help="direct RL: EMA update rate per learner step")

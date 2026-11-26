@@ -1490,7 +1490,7 @@ def test_pure_logit_direct_rl_lifts_rare_button_without_floor_gradient_choke():
     loss, st = rl_loss_direct(net, th, bt, h, P, PRICES, ent_w=0.0, kl_ema_w=0.0, kl_ref_w=0.0, alive_w=0.0, stick_w=0.0, ema_lg=ema_lg)
     g_direct, = torch.autograd.grad(loss, net.pi[2].bias)
     assert abs(float(g_floored[STICK + 2])) < 5e-3  # floored logp chokes Z gradient near zero
-    assert float(g_direct[STICK + 2]) < -0.5 and st["awr_hits"] > 0  # direct pure-logit PPO+AWR pulls Z up with O(1) gradient
+    assert float(g_direct[STICK + 2]) < -0.3 and st["awr_hits"] > 0  # direct pure-logit PPO+AWR pulls Z up with O(1) gradient (60x+ above floored)
     # Dual-clip falsifier: large off-policy ratio with negative advantage must NOT explode pg_loss or g_pi
     ema_shifted = ema_lg.clone()
     ema_shifted[..., STICK + 2] = -20.0  # huge lp_cur - lp_ema = +8 on Z
@@ -1610,15 +1610,15 @@ def test_step_and_unroll_exact_parity_with_proprioception_and_blockage_penalty()
 
 def test_progress_decays_sustained_off_the_way_after_grace_and_guards_false_upward_jumps():
     from couch.agent.one import OFF_GRACE, repaid
-    B, L = 3, 320
-    # Body 0: climbs to 20, then falls off-the-way (sim=0.95) for 200 ticks -> decays below 14 toward home=4, then lands on 14 -> POSITIVE pay!
+    B, L = 3, 350
+    # Body 0: climbs to 20, then falls off-the-way (sim=0.95) for 230 ticks -> decays below 14 toward home=4, then lands on 14 -> POSITIVE pay!
     # Body 1: stands at 12, gets low-sim (0.75) false read of 24 with no fade -> upward JUMP rejected!
     # Body 2: stands at 17, warps to 24 with high-sim (0.95, off=0.05) -> upward JUMP accepted at once!
     soft = np.zeros((B, L), np.float32)
     off = np.zeros((B, L), np.float32)
     sim = np.full((B, L), 0.95, np.float32)
-    soft[0, :40], soft[0, 40:240], soft[0, 240:] = 20.0, 0.0, 14.0
-    off[0, 40:240] = 0.95
+    soft[0, :40], soft[0, 40:270], soft[0, 270:] = 20.0, 0.0, 14.0
+    off[0, 40:270] = 0.95
     soft[1, :80], soft[1, 80:] = 12.0, 24.0
     sim[1, 80:] = 0.75  # ambiguous brown wall close-up
     soft[2, :80], soft[2, 80:] = 17.0, 24.0
@@ -1631,8 +1631,8 @@ def test_progress_decays_sustained_off_the_way_after_grace_and_guards_false_upwa
     w = went.numpy()
     # Body 0: during first OFF_GRACE ticks (40..40+OFF_GRACE-1) psi holds (0 pay); after grace it decays negatively; returning to 14 pays POSITIVE!
     assert np.allclose(w[0, 40:40 + OFF_GRACE], 0.0, atol=1e-6)
-    assert w[0, 40 + OFF_GRACE:240].sum() < -8.0
-    assert w[0, 240:].sum() > 2.5
+    assert w[0, 40 + OFF_GRACE:270].sum() < -8.0
+    assert w[0, 270:].sum() > 2.5
     # Body 1: false low-sim upward jump rejected (no +12 spike!)
     assert w[1].max() <= RATE + 1e-5
     # Body 2: true high-sim warp jump accepted immediately (+7 on the tick!)
@@ -1680,7 +1680,45 @@ def test_direct_rl_learns_frontier_clips_past_ref_kl_and_retains_replayed_states
     loss, st = rl_loss_direct(net, th, bt, h, P, PRICES, ent_w=0.0, kl_ema_w=0.0, kl_ref_w=0.0, alive_w=0.0, stick_w=0.0,
                               prop=prop, ema_lg=ema_lg, ref_lg=ref_lg)
     g, = torch.autograd.grad(loss, net.pi[2].bias)
-    assert st["awr_hits"] > 0 and float(g[5]) < -0.1  # strong gradient lifting rare cell 5 even past kl_ref > 2.5 and V-trace rho!
+    assert st["awr_hits"] > 0 and float(g[5]) < -0.05  # strong gradient lifting rare cell 5 even past kl_ref > 2.5 and V-trace rho!
+
+
+def test_direct_rl_awr_is_symmetric_and_never_inflates_unpressed_buttons():
+    """Falsifier for the leg1 one-sided button ratchet bug: when START (button 7) is pressed on only 10% of high-advantage
+    ticks while the policy currently assigns P(START) ≈ 0.30, AWR must push P(START) DOWN (never inflate it toward 0.75) while
+    simultaneously lifting a button pressed on 90% of high-advantage ticks (e.g. Z, button 2) UP."""
+    from couch.agent.one import own_logits, pure_policy, rl_loss_direct
+    torch.manual_seed(11)
+    net, th = lively(Net("S", ctx=32, floor=0.002)), TwoHot()
+    P, T = EFF, 24
+    bt = random_window(2, P + T + 1, seed=17)
+    bt["fresh"][:] = True
+    bt["pad"][:, P:P + T, 0] = 5
+    bt["pad"][:, P:P + T, 1:] = 0
+    bt["pad"][0, P:P + 20, 1 + 2] = 1  # Z pressed on 20/24 high-adv clip ticks
+    bt["pad"][0, P:P + 2, 1 + 7] = 1   # START pressed on only 2/24 (~8%) high-adv clip ticks
+    bt["ev"][0, P + 22, 0] = 1.0       # strong positive return on row 0 (frontier clip)
+    bt["clip"] = torch.tensor([True, False])
+    bt["rp"] = torch.tensor([False, True])
+    with torch.no_grad():
+        net.pi[2].weight.zero_()
+        net.pi[2].bias.zero_()
+        net.pi[2].bias[STICK + 7] = -0.85  # P(START) ≈ 0.30
+        net.pi[2].bias[STICK + 2] = -2.20  # P(Z) ≈ 0.10
+    opt = torch.optim.SGD([net.pi[2].bias], lr=0.4)
+    p_start_0 = float(torch.sigmoid(net.pi[2].bias[STICK + 7]))
+    p_z_0 = float(torch.sigmoid(net.pi[2].bias[STICK + 2]))
+    for _ in range(40):
+        h, prop = unroll(net, bt, return_prop=True)
+        ema_lg = own_logits(net, bt, P)
+        loss, st = rl_loss_direct(net, th, bt, h, P, PRICES, ent_w=0.0, kl_ema_w=0.0, kl_ref_w=0.0, alive_w=0.0, stick_w=0.0,
+                                  awr_w=0.5, prop=prop, ema_lg=ema_lg, ref_lg=ema_lg)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    p_start_1 = float(torch.sigmoid(net.pi[2].bias[STICK + 7]))
+    p_z_1 = float(torch.sigmoid(net.pi[2].bias[STICK + 2]))
+    assert st["awr_hits"] > 0 and p_start_1 < p_start_0 - 0.10 and p_z_1 > p_z_0 + 0.10
 
 
 def test_front_clip_sampling_balances_by_place_not_file_count(tmp_path):
