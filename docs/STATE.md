@@ -6,16 +6,20 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (11-25 17:10): hours 5-6 of the v2 chain - the climb to 2,000 is saturated, the frontier is the summit; 0 King stars.** A learner reached King
-Bob-omb at 14:38 (warp from the lower hollow, the last rise, his challenge on screen), and none since. Every gate has passed (hours 1-5; hour 6 at minute 20).
-Standing on the mountain path above 2,000 (telemetry, evaluation only), learning by the hour: 0.04 a body-hour this morning, 0.40, 1.20, 2.32, 3.40, 3.31
-(hour 5, when its frozen start - hour 4's end - did 3.58: learners now climb once and stay up; furthest place 17.53 vs 16.94). START presses 94 -> ~12 a
-body-minute; A 90 -> ~15. Built and landed today, each reviewed adversarially before it ran: the v2 core (reference anchor with a KL budget, replay,
-rarity draws, eased soft progress), `Relay` (Claude Opus agents answer the coach's film question while Astra is capped), the pause screen taught as 'off the
-way', a refitted place reader (the old one had dead features on the King's close-up), the 27-place ladder with the fight as one-frame states, --alive
-(keeps unused acts' raw odds near the floor: Z -15.7 -> -8.4, B -9.0 -> -7.3), --bold on the buttons for learners and control alike, front clips by rarity,
-and pay re-read at learn time (--repay, from hour 7). Found today and not yet fixed: V-trace's cut trace gives the warp's crouch (and a later grab) ~zero
-credit - a credit-head-only fix is the hour-8 candidate. Log: `runs/lab/One-v2/20261125/RULE.txt`.
+**Latest (11-25 20:45): climbing is learned, rare decisive acts are not, and tonight we measured why; 0 King stars.** The v2 chain's hours 1-6 passed
+(standing on the mountain path above 2,000, telemetry for evaluation only: 0.13 a body-hour at the frozen start, then 0.40, 1.20, 2.32, 3.40, 3.31, 4.61);
+hours 7 (--repay) and 8 (+--reach) failed with timid learners; hour 9 restarted from hour 6's end with --press-cost 0.001 and put a learner on the summit
+plateau again (1,007 ticks, the King's dialogue; the first was 14:38). EXAM: _(pending: frozen, real time, 24 bodies x 20 min, the newest passing net)_.
+**The core problem, measured on the peer's held-out bench** (runs/lab/One-teach/20261125/bench: ten learning rules, 600 updates from hour 6's end, read on
+hour 8's decisive moments that no rule trained on): no rule makes the warp's crouch a habit (Z on the warp point 0.26% -> at most 0.40%). (1) *Credit*: G - V
+at the crouch that fired each of the pool's 19 warps is noise (-0.7..+0.6 of a spread): the critic values both sides of the warp ~2.0 (jitter +-0.3-0.5 a
+tick) and the warp pays as a 6-s drip, so every tick after the warp looks as good as the act. (2) *Push*: the anchor's KL on a rare act's odds is ~0.02 nats
+and the button sigmoid's slope at raw -8 is 3e-4; a cross-entropy push (self-imitation, --sil on branch sil 7baccad4) is the only rule that moved the
+in-sample row (0.58% -> 1.20%). (3) *Representation*: the frozen tokens and the brain's state hold the room (lower hollow vs ordinary play, AUC 0.96-0.985)
+but not the spot (0.43-0.54). An act-outcome memory read offline from the agent's own outcomes learns "crouch in the lower hollow (+0.4 places in 8 s), not
+on the path (-1.2..-1.8)" and nothing finer. **Direction:** keep the slow learner for continuous skills; add events paid at once, a counterfactual act value
+(outcomes with vs without the act at similar states - a memory or a Q head) acted on with a bound and absorbed by cross-entropy, a brain that learns
+position, and bench every rule first. Write-up: `runs/lab/One-v2/20261125/REPORT.md`. Log: `runs/lab/One-v2/20261125/RULE.txt`.
 
 ## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
 
