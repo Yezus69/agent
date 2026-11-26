@@ -1768,8 +1768,9 @@ def test_world_model_proactive_plan_and_action_contrast_and_reward_head():
         torch.nn.init.normal_(net.roll_r.weight, std=0.05)
         torch.nn.init.normal_(net.out.weight, std=0.05)
         lg = q["lg"][:, -1]
-        lg_p, info = net.plan(h[:, -1], lg, th, blk_streak=torch.tensor([12.0, 0.0]), btn_plan=True, sc=bt["sc"][:, -1])
-    assert lg_p.shape == lg.shape and lg_p.isfinite().all() and info["wall_gate"][0] >= 0.99 and info["kl_shift"].isfinite().all()
+        lg_p, info = net.plan(h[:, -1], lg, th, blk_streak=torch.tensor([14.0, 0.0]), btn_plan=True, sc=bt["sc"][:, -1])
+    # Body 0 (physically blocked blk_streak=14) activates wall_gate=1.0; Body 1 (not blocked blk_streak=0) keeps wall_gate=0.0 (never shoves slow alignment/crouch!)
+    assert lg_p.shape == lg.shape and lg_p.isfinite().all() and info["wall_gate"][0] >= 0.99 and info["wall_gate"][1] == 0.0 and info["kl_shift"].isfinite().all()
 
 
 def test_natural_controller_hold_and_jerk_cost_and_split_button_kl_ref():

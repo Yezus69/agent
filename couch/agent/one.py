@@ -814,12 +814,13 @@ class Net(nn.Module):
         p0 = lg[:, :STICK].float().softmax(-1)
         v_adv = (q16 - (p0 * q16).sum(1, keepdim=True)).clamp(-2.0, 2.0)
         haz_pi = (p0 * haz).sum(1, keepdim=True)
-        haz_adv = -(haz - haz_pi)
+        # Raw hazard avoidance: fires only when current policy faces meaningful incoming damage/death risk (> 6%)
+        haz_gate = ((haz_pi - 0.06) / 0.08).clamp(0.0, 1.0)
+        haz_adv = -(haz - haz_pi) * haz_gate
         e_mot = (p0 * mot8).sum(1, keepdim=True)
-        max_mot = mot8.max(1, keepdim=True).values
-        wall_gate = ((0.22 - e_mot) / 0.12).clamp(0.0, 1.0) * ((max_mot - e_mot) > 0.08).float() if use_c else torch.zeros_like(e_mot)
-        if blk_streak is not None:
-            wall_gate = torch.maximum(wall_gate, (blk_streak[:, None].float() / 10.0).clamp(0.0, 1.0))
+        # Wall avoidance fires ONLY on true physical blockage (actively pushing stick into solid wall with zero 3D motion, blk_streak > 4),
+        # NEVER shoving deliberate slow alignment on narrow ledges, crouching/warping, or timing boss openings (blk_streak == 0)!
+        wall_gate = torch.zeros_like(e_mot) if blk_streak is None else ((blk_streak[:, None].float() - 4.0) / 8.0).clamp(0.0, 1.0)
         mot_adv = ((mot8 - e_mot) / mot8.std(1, keepdim=True).clamp(min=0.05)).clamp(-2.0, 2.0)
         mot_adv[:, STILL] = -0.5
         lg_plan = lg.float().clone()
@@ -1776,9 +1777,9 @@ def rl_loss_direct(net, th, bt, h, P, prices, gamma=0.995, lam=0.95, ent_w=1e-3,
     else:
         l_kl_ref = (kl_ref_t * dm).sum() / nd
     l_ent = -((p_sw.detach() * -(p_s * p_s.log()).sum(-1)) * dm).sum() / nd
-    # Universal resting-hand sparsity prior on non-positive-advantage ticks: sheds deadweight held/mashed buttons (camera/menu spam)
-    # without naming any button (H6) and without opposing buttons that earn positive RL advantage or sinking below alive_w floor
-    l_btn_sparse = (p_b.sum(-1) * (credit <= 0.5).float() * dm).sum() / nd if btn_sparse_w > 0 else torch.zeros((), device=lg.device)
+    # Universal resting-hand hinge sparsity prior on non-positive-advantage ticks: sheds chronically spammed buttons (>12%, e.g. camera spam)
+    # with ZERO penalty on rare purposeful action buttons (<12%, e.g. jump/grab/crouch/dodge) and zero game-specific button names (H6)
+    l_btn_sparse = (F.relu(p_b - 0.12).sum(-1) * (credit <= 0.5).float() * dm).sum() / nd if btn_sparse_w > 0 else torch.zeros((), device=lg.device)
     buttons, cells = sunk(lg, net.floor)
     l_alive, l_cells = (buttons * dm).sum() / nd, (cells * dm).sum() / nd
     loss = l_v + pg_w * l_pg + kl_ema_w * l_kl_ema + kl_ref_w * l_kl_ref + ent_w * l_ent + btn_sparse_w * l_btn_sparse + alive_w * l_alive + (alive_w if stick_w is None else stick_w) * l_cells
