@@ -533,9 +533,8 @@ def learn(a):
             bt = loader.get() if budget >= B * T else None
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-                if a.repay:
-                    with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
-                        read = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader)
+                with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
+                    read = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref_odds = own_policy(loaded, bt, P)
                     plain = None
@@ -554,14 +553,13 @@ def learn(a):
                         odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
                         bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
                     h, views = unroll(net, bt, P, views=True)
-                    if a.repay:  # on the CPU while the unroll runs: the taped went gives way to the place pay as the reader reads the window now
-                        taped = bt["went"][:, P + 1:].float()
-                        bt["went"], born = repaid(bt, *read, home, a.repay > 1)
-                        home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
-                        acc["went_taped"] += float(taped.mean()) * 600
-                        steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
-                        acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
-                        acc["home"] += home or 0.0
+                    taped = bt["went"][:, P + 1:].float()  # on the CPU while the unroll runs: the taped went gives way to the place pay as the reader reads the window now
+                    bt["went"], born = repaid(bt, *read, home)
+                    home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
+                    acc["went_taped"] += float(taped.mean()) * 600
+                    steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
+                    acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
+                    acc["home"] += home or 0.0
                     l_f, st = forecast_loss(net, h, bt, P, views=views)
                     q = parts(net, th, bt, h, P, prices, a.gamma)
                     l_rl, st_rl = rl_loss(net, th, bt, h, P, prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
@@ -628,7 +626,7 @@ def args(argv=None):
     g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
     g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
     g.add_argument("--bold", type=float, default=1.0, help="learning actors, and the hour's frozen control with --reader-from (never an exam): the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
-    g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and, with --repay, the learner. 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
+    g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and the learner (its place pay is read at learn time). 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
     g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
     g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
     g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
@@ -641,7 +639,7 @@ def args(argv=None):
     g.add_argument("--death-cost", type=float, default=0.0)
     g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
     g.add_argument("--place-pay", type=float, default=0.5, help="price of new ground on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places); the actor tracks each body one place at a time in the ladder's order, and every step pays both ways: a step on pays the price, a step back costs it (within a life going back and forth nets nothing; a fall costs the places lost). 11-25: paying only new ground (once per power-on, then once a life) left the known way unpaid; the policy's entropy drifted up and learning bodies fell behind their frozen start")
-    g.add_argument("--repay", type=int, default=2, help="2: as 1, and a sustained step of the reading further than 2.5 places (what the rate limit pays in 5 s: a warp, a scene change, a fall) is paid on the tick it happens, known at learn time from the readings 1 s either side within the same life. 1: the place pay is read at learn time: every window's frames go through the place reader as it is now and through Progress, begun at the place the tape holds at the window's first tick and warmed over the burn-in, and that replaces the went the actor taped (the taped rung and top stay: curiosity's band and the rarity draw read them); a death is charged the fall from where the body died to where lives begin again (a running mean of the first reading after a death, none until one has been seen). 11-25: the day's first warps were all paid wrong on tape (-5.0, unread, -2.7), because the reader was taught the ledge after the play, and a replayed tape kept the pay of the reader of its hour")
+    g.add_argument("--repay", type=int, default=2, help="accepts 2 only: the place pay is read at learn time: every window's frames go through the place reader as it is now and through Progress, begun at the place the tape holds at the window's first tick and warmed over the burn-in, and that replaces the went the actor taped (the taped rung stays: the rarity draw reads it); a sustained step of the reading further than 2.5 places (what the rate limit pays in 5 s: a warp, a scene change, a fall) is paid on the tick it happens, known from the readings 1 s either side within the same life; a death is charged the fall from where the body died to where lives begin again (a running mean of the first reading after a death, none until one has been seen). 11-25: the day's first warps were all paid wrong on tape (-5.0, unread, -2.7), because the reader was taught the ledge after the play, and a replayed tape kept the pay of the reader of its hour")
     g.add_argument("--front", type=float, default=20.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
     g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: inside the trust region (--far-kl) their play is leaned and credited as the run's own is, and the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
     g.add_argument("--replay-share", type=float, default=0.33, help="share of each batch drawn from --replay")
@@ -682,7 +680,8 @@ def args(argv=None):
     for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),
                      (a.fill != 0, "--fill accepts 0 only: the lean is scaled down to the --step budget, never up to it (the filled lean, 1, is gone)"),
                      (a.reach != 2, "--reach accepts 2 only: inside the trust region the credit head's advantage is the uncut lambda-return on the run's own and replayed play alike (V-trace's trace there, 0, and the uncut return on fresh play only, 1, are gone)"),
-                     (a.wonder_pay != 0, "--wonder-pay accepts 0 only: the curiosity pay is gone")):
+                     (a.wonder_pay != 0, "--wonder-pay accepts 0 only: the curiosity pay is gone"),
+                     (a.repay != 2, "--repay accepts 2 only: the place pay is read at learn time with a sustained step paid at once (the taped went, 0, and the re-read without the step, 1, are gone; the life's record, 3, was never merged into this line: branch fast, 718e91f3)")):
         if bad:
             ap.error(why)
     return a

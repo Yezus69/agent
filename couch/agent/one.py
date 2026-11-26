@@ -374,10 +374,10 @@ def settled(soft, on, lid, H=SURE):
     return np.where(n > H, np.nanmedian(np.where((n > 0)[..., None], w, 0.0), -1), np.nan)
 
 
-def repaid(bt, soft, off, home=None, jump=False):
+def repaid(bt, soft, off, home=None):
     lit, first, lid, cut, rung = (bt[k].cpu().numpy() for k in ("lit", "first", "lid", "cut", "rung"))
     B, L = lit.shape
-    ahead = settled(soft, lit & (off < 0.5), lid) if jump else None
+    ahead = settled(soft, lit & (off < 0.5), lid)
     ladder, went, after, born = Progress(B), np.zeros((B, L), np.float32), np.zeros(B, bool), []
     known = rung[:, 0] > 0
     ladder.phi[known] = ladder.psi[known] = rung[known, 0]
@@ -387,7 +387,7 @@ def repaid(bt, soft, off, home=None, jump=False):
         after = (after | died) & ~first[:, j]
         on = lit[:, j] & (off[:, j] < 0.5)
         begins = on & (ladder.fresh | first[:, j] | died)
-        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died, None if ahead is None else ahead[:, j])
+        went[:, j] = ladder.step(soft[:, j], on, first[:, j], died, ahead[:, j])
         born += soft[begins & after, j].tolist()
         after &= ~begins
         if home is not None:
@@ -395,8 +395,8 @@ def repaid(bt, soft, off, home=None, jump=False):
     return torch.as_tensor(went, device=bt["tok"].device), born
 
 
-def reread(net, bt, readable, home=None, reader=None, jump=False):
-    return repaid(bt, *reads(net, bt, readable, reader), home, jump)
+def reread(net, bt, readable, home=None, reader=None):
+    return repaid(bt, *reads(net, bt, readable, reader), home)
 
 
 def renumber(w, b, was=None):
