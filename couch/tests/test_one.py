@@ -1573,6 +1573,77 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     old_bug_r = (old_pot[:, 1:] - old_pot[:, :-1]).clamp(-0.5, 0.5)
     assert float(old_bug_r[1, 5]) >= 0.49  # proves old formula literally paid +0.5 for getting wall-stuck!
 
+    # Same falsifier with Breakthrough #3 PrefEnsemble attached (`pref_ens=True`): non-telescoping RATE * u level
+    # strictly pays > 0 on active states, 0.0 on wall-stuck/pause, and strictly higher on high-utility states!
+    net_pe = lively(Net("S", ctx=32, pref_ens=True))
+    net_pe.eval()
+    with torch.no_grad():
+        net_pe.pref_ens.w1.zero_()
+        net_pe.pref_ens.b1.zero_()
+        net_pe.pref_ens.w2.zero_()
+        net_pe.pref_ens.b2.fill_(-1.15)
+        net_pe.pref_ens.prior_w1.zero_()
+        net_pe.pref_ens.prior_w2.zero_()
+        net_pe.pref_ens.log_temp.zero_()
+        net_pe.pref_ens.w1[:, 0, 0] = 1.0
+        net_pe.pref_ens.w2[:, 0] = 0.5
+    q_pe = parts(net_pe, th, bt, h, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=1.0), paused=paused, prop=prop)
+    pe_act = float(q_pe["r_streams"]["pref"][0, 5])
+    pe_stk = float(q_pe["r_streams"]["pref"][1, 5])
+    pe_pau = float(q_pe["r_streams"]["pref"][2, 5])
+    pe_clm = float(q_pe["r_streams"]["pref"][3, 8])
+    assert pe_act > 0.0 and pe_stk == 0.0 and pe_pau == 0.0 and pe_stk < pe_act and pe_pau < pe_act and pe_clm > 2.5 * pe_act
+
+
+def test_falsifier_quasimetric_goal_policy_ignores_held_and_forced_ticks():
+    """Falsifier: GoalPolicyHead MUST train ONLY on fresh, non-forced decisions with valid taped mu
+    (prevents held-tick a==prev_a shortcut that degrades real fresh decisions)."""
+    from couch.agent.one import DRAWN, HELD, quasimetric_loss
+    torch.manual_seed(11)
+    net = Net("S", ctx=32, quasimetric=True)
+    B, P, T = 2, EFF, 32
+    L = P + T + 1
+    bt = random_window(B, L, seed=23)
+    bt["lit"][:] = True
+    bt["ok"][:] = True
+    bt["first"][:] = False
+    bt["cut"][:] = False
+    bt["lid"][:] = 0
+    bt["mu"] = torch.full((B, L, STICK + NB + 1), 1.0 / STICK)
+    bt["mu"][..., STICK:STICK + NB] = 0.5
+    bt["mu"][..., -1] = 0.25
+    h = torch.randn(B, L, net.d)
+
+    # Case 1: ALL fresh == False (100% held ticks) -> reach gets grad, goal_policy MUST get ZERO grad!
+    bt["fresh"][:] = False
+    net.zero_grad()
+    l1, st1 = quasimetric_loss(net, h, bt, P)
+    l1.backward()
+    assert st1["qm_gp_n"] == 0.0
+    assert net.quasimetric.reach.scale_proj.weight.grad is not None and float(net.quasimetric.reach.scale_proj.weight.grad.abs().sum()) > 0
+    gp_g1 = net.quasimetric.goal_policy.out_head.weight.grad
+    assert gp_g1 is None or float(gp_g1.abs().sum()) == 0.0
+
+    # Case 2: fresh == True ONLY on forced burst ticks (mu[..., na] == DRAWN or HELD) -> ZERO grad on goal_policy!
+    bt["fresh"][:] = True
+    bt["mu"][..., -1] = DRAWN
+    bt["mu"][0, ::2, -1] = HELD
+    net.zero_grad()
+    l2, st2 = quasimetric_loss(net, h, bt, P)
+    l2.backward()
+    assert st2["qm_gp_n"] == 0.0
+    gp_g2 = net.quasimetric.goal_policy.out_head.weight.grad
+    assert gp_g2 is None or float(gp_g2.abs().sum()) == 0.0
+
+    # Case 3: valid non-forced fresh ticks -> non-zero finite grad on goal_policy!
+    bt["mu"][..., -1] = 0.25
+    net.zero_grad()
+    l3, st3 = quasimetric_loss(net, h, bt, P)
+    l3.backward()
+    assert st3["qm_gp_n"] >= 4.0
+    gp_g3 = net.quasimetric.goal_policy.out_head.weight.grad
+    assert gp_g3 is not None and gp_g3.isfinite().all() and float(gp_g3.abs().sum()) > 0.0
+
 
 def test_falsifier_embodied_respawn_continuity_kills_negative_v_suicide_loophole():
     """Falsifier #3: under steady-state negative survival value V_k = -r_rate / (1 - gamma_k) (e.g. dying every 50 ticks,

@@ -815,7 +815,8 @@ def learn(a):
                     acc["home"] += home or 0.0
                     acc_n["home"] += 1
                     eff_prices = dict(prices)
-                    if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < 0.75):
+                    pref_gate = 0.65 if net.pref_ens is not None else 0.75
+                    if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < pref_gate):
                         eff_prices["pref"] = 0.0
                     l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
                                                     paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
@@ -849,7 +850,7 @@ def learn(a):
                             st_pf |= st_sb_pf
                     if pb is not None and updates % 20 == 0 and prefs.val_items:
                         with torch.no_grad():
-                            vb = prefs.batch(rng, 16, val=True)
+                            vb = prefs.batch(rng, len(prefs.val_items), val=True)
                             if vb is not None:
                                 vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
                                 prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]

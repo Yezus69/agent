@@ -1904,30 +1904,62 @@ def quasimetric_loss(net, h, bt, P, lg=None, gen=None, max_anchors=128):
 
     with torch.autocast(dev.type, enabled=False):
         l_reach, st_r = reach.contrastive_loss(h_s, h_g_list, false_neg_mask=fn_masks)
-        tg_mid = t_gs[min(1, len(t_gs) - 1)]
-        h_next = h[bi, ti + 1].detach().float()
-        h_g = h[bi, tg_mid].detach().float()
-        with torch.no_grad():
-            u_s = reach.encode(h_s)
-            u_next = reach.encode(h_next)
-            u_g = reach.encode(h_g)
-            d_sg = reach.pairwise_distance(u_s, u_g)
-            d_ng = reach.pairwise_distance(u_next, u_g)
-        pad_a = bt["pad"][bi, ti]
-        if lg is not None:
-            pi_beta = probs(lg[bi, (ti - P).clamp(0, lg.shape[1] - 1)].detach(), net.floor, net.stick_n)
+
+        # Strictly filter GoalPolicyHead to FRESH, non-forced decisions with valid taped behavior policy `mu`
+        # (prevents held-tick `a == prev_a` shortcut that degrades real fresh decisions!).
+        mu = bt.get("mu")
+        fresh_cand = torch.zeros(B, L, dtype=torch.bool, device=dev)
+        if mu is not None and L - P >= 3:
+            mu_f = mu.float()
+            mu_ok = (
+                torch.isfinite(mu_f).all(-1)
+                & (mu_f[..., :net.stick_n].sum(-1) > 0.5)
+                & ~forced(mu_f[..., net.na])
+            )
+            fresh_cand[:, P:L - 2] = cand[:, P:L - 2] & bt["fresh"][:, P:L - 2] & mu_ok[:, P:L - 2]
+        bi_f, ti_f = torch.nonzero(fresh_cand, as_tuple=True)
+        n_fresh = len(bi_f)
+        if n_fresh >= 4:
+            if n_fresh > max_anchors:
+                perm_f = torch.randperm(n_fresh, device=dev, generator=gen)[:max_anchors]
+                bi_f, ti_f = bi_f[perm_f], ti_f[perm_f]
+                n_fresh = len(bi_f)
+            span_f = (seam_end[bi_f, ti_f] - ti_f).clamp(min=1)
+            gamma_gp = reach.gammas[0]
+            u_f = torch.rand(n_fresh, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
+            delta_f = (torch.floor(torch.log(u_f) / math.log(gamma_gp)).long() + 1).clamp(min=1)
+            delta_f = torch.minimum(delta_f, span_f)
+            tg_f = (ti_f + delta_f).clamp(max=L - 1)
+            k_next = torch.minimum(torch.full_like(span_f, 4), span_f)
+            t_next = (ti_f + k_next).clamp(max=L - 1)
+            h_sf = h[bi_f, ti_f].detach().float()
+            h_nf = h[bi_f, t_next].detach().float()
+            h_gf = h[bi_f, tg_f].detach().float()
+            with torch.no_grad():
+                u_sf = reach.encode(h_sf)
+                u_nf = reach.encode(h_nf)
+                u_gf = reach.encode(h_gf)
+                d_sg = reach.pairwise_distance(u_sf, u_gf)
+                d_ng = reach.pairwise_distance(u_nf, u_gf)
+            mu_sel = mu[bi_f, ti_f, :net.na].detach().float()
+            p_s = mu_sel[:, :net.stick_n].clamp(min=1e-6)
+            p_s = p_s / p_s.sum(-1, keepdim=True)
+            p_b = mu_sel[:, net.stick_n:net.na].clamp(1e-4, 1.0 - 1e-4)
+            pi_beta = torch.cat([p_s, p_b], dim=-1)
+            l_gp, st_gp = gp.goal_policy_loss(
+                h_sf, u_sf, u_gf, bt["pad"][bi_f, ti_f], pi_beta,
+                d_s_g_mat=d_sg, d_next_g_mat=d_ng, n_neg_goals=min(16, n_fresh - 1),
+            )
         else:
-            pi_beta = bt["mu"][bi, ti].detach().float().nan_to_num(1.0 / net.stick_n)
-        l_gp, st_gp = gp.goal_policy_loss(
-            h_s, u_s, u_g, pad_a, pi_beta,
-            d_s_g_mat=d_sg, d_next_g_mat=d_ng, n_neg_goals=min(16, N_q - 1),
-        )
+            l_gp = l_reach * 0.0
+            st_gp = {"gp_gain_nats": 0.0, "gp_cf_lift": 0.0}
     return l_reach + l_gp, {
         "qm_loss": float((l_reach + l_gp).detach()),
         "qm_reach": st_r["q_loss"],
         "qm_asym": st_r["q_asym_mean"],
         "qm_gp_gain": st_gp["gp_gain_nats"],
         "qm_gp_cf": st_gp["gp_cf_lift"],
+        "qm_gp_n": float(n_fresh),
     }
 
 
@@ -2459,11 +2491,13 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
         if paused is not None:
             pf_mask = pf_mask & ~paused[:, P:]
         if getattr(net, "pref_ens", None) is not None and hasattr(net.pref_ens, "bounded_utility"):
-            from couch.agent.pref import pref_utility_delta
             u_all, u_std = net.pref_ens.bounded_utility(still[:, P:].float(), valid_mask=pf_mask)
             pref_std = u_std[:, 1:]
             if pr_c["pref"] > 0:
-                pref_r = pref_utility_delta(u_all, pf_mask, same_life, moving_mask=~frozen)
+                # Non-negative endpoint-masked per-tick level rate (avoids telescoping -u(s) inversion on 0-star play;
+                # strictly pays 0.0 on wall-stuck/pause/frozen transitions vs RATE * u > 0 on valid active play)
+                both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
+                pref_r = RATE * u_all[:, 1:] * both_ok.float()
         elif pr_c["pref"] > 0:
             pf_raw, _ = net.pref_score(still[:, P:].float())
             # Bounded non-negative utility u = sigmoid(pref) masked on BOTH endpoints t and t+1 (fixes sign-flip bug; no raw Ng PBRS!)
