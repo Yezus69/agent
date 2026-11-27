@@ -328,33 +328,83 @@ def test_gumbel_2ply_discovers_button_and_prefers_high_value_branch():
 
 
 def test_epistemic_pessimism_rejects_injected_ood_hallucination():
-    """Falsifier: injecting a high-mean, high-variance hallucinating head on an OOD branch fools raw
-    Q_mean (`beta_ep=0`, 0% rejection) while pessimistic GumbelPlanner (`beta_ep=0.75`) achieves 100% rejection."""
+    """Non-tautological falsifier testing BOTH `planner.score_branches()` (via `EpistemicQEnsemble.score`)
+    AND `planner.plan()` (via `_score_latents_fast`). Wires an actual rogue hallucinating OOD feature into
+    `q_ens.ens.w1/w2`: raw `beta_ep=0` gets fooled (prefers OOD over safe), while `beta_ep=0.75` rejects OOD!
+    Deleting `- beta_ep * q_std` from EITHER `EpistemicQEnsemble.score` OR `_score_latents_fast` breaks this test."""
     torch.manual_seed(11)
-    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).eval()
-    qe = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24, prior_scale=0.1).eval()
-    # Make heads agree tightly on in-distribution states (small std)
+    net = _DynamicNet(stick_n=17, n_buttons=4, still=8, d=32, r_dim=32).eval()
+    # Deterministic roll: stick 2 -> safe dim 0 (modest value, zero variance); stick 5 -> OOD dim 1 (high mean + high std!)
     with torch.no_grad():
-        qe.ens.w1.copy_(qe.ens.w1[0:1].expand_as(qe.ens.w1))
-        qe.ens.w2.copy_(qe.ens.w2[0:1].expand_as(qe.ens.w2))
+        net.roll_in.weight.zero_()
+        net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_()
+        net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_()
+        net.roll.bias_hh.zero_()
+        net.roll.bias_ih[32:64].fill_(-4.0)  # z ~ 0.018
+        net.roll.weight_ih[64 + 0, 2] = 3.0  # safe stick 2 -> s[0] > 0
+        net.roll.weight_ih[64 + 1, 5] = 3.0  # OOD stick 5 -> s[1] > 0
+        net.out.weight.zero_()
+        net.out.bias.fill_(-6.0)
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
 
-    planner_pess = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(beta_ep=0.75, beta_dyn=0.15))
-    planner_raw = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(beta_ep=0.0, beta_dyn=0.0))
+    qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+    with torch.no_grad():
+        qe.n_s.weight.fill_(1.0)
+        qe.n_d.weight.fill_(1.0)
+        qe.ens.w1.zero_()
+        qe.ens.b1.zero_()
+        qe.ens.w2.zero_()
+        qe.ens.b2.zero_()
+        # Neuron 0 reads safe dim 0: all 6 heads agree tightly at +1.0 (std = 0)
+        qe.ens.w1[:, 0, 0] = 1.0
+        qe.ens.w2[:, 0, 0] = 1.0
+        # Neuron 1 reads OOD dim 1: optimistic mean (+2.5 > +1.0!) BUT huge inter-head disagreement (std ~ 4.0!)
+        qe.ens.w1[:, 1, 1] = 1.0
+        rogue_head_weights = torch.tensor([+9.5, +1.5, +1.0, +1.0, +1.0, +1.0])  # mean = +2.5, std = 3.43!
+        qe.ens.w2[:, 1, 0].copy_(rogue_head_weights)
 
-    h = torch.randn(32, 64)
-    good_pa = torch.zeros(32, 16, 10, dtype=torch.uint8)
-    good_pa[..., 0] = 22
-    ood_pa = torch.randint(0, 41, (32, 16, 10), dtype=torch.uint8)
-    ood_pa[..., 1:] = (ood_pa[..., 1:] > 25).to(torch.uint8)
+    cfg_pess = GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.75, beta_dyn=0.0)
+    cfg_raw = GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.0, beta_dyn=0.0)
+    planner_pess = GumbelPlanner(net, q_ens=qe, cfg=cfg_pess)
+    planner_raw = GumbelPlanner(net, q_ens=qe, cfg=cfg_raw)
+    planner_pess.sync_fast_cache(dtype=torch.float32)
+    planner_raw.sync_fast_cache(dtype=torch.float32)
 
-    res_pess = R1023Benchmark.ood_hallucination_falsifier(planner_pess, h, good_pa, ood_pa, hallucination_bias=1.5, hallucination_noise_sd=3.0)
-    res_raw = R1023Benchmark.ood_hallucination_falsifier(planner_raw, h, good_pa, ood_pa, hallucination_bias=1.5, hallucination_noise_sd=3.0)
+    N = 6
+    h = torch.zeros(N, 32)
+    # 1. Test ACTUAL `planner.score_branches()` (calls `EpistemicQEnsemble.score`)
+    safe_pa = torch.zeros(N, 8, 5, dtype=torch.uint8)
+    safe_pa[..., 0] = 2
+    ood_pa = torch.zeros(N, 8, 5, dtype=torch.uint8)
+    ood_pa[..., 0] = 5
+    pair_pa = torch.stack([safe_pa, ood_pa], dim=1)
 
-    # Raw planner gets 100% fooled by the hallucination; pessimistic planner rejects 100%!
+    q_raw, _, _ = planner_raw.score_branches(h, pair_pa)
+    q_pess, _, q_std = planner_pess.score_branches(h, pair_pa)
+    assert (q_raw[:, 1] > q_raw[:, 0]).all(), "Raw planner (beta_ep=0) must be fooled by high-mean rogue OOD head!"
+    assert (q_pess[:, 0] > q_pess[:, 1]).all(), "Pessimistic planner (beta_ep=0.75) must reject rogue OOD head!"
+    assert (q_std[:, 1] > q_std[:, 0] + 1.0).all()
+
+    # 2. Test ACTUAL `planner.plan()` (calls `GumbelPlanner._score_latents_fast` with packed bf16/fp32 weights!)
+    lg = torch.zeros(N, 17 + 4 + 1)
+    # Equal prior on safe stick 2 and OOD stick 5 (both guaranteed inside top-4 root stick candidates)
+    lg[:, 2] = 1.0
+    lg[:, 5] = 1.0
+    lg_raw, _ = planner_raw.plan(h, lg, dtype=torch.float32)
+    lg_pess, _ = planner_pess.plan(h, lg, dtype=torch.float32)
+    assert (lg_raw[:, 5] > lg_raw[:, 2] + 0.1).all(), "Raw plan() must get fooled into boosting OOD stick 5 > safe stick 2!"
+    assert (lg_pess[:, 2] > lg_pess[:, 5] + 0.1).all(), "Pessimistic plan() must reject OOD stick 5 and prefer safe stick 2!"
+
+    # 3. Also verify `R1023Benchmark.ood_hallucination_falsifier` runs non-tautologically through `score_branches()`
+    res_pess = R1023Benchmark.ood_hallucination_falsifier(planner_pess, h, safe_pa, ood_pa, hallucination_bias=2.0, hallucination_noise_sd=4.5)
+    res_raw = R1023Benchmark.ood_hallucination_falsifier(planner_raw, h, safe_pa, ood_pa, hallucination_bias=2.0, hallucination_noise_sd=4.5)
     assert res_pess["raw_reject_rate"] == 0.0
     assert res_pess["pess_reject_rate"] == 1.0
     assert res_pess["pess_good_advantage"] > 0.5
-    # Falsifier check: with beta_ep=0, pess_reject_rate collapses back to 0.0!
     assert res_raw["pess_reject_rate"] == 0.0
 
 
@@ -401,6 +451,23 @@ def test_calibration_loss_detaches_q_from_roll_and_contrasts_actions():
     q_only_loss = qe(s.detach(), s0.detach()).pow(2).mean()
     q_only_loss.backward()
     assert net.roll.weight_ih.grad is None
+
+    # Scale-invariance check for `l_cql`: scaling Q ensemble outputs & P5-P95 scale by 50x leaves l_cql invariant!
+    qe1 = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24, prior_scale=0.25)
+    with torch.no_grad():
+        qe1.q_p5.fill_(-1.0)
+        qe1.q_p95.fill_(1.0)
+    qe50 = copy.deepcopy(qe1)
+    with torch.no_grad():
+        qe50.ens.w2.mul_(50.0)
+        qe50.ens.b2.mul_(50.0)
+        qe50.pri.w2.mul_(50.0)
+        qe50.pri.b2.mul_(50.0)
+        qe50.q_p5.mul_(50.0)
+        qe50.q_p95.mul_(50.0)
+    _, st1 = world_model_calibration_loss(net, qe1, h0, h8, h16, pads, r8, v8, r16, v16, out_t, gen=torch.Generator().manual_seed(0))
+    _, st50 = world_model_calibration_loss(net, qe50, h0, h8, h16, pads, r8 * 50, v8 * 50, r16 * 50, v16 * 50, out_t, gen=torch.Generator().manual_seed(0))
+    assert abs(st1["l_cql"] - st50["l_cql"]) < 1e-3, f"l_cql not scale-invariant: 1x={st1['l_cql']} vs 50x={st50['l_cql']}"
 
 
 # ---------------------------------------------------------------------------

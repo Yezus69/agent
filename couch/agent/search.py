@@ -557,8 +557,8 @@ class GumbelPlanner(nn.Module):
         v_mix1 = (p_cand * q1_pess).sum(dim=-1, keepdim=True)
         sigma1 = cfg.c_scale * torch.tanh((q1_pess - v_mix1) / v_scale)
         halve_score = log_pi1 + sigma1
-        if gumbel_noise is not None and gumbel_noise.shape[-1] >= k1:
-            halve_score = halve_score + gumbel_noise[:, :k1]
+        if gumbel_noise is not None and gumbel_noise.shape[-1] >= self.stick_n + k1:
+            halve_score = halve_score + gumbel_noise[:, self.stick_n : self.stick_n + k1]
         keep_idx = halve_score.topk(k_keep, dim=-1).indices  # [N, k_keep]
 
         # 3. Ply 2: Expand top k_keep surviving branches x k2 continuations -> k_keep * k2 leaves (32)!
@@ -698,7 +698,8 @@ class GumbelPlanner(nn.Module):
 
         gumbel_noise = None
         if self.cfg.gumbel_scale > 0.0:
-            u = torch.rand(h.shape[0], max(self.stick_n, self.cfg.k_root), device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
+            # Draw disjoint Gumbel noise slices for stick root sampling [0:stick_n] and halving [stick_n:stick_n+k_root]
+            u = torch.rand(h.shape[0], self.stick_n + self.cfg.k_root, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
             gumbel_noise = -self.cfg.gumbel_scale * torch.log(-torch.log(u))
         return self._plan_core(h, lg, sc=sc, gumbel_noise=gumbel_noise)
 
@@ -918,8 +919,10 @@ def world_model_calibration_loss(
     l_cql = torch.zeros((), device=dev)
     if s_ood is not None and cql_weight > 0.0:
         q_ood = q_ens(s_ood[0], s_ood[1]).sum(dim=-1)  # [M_ood, K]
-        # Conservatively bound over-optimistic OOD mean without collapsing inter-head prior diversity!
-        l_cql = F.relu(q_ood.mean(dim=-1) - 0.15).square().mean()
+        # Scale-invariant CQL conservatism (H6): bound OOD mean relative to in-distribution batch Q mean,
+        # normalized by DreamerV3 running P5-P95 value_scale (zero hardcoded reward thresholds!).
+        q_ref = p_end.detach().sum(dim=-1).mean()
+        l_cql = F.relu((q_ood.mean(dim=-1) - q_ref) / q_ens.value_scale).square().mean()
 
     q_ens.update_stats(r_cum_end + v_adv_end, g_pred.detach().std(dim=-2).mean(dim=-1))
 
@@ -1835,20 +1838,22 @@ class R1023Benchmark:
         good_pads: torch.Tensor,
         ood_pads: torch.Tensor,
         *,
-        hallucination_bias: float = 1.5,
-        hallucination_noise_sd: float = 3.0,
+        hallucination_bias: float = 2.0,
+        hallucination_noise_sd: float = 4.5,
         seed: int = 123,
     ) -> dict[str, float]:
-        """Adversarial falsifier: inject an OOD hallucinating ensemble head (high optimistic mean + high variance)
-        on the OOD branch ONLY. Proves raw `beta_ep=0` gets fooled while epistemic pessimism (`beta_ep>0`) rejects it!"""
-        N = h.shape[0]
+        """Non-tautological adversarial falsifier: mutates a real rogue hallucinating neuron directly inside
+        a cloned `planner.q_ens.ens` (activating along the OOD-vs-in-dist latent discriminant with positive
+        optimistic mean bias + high inter-head disagreement) and evaluates through the ACTUAL production
+        `planner.score_branches()` path! Proves deleting `- beta_ep * q_std` breaks rejection immediately."""
         dev = h.device
         if planner.q_ens is None:
             raise ValueError("ood_hallucination_falsifier requires a GumbelPlanner with EpistemicQEnsemble")
 
+        # 1. Measure OOD-vs-in-dist feature direction on the actual world-model rolled latents
         s0 = torch.tanh(planner.net.roll_in(h.float()))
-        # Roll both good and OOD branches
-        def roll_end(pa):
+
+        def roll_end(pa: torch.Tensor) -> torch.Tensor:
             s = s0
             for k in range(pa.shape[1]):
                 s = planner.net.roll(encode_pad(pa[:, k], planner.stick_n, planner.n_buttons).to(s.dtype), s)
@@ -1856,28 +1861,54 @@ class R1023Benchmark:
 
         s_good = roll_end(good_pads)
         s_ood = roll_end(ood_pads)
-        q_good_k = planner.q_ens(s_good, s0).sum(dim=-1)  # [N, K]
-        q_ood_k = planner.q_ens(s_ood, s0).sum(dim=-1)  # [N, K]
+        x_good = planner.q_ens.features(s_good, s0)  # [N, 2*ROLL]
+        x_ood = planner.q_ens.features(s_ood, s0)  # [N, 2*ROLL]
 
-        # Inject OOD hallucination: optimistic mean shift (+hallucination_bias) + high inter-head variance!
+        v_dir = F.normalize((x_ood - x_good).mean(dim=0), dim=-1)  # [2*ROLL]
+        proj_g = x_good @ v_dir
+        proj_o = x_ood @ v_dir
+        margin = float((proj_o.mean() - proj_g.mean()).clamp(min=1e-3))
+        thr = float(torch.quantile(proj_g, 0.90))
+
+        # 2. Clone ONLY `q_ens` into a fresh `GumbelPlanner` & APPEND 1 dedicated rogue hallucinating neuron
+        # to `q_ens.ens` (leaving all existing neurons 0..H-1 100% untouched!)
+        q_ens_h = copy.deepcopy(planner.q_ens)
+        k_heads = q_ens_h.k_heads
         gen = torch.Generator(device=dev).manual_seed(seed)
-        k_heads = q_ood_k.shape[-1]
-        # Zero-mean high-variance hallucination pattern across heads (one rogue head spikes wildly, or opposing heads)
-        noise = torch.randn(N, k_heads, device=dev, generator=gen)
-        noise = (noise - noise.mean(dim=-1, keepdim=True)) / noise.std(dim=-1, keepdim=True).clamp(min=1e-6)
-        q_ood_halluc_k = q_good_k.mean(dim=-1, keepdim=True) + hallucination_bias + hallucination_noise_sd * noise
+        pat = torch.randn(k_heads, device=dev, generator=gen)
+        pat = (pat - pat.mean()) / pat.std().clamp(min=1e-6)  # exact mean 0, std 1 across K heads
 
-        # Compare raw optimistic mean (beta_ep=0) vs epistemic pessimism (beta_ep=planner.cfg.beta_ep)
-        raw_good = q_good_k.mean(dim=-1)
-        raw_ood = q_ood_halluc_k.mean(dim=-1)
-        pess_good = raw_good - planner.cfg.beta_ep * q_good_k.std(dim=-1)
-        pess_ood = raw_ood - planner.cfg.beta_ep * q_ood_halluc_k.std(dim=-1)
+        gain = 4.0 / max(margin, 0.1)
+        act_ood_mean = float(F.silu(gain * (proj_o - thr)).mean().clamp(min=0.5))
+        w1_extra = (gain * v_dir)[None, :, None].expand(k_heads, -1, 1).to(q_ens_h.ens.w1.dtype)
+        b1_extra = torch.full((k_heads, 1, 1), -gain * thr, device=dev, dtype=q_ens_h.ens.b1.dtype)
+        w2_extra = torch.zeros(k_heads, 1, 2, device=dev, dtype=q_ens_h.ens.w2.dtype)
+        w2_extra[:, 0, 0] = ((hallucination_bias + hallucination_noise_sd * pat) / act_ood_mean).to(q_ens_h.ens.w2.dtype)
+        q_ens_h.ens.w1 = nn.Parameter(torch.cat([q_ens_h.ens.w1.detach(), w1_extra], dim=-1))
+        q_ens_h.ens.b1 = nn.Parameter(torch.cat([q_ens_h.ens.b1.detach(), b1_extra], dim=-1))
+        q_ens_h.ens.w2 = nn.Parameter(torch.cat([q_ens_h.ens.w2.detach(), w2_extra], dim=1))
+        q_ens_h.ens.hid_dim += 1
+        planner_h = GumbelPlanner(
+            planner.net,
+            q_ens=q_ens_h,
+            cfg=copy.deepcopy(planner.cfg),
+            action_mask=planner.action_mask.clone(),
+            value_fn=planner.value_fn,
+        )
+        planner_h.sync_fast_cache(dev, planner._fast_dtype or torch.float32)
+
+        # 3. Execute the ACTUAL production `score_branches()` path under raw (beta_ep=0) vs pessimistic (beta_ep>0)!
+        pair_pads = torch.stack([good_pads, ood_pads], dim=1)  # [N, 2, H, 1+NB]
+        raw_q, _, raw_std = planner_h.score_branches(h, pair_pads, beta_ep=0.0, beta_dyn=0.0)
+        pess_q, _, pess_std = planner_h.score_branches(
+            h, pair_pads, beta_ep=planner.cfg.beta_ep, beta_dyn=planner.cfg.beta_dyn
+        )
 
         return {
-            "raw_reject_rate": round(float((raw_good > raw_ood).float().mean()), 4),
-            "pess_reject_rate": round(float((pess_good > pess_ood).float().mean()), 4),
-            "raw_ood_advantage": round(float((raw_ood - raw_good).mean()), 4),
-            "pess_good_advantage": round(float((pess_good - pess_ood).mean()), 4),
-            "good_std_mean": round(float(q_good_k.std(dim=-1).mean()), 4),
-            "ood_std_mean": round(float(q_ood_halluc_k.std(dim=-1).mean()), 4),
+            "raw_reject_rate": round(float((raw_q[:, 0] > raw_q[:, 1]).float().mean()), 4),
+            "pess_reject_rate": round(float((pess_q[:, 0] > pess_q[:, 1]).float().mean()), 4),
+            "raw_ood_advantage": round(float((raw_q[:, 1] - raw_q[:, 0]).mean()), 4),
+            "pess_good_advantage": round(float((pess_q[:, 0] - pess_q[:, 1]).mean()), 4),
+            "good_std_mean": round(float(pess_std[:, 0].mean()), 4),
+            "ood_std_mean": round(float(pess_std[:, 1].mean()), 4),
         }
