@@ -243,11 +243,15 @@ class SpatialTokenizer(nn.Module):
         coords: torch.Tensor | None = None,
         patch_mask: torch.Tensor | None = None,
     ) -> SpatialOutput:
-        target_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled() else self.patch_proj.weight.dtype
+        target_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.patch_proj.weight.dtype
         t, dt, has_time, B, T, H, W = self._prep_temporal(x, prev, first, target_dtype)
         N, S, M = B * T, H * W, self.num_slots
 
         raw = torch.cat([t, dt * self.dt_gain], dim=-1).reshape(N, H, W, 2 * self.k_in)
+        pm = None
+        if patch_mask is not None:
+            pm = patch_mask.reshape(N, S).to(device=x.device, dtype=torch.bool)
+            raw = raw.masked_fill(pm.view(N, H, W, 1), 0.0)
         xp = self.patch_proj(raw)
         xp = (xp + self.dw_conv(F.gelu(xp).permute(0, 3, 1, 2)).permute(0, 2, 3, 1)).reshape(N, S, self.d_tok)
 
@@ -272,8 +276,7 @@ class SpatialTokenizer(nn.Module):
         q = self.q_norm(self.q_proj(self.slot_q).view(1, M, self.n_heads, self.d_head).transpose(1, 2))
         logits = torch.matmul(q, k.transpose(-2, -1)) * (self.d_head ** -0.5)
 
-        if patch_mask is not None:
-            pm = patch_mask.reshape(N, S).to(device=x.device, dtype=torch.bool)
+        if pm is not None:
             logits = logits.masked_fill(pm[:, None, None, :], -1e4)
 
         attn = logits.softmax(dim=-1)

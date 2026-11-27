@@ -106,30 +106,44 @@ def test_resolution_invariance_across_arbitrary_grids():
 
 
 def test_patch_mask_blocks_masked_present_shortcut_falsifier():
-    """Falsifier: arbitrarily corrupting masked patches must produce ZERO change in outputs."""
+    """Falsifier: corrupting ALL patches in a random scattered 25% mask must produce ZERO leakage."""
     torch.manual_seed(2)
     mod = SpatialTokenizer(k_in=K, d_out=384, num_slots=8, d_tok=128).eval()
-    # Disable dw_conv kernel neighbors on masked test? Wait: dw_conv mixes 3x3 neighbors,
-    # so mask an isolated interior block and perturb ONLY its center patch (all 8 neighbors masked too).
-    H, W = 15, 20
+    H, W = GRID
+    S = H * W
     x = torch.randn(2, 1, H, W, K)
-    mask = torch.zeros(2, H, W, dtype=torch.bool)
-    mask[:, 5:10, 7:12] = True  # 5x5 masked patch block; center (7, 9) has no unmasked 3x3 neighbor
-    x_corrupt = x.clone()
-    x_corrupt[:, :, 7, 9, :] += 500.0
+    g = torch.Generator().manual_seed(11)
+    mask_flat = torch.rand(2, S, generator=g).argsort(dim=-1) < int(round(0.25 * S))
+    mask_grid = mask_flat.view(2, 1, H, W, 1)
+    x_corrupt = torch.where(mask_grid, x + 500.0, x)
 
     with torch.no_grad():
-        o1 = mod(x, patch_mask=mask.reshape(2, H * W))
-        o2 = mod(x_corrupt, patch_mask=mask.reshape(2, H * W))
+        o1 = mod(x, patch_mask=mask_flat)
+        o2 = mod(x_corrupt, patch_mask=mask_flat)
     assert torch.allclose(o1.summary, o2.summary, atol=1e-5)
     assert torch.allclose(o1.tokens, o2.tokens, atol=1e-5)
     assert torch.allclose(o1.coords, o2.coords, atol=1e-5)
-    # Control: perturbing an UNMASKED patch MUST change outputs!
-    x_vis = x.clone()
-    x_vis[:, :, 1, 1, :] += 5.0
+
+    # Single isolated masked patch must also have strictly zero leakage through 3x3 dw_conv
+    single_mask = torch.zeros(2, H, W, dtype=torch.bool)
+    single_mask[:, 7, 9] = True
+    x_single = x.clone()
+    x_single[:, :, 7, 9, :] += 500.0
     with torch.no_grad():
-        o3 = mod(x_vis, patch_mask=mask.reshape(2, H * W))
-    assert (o1.summary - o3.summary).abs().max() > 1e-2
+        s1 = mod(x, patch_mask=single_mask.reshape(2, S))
+        s2 = mod(x_single, patch_mask=single_mask.reshape(2, S))
+    assert torch.allclose(s1.summary, s2.summary, atol=1e-5)
+    assert torch.allclose(s1.tokens, s2.tokens, atol=1e-5)
+    assert torch.allclose(s1.coords, s2.coords, atol=1e-5)
+
+    # Control: perturbing an UNMASKED patch MUST change outputs
+    vis_idx = int((~mask_flat[0]).nonzero(as_tuple=True)[0][0])
+    vh, vw = divmod(vis_idx, W)
+    x_vis = x.clone()
+    x_vis[0, 0, vh, vw, :] += 5.0
+    with torch.no_grad():
+        o3 = mod(x_vis, patch_mask=mask_flat)
+    assert (o1.summary[0] - o3.summary[0]).abs().max() > 1e-2
 
 
 def test_adversarial_coord_permutation_and_lr_swap_falsifier():
