@@ -2774,3 +2774,619 @@ def test_falsifier_plan_need_sw_never_inflates_switch_head(tmp_path, monkeypatch
     assert abs(float(mu_sw[4, 0]) - HELD) < 1e-3 and bool(forced(mu_sw[4, 0])) and not bool(plan_sw(mu_sw[4, 0]))
     # Tick 5: burst ended, body 0 resumes PLAN_SW while body 1 stays normal!
     assert bool(plan_sw(mu_sw[5, 0])) and not bool(plan_sw(mu_sw[5, 1]))
+
+
+@pytest.mark.parametrize("nb", [9, 8])
+def test_falsifier_v7_spo_two_sided_suppresses_bad_actions_vs_vmpo(nb):
+    """Falsifier (One-v7 #1): Two-sided SPO (`rl_loss_v7`) MUST actively push `log pi(a_bad | s)` strictly DOWN
+    on `A < 0` transitions AND `log pi(a_good | s)` strictly UP on `A > 0` transitions (on BOTH SM64 NB=9 and Doom NB=8),
+    whereas old one-sided top-50% V-MPO (`rl_loss_v6`) leaves `a_bad` (`A < med`) untouched with 0 E-step push.
+    Also verifies SPO symmetric stationary points `r* = 1 +/- eps` and 1000x reward scale-invariance."""
+    from couch.agent.one import pure_logp_pad, rl_loss_v7, spo_objective
+
+    # 1. Exact analytical SPO symmetric trust-region check (zero flat dead-zone)
+    r_grid = torch.tensor([0.7, 0.8, 1.0, 1.2, 1.3], requires_grad=True)
+    # A = +1.0, eps = 0.2 -> stationary at r = 1.2, positive slope at r < 1.2, negative slope at r > 1.2
+    g_pos, = torch.autograd.grad(spo_objective(r_grid, torch.ones_like(r_grid), eps=0.2).sum(), r_grid)
+    assert float(g_pos[2]) > 0.99 and abs(float(g_pos[3])) < 1e-6 and float(g_pos[4]) < -0.49
+    # A = -1.0, eps = 0.2 -> stationary at r = 0.8, negative slope at r > 0.8 (active suppression!), positive slope at r < 0.8
+    g_neg, = torch.autograd.grad(spo_objective(r_grid, -torch.ones_like(r_grid), eps=0.2).sum(), r_grid)
+    assert float(g_neg[2]) < -0.99 and abs(float(g_neg[1])) < 1e-6 and float(g_neg[0]) > 0.49
+
+    # 2. Direct head-to-head: rl_loss_v7 pushes a_bad DOWN and a_good UP; rl_loss_v6 leaves a_bad un-suppressed!
+    P, T = EFF, 16
+    L = P + T + 1
+    stick_good, stick_bad = 5, 19
+    btn_good, btn_bad = 0, 2
+
+    def make_setup():
+        torch.manual_seed(77)
+        net = lively(Net("S", ctx=32, stick_n=STICK, n_buttons=nb, init_seed=9))
+        th = TwoHot()
+        with torch.no_grad():
+            for head in (net.v_obj, net.v_surv, net.v_pref):
+                head.fc2.weight.zero_()
+                head.fc2.bias.zero_()
+            net.fast_w.zero_()
+            net.fast_b.zero_()
+            net.pi[2].weight.zero_()
+            net.pi[2].bias.zero_()
+            net.ret_scale.seen[2] = True
+            net.ret_scale.lo[2].fill_(-1.0)
+            net.ret_scale.hi[2].fill_(1.0)
+            net.ret_scale.r_scale[2].fill_(0.2)
+        g = torch.Generator().manual_seed(13)
+        bt = dict(
+            tok=torch.randint(-80, 80, (2, L, *GRID, K), generator=g, dtype=torch.int8),
+            pad=torch.zeros(2, L, 1 + nb, dtype=torch.uint8),
+            sc=torch.zeros(2, L, NSC),
+            first=torch.zeros(2, L, dtype=torch.bool),
+            m0=torch.zeros(2, NMEM),
+            lit=torch.ones(2, L, dtype=torch.bool),
+            ok=torch.ones(2, L, dtype=torch.bool),
+            cut=torch.zeros(2, L, dtype=torch.bool),
+            went=torch.zeros(2, L),
+            lid=torch.zeros(2, L, dtype=torch.long),
+            fresh=torch.ones(2, L, dtype=torch.bool),
+            since=torch.zeros(2, L, dtype=torch.long),
+            mu=torch.full((2, L, STICK + nb + 1), 1.0 / STICK),
+            ev=torch.zeros(2, L, len(EVENTS)),
+            pg=torch.ones(2, dtype=torch.bool),
+        )
+        bt["mu"][..., STICK:STICK + nb] = 0.5
+        bt["mu"][..., -1] = 0.5
+        # Row 0: GOOD action (stick_good + btn_good) with positive climbing pay
+        bt["pad"][0, :, 0] = stick_good
+        bt["pad"][0, :, 1 + btn_good] = 1
+        bt["went"][0, P + 1:P + T + 1] = 0.5
+        # Row 1: BAD action (stick_bad + btn_bad) with negative moat-fall / hurt pay
+        bt["pad"][1, :, 0] = stick_bad
+        bt["pad"][1, :, 1 + btn_bad] = 1
+        bt["went"][1, P + 1:P + T + 1] = -0.5
+        h = unroll(net, bt).detach()
+        ema_lg = own_logits(net, bt, P)
+        return net, th, bt, h, ema_lg
+
+    pr_place = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=1.0, pref=0.0)
+    # rl_loss_v7: a_bad strictly pushed DOWN (positive loss grad on stick_bad & btn_bad -> decreases logit!)
+    net7, th7, bt7, h7, ema7 = make_setup()
+    # Zero beta_btn so resting-hand prior doesn't confound pure two-sided SPO test
+    with torch.no_grad():
+        net7.dual.raw_beta_btn.fill_(-6.0)
+    lp_before = pure_logp_pad(own_logits(net7, bt7, P), bt7["pad"][:, P:P + T], STICK)
+    opt7 = torch.optim.SGD([net7.pi[2].bias], lr=0.25)
+    for _ in range(5):
+        loss7, st7 = rl_loss_v7(net7, th7, bt7, h7, P, pr_place, ema_lg=ema7, ref_lg=ema7, btn_rest_min=0.0)
+        opt7.zero_grad()
+        loss7.backward()
+        opt7.step()
+    lp_after = pure_logp_pad(own_logits(net7, bt7, P), bt7["pad"][:, P:P + T], STICK)
+    d_good_7 = float((lp_after[0] - lp_before[0]).mean())
+    d_bad_7 = float((lp_after[1] - lp_before[1]).mean())
+    assert st7["pos_n"] > 0 and st7["neg_n"] > 0
+    assert d_good_7 > 0.15, f"rl_loss_v7 failed to reinforce a_good: {d_good_7}"
+    assert d_bad_7 < -0.15, f"rl_loss_v7 failed to suppress a_bad: {d_bad_7}"
+    # Verify specifically that stick_bad AND btn_bad logits dropped strictly below 0 while stick_good & btn_good rose!
+    assert float(net7.pi[2].bias[stick_bad].detach()) < -0.05 and float(net7.pi[2].bias[STICK + btn_bad].detach()) < -0.05
+    assert float(net7.pi[2].bias[stick_good].detach()) > 0.05 and float(net7.pi[2].bias[STICK + btn_good].detach()) > 0.05
+
+    # Compare against old one-sided top-50% V-MPO (`rl_loss_v6`): row 1 (`a_bad`, below median) NEVER gets active suppression
+    # (in fact top-50% median tie-breaking can even reinforce it slightly: g6[stick_bad] <= g6[30]!).
+    net6, th6, bt6, h6, ema6 = make_setup()
+    with torch.no_grad():
+        net6.dual.raw_beta_btn.fill_(-6.0)
+    loss6, _ = rl_loss_v6(net6, th6, bt6, h6, P, pr_place, ema_lg=ema6, ref_lg=ema6)
+    g6, = torch.autograd.grad(loss6, net6.pi[2].bias)
+    assert float(g6[stick_bad] - g6[30]) <= 1e-5, f"Old V-MPO must never actively suppress bad action: {g6[stick_bad]} vs {g6[30]}"
+    # Whereas in rl_loss_v7, stick_bad receives an EXPLICIT extra positive loss gradient (pushing stick_bad strictly DOWN vs unplayed cell 30)!
+    net7b, th7b, bt7b, h7b, ema7b = make_setup()
+    with torch.no_grad():
+        net7b.dual.raw_beta_btn.fill_(-6.0)
+    loss7b, _ = rl_loss_v7(net7b, th7b, bt7b, h7b, P, pr_place, ema_lg=ema7b, ref_lg=ema7b, btn_rest_min=0.0)
+    g7b, = torch.autograd.grad(loss7b, net7b.pi[2].bias)
+    assert float(g7b[stick_bad] - g7b[30]) > 0.25, f"SPO must actively suppress stick_bad vs unplayed cell: {g7b[stick_bad]} vs {g7b[30]}"
+
+    # 3. 1000x reward scale-invariance of rl_loss_v7
+    grads_sc = []
+    for scale in (0.5, 500.0):
+        torch.manual_seed(42)
+        ns, ths = Net("S", ctx=32, stick_n=STICK, n_buttons=nb), TwoHot()
+        with torch.no_grad():
+            ns.v_pref.fc2.weight.zero_()
+        hs = unroll(ns, bt7).detach()
+        es = own_logits(ns, bt7, P)
+        ls, _ = rl_loss_v7(ns, ths, bt7, hs, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=scale, pref=0.0), ema_lg=es, ref_lg=es)
+        grads_sc.append(torch.autograd.grad(ls, ns.pi[2].bias)[0])
+    assert torch.allclose(grads_sc[0], grads_sc[1], atol=1e-4, rtol=1e-3)
+
+
+def test_falsifier_v7_factored_ratios_plan_sw_and_forced_burst_gating():
+    """Falsifier (One-v7 #2):
+    (a) Factored `rho_s` / per-button `rho_b` / `rho_sw` prevents huge shifts in all 9 buttons' taped `mu_b`
+        from collapsing or distorting stick gradients (while old product `exp(lp - lmu)` collapses >100x!).
+    (b) `PLAN_SW=0.998` gives EXACT 0.0 grad on `sw` head while distilling planned stick+button moves.
+    (c) Forced exploration bursts (`DRAWN`/`HELD`): routine bursts (`|A| <= 1.5`) get EXACT 0.0 grad,
+        while genuine breakthroughs (`A > 1.5`) reinforce and disasters (`A < -1.5`) suppress, both with `w_is <= 1.0`."""
+    from couch.agent.one import DRAWN, HELD, PLAN_SW, rl_loss_v7
+
+    P, T = EFF, 16
+    L = P + T + 1
+    pr_place = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=1.0, pref=0.0)
+
+    def base_net_and_bt(seed=5):
+        torch.manual_seed(seed)
+        net = lively(Net("S", ctx=32, init_seed=7))
+        th = TwoHot()
+        with torch.no_grad():
+            for head in (net.v_obj, net.v_surv, net.v_pref):
+                head.fc2.weight.zero_()
+                head.fc2.bias.zero_()
+            net.fast_w.zero_()
+            net.fast_b.zero_()
+            net.pi[2].weight.zero_()
+            net.pi[2].bias.zero_()
+            net.pi[2].bias[4] = -1.0
+            net.pi[2].bias[STICK:NA] = -2.2  # p_b ~ 0.10
+            net.dual.raw_beta_btn.fill_(-6.0)
+            net.ret_scale.seen[0] = True
+            net.ret_scale.lo[0].fill_(0.0); net.ret_scale.hi[0].fill_(15.0); net.ret_scale.r_scale[0].fill_(1.0)
+            net.ret_scale.seen[1] = True
+            net.ret_scale.lo[1].fill_(-2.0); net.ret_scale.hi[1].fill_(0.0); net.ret_scale.r_scale[1].fill_(0.5)
+            net.ret_scale.seen[2] = True
+            net.ret_scale.lo[2].fill_(-1.0); net.ret_scale.hi[2].fill_(1.0); net.ret_scale.r_scale[2].fill_(0.2)
+        bt = random_window(2, L, seed=19)
+        bt["lit"][:] = True; bt["ok"][:] = True; bt["first"][:] = False; bt["cut"][:] = False; bt["lid"][:] = 0
+        bt["ev"][:] = 0.0; bt["went"][:] = 0.0; bt["fresh"][:] = True
+        bt["pad"][0, :, 0] = 4; bt["pad"][1, :, 0] = 17
+        bt["pad"][:, :, 1:] = 1  # all 9 buttons pressed on tape
+        bt["went"][0, P + 1:P + T + 1] = 0.4
+        bt["went"][1, P + 1:P + T + 1] = -0.4
+        bt["mu"] = torch.full((2, L, STICK + NB + 1), 1.0 / STICK)
+        bt["mu"][..., STICK:NA] = 0.10
+        bt["mu"][..., -1] = 0.5
+        return net, th, bt
+
+    # (a) Shift all 9 buttons' mu_b from 0.10 -> 0.85 (product ratio shifts by (0.10/0.85)^9 = 4e-9!)
+    net1, th1, bt1 = base_net_and_bt()
+    bt2 = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt1.items()}
+    bt2["mu"][..., STICK:NA] = 0.85  # massive 9-button shift!
+    h1 = unroll(net1, bt1).detach()
+    ema1 = own_logits(net1, bt1, P)
+    # Confirm old product ratio collapses > 1000x!
+    old_lp = logp(ema1, bt1["pad"][:, P:P + T], bt1["fresh"][:, P:P + T], net1.floor, STICK)
+    old_rho_1 = (old_lp - logp_probs(bt1["mu"][:, P:P + T], bt1["pad"][:, P:P + T], bt1["fresh"][:, P:P + T], STICK)).exp().mean()
+    old_rho_2 = (old_lp - logp_probs(bt2["mu"][:, P:P + T], bt2["pad"][:, P:P + T], bt2["fresh"][:, P:P + T], STICK)).exp().mean()
+    assert float(old_rho_1 / old_rho_2.clamp(min=1e-12)) > 1000.0, "Old product rho must collapse on 9-button shift!"
+
+    import copy
+    net1_clone = copy.deepcopy(net1)
+    l1, st1 = rl_loss_v7(net1, th1, bt1, h1, P, pr_place, ema_lg=ema1, ref_lg=ema1, btn_rest_min=0.0)
+    g1, = torch.autograd.grad(l1, net1.pi[2].bias)
+    l2, st2 = rl_loss_v7(net1_clone, th1, bt2, h1, P, pr_place, ema_lg=ema1, ref_lg=ema1, btn_rest_min=0.0)
+    g2, = torch.autograd.grad(l2, net1_clone.pi[2].bias)
+    # Stick gradients MUST be completely unaffected by the 9-button shift (vs >1000x product collapse)!
+    assert torch.allclose(g1[:STICK], g2[:STICK], atol=1e-4, rtol=1e-3), f"9-button shift corrupted stick grad: {(g1[:STICK] - g2[:STICK]).abs().max()}"
+    assert abs(st1["rho_s_mean"] - st2["rho_s_mean"]) < 1e-5
+
+    # (b) PLAN_SW=0.998 -> exact 0.0 grad on sw head while stick+buttons still learn
+    net_p, th_p, bt_p = base_net_and_bt(seed=8)
+    bt_p["mu"][:, P:P + T, -1] = torch.tensor(PLAN_SW, dtype=torch.float16).float()
+    bt_p["fresh"][1, P + T - 3:P + T] = False
+    h_p = unroll(net_p, bt_p).detach()
+    ema_p = own_logits(net_p, bt_p, P)
+    ema_p_sh = ema_p.clone(); ema_p_sh[..., NA] -= 1.0
+    ref_p_sh = ema_p.clone(); ref_p_sh[..., NA] += 1.0
+    l_p, st_p, q_p = rl_loss_v7(net_p, th_p, bt_p, h_p, P, pr_place, ema_lg=ema_p_sh, ref_lg=ref_p_sh, btn_rest_min=0.0, return_q=True)
+    g_lg, g_sw_b, g_sw_w, g_hold, g_pi_b = torch.autograd.grad(l_p, [q_p["lg"], net_p.sw.bias, net_p.sw.weight, net_p.hold_b, net_p.pi[2].bias], allow_unused=True)
+    assert float(g_lg[..., NA].abs().sum()) == 0.0
+    assert (g_sw_b is None or float(g_sw_b.abs().sum()) == 0.0) and (g_sw_w is None or float(g_sw_w.abs().sum()) == 0.0)
+    assert g_hold is None or float(g_hold.abs().sum()) == 0.0
+    assert st_p["kl_sw"] == 0.0 and float(g_pi_b[4]) < -0.05 and float(g_pi_b[17]) > 0.05
+
+    # (c) Forced exploration bursts: routine (|A|<=1.5) -> 0.0 grad; disaster (A<-1.5) -> pushes DOWN; breakthrough (A>1.5) -> pushes UP
+    net_f, th_f, bt_f = base_net_and_bt(seed=11)
+    bt_f["mu"][:, P:P + T, -1] = DRAWN
+    bt_f["went"][0, P + 1:P + T + 1] = 0.04  # routine cumulative |A| ~ 0.3 < 1.5
+    bt_f["went"][1, P + 1:P + T + 1] = -0.04
+    h_f = unroll(net_f, bt_f).detach()
+    ema_f = own_logits(net_f, bt_f, P)
+    _, st_f = rl_loss_v7(net_f, th_f, bt_f, h_f, P, pr_place, ema_lg=ema_f, ref_lg=ema_f, btn_rest_min=0.0)
+    assert st_f["pg_loss"] == 0.0 and st_f["pos_n"] == 0.0 and st_f["neg_n"] == 0.0
+
+    # Disaster forced burst (severe death/fall -> A < -1.5) actively suppresses the disastrous pad (w_is <= 1.0)!
+    bt_dis = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_f.items()}
+    bt_dis["ev"][1, P + T, 2] = 20.0  # severe hurt + death -> adv_surv < -1.5 after 0.5*softcap
+    bt_dis["cut"][1, P + T] = True
+    bt_dis["went"][1, P + T] = -4.0   # catastrophic fall
+    bt_dis["pad"][1, P + T - 1, 0] = 29
+    bt_dis["pad"][1, P + T - 1, 1:] = 0
+    l_dis, st_dis = rl_loss_v7(net_f, th_f, bt_dis, h_f, P, dict(objective=50.0, progress=0.0, hurt=0.5, death=2.0, place=1.0, pref=0.0), ema_lg=ema_f, ref_lg=ema_f, btn_rest_min=0.0)
+    g_dis, = torch.autograd.grad(l_dis, net_f.pi[2].bias)
+    assert st_dis["neg_n"] >= 1 and float(g_dis[29]) > 0.05, f"Disastrous forced burst must push cell 29 DOWN: {g_dis[29]}"
+
+    # Breakthrough forced burst (objective win -> A > +1.5) actively reinforces the breakthrough pad!
+    bt_bt = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_f.items()}
+    bt_bt["ev"][0, P + T, 0] = 1.0  # objective win (+50) -> adv_obj > +3.0 > +1.5
+    bt_bt["pad"][0, P + T - 1, 0] = 31
+    bt_bt["pad"][0, P + T - 1, 1:] = 0
+    bt_bt["pad"][0, P + T - 1, 1 + 1] = 1
+    l_bt, st_bt = rl_loss_v7(net_f, th_f, bt_bt, h_f, P, pr_place, ema_lg=ema_f, ref_lg=ema_f, btn_rest_min=0.0)
+    g_bt, = torch.autograd.grad(l_bt, net_f.pi[2].bias)
+    assert st_bt["pos_n"] >= 1 and float(g_bt[31]) < -0.05 and float(g_bt[STICK + 1]) < -0.05
+
+
+def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv():
+    """Falsifier (One-v7 #3):
+    (a) `eff_buttons` masks `DRAWN`/`HELD` forced exploration bursts to 0 so `parts()` & `own_logits()` are
+        100% invariant to random burst buttons while preserving intentional non-forced & `PLAN_SW` button history.
+    (b) Per-state advantage-gated resting-hand Bernoulli KL prior wakes up even when `raw_beta_btn=-6.0` (asleep in v6!),
+        suppressing multi-button surge (`sum(p_b) > 1.0`) on `A <= 0` states while leaving `A > 0` decisive presses
+        AND single-button (`sum(p_b) <= 1.0`) holds 100% unpenalized!"""
+    from couch.agent.one import DRAWN, HELD, PLAN_SW, eff_buttons, rl_loss_v7
+
+    # (a) eff_buttons masks DRAWN/HELD forced bursts completely
+    torch.manual_seed(3)
+    net = lively(Net("S", ctx=32, init_seed=5)).eval()
+    P, T = EFF, 16
+    L = P + T + 1
+    bt_a = random_window(2, L, seed=11)
+    bt_a["mu"][..., -1] = 0.35  # normal intentional ticks
+    bt_a["mu"][0, P - 3:P - 1, -1] = torch.tensor([DRAWN, HELD])
+    bt_b = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_a.items()}
+    # Mash ALL 9 buttons during forced burst ticks P-3..P-2 in bt_b vs 0 buttons in bt_a
+    bt_a["pad"][0, P - 3:P - 1, 1:] = 0
+    bt_b["pad"][0, P - 3:P - 1, 1:] = 1
+    assert torch.equal(eff_buttons(bt_a, NB), eff_buttons(bt_b, NB))
+    # Same brain state h -> net.act via parts() must produce IDENTICAL logits!
+    h_fixed = torch.randn(2, L, net.d)
+    prop_fixed = torch.zeros(2, L, 6)
+    qa = parts(net, TwoHot(), bt_a, h_fixed, P, PRICES, prop=prop_fixed)
+    qb = parts(net, TwoHot(), bt_b, h_fixed, P, PRICES, prop=prop_fixed)
+    assert torch.allclose(qa["lg"], qb["lg"], atol=1e-6), "Forced burst buttons leaked into eff -> pi logits!"
+    # Meanwhile, intentional (non-forced / PLAN_SW) buttons MUST still flow into eff -> pi!
+    bt_c = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_a.items()}
+    bt_c["mu"][0, P - 4, -1] = PLAN_SW
+    bt_c["pad"][0, P - 4, 1:] = 1 - bt_a["pad"][0, P - 4, 1:]
+    qc = parts(net, TwoHot(), bt_c, h_fixed, P, PRICES, prop=prop_fixed)
+    assert not torch.allclose(qa["lg"][0, 0], qc["lg"][0, 0], atol=1e-4)
+
+    # (b) Per-state advantage-gated resting-hand Bernoulli KL prior
+    net_r = lively(Net("S", ctx=32, init_seed=7))
+    th_r = TwoHot()
+    with torch.no_grad():
+        for head in (net_r.v_obj, net_r.v_surv, net_r.v_pref):
+            head.fc2.weight.zero_(); head.fc2.bias.zero_()
+        net_r.fast_w.zero_(); net_r.fast_b.zero_()
+        net_r.pi[2].weight.zero_(); net_r.pi[2].bias.zero_()
+        net_r.dual.raw_beta_btn.fill_(-6.0)  # completely asleep in v6 (beta_btn=0.00037)!
+        net_r.pi[2].bias[STICK:STICK + 5] = -0.4  # 5 buttons at ~0.40 -> sum ~ 2.0 > 1.0 (below v6's mean 0.30 threshold!)
+        net_r.pi[2].bias[STICK + 5:NA] = -4.6
+    bt_r = random_window(2, L, seed=23)
+    bt_r["ev"][:] = 0.0; bt_r["went"][:] = 0.0; bt_r["cut"][:] = False; bt_r["lit"][:] = True; bt_r["ok"][:] = True
+    h_r = unroll(net_r, bt_r).detach()
+    ema_r = own_logits(net_r, bt_r, P)
+    nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0)
+    # Case 1: Localized 5-button surge (mean=0.22 < v6's 0.30, sum=2.0 > 1.0) on A<=0 states:
+    # v6 is completely dead (kl_rest == 0.0), while v7 catches it with non-sleeping btn_rest_min!
+    _, st6 = rl_loss_v6(net_r, th_r, bt_r, h_r, P, nothing, ema_lg=ema_r, ref_lg=ema_r)
+    l7, st7 = rl_loss_v7(net_r, th_r, bt_r, h_r, P, nothing, ema_lg=ema_r, ref_lg=ema_r, btn_rest_min=0.02)
+    g7, = torch.autograd.grad(l7, net_r.pi[2].bias)
+    assert st6["kl_rest"] == 0.0, "v6 batch-mean 0.30 hinge misses localized sum=2.0 surge!"
+    assert st7["kl_rest"] > 0.05 and (g7[STICK:STICK + 5] > 1e-4).all()
+    assert float(g7[STICK + 5:NA].abs().max()) < 1e-6  # idle buttons (< 0.05) untouched!
+
+    # Case 2: Single decisive button (p_0 = 0.90, rest 0.005 -> sum = 0.94 <= 1.0) on A<=0 -> ZERO penalty!
+    with torch.no_grad():
+        net_r.pi[2].bias[STICK:NA] = -5.3
+        net_r.pi[2].bias[STICK + 0] = 2.2  # p ~ 0.90
+    ema_one = own_logits(net_r, bt_r, P)
+    l_one, st_one = rl_loss_v7(net_r, th_r, bt_r, h_r, P, nothing, ema_lg=ema_one, ref_lg=ema_one, btn_rest_min=0.05)
+    g_one, = torch.autograd.grad(l_one, net_r.pi[2].bias)
+    assert st_one["kl_rest"] == 0.0 and float(g_one[STICK:NA].abs().max()) < 1e-6
+
+    # Case 3: Multi-button decisive press (sum = 2.0) on A > 0 states -> ZERO resting-hand penalty!
+    with torch.no_grad():
+        net_r.pi[2].bias[STICK:STICK + 2] = 2.2  # 2 buttons at 0.90 -> sum ~ 1.84 > 1.0
+        net_r.pi[2].bias[STICK + 2:NA] = -5.3
+        net_r.ret_scale.seen[0] = True
+        net_r.ret_scale.lo[0].fill_(0.0); net_r.ret_scale.hi[0].fill_(10.0); net_r.ret_scale.r_scale[0].fill_(1.0)
+    bt_pos = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_r.items()}
+    bt_pos["ev"][:, P + 1:, 0] = 1.0  # EVERY tick has uniform A > 0!
+    ema_pos = own_logits(net_r, bt_pos, P)
+    _, st_pos = rl_loss_v7(net_r, th_r, bt_pos, h_r, P, dict(objective=10.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0),
+                           ema_lg=ema_pos, ref_lg=ema_pos, btn_rest_min=0.05)
+    assert st_pos["kl_rest"] == 0.0, f"A > 0 decisive presses must get 0 resting-hand penalty, got {st_pos['kl_rest']}"
+
+
+def test_falsifier_v7_actor_play_masks_forced_bursts_from_eff_history(tmp_path, monkeypatch):
+    """Falsifier (One-v7 #3b): real `scripts/one.py:_play` loop masks `EpistemicExplorer` forced bursts
+    (`DRAWN`/`HELD`) to 0.0 inside the `hist` (`eff`) input buffer, matching learner `eff_buttons()` bit-for-bit!"""
+    from couch import adapter
+    from couch.agent.one import DRAWN, HELD, STILL, eff_buttons
+    from couch.agent.search import EpistemicExplorer
+    from scripts.one import _play, args
+    import scripts.one as one_script
+
+    actor_net = lively(Net("S", ctx=16, init_seed=7)).eval()
+    ck = tmp_path / "actor_eff.pt"
+    torch.save({"cfg": actor_net.cfg, "net": actor_net.state_dict(), "updates": 1}, ck)
+    seen_ef = []
+    orig_start = one_script.start_net
+
+    def patched_start(a_in, dev_in, **kw):
+        n_m, s0_m, fr_m = orig_start(a_in, dev_in, **kw)
+        orig_act = n_m.act
+        def rec_act(h_a, ef_a, *args_a, **kw_a):
+            seen_ef.append(ef_a.detach().cpu().clone())
+            return orig_act(h_a, ef_a, *args_a, **kw_a)
+        n_m.act = rec_act
+        return n_m, s0_m, fr_m
+
+    class FakeEnv:
+        frame_hw = (16, 16)
+        def __init__(self, n_e, stop_f): self.n, self.t, self.stop_f = n_e, 0, stop_f
+        def initial_frames(self): return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
+        def dones(self): return np.full(self.n, self.t == 0, bool)
+        def send(self, _hp): pass
+        def recv(self):
+            self.t += 1
+            if self.t >= 7: self.stop_f.touch()
+            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
+        def telem(self): return [{} for _ in range(self.n)]
+        def close(self): pass
+
+    class FakeSenses:
+        identity = "stub"
+        def __init__(self, n_e, d_in): self.n, self.dev, self.objective = n_e, d_in, (np.zeros(n_e, np.int64), np.zeros(n_e, np.int64))
+        def look(self, t_in, *_a):
+            return {"tok": torch.full((self.n, *GRID, K), int(t_in * 5) % 40, device=self.dev, dtype=torch.int8),
+                    "lit": np.ones(self.n, bool), "sc": np.zeros((self.n, NSC), np.float32), "unreadable": np.zeros(self.n, bool),
+                    "deaths": [], "events": [], "levels": []}
+        def late(self, _t): return []
+        def settled(self, t_in, *_a): return np.full(self.n, t_in + 1, np.int64)
+        def pending(self): return []
+
+    class FakeSaves:
+        def __init__(self, *_a): pass
+        def start(self): return []
+    class FakeJudge:
+        def __init__(self, *_a): pass
+        def add(self, *_a): pass
+        def flush(self): pass
+
+    run_dir, pool_dir = tmp_path / "run_eff", tmp_path / "pool_eff"
+    fake_game = SimpleNamespace(
+        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL, ACTION_MASK=None,
+        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
+        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_dir / "STOP"),
+    )
+    tick_i = {"n": 0}
+    def forced_burst_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=None, **kw):
+        t_c = tick_i["n"]
+        tick_i["n"] += 1
+        out_hp, out_fr, out_mu = hp.copy(), fr.copy(), mu_p.copy()
+        # Tick 2: body 0 gets FORCED DRAWN all-1 button burst; body 1 gets NORMAL intentional all-1 buttons!
+        if t_c == 2:
+            out_hp[0, 1:] = 1; out_fr[0] = True; out_mu[0, NA] = DRAWN
+            out_hp[1, 1:] = 1; out_fr[1] = True; out_mu[1, NA] = 0.4
+        elif t_c == 3:
+            out_hp[0, 1:] = 1; out_fr[0] = False; out_mu[0, NA] = HELD
+            out_hp[1, 1:] = 0; out_fr[1] = True; out_mu[1, NA] = 0.4
+        else:
+            out_hp[:, 1:] = 0
+        act_m = np.array([t_c in (2, 3), False])
+        return out_hp, out_fr, out_mu, {"active": act_m, "btn_active": act_m}
+
+    monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
+    monkeypatch.setattr(one_script, "start_net", patched_start)
+    monkeypatch.setattr(EpistemicExplorer, "step", forced_burst_step)
+    _play(args([
+        "--run", str(run_dir), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
+        "--envs", "2", "--plan", "0", "--epistemic-exp", "1", "--archive", "0", "--lookup", "0",
+        "--tape-cap", "32", "--log-every", "999",
+    ]))
+    # Body 0 had ONLY forced buttons (ticks 2 & 3) -> its ef input on ticks 3, 4, 5 MUST be ALL ZEROS!
+    for tk in (3, 4, 5):
+        assert float(seen_ef[tk][0].abs().sum()) == 0.0, f"Forced burst leaked into actor eff on tick {tk}: {seen_ef[tk][0]}"
+    # Body 1 had intentional buttons on tick 2 -> its ef input on tick 3 MUST contain all 1s in the newest slot!
+    assert float(seen_ef[3][1, -NB:].sum()) == float(NB)
+    # Exact bit-for-bit parity with learner eff_buttons() read back from the taped ring!
+    tp_out = Tape([p.parent for p in pool_dir.glob("*/meta.json")][0])
+    bt_t = {"pad": torch.as_tensor(np.array(tp_out.pad[:7]).transpose(1, 0, 2)),
+            "mu": torch.as_tensor(np.array(tp_out.mu[:7]).transpose(1, 0, 2))}
+    eb = eff_buttons(bt_t, NB)
+    assert float(eb[0].abs().sum()) == 0.0 and float(eb[1, 2].sum()) == float(NB)
+
+
+def test_falsifier_v7_pi_distill_dream_action_blind_ood_and_phase2_hooks():
+    """Falsifier (One-v7 #4):
+    (a) `pi_distill_loss` distills high-SNR `GumbelPlanner` stick+action logits into `pi` with EXACT 0.0 grad on `sw`,
+        non-action buttons, `roll`, and `q_ens`.
+    (b) `dream_loss_v7` produces EXACT 0.0 push on `pi` when `roll` is action-blind (`roll.weight_ih == 0`),
+        AND exact 0.0 grad on `roll`/`q_ens` always.
+    (c) `dream_loss_v7` with pessimistic LCB (`beta_ep=1.0`) actively rejects a high-variance rogue-neuron OOD
+        hallucination while injecting `beta_ep=0.0` immediately gets exploited!
+    (d) Phase-2 plug-in hooks (`agency`, `subgoal_proposer`, `propose_goal`, `plan(goal=..., agency_info=...)`)
+        map cleanly into `GROUPS` and work seamlessly."""
+    from couch.agent.one import dream_loss_v7, pi_distill_loss, rl_loss_v7
+    from scripts.one import GROUPS
+
+    torch.manual_seed(19)
+    net = lively(Net("S", ctx=32, search=True, init_seed=7))
+    th = TwoHot()
+    P, T = EFF, 16
+    L = P + T + 1
+    bt = random_window(2, L, seed=31)
+    bt["lit"][:] = True; bt["ok"][:] = True; bt["first"][:] = False; bt["cut"][:] = False; bt["lid"][:] = 0
+    h = unroll(net, bt).detach()
+    action_mask = np.array([True, True, True, False, False, False, False, False, False])
+
+    # (a) pi_distill_loss: high-SNR states push pi toward GumbelPlanner, 0 grad on sw / meta-buttons / roll / q_ens
+    # Make q_ens outputs sharp across actions so snr >= 1.5 fires deterministically
+    with torch.no_grad():
+        net.search.q_ens.ens.w2.mul_(6.0)
+        net.search.q_ens.pri.w2.mul_(0.05)
+    ema_lg = own_logits(net, bt, P)
+    _, _, q_out = rl_loss_v7(net, th, bt, h, P, PRICES, ema_lg=ema_lg, ref_lg=ema_lg, return_q=True)
+    l_d, st_d = pi_distill_loss(net, th, h, q_out["lg"], bt, P, valid_mask=q_out["valid"] & q_out["f"],
+                                action_mask=action_mask, n_samples=16, snr_min=0.01, weight=1.0,
+                                gen=torch.Generator().manual_seed(1))
+    assert float(l_d.detach()) > 0.0 and st_d["distill_frac"] > 0.0
+    g_pi_b, g_sw_b, g_roll, g_q = torch.autograd.grad(
+        l_d, [net.pi[2].bias, net.sw.bias, net.roll.weight_ih, net.search.q_ens.ens.w1], allow_unused=True
+    )
+    assert float(g_pi_b[:STICK].abs().sum()) > 1e-4
+    assert float(g_pi_b[STICK + 3:NA].abs().sum()) == 0.0, "Non-action/meta buttons leaked distill grad!"
+    assert g_sw_b is None or float(g_sw_b.abs().sum()) == 0.0
+    assert g_roll is None and g_q is None
+    # Below snr_min -> exact 0.0 loss
+    l_d0, st_d0 = pi_distill_loss(net, th, h, q_out["lg"], bt, P, action_mask=action_mask, snr_min=1e6, weight=1.0)
+    assert float(l_d0.detach()) == 0.0 and st_d0["distill_frac"] == 0.0
+
+    # (b) dream_loss_v7 action-blind zero-push falsifier
+    net_bl = lively(Net("S", ctx=32, search=True, init_seed=11))
+    with torch.no_grad():
+        net_bl.roll.weight_ih.zero_()  # action-blind world model!
+    h_bl = unroll(net_bl, bt).detach()
+    ema_bl = own_logits(net_bl, bt, P)
+    _, _, q_bl = rl_loss_v7(net_bl, th, bt, h_bl, P, PRICES, ema_lg=ema_bl, ref_lg=ema_bl, return_q=True)
+    l_bl, st_bl = dream_loss_v7(net_bl, th, h_bl, bt, P, q_bl, ema_lg=ema_bl, action_mask=action_mask,
+                                n_roots=8, n_branches=4, horizon=8, weight=1.0, gen=torch.Generator().manual_seed(3))
+    g_bl_pi, g_bl_roll = torch.autograd.grad(l_bl, [net_bl.pi[2].bias, net_bl.roll.weight_ih], allow_unused=True)
+    assert float(l_bl.detach()) == 0.0 and st_bl["dream_adv_sd"] == 0.0
+    assert g_bl_pi is None or float(g_bl_pi.abs().max()) == 0.0, f"Action-blind roll leaked grad: {g_bl_pi.abs().max()}"
+    assert g_bl_roll is None
+
+    # (c) dream_loss_v7 pessimistic LCB OOD hallucination rejection falsifier!
+    # Construct a controlled 2-action world model where stick cell 0 leads to s_clean (q_mean=+0.5, q_std=0.0)
+    # and stick cell 1 leads to s_ood (rogue hallucination: q_mean=+3.0, q_std=6.0 -> q_pess=-3.0 < +0.5!).
+    net_ood = lively(Net("S", ctx=32, search=True, init_seed=13))
+    with torch.no_grad():
+        net_ood.fast_w.zero_(); net_ood.fast_b.zero_()
+        net_ood.pi[2].weight.zero_(); net_ood.pi[2].bias.fill_(-12.0)
+        net_ood.pi[2].bias[0] = 0.0  # 50% cell 0 (clean)
+        net_ood.pi[2].bias[1] = 0.0  # 50% cell 1 (OOD hallucination)
+        net_ood.pi[2].bias[STICK:NA] = -12.0
+        # Make roll map action 0 -> feature +e_0, action 1 -> feature +e_1 deterministically
+        net_ood.roll_in.weight.zero_(); net_ood.roll_in.bias.zero_()
+        net_ood.roll.weight_ih.zero_(); net_ood.roll.weight_hh.zero_()
+        net_ood.roll.bias_ih.zero_(); net_ood.roll.bias_hh.zero_()
+        r_dim = net_ood.roll.hidden_size
+        # GRUCell gate order: (r, z, n); bias_z = -6 -> z ~ 0 -> s_next = tanh(n)
+        net_ood.roll.bias_ih[r_dim:2 * r_dim].fill_(-6.0)
+        net_ood.roll.weight_ih[2 * r_dim + 0, 0] = 4.0  # action 0 -> s[0] ~ +1
+        net_ood.roll.weight_ih[2 * r_dim + 1, 1] = 4.0  # action 1 -> s[1] ~ +1
+        net_ood.out.weight.zero_(); net_ood.out.bias.fill_(-8.0)  # zero hazards
+        for g_m in net_ood.guess:
+            g_m[-1].weight.zero_(); g_m[-1].bias.zero_()
+        # Configure q_ens: neuron 0 fires on s[0]>0 (clean: +0.5 across all K heads -> std=0),
+        # rogue neuron 1 fires on s[1]>0 (OOD: mean=+3.0, std=6.0 across K heads!)
+        qe = net_ood.search.q_ens
+        qe.pri.w1.zero_(); qe.pri.b1.zero_(); qe.pri.w2.zero_(); qe.pri.b2.zero_()
+        qe.ens.w1.zero_(); qe.ens.b1.zero_(); qe.ens.w2.zero_(); qe.ens.b2.zero_()
+        qe.ens.w1[:, 0, 0] = 2.0  # reads n_s(s)[0]
+        qe.ens.w1[:, 1, 1] = 2.0  # reads n_s(s)[1]
+        qe.ens.w2[:, 0, 0] = 0.05  # uniform positive clean Q across all 6 heads (zero std!)
+        pat = torch.tensor([-1.5, -0.9, -0.3, 0.3, 0.9, 1.5])
+        pat = pat / pat.std()  # exact mean 0, std 1
+        qe.ens.w2[:, 1, 0] = 0.30 + 0.60 * pat  # optimistic mean (+6x clean!) but huge epistemic std (2x mean!)
+
+    h_o = torch.zeros(2, L, net_ood.d)
+    ema_o = own_logits(net_ood, bt, P)
+    _, _, q_o1 = rl_loss_v7(net_ood, th, bt, h_o, P, PRICES, ema_lg=ema_o, ref_lg=ema_o, return_q=True)
+    l_pess, _ = dream_loss_v7(net_ood, th, h_o, bt, P, q_o1, ema_lg=ema_o, action_mask=action_mask,
+                              n_roots=24, n_branches=4, horizon=4, beta_ep=1.0, beta_dyn=0.0, w_haz=0.0,
+                              weight=1.0, gen=torch.Generator().manual_seed(9))
+    g_pess, g_o_roll, g_o_q = torch.autograd.grad(l_pess, [net_ood.pi[2].bias, net_ood.roll.weight_ih, net_ood.search.q_ens.ens.w2], allow_unused=True)
+    # Pessimistic LCB MUST push clean cell 0 UP (grad < 0) and OOD cell 1 DOWN (grad > 0), with 0 grad into roll/q_ens!
+    assert float(g_pess[0]) < -0.02 and float(g_pess[1]) > 0.02, f"Pessimistic dream failed to reject OOD: g0={g_pess[0]}, g1={g_pess[1]}"
+    assert g_o_roll is None and g_o_q is None
+
+    # Injected bug (`beta_ep=0.0`, no pessimism): immediately gets exploited and pushes OOD cell 1 UP!
+    _, _, q_o2 = rl_loss_v7(net_ood, th, bt, h_o, P, PRICES, ema_lg=ema_o, ref_lg=ema_o, return_q=True)
+    l_opt, _ = dream_loss_v7(net_ood, th, h_o, bt, P, q_o2, ema_lg=ema_o, action_mask=action_mask,
+                             n_roots=24, n_branches=4, horizon=4, beta_ep=0.0, beta_dyn=0.0, w_haz=0.0,
+                             weight=1.0, gen=torch.Generator().manual_seed(9))
+    g_opt, = torch.autograd.grad(l_opt, net_ood.pi[2].bias)
+    assert float(g_opt[1]) < -0.02 and float(g_opt[0]) > 0.02, f"Un-pessimistic dream should be exploited by OOD: g0={g_opt[0]}, g1={g_opt[1]}"
+
+    # (d) Phase-2 plug-in hooks for Breakthroughs B (subgoal_proposer) & C (agency + goal-aware search)
+    net_h = Net("S", ctx=16, search=True)
+    class StubAgency(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Linear(4, 2)
+    class StubProposer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Linear(net_h.d, 16)
+        def propose(self, h_in, sc=None, deterministic=False):
+            return self.p(h_in)
+    net_h.agency = StubAgency()
+    net_h.subgoal_proposer = StubProposer()
+    named_h = dict(net_h.named_parameters())
+    assert sum(len([p for n, p in named_h.items() if n.startswith(pre)]) for pre in GROUPS) == len(named_h)
+    g_prop = net_h.propose_goal(torch.zeros(2, net_h.d), deterministic=True)
+    assert g_prop is not None and g_prop.shape == (2, 16)
+    # Forwarding goal + agency_info into current SearchModule (which doesn't accept them yet) must NOT crash!
+    lg_h, info_h = net_h.plan(torch.zeros(2, net_h.d), torch.zeros(2, NA + 1), th, goal=g_prop, agency_info={"obs": 0.5})
+    assert lg_h.shape == (2, NA + 1) and lg_h.isfinite().all()
+
+
+def test_falsifier_v7_m_kl_ref_weighted_denom_and_active_pair_recycle():
+    """Falsifier (One-v7 #5):
+    (a) `m_kl_ref` normalizes by `(ref_w * dm).sum()` rather than `nd`, so a batch with mostly non-replay
+        (`rp=False`) rows still reports the true KL in nats on replay rows instead of diluting `10x` and starving `alpha_ref`.
+    (b) `Net.recycle_dormant` active-pair reinit on a `legacy_norm=True` network with large mean-shifted inputs
+        has exact `0.0` forward perturbation on output logits AND revives dormant units so they fire immediately."""
+    from couch.agent.one import rl_loss_v7
+
+    # (a) m_kl_ref weighted denominator: 1 drifted rp row + 7 zero-drift clip rows (ref_w=0.05)
+    # Must report true weighted KL (> eps_kl_ref=0.12) and push alpha_ref UP (grad < 0),
+    # whereas old /nd bug dilutes 8x (< 0.12) and starves alpha_ref DOWN!
+    torch.manual_seed(31)
+    net = lively(Net("S", ctx=32, init_seed=7))
+    th = TwoHot()
+    P, T = EFF, 16
+    L = P + T + 1
+    bt_m = random_window(8, L, seed=17)
+    bt_m["lit"][:] = True; bt_m["ok"][:] = True; bt_m["first"][:] = False; bt_m["cut"][:] = False
+    bt_m["ev"][:] = 0.0; bt_m["went"][:] = 0.0
+    bt_m["rp"] = torch.tensor([True] + [False] * 7)
+    bt_m["clip"] = torch.tensor([False] + [True] * 7)
+    h = unroll(net, bt_m).detach()
+    ema_lg = own_logits(net, bt_m, P)
+    ref_lg = ema_lg.clone()
+    # Shift ONLY row 0 (rp=True) so KL(ref || cur) on row 0 is ~0.35 nats (> eps_kl_ref=0.12),
+    # while rows 1..7 (clip=True, ref_w=0.05) have 0.0 KL -> full mean kl_base ~ 0.044 < 0.12,
+    # yet weighted m_kl_ref ~ 0.35 / 1.35 ~ 0.26 > 0.12!
+    ref_lg[0, :, :STICK] = ema_lg[0, :, :STICK] + torch.linspace(-1.5, 1.5, STICK)
+    loss_ref, st_ref = rl_loss_v7(net, th, bt_m, h, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0),
+                                  ema_lg=ema_lg, ref_lg=ref_lg, btn_rest_min=0.0)
+    g_alpha_ref, = torch.autograd.grad(loss_ref, net.dual.raw_alpha_ref)
+    assert st_ref["kl_base"] < net.dual.eps_kl_ref  # unweighted /nd mean IS below eps_kl_ref!
+    assert float(g_alpha_ref) < -1e-4, f"Weighted m_kl_ref must wake alpha_ref up (grad < 0), got {g_alpha_ref}"
+
+    # (b) Active-pair recycle_dormant on legacy_norm=True with strong mean-shifted activations
+    torch.manual_seed(41)
+    net_leg = lively(Net("S", ctx=32, qk_norm=False, legacy_norm=True, init_seed=7)).eval()
+    h_shift = torch.randn(64, net_leg.d) * 1.5 + 3.0  # strong non-zero mean (triggers dead-on-arrival Gaussian GELU!)
+    ef_z = torch.zeros(64, EFF * NB)
+    sc_z = torch.zeros(64, dtype=torch.long)
+    with torch.no_grad():
+        # Force 40 units of pi[0] deeply dormant (negative bias -> GELU == 0) while leaving rest strongly active
+        net_leg.pi[0].bias[:40].fill_(-80.0)
+        net_leg.pi[0].bias[40:].fill_(2.0)
+        lg_before, y_b = net_leg.act(h_shift, ef_z, sc_z, return_hid=True)
+        net_leg.redo_pi_ema.copy_(y_b.abs().mean(0))
+        net_leg.redo_pi_n.fill_(25)
+        dorm_before = float((net_leg.redo_pi_ema < 0.025 * net_leg.redo_pi_ema.mean()).float().mean())
+        stats = net_leg.recycle_dormant(tau=0.025, min_steps=20)
+        lg_after, y_a = net_leg.act(h_shift, ef_z, sc_z, return_hid=True)
+        pm_after = y_a.abs().mean(0)
+        dorm_after = float((pm_after < 0.025 * pm_after.mean()).float().mean())
+    assert stats["redo_pi"] >= 35 and dorm_before > 0.06
+    assert float((lg_after - lg_before).abs().max()) < 0.02, "Recycle must preserve output logits within O(tau)!"
+    assert dorm_after < 0.01, f"Recycled units went dormant again on mean-shifted legacy_norm net: {dorm_after}"
+
+

@@ -19,10 +19,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
-    BRAIN, CRITIC, DEPTH, DUAL, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish, quasimetric_loss,
-    read_window, reads, repaid, rl_loss_v6, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
+    agc_clip_, dream_loss_v7, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
@@ -273,16 +273,21 @@ def _play(a):
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_ev = np.zeros((n, len(EVENTS)), np.float32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
+    prev_forced = np.zeros(n, bool)
     hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
+    active_goal = None
 
-    def think(tok, pad, sc, first, ef, held, ev_prev=None, died=None):
+    def think(tok, pad, sc, first, ef, held, ev_prev=None, died=None, goal=None):
+        nonlocal active_goal
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
-            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died), mem, first)
+            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died, goal=goal), mem, first)
         with torch.no_grad():
             hf = h.float()
-            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, spatial=cache.last_spatial).float()
+            goal_use = net.propose_goal(hf, sc=sc, deterministic=bool(a.frozen)) if goal is None else goal
+            active_goal = goal_use
+            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, goal=goal_use, spatial=cache.last_spatial).float()
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
                 return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
@@ -315,7 +320,7 @@ def _play(a):
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                 net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else torch.zeros(n, NSC, device=dev),
                          spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None),
-                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long))
+                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long), goal=active_goal)
         sample(lg_w, gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
@@ -335,7 +340,8 @@ def _play(a):
             tok, lit, sc = seen["tok"], seen["lit"], seen["sc"]
             if tape is not None:
                 tape.open(t)
-            hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + nb] > 0).astype(np.float32)], 1)
+            btn_hist = np.where(prev_forced[:, None], 0.0, (prev_pad[:, 1:1 + nb] > 0).astype(np.float32))
+            hist = np.concatenate([hist[:, 1:], btn_hist[:, None, :]], 1)
             blind = np.where(seen["unreadable"], blind + 1, 0)
             stuck = (a.stuck > 0) & (blind >= a.stuck) & ~first_np
             blind[stuck] = 0
@@ -378,7 +384,7 @@ def _play(a):
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
                                                     spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan,
-                                                    enable_cg=True, held_stick=held_t)
+                                                    enable_cg=True, held_stick=held_t, goal=active_goal)
                         pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
                         lg = lg.clone()
                         lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
@@ -400,11 +406,12 @@ def _play(a):
                             cache.last_spatial[0][idx_p],
                             None if cache.last_spatial[1] is None else cache.last_spatial[1][idx_p],
                         )
+                        goal_p = None if active_goal is None else active_goal[idx_p]
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
                                                     w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
                                                     spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
-                                                    held_stick=held_p)
+                                                    held_stick=held_p, goal=goal_p)
                         lg = lg.clone()
                         lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
                         if "need_sw" in p_info:
@@ -439,6 +446,8 @@ def _play(a):
                 )
                 acc["ep_bursts"] += int(exp_info["active"].sum())
                 acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
+            s_mu_f = mu_play[:, net.na]
+            prev_forced = (np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             if stuck.any():
                 env.restart(stuck)
@@ -676,6 +685,7 @@ def learn(a):
     game = adapter.game(a.game)
     stick_n = int(getattr(game, "STICK", STICK))
     nb = len(game.BUTTONS)
+    action_mask = getattr(game, "ACTION_MASK", None)
     net, s0, fresh = start_net(a, dev, stick_n=stick_n, n_buttons=nb)
     prices = prices_of(a)
     net.train()
@@ -864,8 +874,31 @@ def learn(a):
                     pref_gate = 0.65 if net.pref_ens is not None else 0.75
                     if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < pref_gate):
                         eff_prices["pref"] = 0.0
-                    l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
-                                                    paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                    if getattr(a, "rl_v7", 1):
+                        l_rl, st_rl, q_out = rl_loss_v7(
+                            net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
+                            paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg,
+                            spo_eps=a.spo_eps, btn_rest_min=a.btn_rest_min, return_q=True,
+                        )
+                    else:
+                        l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
+                                                        paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                    if getattr(a, "pi_distill", 0.0) > 0 and net.search is not None:
+                        l_dist, st_dist = pi_distill_loss(
+                            net, th, h, q_out["lg"], bt, P,
+                            valid_mask=q_out["valid"] & q_out["f"], spatial=sp,
+                            action_mask=action_mask, snr_min=a.distill_snr, weight=0.5 * a.pi_distill,
+                        )
+                    else:
+                        l_dist, st_dist = 0.0, {}
+                    if getattr(a, "dream_v7", 0.0) > 0:
+                        l_drm, st_drm = dream_loss_v7(
+                            net, th, h, bt, P, q_out, ema_lg=ema_lg, spatial=sp,
+                            action_mask=action_mask, n_roots=a.dream_roots, n_branches=a.dream_branches,
+                            spo_eps=a.spo_eps, weight=0.08 * a.dream_v7,
+                        )
+                    else:
+                        l_drm, st_drm = 0.0, {}
                     l_f, st, wm_std_win = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop,
                                                         r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp, return_wm_std=True)
                     l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"]) if net.quasimetric is not None else (0.0, {})
@@ -901,7 +934,7 @@ def learn(a):
                                 vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
                                 prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = l_f + l_rl + l_w + l_pf + l_qm
+                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_qm
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -923,7 +956,7 @@ def learn(a):
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_w | st_pf | st_qm | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_qm | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -1010,8 +1043,8 @@ def args(argv=None):
     g.add_argument("--bs", type=int, default=12)
     g.add_argument("--ratio", type=float, default=8.0)
     g.add_argument("--updates", type=int, default=0)
-    g.add_argument("--lr", type=float, default=3e-5)
-    g.add_argument("--pi-lr", type=float, default=5e-5)
+    g.add_argument("--lr", type=float, default=1e-5)
+    g.add_argument("--pi-lr", type=float, default=1e-4)
     g.add_argument("--v-lr", type=float, default=3e-4)
     g.add_argument("--dual-lr", type=float, default=1e-2)
     g.add_argument("--wd", type=float, default=1e-2)
@@ -1024,6 +1057,14 @@ def args(argv=None):
     g.add_argument("--far-kl", type=float, default=1.0)
     g.add_argument("--ref", default="")
     g.add_argument("--keep-min", type=float, default=30.0)
+    g.add_argument("--rl-v7", type=int, default=1, help="1 uses One-v7 two-sided factored SPO + resting-hand control; 0 uses legacy v6 V-MPO")
+    g.add_argument("--spo-eps", type=float, default=0.2, help="SPO symmetric trust-region epsilon")
+    g.add_argument("--btn-rest-min", type=float, default=0.005, help="minimum floor for per-state A<=0 resting-hand Bernoulli KL prior")
+    g.add_argument("--pi-distill", type=float, default=1.0, help=">0 enables Gumbel-MuZero policy-iteration distillation on high-SNR states")
+    g.add_argument("--distill-snr", type=float, default=1.5, help="minimum epistemic SNR threshold for pi_distill_loss")
+    g.add_argument("--dream-v7", type=float, default=1.0, help=">0 enables H3 world-model latent imagination practice (2-ply M-branch LOO)")
+    g.add_argument("--dream-roots", type=int, default=32, help="number of prioritized root states imagined per update")
+    g.add_argument("--dream-branches", type=int, default=4, help="number of imagined futures M per root for LOO baseline")
     return ap.parse_args(argv)
 
 
