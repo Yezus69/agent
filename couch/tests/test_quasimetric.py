@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from couch.agent import quasimetric as qm
 from couch.agent.quasimetric import (
     AttemptContextEmbed,
+    AttemptState,
     CrossAttemptMemory,
     GoalPolicyHead,
     IQEMetric,
@@ -429,8 +430,9 @@ def test_h5_rt_latency_and_numerical_safety():
 
     with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
         outs = mod.step_rt(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
-        for t in outs:
+        for t in outs[:5]:
             assert torch.isfinite(t).all()
+        assert torch.isfinite(outs[5].attempt_ev).all()
 
         if dev.type == "cuda":
             # 1. Verify individual eager submodule latency < 0.4 ms
@@ -456,8 +458,10 @@ def test_h5_rt_latency_and_numerical_safety():
             rt_graph = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16)
             cg_outs = rt_graph(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
             torch.cuda.synchronize(dev)
-            for a, b in zip(outs, cg_outs):
+            for a, b in zip(outs[:5], cg_outs[:5]):
                 assert torch.allclose(a, b, atol=1e-5), f"CUDA Graph parity mismatch: max={(a - b).abs().max()}"
+            assert torch.equal(outs[5].attempt_idx, cg_outs[5].attempt_idx)
+            assert torch.allclose(outs[5].attempt_ev, cg_outs[5].attempt_ev, atol=1e-5)
             for _ in range(30):
                 rt_graph(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
             torch.cuda.synchronize(dev)
@@ -469,6 +473,125 @@ def test_h5_rt_latency_and_numerical_safety():
                 cg_t.append((time.perf_counter() - t0) * 1000.0)
             p50_cg = float(np.percentile(cg_t, 50))
             assert p50_cg < 0.4, f"H5 CUDA-Graph all-4 latency failed: p50={p50_cg:.4f}ms >= 0.4ms"
+
+
+def test_step_rt_and_cudagraph_multi_tick_attempt_state_parity():
+    """Verify multi-tick parity (< 1e-5) between stateful `attempt_ctx + attempt_mem.unroll`,
+    `QuasimetricModule.step_rt`, and `QuasimetricRTGraph` across event accumulation, natural
+    death boundaries (`died=True, first=False`), and session hard resets (`first=True`)."""
+    torch.manual_seed(17)
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    N, T = 8, 7
+    mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9, n_events=3, use_frame_enc=False).to(dev).eval()
+    # Non-zero frozen weights on context/memory projections so any AttemptState drop causes large divergence
+    with torch.no_grad():
+        mod.attempt_ctx.out.weight.normal_(0.0, 0.25)
+        mod.attempt_mem.mem_out.weight.normal_(0.0, 0.25)
+        mod.attempt_mem.death_proj.bias[:256].fill_(0.5)
+
+    h_seq = torch.randn(N, T, 384, device=dev)
+    g_seq = torch.randn(N, T, 3, 256, device=dev)
+    base_lg_seq = torch.randn(N, T, 51, device=dev)
+    ev_seq = torch.zeros(N, T, 3, device=dev)
+    ev_seq[:, 1, 1] = 2.5   # progress in attempt 0
+    ev_seq[:, 2, 2] = 4.0   # hurt in attempt 0 (accumulates before death at t=3)
+    ev_seq[:, 3, 2] = 1.5   # hurt on death tick
+    ev_seq[:, 4, 0] = 3.0   # objective on attempt 1
+    u_seq = torch.randn(N, T, device=dev) * 0.5
+    pad_seq = torch.zeros(N, T, 10, dtype=torch.uint8, device=dev)
+    pad_seq[:, :, 0] = 20
+    first_seq = torch.zeros(N, T, dtype=torch.bool, device=dev)
+    first_seq[:, 0] = True
+    first_seq[0::2, 5] = True  # half the bodies hit a session hard-reset at t=5
+    died_seq = torch.zeros(N, T, dtype=torch.bool, device=dev)
+    died_seq[:, 3] = True      # all bodies die naturally at t=3 (attempt 0 -> 1)
+    died_seq[1::2, 5] = True   # remaining bodies die naturally again at t=5 (attempt 1 -> 2)
+
+    # 1. Reference: compute exact attempt_idx sequence, feed into attempt_ctx, then unroll attempt_mem
+    att_idx_ref = torch.zeros(N, T, dtype=torch.long, device=dev)
+    cur_idx = torch.zeros(N, dtype=torch.long, device=dev)
+    for t in range(T):
+        f_t = first_seq[:, t]
+        d_t = died_seq[:, t] & ~f_t
+        cur_idx = torch.where(f_t, torch.zeros_like(cur_idx), cur_idx + d_t.long())
+        att_idx_ref[:, t] = cur_idx
+
+    with torch.no_grad():
+        z_ctx_ref = mod.attempt_ctx(ev_seq, died_seq, u_seq, pad_seq, g_seq, attempt_idx=att_idx_ref, first=first_seq)
+        h_ref, m_ref, idx_unroll = mod.attempt_mem.unroll(h_seq + z_ctx_ref, torch.zeros(N, 256, device=dev), first_seq, died_seq, ev_seq)
+        assert torch.equal(idx_unroll, att_idx_ref)
+
+        # 2. Eager `step_rt` loop threading `AttemptState`
+        m_rt = torch.zeros(N, 256, device=dev)
+        st_rt = AttemptState.zeros(N, 3, device=dev)
+        h_rt_list, m_rt_list, idx_rt_list = [], [], []
+        for t in range(T):
+            _, _, _, h_t, m_rt, st_rt = mod.step_rt(
+                h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
+                ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
+                m_rt, first_seq[:, t], attempt_state=st_rt,
+            )
+            h_rt_list.append(h_t)
+            m_rt_list.append(m_rt)
+            idx_rt_list.append(st_rt.attempt_idx.clone())
+        h_rt = torch.stack(h_rt_list, dim=1)
+        m_rt_all = torch.stack(m_rt_list, dim=1)
+        idx_rt = torch.stack(idx_rt_list, dim=1)
+
+        assert torch.equal(idx_rt, att_idx_ref), "step_rt attempt_idx mismatch"
+        assert torch.allclose(h_rt, h_ref, atol=1e-5), f"step_rt h mismatch: {(h_rt - h_ref).abs().max()}"
+        assert torch.allclose(m_rt_all, m_ref, atol=1e-5), f"step_rt m mismatch: {(m_rt_all - m_ref).abs().max()}"
+
+        # Verify expected attempt_idx transitions: 0 -> 1 at t=3; even resets to 0 at t=5, odd increments to 2 at t=5
+        assert (idx_rt[:, 3] == 1).all()
+        assert (idx_rt[0::2, 5] == 0).all()
+        assert (idx_rt[1::2, 5] == 2).all()
+
+        # 3. CUDA Graph `QuasimetricRTGraph` implicit stateful carry parity (fp32 exact + bf16 tight)
+        if dev.type == "cuda":
+            rt_graph = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.float32)
+            m_cg = torch.zeros(N, 256, device=dev)
+            h_cg_list, m_cg_list, idx_cg_list = [], [], []
+            for t in range(T):
+                _, _, _, h_t, m_next, st_cg = rt_graph(
+                    h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
+                    ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
+                    m_cg, first_seq[:, t],
+                )
+                h_cg_list.append(h_t.clone())
+                m_cg = m_next.clone()
+                m_cg_list.append(m_cg)
+                idx_cg_list.append(st_cg.attempt_idx.clone())
+            h_cg = torch.stack(h_cg_list, dim=1)
+            m_cg_all = torch.stack(m_cg_list, dim=1)
+            idx_cg = torch.stack(idx_cg_list, dim=1)
+            assert torch.equal(idx_cg, att_idx_ref), "QuasimetricRTGraph attempt_idx mismatch"
+            assert torch.allclose(h_cg, h_ref, atol=1e-5), f"QuasimetricRTGraph h mismatch: {(h_cg - h_ref).abs().max()}"
+            assert torch.allclose(m_cg_all, m_ref, atol=1e-5), f"QuasimetricRTGraph m mismatch: {(m_cg_all - m_ref).abs().max()}"
+
+            # Also check bf16 CUDA Graph matches bf16 eager step_rt to < 1e-5 across all 7 ticks!
+            rt_graph_bf = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16)
+            m_eb, m_cb = torch.zeros(N, 256, device=dev), torch.zeros(N, 256, device=dev)
+            st_eb = AttemptState.zeros(N, 3, device=dev)
+            with torch.autocast("cuda", torch.bfloat16):
+                for t in range(T):
+                    oe = mod.step_rt(
+                        h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
+                        ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
+                        m_eb, first_seq[:, t], attempt_state=st_eb,
+                    )
+                    oc = rt_graph_bf(
+                        h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
+                        ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
+                        m_cb, first_seq[:, t],
+                    )
+                    torch.cuda.synchronize(dev)
+                    for a, b in zip(oe[:5], oc[:5]):
+                        assert torch.allclose(a, b, atol=1e-5), f"bf16 CG parity mismatch at t={t}: {(a - b).abs().max()}"
+                    assert torch.equal(oe[5].attempt_idx, oc[5].attempt_idx)
+                    assert torch.allclose(oe[5].attempt_ev, oc[5].attempt_ev, atol=1e-5)
+                    m_eb, st_eb = oe[4], oe[5]
+                    m_cb = oc[4].clone()
 
 
 def test_real_tape_attempt_extraction_plumbing():

@@ -1134,23 +1134,35 @@ class QuasimetricModule(nn.Module):
         pad_prev: torch.Tensor,
         m: torch.Tensor,
         first: torch.Tensor,
+        attempt_state: AttemptState | None = None,
         *,
         tilt_scale: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Unified single-tick real-time forward pass for `N` bodies (CUDA-Graph safe)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, AttemptState]:
+        """Unified single-tick real-time forward pass for `N` bodies (CUDA-Graph safe).
+
+        Threads `attempt_state` (`attempt_idx`, `attempt_ev`) cleanly into both `attempt_ctx`
+        and `attempt_mem.step`, preserving cross-attempt memory & event summaries across natural
+        deaths (`died=True, first=False`) and hard-resetting only on `first=True` (H4).
+        """
+        if attempt_state is None:
+            attempt_state = AttemptState.zeros(h.shape[0], self.n_events, device=h.device)
+        f = self.attempt_mem.reset_mask(first, died_prev)
+        d = died_prev.bool() & ~f
+        att_idx_now = torch.where(f, torch.zeros_like(attempt_state.attempt_idx), attempt_state.attempt_idx + d.long())
         u_now = self.reach.encode(h)
         dist = self.reach.distance(u_now, g_emb)
         gp = self.goal_policy(h, u_now, g_emb, base_logits=base_logits, tilt_scale=tilt_scale)
-        ctx = self.attempt_ctx(ev_prev, died_prev, u_prev, pad_prev, g_emb, first=first)
-        h_out, m_next, _ = self.attempt_mem.step(h + ctx, m, first, died_prev, ev_prev)
-        return dist, gp["stick_logits"], gp["btn_logits"], h_out, m_next
+        ctx = self.attempt_ctx(ev_prev, died_prev, u_prev, pad_prev, g_emb, attempt_idx=att_idx_now, first=first)
+        h_out, m_next, next_state = self.attempt_mem.step(h + ctx, m, first, died_prev, ev_prev, state=attempt_state)
+        return dist, gp["stick_logits"], gp["btn_logits"], h_out, m_next, next_state
 
 
 class QuasimetricRTGraph:
     """Zero-diff CUDA Graph runner for `QuasimetricModule.step_rt` at fixed RT batch size `N`.
 
-    Eliminates eager Python kernel-launch overhead on the 10 Hz real-time control loop
-    (`N=24` bodies bf16: ~0.27 ms p50 for all 4 submodules combined, 0.00e+00 max diff vs eager).
+    Maintains static CUDA-Graph-safe `AttemptState` buffers (`attempt_idx`, `attempt_ev`) that
+    accumulate across natural deaths and reset on `first=True`, matching stateful `step_rt` and
+    `attempt_mem.unroll` to `< 1e-5` while running all 4 submodules combined in `< 0.35 ms` bf16.
     """
 
     def __init__(self, module: QuasimetricModule, n_bodies: int, device: torch.device | str = "cuda", dtype: torch.dtype = torch.bfloat16, tilt_scale: float = 1.0):
@@ -1173,21 +1185,37 @@ class QuasimetricRTGraph:
         self.pad_prev = torch.zeros(n_bodies, 1 + module.n_buttons, device=dev, dtype=torch.uint8)
         self.m = torch.zeros(n_bodies, module.d_mem, device=dev, dtype=torch.float32)
         self.first = torch.zeros(n_bodies, device=dev, dtype=torch.bool)
+        self.attempt_idx = torch.zeros(n_bodies, device=dev, dtype=torch.long)
+        self.attempt_ev = torch.zeros(n_bodies, module.n_events, device=dev, dtype=torch.float32)
+        self._in_state = AttemptState(attempt_idx=self.attempt_idx, attempt_ev=self.attempt_ev)
 
         use_amp = dtype in (torch.bfloat16, torch.float16)
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype, enabled=use_amp):
             for _ in range(3):
-                self.module.step_rt(self.h, self.g_emb, self.base_logits, self.ev_prev, self.died_prev, self.u_prev, self.pad_prev, self.m, self.first, tilt_scale=tilt_scale)
+                self.module.step_rt(
+                    self.h, self.g_emb, self.base_logits, self.ev_prev, self.died_prev,
+                    self.u_prev, self.pad_prev, self.m, self.first, attempt_state=self._in_state, tilt_scale=tilt_scale,
+                )
         torch.cuda.current_stream(dev).wait_stream(s)
 
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph), torch.no_grad(), torch.autocast("cuda", dtype, enabled=use_amp):
             self._outs = self.module.step_rt(
                 self.h, self.g_emb, self.base_logits, self.ev_prev, self.died_prev,
-                self.u_prev, self.pad_prev, self.m, self.first, tilt_scale=tilt_scale,
+                self.u_prev, self.pad_prev, self.m, self.first, attempt_state=self._in_state, tilt_scale=tilt_scale,
             )
+            # Persist updated AttemptState inside the graph so consecutive RT calls carry state seamlessly
+            self.attempt_idx.copy_(self._outs[5].attempt_idx)
+            self.attempt_ev.copy_(self._outs[5].attempt_ev)
+        # Ensure initial buffers start cleanly at zero after capture
+        self.reset_state()
+
+    @torch.no_grad()
+    def reset_state(self) -> None:
+        self.attempt_idx.zero_()
+        self.attempt_ev.zero_()
 
     @torch.no_grad()
     def __call__(
@@ -1201,7 +1229,8 @@ class QuasimetricRTGraph:
         pad_prev: torch.Tensor,
         m: torch.Tensor,
         first: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        attempt_state: AttemptState | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, AttemptState]:
         self.h.copy_(h)
         self.g_emb.copy_(g_emb)
         self.base_logits.copy_(base_logits)
@@ -1211,5 +1240,8 @@ class QuasimetricRTGraph:
         self.pad_prev.copy_(pad_prev)
         self.m.copy_(m)
         self.first.copy_(first)
+        if attempt_state is not None:
+            self.attempt_idx.copy_(attempt_state.attempt_idx)
+            self.attempt_ev.copy_(attempt_state.attempt_ev)
         self.graph.replay()
         return self._outs
