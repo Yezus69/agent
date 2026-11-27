@@ -21,7 +21,8 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.adapter.base import stick_dir
-from couch.agent.one import HORIZONS, NA, NAMED, NB, PLACES, STICK, STILL, Net, Places, Reader, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, where_loss, widen
+from couch.agent.one import HORIZONS, NA, NAMED, NB, PLACES, STICK, STILL, Net, Places, Reader, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, widen
+from couch.agent.pref import ActiveQuerySelector, PrefEnsemble, PrefStore, encode_clips_with_net, fit_pref_ensemble, load_pref_ensemble, save_pref_ensemble
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -54,8 +55,39 @@ STEP, FRAMES, KEEP, GAP, PER, ROWS = 20, 4, 10, 300, 3, 12
 BAND = 3  # the frontier of the fleet's play: the places at most this far behind the furthest one its reading holds (films; snap's wonder moments)
 
 
-def where_at(logits):
-    return logits.float().softmax(-1) @ torch.arange(PLACES, device=logits.device, dtype=torch.float32)
+@torch.no_grad()
+def reader_dist(reader, toks, n_pl=PLACES - 1):
+    """Read expected place (phi), kNN place-distribution entropy (ent), and argmax place strictly via kNN Reader
+    (migrated completely off net.where so One-v6 can delete net.where cleanly)."""
+    n_tok = len(toks)
+    if n_tok == 0:
+        return np.zeros(0, np.float32), np.zeros(0, np.float32), np.zeros(0, np.int64)
+    if reader is None or len(reader) == 0 or reader.mem is None:
+        ent0 = float(np.log(max(n_pl + 1, 2)))
+        return np.zeros(n_tok, np.float32), np.full(n_tok, ent0, np.float32), np.zeros(n_tok, np.int64)
+    k, rdev = min(reader.k, len(reader.at)), reader.dev
+    place_idx = torch.arange(PLACES, device=rdev, dtype=torch.float32)
+    mask_pl = torch.arange(PLACES, device=rdev) > n_pl
+    phi_out, ent_out, arg_out = [], [], []
+    for i in range(0, n_tok, 512):
+        x = torch.as_tensor(toks[i:i + 512], device=rdev)
+        q = reader.see(x)
+        top = (q.to(reader.mem.dtype) @ reader.mem.T).float().topk(k, dim=1)
+        p = torch.zeros(len(x), PLACES, device=rdev, dtype=torch.float32)
+        p.scatter_add_(1, reader.at[top.indices], top.values.clamp(min=0.0) ** 8)
+        p = p.masked_fill(mask_pl, 0.0)
+        paused = reader.pause_prob_emb(q) > 0.75
+        if paused.any():
+            p[paused] = 0.0
+            p[paused, 0] = 1.0
+        s = p.sum(dim=1, keepdim=True)
+        fallback = torch.zeros(1, PLACES, device=rdev, dtype=torch.float32)
+        fallback[0, 0] = 1.0
+        p = torch.where(s > 1e-9, p / s.clamp(min=1e-9), fallback)
+        phi_out.append((p @ place_idx).cpu().numpy())
+        ent_out.append((-(p * p.clamp(min=1e-9).log()).sum(-1)).cpu().numpy())
+        arg_out.append(p.argmax(-1).cpu().numpy())
+    return np.concatenate(phi_out).astype(np.float32), np.concatenate(ent_out).astype(np.float32), np.concatenate(arg_out).astype(np.int64)
 
 
 @torch.no_grad()
@@ -524,7 +556,10 @@ def films(a):
     finally:
         s2.close()
     placed, aside, known, pairs = 0, 0, 0, []
-    reader = read_net(run / "pool" / "policy.pt", torch.device("cpu")) if (run / "pool" / "policy.pt").exists() else None
+    reader = Reader(store, torch.device("cpu"))
+    reader.scan()
+    if len(reader) == 0:
+        reader = None
     with locked(store):
         stale, have = ladder_of(json.load(open(store / "goal.json"))) != ladder_of(goal), filed(store, goal)
         for (name, life, fm, imgs), ans in answers:
@@ -549,8 +584,8 @@ def films(a):
                      actor=life["actor"].name, body=b, t=t, kind="film")
                 placed += 1
                 if reader is not None:
-                    with torch.no_grad():
-                        pairs.append((int(reader.where(torch.as_tensor(tok[-1:])).argmax(-1)[0]), int(e["at"])))
+                    _, _, arg_r = reader_dist(reader, tok[-1:], n)
+                    pairs.append((int(arg_r[0]), int(e["at"])))
             (out / f"{name}.json").write_text(json.dumps({"run": str(run), "actor": life["actor"].name, "body": b, "life": life["life"], "top": top, "peak": life["peak"], "climbed": life["climbed"], "death_tick": life["death"],
                                                           "ladder": names_of(goal), "ticks": fm["ticks"], "rows": ans.get("rows", []), "ended": ans.get("ended", ""), "why": ans.get("why", ""),
                                                           "missing": ans.get("missing", ""), "small": bool(life["small"]), "after": bool(life.get("after", False))}, indent=1))
@@ -566,9 +601,10 @@ def films(a):
 def snap(a):
     run, out, dev, rng = Path(a.run), Path(a.store) / "pending", torch.device(a.device), np.random.default_rng(a.seed)
     out.mkdir(parents=True, exist_ok=True)
-    net = read_net(run / "pool" / "policy.pt", dev)
-    if a.net:
-        net.where.load_state_dict(read_net(Path(a.net), dev).where.state_dict())
+    net_path = Path(a.net) if a.net else (run / "pool" / "policy.pt")
+    net = read_net(net_path, dev) if (a.windows > 0 and net_path.exists()) else None
+    reader = Reader(a.store, dev)
+    reader.scan()
     cands, tapes_of, screens = [], [], []
     for actor in sorted(run.glob("A[0-9]*")):
         tapes = sorted(glob.glob(str(run / "pool" / f"{actor.name}-*")))
@@ -592,17 +628,9 @@ def snap(a):
     if not cands:
         raise SystemExit("no candidate moments on tape")
     toks = np.stack([c[1].frames([c[4] % c[1].c], c[3])[0] for c in cands])
-    phi, ent, argmax = [], [], []
     aim_s = Path(a.store) / "goal.json"
     n_pl = len(json.load(open(aim_s))["know"]["places"]) if aim_s.exists() else PLACES - 1
-    mask_pl = torch.arange(PLACES, device=dev) > n_pl
-    for i in range(0, len(toks), 512):
-        y = net.where(torch.as_tensor(toks[i:i + 512]).to(dev)).float().masked_fill(mask_pl, -float("inf"))
-        p = y.softmax(-1)
-        phi.append(where_at(y).cpu().numpy())
-        ent.append(-(p * p.clamp(min=1e-9).log()).sum(-1).cpu().numpy())
-        argmax.append(y.argmax(-1).cpu().numpy())
-    phi, ent, argmax = np.concatenate(phi), np.concatenate(ent), np.concatenate(argmax)
+    phi, ent, argmax = reader_dist(reader, toks, n_pl)
     front, mark, high = np.zeros(len(cands), bool), {}, np.zeros(len(cands), np.int64)
     for actor, tp, shots in tapes_of:
         rows = np.arange(tp.oldest, int(tp.t))
@@ -642,7 +670,7 @@ def snap(a):
     index = {(c[0].name, c[3], c[4]): i for i, c in enumerate(cands)}
     awe = np.full(len(cands), -np.inf)
     P, T = 448, 160
-    for j in range(0, a.windows, 8):
+    for j in range(0, a.windows if net is not None else 0, 8):
         picks = []
         for _ in range(8):
             actor, tp, shots = tapes_of[rng.integers(len(tapes_of))]
@@ -804,35 +832,31 @@ def waiting(store, n, kinds="", least=0.0):
 
 
 def fit(a):
-    dev, rng = torch.device(a.device), np.random.default_rng(a.seed)
-    net, s, _ = load_net(a.ckpt, dev)
+    """Evaluate the non-parametric kNN Reader on a deterministic held-out 10% split of the store (no net.where).
+    When --ckpt and --out are provided, stamps the store's ladder onto the checkpoint."""
+    dev = torch.device(a.device)
     places = Places(a.store)
     places.scan()
-    on = (s["ladder"][0], tuple(s["ladder"][1])) if s.get("ladder") is not None else places.goal if a.on == "current" else None
-    if on != places.goal:
-        raise SystemExit(f"{a.ckpt} is on {'no recorded ladder (say --on current if it is the store’s)' if on is None else 'another ladder'}: shift it first")
     names = sorted(f.name for f in Path(a.store).glob("*.npz") if f.name in places.known)
     held = {f for f in names if zlib.crc32(f.rsplit("-", 1)[0].encode()) % 10 == 0}
-    test, train = Places(a.store), Places(a.store)
-    test.goal, test.known, train.goal, train.known = places.goal, set(names) - held, places.goal, held
+    test = Places(a.store)
+    test.goal, test.known = places.goal, set(names) - held
     test.scan()
-    train.scan()
-    opt = torch.optim.Adam(net.where.parameters(), lr=a.lr)
-    net.where.train()
-    for i in range(a.steps):
-        lb = {k: torch.as_tensor(v).to(dev) for k, v in train.batch(rng, 256).items()}
-        loss, st = where_loss(net, lb)
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-    net.where.eval()
-    with torch.no_grad():
-        at, tok = np.concatenate(test.at), np.concatenate(test.tok)
-        got = np.concatenate([net.where(torch.as_tensor(tok[i:i + 512]).to(dev)).argmax(-1).cpu().numpy() for i in range(0, len(at), 512)])
+    reader = Reader(a.store, dev)
+    reader.goal, reader.known = places.goal, set(held)
+    reader.scan()
+    aim_s = Path(a.store) / "goal.json"
+    n_pl = len(json.load(open(aim_s))["know"]["places"]) if aim_s.exists() else PLACES - 1
+    at = np.concatenate(test.at) if test.at else np.zeros(0, np.int64)
+    tok = np.concatenate(test.tok) if test.tok else np.zeros((0, 15, 20, 64), np.int8)
+    _, _, got = reader_dist(reader, tok, n_pl)
     by = {int(k): f"{int((got[at == k] == k).sum())}/{int((at == k).sum())}" for k in np.unique(at)}
-    s["net"], s["ladder"] = net.state_dict(), places.goal
-    publish(s, a.out)
-    print(json.dumps({"train_frames": len(train), "held_out_frames": len(at), "held_out_right": round(float((got == at).mean()), 3), "by_place": by, "false_high_2": round(float((got >= at + 2).mean()), 3), "last_train": st}))
+    if a.ckpt and a.out:
+        s = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+        s["ladder"] = places.goal
+        publish(s, a.out)
+    print(json.dumps({"reader_frames": len(reader), "held_out_frames": len(at), "held_out_right": round(float((got == at).mean()), 3) if len(at) else 0.0,
+                      "by_place": by, "false_high_2": round(float((got >= at + 2).mean()), 3) if len(at) else 0.0}))
 
 
 def confirm(a):
@@ -1124,7 +1148,8 @@ def shift(a):
         raise SystemExit(f"{a.ckpt} records no ladder: say which it is on (--on before: the ladder before the last renumbering, then it is shifted; --on current: nothing to shift)")
     if s.get("ladder") is not None and (s["ladder"][0], tuple(s["ladder"][1])) != (now[0], tuple(before)):
         raise SystemExit(f"{a.ckpt} is on another ladder than the one before the last renumbering ({'the current one' if tuple(s['ladder'][1]) == now[1] else 'an older one'})")
-    s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
+    if isinstance(s.get("net"), dict) and "where.eye.9.weight" in s["net"] and "where.eye.9.bias" in s["net"]:
+        s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"] = renumber(s["net"]["where.eye.9.weight"], s["net"]["where.eye.9.bias"], was)
     for counts in ("stepped", "seen"):  # every per-place count the learner keeps, as its follow() carries them (the stamp below keeps follow from firing again)
         if counts in s:
             st = np.asarray(s[counts])
@@ -1527,99 +1552,373 @@ def pref_question(context, goal, n):
             "Answer with JSON {\"pairs\": [{\"pair\": 1, \"winner\": \"A\"|\"B\"|\"tie\", \"strength\": 1|2, \"why\": \"...\"}, ...]}.")
 
 
-def prefs(a):
-    """Sample pairs of short temporal clips from a run's own tapes (zero telemetry, H1/H6) — prioritizing frontier,
-    hurt-adjacent, and diverse clips — ask the teacher pairwise which shows cleaner progress/skill/combat, and file
-    verified clip pairs into --prefs-dir to train net.pref (works for bosses, collectathons, and navigation alike)."""
-    from couch.agent.s2 import S2
-    run, store, out = Path(a.run), Path(a.store), Path(a.prefs_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    goal = json.load(open(store / "goal.json"))
-    cfg = load(a.game)
-    reader = Reader(store, torch.device(a.device))
-    reader.scan()
-    span = STEP * FRAMES  # 80 ticks = 8.0s clip window for temporal h_t scoring
-    cands = []
+def _mine_pref_clips(run, reader, net, dev, span, a, rng):
+    """Collect H1-clean candidate 8s temporal clips from a run's own tapes and frontier clips (ZERO telemetry, H1/H6).
+    Priority signals are strictly pixel-sensed: high `top`/`rung` (re-read via kNN Reader), `pool/front` clips,
+    `ev` (objective/progress/hurt), `cut` (death), and optional `wonders` world-model disagreement."""
+    raw = []  # (prio, place_est, src_kind, clip_dict)
+    arch_cache = {}
+
+    def _shots(actor_dir):
+        if actor_dir.name not in arch_cache:
+            arch_cache[actor_dir.name] = archive(actor_dir)
+        return arch_cache[actor_dir.name]
+
+    # 1. Live actor tapes (A0, A1, C0, ...)
+    tapes_of = []
     for actor, tape_path in players(run):
-        tp, shots = Tape(tape_path), archive(actor)
+        tp, shots = Tape(tape_path), _shots(actor)
         if not shots:
             continue
+        tapes_of.append((actor, tp, shots))
         stride = next(iter(shots.values()))[2]
         lo = max(tp.oldest + span + 2, min(shots) + span)
         hi = min(int(tp.t) - 1, max(t0 + v[3] * v[2] for t0, v in shots.items()) - 1)
         if hi <= lo:
             continue
         ticks = np.arange(-(-lo // stride) * stride, hi, stride * 2)
-        lit = np.asarray(tp.lit)[ticks % tp.c]
-        cut = np.asarray(tp.cut)[ticks % tp.c]
-        rung = np.asarray(tp.rung)[ticks % tp.c]
-        ev = np.asarray(tp.ev)[ticks % tp.c]
+        if len(ticks) == 0:
+            continue
+        lit_all, cut_all, first_all, rung_all, ev_all = (np.asarray(getattr(tp, k)) for k in ("lit", "cut", "first", "rung", "ev"))
+        lit = lit_all[ticks % tp.c]
+        cut = cut_all[ticks % tp.c]
+        rung = rung_all[ticks % tp.c]
+        top_t = np.asarray(tp.top)[ticks % tp.c]
+        # Scan per-clip window signals cleanly without reading tok yet
         for ti, t in enumerate(ticks):
-            for b in np.flatnonzero(lit[ti] & ~cut[ti]):
-                prio = int(rung[ti, b]) + (8 if ev[ti, b, 2] > 0 else 0) + (12 if ev[ti, b, 1] > 0 else 0)
-                cands.append((prio, actor, tp, shots, int(b), int(t)))
-    if len(cands) < 4:
-        raise SystemExit("not enough candidate clips for prefs")
-    rng = np.random.default_rng(a.seed)
-    cands.sort(key=lambda x: x[0], reverse=True)
-    top_pool = cands[:max(len(cands) // 3, 200)]
-    mix_pool = top_pool + [cands[int(i)] for i in rng.integers(len(cands), size=min(len(cands), 200))]
-    rng.shuffle(mix_pool)
+            rows_w = np.arange(t - span, t + 1) % tp.c
+            lit_w = lit_all[rows_w]
+            fst_w = first_all[rows_w]
+            ok_b = (lit_w.mean(0) > 0.85) & (~fst_w[1:].any(0))
+            bs = np.flatnonzero(ok_b & lit[ti])
+            if not len(bs):
+                continue
+            ev_w = ev_all[rows_w][:, bs]
+            cut_w = cut_all[rows_w][:, bs]
+            rung_w = rung_all[rows_w][:, bs]
+            for bi, b in enumerate(bs):
+                r_max = int(max(int(rung[ti, b]), int(rung_w[:, bi].max())))
+                r_top = int(top_t[ti, b])
+                has_obj = bool(ev_w[:, bi, 0].sum() > 0)
+                has_prog = bool(ev_w[:, bi, 1].sum() > 0)
+                has_hurt = bool(ev_w[:, bi, 2].sum() > 0)
+                has_cut = bool(cut_w[:, bi].any() or cut[ti, b])
+                prio = float(r_max) + 0.25 * float(r_top) + (30.0 if has_obj else 0.0) + (14.0 if has_hurt else 0.0) + (12.0 if has_cut else 0.0) + (6.0 if has_prog else 0.0)
+                raw.append((prio, r_max, "tape", {"actor": actor, "tp": tp, "shots": shots, "b": int(b), "t": int(t), "hurt": has_hurt, "cut": has_cut, "obj": has_obj}))
+
+    # Optional world-model epistemic disagreement (`wonders`) bonus on sampled tape windows
+    if net is not None and tapes_of and getattr(a, "windows", 0) > 0:
+        P, T = 448, 160
+        wonder_map = {}
+        n_win = min(int(a.windows), 128)
+        for _ in range(0, n_win, 8):
+            picks = []
+            for _ in range(8):
+                actor, tp, _ = tapes_of[int(rng.integers(len(tapes_of)))]
+                b = int(rng.integers(tp.n))
+                lo_w, hi_w = tp.oldest + P + 64, int(tp.ready()[b]) - T - 1
+                if hi_w > lo_w:
+                    picks.append((actor, tp, b, int(rng.integers(lo_w, hi_w))))
+            if not picks:
+                continue
+            bt = {k: torch.as_tensor(v).to(dev) for k, v in stack_windows([read_window(tp, b, s0, T, P) for _, tp, b, s0 in picks]).items()}
+            with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+                h_w = unroll(net, bt)
+                unsure, whole = wonders(net, h_w.float(), bt["pad"], P, T)
+            unsure = torch.where(whole & bt["lit"][:, P:P + T], unsure, torch.zeros_like(unsure)).cpu().numpy()
+            for (actor, _, b, s0), u in zip(picks, unsure, strict=True):
+                k_max = int(np.argmax(u))
+                wonder_map[(actor.name, b, (s0 + k_max) // STEP * STEP)] = float(u[k_max])
+        if wonder_map:
+            w_vals = np.array(list(wonder_map.values()), dtype=np.float32)
+            w_scale = max(float(np.median(w_vals)), 1e-4)
+            updated = []
+            for prio, r_max, kind, meta in raw:
+                if kind == "tape":
+                    wv = wonder_map.get((meta["actor"].name, meta["b"], meta["t"] // STEP * STEP), 0.0)
+                    if wv > 0:
+                        prio += min(10.0, 4.0 * wv / w_scale)
+                        meta["wonder"] = wv
+                updated.append((prio, r_max, kind, meta))
+            raw = updated
+
+    # 2. H1-clean frontier clips saved by the learner (run/learn/learn.jsonl -> run/pool/front)
+    if getattr(a, "include_front", 1) and (run / "learn" / "learn.jsonl").exists():
+        front_dir = run / "pool" / "front"
+        if front_dir.exists():
+            seen_front = set()
+            for line in open(run / "learn" / "learn.jsonl"):
+                if "kept_front" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if "kept_front" not in rec or "file" not in rec:
+                    continue
+                fpath = front_dir / rec["file"]
+                if not fpath.exists() or fpath.name in seen_front:
+                    continue
+                seen_front.add(fpath.name)
+                aname = str(rec["kept_front"]).split("-")[0]
+                adir = run / aname
+                if not adir.is_dir():
+                    continue
+                shots = _shots(adir)
+                if not shots:
+                    continue
+                stride = next(iter(shots.values()))[2]
+                at_tick = int(rec["at"])
+                pl_rec = int(rec.get("place", 0))
+                b = int(rec["body"])
+                end_t = (at_tick // stride) * stride
+                raw.append((float(pl_rec) + 8.0, pl_rec, "front", {"actor": adir, "shots": shots, "file": fpath, "at": at_tick, "t": end_t, "b": b, "place": pl_rec}))
+
+    if len(raw) < 4:
+        return []
+
+    # Stratified candidate sub-pool: preserve frontier/summit clips AND hurt/death/wonder AND general contrast clips
+    min_pl = int(getattr(a, "frontier_min_place", 0))
+    raw.sort(key=lambda x: x[0], reverse=True)
+    # Adaptive frontier threshold from tape's own pixel-sensed place distribution (no hardcoded game numbers)
+    pl_vals = np.array([x[1] for x in raw if x[1] > 0], dtype=np.int64)
+    high_thr = max(min_pl, int(np.quantile(pl_vals, 0.90)) if len(pl_vals) else 1)
+    tier_front = [x for x in raw if x[2] == "front" or x[1] >= high_thr]
+    tier_event = [x for x in raw if (x[3].get("hurt") or x[3].get("cut") or x[3].get("obj") or x[3].get("wonder", 0) > 0) and x not in tier_front]
+    tier_gen = [raw[int(i)] for i in rng.integers(len(raw), size=min(len(raw), 320))]
+    rng.shuffle(tier_front)
+    tier_front.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    rng.shuffle(tier_event)
+    rng.shuffle(tier_gen)
+
+    pool_cap = max(4 * a.n, 160) if getattr(a, "active", 1) else 2 * a.n
+    quotas = [
+        (tier_front, int(round(pool_cap * 0.60))),
+        (tier_event, int(round(pool_cap * 0.25))),
+        (tier_gen, pool_cap),
+    ]
     clips, embs = [], []
-    need = 2 * a.n
-    for prio, actor, tp, shots, b, t in mix_pool:
-        if len(clips) >= need:
-            break
-        rows = np.arange(t - span, t + 1) % tp.c
-        if not bool(np.asarray(tp.lit[rows, b]).mean() > 0.85):
-            continue
-        tk = tp.frames(rows, b)
-        emb = Reader.see(torch.as_tensor(tk[-1:]).to(a.device))
-        if len(reader) > 0 and reader.pause_prob_emb(emb)[0] > 0.5:
-            continue
-        emb_cpu = emb[0].cpu()
-        if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.94:
-            continue
-        fs = frames(shots, b, [t - STEP * j for j in range(FRAMES - 1, -1, -1)])
-        if fs is None:
-            continue
-        embs.append(emb_cpu)
-        clips.append({"prio": prio, "actor": actor.name, "body": b, "t": t, "fs": fs, "tok": tk,
-                      "pad": np.asarray(tp.pad[rows, b]), "sc": np.asarray(tp.sc[rows, b]), "first": np.asarray(tp.first[rows, b])})
-    # Pair clips with mixed frontier/general contrast (different clips, shuffled A/B order)
-    pairs = []
-    for i in range(0, len(clips) - 1, 2):
-        pairs.append((clips[i], clips[i + 1]))
-    if not pairs:
+    seen_pos = set()
+
+    def _collect(bucket, target_total):
+        for prio, r_est, kind, meta in bucket:
+            if len(clips) >= target_total or len(clips) >= pool_cap:
+                break
+            actor, b, t = meta["actor"], meta["b"], meta["t"]
+            pos_key = (actor.name, b, t // (STEP * 4))
+            if pos_key in seen_pos:
+                continue
+            if kind == "tape":
+                tp = meta["tp"]
+                rows = np.arange(t - span, t + 1) % tp.c
+                if not bool(np.asarray(tp.lit[rows, b]).mean() > 0.85):
+                    continue
+                tk = tp.frames(rows, b)
+                pad_c = np.asarray(tp.pad[rows, b])
+                sc_c = np.asarray(tp.sc[rows, b])
+                fst_c = np.asarray(tp.first[rows, b])
+            else:
+                try:
+                    with np.load(meta["file"]) as z:
+                        mlen = len(z["lit"])
+                        idx_end = (mlen - 1) - (meta["at"] - t)
+                        if idx_end < span or idx_end >= mlen:
+                            continue
+                        sl = slice(idx_end - span, idx_end + 1)
+                        if not bool(np.asarray(z["lit"][sl]).mean() > 0.85):
+                            continue
+                        tk = np.asarray(z["tok"][sl])
+                        pad_c = np.asarray(z["pad"][sl])
+                        sc_c = np.asarray(z["sc"][sl])
+                        fst_c = np.asarray(z["first"][sl])
+                except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                    continue
+
+            emb = Reader.see(torch.as_tensor(tk[-1:]).to(dev))
+            if len(reader) > 0 and float(reader.pause_prob_emb(emb)[0]) > 0.5:
+                continue
+            r_read = r_est
+            if len(reader) > 0:
+                soft_r, off_r, _, paused_r = reader.read(torch.as_tensor(tk[-1:]).to(dev), return_paused=True)
+                if bool(paused_r[0]):
+                    continue
+                if float(off_r[0]) < 0.5:
+                    r_read = max(r_read, int(round(float(soft_r[0]))))
+            emb_cpu = emb[0].cpu()
+            if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.94:
+                continue
+            fs = frames(meta["shots"], b, [t - STEP * j for j in range(FRAMES - 1, -1, -1)])
+            if fs is None:
+                continue
+            seen_pos.add(pos_key)
+            embs.append(emb_cpu)
+            clips.append({
+                "prio": float(max(prio, r_read)),
+                "place": int(r_read),
+                "src": kind,
+                "actor": actor.name,
+                "body": int(b),
+                "t": int(t),
+                "fs": fs,
+                "tok": tk,
+                "pad": pad_c,
+                "sc": sc_c,
+                "first": fst_c,
+                "emb": emb_cpu,
+            })
+
+    target_cum = 0
+    for bucket, quota in quotas:
+        target_cum = min(pool_cap, target_cum + quota) if quota < pool_cap else pool_cap
+        _collect(bucket, target_cum)
+    # Top up from tier_front if earlier buckets had fewer than pool_cap
+    if len(clips) < pool_cap:
+        _collect(tier_front, pool_cap)
+    return clips
+
+
+def prefs(a):
+    """Sample pairs of short temporal clips from a run's own tapes & frontier clips (zero telemetry, H1/H6),
+    actively ranked by `PrefEnsemble` epistemic disagreement `std(p_k)` (H7: Astra calls fall as ensemble agrees).
+    Supports `--dry 1` preview mode and safe `.lock`-protected atomic filing into `--prefs-dir`."""
+    from couch.agent.s2 import S2
+    run, store, out = Path(a.run), Path(a.store), Path(a.prefs_dir)
+    dry = bool(getattr(a, "dry", 0))
+    if not dry:
+        out.mkdir(parents=True, exist_ok=True)
+    goal = json.load(open(store / "goal.json"))
+    cfg = load(a.game)
+    dev = torch.device(a.device)
+    reader = Reader(store, dev)
+    reader.scan()
+    span = STEP * FRAMES  # 80 ticks = 8.0s clip window for temporal h_t scoring
+    rng = np.random.default_rng(a.seed)
+
+    # Load trunk network if available (for wonders bonus + active PrefEnsemble scoring)
+    net_path = Path(a.ckpt) if getattr(a, "ckpt", "") else (Path(a.net) if getattr(a, "net", "") else (run / "pool" / "policy.pt"))
+    net = read_net(net_path, dev) if net_path.exists() else None
+
+    clips = _mine_pref_clips(run, reader, net, dev, span, a, rng)
+    if len(clips) < 2:
         raise SystemExit("no clean unpaused clip pairs assembled for prefs")
+
+    active_info = {"mode": "heuristic_mix"}
+    pairs = []
+    use_active = bool(getattr(a, "active", 1)) and net is not None
+    if use_active:
+        ens = None
+        pref_ckpt = getattr(a, "pref_ckpt", "")
+        if pref_ckpt and Path(pref_ckpt).exists():
+            ens, _ = load_pref_ensemble(pref_ckpt, device=dev)
+            active_info["ens_source"] = str(pref_ckpt)
+        else:
+            pstore = PrefStore(out)
+            pstore.scan(goal=goal["star"])
+            if len(pstore) >= 12:
+                clips_a = [{"tok": it["tok_a"], "pad": it["pad_a"], "sc": it["sc_a"], "first": it["first_a"]} for it in pstore.items]
+                clips_b = [{"tok": it["tok_b"], "pad": it["pad_b"], "sc": it["sc_b"], "first": it["first_b"]} for it in pstore.items]
+                ha, acta = encode_clips_with_net(net, clips_a, dev, reader=reader)
+                hb, actb = encode_clips_with_net(net, clips_b, dev, reader=reader)
+                ys = np.array([it["y"] for it in pstore.items], dtype=np.float32)
+                keys = [it["name"] for it in pstore.items]
+                ens, fit_st = fit_pref_ensemble(ha, acta, hb, actb, ys, keys=keys, d=net.d, device=dev, seed=a.seed)
+                active_info["ens_source"] = f"fitted_on_{len(pstore)}_pairs"
+                active_info["ens_train_acc"] = round(float(fit_st.get("pref_acc", 0.0)), 3)
+            else:
+                # Cold start: untrained randomized-prior ensemble still provides diversity/epistemic ranking
+                ens = PrefEnsemble(d=net.d, seed=a.seed).to(dev).eval()
+                active_info["ens_source"] = "cold_start_prior"
+
+        h_cands, act_cands = encode_clips_with_net(net, clips, dev, reader=reader)
+        with torch.no_grad():
+            L = min(len(h) for h in h_cands)
+            hs = torch.stack([h[-L:] for h in h_cands]).to(dev)
+            ms = torch.stack([m[-L:] for m in act_cands]).to(dev)
+            clip_scores = ens.score_clip_states(hs, ms)  # [M, K]
+        clip_embs = torch.stack([c["emb"] for c in clips])
+        clip_prios = np.array([c["prio"] for c in clips], dtype=np.float32)
+        min_dis = float(getattr(a, "min_disagree", 0.03))
+        sel = ActiveQuerySelector(ens, min_disagree=min_dis, max_uses_per_clip=1)
+        ranked, sel_sum = sel.rank_pairs(clip_scores, clip_embs=clip_embs, clip_prios=clip_prios, n_select=a.n, rng=rng, frontier_frac=0.80, within_frontier_frac=0.50)
+        active_info |= {"mode": "active_epistemic"} | sel_sum
+        pairs = [(clips[i], clips[j], info) for i, j, info in ranked]
+    else:
+        for i in range(0, min(len(clips) - 1, 2 * a.n), 2):
+            pairs.append((clips[i], clips[i + 1], {"std_p": 0.0, "mean_p": 0.5, "bald_mi": 0.0, "prio": max(clips[i]["prio"], clips[i + 1]["prio"])}))
+
+    per_call = 6  # 6 pairs = 12 rows per call
+    max_calls = int(getattr(a, "max_calls", 12))
+    if max_calls > 0:
+        pairs = pairs[: max_calls * per_call]
+
+    pl_hist = {}
+    src_hist = {}
+    both_high = 0
+    for ca, cb, _ in pairs:
+        for c in (ca, cb):
+            pl_hist[str(c["place"])] = pl_hist.get(str(c["place"]), 0) + 1
+            src_hist[c["src"]] = src_hist.get(c["src"], 0) + 1
+        if ca["place"] >= 24 and cb["place"] >= 24:
+            both_high += 1
+
+    preview_meta = {
+        "clips_mined": len(clips),
+        "pairs_selected": len(pairs),
+        "estimated_calls": -(-len(pairs) // per_call) if pairs else 0,
+        "both_frontier_ge24_pairs": both_high,
+        "place_hist": dict(sorted(pl_hist.items(), key=lambda kv: int(kv[0]))),
+        "source_hist": src_hist,
+        "active": active_info,
+    }
+    if not pairs:
+        print(json.dumps(preview_meta | {"note": "ensemble already agrees below min_disagree; 0 Astra calls needed (H7)"}, indent=1), flush=True)
+        return
+
+    if dry:
+        pdir = Path(getattr(a, "preview_dir", "") or "/tmp/swarm_pref_coach/dry_preview")
+        pdir.mkdir(parents=True, exist_ok=True)
+        for idx_p, (ca, cb, info) in enumerate(pairs[:12]):
+            im = sheet([ca["fs"], cb["fs"]], first=2 * idx_p + 1)
+            cv2.putText(im, f"P{idx_p + 1} std={info['std_p']:.3f} pA={info['mean_p']:.2f} pl=({ca['place']},{cb['place']}) src=({ca['src']},{cb['src']})",
+                        (60, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2, cv2.LINE_AA)
+            cv2.imwrite(str(pdir / f"pair_{idx_p + 1:02d}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+        print(json.dumps(preview_meta | {"dry": True, "preview_dir": str(pdir)}, indent=1), flush=True)
+        return
+
     s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(out / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
-    jobs, per_call = [], 6  # 6 pairs = 12 rows per call
+    jobs = []
     for i in range(0, len(pairs), per_call):
         part = pairs[i:i + per_call]
-        rows_fs = [c["fs"] for pair in part for c in pair]
+        rows_fs = [c["fs"] for ca, cb, _ in part for c in (ca, cb)]
         imgs = [sheet(rows_fs[j:j + 2], first=j + 1) for j in range(0, len(rows_fs), 2)]
         jobs.append((part, s2.ask(pref_question(cfg["teach"]["context"], goal, len(part)), imgs, schema=PREF_SCHEMA, key=f"prefs{i // per_call}", scale=1, timeout=900)))
     try:
         answers = [(part, (f.result() or {}).get("pairs", [])) for part, f in jobs]
-        meta = {"time": time.strftime("%F %T"), "pairs_asked": len(pairs), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()}
+        meta = {"time": time.strftime("%F %T"), "pairs_asked": len(pairs), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()} | preview_meta
     finally:
         s2.close()
-    stamp, saved = time.strftime("%m%d%H%M%S"), 0
-    for ci, (part, ans_rows) in enumerate(answers):
-        for e in ans_rows:
-            pi = int(e["pair"]) - 1
-            if not (0 <= pi < len(part)) or e["winner"] == "tie":
-                continue
-            ca, cb = part[pi]
-            y = float(e["strength"]) * (1.0 if e["winner"] == "A" else -1.0)
-            fname = f"pref-{stamp}-{ci:02d}-{pi:02d}-{ca['actor']}_b{ca['body']}_vs_{cb['actor']}_b{cb['body']}.npz"
-            save(out / fname, tok_a=ca["tok"], pad_a=ca["pad"], sc_a=ca["sc"], first_a=ca["first"],
-                 tok_b=cb["tok"], pad_b=cb["pad"], sc_b=cb["sc"], first_b=cb["first"],
-                 y=np.float32(y), goal=goal["star"], why=e["why"])
-            saved += 1
-    meta["saved"] = saved
-    with open(out / "prefs.jsonl", "a") as fh:
-        fh.write(json.dumps(meta) + "\n")
+    stamp, saved, ties = time.strftime("%m%d%H%M%S"), 0, 0
+    with locked(out):
+        for ci, (part, ans_rows) in enumerate(answers):
+            for e in ans_rows:
+                pi = int(e["pair"]) - 1
+                if not (0 <= pi < len(part)):
+                    continue
+                if e["winner"] == "tie":
+                    ties += 1
+                    continue
+                ca, cb, info = part[pi]
+                y = float(e["strength"]) * (1.0 if e["winner"] == "A" else -1.0)
+                fname = f"pref-{stamp}-{ci:02d}-{pi:02d}-{ca['actor']}_b{ca['body']}_vs_{cb['actor']}_b{cb['body']}.npz"
+                save(out / fname, tok_a=ca["tok"], pad_a=ca["pad"], sc_a=ca["sc"], first_a=ca["first"],
+                     tok_b=cb["tok"], pad_b=cb["pad"], sc_b=cb["sc"], first_b=cb["first"],
+                     y=np.float32(y), goal=goal["star"], why=e["why"], source=str(active_info["mode"]),
+                     std_p=np.float32(info["std_p"]), place_a=np.int16(ca["place"]), place_b=np.int16(cb["place"]))
+                saved += 1
+        meta["saved"] = saved
+        meta["ties"] = ties
+        with open(out / "prefs.jsonl", "a") as fh:
+            fh.write(json.dumps(meta) + "\n")
     print(json.dumps(meta, indent=1), flush=True)
 
 
@@ -1631,6 +1930,13 @@ if __name__ == "__main__":
     ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise", "prefs"))
     ap.add_argument("--hints-dir", default=str(REPO / "runs/core/one/hints"), help="advise: folder where exploration hint .npz files are written")
     ap.add_argument("--prefs-dir", default=str(REPO / "runs/core/one/prefs"), help="prefs: folder where pairwise temporal preference clips .npz are written")
+    ap.add_argument("--pref-ckpt", default="", help="prefs: optional saved PrefEnsemble checkpoint for active epistemic-disagreement selection")
+    ap.add_argument("--active", type=int, default=1, help="prefs: 1 uses PrefEnsemble epistemic disagreement std(p_k) to actively rank clip pairs (H7)")
+    ap.add_argument("--min-disagree", type=float, default=0.03, help="prefs: minimum ensemble epistemic disagreement std(p_k) required to query teacher (H7)")
+    ap.add_argument("--include-front", type=int, default=1, help="prefs: 1 also mines H1-clean learner frontier clips from run/learn/learn.jsonl -> pool/front")
+    ap.add_argument("--frontier-min-place", type=int, default=0, help="prefs: optional minimum pixel-sensed place to prioritize in frontier clip mining")
+    ap.add_argument("--max-calls", type=int, default=12, help="prefs: hard safety cap on teacher API calls per invocation (6 pairs/call)")
+    ap.add_argument("--preview-dir", default="", help="prefs: directory where --dry 1 preview contact sheets are saved")
     ap.add_argument("--target-places", default="", help="advise: comma-separated ladder place numbers to sample moments from (empty: auto-select top frontier)")
     ap.add_argument("--hint-thresh", type=float, default=0.78, help="advise: cosine similarity threshold for hint activation")
     ap.add_argument("--refine", type=int, default=0, help="loop: accepted and ignored (the ladder is rewritten between legs, coach.py debrief, never under a running learner)")
