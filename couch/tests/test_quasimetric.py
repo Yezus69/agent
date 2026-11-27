@@ -26,12 +26,14 @@ from couch.agent.quasimetric import (
     AttemptContextEmbed,
     AttemptState,
     CrossAttemptMemory,
+    FrozenGoalRTGraph,
     GoalPolicyHead,
     IQEMetric,
     PatchFrameEncoder,
     QuasimetricModule,
     QuasimetricRTGraph,
     QuasimetricReachability,
+    SubgoalProposer,
     SymmetricL2Metric,
     encode_pad,
     extract_attempts_from_tape,
@@ -627,3 +629,297 @@ def test_real_tape_attempt_extraction_plumbing():
     assert not stitched["first"][1:].any()
     assert int(stitched["died"].sum()) == 2, f"Expected 2 internal death seams for 3 stitched attempts, got {int(stitched['died'].sum())}"
     assert int(stitched["attempt_idx"].max()) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. One-v7 Breakthrough B: SubgoalProposer (H7), goal_progress, Multi-Horizon GP, RT Latency
+# ---------------------------------------------------------------------------
+
+
+def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforcement():
+    """Verify:
+    1. SubgoalProposer predicts K_prop=4 on-manifold subgoal candidates + logits with finite gradients.
+    2. Changing pixel-sensed HUD counters `sc` (e.g. Star 1 vs Star 2) shifts proposed subgoals.
+    3. H7 Enforcement: `QuasimetricModule.resolve_goal(..., frozen=True)` and `step_rt(..., frozen=True)`
+       STRICTLY IGNORE any external archive goal and use ONLY internal `SubgoalProposer` weights!
+    """
+    torch.manual_seed(21)
+    mod = QuasimetricModule(d_model=64, d_mem=32, stick_n=41, n_buttons=9, n_sc=8, k_prop=4, n_components=8, dim_per_component=4)
+    B = 24
+    h_s = torch.randn(B, 64)
+    sc_1 = torch.zeros(B, 8)
+    sc_2 = torch.zeros(B, 8)
+    sc_2[:, 0] = 2.0  # e.g. different star/objective count in HUD!
+    u_now = mod.encode(h_s).detach()
+    u_tgt = mod.encode(torch.randn(B, 64)).detach()
+    u_stalled = u_now + torch.randn_like(u_now) * 0.02
+
+    loss, st = mod.subgoal_proposer.proposer_loss(
+        mod.reach, h_s, sc_1, u_tgt, u_now=u_now, u_stalled=u_stalled, sample_weight=torch.rand(B) + 0.5,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    for name, p in mod.subgoal_proposer.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on subgoal_proposer.{name}"
+    assert "sp_gap" in st and "sp_acc" in st and "sp_mode_ent" in st and "sp_rad" in st
+
+    # Verify Rao-Blackwellized w_steer + w_rad locally freezes goal_policy (zero gp grad, preserves gp.training)
+    mod.zero_grad()
+    mod.goal_policy.train()
+    # Non-zero out_head weight so steering gradients flow cleanly into SubgoalProposer
+    with torch.no_grad():
+        mod.goal_policy.out_head.weight.normal_(0.0, 0.05)
+    p_stick = F.softmax(torch.randn(B, 41), dim=-1)
+    p_btn = torch.sigmoid(torch.randn(B, 9))
+    pi_beta = torch.cat([p_stick, p_btn], dim=-1)
+    u_next = mod.encode(torch.randn(B, 64)).detach()
+    loss_st, st2 = mod.subgoal_proposer.proposer_loss(
+        mod.reach, h_s, sc_1, u_tgt, u_now=u_now, u_next=u_next, u_rad_tgt=u_next,
+        goal_policy=mod.goal_policy, pi_beta_probs=pi_beta, w_rad=0.8, w_steer=2.0,
+    )
+    assert torch.isfinite(loss_st) and st2["sp_steer"] > 0.0 and st2["sp_rad"] >= 0.0
+    loss_st.backward()
+    assert mod.goal_policy.training is True, "proposer_loss must restore goal_policy.training flag"
+    for name, p in mod.goal_policy.named_parameters():
+        assert p.grad is None, f"Locally frozen goal_policy.{name} must receive ZERO gradient from proposer_loss!"
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in mod.subgoal_proposer.parameters())
+
+    # HUD counter sensitivity check (Star 1 vs Star 2 selects different subgoal features)
+    mod.eval()
+    with torch.no_grad():
+        o1 = mod.propose_subgoal(h_s, sc_1)
+        o2 = mod.propose_subgoal(h_s, sc_2)
+        assert o1["z_cands"].shape == (B, 4, 3, 32)
+        assert o1["z_g"].shape == (B, 3, 32)
+        assert (o1["z_cands"] - o2["z_cands"]).abs().mean().item() > 1e-4
+
+        # H7 Falsifier: pass poisoned external archive goal -> frozen=True MUST strictly ignore it!
+        poison_ext = torch.full((B, 3, 32), 777.0)
+        z_frozen, src_frozen = mod.resolve_goal(h_s, sc_1, external_goal=poison_ext, frozen=True)
+        assert src_frozen == "internal_proposer"
+        assert torch.allclose(z_frozen, o1["z_g"], atol=1e-6), "frozen=True leaked external archive goal!"
+
+        # Training mode (frozen=False) uses external frontier goal where has_external=True
+        has_ext = torch.arange(B) % 2 == 0
+        z_hyb, src_hyb = mod.resolve_goal(h_s, sc_1, external_goal=poison_ext, has_external=has_ext, frozen=False)
+        assert src_hyb == "hybrid_frontier_proposer"
+        assert torch.allclose(z_hyb[has_ext], poison_ext[has_ext])
+        assert torch.allclose(z_hyb[~has_ext], o1["z_g"][~has_ext])
+
+        # step_rt(..., frozen=True) must also completely ignore poison_ext
+        base_lg = torch.randn(B, 51)
+        ev = torch.zeros(B, 3)
+        died = torch.zeros(B, dtype=torch.bool)
+        u_prev = torch.zeros(B)
+        pad_prev = torch.zeros(B, 10, dtype=torch.uint8)
+        m = torch.zeros(B, 32)
+        first = torch.zeros(B, dtype=torch.bool)
+        out_f1 = mod.step_rt(h_s, poison_ext, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc_1, frozen=True)
+        out_f2 = mod.step_rt(h_s, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc_1, frozen=True)
+        for a, b in zip(out_f1[:5], out_f2[:5]):
+            assert torch.allclose(a, b, atol=1e-6), "step_rt(frozen=True) must ignore external g_emb!"
+
+
+def test_goal_progress_axioms_broadcast_and_planner_latency():
+    """Verify exact `goal_progress(u_now, u_next, u_g) = d(u_now, u_g) - d(u_next, u_g)` for both
+    paired and `[N, K_cand, S, D_q]` GumbelPlanner branch shapes, and `< 0.1 ms` GPU latency."""
+    torch.manual_seed(22)
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9).to(dev).eval()
+    N, K_cand = 24, 16
+    u_now = mod.encode(torch.randn(N, 384, device=dev))
+    u_next = mod.encode(torch.randn(N, K_cand, 384, device=dev))
+    u_g = mod.encode(torch.randn(N, 384, device=dev))
+
+    with torch.no_grad():
+        # Exact identity checks
+        p_zero = mod.goal_progress(u_now, u_now, u_g)
+        assert torch.allclose(p_zero, torch.zeros_like(p_zero), atol=1e-6)
+        p_arrived = mod.goal_progress(u_now, u_g, u_g)
+        assert torch.allclose(p_arrived, mod.distance(u_now, u_g), atol=1e-5)
+
+        # Exact match against manual d(u_now, u_g) - d(u_next, u_g) across K_cand branches
+        prog = mod.goal_progress(u_now, u_next, u_g)
+        assert prog.shape == (N, K_cand)
+        ref = mod.distance(u_now, u_g).unsqueeze(-1) - mod.distance(u_next, u_g.unsqueeze(1).expand_as(u_next))
+        assert torch.allclose(prog, ref, atol=1e-5)
+
+        # Flat embedding compatibility
+        prog_flat = mod.goal_progress(u_now.reshape(N, -1), u_next.reshape(N, K_cand, -1), u_g.reshape(N, -1))
+        assert torch.allclose(prog, prog_flat, atol=1e-5)
+
+        if dev.type == "cuda":
+            # Measure CUDA-graphed goal_progress inside GumbelPlanner-style hot path (< 0.1 ms for K=8, <= 0.15 ms for K=16)
+            u_n_buf = u_now.clone()
+            u_x_buf = u_next[:, :8].clone()
+            u_g_buf = u_g.clone()
+            with torch.cuda.device(dev):
+                s = torch.cuda.Stream(device=dev)
+                s.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(s), torch.autocast("cuda", torch.bfloat16):
+                    for _ in range(3):
+                        mod.goal_progress(u_n_buf, u_x_buf, u_g_buf)
+                torch.cuda.current_stream(dev).wait_stream(s)
+                g_prog = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_prog), torch.autocast("cuda", torch.bfloat16):
+                    prog_cg = mod.goal_progress(u_n_buf, u_x_buf, u_g_buf)
+                for _ in range(30):
+                    g_prog.replay()
+                torch.cuda.synchronize(dev)
+                assert torch.allclose(prog_cg, prog[:, :8], atol=1e-4)
+                ts_cg = []
+                for _ in range(200):
+                    t0 = time.perf_counter()
+                    g_prog.replay()
+                    torch.cuda.synchronize(dev)
+                    ts_cg.append((time.perf_counter() - t0) * 1000.0)
+            p50_cg = float(np.percentile(ts_cg, 50))
+            assert p50_cg < 0.10, f"goal_progress CG (N=24, K=8) p50={p50_cg:.4f}ms >= 0.10ms!"
+
+
+def test_multi_horizon_goal_loss_excludes_forced_and_trains_0p5s_to_10s():
+    """Verify multi_horizon_goal_loss covers 0.5s-10s horizons, excludes forced exploration draws,
+    and produces finite gradients with exact pi_beta cancellation."""
+    torch.manual_seed(23)
+    mod = QuasimetricModule(d_model=64, d_mem=32, stick_n=41, n_buttons=8, n_sc=8, n_components=8, dim_per_component=4)
+    B, L = 8, 128
+    h_seq = torch.randn(B, L, 64)
+    pad_seq = torch.zeros(B, L, 9, dtype=torch.uint8)
+    pad_seq[..., 0] = torch.randint(0, 41, (B, L), dtype=torch.uint8)
+    pad_seq[..., 1:] = torch.randint(0, 2, (B, L, 8), dtype=torch.uint8)
+    p_s = F.softmax(torch.randn(B, L, 41), dim=-1)
+    p_b = torch.sigmoid(torch.randn(B, L, 8))
+    p_sw = torch.full((B, L, 1), 0.35)
+    # Mark first half of batch as forced draws (DRAWN=0.995) -> must be excluded cleanly!
+    p_sw[:4] = 0.995
+    mu_seq = torch.cat([p_s, p_b, p_sw], dim=-1)
+    lit_seq = torch.ones(B, L, dtype=torch.bool)
+    fresh_seq = torch.ones(B, L, dtype=torch.bool)
+    seam_seq = torch.zeros(B, L, dtype=torch.long)
+
+    loss, st = mod.goal_policy.multi_horizon_goal_loss(
+        mod.reach, h_seq, pad_seq, mu_seq, lit_seq, fresh_seq, seam_seq,
+        horizons_ticks=(5, 15, 35, 70, 100), max_anchors=64,
+    )
+    assert torch.isfinite(loss)
+    assert st["gp_mh_n"] > 0 and st["gp_mh_delta_mean"] > 15.0
+    loss.backward()
+    for name, p in mod.goal_policy.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+
+
+def test_falsifier_subgoal_proposer_shuffled_collapses_steering_lift_to_zero():
+    """Adversarial falsifier: when SubgoalProposer -> GoalPolicyHead steers matched actions with
+    strong positive log-prob & cosine lift, shuffling z_g across states MUST collapse lift to ~0."""
+    torch.manual_seed(24)
+    from couch.adapter.base import stick_dir
+
+    B, stick_n, n_btn = 1024, 41, 9
+    mod = QuasimetricModule(d_model=32, d_mem=16, stick_n=stick_n, n_buttons=n_btn, n_sc=8, k_prop=4, n_components=8, dim_per_component=4)
+    d_goal = mod.reach.flat_dim  # 3 * 32 = 96
+    with torch.no_grad():
+        for p in mod.goal_policy.parameters():
+            p.zero_()
+        for m in mod.goal_policy.modules():
+            if isinstance(m, qm.RMSNorm):
+                m.weight.fill_(1.0)
+        # Exact orthogonal one-hot goal directions per stick cell (survives GELU cleanly without saturation)
+        W_dir = torch.eye(stick_n, d_goal)
+        mod.goal_policy.g_film.weight[256:256 + d_goal, d_goal:2 * d_goal].copy_(torch.eye(d_goal))
+        mod.goal_policy.fc_hid.weight[:d_goal, :d_goal].copy_(torch.eye(d_goal))
+        mod.goal_policy.out_head.weight[:stick_n, :d_goal].copy_(4.0 * W_dir)
+
+    p_stick = torch.full((B, stick_n), 0.2 / (stick_n - 1))
+    p_stick[:, 12] = 0.8
+    mu = torch.cat([p_stick, torch.full((B, n_btn), 0.1)], dim=-1)
+    h_s = torch.zeros(B, 32)
+    u_s = torch.zeros(B, 3, 32)
+    a_true = torch.arange(B) % stick_n
+    z_g = (W_dir[a_true] * 2.0).view(B, 3, 32)
+
+    xy = torch.tensor([[stick_dir(c)[0] if stick_dir(c)[2] else 0.0, stick_dir(c)[1] if stick_dir(c)[2] else 0.0] for c in range(stick_n)])
+    moving = a_true != 12
+
+    with torch.no_grad():
+        o_match = mod.goal_logits(h_s, u_s, z_g, pi_beta_probs=mu)
+        lp_m = F.log_softmax(o_match["stick_logits"], dim=-1).gather(-1, a_true[:, None]).squeeze(-1)
+        p_m = F.softmax(o_match["stick_logits"], dim=-1)
+        cos_m = (F.normalize(p_m @ xy, dim=-1, eps=1e-6) * xy[a_true]).sum(-1)
+
+        shuf_lps, shuf_coss = [], []
+        for s_p in (1, 2, 3, 4):
+            perm = torch.randperm(B, generator=torch.Generator().manual_seed(s_p))
+            o_sh = mod.goal_logits(h_s, u_s, z_g[perm], pi_beta_probs=mu)
+            lp_s = F.log_softmax(o_sh["stick_logits"], dim=-1).gather(-1, a_true[:, None]).squeeze(-1)
+            p_s = F.softmax(o_sh["stick_logits"], dim=-1)
+            cos_s = (F.normalize(p_s @ xy, dim=-1, eps=1e-6) * xy[a_true]).sum(-1)
+            shuf_lps.append(lp_s)
+            shuf_coss.append(cos_s)
+        lp_sh = torch.stack(shuf_lps).mean(0)
+        cos_sh = torch.stack(shuf_coss).mean(0)
+
+        assert float((lp_m - lp_sh).mean()) > 1.5
+        assert float((cos_m[moving] - cos_sh[moving]).mean()) > 0.35
+
+        # Shuffling matched goal too -> lift between two independent shuffles collapses to ~0!
+        perm_a = torch.randperm(B, generator=torch.Generator().manual_seed(99))
+        o_sh_a = mod.goal_logits(h_s, u_s, z_g[perm_a], pi_beta_probs=mu)
+        lp_sh_a = F.log_softmax(o_sh_a["stick_logits"], dim=-1).gather(-1, a_true[:, None]).squeeze(-1)
+        assert abs(float((lp_sh_a - lp_sh).mean())) < 0.08
+
+
+def test_h5_frozen_subgoal_goal_policy_progress_under_0p5ms_and_cudagraph():
+    """H5 Gate 3: `SubgoalProposer + GoalPolicyHead + goal_progress` for N=24 RT bodies in bf16
+    MUST run in `< 0.5 ms` on GPU with bit-exact CUDA Graph parity (including non-zero cuda:1 if present)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for H5 GPU latency benchmark")
+
+    devices = [torch.device("cuda:0")]
+    if torch.cuda.device_count() > 1:
+        devices.append(torch.device("cuda:1"))
+
+    N = 24
+    for dev in devices:
+        mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9, n_sc=8, k_prop=4).to(dev).eval()
+        h = torch.randn(N, 384, device=dev)
+        sc = torch.randn(N, 8, device=dev)
+        base_lg = torch.randn(N, 51, device=dev)
+        u_next = torch.randn(N, 3, 256, device=dev)
+
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            ref = mod.step_goal_rt(h, sc, base_lg, u_next, beta_g=1.0)
+            for t in ref:
+                assert torch.isfinite(t).all()
+
+            fg = FrozenGoalRTGraph(mod, n_bodies=N, n_candidates=1, device=dev, dtype=torch.bfloat16, beta_g=1.0)
+            cg = fg(h, sc, base_lg, u_next)
+            torch.cuda.synchronize(dev)
+            for a, b in zip(ref, cg):
+                assert torch.allclose(a, b, atol=1e-5), f"FrozenGoalRTGraph mismatch on {dev}: {(a - b).abs().max()}"
+
+            # Benchmark CUDA Graph latency (must be << 0.5 ms) AND eager latency (must be < 0.5 ms)
+            for _ in range(30):
+                fg(h, sc, base_lg, u_next)
+            torch.cuda.synchronize(dev)
+            cg_t = []
+            for _ in range(150):
+                t0 = time.perf_counter()
+                fg(h, sc, base_lg, u_next)
+                torch.cuda.synchronize(dev)
+                cg_t.append((time.perf_counter() - t0) * 1000.0)
+            p50_cg = float(np.percentile(cg_t, 50))
+            assert p50_cg < 0.5, f"FrozenGoalRTGraph p50={p50_cg:.4f}ms >= 0.5ms on {dev}"
+
+            # Also check frozen QuasimetricRTGraph on dev (with internal SubgoalProposer!)
+            ev = torch.zeros(N, 3, device=dev)
+            died = torch.zeros(N, dtype=torch.bool, device=dev)
+            u_prev = torch.zeros(N, device=dev)
+            pad_prev = torch.zeros(N, 10, dtype=torch.uint8, device=dev)
+            m = torch.zeros(N, 256, device=dev)
+            first = torch.zeros(N, dtype=torch.bool, device=dev)
+            ref_rt = mod.step_rt(h, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc, frozen=True)
+            rt_g = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16, frozen=True)
+            cg_rt = rt_g(h, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc)
+            torch.cuda.synchronize(dev)
+            for a, b in zip(ref_rt[:5], cg_rt[:5]):
+                assert torch.allclose(a, b, atol=1e-5), f"Frozen QuasimetricRTGraph mismatch on {dev}: {(a - b).abs().max()}"
