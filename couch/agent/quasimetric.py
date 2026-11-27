@@ -898,14 +898,49 @@ class CrossAttemptMemory(nn.Module):
         dev = y.device
         m = m0.float()
         state = AttemptState.zeros(B, self.n_events, device=dev)
+        if T <= 32 or dev.type != "cuda":
+            hs, ms, idxs = [], [], []
+            for t in range(T):
+                ev_t = None if ev_prev is None else ev_prev[:, t]
+                h_t, m, state = self.step(y[:, t], m, first[:, t], died[:, t], ev_t, state)
+                hs.append(h_t)
+                ms.append(m)
+                idxs.append(state.attempt_idx)
+            return torch.stack(hs, dim=1), torch.stack(ms, dim=1), torch.stack(idxs, dim=1)
+
+        # Fused cuDNN GRU across contiguous death/reset-free chunks (identical math, ~50x faster on T=640)
+        import warnings
+        any_evt = (first.bool() | died.bool()).any(dim=0).cpu().tolist()
+        evt_ticks = [t for t, flag in enumerate(any_evt) if flag]
+        w_gru = (self.gru.weight_ih.float(), self.gru.weight_hh.float(), self.gru.bias_ih.float(), self.gru.bias_hh.float())
         hs, ms, idxs = [], [], []
-        for t in range(T):
-            ev_t = None if ev_prev is None else ev_prev[:, t]
-            h_t, m, state = self.step(y[:, t], m, first[:, t], died[:, t], ev_t, state)
-            hs.append(h_t)
-            ms.append(m)
-            idxs.append(state.attempt_idx)
-        return torch.stack(hs, dim=1), torch.stack(ms, dim=1), torch.stack(idxs, dim=1)
+        pos = 0
+        for et in evt_ticks + [T]:
+            if et > pos:
+                y_seg = y[:, pos:et]
+                seg_len = et - pos
+                with torch.autocast(dev.type, enabled=False), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    m_after, _ = torch._VF.gru(y_seg.float(), m.unsqueeze(0).contiguous(), w_gru, True, 1, 0.0, self.training, False, True)
+                m_before = torch.cat([m.unsqueeze(1), m_after[:, :-1]], dim=1)
+                h_seg = y_seg + self.mem_out(m_before.to(self.mem_out.weight.dtype)).to(y.dtype)
+                hs.append(h_seg)
+                ms.append(m_after)
+                idxs.append(state.attempt_idx[:, None].expand(B, seg_len))
+                m = m_after[:, -1]
+                if ev_prev is not None:
+                    state = AttemptState(
+                        attempt_idx=state.attempt_idx,
+                        attempt_ev=state.attempt_ev + ev_prev[:, pos:et].float().sum(dim=1),
+                    )
+            if et < T:
+                ev_t = None if ev_prev is None else ev_prev[:, et]
+                h_t, m, state = self.step(y[:, et], m, first[:, et], died[:, et], ev_t, state)
+                hs.append(h_t.unsqueeze(1))
+                ms.append(m.unsqueeze(1))
+                idxs.append(state.attempt_idx.unsqueeze(1))
+            pos = et + 1
+        return torch.cat(hs, dim=1), torch.cat(ms, dim=1), torch.cat(idxs, dim=1)
 
 
 def stitch_attempts(

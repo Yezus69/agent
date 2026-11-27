@@ -36,7 +36,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
     back = {arm: [0.0, 0.0, 0] for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
-    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_max", "v", "ret", "act_acc", "rr_loss")}
+    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_max", "v", "ret", "act_acc", "rr_loss", "sp_loss", "sp_mi", "wm_q_loss")}
     v_by_s = {k: [] for k in STREAMS}
     h_chunks, pi_hids, v_hids = [], [], {k: [] for k in STREAMS}
     n = 0
@@ -47,19 +47,20 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         bt = {k: torch.as_tensor(x).to(dev) for k, x in stack_windows([read_window(*p, T, P) for p in picks]).items()}
         bt["fresh"] = bt["fresh"] & ~forced(bt["mu"][..., -1].float())
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-            h, views, prop = unroll(end, bt, P, views=True, return_prop=True)
+            h, views, prop, sp = unroll(end, bt, P, views=True, return_prop=True, return_spatial=True)
             h_chunks.append(h[:, P:P + T:4].float().reshape(-1, end.d).cpu())
-            q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop, return_hids=True)
+            q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop, spatial=sp, return_hids=True)
             pi_hids.append(q["pi_hid"].abs().mean((0, 1)).cpu())
             for sk in STREAMS:
                 v_hids[sk].append(q["v_hids"][sk].abs().mean((0, 1)).cpu())
             for arm in f:
                 st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i),
-                                   shuffle=arm == "shuffled", views=views, prop=prop, r_streams=q["r_streams"])[1]
-                if arm == "true" and "act_acc" in st:
-                    acc["act_acc"].append(st["act_acc"])
-                    if "rr_loss" in st:
-                        acc["rr_loss"].append(st["rr_loss"])
+                                   shuffle=arm == "shuffled", views=views, prop=prop, r_streams=q["r_streams"],
+                                   v_scalar=q["v_scalar"], spatial=sp)[1]
+                if arm == "true":
+                    for dk in ("act_acc", "rr_loss", "sp_loss", "sp_mi", "wm_q_loss"):
+                        if dk in st:
+                            acc[dk].append(st[dk])
                 for k in OUTCOMES:
                     if f"o_{k}" in st:
                         told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * st["o_pairs"], told[arm][k][1] + st[f"o_{k}_rate"] * st["o_pairs"], told[arm][k][2] + st["o_pairs"]]
@@ -69,7 +70,10 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                         f[arm][k][1] += st["f_pairs"]
                 if "hind" in st:
                     back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
-            h0 = unroll(start, bt, P) if start is not None else None
+            if start is not None:
+                h0, sp0 = unroll(start, bt, P, return_spatial=True)
+            else:
+                h0, sp0 = None, None
         mu = bt["mu"][:, P:P + T].float()
         m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :end.stick_n].sum(-1) > 0)
         acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor, end.stick_n)[m & ~forced(mu[..., -1])].cpu())
@@ -79,7 +83,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         acc["btn_m"].append(pb_end.mean(-1)[m].cpu())
         acc["btn_max"].append(pb_end.max(-1).values[m].cpu())
         if start is not None:
-            q0 = parts(start, th, bt, h0.float(), P, prices, gamma, prop=prop)
+            q0 = parts(start, th, bt, h0.float(), P, prices, gamma, prop=prop, spatial=sp0)
             acc["drift"].append(kl_probs(probs(q0["lg"], start.floor, start.stick_n), q["lg"], end.floor, end.stick_n)[m].cpu())
             acc["ent0"].append(entropy(q0["lg"], start.floor, start.stick_n)[m].cpu())
             acc["sw0"].append(policy(q0["lg"], start.floor, start.stick_n)[2][m].cpu())
@@ -120,6 +124,11 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     } | {f"v_{sk}_mean": round(float(np.concatenate(v_by_s[sk]).mean()), 4) for sk in STREAMS}
     if acc["act_acc"]:
         out["world_model"] = {"act_contrast_acc4": round(float(np.mean(acc["act_acc"])), 4), "rr_loss": round(float(np.mean(acc["rr_loss"])), 5) if acc["rr_loss"] else 0.0}
+        if acc["sp_loss"]:
+            out["world_model"] |= {"sp_loss": round(float(np.mean(acc["sp_loss"])), 4), "sp_mi": round(float(np.mean(acc["sp_mi"])), 4)}
+        if acc["wm_q_loss"]:
+            out["world_model"]["wm_q_loss"] = round(float(np.mean(acc["wm_q_loss"])), 4)
+    out["modules"] = {k: bool(end.cfg.get(k, False)) for k in ("spatial", "quasimetric", "pref_ens", "search")}
     # Plasticity & rank health diagnostics
     h_all = torch.cat(h_chunks, 0)
     h_c = h_all - h_all.mean(0)

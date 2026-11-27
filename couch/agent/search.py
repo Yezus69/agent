@@ -62,13 +62,30 @@ from couch.agent.one import (
 def controller_dims(net: nn.Module) -> tuple[int, int, int]:
     """Read `(stick_n, n_buttons, still_cell)` dynamically from `net` for H6 cross-game parity."""
     stick_n = int(getattr(net, "stick_n", DEFAULT_STICK))
-    n_buttons = int(getattr(net, "n_buttons", DEFAULT_NB))
-    still_cell = int(getattr(net, "still", DEFAULT_STILL))
+    n_buttons = int(getattr(net, "n_buttons", getattr(net, "nb", DEFAULT_NB)))
+    still_cell = int(getattr(net, "still", getattr(net, "still_cell", DEFAULT_STILL)))
     if hasattr(net, "roll") and hasattr(net.roll, "input_size"):
         na = int(net.roll.input_size)
         if stick_n + n_buttons != na:
             n_buttons = max(0, na - stick_n)
     return stick_n, n_buttons, still_cell
+
+
+def _has_roll_norm(net: nn.Module) -> bool:
+    rn = getattr(net, "roll_n", None)
+    return rn is not None and not isinstance(rn, nn.Identity)
+
+
+def _roll_init(net: nn.Module, h: torch.Tensor) -> torch.Tensor:
+    if hasattr(net, "roll_init"):
+        return net.roll_init(h)
+    return torch.tanh(net.roll_in(h))
+
+
+def _roll_step(net: nn.Module, s: torch.Tensor, a_onehot: torch.Tensor) -> torch.Tensor:
+    if hasattr(net, "roll_step"):
+        return net.roll_step(s, a_onehot)
+    return net.roll(a_onehot.to(s.dtype), s)
 
 
 def encode_pad(pad: torch.Tensor, stick_n: int, n_buttons: int) -> torch.Tensor:
@@ -106,23 +123,38 @@ def sync_gru_from_cell(roll_cell: nn.GRUCell, device: torch.device, dtype: torch
 
 def pack_guess_weights(
     guess_heads: nn.ModuleList, device: torch.device, dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack `net.guess` (`GUESS` 2-layer GELU MLPs) into contiguous batched-matmul tensors."""
-    w1 = torch.stack([g[0].weight.T for g in guess_heads], dim=0).to(device=device, dtype=dtype).contiguous()
-    b1 = torch.stack([g[0].bias for g in guess_heads], dim=0).unsqueeze(1).to(device=device, dtype=dtype).contiguous()
-    w2 = torch.stack([g[2].weight.T for g in guess_heads], dim=0).to(device=device, dtype=dtype).contiguous()
-    b2 = torch.stack([g[2].bias for g in guess_heads], dim=0).unsqueeze(1).to(device=device, dtype=dtype).contiguous()
+) -> tuple[Any, ...]:
+    """Pack `net.guess` (legacy 3-layer GELU MLPs or One-v6 4-layer RMSNorm+GELU MLPs) into contiguous batched tensors."""
+    lin1 = [g[0] for g in guess_heads]
+    lin2 = [g[-1] for g in guess_heads]
+    w1 = torch.stack([m.weight.T for m in lin1], dim=0).to(device=device, dtype=dtype).contiguous()
+    b1 = torch.stack([m.bias for m in lin1], dim=0).unsqueeze(1).to(device=device, dtype=dtype).contiguous()
+    w2 = torch.stack([m.weight.T for m in lin2], dim=0).to(device=device, dtype=dtype).contiguous()
+    b2 = torch.stack([m.bias for m in lin2], dim=0).unsqueeze(1).to(device=device, dtype=dtype).contiguous()
+    norms = [next((m for m in g[1:-1] if hasattr(m, "weight")), None) for g in guess_heads]
+    if all(n is not None for n in norms):
+        nw = torch.stack([n.weight for n in norms], dim=0).unsqueeze(1).to(device=device, dtype=dtype).contiguous()
+        eps = float(getattr(norms[0], "eps", 1e-6))
+        return w1, b1, w2, b2, nw, eps
     return w1, b1, w2, b2
 
 
 def fused_guess_std(
-    s: torch.Tensor, gw: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    s: torch.Tensor, gw: tuple[Any, ...]
 ) -> torch.Tensor:
     """Compute mean across feature dims of inter-head std across the `net.guess` ensemble in 2 `bmm` ops."""
-    w1, b1, w2, b2 = gw
+    if len(gw) == 6:
+        w1, b1, w2, b2, nw, eps = gw
+    else:
+        w1, b1, w2, b2 = gw
+        nw, eps = None, 1e-6
     k = w1.shape[0]
     sk = s.unsqueeze(0).expand(k, -1, -1)
-    h = F.gelu(torch.bmm(sk, w1) + b1)
+    h = torch.bmm(sk, w1) + b1
+    if nw is not None:
+        hf = h.float()
+        h = (hf * torch.rsqrt(hf.square().mean(dim=-1, keepdim=True) + eps)).to(h.dtype) * nw
+    h = F.gelu(h)
     out = torch.bmm(h, w2) + b2  # [K, M, VIEW]
     return out.float().std(dim=0).mean(dim=-1)  # [M]
 
@@ -333,10 +365,12 @@ class GumbelPlanner(nn.Module):
         self._fast_dtype: torch.dtype | None = None
         self._fast_dev: torch.device | None = None
         self._fast_gru: nn.GRU | None = None
+        self._fast_roll_cell: nn.GRUCell | None = None
+        self._fast_roll_n: nn.Module | None = None
         self._fast_roll_in: nn.Linear | None = None
         self._fast_out_w: torch.Tensor | None = None
         self._fast_out_b: torch.Tensor | None = None
-        self._fast_gw: tuple[torch.Tensor, ...] | None = None
+        self._fast_gw: tuple[Any, ...] | None = None
         self._fast_qw: tuple[torch.Tensor, ...] | None = None
         self._fast_ns: nn.RMSNorm | None = None
         self._fast_nd: nn.RMSNorm | None = None
@@ -352,13 +386,20 @@ class GumbelPlanner(nn.Module):
         self._cg_out: tuple[torch.Tensor, dict[str, torch.Tensor]] | None = None
 
     def sync_fast_cache(self, device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16) -> None:
-        """Pack `net.roll`, `net.guess`, `net.out`, and `q_ens` into contiguous fused RT tensors."""
+        """Pack `net.roll`, `net.roll_n`, `net.guess`, `net.out`, and `q_ens` into contiguous fused RT tensors."""
         dev = device or next(self.net.parameters()).device
         if dev.type == "cpu" and dtype == torch.bfloat16:
             dtype = torch.float32
         self._fast_dev = dev
         self._fast_dtype = dtype
-        self._fast_gru = sync_gru_from_cell(self.net.roll, dev, dtype)
+        if _has_roll_norm(self.net):
+            self._fast_gru = None
+            self._fast_roll_cell = copy.deepcopy(self.net.roll).to(device=dev, dtype=dtype).eval()
+            self._fast_roll_n = copy.deepcopy(self.net.roll_n).to(device=dev, dtype=dtype).eval()
+        else:
+            self._fast_gru = sync_gru_from_cell(self.net.roll, dev, dtype)
+            self._fast_roll_cell = None
+            self._fast_roll_n = None
         self._fast_roll_in = copy.deepcopy(self.net.roll_in).to(device=dev, dtype=dtype).eval()
         death_idx = OUTCOMES.index("death")
         self._fast_out_w = self.net.out.weight[death_idx : death_idx + 1].detach().to(device=dev, dtype=dtype).contiguous()
@@ -381,8 +422,21 @@ class GumbelPlanner(nn.Module):
 
     def _ensure_cache(self, device: torch.device, dtype: torch.dtype) -> None:
         eff_dtype = torch.float32 if (device.type == "cpu" and dtype == torch.bfloat16) else dtype
-        if self._fast_gru is None or self._fast_dev != device or self._fast_dtype != eff_dtype:
+        if (self._fast_gru is None and self._fast_roll_cell is None) or self._fast_dev != device or self._fast_dtype != eff_dtype:
             self.sync_fast_cache(device, eff_dtype)
+
+    def _roll_const_fast(self, a_const: torch.Tensor, s_init: torch.Tensor, steps: int) -> torch.Tensor:
+        """Roll `[M, r_dim]` for `steps` ticks under constant action `[M, na]` (supports both legacy GRU and One-v6 roll_n)."""
+        if self._fast_roll_n is None:
+            a_seq = a_const.unsqueeze(0).repeat(steps, 1, 1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                _, s_out = self._fast_gru(a_seq, s_init.unsqueeze(0).contiguous())
+            return s_out[0]
+        s = s_init
+        for _ in range(steps):
+            s = self._fast_roll_n(self._fast_roll_cell(a_const, s))
+        return s
 
     def _build_root_candidates(
         self,
@@ -502,6 +556,8 @@ class GumbelPlanner(nn.Module):
         h_pred = self.net.roll_h(s_k.float())
         if self.value_fn is not None:
             v_hat = self.value_fn(h_pred, sc).float().reshape(-1)
+        elif hasattr(self.net, "value_scalar"):
+            v_hat = self.net.value_scalar(h_pred, self._th, sc).float().reshape(-1)
         else:
             v_hat = self._th.mean(self.net.value(h_pred, sc)).float().reshape(-1)
         r_term = torch.zeros_like(v_hat) if r_acc is None else r_acc.float()
@@ -526,6 +582,8 @@ class GumbelPlanner(nn.Module):
         dtype = self._fast_dtype
         h_in = h.to(dtype)
         s0 = torch.tanh(self._fast_roll_in(h_in))  # [N, ROLL]
+        if self._fast_roll_n is not None:
+            s0 = self._fast_roll_n(s0)
 
         # 1. Root joint (stick, button) candidate generation
         act1, stick1, btn1, log_pi1 = self._build_root_candidates(lg, dtype, gumbel_noise)
@@ -533,17 +591,14 @@ class GumbelPlanner(nn.Module):
         k_keep = min(cfg.k_keep, k1)
         k2 = min(cfg.k_ply2, k1)
 
-        # 2. Ply 1: Roll all N * k1 root candidates H1 ticks via fused cuDNN GRU
+        # 2. Ply 1: Roll all N * k1 root candidates H1 ticks via fused GRU (or roll_n-normalized cell)
         M1 = N * k1
-        a1_seq = act1.reshape(1, M1, self.na).repeat(cfg.h_ply1, 1, 1)
-        s0_p1 = s0[:, None].expand(N, k1, self.r_dim).reshape(1, M1, self.r_dim).contiguous()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            _, s8_out = self._fast_gru(a1_seq, s0_p1)
-        s8_flat = s8_out[0]  # [M1, ROLL]
+        a1_flat = act1.reshape(M1, self.na)
+        s0_p1_flat = s0[:, None].expand(N, k1, self.r_dim).reshape(M1, self.r_dim).contiguous()
+        s8_flat = self._roll_const_fast(a1_flat, s0_p1_flat, cfg.h_ply1)  # [M1, ROLL]
         sc_p1 = None if sc is None else sc[:, None].expand(N, k1, -1).reshape(M1, -1)
         q1_pess, q1_mean, q1_std, g1_std = self._score_latents_fast(
-            s8_flat, s0_p1[0], sc=sc_p1, use_guess=(self._fast_qw is None), disc=cfg.gamma ** cfg.h_ply1
+            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=(self._fast_qw is None), disc=cfg.gamma ** cfg.h_ply1
         )
         q1_pess = q1_pess.view(N, k1)
 
@@ -569,12 +624,9 @@ class GumbelPlanner(nn.Module):
         act2[:, :, 0] = act1_k
 
         M2 = N * k_keep * k2
-        a2_seq = act2.reshape(1, M2, self.na).repeat(cfg.h_ply2, 1, 1)
-        s8_in = s8_k[:, :, None].expand(N, k_keep, k2, self.r_dim).reshape(1, M2, self.r_dim).contiguous()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            _, s16_out = self._fast_gru(a2_seq, s8_in)
-        s16 = s16_out[0]  # [M2, ROLL]
+        a2_flat = act2.reshape(M2, self.na)
+        s8_in_flat = s8_k[:, :, None].expand(N, k_keep, k2, self.r_dim).reshape(M2, self.r_dim).contiguous()
+        s16 = self._roll_const_fast(a2_flat, s8_in_flat, cfg.h_ply2)  # [M2, ROLL]
         s0_p2 = s0[:, None, None].expand(N, k_keep, k2, self.r_dim).reshape(M2, self.r_dim)
         sc_p2 = None if sc is None else sc[:, None, None].expand(N, k_keep, k2, -1).reshape(M2, -1)
 
@@ -721,7 +773,7 @@ class GumbelPlanner(nn.Module):
         """
         N, C, H = pads_seq.shape[:3]
         dev = h.device
-        s0 = torch.tanh(self.net.roll_in(h.float()))  # [N, ROLL]
+        s0 = _roll_init(self.net, h.float())  # [N, ROLL]
         s0_exp = s0[:, None].expand(N, C, self.r_dim).reshape(N * C, self.r_dim)
         s = s0_exp
         use_r = self.q_ens is None and hasattr(self.net, "roll_r") and bool(self.net.roll_r.weight.abs().max() > 1e-5)
@@ -731,9 +783,11 @@ class GumbelPlanner(nn.Module):
         for k in range(H):
             pk = pads_seq[:, :, 0 if (piecewise_2ply and k < half_h) else (half_h if piecewise_2ply else k)]
             a = encode_pad(pk, self.stick_n, self.n_buttons).to(s.dtype).reshape(N * C, self.na)
-            s = self.net.roll(a, s)
+            s = _roll_step(self.net, s, a)
             if use_r:
-                r_acc = r_acc + disc * symexp(self.net.roll_r(s).float().squeeze(-1)).clamp(-2.0, 5.0)
+                rr = symexp(self.net.roll_r(s).float())
+                rr_s = rr.sum(-1) if rr.ndim > 1 else rr
+                r_acc = r_acc + disc * rr_s.clamp(-2.0, 5.0)
             disc *= self.cfg.gamma
 
         b_ep = self.cfg.beta_ep if beta_ep is None else float(beta_ep)
@@ -752,17 +806,79 @@ class GumbelPlanner(nn.Module):
 
         sc_exp = None if sc is None else sc[:, None].expand(N, C, -1).reshape(N * C, -1)
         h_pred = self.net.roll_h(s)
-        v_hat = (
-            self.value_fn(h_pred, sc_exp).float().reshape(-1)
-            if self.value_fn is not None
-            else self._th.mean(self.net.value(h_pred, sc_exp)).float().reshape(-1)
-        )
+        if self.value_fn is not None:
+            v_hat = self.value_fn(h_pred, sc_exp).float().reshape(-1)
+        elif hasattr(self.net, "value_scalar"):
+            v_hat = self.net.value_scalar(h_pred, self._th, sc_exp).float().reshape(-1)
+        else:
+            v_hat = self._th.mean(self.net.value(h_pred, sc_exp)).float().reshape(-1)
         qm = r_acc + disc * cont * v_hat
         v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(dev)
         g_ref = self.fallback_g_ref.clamp(min=0.05).to(dev)
         qs = v_scale * (g_std / g_ref)
         qp = qm - (b_ep + b_dyn) * qs
         return qp.view(N, C), qm.view(N, C), qs.view(N, C)
+
+
+class SearchModule(nn.Module):
+    """Cycle-free `nn.Module` owner of `EpistemicQEnsemble` + lazy `GumbelPlanner` attached at `Net.search`.
+
+    Stores trainable/buffer parameters (`q_ens.*`) in `Net.state_dict()` while caching the runtime
+    `GumbelPlanner` (and its optional CUDA Graph) outside `nn.Module._modules` so `Net` has zero
+    reference cycles and `copy.deepcopy(net)` / `.to(dev)` / `policy.pt` reloads are always safe.
+    """
+
+    def __init__(self, r_dim: int = DEFAULT_ROLL, k_heads: int = 6, cfg: GumbelConfig | None = None):
+        super().__init__()
+        self.q_ens = EpistemicQEnsemble(r_dim=r_dim, k_heads=k_heads)
+        self.cfg = cfg or GumbelConfig()
+        self._runtime: dict[str, Any] = {"planner": None, "net_id": 0, "mask_key": None}
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "SearchModule":
+        cls = self.__class__
+        out = cls.__new__(cls)
+        memo[id(self)] = out
+        nn.Module.__init__(out)
+        out.q_ens = copy.deepcopy(self.q_ens, memo)
+        out.cfg = copy.deepcopy(self.cfg, memo)
+        out._runtime = {"planner": None, "net_id": 0, "mask_key": None}
+        return out
+
+    def invalidate(self) -> None:
+        """Drop cached packed planner weights & CUDA Graph after weight reload or training updates."""
+        self._runtime = {"planner": None, "net_id": 0, "mask_key": None}
+
+    def get_planner(self, net: nn.Module, action_mask: np.ndarray | torch.Tensor | None = None) -> GumbelPlanner:
+        mask_key = None if action_mask is None else tuple(bool(x) for x in (action_mask.tolist() if hasattr(action_mask, "tolist") else action_mask))
+        planner = self._runtime.get("planner")
+        if planner is None or self._runtime.get("net_id") != id(net) or self._runtime.get("mask_key") != mask_key:
+            planner = GumbelPlanner(net, q_ens=self.q_ens, cfg=copy.deepcopy(self.cfg), action_mask=action_mask)
+            self._runtime = {"planner": planner, "net_id": id(net), "mask_key": mask_key}
+        return planner
+
+    @torch.no_grad()
+    def forward(
+        self,
+        net: nn.Module,
+        h: torch.Tensor,
+        lg: torch.Tensor,
+        th: Any = None,
+        blk_streak: torch.Tensor | None = None,
+        sc: torch.Tensor | None = None,
+        *,
+        action_mask: np.ndarray | torch.Tensor | None = None,
+        plan_scale: float = 1.0,
+        enable_cg: bool = False,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del th, blk_streak
+        planner = self.get_planner(net, action_mask=action_mask)
+        planner.cfg.c_scale = float(self.cfg.c_scale) * float(plan_scale)
+        eff_dtype = dtype or (torch.bfloat16 if h.device.type == "cuda" else torch.float32)
+        if enable_cg and h.device.type == "cuda" and sc is None and planner.cfg.gumbel_scale == 0.0:
+            if planner._cg is None or planner._cg_n != h.shape[0] or planner._cg_dtype != eff_dtype:
+                planner.enable_cuda_graph(batch_size=h.shape[0], dtype=eff_dtype)
+        return planner.plan(h, lg, sc=sc, dtype=eff_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -810,12 +926,12 @@ def world_model_calibration_loss(
     stick_n, n_buttons, _ = controller_dims(net)
     na = stick_n + n_buttons
 
-    s0 = torch.tanh(net.roll_in(h_anc.float()))
+    s0 = _roll_init(net, h_anc.float())
     s = s0
     s_mid = s0
     for k in range(H):
         a_k = encode_pad(pads[:, k], stick_n, n_buttons).to(s.dtype)
-        s = net.roll(a_k, s)
+        s = _roll_step(net, s, a_k)
         if k == half_h - 1:
             s_mid = s
     s_end = s
@@ -851,11 +967,12 @@ def world_model_calibration_loss(
         )
         p_comb = torch.cat([p_st, p_bt, p_tm], dim=0).reshape(3 * n_ac * 4, H, 1 + n_buttons)
         h_comb = h_ac.repeat(3, 1)[:, None].expand(3 * n_ac, 4, -1).reshape(3 * n_ac * 4, -1)
-        s0_c = torch.tanh(net.roll_in(h_comb))
+        s0_c = _roll_init(net, h_comb)
         s_c = s0_c
         for k in range(H):
-            s_c = net.roll(encode_pad(p_comb[:, k], stick_n, n_buttons).to(s_c.dtype), s_c)
-        hp_c = F.normalize(net.roll_h(s_c).float(), dim=-1).view(3 * n_ac, 4, -1)
+            s_c = _roll_step(net, s_c, encode_pad(p_comb[:, k], stick_n, n_buttons).to(s_c.dtype))
+        raw_c = net.roll_h(s_c).float()
+        hp_c = (raw_c * torch.rsqrt(raw_c.square().sum(-1, keepdim=True) + 1e-4)).view(3 * n_ac, 4, -1)
         lg_c = (hp_c * t_ac.repeat(3, 1)[:, None]).sum(dim=-1) * 12.0
         m_st = torch.ones(n_ac, dtype=torch.bool, device=dev)
         m_bt = (p_bt[:, 1:] != p_bt[:, :1]).any((1, 2, 3))
@@ -875,7 +992,12 @@ def world_model_calibration_loss(
     # Outcome probability BCE + bootstrapped guess ensemble on detached s_end
     n_out = out_targets.shape[-1]
     l_out = F.binary_cross_entropy_with_logits(net.out(s_end.detach()).float()[:, :n_out], out_targets.float())
-    turned = ((h_end.float() - h_anc.float()) @ net.guess_view) / net.guess_scale.clamp(min=1e-6)
+    delta_g = (h_end.float() - h_anc.float()) @ net.guess_view
+    if net.training and float(net.guess_scale) <= 1e-6 and delta_g.numel() > 8:
+        with torch.no_grad():
+            net.guess_scale.copy_(delta_g.std().clamp(min=1e-4))
+    g_scale = net.guess_scale.clamp(min=1e-4) if float(net.guess_scale) > 1e-6 else delta_g.std().detach().clamp(min=1e-4)
+    turned = delta_g / g_scale
     bmask_g = (torch.rand(M, len(net.guess), device=dev, generator=gen) < bootstrap_p).float()
     g_pred = guessed(net, s_end.detach().float())
     l_guess = ((g_pred - turned[:, None]).square().mean(-1) * bmask_g).sum() / bmask_g.sum().clamp(min=1.0)
@@ -888,7 +1010,7 @@ def world_model_calibration_loss(
         a_p1 = encode_pad(pads[:, 0], stick_n, n_buttons).to(s_2p.dtype)
         a_p2 = encode_pad(pads[:, half_h], stick_n, n_buttons).to(s_2p.dtype)
         for k in range(H):
-            s_2p = net.roll(a_p1 if k < half_h else a_p2, s_2p)
+            s_2p = _roll_step(net, s_2p, a_p1 if k < half_h else a_p2)
             if k == half_h - 1:
                 s_2p_mid = s_2p
         s_2p_end = s_2p
@@ -924,7 +1046,8 @@ def world_model_calibration_loss(
         q_ref = p_end.detach().sum(dim=-1).mean()
         l_cql = F.relu((q_ood.mean(dim=-1) - q_ref) / q_ens.value_scale).square().mean()
 
-    q_ens.update_stats(r_cum_end + v_adv_end, g_pred.detach().std(dim=-2).mean(dim=-1))
+    if q_ens.training:
+        q_ens.update_stats(r_cum_end + v_adv_end, g_pred.detach().std(dim=-2).mean(dim=-1))
 
     loss = l_rh + act_weight * l_act + anchor_weight * l_anchor + l_out + 0.5 * l_guess + l_q + cql_weight * l_cql
     stats = {
@@ -1133,22 +1256,22 @@ class EpistemicExplorer:
             idx_t = torch.as_tensor(idx_r, device=dev, dtype=torch.long)
             start_slots = (self._ring_pos[idx_r] - lag) % self._ring_len
             h_old = self._h_ring[torch.as_tensor(start_slots, device=dev, dtype=torch.long), idx_t]
-            s = torch.tanh(self.net.roll_in(h_old))
+            s = _roll_init(self.net, h_old)
             for k in range(lag):
                 # Action executed between tick (t - lag + k) and (t - lag + k + 1) is stored at slot (start + k + 1)
                 slot_k = torch.as_tensor((start_slots + k + 1) % self._ring_len, device=dev, dtype=torch.long)
                 pk = self._pad_ring[slot_k, idx_t] if k < lag - 1 else pad_t[idx_t]
-                s = self.net.roll(encode_pad(pk, self.stick_n, self.n_buttons).to(s.dtype), s)
+                s = _roll_step(self.net, s, encode_pad(pk, self.stick_n, self.n_buttons).to(s.dtype))
             rh = self.net.roll_h(s).float()
             h_tgt = F.layer_norm(hf[idx_t], (D,))
             surp_r = (1.0 - F.cosine_similarity(rh, h_tgt, dim=-1)).clamp(0.0, 2.0).cpu().numpy()
             u_surp[idx_r] = surp_r
 
         # 2. Prospective ensemble disagreement `std(guess)` (16-tick roll under current action)
-        s_p = torch.tanh(self.net.roll_in(hf))
+        s_p = _roll_init(self.net, hf)
         a_p = encode_pad(pad_t, self.stick_n, self.n_buttons).to(s_p.dtype)
         for _ in range(16):
-            s_p = self.net.roll(a_p, s_p)
+            s_p = _roll_step(self.net, s_p, a_p)
         u_ens = guessed(self.net, s_p).float().std(dim=-2).mean(dim=-1).cpu().numpy()
 
         # Store current (h, prev_pad) in ring buffer & increment continuous lit age
@@ -1851,12 +1974,12 @@ class R1023Benchmark:
             raise ValueError("ood_hallucination_falsifier requires a GumbelPlanner with EpistemicQEnsemble")
 
         # 1. Measure OOD-vs-in-dist feature direction on the actual world-model rolled latents
-        s0 = torch.tanh(planner.net.roll_in(h.float()))
+        s0 = _roll_init(planner.net, h.float())
 
         def roll_end(pa: torch.Tensor) -> torch.Tensor:
             s = s0
             for k in range(pa.shape[1]):
-                s = planner.net.roll(encode_pad(pa[:, k], planner.stick_n, planner.n_buttons).to(s.dtype), s)
+                s = _roll_step(planner.net, s, encode_pad(pa[:, k], planner.stick_n, planner.n_buttons).to(s.dtype))
             return s
 
         s_good = roll_end(good_pads)

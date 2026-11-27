@@ -21,8 +21,8 @@ from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DUAL, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish, read_window,
-    reads, repaid, rl_loss_v6, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss,
+    agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    read_window, reads, repaid, rl_loss_v6, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
@@ -101,15 +101,30 @@ def make_init_params(net):
         legacy_norm=net.cfg.get("legacy_norm", False),
         logit_cap=net.cfg.get("logit_cap", 12.0),
         init_seed=seed,
+        spatial=net.cfg.get("spatial", False),
+        quasimetric=net.cfg.get("quasimetric", False),
+        pref_ens=net.cfg.get("pref_ens", False),
+        search=net.cfg.get("search", False),
     )
     ref_sd = dict(ref.named_parameters())
     return {p: ref_sd[k].detach().clone() for k, p in net.named_parameters() if k in ref_sd and ref_sd[k].shape == p.shape and p.ndim >= 2}
 
 
+def _opt_bool(v):
+    return None if v is None or int(v) < 0 else bool(int(v))
+
+
 def start_net(a, dev, stick_n=STICK, n_buttons=NB):
+    sp = _opt_bool(getattr(a, "spatial", -1))
+    qm = _opt_bool(getattr(a, "quasimetric", -1))
+    pe = _opt_bool(getattr(a, "pref_ens", -1))
+    sr = _opt_bool(getattr(a, "search", -1))
     if a.ckpt:
-        return load_net(a.ckpt, dev)
-    return Net(a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed).to(dev).eval(), {}, []
+        return load_net(a.ckpt, dev, spatial=sp, quasimetric=qm, pref_ens=pe, search=sr)
+    return Net(
+        a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed,
+        spatial=bool(sp), quasimetric=bool(qm), pref_ens=bool(pe), search=bool(sr),
+    ).to(dev).eval(), {}, []
 
 
 def prices_of(a):
@@ -171,6 +186,8 @@ def play(a):
     pool = Path(a.pool) if a.pool else None
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
+    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -183,12 +200,14 @@ def play(a):
 
 
 def _play(a):
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    dev = torch.device(a.device)
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     game = adapter.game(a.game)
     stick_n = int(getattr(game, "STICK", STICK))
     nb = len(game.BUTTONS)
     still_cell = int(getattr(game, "STILL", STILL))
-    run, n, dev = Path(a.run), a.envs, torch.device(a.device)
+    run, n = Path(a.run), a.envs
     half = dev.type == "cuda"
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
@@ -210,6 +229,12 @@ def _play(a):
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
+    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
+    explorer = None
+    if getattr(a, "epistemic_exp", 0):
+        from couch.agent.search import EpistemicExplorer
+        explorer = EpistemicExplorer(net, n, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -236,17 +261,18 @@ def _play(a):
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
+    prev_ev = np.zeros((n, len(EVENTS)), np.float32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
     hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
 
-    def think(tok, pad, sc, first, ef, held):
+    def think(tok, pad, sc, first, ef, held, ev_prev=None, died=None):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
-            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
+            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died), mem, first)
         with torch.no_grad():
             hf = h.float()
-            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc).float()
+            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, spatial=cache.last_spatial).float()
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
                 return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
@@ -273,8 +299,13 @@ def _play(a):
 
     if a.rt and a.frozen:
         tok = senses.warm(env.frame_hw)
-        sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * nb, device=dev),
-                     torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor, net.stick_n)
+        lg_w, h_w = think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * nb, device=dev),
+                          torch.zeros(n, device=dev, dtype=torch.long))[:2]
+        if a.plan > 0:
+            with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else torch.zeros(n, NSC, device=dev),
+                         spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None))
+        sample(lg_w, gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
             torch.cuda.synchronize(dev)
@@ -285,6 +316,8 @@ def _play(a):
     try:
         while not stop(t, time.time() - t_wall):
             first = env.dones()
+            first_np = np.asarray(first, bool)
+            prev_ev[first_np] = 0.0
             for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
             seen = senses.look(t, frames, first, start)
@@ -293,7 +326,7 @@ def _play(a):
                 tape.open(t)
             hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + nb] > 0).astype(np.float32)], 1)
             blind = np.where(seen["unreadable"], blind + 1, 0)
-            stuck = (a.stuck > 0) & (blind >= a.stuck) & ~np.asarray(first, bool)
+            stuck = (a.stuck > 0) & (blind >= a.stuck) & ~first_np
             blind[stuck] = 0
             died = np.zeros(n, bool)
             for row, i in seen["deaths"]:
@@ -304,36 +337,62 @@ def _play(a):
                 if tape is not None and tape.end(row, t, i) and row < t:
                     acc["death_charge"] += tape.charge(row, start[i], i)
                 end(i, "death")
+            ev_tick = np.zeros((n, len(EVENTS)), np.float32)
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)
+                ev_tick[i, channel] += amount
             for row, i, level in seen["levels"]:
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
-            lg, h_now, mem, m_in, read, paused_np = think(tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                                                          torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev))
+            lg, h_now, mem, m_in, read, paused_np = think(
+                tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
+                torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev),
+                ev_prev=torch.as_tensor(prev_ev, device=dev), died=torch.as_tensor(died, device=dev),
+            )
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
             went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)
-            away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
-            lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
+            away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
+            lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
             stuck, away[lost] = stuck | lost, 0
             if a.plan > 0:
-                plan_m = lit & ~paused_np & ~np.asarray(first, bool)
+                plan_m = lit & ~paused_np & ~first_np
                 if plan_m.any():
-                    idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
-                    sc_p = torch.as_tensor(sc[plan_m], device=dev)
-                    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                        lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
-                                                w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p)
-                    lg = lg.clone()
-                    lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
-                    since_p = torch.as_tensor(since[plan_m], device=dev)
-                    need_sw = (p_info["haz_pi"] > 0.12) | ((p_info["kl_shift"] > 0.45) & (since_p >= 6))
-                    if need_sw.any():
-                        lg[idx_p[need_sw], net.na] += 1.8
-                    acc["wm_plan"] += int(need_sw.sum())
+                    use_cg_all = bool(net.search is not None and a.rt and a.frozen and half)
+                    if use_cg_all:
+                        with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                            lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
+                                                    spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=True)
+                        pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
+                        lg = lg.clone()
+                        lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
+                        since_t = torch.as_tensor(since, device=dev)
+                        haz = p_info.get("haz_pi")
+                        need_sw = pm_t & (((p_info["kl_shift"] > 0.45) & (since_t >= 6)) | ((haz > 0.12) if haz is not None else False))
+                        if need_sw.any():
+                            lg[need_sw, net.na] += 1.8
+                        acc["wm_plan"] += int(need_sw.sum())
+                    else:
+                        idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
+                        sc_p = None if net.search is not None else torch.as_tensor(sc[plan_m], device=dev)
+                        sp_p = None if cache.last_spatial is None else (
+                            cache.last_spatial[0][idx_p],
+                            None if cache.last_spatial[1] is None else cache.last_spatial[1][idx_p],
+                        )
+                        with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                            lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
+                                                    w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
+                                                    spatial=sp_p, action_mask=action_mask, plan_scale=a.plan)
+                        lg = lg.clone()
+                        lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
+                        since_p = torch.as_tensor(since[plan_m], device=dev)
+                        haz = p_info.get("haz_pi")
+                        need_sw = ((p_info["kl_shift"] > 0.45) & (since_p >= 6)) | ((haz > 0.12) if haz is not None else False)
+                        if need_sw.any():
+                            lg[idx_p[need_sw], net.na] += 1.8
+                        acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n)
             if hints is not None:
@@ -344,8 +403,15 @@ def _play(a):
             acc["paused"] += int(paused_np.sum())
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
-            held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
+            mu_play = probs(lg, net.floor, net.stick_n).cpu().numpy()
+            if explorer is not None:
+                hp, fresh, mu_play, exp_info = explorer.step(
+                    h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
+                )
+                acc["ep_bursts"] += int(exp_info["active"].sum())
+                acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
+            held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
@@ -354,6 +420,8 @@ def _play(a):
             env.send(hp)
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
+                ev_tick[i, channel] += amount
+            prev_ev = ev_tick
             sent = env.submitted_sequences() if a.rt and tape is not None else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
@@ -365,7 +433,7 @@ def _play(a):
             if tape is not None:
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
-                tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor, net.stick_n).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
+                tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
                           lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
             if shown is not None:
                 archive.add(t, shown, applied, first)
@@ -390,6 +458,8 @@ def _play(a):
                         got = torch.load(f, map_location=dev, weights_only=False)
                         if pool is not None:
                             net.load_state_dict(got["net"], strict=False)
+                            if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
+                                net.search.invalidate()
                             pol_up = got["updates"]
                         else:
                             net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
@@ -414,7 +484,8 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
-                       "wm_plan": acc["wm_plan"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
+                       "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
+                       "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -451,11 +522,46 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, prio_frac=0.25):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
         self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
+        self.prio_frac = float(prio_frac)
+        from couch.agent.pref import ReplayPriorityScorer
+        self.prio_scorer = ReplayPriorityScorer()
+        self.prio_bank = collections.deque(maxlen=2048)
+        self._prio_lock = threading.Lock()
+        self._last_picks = []
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
+
+    def record_priorities(self, picks, td_err, pref_std=None, wm_std=None):
+        if not picks:
+            return
+        td = np.asarray(td_err, dtype=np.float32)
+        ps = None if pref_std is None else np.asarray(pref_std, dtype=np.float32)
+        ws = None if wm_std is None else np.asarray(wm_std, dtype=np.float32)
+        with self._prio_lock:
+            for i, meta in enumerate(picks):
+                if meta is None or i >= len(td):
+                    continue
+                tp, b, s = meta
+                self.prio_bank.append((tp, b, s, float(td[i]), 0.0 if ps is None else float(ps[i]), 0.0 if ws is None else float(ws[i])))
+
+    def _pick_prioritized(self, n):
+        B, T, P = self.size
+        with self._prio_lock:
+            if len(self.prio_bank) < 32:
+                return []
+            items = list(self.prio_bank)
+        valid = [it for it in items if it[0].live(it[2] - P) and it[2] + T + 1 <= int(it[0].ready()[it[1]])]
+        if len(valid) < max(n, 8):
+            return []
+        td = np.array([it[3] for it in valid], dtype=np.float64)
+        ps = np.array([it[4] for it in valid], dtype=np.float64)
+        ws = np.array([it[5] for it in valid], dtype=np.float64)
+        p_win, _, _ = self.prio_scorer.score_windows(td, pref_std=ps if ps.max() > 0 else None, wm_std=ws if ws.max() > 0 else None)
+        idx = self.rng.choice(len(valid), size=min(n, len(valid)), replace=False, p=p_win)
+        return [(valid[int(i)][0], valid[int(i)][1], valid[int(i)][2]) for i in idx]
 
     def batch(self):
         B, T, P = self.size
@@ -463,7 +569,12 @@ class Loader:
         fronts = self.front.ready()
         k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
         r = min(int(round(B * self.share)), B - k - f - 1) if self.replay else 0
-        picks = self.pick(live, B - k - f - r) if live else None
+        n_live = B - k - f - r
+        prio_picks = self._pick_prioritized(max(1, int(round(n_live * getattr(self, "prio_frac", 0.0))))) if (live and getattr(self, "prio_frac", 0.0) > 0 and n_live > 1 and hasattr(self, "prio_bank")) else []
+        n_rem = n_live - len(prio_picks)
+        picks = (self.pick(live, n_rem) if n_rem > 0 else []) if live else None
+        if picks is not None:
+            picks = list(picks) + prio_picks
         old = self.pick(self.replay, r) if r > 0 else []
         if picks is None or old is None:
             return None
@@ -475,6 +586,7 @@ class Loader:
             odds = w / w.sum()
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
+        self._last_picks = list(picks) + [None] * (k + f) + list(old)
         return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +
                              [w | {"rp": np.bool_(True), "clip": np.bool_(False)} for w in olds])
 
@@ -493,6 +605,7 @@ class Loader:
         while not self.stop:
             try:
                 batch = self.batch()
+                meta = list(self._last_picks) if batch is not None else None
             except Exception as error:
                 if self.stop:
                     return
@@ -503,16 +616,17 @@ class Loader:
                 time.sleep(0.5)
             while batch is not None and not self.stop:
                 try:
-                    self.q.put(batch, timeout=0.5)
+                    self.q.put((batch, meta), timeout=0.5)
                     batch = None
                 except queue.Full:
                     pass
 
-    def get(self):
+    def get(self, with_meta=False):
         try:
-            return self.q.get(timeout=2.0)
+            item = self.q.get(timeout=2.0)
+            return item if with_meta else item[0]
         except queue.Empty:
-            return None
+            return (None, None) if with_meta else None
 
     def close(self):
         self.stop = True
@@ -520,10 +634,10 @@ class Loader:
 
 
 def learn(a):
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
     half = dev.type == "cuda"
     if half:
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
         torch.cuda.set_device(dev)
     torch.manual_seed(a.seed)
     run, pool = Path(a.run), Path(a.pool)
@@ -564,6 +678,7 @@ def learn(a):
     places = Places(pool / "places")
     front = Kept(pool / "front", sure=True, stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
     prefs = Prefs(pool / "prefs")
+    self_prefs_pool = []
     reader = Reader(pool / "places", dev) if a.lookup else None
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
     seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()
@@ -630,6 +745,15 @@ def learn(a):
                         fronts[k] += 1
                         jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k, "file": f"{tp.key}-{int(b)}-{int(at)}.npz"})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
+        if net.pref_ens is not None:
+            avail_tapes = [tp for tp in list(tapes.values()) + list(replay) if tp is not None and tp.t - tp.oldest > 24]
+            if avail_tapes:
+                from couch.agent.pref import SelfOutcomePairs
+                sp_span = min(60, max(16, T // 3))
+                sp_gen = SelfOutcomePairs(span=sp_span, stride=max(10, sp_span // 2), seed=a.seed + updates)
+                new_sp, _ = sp_gen.generate_pairs(avail_tapes, n_pairs=96, max_per_tape=160, reader=reader, rng=rng)
+                if new_sp:
+                    self_prefs_pool[:] = new_sp
 
     def state():
         return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
@@ -653,7 +777,7 @@ def learn(a):
                 scan()
                 t_scan = time.time()
             live = [tp for tp in tapes.values() if tp is not None]
-            bt = loader.get() if budget >= B * T else None
+            bt, bt_meta = loader.get(with_meta=True) if budget >= B * T else (None, None)
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 with torch.autocast(dev.type, enabled=False):
@@ -675,7 +799,7 @@ def learn(a):
                         odds = bt["mu"][:, P:P + T].clone()
                         odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
                         bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)
-                    h, views, prop = unroll(net, bt, P, views=True, return_prop=True)
+                    h, views, prop, sp = unroll(net, bt, P, views=True, return_prop=True, return_spatial=True)
                     taped = bt["went"][:, P + 1:].float()
                     bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused, sim=sim_r if reader is not None else None)
                     home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
@@ -694,19 +818,43 @@ def learn(a):
                     if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < 0.75):
                         eff_prices["pref"] = 0.0
                     l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
-                                                    paused=paused, prop=prop, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
-                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, r_streams=q_out["r_streams"])
+                                                    paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                    l_f, st, wm_std_win = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop,
+                                                        r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp, return_wm_std=True)
+                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"]) if net.quasimetric is not None else (0.0, {})
                     lb = places.batch(rng, a.place_bs) if (getattr(net, "where", None) is not None and not a.lookup) else None
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                     pb = prefs.batch(rng, 6)
-                    l_pf, st_pf = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in pb.items()}) if pb is not None else (0.0, {})
+                    if pb is not None:
+                        pb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in pb.items()}
+                        l_pf, st_pf = pref_loss(net, pb_t)
+                    else:
+                        l_pf, st_pf = 0.0, {}
+                    if net.pref_ens is not None:
+                        # Free H1 self-generated own-outcome preference pairs (tape-mined + zero-cost in-batch)
+                        if self_prefs_pool:
+                            sp_idx = rng.integers(len(self_prefs_pool), size=min(4, len(self_prefs_pool)))
+                            sp_picks = [self_prefs_pool[int(ii)] for ii in sp_idx]
+                            L_sp = min(min(len(p["tok_a"]) for p in sp_picks), min(len(p["tok_b"]) for p in sp_picks))
+                            sp_b = {k: torch.as_tensor(np.stack([p[k][-L_sp:] for p in sp_picks])).to(dev, non_blocking=True)
+                                    for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
+                            sp_b["y"] = torch.as_tensor(np.array([p["y"] for p in sp_picks], np.float32)).to(dev, non_blocking=True)
+                            sp_b["names"] = [p.get("name", f"sp-{ii}") for ii, p in enumerate(sp_picks)]
+                            l_sp_pf, st_sp_pf = pref_loss(net, sp_b)
+                            l_pf = l_pf + 0.25 * l_sp_pf
+                            st_pf["self_tape_pref_acc"] = st_sp_pf["pref_acc"]
+                        l_sb_pf, st_sb_pf = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused)
+                        if st_sb_pf:
+                            l_pf = l_pf + 0.25 * l_sb_pf
+                            st_pf |= st_sb_pf
                     if pb is not None and updates % 20 == 0 and prefs.val_items:
                         with torch.no_grad():
                             vb = prefs.batch(rng, 16, val=True)
                             if vb is not None:
-                                prefs.val_acc = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()})[1]["pref_acc"]
+                                vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
+                                prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = l_f + l_rl + l_w + l_pf
+                loss = l_f + l_rl + l_w + l_pf + l_qm
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -722,10 +870,13 @@ def learn(a):
                     with torch.no_grad():
                         for pe, pn in zip(ema.parameters(), net.parameters(), strict=True):
                             pe.lerp_(pn, a.ema_tau)
+                    if bt_meta is not None and "td_err_win" in q_out:
+                        pf_std_w = q_out["pref_std"].detach().mean(1).cpu().numpy() if "pref_std" in q_out else None
+                        loader.record_priorities(bt_meta, q_out["td_err_win"].detach().cpu().numpy(), pf_std_w, wm_std_win.detach().cpu().numpy())
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_w | st_pf | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_w | st_pf | st_qm | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -757,6 +908,10 @@ def args(argv=None):
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--size", default="S", choices=("S", "M", "L"))
     ap.add_argument("--game", default="sm64")
+    ap.add_argument("--spatial", type=int, default=-1, help="1 attaches SpatialTokenizer(M=16)+zero-init readouts; -1 inherits ckpt cfg")
+    ap.add_argument("--quasimetric", type=int, default=-1, help="1 attaches QuasimetricModule(IQE+GoalPolicy+RL2); -1 inherits ckpt cfg")
+    ap.add_argument("--pref-ens", type=int, default=-1, help="1 attaches 5-head PrefEnsemble; -1 inherits ckpt cfg")
+    ap.add_argument("--search", type=int, default=-1, help="1 attaches EpistemicQEnsemble+GumbelPlanner; -1 inherits ckpt cfg")
     ap.add_argument("--learn", type=int, default=0)
     ap.add_argument("--pool", default="")
     ap.add_argument("--device", default="cuda:0")
@@ -782,6 +937,7 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=13500)
     g.add_argument("--hints", type=int, default=0)
     g.add_argument("--hint-half", type=int, default=0)
+    g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: uncertainty-triggered sustained action bursts (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)

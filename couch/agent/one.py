@@ -42,10 +42,10 @@ PLACES, NAMED = 64, 3
 GUESS, VIEW = 6, 48
 SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=12), "L": dict(d=1024, layers=16, heads=16)}
 EYES = ("enc.", "enc_n.", "spatial_enc.")
-BRAIN = ("inp_a", "inp_s", "inp_f", "inp_p", "blocks.", "norm.", "mem.", "mem_out.")
-WORLD = ("roll", "dec.", "hind", "out.", "guess", "quasimetric.", "search.")
-POLICY = ("pi", "eff.", "prev_s.", "prop_pi.", "sc_pi.", "fast_", "sw.", "hold_b")
-CRITIC = ("v_obj.", "v_surv.", "v_pref.")
+BRAIN = ("inp_a", "inp_s", "inp_f", "inp_p", "blocks.", "norm.", "mem.", "mem_out.", "spatial_h.")
+WORLD = ("roll", "dec.", "hind", "out.", "guess", "spatial_dec.", "spatial_roll.", "quasimetric.", "search.")
+POLICY = ("pi", "eff.", "prev_s.", "prop_pi.", "sc_pi.", "fast_", "sw.", "hold_b", "spatial_pi.")
+CRITIC = ("v_obj.", "v_surv.", "v_pref.", "spatial_v.")
 DEPTH = ("where.", "pref.", "pref_n.", "pref_ens.")
 DUAL = ("dual.",)
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "depth": DEPTH, "dual": DUAL}
@@ -910,7 +910,8 @@ def follow(net, stepped, before, after, aim, *more):
 
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01, stick_n=STICK, n_buttons=NB, n_sc=NSC,
-                 with_where=True, qk_norm=True, legacy_norm=False, logit_cap=LOGIT_CAP, init_seed=None):
+                 with_where=True, qk_norm=True, legacy_norm=False, logit_cap=LOGIT_CAP, init_seed=None,
+                 spatial=False, quasimetric=False, pref_ens=False, search=False):
         super().__init__()
         rng_state = torch.random.get_rng_state() if init_seed is not None else None
         if init_seed is not None:
@@ -926,13 +927,40 @@ class Net(nn.Module):
                 "one": 6, "size": size, "ctx": ctx, "button_floor": floor, "stick_n": self.stick_n,
                 "n_buttons": self.nb, "n_sc": self.n_sc, "qk_norm": self.qk_norm, "legacy_norm": self.legacy_norm,
                 "logit_cap": self.logit_cap, "with_where": bool(with_where), "init_seed": init_seed,
+                "spatial": bool(spatial), "quasimetric": bool(quasimetric),
+                "pref_ens": bool(pref_ens), "search": bool(search),
             }
-            # Phase-2 modular plug-in hooks (None until attached)
+            # Phase-2 modular breakthroughs (None when disabled; zero-init residuals preserve step-0 warm-start KL < 0.01)
             self.spatial_enc = None
+            self.spatial_dec = None
+            self.spatial_h = None
+            self.spatial_pi = None
+            self.spatial_v = None
+            self.spatial_roll = None
             self.quasimetric = None
             self.pref_ens = None
             self.search = None
             self._last_slots = None
+            self._last_coords = None
+            if spatial:
+                from couch.agent.spatial import SpatialPatchDecoder, SpatialReadout, SpatialTokenizer
+                self.spatial_enc = SpatialTokenizer(k_in=K, d_out=d, num_slots=16, d_tok=128)
+                self.spatial_dec = SpatialPatchDecoder(k_out=K, d_tok=128, d_summary=d)
+                self.spatial_h = SpatialReadout(d_query=d, d_tok=128, zero_init=True)
+                self.spatial_pi = SpatialReadout(d_query=d, d_tok=128, zero_init=True)
+                self.spatial_v = SpatialReadout(d_query=d, d_tok=128, zero_init=True)
+                self.spatial_roll = SpatialReadout(d_query=d, d_tok=128, zero_init=True)
+            if quasimetric:
+                from couch.agent.quasimetric import QuasimetricModule
+                self.quasimetric = QuasimetricModule(
+                    d_model=d, d_mem=NMEM, stick_n=self.stick_n, n_buttons=self.nb, n_events=len(EVENTS),
+                )
+            if pref_ens:
+                from couch.agent.pref import PrefEnsemble
+                self.pref_ens = PrefEnsemble(d=d, n_heads=5, hidden=32)
+            if search:
+                from couch.agent.search import SearchModule
+                self.search = SearchModule(r_dim=ROLL, k_heads=6)
 
             self.enc = nn.Sequential(nn.Conv2d(2 * K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 512, 3, 2, 1), nn.GELU(), nn.Flatten(),
                                      nn.Linear(512 * 4 * 5, d))
@@ -990,24 +1018,33 @@ class Net(nn.Module):
             nn.init.zeros_(self.pref[0].bias)
             nn.init.zeros_(self.sw.weight)
             nn.init.constant_(self.sw.bias, SW0)
+            nn.init.normal_(self.roll_h.weight, std=(ROLL ** -0.5) * 0.1)
+            nn.init.zeros_(self.roll_h.bias)
             for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.sc_pi,
-                      self.roll_h, self.roll_r, self.hind[2], self.out, self.pref[2]):
+                      self.roll_r, self.hind[2], self.out, self.pref[2]):
                 nn.init.zeros_(m.weight)
                 nn.init.zeros_(m.bias)
         finally:
             if rng_state is not None:
                 torch.random.set_rng_state(rng_state)
 
-    def encode(self, x, prev=None, first=None):
-        if self.spatial_enc is not None:
+    def encode_with_spatial(self, x, prev=None, first=None):
+        """Encode `[B, T, H, W, K]` once per tick, returning `(e [B, T, d], spatial=(tokens, coords) | None)`.
+
+        When `spatial_enc` + zero-init `spatial_h` are attached, preserves `self.enc` as the warm-start base
+        (`KL < 0.01` at step 0) and adds the zero-init `SpatialReadout` residual from a SINGLE `SpatialTokenizer` pass.
+        """
+        if self.spatial_enc is not None and self.spatial_h is None:
             res = self.spatial_enc(x, prev=prev, first=first)
             if hasattr(res, "summary"):
-                self._last_slots = getattr(res, "tokens", getattr(res, "slots", None))
-                return res.summary
+                toks = getattr(res, "tokens", getattr(res, "slots", None))
+                crds = getattr(res, "coords", None)
+                self._last_slots, self._last_coords = toks, crds
+                return res.summary, (None if toks is None else (toks, crds))
             if isinstance(res, tuple):
-                self._last_slots = res[1]
-                return res[0]
-            return res
+                self._last_slots, self._last_coords = res[1], None
+                return res[0], (res[1], None)
+            return res, None
         B, T = x.shape[:2]
         t = tok(x)
         if prev is not None:
@@ -1019,7 +1056,16 @@ class Net(nn.Module):
         if first is not None:
             dt = dt * ~first[..., None, None, None]
         z = torch.cat([t, dt], -1).reshape(B * T, *GRID, 2 * K).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)
-        return self.enc_n(self.enc(z).view(B, T, -1))
+        e_base = self.enc_n(self.enc(z).view(B, T, -1))
+        if self.spatial_enc is None:
+            return e_base, None
+        sp = self.spatial_enc(x, prev=prev, first=first)
+        self._last_slots, self._last_coords = sp.tokens, sp.coords
+        e = e_base + self.spatial_h(e_base, sp.tokens, sp.coords).to(e_base.dtype)
+        return e, (sp.tokens, sp.coords)
+
+    def encode(self, x, prev=None, first=None):
+        return self.encode_with_spatial(x, prev=prev, first=first)[0]
 
     def embed(self, a, sc, f, e, prop=None, attempt_ctx=None):
         sc_in = sc.float() if self.legacy_norm else symlog(sc.float())
@@ -1046,7 +1092,9 @@ class Net(nn.Module):
             z = blk(z, bias)
         return self.norm(z)
 
-    def value_all(self, h, sc=None, return_hid=False):
+    def value_all(self, h, sc=None, return_hid=False, spatial=None):
+        if spatial is not None and self.spatial_v is not None and spatial[0] is not None:
+            h = h + self.spatial_v(h, spatial[0], spatial[1]).to(h.dtype)
         heads = (("obj", self.v_obj), ("surv", self.v_surv), ("pref", self.v_pref))
         if not return_hid:
             return {k: m(h, sc) for k, m in heads}
@@ -1055,12 +1103,14 @@ class Net(nn.Module):
             vlg[k], hids[k] = m(h, sc, return_hid=True)
         return vlg, hids
 
-    def value(self, h, sc=None):
-        # Summary critic logits (middle 25.6s horizon of obj+pref+surv proxy: returns v_pref[..., 3, :] if no scalar helper)
+    def value(self, h, sc=None, spatial=None):
+        # Summary critic logits (middle 25.6s horizon of pref stream)
+        if spatial is not None and self.spatial_v is not None and spatial[0] is not None:
+            h = h + self.spatial_v(h, spatial[0], spatial[1]).to(h.dtype)
         return self.v_pref(h, sc)[..., 3, :]
 
-    def value_scalar(self, h, th, sc=None):
-        va = self.value_all(h, sc)
+    def value_scalar(self, h, th, sc=None, spatial=None):
+        va = self.value_all(h, sc, spatial=spatial)
         return sum(th.mean(va[k]).mean(-1) for k in STREAMS)
 
     def pref_score(self, h):
@@ -1082,7 +1132,9 @@ class Net(nn.Module):
                 self.redo_hind_n.add_(1)
         return softcap(self.hind[2](y).float(), self.logit_cap)
 
-    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, return_hid=False):
+    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False):
+        if spatial is not None and self.spatial_pi is not None and spatial[0] is not None:
+            h = h + self.spatial_pi(h, spatial[0], spatial[1]).to(h.dtype)
         pre = self.pi[0](h) + self.eff(e.to(h.dtype))
         if prev_stick is not None:
             pre = pre + self.prev_s(F.one_hot(prev_stick.long().clamp(0, self.stick_n - 1), self.stick_n).to(h.dtype))
@@ -1097,12 +1149,19 @@ class Net(nn.Module):
             k = since.long()
             sw = sw + torch.where(k > 0, self.hold_b[k.clamp(1, HK) - 1], 0.0)[..., None]
         lg = torch.cat([pad, sw], -1)
-        if self.quasimetric is not None and goal is not None and hasattr(self.quasimetric, "policy_bias"):
-            lg = lg + self.quasimetric.policy_bias(h, goal)
+        if self.quasimetric is not None and goal is not None:
+            if hasattr(self.quasimetric, "goal_logits"):
+                u_s = self.quasimetric.encode(h)
+                gp = self.quasimetric.goal_logits(h, u_s, goal, base_logits=lg)
+                lg = torch.cat([gp["stick_logits"], gp["btn_logits"], lg[..., -1:]], -1)
+            elif hasattr(self.quasimetric, "policy_bias"):
+                lg = lg + self.quasimetric.policy_bias(h, goal)
         lg = cap_logits(lg, self.stick_n, self.logit_cap)
         return (lg, y) if return_hid else lg
 
-    def roll_init(self, h):
+    def roll_init(self, h, spatial=None):
+        if spatial is not None and self.spatial_roll is not None and spatial[0] is not None:
+            h = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype)
         return self.roll_n(torch.tanh(self.roll_in(h)))
 
     def roll_step(self, s, a_onehot):
@@ -1118,11 +1177,17 @@ class Net(nn.Module):
         return {"h": h_p, "rew": rew, "out": out_p, "v": v_all, "guess": g, "ep_std": ep_std}
 
     @torch.no_grad()
-    def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None):
+    def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None,
+             spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False):
+        h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if (spatial is not None and self.spatial_roll is not None and spatial[0] is not None) else h
         if self.search is not None:
-            return self.search(self, h, lg, th, blk_streak=blk_streak, sc=sc)
-        N, dev = h.shape[0], h.device
-        s0 = self.roll_init(h.float())
+            if hasattr(self.search, "get_planner"):
+                lg_p, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc,
+                                         action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg)
+                return cap_logits(lg_p, self.stick_n, self.logit_cap), info
+            return self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc)
+        N, dev = h_r.shape[0], h_r.device
+        s0 = self.roll_init(h_r.float())
         s = s0[:, None].expand(N, self.stick_n, -1).reshape(N * self.stick_n, -1)
         pads = torch.zeros(self.stick_n, 1 + self.nb, dtype=torch.uint8, device=dev)
         pads[:, 0] = torch.arange(self.stick_n, device=dev, dtype=torch.uint8)
@@ -1279,7 +1344,7 @@ def wide_mu(mu, stick_n=STICK, n_buttons=NB):
     return mu
 
 
-def load_net(path, dev, force_v6=False):
+def load_net(path, dev, force_v6=False, spatial=None, quasimetric=None, pref_ens=None, search=None):
     s = torch.load(path, map_location="cpu", weights_only=False)
     cfg = s["cfg"]
     ver = cfg.get("one", 0)
@@ -1288,6 +1353,10 @@ def load_net(path, dev, force_v6=False):
     n_buttons = int(cfg.get("n_buttons", NB))
     n_sc = int(cfg.get("n_sc", NSC))
     is_legacy = (ver < 6) and not force_v6
+    use_spatial = bool(cfg.get("spatial", False)) if spatial is None else bool(spatial)
+    use_quasimetric = bool(cfg.get("quasimetric", False)) if quasimetric is None else bool(quasimetric)
+    use_pref_ens = bool(cfg.get("pref_ens", False)) if pref_ens is None else bool(pref_ens)
+    use_search = bool(cfg.get("search", False)) if search is None else bool(search)
     state, widened = widen(state, stick_n, n_buttons)
     # Adapt old out.weight (7 or 8 outputs) -> len(OUTCOMES)=4
     out_trimmed = "out.weight" in state and state["out.weight"].shape[0] != len(OUTCOMES)
@@ -1313,6 +1382,10 @@ def load_net(path, dev, force_v6=False):
         legacy_norm=cfg.get("legacy_norm", is_legacy),
         logit_cap=cfg.get("logit_cap", LOGIT_CAP),
         init_seed=cfg.get("init_seed", None),
+        spatial=use_spatial,
+        quasimetric=use_quasimetric,
+        pref_ens=use_pref_ens,
+        search=use_search,
     )
     target_sd = net.state_dict()
     skip_hind = "hind_hn.weight" not in state
@@ -1399,7 +1472,14 @@ class Cache:
         self.push_run = torch.zeros(n, device=dev, dtype=torch.long)
         self.blk_streak = torch.zeros(n, device=dev, dtype=torch.long)
         self.last_prop = torch.zeros(n, PROP, device=dev, dtype=torch.float32)
+        self.last_spatial = None
         self.has_prev = torch.zeros(n, device=dev, dtype=torch.bool)
+        self.att_mem = torch.zeros(n, NMEM, device=dev, dtype=torch.float32)
+        if getattr(net, "quasimetric", None) is not None and hasattr(net.quasimetric, "attempt_mem"):
+            from couch.agent.quasimetric import AttemptState
+            self.att_state = AttemptState.zeros(n, len(EVENTS), device=dev)
+        else:
+            self.att_state = None
         self.t = 0
 
     def bias(self, net, dtype):
@@ -1422,7 +1502,7 @@ def mem_tick(net, y, m, f):
 
 
 @torch.no_grad()
-def step(net, cache, x, a, sc, f, attempt_ctx=None):
+def step(net, cache, x, a, sc, f, attempt_ctx=None, ev_prev=None, died=None, goal=None):
     rslot = cache.t % 16
     prev_tok = cache.tok_ring[(rslot - 1) % 16]
     rst = f | ~cache.has_prev
@@ -1439,7 +1519,8 @@ def step(net, cache, x, a, sc, f, attempt_ctx=None):
     blk_now = (age >= 15) & (push_run >= 15) & (cd15 < 0.07) & (cd5 < 0.06)
     blk_streak = torch.where(blk_now, cache.blk_streak + 1, torch.zeros_like(cache.blk_streak))
     prop = torch.stack([d1, d5, d15, cd5, cd15, (blk_streak.float() / 20.0).clamp(0.0, 2.0)], -1)
-    e = net.encode(x[:, None], prev=prev_tok[:, None], first=rst[:, None])
+    e, sp = net.encode_with_spatial(x[:, None], prev=prev_tok[:, None], first=rst[:, None])
+    cache.last_spatial = (sp[0][:, 0], None if sp[1] is None else sp[1][:, 0]) if sp is not None else None
     cache.tok_ring[rslot].copy_(x)
     cache.emb_ring[rslot].copy_(emb)
     cache.age.copy_(age)
@@ -1447,6 +1528,18 @@ def step(net, cache, x, a, sc, f, attempt_ctx=None):
     cache.blk_streak.copy_(blk_streak)
     cache.last_prop.copy_(prop)
     cache.has_prev[:] = True
+    has_qm = net.quasimetric is not None and hasattr(net.quasimetric, "attempt_ctx") and hasattr(net.quasimetric, "attempt_mem")
+    if has_qm:
+        if cache.att_state is None:
+            from couch.agent.quasimetric import AttemptState
+            cache.att_state = AttemptState.zeros(x.shape[0], len(EVENTS), device=x.device)
+        ev_t = torch.zeros(x.shape[0], len(EVENTS), device=x.device, dtype=torch.float32) if ev_prev is None else ev_prev.to(device=x.device, dtype=torch.float32)
+        died_t = torch.zeros(x.shape[0], device=x.device, dtype=torch.bool) if died is None else died.to(device=x.device, dtype=torch.bool)
+        if attempt_ctx is None:
+            f_b = f.bool()
+            d_b = died_t & ~f_b
+            att_idx_now = torch.where(f_b, torch.zeros_like(cache.att_state.attempt_idx), cache.att_state.attempt_idx + d_b.long())
+            attempt_ctx = net.quasimetric.attempt_ctx(ev_t, died_t, None, a, g_emb=goal, attempt_idx=att_idx_now, first=f_b)
     z = net.embed(a[:, None], sc[:, None], f[:, None], e, prop[:, None], attempt_ctx=None if attempt_ctx is None else attempt_ctx[:, None])
     slot = cache.t % net.ctx
     cache.tick[slot] = cache.t
@@ -1455,20 +1548,48 @@ def step(net, cache, x, a, sc, f, attempt_ctx=None):
     for l, blk in enumerate(net.blocks):
         z = blk(z, bias, (cache.k[l], cache.v[l], slot))
     cache.t += 1
-    return net.norm(z)[:, 0]
+    y = net.norm(z)[:, 0]
+    if has_qm:
+        y, att_m_next, next_st = net.quasimetric.attempt_mem.step(y, cache.att_mem, f, died_t, ev_t, state=cache.att_state)
+        cache.att_mem.copy_(att_m_next)
+        cache.att_state = next_st
+    return y
 
 
-def unroll(net, bt, warm=0, views=False, return_prop=False, attempt_ctx=None):
+def unroll(net, bt, warm=0, views=False, return_prop=False, return_spatial=False, attempt_ctx=None):
     x = bt["tok"][:, 1:]
     first = bt["first"][:, 1:]
     prop = prop_seq(x, bt["pad"][:, :-1], first, still_cell=net.still_cell)
     if warm > 1:
         with torch.no_grad():
-            before = net.encode(x[:, :warm - 1], first=first[:, :warm - 1])
-        e = torch.cat([before, net.encode(x[:, warm - 1:], prev=x[:, warm - 2:-1], first=first[:, warm - 1:])], 1)
+            before, sp0 = net.encode_with_spatial(x[:, :warm - 1], first=first[:, :warm - 1])
+        after, sp1 = net.encode_with_spatial(x[:, warm - 1:], prev=x[:, warm - 2:-1], first=first[:, warm - 1:])
+        e = torch.cat([before, after], 1)
+        if sp0 is not None and sp1 is not None:
+            sp = (torch.cat([sp0[0], sp1[0]], 1), None if sp0[1] is None else torch.cat([sp0[1], sp1[1]], 1))
+        else:
+            sp = None
     else:
-        e = net.encode(x, first=first)
+        e, sp = net.encode_with_spatial(x, first=first)
+    has_qm = net.quasimetric is not None and hasattr(net.quasimetric, "attempt_ctx") and hasattr(net.quasimetric, "attempt_mem")
+    ev_prev = died = None
+    if has_qm:
+        B, T_seq = first.shape
+        ev_prev = bt["ev"][:, :-1].float() if "ev" in bt else torch.zeros(B, T_seq, len(EVENTS), device=e.device, dtype=torch.float32)
+        if "lid" in bt:
+            died = (bt["lid"][:, 1:] != bt["lid"][:, :-1]) & (bt["lid"][:, :-1] >= 0) & ~first
+        else:
+            died = torch.zeros_like(first)
+        if attempt_ctx is None:
+            d_eff = (died & ~first).long()
+            c_d = d_eff.cumsum(1)
+            rst_base = torch.where(first, c_d, torch.zeros_like(c_d)).cummax(1).values
+            att_idx = c_d - rst_base
+            attempt_ctx = net.quasimetric.attempt_ctx(ev_prev, died, None, bt["pad"][:, :-1], attempt_idx=att_idx, first=first)
     y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], first, e, prop, attempt_ctx=attempt_ctx)
+    if has_qm:
+        att_m0 = torch.zeros(y.shape[0], NMEM, device=y.device, dtype=torch.float32)
+        y, _, _ = net.quasimetric.attempt_mem.unroll(y, att_m0, first, died, ev_prev)
     m0 = bt["m0"].float() * ~first[:, :1]
     with torch.autocast(y.device.type, enabled=False):
         out, _ = net.mem(y.float(), m0[None].contiguous())
@@ -1480,15 +1601,19 @@ def unroll(net, bt, warm=0, views=False, return_prop=False, attempt_ctx=None):
     m = torch.cat([m0[:, None], out[:, :-1]], 1) * ~first[..., None]
     h = F.pad(y + net.mem_out(m.to(y.dtype)).to(y.dtype), (0, 0, 1, 0))
     prop_pad = F.pad(prop, (0, 0, 1, 0))
-    if views and return_prop:
-        return h, F.pad(e, (0, 0, 1, 0)), prop_pad
+    sp_pad = (F.pad(sp[0], (0, 0, 0, 0, 1, 0)), None if sp[1] is None else F.pad(sp[1], (0, 0, 0, 0, 1, 0))) if sp is not None else None
+    ret = [h]
     if views:
-        return h, F.pad(e, (0, 0, 1, 0))
-    return (h, prop_pad) if return_prop else h
+        ret.append(F.pad(e, (0, 0, 1, 0)))
+    if return_prop:
+        ret.append(prop_pad)
+    if return_spatial:
+        ret.append(sp_pad)
+    return ret[0] if len(ret) == 1 else tuple(ret)
 
 
-def forecast(net, h, pads):
-    start = s = net.roll_init(h)
+def forecast(net, h, pads, spatial=None):
+    start = s = net.roll_init(h, spatial=spatial)
     out = []
     for i in range(pads.shape[1]):
         s = net.roll_step(s, pad32(pads[:, i], net.stick_n, net.nb))
@@ -1531,8 +1656,9 @@ def guessed(net, s):
     return torch.stack([g(s) for g in net.guess], -2)
 
 
-def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, paused=None, prop=None, r_streams=None):
-    """Unified pure-nats world-model loss at unit weight 1.0 (zero Kendall uncertainty blowup, zero un-normalized hind grad bomb)."""
+def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, paused=None, prop=None,
+                  r_streams=None, v_scalar=None, spatial=None, return_wm_std=False):
+    """Unified pure-nats world-model loss at unit weight 1.0 (plus spatial_loss & detached EpistemicQEnsemble calibration)."""
     B, L = bt["lit"].shape
     T, dev, H = L - P - 1, h.device, max(HORIZONS)
     rows = P + torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
@@ -1544,7 +1670,10 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     if shuffle:
         pads = pads[torch.randperm(len(pads), device=dev, generator=gen)]
     h_anc = h[b[:, None], rows].flatten(0, 1)
-    start, rolled = forecast(net, h_anc, pads)
+    sp_anc = None
+    if spatial is not None and spatial[0] is not None:
+        sp_anc = (spatial[0][b[:, None], rows].flatten(0, 1), None if spatial[1] is None else spatial[1][b[:, None], rows].flatten(0, 1))
+    start, rolled = forecast(net, h_anc, pads, spatial=sp_anc)
     states = rolled[valid.flatten(0, 1)]
     pred = net.dec(states).float()
     who = b[:, None, None].expand_as(at)[valid]
@@ -1554,32 +1683,100 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     # Pure unit-variance Gaussian NLL in nats: 0.5 * MSE at unit weight 1.0
     loss = 0.5 * err.mean() if len(err) else h.sum() * 0
     rh_loss, rr_loss, act_loss, act_acc = 0.0, 0.0, 0.0, 0.0
-    if len(err):
-        with torch.no_grad():
-            h_tgt = F.rms_norm(h[who, at[valid]].detach().float(), (net.d,))
-        # Roll from detached h_anc for self-latent prediction so ungrounded JEPA targets never collapse trunk rank
-        _, rolled_rh = forecast(net, h_anc.detach(), pads)
-        l_rh = 0.5 * (net.roll_h(rolled_rh[valid.flatten(0, 1)]).float() - h_tgt).square().mean()
-        loss = loss + l_rh
-        rh_loss = float(l_rh.detach())
-    # Action-contrastive InfoNCE (pure nats, unit weight 1.0; detached h_sub so it trains roll dynamics cleanly)
     v16 = valid[..., -1].flatten()
     idx16 = torch.nonzero(v16, as_tuple=True)[0]
-    if len(idx16) >= 4:
-        sub = idx16[:48]
-        N = len(sub)
-        h_sub = h_anc[sub].detach()
-        with torch.no_grad():
-            t_sub = F.normalize(F.rms_norm(h[b[:, None], at[..., -1]].detach().float(), (net.d,)).flatten(0, 1)[sub], dim=-1)
-        offs = torch.tensor([1, max(1, N // 3), max(2, (2 * N) // 3)], device=dev).clamp(max=N - 1)
-        neg = (torch.arange(N, device=dev)[:, None] + offs[None]) % N
-        p_all = torch.cat([pads[sub][:, None], pads[sub][neg]], 1).reshape(N * 4, H, 1 + net.nb)
-        _, r_c = forecast(net, h_sub[:, None].expand(N, 4, -1).reshape(N * 4, -1), p_all)
-        hp_c = F.normalize(net.roll_h(r_c[:, -1]).float(), dim=-1).view(N, 4, -1)
-        lg_c = (hp_c * t_sub[:, None]).sum(-1) * 10.0
-        l_act = F.cross_entropy(lg_c, torch.zeros(N, dtype=torch.long, device=dev))
-        loss = loss + l_act
-        act_loss, act_acc = float(l_act.detach()), float((lg_c.detach().argmax(1) == 0).float().mean())
+    live, known = outcomes(bt, rows)
+    if paused is not None:
+        live = live & ~paused.gather(1, rows)[..., None]
+
+    # Update running guess_scale BEFORE world_model_calibration_loss so a fresh Net (guess_scale == 0) never divides by 1e-6!
+    with torch.no_grad(), torch.autocast(dev.type, enabled=False):
+        turned, near = (h[b[:, None], at[..., -1]] - h[b[:, None], rows]).float() @ net.guess_view, valid[..., -1]
+        if net.training and int(near.sum()) > 8:
+            t_std = turned[near].std().clamp(min=1e-4)
+            net.guess_scale.copy_(t_std if net.guess_scale == 0 else net.guess_scale.lerp(t_std, 0.01))
+        turned, near = turned / net.guess_scale.clamp(min=1e-4), near & (net.guess_scale > 0)
+
+    # Breakthrough #4: detached EpistemicQEnsemble + raw-h + 4-way factored action-contrastive world-model calibration
+    use_search_cal = (
+        getattr(net, "search", None) is not None
+        and hasattr(net.search, "q_ens")
+        and r_streams is not None
+        and v_scalar is not None
+        and len(idx16) >= 8
+        and not shuffle
+    )
+    st_cal = {}
+    if use_search_cal:
+        from couch.agent.search import world_model_calibration_loss
+        sub_q = idx16[:min(len(idx16), 96)]
+        who_q = b[:, None].expand_as(rows).flatten()[sub_q]
+        row_q = rows.flatten()[sub_q]
+        at8_q = at[..., 3].flatten()[sub_q]
+        at16_q = at[..., 4].flatten()[sub_q]
+        h0_q = h_anc[sub_q].detach()
+        if sp_anc is not None and net.spatial_roll is not None:
+            sp_q0 = sp_anc[0][sub_q].detach()
+            sp_q1 = None if sp_anc[1] is None else sp_anc[1][sub_q].detach()
+            h0_q = h0_q + net.spatial_roll(h0_q, sp_q0, sp_q1).to(h0_q.dtype)
+        h8_q = h[who_q, at8_q].detach()
+        h16_q = h[who_q, at16_q].detach()
+        pads_q = pads[sub_q]
+        r_tot = sum(r_streams[k].detach().float() for k in STREAMS)
+        rel_q = (row_q - P).clamp(0, T - 1)
+        idx_r = (rel_q[:, None] + torch.arange(H, device=dev)[None]).clamp(max=T - 1)
+        r_seq = r_tot[who_q[:, None], idx_r]
+        cut_seq = bt["cut"][who_q[:, None], (row_q[:, None] + torch.arange(1, H + 1, device=dev)[None]).clamp(max=L - 1)]
+        alive = (~cut_seq).float().cumprod(1)
+        disc_v = (0.99 ** torch.arange(H, device=dev, dtype=torch.float32))[None]
+        r_cum8 = (disc_v[:, :8] * r_seq[:, :8] * alive[:, :8]).sum(1)
+        r_cum16 = (disc_v * r_seq * alive).sum(1)
+        v_d = v_scalar.detach().float()
+        v0 = v_d[who_q, rel_q]
+        v8 = v_d[who_q, (rel_q + 8).clamp(max=T)]
+        v16_v = v_d[who_q, (rel_q + 16).clamp(max=T)]
+        v_adv8 = (0.99 ** 8) * alive[:, 7] * v8 - v0
+        v_adv16 = (0.99 ** 16) * alive[:, -1] * v16_v - v0
+        out_tgt = known.flatten(0, 1)[sub_q, -1]
+        with torch.autocast(dev.type, enabled=False):
+            l_cal, st_cal = world_model_calibration_loss(
+                net, net.search.q_ens, h0_q.float(), h8_q.float(), h16_q.float(),
+                pads_q, r_cum8, v_adv8, r_cum16, v_adv16, out_tgt, gen=gen,
+            )
+        loss = loss + l_cal
+        rh_loss, act_loss, act_acc = st_cal["l_rh"], st_cal["l_act"], st_cal["act_acc"]
+    else:
+        if len(err):
+            with torch.no_grad():
+                h_tgt = F.rms_norm(h[who, at[valid]].detach().float(), (net.d,))
+            # Roll from detached h_anc for self-latent prediction so ungrounded JEPA targets never collapse trunk rank
+            sp_anc_d = None if sp_anc is None else (sp_anc[0].detach(), None if sp_anc[1] is None else sp_anc[1].detach())
+            _, rolled_rh = forecast(net, h_anc.detach(), pads, spatial=sp_anc_d)
+            l_rh = 0.5 * (net.roll_h(rolled_rh[valid.flatten(0, 1)]).float() - h_tgt).square().mean()
+            loss = loss + l_rh
+            rh_loss = float(l_rh.detach())
+        # Action-contrastive InfoNCE (pure nats, unit weight 1.0; detached h_sub so it trains roll dynamics cleanly)
+        if len(idx16) >= 4:
+            sub = idx16[:48]
+            N = len(sub)
+            h_sub = h_anc[sub].detach()
+            with torch.no_grad():
+                t_sub = F.normalize(F.rms_norm(h[b[:, None], at[..., -1]].detach().float(), (net.d,)).flatten(0, 1)[sub], dim=-1)
+            offs = torch.tensor([1, max(1, N // 3), max(2, (2 * N) // 3)], device=dev).clamp(max=N - 1)
+            neg = (torch.arange(N, device=dev)[:, None] + offs[None]) % N
+            p_all = torch.cat([pads[sub][:, None], pads[sub][neg]], 1).reshape(N * 4, H, 1 + net.nb)
+            sp_sub = None if sp_anc is None else (
+                sp_anc[0][sub].detach()[:, None].expand(N, 4, -1, -1).reshape(N * 4, *sp_anc[0].shape[1:]),
+                None if sp_anc[1] is None else sp_anc[1][sub].detach()[:, None].expand(N, 4, -1, -1).reshape(N * 4, *sp_anc[1].shape[1:]),
+            )
+            _, r_c = forecast(net, h_sub[:, None].expand(N, 4, -1).reshape(N * 4, -1), p_all, spatial=sp_sub)
+            raw_c = net.roll_h(r_c[:, -1]).float()
+            hp_c = (raw_c * torch.rsqrt(raw_c.square().sum(-1, keepdim=True) + 1e-4)).view(N, 4, -1)
+            lg_c = (hp_c * t_sub[:, None]).sum(-1) * 10.0
+            l_act = F.cross_entropy(lg_c, torch.zeros(N, dtype=torch.long, device=dev))
+            loss = loss + l_act
+            act_loss, act_acc = float(l_act.detach()), float((lg_c.detach().argmax(1) == 0).float().mean())
+
     # Symlog 3-stream reward forecast (detached from roll, pure Gaussian NLL nats at unit weight 1.0)
     if r_streams is not None and valid.any():
         rel = rows - P
@@ -1592,23 +1789,36 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         l_rr = 0.5 * (pred_r[valid] - rt[valid]).square().mean()
         loss = loss + l_rr
         rr_loss = float(l_rr.detach())
+
     # Outcomes BCE (pure nats, unit weight 1.0)
-    live, known = outcomes(bt, rows)
-    if paused is not None:
-        live = live & ~paused.gather(1, rows)[..., None]
     miss = F.binary_cross_entropy_with_logits(net.out(rolled).float().view(B, -1, len(HORIZONS), len(OUTCOMES)), known, reduction="none")[live]
-    if len(miss):
+    if len(miss) and not use_search_cal:
         loss = loss + miss.sum(-1).mean()
+
     # Epistemic ensemble (detached from roll, standardized target -> unit-variance Gaussian NLL nats at unit weight 1.0)
-    with torch.no_grad(), torch.autocast(dev.type, enabled=False):
-        turned, near = (h[b[:, None], at[..., -1]] - h[b[:, None], rows]).float() @ net.guess_view, valid[..., -1]
-        if int(near.sum()) > 8:
-            net.guess_scale.copy_(turned[near].std() if net.guess_scale == 0 else net.guess_scale.lerp(turned[near].std(), 0.01))
-        turned, near = turned / net.guess_scale.clamp(min=1e-6), near & (net.guess_scale > 0)
     with torch.autocast(dev.type, enabled=False):
-        apart = 0.5 * (guessed(net, rolled[:, -1].detach().float()).view(B, -1, GUESS, VIEW) - turned[:, :, None]).square().mean(-1)[near]
-    if len(apart):
+        g_all = guessed(net, rolled[:, -1].detach().float()).view(B, -1, GUESS, VIEW)
+        apart = 0.5 * (g_all - turned[:, :, None]).square().mean(-1)[near]
+        wm_std_per_win = g_all.detach().std(dim=-2).mean(dim=(-1, -2))  # [B] for ReplayPriorityScorer
+    if len(apart) and not use_search_cal:
         loss = loss + apart.mean()
+
+    # Breakthrough #1: pure-nat self-supervised 3D spatial preservation loss (SpatialTokenizer + SpatialPatchDecoder)
+    st_sp = {}
+    if getattr(net, "spatial_enc", None) is not None and getattr(net, "spatial_dec", None) is not None and (L - P) >= 2 and not shuffle:
+        from couch.agent.spatial import spatial_loss
+        l_sp_len = min(L - P, 48)
+        s0_max = max(1, (L - P) - l_sp_len + 1)
+        s0_off = int(torch.randint(0, s0_max, (1,), device=dev, generator=gen).item()) if s0_max > 1 else 0
+        s0 = P + s0_off
+        lit_sp = bt["lit"][:, s0:s0 + l_sp_len]
+        if paused is not None:
+            lit_sp = lit_sp & ~paused[:, s0:s0 + l_sp_len]
+        l_sp, st_sp_raw = spatial_loss(net.spatial_enc, net.spatial_dec, bt["tok"][:, s0:s0 + l_sp_len],
+                                       first=bt["first"][:, s0:s0 + l_sp_len], lit=lit_sp, gen=gen)
+        loss = loss + l_sp
+        st_sp = {"sp_loss": st_sp_raw["loss"], "sp_mi": st_sp_raw["slot_mi_frac"], "sp_cur": st_sp_raw["l_cur"], "sp_nxt": st_sp_raw["l_nxt"]}
+
     # Hindsight (pure nats, unit weight 1.0; RMSNorm + detached views eliminates 43x grad bomb!)
     drawn = bt["fresh"].gather(1, rows)[..., None].expand_as(at)[valid]
     looked = views is not None and bool(drawn.any())
@@ -1624,7 +1834,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         with torch.no_grad(), torch.autocast(dev.type, enabled=False):
             ef = (bt["pad"][..., 1:1 + net.nb] > 0).float().unfold(1, EFF, 1)[who_h, row - EFF].transpose(-1, -2).flatten(-2)
             pr_r = None if prop is None else prop[who_h, row]
-            expected = net.act(h[who_h, row].float(), ef, bt["since"][who_h, row], bt["pad"][who_h, row - 1, 0], pr_r, bt["sc"][who_h, row])
+            sp_h = None if spatial is None or spatial[0] is None else (spatial[0][who_h, row].detach(), None if spatial[1] is None else spatial[1][who_h, row].detach())
+            expected = net.act(h[who_h, row].float(), ef, bt["since"][who_h, row], bt["pad"][who_h, row - 1, 0], pr_r, bt["sc"][who_h, row], spatial=sp_h)
             prior = pad_logp(*policy(expected, net.floor, net.stick_n)[:2], pad)
         hint = F.pad(net.hindsight(h[who_h, row], views[other, later].detach()), (0, 1))
         back = pad_logp(*policy(expected + hint, net.floor, net.stick_n)[:2], pad)
@@ -1636,7 +1847,9 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             "f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err),
             "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0,
             "rh_loss": rh_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc,
-        }
+        } | st_sp
+        if st_cal:
+            st |= {"wm_q_loss": st_cal["l_q"], "wm_cql": st_cal["l_cql"]}
         if looked:
             st |= {"hind": float(-back.mean()), "hind_prior": float(-prior.mean()), "hind_pairs": len(back)}
         for j, horizon in enumerate(HORIZONS):
@@ -1648,7 +1861,74 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             st |= {f"o_{name}_rate": float(-(rate[j] * rate[j].log() + (1 - rate[j]) * (1 - rate[j]).log())) for j, name in enumerate(OUTCOMES)}
         if len(apart):
             st["g_loss"] = float(apart.mean())
-    return loss, st
+    return (loss, st, wm_std_per_win) if return_wm_std else (loss, st)
+
+
+def quasimetric_loss(net, h, bt, P, lg=None, gen=None, max_anchors=128):
+    """Breakthrough #2 learner loss: asymmetric IQE CMD InfoNCE + pi_beta-cancelled GoalPolicyHead (pure nats, H1/H6)."""
+    if getattr(net, "quasimetric", None) is None or not hasattr(net.quasimetric, "reach"):
+        return h.sum() * 0.0, {}
+    dev = h.device
+    B, L = bt["lit"].shape
+    reach, gp = net.quasimetric.reach, net.quasimetric.goal_policy
+    seam = seams(bt)
+    idx = torch.arange(L, device=dev)
+    same_next = F.pad(seam[:, 1:] == seam[:, :-1], (0, 1), value=False)
+    break_pos = torch.where(~same_next, idx[None], torch.full((B, L), L - 1, device=dev))
+    seam_end = break_pos.flip(1).cummin(1).values.flip(1)
+
+    lit = bt["lit"] & bt["ok"]
+    cand = torch.zeros(B, L, dtype=torch.bool, device=dev)
+    if L - P >= 3:
+        cand[:, P:L - 2] = lit[:, P:L - 2] & lit[:, P + 1:L - 1] & (seam_end[:, P:L - 2] >= idx[None, P:L - 2] + 2)
+    bi, ti = torch.nonzero(cand, as_tuple=True)
+    if len(bi) < 8:
+        return h.sum() * 0.0, {}
+    if len(bi) > max_anchors:
+        perm = torch.randperm(len(bi), device=dev, generator=gen)[:max_anchors]
+        bi, ti = bi[perm], ti[perm]
+    N_q = len(bi)
+    span = (seam_end[bi, ti] - ti).clamp(min=1)
+    h_s = h[bi, ti].detach().float()
+    h_g_list, t_gs, fn_masks = [], [], []
+    same_traj = (bi[:, None] == bi[None, :]) & (seam[bi, ti][:, None] == seam[bi, ti][None, :])
+    for gamma_k in reach.gammas:
+        u = torch.rand(N_q, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
+        delta = (torch.floor(torch.log(u) / math.log(gamma_k)).long() + 1).clamp(min=1)
+        delta = torch.minimum(delta, span)
+        tg = (ti + delta).clamp(max=L - 1)
+        t_gs.append(tg)
+        h_g_list.append(h[bi, tg].detach().float())
+        near_w = max(4, int(0.25 / max(1.0 - gamma_k, 1e-3)))
+        fn_masks.append(same_traj & (tg[None, :] >= ti[:, None]) & (tg[None, :] <= ti[:, None] + near_w))
+
+    with torch.autocast(dev.type, enabled=False):
+        l_reach, st_r = reach.contrastive_loss(h_s, h_g_list, false_neg_mask=fn_masks)
+        tg_mid = t_gs[min(1, len(t_gs) - 1)]
+        h_next = h[bi, ti + 1].detach().float()
+        h_g = h[bi, tg_mid].detach().float()
+        with torch.no_grad():
+            u_s = reach.encode(h_s)
+            u_next = reach.encode(h_next)
+            u_g = reach.encode(h_g)
+            d_sg = reach.pairwise_distance(u_s, u_g)
+            d_ng = reach.pairwise_distance(u_next, u_g)
+        pad_a = bt["pad"][bi, ti]
+        if lg is not None:
+            pi_beta = probs(lg[bi, (ti - P).clamp(0, lg.shape[1] - 1)].detach(), net.floor, net.stick_n)
+        else:
+            pi_beta = bt["mu"][bi, ti].detach().float().nan_to_num(1.0 / net.stick_n)
+        l_gp, st_gp = gp.goal_policy_loss(
+            h_s, u_s, u_g, pad_a, pi_beta,
+            d_s_g_mat=d_sg, d_next_g_mat=d_ng, n_neg_goals=min(16, N_q - 1),
+        )
+    return l_reach + l_gp, {
+        "qm_loss": float((l_reach + l_gp).detach()),
+        "qm_reach": st_r["q_loss"],
+        "qm_asym": st_r["q_asym_mean"],
+        "qm_gp_gain": st_gp["gp_gain_nats"],
+        "qm_gp_cf": st_gp["gp_cf_lift"],
+    }
 
 
 def where_loss(net, lb):
@@ -1687,6 +1967,7 @@ class Prefs:
                         continue
                     item = {k: np.asarray(z[k]) for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
                     item["y"] = np.float32(y)
+                    item["name"] = f.name
             except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
                 continue
             self.known.add(f.name)
@@ -1705,19 +1986,39 @@ class Prefs:
         for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b"):
             out[k] = np.stack([p[k][-L:] for p in picks])
         out["y"] = np.array([p["y"] for p in picks], np.float32)
+        out["pair_id"] = np.array([int(hashlib.md5(str(p.get("name", f"pair-{i}")).encode()).hexdigest()[:8], 16) for i, p in enumerate(picks)], np.int64)
         return out
 
 
-def pref_loss(net, pb):
-    def score_clip(tok_c, pad_c, sc_c, first_c):
+def pref_loss(net, pb, boot_weights=None):
+    def encode_clip(tok_c, pad_c, sc_c, first_c):
         B = tok_c.shape[0]
         bt_c = {"tok": tok_c, "pad": pad_c, "sc": sc_c, "first": first_c, "m0": torch.zeros(B, NMEM, device=tok_c.device, dtype=torch.float32)}
         with torch.no_grad():
             h_c, pr_c = unroll(net, bt_c, return_prop=True)
             mov = moving(tok_c).to(tok_c.device)
             active = mov[:, 1:] & (pr_c[:, 1:, 5] == 0)
+        return h_c[:, 1:].detach().float(), active
+
+    if getattr(net, "pref_ens", None) is not None and hasattr(net.pref_ens, "score_clip_states"):
+        from couch.agent.pref import bootstrap_head_weights, pref_ensemble_loss
+        ha, act_a = encode_clip(pb["tok_a"], pb["pad_a"], pb["sc_a"], pb["first_a"])
+        hb, act_b = encode_clip(pb["tok_b"], pb["pad_b"], pb["sc_b"], pb["first_b"])
+        with torch.autocast(ha.device.type, enabled=False):
+            ra_k = net.pref_ens.score_clip_states(ha, act_a)
+            rb_k = net.pref_ens.score_clip_states(hb, act_b)
+            if boot_weights is None:
+                if "names" in pb:
+                    boot_weights = bootstrap_head_weights(pb["names"], n_heads=net.pref_ens.n_heads, device=ha.device)
+                elif "pair_id" in pb:
+                    keys = [str(int(x)) for x in pb["pair_id"].detach().cpu().tolist()]
+                    boot_weights = bootstrap_head_weights(keys, n_heads=net.pref_ens.n_heads, device=ha.device)
+            return pref_ensemble_loss(net.pref_ens, ra_k, rb_k, pb["y"], boot_weights=boot_weights)
+
+    def score_clip(tok_c, pad_c, sc_c, first_c):
+        h_s, active = encode_clip(tok_c, pad_c, sc_c, first_c)
         with torch.autocast(tok_c.device.type, enabled=False):
-            r, _ = net.pref_score(h_c[:, 1:].detach().float())
+            r, _ = net.pref_score(h_s)
         m = active.float()
         return (r * m).sum(1) / m.sum(1).clamp(min=1.0)
 
@@ -1731,6 +2032,53 @@ def pref_loss(net, pb):
     with torch.no_grad():
         acc = float(((sign * diff) > 0).float().mean())
         return loss, {"pref_loss": float(loss), "pref_acc": acc, "pref_std": float(torch.cat([ra, rb]).std())}
+
+
+def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
+    """Free H1 pixel-sensed own-outcome Bradley-Terry preference loss directly on the active replay batch `bt`."""
+    if getattr(net, "pref_ens", None) is None or not hasattr(net.pref_ens, "score_clip_states"):
+        return h.sum() * 0.0, {}
+    from couch.agent.pref import pref_ensemble_loss
+    dev = h.device
+    B, L = bt["lit"].shape
+    T = L - P - 1
+    if B < 2 or T < 8:
+        return h.sum() * 0.0, {}
+    h_w = h[:, P:P + T].detach().float()
+    ev_w = bt["ev"][:, P + 1:P + T + 1].float()
+    cut_w = bt["cut"][:, P + 1:P + T + 1]
+    lit_w = bt["lit"][:, P:P + T]
+    mov_w = moving(bt["tok"][:, P:P + T + 1]).to(dev)[:, :-1]
+    stk_w = (prop[:, P:P + T, 5] > 0) if prop is not None else torch.zeros_like(lit_w)
+    act_w = lit_w & mov_w & ~stk_w
+    if paused is not None:
+        act_w = act_w & ~paused[:, P:P + T]
+    # Pure H1 per-window universal outcome quality tier: objective > clean active > hurt/stuck/death
+    with torch.no_grad():
+        obj_s = ev_w[..., 0].sum(1)
+        prg_s = ev_w[..., 1].sum(1)
+        hrt_s = ev_w[..., 2].sum(1)
+        ded_s = cut_w.float().sum(1)
+        stk_f = stk_w.float().mean(1)
+        act_f = act_w.float().mean(1)
+        good_idx = torch.nonzero((obj_s > 0) | ((ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50)), as_tuple=True)[0]
+        bad_idx = torch.nonzero((obj_s == 0) & ((ded_s > 0) | (hrt_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)), as_tuple=True)[0]
+        if len(good_idx) == 0 or len(bad_idx) == 0:
+            return h.sum() * 0.0, {}
+        n_p = min(len(good_idx) * len(bad_idx), 16)
+        ia = good_idx[torch.arange(n_p, device=dev) % len(good_idx)]
+        ib = bad_idx[(torch.arange(n_p, device=dev) // len(good_idx) + torch.arange(n_p, device=dev)) % len(bad_idx)]
+        # Stronger label when separating objective or death vs mild hurt/stuck
+        strong = (obj_s[ia] > 0) | (ded_s[ib] > 0)
+        y = torch.where(strong, torch.full((n_p,), 2.0, device=dev), torch.full((n_p,), 1.0, device=dev))
+        flip = (torch.arange(n_p, device=dev) % 2) == 1
+        a_i = torch.where(flip, ib, ia)
+        b_i = torch.where(flip, ia, ib)
+        y = torch.where(flip, -y, y)
+    with torch.autocast(dev.type, enabled=False):
+        scores = net.pref_ens.score_clip_states(h_w, act_w)  # [B, K]
+        loss, st = pref_ensemble_loss(net.pref_ens, scores[a_i], scores[b_i], y, label_smooth=0.10, weak_smooth=0.20)
+    return loss, {"self_pref_loss": st["pref_loss"], "self_pref_acc": st["pref_acc"]}
 
 
 class Tape:
@@ -2056,7 +2404,7 @@ def lexicographic_advantage(a_obj, a_surv, a_pref):
     return a_obj + w_surv * a_surv + w_pref * a_pref
 
 
-def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_pi_scale=0.0, prop=None, return_hids=False):
+def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_pi_scale=0.0, prop=None, spatial=None, return_hids=False):
     pad, lid, cut = bt["pad"], bt["lid"], bt["cut"]
     T = pad.shape[1] - P - 1
     now, nxt = slice(P, P + T), slice(P + 1, P + T + 1)
@@ -2068,13 +2416,21 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
     pr_now = prop[:, now]
     sc_v = bt["sc"][:, P:]
     sc_now = bt["sc"][:, now]
+    sp_v = None if spatial is None or spatial[0] is None else (
+        (h_v_scale * spatial[0][:, P:] + (1.0 - h_v_scale) * spatial[0][:, P:].detach()) if h_v_scale > 0 else spatial[0][:, P:].detach(),
+        None if spatial[1] is None else spatial[1][:, P:].detach(),
+    )
+    sp_now = None if spatial is None or spatial[0] is None else (
+        (h_pi_scale * spatial[0][:, now] + (1.0 - h_pi_scale) * spatial[0][:, now].detach()) if h_pi_scale > 0 else spatial[0][:, now].detach(),
+        None if spatial[1] is None else spatial[1][:, now].detach(),
+    )
     with torch.autocast(h.device.type, enabled=False):
         h = h.float()
         still = h.detach()
         h_v = h_v_scale * h + (1.0 - h_v_scale) * still if h_v_scale > 0 else still
         h_pi = h_pi_scale * h + (1.0 - h_pi_scale) * still if h_pi_scale > 0 else still
-        vlg, v_hids = net.value_all(h_v[:, P:], sc_v, return_hid=True)
-        lg, pi_hid = net.act(h_pi[:, now], ef, bt["since"][:, now], prev_s, pr_now, sc_now, return_hid=True)
+        vlg, v_hids = net.value_all(h_v[:, P:], sc_v, return_hid=True, spatial=sp_v)
+        lg, pi_hid = net.act(h_pi[:, now], ef, bt["since"][:, now], prev_s, pr_now, sc_now, spatial=sp_now, return_hid=True)
     # Embodied Respawn Continuity (H4): NEVER cut discount on natural deaths/respawns; cut ONLY on first/match-end or left-padding!
     real_now = lid[:, now] >= 0
     real_nxt = lid[:, nxt] >= 0
@@ -2092,19 +2448,26 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
     went = bt["went"][:, nxt].float() * same_life.float()
     stuck_mask = torch.zeros_like(went, dtype=torch.bool)
     pref_r = torch.zeros_like(went)
+    pref_std = torch.zeros_like(went)
     with torch.no_grad():
         lit_now = bt["lit"][:, now]
         frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
         if p_now is not None:
             frozen = frozen | p_now
         stuck_mask = lit_now & (pr_now[..., 5] > 0) & (~p_now if p_now is not None else True)
-        if pr_c["pref"] > 0:
+        pf_mask = bt["lit"][:, P:] & (prop[:, P:, 5] == 0)
+        if paused is not None:
+            pf_mask = pf_mask & ~paused[:, P:]
+        if getattr(net, "pref_ens", None) is not None and hasattr(net.pref_ens, "bounded_utility"):
+            from couch.agent.pref import pref_utility_delta
+            u_all, u_std = net.pref_ens.bounded_utility(still[:, P:].float(), valid_mask=pf_mask)
+            pref_std = u_std[:, 1:]
+            if pr_c["pref"] > 0:
+                pref_r = pref_utility_delta(u_all, pf_mask, same_life, moving_mask=~frozen)
+        elif pr_c["pref"] > 0:
             pf_raw, _ = net.pref_score(still[:, P:].float())
             # Bounded non-negative utility u = sigmoid(pref) masked on BOTH endpoints t and t+1 (fixes sign-flip bug; no raw Ng PBRS!)
             u_all = torch.sigmoid(pf_raw.clamp(-6.0, 6.0))
-            pf_mask = bt["lit"][:, P:] & (prop[:, P:, 5] == 0)
-            if paused is not None:
-                pf_mask = pf_mask & ~paused[:, P:]
             both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
             pref_r = RATE * u_all[:, 1:] * both_ok.float()
     r_pref = pr_c["place"] * went + pr_c["pref"] * pref_r
@@ -2128,7 +2491,7 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
         lp=logp(lg, pad[:, now], sw, net.floor, net.stick_n), f=bt["lit"][:, now],
         valid=valid, fade=fade, v_valid=v_valid, same_session=same_session,
         r=r, r_streams=r_streams, disc=disc_scalar, disc_streams=disc_streams,
-        went=went, pref_r=pref_r, stuck=stuck_mask,
+        went=went, pref_r=pref_r, pref_std=pref_std, stuck=stuck_mask,
     )
     if return_hids:
         out["pi_hid"] = pi_hid
@@ -2141,10 +2504,11 @@ def own_logits(net, bt, P):
     T = bt["pad"].shape[1] - P - 1
     ef = (bt["pad"][..., 1:1 + net.nb] > 0).float().unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
     prev_s = bt["pad"][:, P - 1:P + T - 1, 0]
-    h, prop = unroll(net, bt, return_prop=True)
+    h, prop, sp = unroll(net, bt, return_prop=True, return_spatial=True)
     h = h[:, P:P + T].float()
+    sp_now = None if sp is None or sp[0] is None else (sp[0][:, P:P + T], None if sp[1] is None else sp[1][:, P:P + T])
     with torch.autocast(h.device.type, enabled=False):
-        return net.act(h, ef, bt["since"][:, P:P + T], prev_s, prop[:, P:P + T], bt["sc"][:, P:P + T])
+        return net.act(h, ef, bt["since"][:, P:P + T], prev_s, prop[:, P:P + T], bt["sc"][:, P:P + T], spatial=sp_now)
 
 
 @torch.no_grad()
@@ -2153,9 +2517,9 @@ def own_policy(net, bt, P):
 
 
 def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None,
-               *, ema_lg, ref_lg=None, return_q=False):
+               spatial=None, *, ema_lg, ref_lg=None, return_q=False):
     """One-v6 Scale-Invariant Primal-Dual V-MPO + Decomposed Geometric-Timescale Critics + Embodied Respawn Continuity."""
-    q = parts(net, th, bt, h, P, prices, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale, prop=prop, return_hids=True)
+    q = parts(net, th, bt, h, P, prices, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale, prop=prop, spatial=spatial, return_hids=True)
     # Update ReDo activation EMAs for policy & critics (no extra forward pass)
     if net.training:
         with torch.no_grad():
@@ -2185,6 +2549,7 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     # Decomposed geometric-timescale critics with DreamerV3 P5-P95 scale-invariant normalization
     l_v_total = torch.zeros((), device=h.device)
     a_norm, a_awr_norm, v_losses, v_means_log = {}, {}, {}, {}
+    td_err_win = torch.zeros(h.shape[0], device=h.device, dtype=torch.float32)
     for s_idx, k in enumerate(STREAMS):
         vs_k, adv_k = vtrace_multi(q["v"][k].detach(), q["r_streams"][k], q["disc_streams"][k], rho * valid, lam=lam, fade=q["fade"])
         # Inside trust region: uncut lambda-return for own play (and confirmed clips for awr)
@@ -2204,6 +2569,10 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             sc_b = sc_k[None, None, :].clamp(min=1e-6)
             a_norm[k] = softcap(adv_use / sc_b, 4.0).mean(-1)
             a_awr_norm[k] = softcap(adv_clip / sc_b, 4.0).mean(-1)
+            with torch.no_grad():
+                td_k = ((vs_k - q["v"][k][:, :-1].detach()).abs() / sc_b).clamp(max=10.0).mean(-1)
+                td_err_win = td_err_win + (td_k * vm).sum(1) / vm.sum(1).clamp(min=1.0)
+    q["td_err_win"] = td_err_win / len(STREAMS)
 
     # Strict lexicographic V_obj priority
     adv_comb = lexicographic_advantage(a_norm["obj"], a_norm["surv"], a_norm["pref"])

@@ -1811,6 +1811,9 @@ def prefs(a):
         if pref_ckpt and Path(pref_ckpt).exists():
             ens, _ = load_pref_ensemble(pref_ckpt, device=dev)
             active_info["ens_source"] = str(pref_ckpt)
+        elif getattr(net, "pref_ens", None) is not None:
+            ens = net.pref_ens.to(dev).eval()
+            active_info["ens_source"] = "net.pref_ens"
         else:
             pstore = PrefStore(out)
             pstore.scan(goal=goal["star"])

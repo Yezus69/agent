@@ -357,3 +357,16 @@ def test_coach_snap_and_prefs_work_without_net_where_and_dry_run_makes_zero_llm_
     coach.prefs(a_live)
     assert len(asked) == 1 and len(list(prefs_dir.glob("pref-*.npz"))) == 2
     assert (prefs_dir / ".lock").exists() and (prefs_dir / "prefs.jsonl").exists()
+
+    # 4. prefs --active 1 directly loads attached One-v6 `net.pref_ens` when present in checkpoint
+    net_v6 = Net("S", ctx=32, pref_ens=True)
+    torch.save({"net": net_v6.state_dict(), "cfg": net_v6.cfg, "updates": 2}, run / "pool" / "policy.pt")
+    monkeypatch.setattr(couch.agent.s2, "S2", _boom)
+    prev_dir2 = tmp_path / "preview_v6"
+    a_v6 = SimpleNamespace(**(vars(a_prefs) | {"dry": 1, "preview_dir": str(prev_dir2)}))
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        coach.prefs(a_v6)
+    out_meta = json.loads(buf.getvalue())
+    assert out_meta["active"]["ens_source"] == "net.pref_ens" and out_meta["active"]["mode"] == "active_epistemic"

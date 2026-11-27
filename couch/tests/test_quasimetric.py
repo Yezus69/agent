@@ -481,6 +481,18 @@ def test_step_rt_and_cudagraph_multi_tick_attempt_state_parity():
     death boundaries (`died=True, first=False`), and session hard resets (`first=True`)."""
     torch.manual_seed(17)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    prev_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) if dev.type == "cuda" else None
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    try:
+        _run_step_rt_and_cudagraph_parity(dev)
+    finally:
+        if prev_tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev_tf32
+
+
+def _run_step_rt_and_cudagraph_parity(dev):
     N, T = 8, 7
     mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9, n_events=3, use_frame_enc=False).to(dev).eval()
     # Non-zero frozen weights on context/memory projections so any AttemptState drop causes large divergence

@@ -1904,3 +1904,159 @@ def test_sc_feat_multistar_separability_and_temporal_prefs_bradley_terry(tmp_pat
         opt.step()
     assert st["pref_acc"] == 1.0 and st["pref_loss"] < 0.2
     assert prefs.scan("Star 2") == 0
+
+
+@pytest.mark.parametrize("nb", [9, 8])
+def test_one_v6_all_four_breakthroughs_end_to_end_sm64_and_doom(tmp_path, nb):
+    """End-to-end Phase-2 integration gate: ALL 4 breakthroughs (SpatialTokenizer M=16 + zero-init readouts,
+    QuasimetricModule + H4 AttemptState carry, 5-head PrefEnsemble + SelfOutcomePairs + ReplayPriorityScorer,
+    SearchModule EpistemicQEnsemble + GumbelPlanner) wired cleanly on BOTH SM64 (NB=9) and Doom (NB=8)."""
+    from couch.agent.one import quasimetric_loss, self_outcome_batch_pref_loss
+    from scripts.one import GROUPS, args, learn, make_init_params, play
+
+    torch.manual_seed(17)
+    base = lively(Net("S", ctx=32, stick_n=STICK, n_buttons=nb, init_seed=7)).eval()
+    ck_base = tmp_path / f"base_nb{nb}.pt"
+    torch.save({"cfg": base.cfg, "net": base.state_dict(), "updates": 10}, ck_base)
+
+    # 1. Warm-start attaching all 4 breakthroughs: exact step-0 zero-init identity (KL == 0!)
+    net, _, fresh = load_net(ck_base, "cpu", spatial=True, quasimetric=True, pref_ens=True, search=True)
+    assert net.cfg["spatial"] and net.cfg["quasimetric"] and net.cfg["pref_ens"] and net.cfg["search"]
+    assert net.spatial_enc is not None and net.quasimetric is not None and net.pref_ens is not None and net.search is not None
+    # Every single parameter must belong to exactly one optimizer group in GROUPS
+    named = dict(net.named_parameters())
+    grouped = sum(len([p for n, p in named.items() if n.startswith(pre)]) for pre in GROUPS)
+    assert grouped == len(named), f"Unmapped params: {[k for k in named if not any(k.startswith(pre) for pre in GROUPS)]}"
+    assert make_init_params(net) is not None
+
+    B, P, T = 2, EFF, 40
+    L = P + T + 1
+    g = torch.Generator().manual_seed(3)
+    pad = torch.cat([torch.randint(0, STICK, (B, L, 1), generator=g), torch.randint(0, 2, (B, L, nb), generator=g)], -1).to(torch.uint8)
+    bt = dict(
+        tok=torch.randint(-90, 90, (B, L, *GRID, K), generator=g, dtype=torch.int8), pad=pad,
+        sc=torch.rand(B, L, NSC, generator=g), first=torch.zeros(B, L, dtype=torch.bool),
+        m0=0.1 * torch.randn(B, NMEM, generator=g), lit=torch.ones(B, L, dtype=torch.bool),
+        ok=torch.ones(B, L, dtype=torch.bool), cut=torch.zeros(B, L, dtype=torch.bool),
+        went=torch.zeros(B, L), lid=torch.zeros(B, L, dtype=torch.long),
+        fresh=torch.rand(B, L, generator=g) < 0.5, since=torch.randint(0, 9, (B, L), generator=g),
+        mu=torch.full((B, L, STICK + nb + 1), 1.0 / STICK), ev=torch.zeros(B, L, len(EVENTS)),
+        pg=torch.ones(B, dtype=torch.bool),
+    )
+    bt["mu"][..., STICK:STICK + nb] = 0.5
+    bt["mu"][..., -1] = 0.25
+    bt["first"][0, 12] = True
+    bt["lid"][1, 15:] = 1  # natural death on body 1 -> AttemptState persists & increments!
+    bt["ev"][0, P + 5, 0] = 1.0
+    bt["cut"][1, 14] = True
+    bt["ev"][1, 13, 2] = 1.0
+
+    with torch.no_grad():
+        lg_base = own_logits(base, bt, P)
+        lg_v6 = own_logits(net, bt, P)
+    assert float(pure_kl_logits(lg_base, lg_v6, stick_n=STICK).mean()) < 1e-4
+
+    # 2. Exact step() vs unroll() parity with NON-ZERO spatial & quasimetric weights (including H4 natural death!)
+    with torch.no_grad():
+        for m_out in (net.spatial_h.out_proj, net.spatial_pi.out_proj, net.spatial_v.out_proj, net.spatial_roll.out_proj):
+            torch.nn.init.normal_(m_out.weight, std=0.05)
+        torch.nn.init.normal_(net.quasimetric.attempt_ctx.out.weight, std=0.05)
+        torch.nn.init.normal_(net.quasimetric.attempt_mem.mem_out.weight, std=0.05)
+        torch.nn.init.normal_(net.quasimetric.goal_policy.out_head.weight, std=0.05)
+    net.eval()
+    cache = Cache(net, B, "cpu", dtype=torch.float32)
+    m_st = bt["m0"].clone()
+    states, sp_t_list, sp_c_list = [], [], []
+    for t in range(1, L):
+        died_t = (bt["lid"][:, t] != bt["lid"][:, t - 1]) & (bt["lid"][:, t - 1] >= 0) & ~bt["first"][:, t]
+        y_t = step(net, cache, bt["tok"][:, t], bt["pad"][:, t - 1], bt["sc"][:, t], bt["first"][:, t], ev_prev=bt["ev"][:, t - 1], died=died_t)
+        h_t, m_st, _ = mem_tick(net, y_t, m_st, bt["first"][:, t])
+        states.append(h_t)
+        sp_t_list.append(cache.last_spatial[0])
+        sp_c_list.append(cache.last_spatial[1])
+    assert int(cache.att_state.attempt_idx[0]) == 0 and int(cache.att_state.attempt_idx[1]) == 1
+    with torch.no_grad():
+        h_un, sp_un = unroll(net, bt, return_spatial=True)
+    assert torch.allclose(h_un[:, 1:], torch.stack(states, 1), atol=3e-4)
+    assert torch.allclose(sp_un[0][:, 1:], torch.stack(sp_t_list, 1), atol=3e-4)
+    assert torch.allclose(sp_un[1][:, 1:], torch.stack(sp_c_list, 1), atol=3e-4)
+
+    # 3. Goal-conditioned act + GumbelPlanner plan + full gradient flow across all 4 modules
+    with torch.no_grad():
+        u_g = net.quasimetric.encode(h_un[:, -1])
+        ef = torch.zeros(B, EFF * nb)
+        lg_nog = net.act(h_un[:, -1], ef, spatial=cache.last_spatial)
+        lg_g = net.act(h_un[:, -1], ef, goal=u_g, spatial=cache.last_spatial)
+        assert lg_g.shape == (B, STICK + nb + 1) and lg_g.isfinite().all() and not torch.allclose(lg_nog, lg_g)
+        action_mask = np.array([True] * min(3, nb) + [False] * max(0, nb - 3))
+        lg_pl, p_info = net.plan(h_un[:, -1], lg_nog, TwoHot(), spatial=cache.last_spatial, action_mask=action_mask, plan_scale=1.0)
+        assert lg_pl.shape == lg_nog.shape and lg_pl.isfinite().all() and "q_std" in p_info
+
+    net.train()
+    th = TwoHot()
+    h, views, prop, sp = unroll(net, bt, P, views=True, return_prop=True, return_spatial=True)
+    ema_lg = own_logits(net, bt, P)
+    l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, PRICES | {"pref": 0.5}, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ema_lg, return_q=True)
+    l_f, st_f, wm_std = forecast_loss(net, h, bt, P, anchors=16, views=views, prop=prop, r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp, return_wm_std=True)
+    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"])
+    l_sb, st_sb = self_outcome_batch_pref_loss(net, h, bt, prop, P)
+    total = l_rl + l_f + l_qm + l_sb
+    assert total.isfinite() and wm_std.shape == (B,) and "sp_loss" in st_f and "wm_q_loss" in st_f and "qm_loss" in st_qm and "self_pref_loss" in st_sb
+    # Regression guard: fresh Net (guess_scale == 0) must initialize guess_scale BEFORE world_model_calibration_loss (no 1e12 grad bomb!)
+    assert float(net.guess_scale) > 0.0 and float(l_f.detach()) < 100.0, f"guess_scale bomb: scale={float(net.guess_scale)} l_f={float(l_f.detach())}"
+    total.backward()
+    assert float(net.guess[0][0].weight.grad.norm()) < 100.0, f"guess grad bomb: {float(net.guess[0][0].weight.grad.norm())}"
+    assert float(net.roll_h.weight.grad.norm()) < 100.0, f"roll_h grad bomb: {float(net.roll_h.weight.grad.norm())}"
+    for mod_name, p in (
+        ("spatial_enc", net.spatial_enc.patch_proj.weight),
+        ("spatial_dec", net.spatial_dec.head_cur.weight),
+        ("spatial_h", net.spatial_h.out_proj.weight),
+        ("spatial_pi", net.spatial_pi.out_proj.weight),
+        ("spatial_v", net.spatial_v.out_proj.weight),
+        ("spatial_roll", net.spatial_roll.out_proj.weight),
+        ("qm_reach", net.quasimetric.reach.scale_proj.weight),
+        ("qm_goal_pi", net.quasimetric.goal_policy.out_head.weight),
+        ("qm_ctx", net.quasimetric.attempt_ctx.out.weight),
+        ("qm_mem", net.quasimetric.attempt_mem.mem_out.weight),
+        ("pref_ens", net.pref_ens.w1),
+        ("search_q", net.search.q_ens.ens.w1),
+    ):
+        assert p.grad is not None and p.grad.isfinite().all() and float(p.grad.abs().sum()) > 0, f"No grad on {mod_name}"
+
+    # 4. H7 Guard: scripts/one.py MUST refuse --epistemic-exp 1 under --frozen 1, --rt 1, or missing --pool!
+    for bad_argv in (
+        ["--run", str(tmp_path / "f1"), "--frozen", "1", "--epistemic-exp", "1"],
+        ["--run", str(tmp_path / "f2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "1"],
+        ["--run", str(tmp_path / "f3"), "--epistemic-exp", "1"],
+    ):
+        with pytest.raises(SystemExit, match="epistemic-exp"):
+            play(args(bad_argv))
+
+    # 5. Checkpoint save/load roundtrip preserves all 4 modules with zero missing keys
+    ck_v6 = tmp_path / f"v6_nb{nb}.pt"
+    torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 11}, ck_v6)
+    net2, _, fresh2 = load_net(ck_v6, "cpu")
+    assert not fresh2 and net2.spatial_enc is not None and net2.quasimetric is not None and net2.pref_ens is not None and net2.search is not None
+
+    # 6. End-to-end learner smoke with all 4 flags + SelfOutcomePairs + ReplayPriorityScorer (for SM64 NB=9)
+    if nb == 9:
+        pool = tmp_path / "pool_v6"
+        tp = Tape(pool / "A0", 2, 256, create=True, stick_n=STICK, n_buttons=nb)
+        rng = np.random.default_rng(11)
+        for t in range(180):
+            tick(tp, t, tok=rng.integers(-80, 80, (2, *GRID, K), dtype=np.int8), fresh=t % 2 == 0)
+        tp.pay(120, 0, EVENTS.index("objective"))
+        tp.cut[130, 1] = True
+        tp.mu[:] = np.r_[np.full(STICK, 1.0 / STICK), np.full(nb, 0.5), 0.25]
+        tp.meta["closed"] = True
+        tp.write_meta()
+        learn(args([
+            "--learn", "1", "--device", "cpu", "--run", str(tmp_path / "learn_v6"),
+            "--ckpt", str(ck_base), "--pool", str(pool),
+            "--spatial", "1", "--quasimetric", "1", "--pref-ens", "1", "--search", "1",
+            "--burn", "24", "--T", "24", "--bs", "4", "--ratio", "100", "--updates", "2", "--log-every", "0",
+        ]))
+        net_l, st_l, fr_l = load_net(tmp_path / "learn_v6" / "net.pt", "cpu")
+        assert not fr_l and st_l["updates"] == 12 and net_l.cfg["spatial"] and net_l.cfg["quasimetric"] and net_l.cfg["pref_ens"] and net_l.cfg["search"]
+        rows = [json.loads(line) for line in (tmp_path / "learn_v6" / "learn.jsonl").read_text().splitlines() if "updates" in json.loads(line)]
+        assert rows and "sp_loss" in rows[-1] and "qm_loss" in rows[-1] and "wm_q_loss" in rows[-1]

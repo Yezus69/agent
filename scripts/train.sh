@@ -17,6 +17,7 @@ run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
 devices=(${DEVICES:-cuda:1 cuda:2 cuda:0})
 [ ! -e "$run/learn" ]
+game=${GAME:-sm64}
 places=${PLACES:-runs/core/one/places}; front=${FRONT:-runs/core/one/front}; hints=${HINTS:-runs/core/one/hints}; prefs=${PREFS:-runs/core/one/prefs}
 mkdir -p "$run/pool" runs/core/one/kept "$places" "$front" "$hints" "$prefs"
 ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
@@ -25,25 +26,36 @@ ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
 [ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
 film=(--archive 20 --archive-size 320)
-cp runs/core/saves/one-star.sav "$run/lineage.sav"
-echo "$(date +%F_%T) train.sh ckpt=$ck minutes=$minutes actors=$actors learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+lineage_args=()
+if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
+  cp runs/core/saves/one-star.sav "$run/lineage.sav"
+  lineage_args=(--lineage "$run/lineage.sav")
+fi
+v6_args=(${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1})
+actor_defaults=(--plan 1.0 --epistemic-exp 1)
+control_defaults=(--plan 1.0)
+echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v6=${v6_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
-capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "$@" > "$run/learn.log" 2>&1 &
+capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v6_args[@]}" "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
 pids=()
 for i in $(seq 0 $((actors - 1))); do
-  capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --run "$run/A$i" --ckpt "$ck" --pool "$run/pool" --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$i]}" \
-    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) --lineage "$run/lineage.sav" --restart-every ${RESTART:-15} "${film[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
+  capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$i]}" \
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
 for i in $(seq 0 $((${CONTROL:-0} - 1))); do
-  cp runs/core/saves/one-star.sav "$run/control$i.sav"
-  capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
-    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100 + i)) || echo $((RANDOM * 32768 + RANDOM + 100 + i))) --lineage "$run/control$i.sav" --restart-every ${RESTART:-15} $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) ${CONTROL_ARGS:-} > "$run/C$i.log" 2>&1 &
+  ctrl_lin=()
+  if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
+    cp runs/core/saves/one-star.sav "$run/control$i.sav"
+    ctrl_lin=(--lineage "$run/control$i.sav")
+  fi
+  capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100 + i)) || echo $((RANDOM * 32768 + RANDOM + 100 + i))) "${ctrl_lin[@]}" --restart-every ${RESTART:-15} $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) "${control_defaults[@]}" ${CONTROL_ARGS:-} > "$run/C$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
