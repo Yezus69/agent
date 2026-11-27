@@ -12,7 +12,7 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/start.sav"
   lineage_args=(--lineage "$run/start.sav")
 fi
-exam_args=(${EXAM_ARGS:---plan 1.0})
+exam_args=(${EXAM_ARGS:---plan 1.0 --goal-steer 0.35})
 echo "$(date +%F_%T) exam.sh game=$game ckpt=$ck seed=$seed args=${exam_args[*]} commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 capped --max 24G --name "exam-$(basename "$run")" ~/venvs/gpu/bin/python scripts/one.py --game "$game" --run "$run/play" --ckpt "$ck" --frozen 1 --rt 1 --envs 24 --gpus "${5:-2}" --device "${4:-cuda:1}" \

@@ -15,13 +15,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, dream_loss_v7, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    agc_clip_, agency_loss, cap_logits, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
 
@@ -104,6 +105,7 @@ def make_init_params(net, saved=None):
             quasimetric=net.cfg.get("quasimetric", False),
             pref_ens=net.cfg.get("pref_ens", False),
             search=net.cfg.get("search", False),
+            agency=net.cfg.get("agency", False),
         )
         ref_sd = dict(ref.named_parameters())
         return {
@@ -128,11 +130,12 @@ def start_net(a, dev, stick_n=STICK, n_buttons=NB):
     qm = _opt_bool(getattr(a, "quasimetric", -1))
     pe = _opt_bool(getattr(a, "pref_ens", -1))
     sr = _opt_bool(getattr(a, "search", -1))
+    ag = _opt_bool(getattr(a, "agency", -1))
     if a.ckpt:
-        return load_net(a.ckpt, dev, spatial=sp, quasimetric=qm, pref_ens=pe, search=sr)
+        return load_net(a.ckpt, dev, spatial=sp, quasimetric=qm, pref_ens=pe, search=sr, agency=ag)
     return Net(
         a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed,
-        spatial=bool(sp), quasimetric=bool(qm), pref_ens=bool(pe), search=bool(sr),
+        spatial=bool(sp), quasimetric=bool(qm), pref_ens=bool(pe), search=bool(sr), agency=bool(ag),
     ).to(dev).eval(), {}, []
 
 
@@ -197,6 +200,8 @@ def play(a):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
+    if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -241,10 +246,27 @@ def _play(a):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
+    if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     explorer = None
     if getattr(a, "epistemic_exp", 0):
         from couch.agent.search import EpistemicExplorer
         explorer = EpistemicExplorer(net, n, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
+    frontier_mem = frontier_state = frontier_rng = None
+    if getattr(a, "frontier", 0) and net.quasimetric is not None:
+        from couch.agent.frontier import FrontierBodyState, FrontierMemory
+        frontier_mem = FrontierMemory(net.quasimetric, n_sc=net.quasimetric.n_sc, device=dev, frozen=bool(a.frozen))
+        frontier_state = FrontierBodyState.zeros(n, net.quasimetric.reach.n_scales, net.quasimetric.reach.d_q, device=dev)
+        frontier_rng = np.random.default_rng(a.seed + 131)
+    agency_state = None
+    agency_cg = None
+    if getattr(net, "agency", None) is not None:
+        from couch.agent.agency import AgencyState
+        agency_state = AgencyState.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev)
+    goal_cg = None
+    u_next_zero = None
+    prev_h = torch.zeros(n, net.d, device=dev, dtype=torch.float32)
+    has_prev_h = torch.zeros(n, device=dev, dtype=torch.bool)
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -279,28 +301,82 @@ def _play(a):
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     active_goal = None
 
-    def think(tok, pad, sc, first, ef, held, ev_prev=None, died=None, goal=None):
-        nonlocal active_goal
+    def _sc_for_qm(sc_t):
+        if net.quasimetric is None or sc_t is None:
+            return sc_t
+        n_sc_q = int(getattr(net.quasimetric, "n_sc", sc_t.shape[-1]))
+        if sc_t.shape[-1] < n_sc_q:
+            return F.pad(sc_t.float(), (0, n_sc_q - sc_t.shape[-1]))
+        return sc_t[..., :n_sc_q].float()
+
+    def _wm_surp_1t(h_cur, pad_t, valid_t):
+        with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
+            s0 = net.roll_init(prev_h.to(torch.bfloat16 if half else torch.float32))
+            a_oh = pad32(pad_t, net.stick_n, net.nb).to(s0.dtype)
+            rh = net.roll_h(net.roll_step(s0, a_oh)).float()
+            surp = (1.0 - F.cosine_similarity(rh, h_cur.float(), dim=-1)).clamp(0.0, 2.0)
+            return torch.where(valid_t, surp, torch.zeros_like(surp))
+
+    def _run_agency(tok_in, pad_t, h_cur, lit_t, first_t, paused_t):
+        nonlocal agency_state
+        if getattr(net, "agency", None) is None:
+            return None
+        wm_s = _wm_surp_1t(h_cur, pad_t, has_prev_h & lit_t & ~first_t & ~paused_t)
+        spf = cache.last_spatial_full
+        if spf is not None and spf[0] is not None and spf[1] is not None and spf[2] is not None:
+            sp_toks, sp_crds, sp_spr, sp_att = spf[0], spf[1], spf[2], spf[3]
+        else:
+            sp_toks = torch.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev, dtype=torch.float32)
+            sp_crds = torch.zeros(n, net.agency.num_slots, 2, device=dev, dtype=torch.float32)
+            sp_spr = torch.full((n, net.agency.num_slots, 2), 0.15, device=dev, dtype=torch.float32)
+            sp_att = None
+        if agency_cg is not None:
+            return agency_cg(
+                sp_toks, sp_crds, sp_spr, pad_t,
+                tok=tok_in, attn=sp_att, wm_surp=wm_s,
+                lit=lit_t, first=first_t, paused=paused_t,
+            )
+        ag_o, agency_state = net.agency.step(
+            agency_state, sp_toks, sp_crds, sp_spr, pad_t,
+            tok=tok_in, attn=sp_att, wm_surp=wm_s,
+            lit=lit_t, first=first_t, paused=paused_t,
+            update_stats=not bool(a.frozen),
+        )
+        return ag_o
+
+    def think_trunk(tok, pad, sc, first, ev_prev=None, died=None, goal=None):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died, goal=goal), mem, first)
         with torch.no_grad():
             hf = h.float()
-            goal_use = goal
-            if goal_use is None and a.goal_steer > 0.0:
-                goal_use = net.propose_goal(hf, sc=sc, deterministic=bool(a.frozen), frozen=bool(a.frozen))
-            active_goal = goal_use
-            g_scale = a.goal_steer if goal is None else (a.goal_steer if a.goal_steer > 0.0 else 1.0)
-            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale).float()
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
-                return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
+                return hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
             if getattr(net, "where", None) is None:
                 z = np.zeros(n, np.float32)
-                return lg, hf, m, was, np.stack([z, np.ones_like(z), z]), np.zeros(n, bool)
+                return hf, m, was, np.stack([z, np.ones_like(z), z]), np.zeros(n, bool)
             odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
             way = odds * readable
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
-            return lg, hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool)
+            return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool)
+
+    def think_act(hf, ef, held, pad, sc_t, goal_ext=None, has_ext=None):
+        nonlocal active_goal
+        with torch.no_grad():
+            if goal_cg is not None:
+                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0).float()
+                z_g, s_lg, b_lg, _, _ = goal_cg(hf, _sc_for_qm(sc_t), lg_base, u_next_zero)
+                active_goal = z_g
+                return cap_logits(torch.cat([s_lg.float(), b_lg.float(), lg_base[..., -1:]], -1), net.stick_n, net.logit_cap)
+            goal_use = None
+            if a.goal_steer > 0.0 or (goal_ext is not None and not a.frozen and not a.rt):
+                if a.frozen or a.rt:
+                    goal_use = net.propose_goal(hf, sc=sc_t, deterministic=True, external_goal=None, frozen=True)
+                else:
+                    goal_use = net.propose_goal(hf, sc=sc_t, deterministic=False, external_goal=goal_ext, has_external=has_ext, frozen=False)
+            active_goal = goal_use
+            g_scale = a.goal_steer if a.goal_steer > 0.0 else (1.0 if goal_use is not None else 0.0)
+            return net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale).float()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -317,16 +393,40 @@ def _play(a):
 
     if a.rt and a.frozen:
         tok = senses.warm(env.frame_hw)
-        lg_w, h_w = think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * nb, device=dev),
-                          torch.zeros(n, device=dev, dtype=torch.long))[:2]
+        pad_w = torch.as_tensor(prev_pad, device=dev)
+        sc_w = torch.zeros(n, NSC, device=dev)
+        fst_w = torch.ones(n, device=dev, dtype=torch.bool)
+        lit_w = torch.ones(n, device=dev, dtype=torch.bool)
+        psd_w = torch.zeros(n, device=dev, dtype=torch.bool)
+        ef_w = torch.zeros(n, EFF * nb, device=dev)
+        held_w = torch.zeros(n, device=dev, dtype=torch.long)
+        h_w = think_trunk(tok, pad_w, sc_w, fst_w)[0]
+        if half and getattr(net, "agency", None) is not None:
+            from couch.agent.agency import CausalAgencyRTGraph
+            has_att_w = cache.last_spatial_full is not None and cache.last_spatial_full[3] is not None
+            agency_cg = CausalAgencyRTGraph(net.agency, n, grid_hw=GRID, device=dev, with_tok=True, with_attn=has_att_w, with_wm_surp=True)
+        if half and net.quasimetric is not None and a.goal_steer > 0.0 and hasattr(net.quasimetric, "step_goal_rt"):
+            from couch.agent.quasimetric import FrozenGoalRTGraph
+            goal_cg = FrozenGoalRTGraph(net.quasimetric, n, n_candidates=1, device=dev, dtype=torch.bfloat16, beta_g=a.goal_steer)
+            u_next_zero = torch.zeros(n, net.quasimetric.reach.n_scales, net.quasimetric.reach.d_q, device=dev, dtype=torch.float32)
+        ag_w = _run_agency(tok, pad_w, h_w, lit_w, fst_w, psd_w)
+        lg_w = think_act(h_w, ef_w, held_w, pad_w, sc_w)
         if a.plan > 0:
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else torch.zeros(n, NSC, device=dev),
+                net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else sc_w,
                          spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None),
                          held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long),
-                         goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None)
+                         goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None,
+                         agency_info=ag_w)
         sample(lg_w, gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
+        if agency_cg is not None:
+            agency_cg.reset_state()
+        elif agency_state is not None:
+            from couch.agent.agency import AgencyState
+            agency_state = AgencyState.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev)
+        prev_h.zero_()
+        has_prev_h.zero_()
         if half:
             torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
@@ -366,10 +466,50 @@ def _play(a):
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
                 archive.counter(t, frames, *senses.objective)
-            lg, h_now, mem, m_in, read, paused_np = think(
-                tok, torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev),
-                torch.as_tensor(hist.reshape(n, -1), device=dev), torch.as_tensor(np.minimum(since, 255), device=dev),
+            pad_t = torch.as_tensor(prev_pad, device=dev)
+            sc_t = torch.as_tensor(sc, device=dev)
+            first_t = torch.as_tensor(first, device=dev, dtype=torch.bool)
+            lit_t = torch.as_tensor(lit, device=dev, dtype=torch.bool)
+            h_now, mem, m_in, read, paused_np = think_trunk(
+                tok, pad_t, sc_t, first_t,
                 ev_prev=torch.as_tensor(prev_ev, device=dev), died=torch.as_tensor(died, device=dev),
+            )
+            paused_t = torch.as_tensor(paused_np, device=dev, dtype=torch.bool)
+            agency_out = _run_agency(tok, pad_t, h_now, lit_t, first_t, paused_t)
+            if agency_out is not None:
+                acc["ag_obs"] += int((agency_out.obstacle_score >= 0.55).sum())
+                acc["ag_dyn"] += int(agency_out.has_dynamic_entity.sum())
+            prev_h.copy_(h_now.detach())
+            has_prev_h.copy_(lit_t & ~paused_t)
+            goal_ext = has_ext = frontier_arrived = None
+            if frontier_mem is not None:
+                with torch.no_grad():
+                    z_now = net.quasimetric.encode(h_now)
+                    pf_raw, pf_std = net.pref_score(h_now)
+                    u_pref = torch.sigmoid(pf_raw.float().clamp(-6.0, 6.0))
+                    wm_unc = guessed(net, net.roll_init(h_now, spatial=cache.last_spatial)).float().std(dim=-2).mean(-1)
+                    unc = wm_unc + 0.5 * pf_std.float()
+                ev_obj = ev_tick[:, 0].clip(min=0.0) + 0.5 * ev_tick[:, 1].clip(min=0.0)
+                obs_info = frontier_mem.observe(
+                    z_now, utility=u_pref, uncertainty=unc, obj_event=ev_obj, sc=sc,
+                    valid_mask=lit & ~paused_np, parent_nodes=frontier_state.last_node, frozen=False,
+                )
+                asgn = obs_info["assigned"]
+                ok_asgn = asgn >= 0
+                if ok_asgn.any():
+                    frontier_state.last_node[ok_asgn] = asgn[ok_asgn]
+                frontier_state, fr_info = frontier_mem.step_bodies(
+                    frontier_state, z_now, first_np, sc_now=sc, died=died, rng=frontier_rng, frozen=False,
+                )
+                frontier_arrived = fr_info["arrived"] | fr_info["explore_mode"]
+                goal_ext = frontier_state.goal_z
+                has_ext = torch.as_tensor(fr_info["active_goal_mask"], device=dev, dtype=torch.bool)
+                acc["fr_arrived"] += int(fr_info["arrived"].sum())
+                acc["fr_explore"] += int(fr_info["explore_mode"].sum())
+            lg = think_act(
+                h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
+                torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t,
+                goal_ext=goal_ext, has_ext=has_ext,
             )
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
@@ -389,7 +529,8 @@ def _play(a):
                             lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
                                                     spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan,
                                                     enable_cg=True, held_stick=held_t,
-                                                    goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None)
+                                                    goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None,
+                                                    agency_info=agency_out)
                         pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
                         lg = lg.clone()
                         lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
@@ -412,12 +553,17 @@ def _play(a):
                             None if cache.last_spatial[1] is None else cache.last_spatial[1][idx_p],
                         )
                         goal_p = None if active_goal is None else active_goal[idx_p]
+                        agency_p = None if agency_out is None else {
+                            "blocked_dir": agency_out.blocked_dir[idx_p],
+                            "obstacle_score": agency_out.obstacle_score[idx_p],
+                        }
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
                                                     w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
                                                     spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
                                                     held_stick=held_p, goal=goal_p,
-                                                    goal_weight=a.goal_steer if goal_p is not None else None)
+                                                    goal_weight=a.goal_steer if goal_p is not None else None,
+                                                    agency_info=agency_p)
                         lg = lg.clone()
                         lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
                         if "need_sw" in p_info:
@@ -449,9 +595,14 @@ def _play(a):
             if explorer is not None:
                 hp, fresh, mu_play, exp_info = explorer.step(
                     h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
+                    agency_info=agency_out, frontier_arrived=frontier_arrived,
                 )
                 acc["ep_bursts"] += int(exp_info["active"].sum())
                 acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
+                if "detour_active" in exp_info:
+                    acc["ep_detours"] += int(exp_info["detour_active"].sum())
+                if "entity_probe_active" in exp_info:
+                    acc["ep_entity_probes"] += int(exp_info["entity_probe_active"].sum())
             s_mu_f = mu_play[:, net.na]
             prev_forced = (np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
@@ -528,6 +679,9 @@ def _play(a):
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
                        "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
+                       "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
+                       "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
+                       "fr_size": frontier_mem.size if frontier_mem is not None else 0, "fr_arrived": acc["fr_arrived"], "fr_explore": acc["fr_explore"],
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -907,7 +1061,8 @@ def learn(a):
                         l_drm, st_drm = 0.0, {}
                     l_f, st, wm_std_win = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop,
                                                         r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp, return_wm_std=True)
-                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"]) if net.quasimetric is not None else (0.0, {})
+                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"], adv=q_out.get("adv_eff")) if net.quasimetric is not None else (0.0, {})
+                    l_ag, st_ag = agency_loss(net, h, bt, P, paused=paused, spatial=sp) if getattr(net, "agency", None) is not None else (0.0, {})
                     lb = places.batch(rng, a.place_bs) if (getattr(net, "where", None) is not None and not a.lookup) else None
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                     pb = prefs.batch(rng, 6)
@@ -940,7 +1095,7 @@ def learn(a):
                                 vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
                                 prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_qm
+                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_qm + l_ag
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -962,7 +1117,7 @@ def learn(a):
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_qm | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -989,15 +1144,16 @@ def learn(a):
 
 
 def args(argv=None):
-    ap = argparse.ArgumentParser(description="One-v6: scale-invariant primal-dual network learner")
+    ap = argparse.ArgumentParser(description="One-v7: unified general video-game learner")
     ap.add_argument("--run", required=True)
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--size", default="S", choices=("S", "M", "L"))
     ap.add_argument("--game", default="sm64")
     ap.add_argument("--spatial", type=int, default=-1, help="1 attaches SpatialTokenizer(M=16)+zero-init readouts; -1 inherits ckpt cfg")
-    ap.add_argument("--quasimetric", type=int, default=-1, help="1 attaches QuasimetricModule(IQE+GoalPolicy+RL2); -1 inherits ckpt cfg")
+    ap.add_argument("--quasimetric", type=int, default=-1, help="1 attaches QuasimetricModule(IQE+GoalPolicy+SubgoalProposer+RL2); -1 inherits ckpt cfg")
     ap.add_argument("--pref-ens", type=int, default=-1, help="1 attaches 5-head PrefEnsemble; -1 inherits ckpt cfg")
     ap.add_argument("--search", type=int, default=-1, help="1 attaches EpistemicQEnsemble+GumbelPlanner; -1 inherits ckpt cfg")
+    ap.add_argument("--agency", type=int, default=-1, help="1 attaches CausalAgency(static obstacle + dynamic entity); -1 inherits ckpt cfg")
     ap.add_argument("--learn", type=int, default=0)
     ap.add_argument("--pool", default="")
     ap.add_argument("--device", default="cuda:0")
@@ -1024,6 +1180,7 @@ def args(argv=None):
     g.add_argument("--hints", type=int, default=0)
     g.add_argument("--hint-half", type=int, default=0)
     g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: uncertainty-triggered sustained action bursts (H7 refused on frozen/rt)")
+    g.add_argument("--frontier", type=int, default=0, help="learning actors only: pixel-only FrontierMemory H4-clean Go-Explore (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
     g.add_argument("--archive", type=int, default=10)

@@ -128,7 +128,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
             out["world_model"] |= {"sp_loss": round(float(np.mean(acc["sp_loss"])), 4), "sp_mi": round(float(np.mean(acc["sp_mi"])), 4)}
         if acc["wm_q_loss"]:
             out["world_model"]["wm_q_loss"] = round(float(np.mean(acc["wm_q_loss"])), 4)
-    out["modules"] = {k: bool(end.cfg.get(k, False)) for k in ("spatial", "quasimetric", "pref_ens", "search")}
+    out["modules"] = {k: bool(end.cfg.get(k, False)) for k in ("spatial", "quasimetric", "pref_ens", "search", "agency")}
     # Plasticity & rank health diagnostics
     h_all = torch.cat(h_chunks, 0)
     h_c = h_all - h_all.mean(0)

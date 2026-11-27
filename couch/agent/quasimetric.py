@@ -990,12 +990,12 @@ class SubgoalProposer(nn.Module):
         self.cand_proj = nn.Linear(self.d_hid, self.k_prop * self.flat_dim)
         self.logit_proj = nn.Linear(self.d_hid, self.k_prop)
         self.out_scale = nn.Parameter(torch.ones(self.n_scales, self.d_q))
-        self.res_gate = nn.Parameter(torch.tensor(3.0))  # sigmoid(3.0) ~= 0.95 on-manifold residual anchor on u_now
+        self.res_gate = nn.Parameter(torch.tensor(1.0))  # sigmoid(1.0) ~= 0.73 on-manifold residual anchor on u_now
 
         # Small zero-bias init on sc_proj, cand_proj, and logit_proj for clean on-manifold warm-start
         nn.init.normal_(self.sc_proj.weight, std=0.02)
         nn.init.zeros_(self.sc_proj.bias)
-        nn.init.normal_(self.cand_proj.weight, std=0.01)
+        nn.init.normal_(self.cand_proj.weight, std=0.02)
         nn.init.zeros_(self.cand_proj.bias)
         nn.init.zeros_(self.logit_proj.weight)
         nn.init.zeros_(self.logit_proj.bias)
@@ -1115,10 +1115,15 @@ class SubgoalProposer(nn.Module):
         beat_id_margin: float = 0.30,
         w_rad: float = 1.00,
         w_prog: float = 5.00,
+        w_prog_all: float = 0.75,
+        w_prog_margin: float = 2.00,
+        prog_margin: float = 0.15,
+        sel_prog_w: float = 0.50,
         w_sel: float = 0.50,
         w_balance: float = 0.05,
         w_stalled: float = 0.0,
         w_steer: float = 0.0,
+        false_neg_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Train `SubgoalProposer` in pure nats against advancing/high-return future states `u_tgt` (H1/H7).
 
@@ -1150,14 +1155,28 @@ class SubgoalProposer(nn.Module):
         else:
             sw = torch.ones(B, device=dev, dtype=torch.float32)
 
-        # 1. Evaluate all K candidate modes against target u_tgt_m
+        # 1. Evaluate all K candidate modes against target u_tgt_m (+ forward progress when u_next supplied)
         u_tgt_exp = u_tgt_m.unsqueeze(1).expand_as(z_f)
         d_fwd_k = reach.distance(z_f, u_tgt_exp)        # [B, K]
         d_rev_k = reach.distance(u_tgt_exp, z_f)        # [B, K]
         d_sym_k = 0.5 * (d_fwd_k + d_rev_k)             # [B, K]
         cos_k = F.cosine_similarity(z_f, u_tgt_exp, dim=-1).mean(dim=-1)  # [B, K]
 
-        k_best = d_sym_k.detach().argmin(dim=-1)        # [B]
+        if u_now_m is not None and u_next is not None and w_prog > 0.0:
+            u_next_m = reach._as_multiscale(u_next.detach()).float()
+            prog_tgt = reach.goal_progress(u_now_m, u_next_m, u_tgt_m).detach()
+            prog_k = (
+                reach.distance(u_now_m.unsqueeze(1).expand_as(z_f), z_f)
+                - reach.distance(u_next_m.unsqueeze(1).expand_as(z_f), z_f)
+            )
+            score_k = -d_sym_k.detach() + sel_prog_w * prog_k.detach()
+        else:
+            u_next_m = None
+            prog_tgt = None
+            prog_k = None
+            score_k = -d_sym_k.detach()
+
+        k_best = score_k.argmax(dim=-1)                 # [B]
         ar = torch.arange(B, device=dev)
         d_best = d_sym_k[ar, k_best]
 
@@ -1169,14 +1188,21 @@ class SubgoalProposer(nn.Module):
         z_top_st = torch.einsum("bk,bksd->bsd", st_w, z_f)
         d_top_sym = 0.5 * (reach.distance(z_top_st, u_tgt_m) + reach.distance(u_tgt_m, z_top_st))
 
-        # 2. Pure-nat symmetric quasimetric InfoNCE on top-1 selected subgoal
+        # 2. Pure-nat symmetric quasimetric InfoNCE on top-1 selected subgoal (masking same-trajectory false negatives!)
         D_fwd = reach.pairwise_distance(z_top_st, u_tgt_m)
         D_rev = reach.pairwise_distance(u_tgt_m, z_top_st).T
         D_sym = 0.5 * (D_fwd + D_rev)
         S_mat = -D_sym / max(tau_d, 1e-3)
         labels = ar
-        l_row = (F.cross_entropy(S_mat, labels, reduction="none") * sw).mean()
-        l_col = (F.cross_entropy(S_mat.T, labels, reduction="none") * sw).mean()
+        if false_neg_mask is not None:
+            fn_m = false_neg_mask.to(device=dev, dtype=torch.bool) & ~torch.eye(B, device=dev, dtype=torch.bool)
+            S_row = S_mat.masked_fill(fn_m, -1e4)
+            S_col = S_mat.T.masked_fill(fn_m.T, -1e4)
+        else:
+            fn_m = None
+            S_row, S_col = S_mat, S_mat.T
+        l_row = (F.cross_entropy(S_row, labels, reduction="none") * sw).mean()
+        l_col = (F.cross_entropy(S_col, labels, reduction="none") * sw).mean()
         l_nce = 0.5 * (l_row + l_col)
 
         # 3. Direct top-1 + winner matching & explicit beat-identity margin (beats dummy z_g = u_now!)
@@ -1198,21 +1224,32 @@ class SubgoalProposer(nn.Module):
         else:
             l_rad = l_nce.new_zeros(())
 
-        # 5. Explicit multi-step quasimetric progress shaping on top-1 selected subgoal for GumbelPlanner
-        if u_now_m is not None and u_next is not None and w_prog > 0.0:
-            u_next_m = reach._as_multiscale(u_next.detach()).float()
-            prog_tgt = reach.goal_progress(u_now_m, u_next_m, u_tgt_m).detach()
+        # 5. Explicit multi-step quasimetric progress shaping (+ all-K & contrastive shuffled margin) for GumbelPlanner
+        if u_now_m is not None and u_next_m is not None and prog_tgt is not None and w_prog > 0.0:
             prog_top = reach.goal_progress(u_now_m, u_next_m, z_top_st)
             pos_m = (prog_tgt > 0.05).float()
             l_prog = (
                 (sw * F.smooth_l1_loss(prog_top, prog_tgt, reduction="none")).mean()
                 + 0.5 * (sw * pos_m * F.softplus(prog_tgt.clamp(max=0.6) - prog_top)).mean()
             )
+            if w_prog_all > 0.0 and prog_k is not None:
+                l_prog = l_prog + w_prog_all * (
+                    sw[:, None] * pos_m[:, None] * F.softplus(prog_tgt[:, None].clamp(max=0.6) - prog_k)
+                ).mean()
+            if w_prog_margin > 0.0 and B >= 4:
+                z_sh = torch.roll(z_top_st.detach(), shifts=max(1, B // 2), dims=0)
+                prog_sh = reach.goal_progress(u_now_m, u_next_m, z_sh).detach()
+                l_pm = (sw * pos_m * F.softplus((prog_sh + prog_margin) - prog_top)).mean()
+            else:
+                l_pm = l_nce.new_zeros(())
+            sp_prog_top_val = float(prog_top.detach().mean())
         else:
             l_prog = l_nce.new_zeros(())
+            l_pm = l_nce.new_zeros(())
+            sp_prog_top_val = 0.0
 
         # 6. Selection-logit calibration + marginal mode diversity
-        q_resp = F.softmax(-d_sym_k.detach() / 0.5, dim=-1)
+        q_resp = F.softmax(score_k / 0.5, dim=-1)
         log_p = F.log_softmax(logits, dim=-1)
         l_sel = (sw * -(q_resp * log_p).sum(dim=-1)).mean()
         p_bar = log_p.exp().mean(dim=0).clamp(min=1e-6)
@@ -1259,6 +1296,7 @@ class SubgoalProposer(nn.Module):
             + w_nce * l_nce
             + w_rad * l_rad
             + w_prog * l_prog
+            + w_prog_margin * l_pm
             + w_sel * l_sel
             + w_balance * l_bal
             + w_stalled * l_st
@@ -1281,6 +1319,7 @@ class SubgoalProposer(nn.Module):
                 "sp_match": float(l_match),
                 "sp_rad": float(l_rad),
                 "sp_prog": float(l_prog),
+                "sp_prog_top": sp_prog_top_val,
                 "sp_steer": float(l_steer),
                 "sp_sel": float(l_sel),
                 "sp_d_top": float(d_top.mean()),
@@ -1701,6 +1740,7 @@ class QuasimetricModule(nn.Module):
             d_q=self.reach.d_q,
             k_prop=self.k_prop,
             d_hid=256,
+            dropout=0.15,
         )
         self.attempt_ctx = AttemptContextEmbed(
             d_model=d_model,

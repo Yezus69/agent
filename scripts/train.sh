@@ -35,12 +35,12 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/lineage.sav"
   lineage_args=(--lineage "$run/lineage.sav")
 fi
-v6_args=(${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1})
-actor_defaults=(--plan 1.0 --epistemic-exp 1)
-control_defaults=(--plan 1.0)
-echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v6=${v6_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 1 --dream-v7 1}})
+actor_defaults=(--plan 1.0 --epistemic-exp 1 --frontier 1 --goal-steer 0.35)
+control_defaults=(--plan 1.0 --goal-steer 0.35)
+echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
-capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v6_args[@]}" "$@" > "$run/learn.log" 2>&1 &
+capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT

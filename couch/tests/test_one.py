@@ -3523,4 +3523,277 @@ def test_falsifier_v7_phase2_b_and_c_cross_module_hooks():
     assert torch.equal(calls_c[1]["blocked_dir"], bd * 2.0) and torch.equal(calls_c[1]["obstacle_score"], obs * 0.5)
 
 
+@pytest.mark.parametrize("n_buttons", [9, 8])
+def test_e2e_one_v7_all_3_breakthroughs_sm64_and_doom(tmp_path, n_buttons):
+    """E2E One-v7 integration & falsifier test across BOTH SM64 (NB=9) and ViZDoom (NB=8):
+    - All 3 breakthroughs (A + B + C) attached & covered 100% by GROUPS;
+    - Backward-compatible load_net(..., agency=True) from One-v6 ckpt syncs subgoal_proposer.out_scale;
+    - quasimetric_loss trains SubgoalProposer + multi-horizon GoalPolicyHead ONLY on fresh non-forced ticks
+      while leaving reach.log_scale uncorrupted by proposer_loss;
+    - agency_loss trains slot_fwd with 0 grad into spatial_enc and self-calibrates ONLY in train() mode;
+    - Full combined One-v7 update (forecast + rl_v7 + pi_distill + dream_v7 + quasimetric + agency) runs with 0 NaNs."""
+    from couch.agent.one import (
+        DRAWN, HELD, L2InitAdamW, agc_clip_, agency_loss, dream_loss_v7,
+        forecast_loss, pi_distill_loss, quasimetric_loss, rl_loss_v7,
+    )
+    from scripts.one import GROUPS
 
+    torch.manual_seed(101 + n_buttons)
+    na = STICK + n_buttons
+    net_v6 = Net("S", ctx=32, stick_n=STICK, n_buttons=n_buttons, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=False)
+    with torch.no_grad():
+        net_v6.quasimetric.reach.q_norm_weight.fill_(1.75)
+    sd_v6 = {k: v for k, v in net_v6.state_dict().items() if "subgoal_proposer" not in k}
+    ck_v6 = tmp_path / f"v6_nb{n_buttons}.pt"
+    torch.save({"cfg": net_v6.cfg, "net": sd_v6, "updates": 10}, ck_v6)
+
+    net, _, fresh = load_net(ck_v6, "cpu", agency=True)
+    assert net.cfg["agency"] is True and net.agency is not None
+    assert any(k.startswith("agency.") for k in fresh)
+    assert any(k.startswith("quasimetric.subgoal_proposer.") for k in fresh)
+    assert torch.allclose(net.quasimetric.subgoal_proposer.out_scale, torch.full_like(net.quasimetric.subgoal_proposer.out_scale, 1.75))
+
+    named = dict(net.named_parameters())
+    assert sum(len([p for n, p in named.items() if n.startswith(pre)]) for pre in GROUPS) == len(named)
+
+    # Full v7 roundtrip checkpoint save/load
+    ck_v7 = tmp_path / f"v7_nb{n_buttons}.pt"
+    torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 11}, ck_v7)
+    net_rt, _, fresh_rt = load_net(ck_v7, "cpu")
+    assert net_rt.cfg["agency"] is True and net_rt.agency is not None and not fresh_rt
+
+    # Build valid window matching n_buttons
+    B, P, T = 2, EFF, 24
+    L = P + T + 1
+    bt = random_window(B, L, seed=17 + n_buttons)
+    bt["pad"] = bt["pad"][..., :1 + n_buttons].clone()
+    bt["lit"][:] = True; bt["ok"][:] = True; bt["first"][:] = False; bt["cut"][:] = False; bt["lid"][:] = 0
+    bt["fresh"][:] = True
+    bt["mu"] = torch.full((B, L, na + 1), 1.0 / STICK)
+    bt["mu"][..., STICK:na] = 0.2
+    bt["mu"][..., na] = 0.35
+
+    net.train()
+    th = TwoHot()
+    h, views, prop, sp = unroll(net, bt, P, views=True, return_prop=True, return_spatial=True)
+    assert net._last_unroll_spatial_full is not None and net._last_unroll_spatial_full[2] is not None and net._last_unroll_spatial_full[3] is not None
+
+    # Falsifier 1: forced ticks (DRAWN/HELD) must give EXACT 0.0 grad on BOTH goal_policy AND subgoal_proposer!
+    bt_forced = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt_forced["mu"][..., na] = DRAWN
+    bt_forced["mu"][0, ::2, na] = HELD
+    net.zero_grad()
+    l_q_f, st_q_f = quasimetric_loss(net, h, bt_forced, P)
+    l_q_f.backward()
+    assert st_q_f["qm_gp_n"] == 0.0 and st_q_f["qm_sp_n"] == 0.0
+    g_sp_f = net.quasimetric.subgoal_proposer.cand_proj.weight.grad
+    assert g_sp_f is None or float(g_sp_f.abs().sum()) == 0.0
+
+    # Falsifier 2: normal fresh ticks -> live non-zero grad on subgoal_proposer, goal_policy, AND reach
+    net.zero_grad()
+    ema_lg = own_logits(net, bt, P)
+    l_rl, st_rl, q_out = rl_loss_v7(net, th, bt, h, P, PRICES, ema_lg=ema_lg, ref_lg=ema_lg, return_q=True)
+    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"], adv=q_out.get("adv_eff"))
+    assert st_qm["qm_sp_n"] >= 4.0 and st_qm["qm_gp_n"] >= 4.0
+    g_sp_live = torch.autograd.grad(l_qm, net.quasimetric.subgoal_proposer.cand_proj.weight, retain_graph=True)[0]
+    assert g_sp_live.isfinite().all() and float(g_sp_live.abs().sum()) > 0.0
+
+    # Falsifier 3: agency_loss trains slot_fwd with 0 grad into spatial_enc & calibrates ONLY in train() mode
+    net.eval()
+    assert int(net.agency.stat_seen.item()) == 0
+    l_ag_ev, _ = agency_loss(net, h, bt, P, spatial=sp, calibrate=True)
+    assert int(net.agency.stat_seen.item()) == 0, "eval() mode must NEVER mutate CausalAgency calibration stats!"
+    net.train()
+    l_ag, st_ag = agency_loss(net, h, bt, P, spatial=sp, calibrate=True)
+    assert int(net.agency.stat_seen.item()) > 0 and float(net.agency.has_patch_bias.item()) == 1.0
+    g_ag_fwd, g_sp_enc = torch.autograd.grad(
+        l_ag, [net.agency.slot_fwd[-1].weight, net.spatial_enc.patch_proj.weight], allow_unused=True, retain_graph=True,
+    )
+    assert g_ag_fwd is not None and float(g_ag_fwd.abs().sum()) > 0.0
+    assert g_sp_enc is None or float(g_sp_enc.abs().sum()) == 0.0
+
+    # Full combined One-v7 update step -> 0 NaNs
+    action_mask = np.ones(n_buttons, dtype=bool)
+    action_mask[-1] = False
+    l_f, _ = forecast_loss(net, h, bt, P, views=views, prop=prop, r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp)
+    l_dist, _ = pi_distill_loss(net, th, h, q_out["lg"], bt, P, valid_mask=q_out["valid"] & q_out["f"], spatial=sp, action_mask=action_mask, snr_min=0.01)
+    l_drm, _ = dream_loss_v7(net, th, h, bt, P, q_out, ema_lg=ema_lg, spatial=sp, action_mask=action_mask, n_roots=8, n_branches=4, horizon=4)
+    loss = l_f + l_rl + l_dist + l_drm + l_qm + l_ag
+    assert torch.isfinite(loss)
+    groups = [[p for n, p in named.items() if n.startswith(pre)] for pre in GROUPS]
+    opt = L2InitAdamW([{"params": g, "lr": 1e-4} for g in groups], eps=1e-6)
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    for g in groups[:4]:
+        agc_clip_(g)
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in net.parameters())
+
+
+def test_e2e_one_v7_play_loop_agency_frontier_planner_and_h7_refusals(tmp_path, monkeypatch):
+    """E2E `_play()` roundtrip & H7 falsifiers:
+    (a) Strict H7 refusal of `--frontier 1` and `--epistemic-exp 1` on `--frozen 1`, `--rt 1`, or no `--pool`;
+    (b) Learning actor (`--frontier 1 --epistemic-exp 1 --plan 1.0 --goal-steer 0.35`): runs CausalAgency
+        (updating stats), FrontierMemory (populating nodes & handing off `frontier_arrived`), GoalPolicyHead,
+        GumbelPlanner(goal + agency_info), and EpistemicExplorer(agency_info + frontier_arrived);
+    (c) Frozen control (`--frozen 1 --plan 1.0 --goal-steer 0.35`): ZERO FrontierMemory, CausalAgency frozen
+        (`stat_seen` unchanged), internal `SubgoalProposer(frozen=True)` -> GoalPolicyHead + GumbelPlanner;
+    (d) `scripts/one_surgery.py` reads the saved One-v7 checkpoint cleanly with `modules.agency == True`."""
+    from couch import adapter
+    from couch.agent.frontier import FrontierMemory
+    from couch.agent.one import STILL
+    from couch.agent.search import EpistemicExplorer
+    from scripts.one import _play, args, play
+    from scripts.one_surgery import read as surgery_read
+    import scripts.one as one_script
+
+    # (a) Strict H7 refusals
+    for bad_argv in (
+        ["--run", str(tmp_path / "r1"), "--frozen", "1", "--frontier", "1"],
+        ["--run", str(tmp_path / "r2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--frontier", "1"],
+        ["--run", str(tmp_path / "r3"), "--frontier", "1"],
+        ["--run", str(tmp_path / "r4"), "--frozen", "1", "--epistemic-exp", "1"],
+        ["--run", str(tmp_path / "r5"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "1"],
+    ):
+        with pytest.raises(SystemExit):
+            play(args(bad_argv))
+
+    torch.manual_seed(73)
+    net_base = lively(Net("S", ctx=16, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=True, init_seed=7)).eval()
+    ck = tmp_path / "v7_play.pt"
+    torch.save({"cfg": net_base.cfg, "net": net_base.state_dict(), "updates": 5}, ck)
+
+    class FakeEnv:
+        frame_hw = (16, 16)
+        def __init__(self, n_e, stop_f, max_t=8): self.n, self.t, self.stop_f, self.max_t = n_e, 0, stop_f, max_t
+        def initial_frames(self): return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
+        def dones(self): return np.full(self.n, self.t == 0, bool)
+        def send(self, _hp): pass
+        def recv(self):
+            self.t += 1
+            if self.t >= self.max_t: self.stop_f.touch()
+            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
+        def telem(self): return [{} for _ in range(self.n)]
+        def close(self): pass
+
+    class FakeSenses:
+        identity = "stub"
+        def __init__(self, n_e, d_in): self.n, self.dev, self.objective = n_e, d_in, (np.zeros(n_e, np.int64), np.zeros(n_e, np.int64))
+        def look(self, t_in, *_a):
+            g = torch.Generator().manual_seed(1000 + int(t_in))
+            tok = torch.randint(-64, 64, (self.n, *GRID, K), generator=g, dtype=torch.int8).to(self.dev)
+            return {"tok": tok, "lit": np.ones(self.n, bool), "sc": np.zeros((self.n, NSC), np.float32),
+                    "unreadable": np.zeros(self.n, bool), "deaths": [], "events": [], "levels": []}
+        def late(self, _t): return []
+        def settled(self, t_in, *_a): return np.full(self.n, t_in + 1, np.int64)
+        def pending(self): return []
+
+    class FakeSaves:
+        def __init__(self, *_a): pass
+        def start(self): return []
+    class FakeJudge:
+        def __init__(self, *_a): pass
+        def add(self, *_a): pass
+        def flush(self): pass
+
+    # (b) Learning actor E2E roundtrip
+    run_learn, pool_dir = tmp_path / "run_v7_learn", tmp_path / "pool_v7"
+    fake_game_learn = SimpleNamespace(
+        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL,
+        ACTION_MASK=np.array([True] * (NB - 1) + [False]),
+        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
+        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_learn / "STOP", max_t=10),
+    )
+    rec = {"plan_goals": 0, "plan_agency": 0, "exp_agency": 0, "exp_fr": 0, "net_ref": None}
+    orig_start = one_script.start_net
+
+    def spy_start(a_in, dev_in, **kw):
+        n_m, s0_m, fr_m = orig_start(a_in, dev_in, **kw)
+        rec["net_ref"] = n_m
+        orig_plan = n_m.plan
+        def spy_plan(*pa, **pkw):
+            if pkw.get("goal") is not None:
+                rec["plan_goals"] += 1
+            if pkw.get("agency_info") is not None:
+                rec["plan_agency"] += 1
+            return orig_plan(*pa, **pkw)
+        n_m.plan = spy_plan
+        return n_m, s0_m, fr_m
+
+    orig_exp_step = EpistemicExplorer.step
+    def spy_exp_step(self, *ea, **ekw):
+        if ekw.get("agency_info") is not None:
+            rec["exp_agency"] += 1
+        if ekw.get("frontier_arrived") is not None:
+            rec["exp_fr"] += 1
+        return orig_exp_step(self, *ea, **ekw)
+
+    monkeypatch.setattr(adapter, "game", lambda _name: fake_game_learn)
+    monkeypatch.setattr(one_script, "start_net", spy_start)
+    monkeypatch.setattr(EpistemicExplorer, "step", spy_exp_step)
+    _play(args([
+        "--run", str(run_learn), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
+        "--envs", "3", "--plan", "1.0", "--epistemic-exp", "1", "--frontier", "1", "--goal-steer", "0.35",
+        "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
+    ]))
+    assert rec["plan_goals"] >= 8 and rec["plan_agency"] >= 8
+    assert rec["exp_agency"] >= 9 and rec["exp_fr"] >= 9
+    assert int(rec["net_ref"].agency.stat_seen.item()) > 0
+
+    # (c) Frozen control E2E roundtrip: ZERO FrontierMemory, CausalAgency frozen (stat_seen==0), internal proposer active!
+    run_frozen = tmp_path / "run_v7_frozen"
+    fake_game_frozen = SimpleNamespace(
+        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL,
+        ACTION_MASK=np.array([True] * (NB - 1) + [False]),
+        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
+        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_frozen / "STOP", max_t=8),
+    )
+    rec_f = {"plan_goals": 0, "plan_agency": 0, "prop_frozen": 0, "net_ref": None}
+
+    def forbid_fm(*_a, **_kw):
+        raise AssertionError("FrontierMemory MUST NEVER be instantiated in frozen mode (H7)!")
+
+    def spy_start_f(a_in, dev_in, **kw):
+        n_m, s0_m, fr_m = orig_start(a_in, dev_in, **kw)
+        rec_f["net_ref"] = n_m
+        orig_plan = n_m.plan
+        orig_prop = n_m.propose_goal
+        def spy_plan(*pa, **pkw):
+            if pkw.get("goal") is not None:
+                rec_f["plan_goals"] += 1
+            if pkw.get("agency_info") is not None:
+                rec_f["plan_agency"] += 1
+            return orig_plan(*pa, **pkw)
+        def spy_prop(*pa, **pkw):
+            assert pkw.get("frozen") is True and pkw.get("external_goal") is None
+            rec_f["prop_frozen"] += 1
+            return orig_prop(*pa, **pkw)
+        n_m.plan = spy_plan
+        n_m.propose_goal = spy_prop
+        return n_m, s0_m, fr_m
+
+    monkeypatch.setattr(adapter, "game", lambda _name: fake_game_frozen)
+    monkeypatch.setattr(one_script, "start_net", spy_start_f)
+    monkeypatch.setattr(FrontierMemory, "__init__", forbid_fm)
+    _play(args([
+        "--run", str(run_frozen), "--ckpt", str(ck), "--frozen", "1", "--device", "cpu",
+        "--envs", "2", "--plan", "1.0", "--goal-steer", "0.35",
+        "--archive", "0", "--lookup", "0", "--record-tape", "--tape-cap", "64", "--log-every", "999",
+    ]))
+    assert rec_f["prop_frozen"] >= 7 and rec_f["plan_goals"] >= 6 and rec_f["plan_agency"] >= 6
+    assert int(rec_f["net_ref"].agency.stat_seen.item()) == 0, "Frozen control must NOT mutate CausalAgency stats!"
+
+    # (d) Confirm scripts/one_surgery.py reads One-v7 checkpoint cleanly
+    tp_s = Tape(tmp_path / "surg_tape", 2, 256, create=True, stick_n=STICK, n_buttons=NB)
+    mu_ok = np.full((2, NA + 1), 1.0 / STICK, np.float16)
+    mu_ok[:, STICK:NA] = 0.1
+    mu_ok[:, NA] = 0.35
+    for tt in range(200):
+        tp_s.open(tt)
+        tp_s.fill(tt, np.zeros((2, *GRID, K), np.int8), np.tile(np.array([STILL] + [0] * NB, np.uint8), (2, 1)),
+                  mu_ok, np.zeros((2, NMEM), np.float16),
+                  np.zeros((2, NSC), np.float32), np.full(2, tt == 0, bool), np.ones(2, bool),
+                  np.ones(2, bool), np.zeros(2, np.int32), np.ones(2, np.uint8), np.ones(2, bool),
+                  np.full(2, tt + 1, np.int64), np.zeros(2, np.float32), np.zeros(2, np.int8), np.zeros(2, np.int8))
+    surg_out = surgery_read(net_base, [tp_s], torch.device("cpu"), start=net_base, batches=1, B=2, T=16, P=EFF)
+    assert surg_out["modules"]["agency"] is True and surg_out["modules"]["quasimetric"] is True and surg_out["modules"]["search"] is True

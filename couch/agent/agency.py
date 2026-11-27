@@ -385,6 +385,8 @@ class CausalAgency(nn.Module):
         slot_coords_seq: torch.Tensor | None = None,
         slot_spread_seq: torch.Tensor | None = None,
         slot_attn_seq: torch.Tensor | None = None,
+        *,
+        pan_ema_decay: float | None = None,
     ) -> dict[str, float]:
         """100% H1 self-supervised calibration on unlabeled `[B, T, ...]` trajectories (ZERO telemetry!).
 
@@ -491,12 +493,37 @@ class CausalAgency(nn.Module):
         l2_t = torch.cat(l2s)
 
         # Action-pan ridge regression -> self-supervised r2_pan!
+        # When `pan_ema_decay` is set (online mini-batch learner), accumulate exact sufficient
+        # statistics `(A^T A, A^T Y, sum Y, sum Y^2, N)` across batches so `r2_pan` stays unbiased
+        # and immune to small-batch regression overfitting!
         A = self._action_lin_feat(pad_v).float()  # [M, Da]
         reg = 2.0 * torch.eye(self.d_act_lin, device=dev, dtype=torch.float32)
-        W_pan = torch.linalg.solve(A.T @ A + reg, A.T @ pan_uv)
-        pred_pan = A @ W_pan
-        tot_var = (pan_uv - pan_uv.mean(0, keepdim=True)).pow(2).sum().clamp(min=1e-6)
-        r2 = (1.0 - (pan_uv - pred_pan).pow(2).sum() / tot_var).clamp(0.0, 1.0)
+        if pan_ema_decay is not None:
+            d_em = float(max(0.0, min(0.995, pan_ema_decay)))
+            b_ata = A.T @ A
+            b_aty = A.T @ pan_uv
+            b_ys = pan_uv.sum(dim=0)
+            b_y2 = pan_uv.pow(2).sum(dim=0)
+            b_n = float(M)
+            prev_st = getattr(self, "_pan_suff", None)
+            if prev_st is None or d_em == 0.0 or prev_st[0].device != dev:
+                ata, aty, ys, y2, n_eff = b_ata, b_aty, b_ys, b_y2, b_n
+            else:
+                ata = d_em * prev_st[0] + b_ata
+                aty = d_em * prev_st[1] + b_aty
+                ys = d_em * prev_st[2] + b_ys
+                y2 = d_em * prev_st[3] + b_y2
+                n_eff = d_em * prev_st[4] + b_n
+            self._pan_suff = (ata, aty, ys, y2, n_eff)
+            W_pan = torch.linalg.solve(ata + reg, aty)
+            tot_var = (y2 - ys.pow(2) / max(n_eff, 1.0)).sum().clamp(min=1e-6)
+            res_var = (y2.sum() - 2.0 * (W_pan * aty).sum() + (W_pan * (ata @ W_pan)).sum()).clamp(min=0.0)
+            r2 = (1.0 - res_var / tot_var).clamp(0.0, 1.0)
+        else:
+            W_pan = torch.linalg.solve(A.T @ A + reg, A.T @ pan_uv)
+            pred_pan = A @ W_pan
+            tot_var = (pan_uv - pan_uv.mean(0, keepdim=True)).pow(2).sum().clamp(min=1e-6)
+            r2 = (1.0 - (pan_uv - pred_pan).pow(2).sum() / tot_var).clamp(0.0, 1.0)
         self.pan_w.copy_(W_pan)
         self.r2_pan.copy_(r2)
 
