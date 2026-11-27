@@ -1790,6 +1790,19 @@ def test_falsifier_plasticity_softcap_redo_agc_and_l2_init():
         fresh_net.v_pref.fc2.weight.zero_()
         v0 = th_c.mean(fresh_net.v_pref(torch.randn(4, fresh_net.d)))
     assert float(v0.abs().max()) < 1e-5
+    # 6. Net(..., init_seed=...) and make_init_params MUST preserve caller global PyTorch RNG stream (never clobber --seed)
+    from scripts.one import make_init_params
+    torch.manual_seed(999)
+    expected_r = torch.rand(4)
+    torch.manual_seed(999)
+    n_det_a = Net("S", ctx=16, init_seed=0)
+    ip = make_init_params(n_det_a)
+    actual_r = torch.rand(4)
+    torch.manual_seed(12345)
+    n_det_b = Net("S", ctx=16, init_seed=0)
+    other_r = torch.rand(4)
+    assert torch.equal(expected_r, actual_r) and not torch.equal(expected_r, other_r)
+    assert torch.equal(n_det_a.pi[0].weight, n_det_b.pi[0].weight) and torch.equal(ip[n_det_a.pi[0].weight], n_det_b.pi[0].weight)
 
 
 def test_falsifier_diagnostics_went_same_filter_and_plugin_hooks():

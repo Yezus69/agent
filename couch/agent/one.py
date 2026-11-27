@@ -912,86 +912,91 @@ class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01, stick_n=STICK, n_buttons=NB, n_sc=NSC,
                  with_where=True, qk_norm=True, legacy_norm=False, logit_cap=LOGIT_CAP, init_seed=None):
         super().__init__()
+        rng_state = torch.random.get_rng_state() if init_seed is not None else None
         if init_seed is not None:
-            torch.manual_seed(init_seed)
-        c = SIZES[size]
-        d = c["d"]
-        self.stick_n, self.nb, self.na, self.n_sc = int(stick_n), int(n_buttons), int(stick_n + n_buttons), int(n_sc)
-        self.still_cell = STILL if self.stick_n == CELLS else 0
-        self.ctx, self.heads, self.d, self.floor, self.logit_cap = ctx, c["heads"], d, floor, float(logit_cap)
-        self.legacy_norm, self.qk_norm = bool(legacy_norm), bool(qk_norm)
-        self.cfg = {
-            "one": 6, "size": size, "ctx": ctx, "button_floor": floor, "stick_n": self.stick_n,
-            "n_buttons": self.nb, "n_sc": self.n_sc, "qk_norm": self.qk_norm, "legacy_norm": self.legacy_norm,
-            "logit_cap": self.logit_cap, "with_where": bool(with_where), "init_seed": init_seed,
-        }
-        # Phase-2 modular plug-in hooks (None until attached)
-        self.spatial_enc = None
-        self.quasimetric = None
-        self.pref_ens = None
-        self.search = None
-        self._last_slots = None
+            torch.default_generator.manual_seed(int(init_seed))
+        try:
+            c = SIZES[size]
+            d = c["d"]
+            self.stick_n, self.nb, self.na, self.n_sc = int(stick_n), int(n_buttons), int(stick_n + n_buttons), int(n_sc)
+            self.still_cell = STILL if self.stick_n == CELLS else 0
+            self.ctx, self.heads, self.d, self.floor, self.logit_cap = ctx, c["heads"], d, floor, float(logit_cap)
+            self.legacy_norm, self.qk_norm = bool(legacy_norm), bool(qk_norm)
+            self.cfg = {
+                "one": 6, "size": size, "ctx": ctx, "button_floor": floor, "stick_n": self.stick_n,
+                "n_buttons": self.nb, "n_sc": self.n_sc, "qk_norm": self.qk_norm, "legacy_norm": self.legacy_norm,
+                "logit_cap": self.logit_cap, "with_where": bool(with_where), "init_seed": init_seed,
+            }
+            # Phase-2 modular plug-in hooks (None until attached)
+            self.spatial_enc = None
+            self.quasimetric = None
+            self.pref_ens = None
+            self.search = None
+            self._last_slots = None
 
-        self.enc = nn.Sequential(nn.Conv2d(2 * K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 512, 3, 2, 1), nn.GELU(), nn.Flatten(),
-                                 nn.Linear(512 * 4 * 5, d))
-        self.enc_n = nn.Identity() if legacy_norm else nn.LayerNorm(d)
-        self.inp_a, self.inp_s, self.inp_f, self.inp_p = nn.Linear(self.na, d), nn.Linear(self.n_sc, d), nn.Parameter(torch.zeros(d)), nn.Linear(PROP, d)
-        self.blocks = nn.ModuleList(Block(d, self.heads, layers=c["layers"], qk_norm=qk_norm, legacy_norm=legacy_norm) for _ in range(c["layers"]))
-        self.norm = nn.LayerNorm(d)
-        self.register_buffer("slopes", torch.tensor([2.0 ** (-8.0 * (i + 1) / self.heads) for i in range(self.heads)]))
-        self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
+            self.enc = nn.Sequential(nn.Conv2d(2 * K, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 512, 3, 2, 1), nn.GELU(), nn.Flatten(),
+                                     nn.Linear(512 * 4 * 5, d))
+            self.enc_n = nn.Identity() if legacy_norm else nn.LayerNorm(d)
+            self.inp_a, self.inp_s, self.inp_f, self.inp_p = nn.Linear(self.na, d), nn.Linear(self.n_sc, d), nn.Parameter(torch.zeros(d)), nn.Linear(PROP, d)
+            self.blocks = nn.ModuleList(Block(d, self.heads, layers=c["layers"], qk_norm=qk_norm, legacy_norm=legacy_norm) for _ in range(c["layers"]))
+            self.norm = nn.LayerNorm(d)
+            self.register_buffer("slopes", torch.tensor([2.0 ** (-8.0 * (i + 1) / self.heads) for i in range(self.heads)]))
+            self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
 
-        # Policy head with RMSNorm + ReDo EMA
-        self.pi = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, self.na))
-        self.pi_n = nn.Identity() if legacy_norm else RMSNorm(512)
-        self.eff = nn.Linear(EFF * self.nb, 512)
-        self.prev_s = nn.Linear(self.stick_n, 512)
-        self.prop_pi = nn.Linear(PROP, 512)
-        self.sc_pi = nn.Linear(4 * self.n_sc, 512)
-        self.fast_w, self.fast_b = nn.Parameter(torch.zeros(self.na, d)), nn.Parameter(torch.zeros(self.na))
-        self.sw = nn.Linear(512, 1)
-        self.hold_b = nn.Parameter(torch.zeros(HK))
-        self.register_buffer("redo_pi_ema", torch.zeros(512))
-        self.register_buffer("redo_pi_n", torch.zeros((), dtype=torch.long))
+            # Policy head with RMSNorm + ReDo EMA
+            self.pi = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, self.na))
+            self.pi_n = nn.Identity() if legacy_norm else RMSNorm(512)
+            self.eff = nn.Linear(EFF * self.nb, 512)
+            self.prev_s = nn.Linear(self.stick_n, 512)
+            self.prop_pi = nn.Linear(PROP, 512)
+            self.sc_pi = nn.Linear(4 * self.n_sc, 512)
+            self.fast_w, self.fast_b = nn.Parameter(torch.zeros(self.na, d)), nn.Parameter(torch.zeros(self.na))
+            self.sw = nn.Linear(512, 1)
+            self.hold_b = nn.Parameter(torch.zeros(HK))
+            self.register_buffer("redo_pi_ema", torch.zeros(512))
+            self.register_buffer("redo_pi_n", torch.zeros((), dtype=torch.long))
 
-        # Decomposed geometric-timescale critics (V_obj, V_surv, V_pref) + DreamerV3 P5-P95 scaling
-        self.v_obj = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
-        self.v_surv = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
-        self.v_pref = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
-        self.ret_scale = ReturnScale(len(STREAMS), K_TAU)
-        self.dual = PrimalDual()
+            # Decomposed geometric-timescale critics (V_obj, V_surv, V_pref) + DreamerV3 P5-P95 scaling
+            self.v_obj = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
+            self.v_surv = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
+            self.v_pref = CriticHead(d, 256, self.n_sc, K_TAU, BINS)
+            self.ret_scale = ReturnScale(len(STREAMS), K_TAU)
+            self.dual = PrimalDual()
 
-        # World model (dead roll_m, roll_c, gain, depth, u deleted)
-        self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(self.na, ROLL), Decoder(ROLL)
-        self.roll_n = nn.Identity() if legacy_norm else RMSNorm(ROLL)
-        self.roll_h, self.roll_r = nn.Linear(ROLL, d), nn.Linear(ROLL, len(STREAMS))
-        self.hind_hn, self.hind_vn, self.hind_n = RMSNorm(d), RMSNorm(d), RMSNorm(512)
-        self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, self.na))
-        self.register_buffer("redo_hind_ema", torch.zeros(512))
-        self.register_buffer("redo_hind_n", torch.zeros((), dtype=torch.long))
-        self.out = nn.Linear(ROLL, len(OUTCOMES))
-        self.pref = nn.Sequential(nn.Linear(d, 128), nn.GELU(), nn.Linear(128, 1))
-        self.pref_n = RMSNorm(128)
-        self.where = Where() if with_where else None
-        self.guess = nn.ModuleList(nn.Sequential(nn.Linear(ROLL, 128), RMSNorm(128), nn.GELU(), nn.Linear(128, VIEW)) for _ in range(GUESS))
-        self.register_buffer("guess_view", torch.randn(d, VIEW, generator=torch.Generator().manual_seed(7)) / d ** 0.5)
-        self.register_buffer("guess_scale", torch.zeros(()))
+            # World model (dead roll_m, roll_c, gain, depth, u deleted)
+            self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(self.na, ROLL), Decoder(ROLL)
+            self.roll_n = nn.Identity() if legacy_norm else RMSNorm(ROLL)
+            self.roll_h, self.roll_r = nn.Linear(ROLL, d), nn.Linear(ROLL, len(STREAMS))
+            self.hind_hn, self.hind_vn, self.hind_n = RMSNorm(d), RMSNorm(d), RMSNorm(512)
+            self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, self.na))
+            self.register_buffer("redo_hind_ema", torch.zeros(512))
+            self.register_buffer("redo_hind_n", torch.zeros((), dtype=torch.long))
+            self.out = nn.Linear(ROLL, len(OUTCOMES))
+            self.pref = nn.Sequential(nn.Linear(d, 128), nn.GELU(), nn.Linear(128, 1))
+            self.pref_n = RMSNorm(128)
+            self.where = Where() if with_where else None
+            self.guess = nn.ModuleList(nn.Sequential(nn.Linear(ROLL, 128), RMSNorm(128), nn.GELU(), nn.Linear(128, VIEW)) for _ in range(GUESS))
+            self.register_buffer("guess_view", torch.randn(d, VIEW, generator=torch.Generator().manual_seed(7)) / d ** 0.5)
+            self.register_buffer("guess_scale", torch.zeros(()))
 
-        # muP fan-in init & zero-init residual/readout heads
-        nn.init.normal_(self.pi[0].weight, std=d ** -0.5)
-        nn.init.zeros_(self.pi[0].bias)
-        nn.init.normal_(self.pi[2].weight, std=(512.0 ** -0.5) * 0.1)
-        nn.init.zeros_(self.pi[2].bias)
-        nn.init.normal_(self.hind[0].weight, std=(2 * d) ** -0.5)
-        nn.init.zeros_(self.hind[0].bias)
-        nn.init.normal_(self.pref[0].weight, std=d ** -0.5)
-        nn.init.zeros_(self.pref[0].bias)
-        nn.init.zeros_(self.sw.weight)
-        nn.init.constant_(self.sw.bias, SW0)
-        for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.sc_pi,
-                  self.roll_h, self.roll_r, self.hind[2], self.out, self.pref[2]):
-            nn.init.zeros_(m.weight)
-            nn.init.zeros_(m.bias)
+            # muP fan-in init & zero-init residual/readout heads
+            nn.init.normal_(self.pi[0].weight, std=d ** -0.5)
+            nn.init.zeros_(self.pi[0].bias)
+            nn.init.normal_(self.pi[2].weight, std=(512.0 ** -0.5) * 0.1)
+            nn.init.zeros_(self.pi[2].bias)
+            nn.init.normal_(self.hind[0].weight, std=(2 * d) ** -0.5)
+            nn.init.zeros_(self.hind[0].bias)
+            nn.init.normal_(self.pref[0].weight, std=d ** -0.5)
+            nn.init.zeros_(self.pref[0].bias)
+            nn.init.zeros_(self.sw.weight)
+            nn.init.constant_(self.sw.bias, SW0)
+            for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.sc_pi,
+                      self.roll_h, self.roll_r, self.hind[2], self.out, self.pref[2]):
+                nn.init.zeros_(m.weight)
+                nn.init.zeros_(m.bias)
+        finally:
+            if rng_state is not None:
+                torch.random.set_rng_state(rng_state)
 
     def encode(self, x, prev=None, first=None):
         if self.spatial_enc is not None:
