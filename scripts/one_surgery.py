@@ -7,10 +7,12 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import (HORIZONS, OUTCOMES, PARTS, STICK, Tape, TwoHot, entropy, forced, forecast_loss, kl_probs, load_net, parts, pick_windows, policy, priced, probs,
-                             read_window, stack_windows, unroll)
+from couch.agent.one import (
+    HORIZONS, OUTCOMES, PARTS, STREAMS, Tape, TwoHot, effective_rank, entropy, forced, forecast_loss,
+    kl_probs, load_net, parts, pick_windows, policy, priced, probs, read_window, stack_windows, unroll,
+)
 
-PRICES = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0)
+PRICES = dict(objective=50.0, progress=0.0, hurt=0.1, death=0.5, place=0.5, pref=0.0)
 
 
 def moved(a, b):
@@ -24,27 +26,38 @@ def moved(a, b):
     return out
 
 
+def _dormancy(act_abs_mean, tau=0.025):
+    return float((act_abs_mean < tau * act_abs_mean.mean().clamp(min=1e-8)).float().mean())
+
+
 @torch.no_grad()
-def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRICES, gamma=0.995, seed=0):
+def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRICES, gamma=None, seed=0):
     th, rng = TwoHot().to(dev), np.random.default_rng(seed)
     f = {arm: {k: [0.0, 0] for k in ("f_var",) + tuple(f"{c}{h}" for c in "fc" for h in HORIZONS)} for arm in ("true", "shuffled")}
     back = {arm: [0.0, 0.0, 0] for arm in f}
     told = {arm: {k: [0.0, 0.0, 0] for k in OUTCOMES} for arm in f}
-    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_st", "v", "ret", "act_acc", "rc_loss", "rr_loss")}
+    acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_max", "v", "ret", "act_acc", "rr_loss")}
+    v_by_s = {k: [] for k in STREAMS}
+    h_chunks, pi_hids, v_hids = [], [], {k: [] for k in STREAMS}
     n = 0
     for i in range(batches):
         picks = pick_windows(tapes, rng, B, T, P)
         if picks is None:
             break
         bt = {k: torch.as_tensor(x).to(dev) for k, x in stack_windows([read_window(*p, T, P) for p in picks]).items()}
-        bt["fresh"] = bt["fresh"] & ~forced(bt["mu"][..., -1].float())  # a burst's draw is not the policy's: the hindsight read scores the policy's own draws
+        bt["fresh"] = bt["fresh"] & ~forced(bt["mu"][..., -1].float())
         with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
             h, views, prop = unroll(end, bt, P, views=True, return_prop=True)
+            h_chunks.append(h[:, P:P + T:4].float().reshape(-1, end.d).cpu())
+            q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop, return_hids=True)
+            pi_hids.append(q["pi_hid"].abs().mean((0, 1)).cpu())
+            for sk in STREAMS:
+                v_hids[sk].append(q["v_hids"][sk].abs().mean((0, 1)).cpu())
             for arm in f:
-                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i), shuffle=arm == "shuffled", views=views, prop=prop)[1]
+                st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i),
+                                   shuffle=arm == "shuffled", views=views, prop=prop, r_streams=q["r_streams"])[1]
                 if arm == "true" and "act_acc" in st:
                     acc["act_acc"].append(st["act_acc"])
-                    acc["rc_loss"].append(st["rc_loss"])
                     if "rr_loss" in st:
                         acc["rr_loss"].append(st["rr_loss"])
                 for k in OUTCOMES:
@@ -57,21 +70,20 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                 if "hind" in st:
                     back[arm] = [back[arm][0] + st["hind"] * st["hind_pairs"], back[arm][1] + st["hind_prior"] * st["hind_pairs"], back[arm][2] + st["hind_pairs"]]
             h0 = unroll(start, bt, P) if start is not None else None
-        q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop)
         mu = bt["mu"][:, P:P + T].float()
-        m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :STICK].sum(-1) > 0)
-        acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor)[m & ~forced(mu[..., -1])].cpu())
-        acc["ent"].append(entropy(q["lg"], end.floor)[m].cpu())
-        _, pb_end, sw_end = policy(q["lg"], end.floor)
+        m = q["valid"] & q["f"] & torch.isfinite(mu).all(-1) & (mu[..., :end.stick_n].sum(-1) > 0)
+        acc["taped"].append(kl_probs(mu.nan_to_num(0.5), q["lg"], end.floor, end.stick_n)[m & ~forced(mu[..., -1])].cpu())
+        acc["ent"].append(entropy(q["lg"], end.floor, end.stick_n)[m].cpu())
+        _, pb_end, sw_end = policy(q["lg"], end.floor, end.stick_n)
         acc["sw"].append(sw_end[m].cpu())
         acc["btn_m"].append(pb_end.mean(-1)[m].cpu())
-        acc["btn_st"].append(pb_end[..., 7][m].cpu())
+        acc["btn_max"].append(pb_end.max(-1).values[m].cpu())
         if start is not None:
             q0 = parts(start, th, bt, h0.float(), P, prices, gamma, prop=prop)
-            acc["drift"].append(kl_probs(probs(q0["lg"], start.floor), q["lg"], end.floor)[m].cpu())
-            acc["ent0"].append(entropy(q0["lg"], start.floor)[m].cpu())
-            acc["sw0"].append(policy(q0["lg"], start.floor)[2][m].cpu())
-        r, disc, vals = q["r"].cpu().numpy(), q["disc"].cpu().numpy(), q["v"].cpu().numpy()
+            acc["drift"].append(kl_probs(probs(q0["lg"], start.floor, start.stick_n), q["lg"], end.floor, end.stick_n)[m].cpu())
+            acc["ent0"].append(entropy(q0["lg"], start.floor, start.stick_n)[m].cpu())
+            acc["sw0"].append(policy(q0["lg"], start.floor, start.stick_n)[2][m].cpu())
+        r, disc, vals = q["r"].cpu().numpy(), q["disc"].cpu().numpy(), q["v_scalar"].cpu().numpy()
         g, run = np.zeros_like(r), vals[:, -1]
         for t in range(T - 1, -1, -1):
             run = r[:, t] + disc[:, t] * run
@@ -79,6 +91,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
         ok = q["valid"].cpu().numpy()
         acc["v"].append(vals[:, :-1][ok])
         acc["ret"].append(g[ok])
+        for sk in STREAMS:
+            v_by_s[sk].append(q["v"][sk][:, :-1].mean(-1).cpu().numpy()[ok])
         n += len(picks)
     out = {"windows": n, "forecast": {}}
     var = f["true"]["f_var"][0] / max(f["true"]["f_var"][1], 1)
@@ -95,27 +109,37 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     cat = {k: torch.cat(v) for k, v in acc.items() if v and torch.is_tensor(v[0])}
     out["policy"] = {"decisions": len(cat["taped"]), "kl_from_taped": round(float(cat["taped"].mean()), 5), "kl_from_taped_p95": round(float(cat["taped"].quantile(0.95)), 5),
                      "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4),
-                     "btn_mean": round(float(cat["btn_m"].mean()), 4), "btn_START": round(float(cat["btn_st"].mean()), 4)}
+                     "btn_mean": round(float(cat["btn_m"].mean()), 4), "btn_max": round(float(cat["btn_max"].mean()), 4)}
     if start is not None:
         out["policy"] |= {"kl_from_start": round(float(cat["drift"].mean()), 5), "kl_from_start_p95": round(float(cat["drift"].quantile(0.95)), 5),
                           "start_stick_entropy": round(float(cat["ent0"].mean()), 4), "start_switch": round(float(cat["sw0"].mean()), 4)}
     v, ret = np.concatenate(acc["v"]), np.concatenate(acc["ret"])
-    out["critic"] = {"rows": len(v), "corr": round(float(np.corrcoef(v, ret)[0, 1]), 4) if len(v) > 1 and np.ptp(v) > 0 and np.ptp(ret) > 0 else None, "v_mean": round(float(v.mean()), 4),
-                     "return_mean": round(float(ret.mean()), 4)}
+    out["critic"] = {
+        "rows": len(v), "corr": round(float(np.corrcoef(v, ret)[0, 1]), 4) if len(v) > 1 and np.ptp(v) > 0 and np.ptp(ret) > 0 else None,
+        "v_mean": round(float(v.mean()), 4), "v_neg_frac": round(float((v < 0).mean()), 4), "return_mean": round(float(ret.mean()), 4),
+    } | {f"v_{sk}_mean": round(float(np.concatenate(v_by_s[sk]).mean()), 4) for sk in STREAMS}
     if acc["act_acc"]:
-        out["world_model"] = {"act_contrast_acc4": round(float(np.mean(acc["act_acc"])), 4), "rc_loss": round(float(np.mean(acc["rc_loss"])), 5)}
+        out["world_model"] = {"act_contrast_acc4": round(float(np.mean(acc["act_acc"])), 4), "rr_loss": round(float(np.mean(acc["rr_loss"])), 5) if acc["rr_loss"] else 0.0}
+    # Plasticity & rank health diagnostics
+    h_all = torch.cat(h_chunks, 0)
+    h_c = h_all - h_all.mean(0)
+    roll_l2 = float(torch.cat([p.detach().float().flatten() for k, p in end.named_parameters() if k.startswith("roll.")]).norm())
+    out["plasticity"] = {
+        "h_erank": round(effective_rank(h_c, 2), 2),
+        "v_fc2_erank": {k: round(effective_rank(getattr(end, f"v_{k}").fc2.weight, 2), 2) for k in STREAMS},
+        "v_hid_dorm_025": {k: round(_dormancy(torch.stack(v_hids[k]).mean(0), 0.025), 4) for k in STREAMS},
+        "pi_hid_dorm_025": round(_dormancy(torch.stack(pi_hids).mean(0), 0.025), 4),
+        "roll_l2": round(roll_l2, 2),
+        "duals": {k: round(float(getattr(end.dual, k)), 4) for k in ("eta", "alpha_s", "alpha_b", "alpha_sw", "alpha_ref", "beta_ent", "beta_btn")},
+    }
     return out
 
 
 def main():
-    ap = argparse.ArgumentParser(description="what a training run changed in One, read on tapes (evaluation only): how far each part's weights moved from --start; the policy's "
-                                             "distance from the start policy and from the policy that played the tape, in nats per decision; the critic against the return that followed; "
-                                             "the forecast's error on the frames 1 to 16 ticks ahead beside repeating the last frame (copy), the mean frame (var) and its own forecast "
-                                             "with another anchor's pads (shuffled); what it says of hurt, counters and death in those ticks, beside the base rate and "
-                                             "beside another anchor's pads; and what a later frame tells hindsight about the drawn pad, beside another decision's frame")
+    ap = argparse.ArgumentParser(description="One-v6 surgery & plasticity read on tapes (evaluation only)")
     ap.add_argument("--end", required=True)
-    ap.add_argument("--start", default="", help="the checkpoint the run started from")
-    ap.add_argument("--tapes", nargs="+", required=True, help="tape folders; for a claim about what was learned, tapes the run did not train on")
+    ap.add_argument("--start", default="")
+    ap.add_argument("--tapes", nargs="+", required=True)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--batches", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)

@@ -18,11 +18,14 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.one import (BRAIN, CREDIT, CRITIC, PLACES, DEPTH, EFF, EVENTS, EYES, GRID, K, NA, NAMED, NB, NMEM, NSC, OFF_SIM, POLICY, STICK, STILL, STILL_PICTURE, WORLD, Cache, HintGuide, Kept, Net, Places, Prefs, Progress, Reader,
-                             Tape, TwoHot, cooled, forecast_loss, heat, kl_pp, parts, follow, load_net, mem_tick, own_logits, own_policy, pick_windows, pref_loss, probs,
-                             publish, read_window, reads, repaid, rl_loss, rl_loss_direct, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss)
+from couch.agent.one import (
+    BRAIN, CRITIC, DEPTH, DUAL, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish, read_window,
+    reads, repaid, rl_loss_v6, sample, stack_windows, step, tempered, unroll, weights_hash, where_loss,
+)
 
-GROUPS = (EYES + BRAIN, POLICY + CREDIT, CRITIC + WORLD, DEPTH)
+GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
 
 
 def jsonl(path, row):
@@ -39,51 +42,78 @@ def _pad_moment(old_t, target_shape):
     if old_t.ndim == len(target_shape) and old_t.shape[1:] == target_shape[1:] and target_shape[0] > old_t.shape[0]:
         pad = torch.zeros(target_shape[0] - old_t.shape[0], *old_t.shape[1:], dtype=old_t.dtype, device=old_t.device)
         return torch.cat([old_t, pad], 0)
-    raise ValueError(f"saved optimizer tensor shape {tuple(old_t.shape)} cannot be adapted to {tuple(target_shape)}")
+    return None
 
 
 def carry_opt(saved, opt, net=None, old_keys=None):
-    """Load an optimizer state saved with the same groups, or one saved with more groups after them (the imagination groups removed 11-25: the shared groups
-    carry over in order, the rest is dropped). When `net` and `old_keys` are given, newly added zero-init parameters start fresh while every existing
-    parameter carries over its Adam moments (zero-padding widened enc.0 / where tensors). Anything else is refused."""
     cur, groups = opt.state_dict(), saved["param_groups"]
-    n = len(cur["param_groups"])
-    if len(groups) < n:
-        raise ValueError(f"saved optimizer groups {[len(g['params']) for g in groups]} do not match {[len(c['params']) for c in cur['param_groups']]}")
+    n_cur, n_old = len(cur["param_groups"]), len(groups)
     if net is None or old_keys is None:
-        if any(len(g["params"]) != len(c["params"]) for g, c in zip(groups[:n], cur["param_groups"], strict=True)):
+        if n_old < n_cur or any(len(g["params"]) != len(c["params"]) for g, c in zip(groups[:n_cur], cur["param_groups"], strict=True)):
             raise ValueError(f"saved optimizer groups {[len(g['params']) for g in groups]} do not match {[len(c['params']) for c in cur['param_groups']]}")
-        if len(groups) == n:
+        if n_old == n_cur:
             opt.load_state_dict(saved)
-            return n
-        state = {i_new: saved["state"][i_old] for g, c in zip(groups[:n], cur["param_groups"], strict=True) for i_old, i_new in zip(g["params"], c["params"], strict=True) if i_old in saved["state"]}
-        opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups[:n], cur["param_groups"], strict=True)]})
-        return n
+            return n_cur
+        state = {i_new: saved["state"][i_old] for g, c in zip(groups[:n_cur], cur["param_groups"], strict=True)
+                 for i_old, i_new in zip(g["params"], c["params"], strict=True) if i_old in saved["state"]}
+        opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups[:n_cur], cur["param_groups"], strict=True)]})
+        return n_cur
     named = list(net.named_parameters())
     by_group = [[(name, p) for name, p in named if name.startswith(pre)] for pre in GROUPS]
+    n_match = min(n_old, n_cur)
     state = {}
-    for g_old, g_cur, g_named in zip(groups[:n], cur["param_groups"], by_group, strict=True):
+    for g_old, g_cur, g_named in zip(groups[:n_match], cur["param_groups"][:n_match], by_group[:n_match], strict=True):
         existing = [(i_new, p) for i_new, (name, p) in zip(g_cur["params"], g_named, strict=True) if name in old_keys]
         if len(existing) != len(g_old["params"]):
-            raise ValueError(f"saved optimizer group length {len(g_old['params'])} does not match existing params {len(existing)}")
+            continue
         for i_old, (i_new, p) in zip(g_old["params"], existing, strict=True):
             if i_old not in saved["state"]:
                 continue
             st_old = saved["state"][i_old]
-            state[i_new] = {k: (_pad_moment(v, p.shape) if torch.is_tensor(v) and v.ndim > 0 else v) for k, v in st_old.items()}
-    opt.load_state_dict({"state": state, "param_groups": [dict(c) | {k: v for k, v in g.items() if k != "params"} for g, c in zip(groups[:n], cur["param_groups"], strict=True)]})
-    return n
+            mapped = {}
+            ok = True
+            for k, v in st_old.items():
+                if torch.is_tensor(v) and v.ndim > 0:
+                    mv = _pad_moment(v, p.shape)
+                    if mv is None:
+                        ok = False
+                        break
+                    mapped[k] = mv
+                else:
+                    mapped[k] = v
+            if ok:
+                state[i_new] = mapped
+    new_groups = [dict(c) | ({k: v for k, v in groups[i].items() if k not in ("params", "lr", "weight_decay", "l2_wd")} if i < n_old else {})
+                  for i, c in enumerate(cur["param_groups"])]
+    opt.load_state_dict({"state": state, "param_groups": new_groups})
+    return len(state)
 
 
-def start_net(a, dev):
+def make_init_params(net):
+    seed = net.cfg.get("init_seed")
+    if seed is None:
+        return None
+    ref = Net(
+        net.cfg["size"], net.cfg["ctx"], net.cfg.get("button_floor", 0.01),
+        stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc,
+        with_where=net.cfg.get("with_where", True),
+        qk_norm=net.cfg.get("qk_norm", True),
+        legacy_norm=net.cfg.get("legacy_norm", False),
+        logit_cap=net.cfg.get("logit_cap", 12.0),
+        init_seed=seed,
+    )
+    ref_sd = dict(ref.named_parameters())
+    return {p: ref_sd[k].detach().clone() for k, p in net.named_parameters() if k in ref_sd and ref_sd[k].shape == p.shape and p.ndim >= 2}
+
+
+def start_net(a, dev, stick_n=STICK, n_buttons=NB):
     if a.ckpt:
         return load_net(a.ckpt, dev)
-    return Net(a.size).to(dev).eval(), {}, []
+    return Net(a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed).to(dev).eval(), {}, []
 
 
 def prices_of(a):
-    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay,
-                effort=a.effort, press=a.press_cost, hold=a.hold_cost, jerk=a.jerk_cost, still=a.still_cost, stuck=a.stuck_cost, pref=a.pref_pay)
+    return dict(objective=a.objective_pay, progress=a.progress_pay, hurt=a.hurt_cost, death=a.death_cost, place=a.place_pay, pref=a.pref_pay)
 
 
 class RecordingWriter:
@@ -155,22 +185,27 @@ def play(a):
 def _play(a):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     game = adapter.game(a.game)
+    stick_n = int(getattr(game, "STICK", STICK))
+    nb = len(game.BUTTONS)
+    still_cell = int(getattr(game, "STILL", STILL))
     run, n, dev = Path(a.run), a.envs, torch.device(a.device)
     half = dev.type == "cuda"
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     gen = torch.Generator(device=dev).manual_seed(a.seed)
-    net, s0, held_fresh = start_net(a, "cpu")
+    net, s0, held_fresh = start_net(a, "cpu", stick_n=stick_n, n_buttons=nb)
+    if net.stick_n != stick_n or net.nb != nb:
+        raise SystemExit(f"network controller ({net.stick_n}, {net.nb}) does not match game {a.game} ({stick_n}, {nb})")
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
-    rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES  # the checkpoint's ladder
+    rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
     action_mask = getattr(game, "ACTION_MASK", None)
     if a.bold > 1 and (a.rt or (pool is None and not a.reader_from)):
-        raise SystemExit("--bold needs the fleet's count of play at each place: a learning actor, or a frozen control that reads the learners' pool (--reader-from), so that an hour's gate compares like with like; an exam plays its policy as it is")
+        raise SystemExit("--bold needs the fleet's count of play at each place")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.hints and (a.frozen or a.rt or pool is None):
@@ -182,26 +217,27 @@ def _play(a):
     env = game.fleet(n, sims, a.seed, rt=bool(a.rt), gpus=tuple(int(g) for g in a.gpus.split(",")), shards=a.shards, restart_every=round(a.restart_every * 600))
     senses = game.Senses(n, dev)
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
-    tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True,
+    tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True, stick_n=stick_n, n_buttons=nb,
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "bold": float(a.bold)}) if tape_root is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     prev_tok = None
-    away = np.zeros(n, np.int64)  # ticks in a row the place reader has called the frame off the way (or the screen was dark)
+    away = np.zeros(n, np.int64)
     ladder, hot = Progress(n), None
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
-    hints = HintGuide(pool / "hints", dev, goal=reader.goal[0] if reader is not None and reader.goal else None) if a.hints and pool is not None else None
+    hints = HintGuide(pool / "hints", dev, goal=reader.goal[0] if reader is not None and reader.goal else None, stick_n=stick_n, n_buttons=nb) if a.hints and pool is not None else None
     if hints is not None:
         hints.scan()
     hint_mask = (np.arange(n) % 2 == 0) if a.hint_half else np.ones(n, bool)
     th = TwoHot().to(dev) if a.plan > 0 else None
-    readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)  # places on the way the reader can read (0 is "off the way", never a place)
+    readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
-    prev_pad, hist = np.tile(np.array([STILL] + [0] * NB, np.uint8), (n, 1)), np.zeros((n, EFF, NB), np.float32)
+    prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
+    hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
 
@@ -214,8 +250,11 @@ def _play(a):
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
                 return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
+            if getattr(net, "where", None) is None:
+                z = np.zeros(n, np.float32)
+                return lg, hf, m, was, np.stack([z, np.ones_like(z), z]), np.zeros(n, bool)
             odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
-            way = odds * readable  # the expected place over places on the way only; with "off the way" (0) the main reading, progress holds
+            way = odds * readable
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
             return lg, hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool)
 
@@ -234,8 +273,8 @@ def _play(a):
 
     if a.rt and a.frozen:
         tok = senses.warm(env.frame_hw)
-        sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * NB, device=dev),
-                     torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor)
+        sample(think(tok, torch.as_tensor(prev_pad, device=dev), torch.zeros(n, NSC, device=dev), torch.ones(n, device=dev, dtype=torch.bool), torch.zeros(n, EFF * nb, device=dev),
+                     torch.zeros(n, device=dev, dtype=torch.long))[0], gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
             torch.cuda.synchronize(dev)
@@ -252,7 +291,7 @@ def _play(a):
             tok, lit, sc = seen["tok"], seen["lit"], seen["sc"]
             if tape is not None:
                 tape.open(t)
-            hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:] > 0).astype(np.float32)], 1)
+            hist = np.concatenate([hist[:, 1:], (prev_pad[:, None, 1:1 + nb] > 0).astype(np.float32)], 1)
             blind = np.where(seen["unreadable"], blind + 1, 0)
             stuck = (a.stuck > 0) & (blind >= a.stuck) & ~np.asarray(first, bool)
             blind[stuck] = 0
@@ -263,7 +302,7 @@ def _play(a):
                 died[i] = True
                 acc["deaths"] += 1
                 if tape is not None and tape.end(row, t, i) and row < t:
-                    acc["death_charge"] += tape.charge(row, start[i], i)  # before end() moves the life's start
+                    acc["death_charge"] += tape.charge(row, start[i], i)
                 end(i, "death")
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)
@@ -276,9 +315,7 @@ def _play(a):
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
-            went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)  # the place is read only off a moving unpaused picture
-            # a frame read on the way takes ten ticks back and does not clear the count: in the water the reader calls one frame in fifty to a hundred on the way,
-            # so the longest unbroken run of 25 lake bodies was 174-927 ticks and a count that restarted at every such frame never reached three minutes (11-26)
+            went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)
             away = np.where(np.asarray(first, bool), 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~np.asarray(first, bool) & ~stuck
             stuck, away[lost] = stuck | lost, 0
@@ -289,25 +326,24 @@ def _play(a):
                     sc_p = torch.as_tensor(sc[plan_m], device=dev)
                     with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                         lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
-                                                w_v=0.6 * a.plan, w_haz=8.0 * a.plan, w_mot=3.5 * a.plan, sc=sc_p)
+                                                w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p)
                     lg = lg.clone()
-                    lg[idx_p, :NA] = lg_p[:, :NA].to(lg.dtype)
+                    lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
                     since_p = torch.as_tensor(since[plan_m], device=dev)
                     need_sw = (p_info["haz_pi"] > 0.12) | ((p_info["kl_shift"] > 0.45) & (since_p >= 6))
                     if need_sw.any():
-                        lg[idx_p[need_sw], NA] += 1.8
+                        lg[idx_p[need_sw], net.na] += 1.8
                     acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
-                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask)
+                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n)
             if hints is not None:
                 h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
                 lg = lg + h_bias.to(lg.dtype)
                 acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
-            pa, sw = sample(lg, gen, net.floor)
+            pa, sw = sample(lg, gen, net.floor, net.stick_n)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
-            mu = None
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             if stuck.any():
@@ -320,9 +356,7 @@ def _play(a):
                 pay(row, i, channel, amount)
             sent = env.submitted_sequences() if a.rt and tape is not None else None
             frames = env.recv()
-            applied = hp
-            if a.rt:
-                applied = env.executed_actions().astype(np.uint8)
+            applied = env.executed_actions().astype(np.uint8) if a.rt else hp
             received = ~env.dones() & ~stuck
             if a.rt:
                 received &= env.live() & ~env.late_actions()
@@ -331,7 +365,7 @@ def _play(a):
             if tape is not None:
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
-                tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor).cpu().numpy().astype(np.float16) if mu is None else mu, m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
+                tape.fill(t, tok.cpu().numpy(), applied, probs(lg, net.floor, net.stick_n).cpu().numpy().astype(np.float16), m_in.half().cpu().numpy(), sc, np.asarray(first, bool), lit, fresh & received,
                           lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
             if shown is not None:
                 archive.add(t, shown, applied, first)
@@ -355,9 +389,9 @@ def _play(a):
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
                         if pool is not None:
-                            net.load_state_dict(got["net"])
+                            net.load_state_dict(got["net"], strict=False)
                             pol_up = got["updates"]
-                        else:  # a frozen actor takes the published place reader only: it reads progress as the learners do, and plays its own policy
+                        else:
                             net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
                         pol_mt = modified
                         if got.get("readable"):
@@ -381,7 +415,6 @@ def _play(a):
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
                        "wm_plan": acc["wm_plan"], "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
-
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
                     cum = np.cumsum([delays[k] for k in ms])
@@ -435,19 +468,17 @@ class Loader:
         if picks is None or old is None:
             return None
         odds = None
-        if f and self.rare > 0 and self.seen is not None and self.seen.sum() > 0:  # place-balanced rarity draw: each place gets weight by play rarity, split evenly across its clips (prevents 188 clips at one place drowning rare summit clips)
+        if f and self.rare > 0 and self.seen is not None and self.seen.sum() > 0:
             pls = np.clip([self.front.place(x) for x in fronts], 0, len(self.seen) - 1)
             cnts = np.bincount(pls, minlength=len(self.seen)).astype(np.float64)
             w = ((self.seen / self.seen.sum() + 0.002) ** -self.rare)[pls] / np.maximum(cnts[pls], 1.0)
             odds = w / w.sum()
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
-        return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +  # clip: a rehearsed window (a kept objective, a frontier clip)
+        return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +
                              [w | {"rp": np.bool_(True), "clip": np.bool_(False)} for w in olds])
 
     def pick(self, tapes, n):
-        """n windows; with rare > 0, drawn from `choices` x n uniform candidates with odds that grow as their ladder places are rarer in play (a window weighs the
-        mean over its trained ticks of (share of play at that place + 0.002) ** -rare), so the frontier is trained many times its share of play"""
         B, T, P = self.size
         if self.rare <= 0 or self.seen is None or self.seen.sum() <= 0:
             return pick_windows(tapes, self.rng, n, T, P)
@@ -500,46 +531,48 @@ def learn(a):
     pool.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
-    net, s0, fresh = start_net(a, dev)
     game = adapter.game(a.game)
-    action_mask = getattr(game, "ACTION_MASK", None)
+    stick_n = int(getattr(game, "STICK", STICK))
+    nb = len(game.BUTTONS)
+    net, s0, fresh = start_net(a, dev, stick_n=stick_n, n_buttons=nb)
     prices = prices_of(a)
-    net.mem.train()
+    net.train()
     named = dict(net.named_parameters())
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
-        raise SystemExit("a weight of the network belongs to no learning group")
-    rates = (a.lr, a.pi_lr, a.v_lr, a.v_lr)
-    opt = torch.optim.Adam([{"params": g, "lr": lr} for g, lr in zip(groups, rates, strict=True)], eps=1e-6)
-    resumed = False
-    compat_fresh = all(k.startswith(("prev_s.", "inp_p.", "prop_pi.", "sc_pi.", "sc_v.", "roll_h.", "roll_m.", "roll_c.", "roll_r.", "pref.", "spatial motion", "place reader widened")) for k in fresh)
-    if "opt" in s0 and fresh and not compat_fresh and not a.fresh_opt:
-        raise SystemExit(f"newly initialised {fresh}: the optimizer would start cold (say --fresh-opt 1 to allow it)")
-    if "opt" in s0 and (not fresh or compat_fresh):
+        missing = [k for k in named if not any(k.startswith(pre) for pre in GROUPS)]
+        raise SystemExit(f"weights belong to no learning group: {missing}")
+    mu_scale = 384.0 / net.d
+    rates = (a.lr * mu_scale, a.pi_lr * mu_scale, a.v_lr * mu_scale, a.v_lr * mu_scale, a.dual_lr)
+    wds = (a.wd, a.wd, a.wd, a.wd, 0.0)
+    init_params = make_init_params(net)
+    opt = L2InitAdamW([{"params": g, "lr": lr, "l2_wd": wd} for g, lr, wd in zip(groups, rates, wds, strict=True)], eps=1e-6, weight_decay=a.wd, init_params=init_params)
+    resumed = 0
+    if "opt" in s0 and not a.fresh_opt:
         try:
             resumed = carry_opt(s0["opt"], opt, net=net if fresh else None, old_keys=set(s0["net"]) if fresh else None)
         except ValueError as why:
-            if not a.fresh_opt:
+            if not fresh:
                 raise SystemExit(f"{why}: the optimizer would start cold (say --fresh-opt 1 to allow it)") from why
-    adv_sd = float(s0.get("adv_sd", 0.0)) or None
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = a.burn, a.T, a.bs
-    loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()  # the reference: the anchor's base, and the odds of play taped without this network's (a tape from before the unification)
+    loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()
     loaded.mem.flatten_parameters()
-    ema = copy.deepcopy(net).eval() if a.rl == "direct" else None
-    if ema is not None:
-        ema.mem.flatten_parameters()
-    kept, places, front, prefs = Kept(pool / "kept"), Places(pool / "places"), Kept(pool / "front", sure=True), Prefs(pool / "prefs")
+    ema = copy.deepcopy(net).eval()
+    ema.mem.flatten_parameters()
+    kept = Kept(pool / "kept", stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
+    places = Places(pool / "places")
+    front = Kept(pool / "front", sure=True, stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
+    prefs = Prefs(pool / "prefs")
     reader = Reader(pool / "places", dev) if a.lookup else None
-    act_acc_ema = 0.0
     stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
-    seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()  # ticks of play at each ladder place, for --rare
+    seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()
     if len(seen) < PLACES:
         seen = np.pad(seen, (0, PLACES - len(seen)))
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
     replay = [Tape(p) for p in a.replay]
     for tp in replay:
-        if not tp.native or tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + NB,) or tp.c < P + T + 130:
+        if not tp.native or tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
             raise SystemExit(f"{tp.path}: not a tape of this network's play that a window fits in")
     rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
     home = s0.get("home")
@@ -564,7 +597,7 @@ def learn(a):
             if name not in tapes:
                 try:
                     tp = Tape(m.parent)
-                    if tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + NB,) or tp.c < P + T + 130:
+                    if tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
                         raise ValueError(f"{m.parent}: other frame tokens or pad, or a ring too short for a window")
                     tapes[name] = tp
                     cursors.setdefault(tp.key, np.full(tp.n, tp.oldest, np.int64))
@@ -590,7 +623,7 @@ def learn(a):
                     both[0] = both[1]
                 rung = both[1:]
                 np.add.at(seen, np.clip(rung, 0, PLACES - 1), 1.0)
-                for at in r[np.diff(both) > 0]:  # a step on: the place the potential rounds to rises
+                for at in r[np.diff(both) > 0]:
                     k = int(rung[at - r[0]])
                     stepped[k] += 1
                     if a.front and time.time() - t0 >= a.front_wait * 60 and fronts[k] < a.front_cap and stepped[k] * a.front <= stepped.max() and front.offer(tp, int(b), int(at), P + 4 * T):
@@ -599,7 +632,7 @@ def learn(a):
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
 
     def state():
-        return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "adv_sd": adv_sd or 0.0, "prices": prices, "rows": rows,
+        return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
                 "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal, "home": home}
 
     def pub():
@@ -608,12 +641,12 @@ def learn(a):
 
     t0 = t_pub = t_log = t_keep = time.time()
     if s0.get("ladder") is not None:
-        places.goal = (s0["ladder"][0], tuple(s0["ladder"][1]))  # the ladder the checkpoint's place reading is on: the first scan carries it over if the store's differs
+        places.goal = (s0["ladder"][0], tuple(s0["ladder"][1]))
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)  # with one reference, replayed play is leaned and credited like the rest
-    acc, cnt = collections.Counter(), 0
+    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)
+    acc, acc_n, cnt = collections.Counter(), collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
             if time.time() - t_scan >= 20:
@@ -623,53 +656,47 @@ def learn(a):
             bt = loader.get() if budget >= B * T else None
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
-                with torch.autocast(dev.type, enabled=False):  # in full precision, as the actor reads
+                with torch.autocast(dev.type, enabled=False):
                     soft_r, off_r, sim_r, paused = reads(net, bt, torch.as_tensor(places.files >= NAMED), reader, return_paused=True, return_sim=True)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                     ref_lg = own_logits(loaded, bt, P)
-                    ref_odds = probs(ref_lg, loaded.floor)
-                    ema_lg = own_logits(ema, bt, P) if ema is not None else None
-                    plain = None
-                    if bool((bt["bold"] > 1).any()) and seen.sum() > 0:  # a tape drawn boldly: the policy's own odds are taken back out of the taped ones, tick by tick, by the heat of its place
-                        with torch.no_grad():
-                            warm = torch.as_tensor(heat(seen, 2.0) - 1.0, device=dev, dtype=torch.float32)[bt["rung"][:, P:P + T].long().clamp(0, PLACES - 1)]
-                            plain = cooled(bt["mu"][:, P:P + T], 1.0 + (bt["bold"].float()[:, None] - 1.0).clamp(min=0.0) * warm, net.floor, mask=action_mask)
-                    with torch.no_grad():  # old replay windows far from ref are neither leaned nor credited; confirmed frontier/star clips are never dropped so rare breakthroughs distill via uncut AWR
-                        m = bt["mu"][:, P:P + T].float() if plain is None else plain
-                        tick = torch.isfinite(m).all(-1) & (m[..., :STICK].sum(-1) > 0) & bt["fresh"][:, P:P + T]
-                        kl_w_win = (kl_pp(m.nan_to_num(0.5), ref_odds.float()) * tick).sum(1) / tick.sum(1).clamp(min=1)
+                    ref_odds = probs(ref_lg, loaded.floor, loaded.stick_n)
+                    ema_lg = own_logits(ema, bt, P)
+                    with torch.no_grad():
+                        m = bt["mu"][:, P:P + T].float()
+                        tick = torch.isfinite(m).all(-1) & (m[..., :net.stick_n].sum(-1) > 0) & bt["fresh"][:, P:P + T]
+                        kl_w_win = (kl_pp(m.nan_to_num(0.5), ref_odds.float(), net.stick_n) * tick).sum(1) / tick.sum(1).clamp(min=1)
                         cap_win = torch.where(bt["rp"], torch.full_like(kl_w_win, a.far_kl), torch.full_like(kl_w_win, max(a.far_kl, 4.0)))
                         far = (kl_w_win > cap_win) & ~bt["clip"]
                         bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
                         acc["far_windows"] += float(far.sum())
+                        acc_n["far_windows"] += 1
                     if not bt["pg"].all():
                         odds = bt["mu"][:, P:P + T].clone()
                         odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
-                        bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)  # a replayed window keeps its taped odds
+                        bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)
                     h, views, prop = unroll(net, bt, P, views=True, return_prop=True)
-                    taped = bt["went"][:, P + 1:].float()  # on the CPU while the unroll runs: the taped went gives way to the place pay as the reader reads the window now
+                    taped = bt["went"][:, P + 1:].float()
                     bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused, sim=sim_r if reader is not None else None)
                     home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
                     acc["went_taped"] += float(taped.mean()) * 600
-                    steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501)  # the ticks of ordinary steps: a death row's charge would swamp the agreement
-                    acc["went_same"] += float(torch.corrcoef(torch.stack([taped[steps], bt["went"][:, P + 1:][steps]]))[0, 1].nan_to_num(0.0)) if int(steps.sum()) > 2 else 0.0
+                    acc_n["went_taped"] += 1
+                    rep_w = bt["went"][:, P + 1:].float()
+                    # Fix #6a: filter outliers on BOTH taped and repaid before correlation!
+                    steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501) & (rep_w.abs() <= 0.0501)
+                    if int(steps.sum()) > 2:
+                        corr = torch.corrcoef(torch.stack([taped[steps], rep_w[steps]]))[0, 1].nan_to_num(0.0)
+                        acc["went_same"] += float(corr)
+                        acc_n["went_same"] += 1
                     acc["home"] += home or 0.0
+                    acc_n["home"] += 1
                     eff_prices = dict(prices)
                     if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < 0.75):
                         eff_prices["pref"] = 0.0
-                    if a.rl == "direct":
-                        wm_w = a.wm_pi if (a.wm_pi > 0 and act_acc_ema >= 0.70) else 0.0
-                        l_rl, st_rl, q_out = rl_loss_direct(net, th, bt, h, P, eff_prices, a.gamma, a.lam, a.ent, a.pg_w, a.awr_w, a.kl_ema, a.kl_ref, adv_sd or 1.0,
-                                                            a.alive, a.alive_stick, a.h_v, a.h_pi, paused=paused, prop=prop, wm_pi_w=wm_w, btn_sparse_w=a.btn_sparse, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
-                        q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
-                    else:
-                        q_out = parts(net, th, bt, h, P, eff_prices, a.gamma, paused=paused, prop=prop)
-                        l_rl, st_rl = rl_loss(net, th, bt, h, P, eff_prices, a.gamma, a.lam, a.ent, a.kl, adv_sd or 1.0, a.tilt, q=q_out, base=ref_odds, step=a.step, cap=a.lean_cap, alive_w=a.alive, stick_w=a.alive_stick, plain=plain)
-                        q_ret = (q_out["r"].detach(), q_out["v"].detach(), q_out["disc"].detach(), adv_sd or 1.0)
-                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, q_ret=q_ret)
-                    if st.get("act_acc", 0.0) > 0:
-                        act_acc_ema = st["act_acc"] if act_acc_ema == 0.0 else 0.95 * act_acc_ema + 0.05 * st["act_acc"]
-                    lb = places.batch(rng, a.place_bs)
+                    l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
+                                                    paused=paused, prop=prop, ema_lg=ema_lg, ref_lg=ref_lg, return_q=True)
+                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, r_streams=q_out["r_streams"])
+                    lb = places.batch(rng, a.place_bs) if (getattr(net, "where", None) is not None and not a.lookup) else None
                     l_w, st_w = where_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in lb.items()}) if lb is not None else (0.0, {})
                     pb = prefs.batch(rng, 6)
                     l_pf, st_pf = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in pb.items()}) if pb is not None else (0.0, {})
@@ -679,25 +706,28 @@ def learn(a):
                             if vb is not None:
                                 prefs.val_acc = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in vb.items()})[1]["pref_acc"]
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = a.forecast * l_f + l_rl + l_w + l_pf
+                loss = l_f + l_rl + l_w + l_pf
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
                 if not torch.isfinite(loss):
                     acc["skipped"] += 1
+                    acc_n["skipped"] += 1
                 else:
                     loss.backward()
-                    norms = [float(torch.nn.utils.clip_grad_norm_(g, 1.0)) for g in groups]
+                    norms = [agc_clip_(g, clip_factor=a.agc, eps=0.1, max_group_norm=10.0) for g in groups[:4]]
+                    g_dual = float(torch.nn.utils.clip_grad_norm_(groups[4], 5.0)) if groups[4] else 0.0
                     opt.step()
-                    if ema is not None:
-                        with torch.no_grad():
-                            for pe, pn in zip(ema.parameters(), net.parameters(), strict=True):
-                                pe.lerp_(pn, a.ema_tau)
-                    if st_rl["adv_sd_batch"] > 0:
-                        adv_sd = st_rl["adv_sd_batch"] if adv_sd is None else 0.99 * adv_sd + 0.01 * st_rl["adv_sd_batch"]
+                    net.dual.clamp_()
+                    with torch.no_grad():
+                        for pe, pn in zip(ema.parameters(), net.parameters(), strict=True):
+                            pe.lerp_(pn, a.ema_tau)
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    for k, v in (st | st_rl | st_w | st_pf | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3]}).items():
+                    st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
+                    # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
+                    for k, v in (st | st_rl | st_w | st_pf | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
+                        acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
                 break
             else:
@@ -710,11 +740,11 @@ def learn(a):
                 publish(state(), run / f"net_u{base + updates}.pt")
                 t_keep = now
             if now - t_log >= a.log_every:
-                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / (now - t_log), 2), "adv_sd": round(adv_sd or 0.0, 5), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(cnt, 1), 5) for k, v in acc.items()}
+                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2), "tapes": len(live), "rows": rows,
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
-                acc, cnt, t_log = collections.Counter(), 0, now
+                acc, acc_n, cnt, t_log = collections.Counter(), collections.Counter(), 0, now
     finally:
         loader.close()
     pub()
@@ -722,13 +752,13 @@ def learn(a):
 
 
 def args(argv=None):
-    ap = argparse.ArgumentParser(description="One: frozen eyes, and a network that plays and learns, every weight of it, from its own recorded play")
+    ap = argparse.ArgumentParser(description="One-v6: scale-invariant primal-dual network learner")
     ap.add_argument("--run", required=True)
-    ap.add_argument("--ckpt", default="", help="the network to resume; empty starts a new one of --size")
+    ap.add_argument("--ckpt", default="")
     ap.add_argument("--size", default="S", choices=("S", "M", "L"))
     ap.add_argument("--game", default="sm64")
-    ap.add_argument("--learn", type=int, default=0, help="1: the learner, which reads the actors' tapes in --pool and publishes the network there")
-    ap.add_argument("--pool", default="", help="folder of actor tapes, kept objectives and the published network; on disk, not in /dev/shm: a tape holds 19 KB a tick")
+    ap.add_argument("--learn", type=int, default=0)
+    ap.add_argument("--pool", default="")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--minutes", type=float, default=0.0)
@@ -737,90 +767,61 @@ def args(argv=None):
     g = ap.add_argument_group("actor")
     g.add_argument("--envs", type=int, default=32)
     g.add_argument("--gpus", default="0")
-    g.add_argument("--shards", type=int, default=8, help="processes that step the lock-step games")
-    g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0, help="simulated experience summed across bodies; 12 body-hours at 24 bodies is 30 real-time minutes")
-    g.add_argument("--frozen", type=int, default=0, help="1: an exam with fixed weights from the checkpoint")
-    g.add_argument("--rt", type=int, default=0, help="1: the real-time fleet at 10 Hz")
-    g.add_argument("--record-tape", action="store_true", help="a run without a pool keeps its play in its own tapes folder")
-    g.add_argument("--reader-from", default="", help="a frozen actor (a control) reads progress with the place reader and readable places published in this pool, so it and the learners read the same way and a gate on progress compares play, not readers")
-    g.add_argument("--bold", type=float, default=1.0, help="learning actors, and the hour's frozen control with --reader-from (never an exam): the pad is drawn at a temperature that rises from 1 where the fleet plays most to this where it has played least (by the learner's count of play at each ladder place, weighed as --rare weighs it); the tape keeps the odds drawn from")
-    g.add_argument("--lookup", type=int, default=0, help="1: the place is read by looking a frame up among the frames the teacher has placed (pool/places): its 15 nearest by the cosine of the frame tokens pooled to 5x5 patches, their places weighed by similarity^8; nothing is fitted, a new placement reads from the next scan, and an actor with no pool (an exam) reads no place. For actors and the learner (its place pay is read at learn time). 11-25: on a held-out tenth of the store's files it places 0.77 exactly and 0.86 within one (the trained reader 0.76 and 0.85); on a tape whose own files were left out its pay followed height gained at 0.45 (the trained readers 0.37-0.41), and it read a warp from other bodies' visits where the trained reader, taught the ledge from one visit, read the next as places 11-17; the trained reader's features also died on the King's speech close-up (loss 435)")
-    g.add_argument("--stuck", type=int, default=0, help="restart a game after this many ticks without a readable lives count (0: never)")
-    g.add_argument("--lost", type=int, default=0, help="restart a game when its count of ticks off the way reaches this (0: never): one up for each tick the place reader calls off the way or the screen is dark, ten down for each tick it calls on the way, never below 0 (in the water the reader calls one frame in fifty to a hundred on the way, and a count cleared by each never finished), as a person resets a console when stuck somewhere that leads nowhere. 11-26: 19-28%% of the fleet's bodies trod water in the lake on the castle grounds for the whole hour (the reader says off the way there, the potential is held, nothing is paid or charged and no skill gets them out); a power-on puts a body back on the lawn in a minute")
-    g.add_argument("--restart-every", type=float, default=0.0, help="minutes between scheduled game restarts (0: none)")
-    g.add_argument("--lineage", default="", help="save file every game starts from; what the bodies save is merged back")
-    g.add_argument("--tape-cap", type=int, default=13500, help="ticks a tape's ring holds")
-    g.add_argument("--hints", type=int, default=0, help="1: load teacher exploration hints from pool/hints on learning actors only (refused on frozen/rt)")
-    g.add_argument("--hint-half", type=int, default=0, help="1: apply hints only to even-indexed bodies so unhinted bodies provide an in-run control")
-    g.add_argument("--plan", type=float, default=0.0, help="proactive real-time world-model lookahead weight (pure frozen weights <1ms, H1/H5/H6/H7: value + hazard dodge + wall affordance + button lookahead)")
-    g.add_argument("--archive", type=int, default=10, help="ticks between archived frames (0: none)")
-    g.add_argument("--archive-size", type=int, default=96, help="width of an archived frame; a teacher is shown 320")
+    g.add_argument("--shards", type=int, default=8)
+    g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0)
+    g.add_argument("--frozen", type=int, default=0)
+    g.add_argument("--rt", type=int, default=0)
+    g.add_argument("--record-tape", action="store_true")
+    g.add_argument("--reader-from", default="")
+    g.add_argument("--bold", type=float, default=1.0)
+    g.add_argument("--lookup", type=int, default=1)
+    g.add_argument("--stuck", type=int, default=0)
+    g.add_argument("--lost", type=int, default=0)
+    g.add_argument("--restart-every", type=float, default=0.0)
+    g.add_argument("--lineage", default="")
+    g.add_argument("--tape-cap", type=int, default=13500)
+    g.add_argument("--hints", type=int, default=0)
+    g.add_argument("--hint-half", type=int, default=0)
+    g.add_argument("--plan", type=float, default=0.0)
+    g.add_argument("--archive", type=int, default=10)
+    g.add_argument("--archive-size", type=int, default=96)
     g = ap.add_argument_group("learner")
-    g.add_argument("--rl", default="direct", choices=("direct", "legacy"), help="direct: PPO + positive-advantage AWR on pure policy logits with hybrid EMA+Ref KL and gentle critic/policy grad into h; legacy: credit head u + forward KL")
-    g.add_argument("--pg-w", type=float, default=1.0, help="direct RL: weight of PPO+AWR policy gradient loss")
-    g.add_argument("--awr-w", type=float, default=0.15, help="direct RL: weight of symmetric AWR boost on frontier clips and top breakthroughs")
-    g.add_argument("--wm-pi", type=float, default=0.05, help="direct RL: closed-loop world-model policy iteration weight (distills Net.plan corrections into net.pi when act_acc >= 0.70)")
-    g.add_argument("--btn-sparse", type=float, default=0.0, help="direct RL: universal resting-hand button sparsity prior on non-positive-advantage ticks (sheds deadweight button spam without naming buttons, H6)")
-    g.add_argument("--hold-cost", type=float, default=0.0, help="per-tick stamina cost per held button (game-agnostic: eliminates deadweight camera/menu holding while preserving purposeful jumps/grabs/dodges)")
-    g.add_argument("--jerk-cost", type=float, default=0.0, help="stick-angle jerk cost (1 - cos(s_t, s_{t-1})) on unblocked redraws (smooth human trajectories, zero cost on wall escapes)")
-    g.add_argument("--pref-pay", type=float, default=0.0, help="potential shaping weight on temporal pairwise preference head net.pref (active only once >=16 pairs and >=75%% held-out accuracy)")
-    g.add_argument("--kl-ema", type=float, default=0.4, help="direct RL: pure-logit KL tether to EMA policy")
-    g.add_argument("--kl-ref", type=float, default=0.4, help="direct RL: pure-logit KL tether to starting reference checkpoint")
-    g.add_argument("--ema-tau", type=float, default=0.005, help="direct RL: EMA update rate per learner step")
-    g.add_argument("--h-v", type=float, default=0.05, help="direct RL: critic gradient scale into brain h")
-    g.add_argument("--h-pi", type=float, default=0.05, help="direct RL: policy gradient scale into brain h")
-    g.add_argument("--objective-pay", type=float, default=50.0, help="price of a rise of the game's objective counter")
-    g.add_argument("--progress-pay", type=float, default=0.0, help="price of a unit of the game's progress counter")
-    g.add_argument("--death-cost", type=float, default=0.0)
-    g.add_argument("--hurt-cost", type=float, default=0.0, help="cost of a unit of health lost; with no positive pay beside it, a cost teaches waiting where nothing hurts")
-    g.add_argument("--place-pay", type=float, default=0.5, help="price of new ground on the goal's ladder (the teacher's own list of places from where a life begins to the star): the network reads, from each frame, where on that ladder the body is (net.where, fitted in the learner on the frames the teacher has placed, pool/places); the actor tracks each body one place at a time in the ladder's order, and every step pays both ways: a step on pays the price, a step back costs it (within a life going back and forth nets nothing; a fall costs the places lost). 11-25: paying only new ground (once per power-on, then once a life) left the known way unpaid; the policy's entropy drifted up and learning bodies fell behind their frozen start")
-    g.add_argument("--repay", type=int, default=2, help="accepts 2 only: the place pay is read at learn time: every window's frames go through the place reader as it is now and through Progress, begun at the place the tape holds at the window's first tick and warmed over the burn-in, and that replaces the went the actor taped (the taped rung stays: the rarity draw reads it); a sustained step of the reading further than 2.5 places (what the rate limit pays in 5 s: a warp, a scene change, a fall) is paid on the tick it happens, known from the readings 1 s either side within the same life; a death is charged the fall from where the body died to where lives begin again (a running mean of the first reading after a death, none until one has been seen). 11-25: the day's first warps were all paid wrong on tape (-5.0, unread, -2.7), because the reader was taught the ledge after the play, and a replayed tape kept the pay of the reader of its hour")
-    g.add_argument("--front", type=float, default=20.0, help="rehearse the play that first reached a rare place on the ladder: a step on to a place that has been stepped on at most 1/FRONT as often as the most stepped-on place keeps the 2 minutes before it (pool/front); once the teacher has confirmed where the clip ends (scripts/coach.py confirm writes NAME.ok), a batch replays up to an eighth of such clips, paid what the step paid (0: none)")
-    g.add_argument("--replay", nargs="*", default=[], help="tapes of earlier runs (folders with frame tokens) replayed beside the run's own in every batch: inside the trust region (--far-kl) their play is leaned and credited as the run's own is, and the critic (corrected by the taped odds) and the world model learn from them as from any tape. 11-25: every leg began with an empty pool, so its first ten minutes trained on the castle walk alone, and in leg 19 the policy moved 0.5-0.66 nats a tick on mountain states within 14 minutes, nearly all of it through the brain, while the learning fleet fell to a third of its frozen start's climbs")
-    g.add_argument("--replay-share", type=float, default=0.33, help="share of each batch drawn from --replay")
-    g.add_argument("--rare", type=float, default=0.5, help="draw windows by the rarity of their ladder places: odds (share of play at the place + 0.002) ** -RARE, averaged over a window's trained ticks (0.5: a place with 1%% of play is trained ~3-4x its share; 0: uniform)")
-    g.add_argument("--front-wait", type=float, default=15.0, help="minutes of a learner's run before it keeps any clip for --front (a new run's first steps are not rare)")
-    g.add_argument("--front-cap", type=int, default=20, help="most clips --front keeps a place in one run")
-    g.add_argument("--place-bs", type=int, default=256, help="placed frames a batch fits the place reading on, drawn evenly over the places the teacher has named")
-    g.add_argument("--wonder-pay", type=float, default=0.0, help="accepts 0 only: the curiosity pay (a tick paid what the network's own model could not agree on, at the body's frontier on the ladder) is gone (11-25: at the top it was ~90%% of all pay, a rent for staying within 3 places of the furthest reached, paid as much with START down: what it taught was camping)")
-    g.add_argument("--T", type=int, default=192, help="trained ticks of a window")
-    g.add_argument("--burn", type=int, default=448, help="ticks of a window before the trained ones; with fewer than 384 the learner does not see what the actor saw")
+    g.add_argument("--ema-tau", type=float, default=0.005)
+    g.add_argument("--h-v", type=float, default=0.05)
+    g.add_argument("--h-pi", type=float, default=0.05)
+    g.add_argument("--objective-pay", type=float, default=50.0)
+    g.add_argument("--progress-pay", type=float, default=0.0)
+    g.add_argument("--death-cost", type=float, default=0.5)
+    g.add_argument("--hurt-cost", type=float, default=0.1)
+    g.add_argument("--place-pay", type=float, default=0.5)
+    g.add_argument("--pref-pay", type=float, default=0.5)
+    g.add_argument("--front", type=float, default=20.0)
+    g.add_argument("--replay", nargs="*", default=[])
+    g.add_argument("--replay-share", type=float, default=0.33)
+    g.add_argument("--rare", type=float, default=0.5)
+    g.add_argument("--front-wait", type=float, default=15.0)
+    g.add_argument("--front-cap", type=int, default=20)
+    g.add_argument("--place-bs", type=int, default=256)
+    g.add_argument("--T", type=int, default=192)
+    g.add_argument("--burn", type=int, default=448)
     g.add_argument("--bs", type=int, default=12)
-    g.add_argument("--ratio", type=float, default=8.0, help="trained ticks per settled tick of play")
-    g.add_argument("--updates", type=int, default=0, help="stop after this many updates (0: no limit)")
-    g.add_argument("--lr", type=float, default=3e-5, help="eyes and brain; at 1e-4 the lineage head's policy moved four times as far for the same forecast")
-    g.add_argument("--pi-lr", type=float, default=5e-5, help="policy and credit head; at the critic's rate the credit head fits a short tape's noise as fast as its signal")
-    g.add_argument("--v-lr", type=float, default=3e-4, help="critic and world model")
-    g.add_argument("--forecast", type=float, default=1.0, help="weight of the forecast loss")
-    g.add_argument("--fresh-opt", type=int, default=0, help="1: allow the optimizer to start cold when the saved state does not fit")
-    g.add_argument("--clear-cursors", type=int, default=0, help="1: count every tape row as new (a dry run of the learner on tapes it has read before)")
-    g.add_argument("--gamma", type=float, default=0.995)
+    g.add_argument("--ratio", type=float, default=8.0)
+    g.add_argument("--updates", type=int, default=0)
+    g.add_argument("--lr", type=float, default=3e-5)
+    g.add_argument("--pi-lr", type=float, default=5e-5)
+    g.add_argument("--v-lr", type=float, default=3e-4)
+    g.add_argument("--dual-lr", type=float, default=1e-2)
+    g.add_argument("--wd", type=float, default=1e-2)
+    g.add_argument("--agc", type=float, default=0.1)
+    g.add_argument("--redo-every", type=int, default=500)
+    g.add_argument("--redo-tau", type=float, default=0.025)
+    g.add_argument("--fresh-opt", type=int, default=0)
+    g.add_argument("--clear-cursors", type=int, default=0)
     g.add_argument("--lam", type=float, default=0.95)
-    g.add_argument("--ent", type=float, default=1e-3)
-    g.add_argument("--alive", type=float, default=3e-4, help="weight of keeping every button learnable: the policy's own odds of a button are held from sinking more than 2 logits under the floor it is drawn with anyway (the squared shortfall, on the policy head only). 11-25: under the press cost the raw odds of unused buttons sank about a logit an hour (B -7.3 -> -10.2, Z -11.4 -> -14.8, the floor at -6.2); that far down a sampling temperature lifts nothing and a later pay can hardly raise them. Under Adam the rate the sunk rows climb back is set by --pi-lr, not by this weight, which only has to stay small beside the anchor: at 3e-4 B and Z reach the margin within 1-3k updates, the played odds move about 0.01 nats and the bulk overshoots the margin by about a logit; at 1e-3 the term was 0.82 of the policy group's gradient against the anchor's 0.44 and updates clipped")
-    g.add_argument("--alive-stick", type=float, default=1e-4, help="the same for the stick's cells. The stick's part does most of the flattening (at 1e-3 the centre came 2-4x over the anchor's target): at most 1e-4")
-    g.add_argument("--reach", type=int, default=2, help="accepts 2 only: on a window inside the trust region (played within --far-kl of the reference), the run's own play and a window replayed from the last hour alike, the credit head's advantage is the plain lambda-return: no importance weight cuts its trace (a rehearsed clip and a forced draw keep V-trace's weights); the critic's target stays V-trace's. 11-25: V-trace's trace, lam x min(1, rho) with rho the ratio of the joint odds of a 51-way pad, kept 0.51 of a pay 10 ticks after a decision and 0.30 at 20 on ordinary play (medians 0.47, 0.17), and the crouch that fired a warp, paid over the 7 s after it, was credited 0.10, -0.28, -0.29, -1.15 and 0.26 sd on five warps (uncut: 3.40, 1.81, 2.55, -0.05, 1.29), so the credit head held Z worth -0.27 on the warp point; on 32 saved warps the replayed third of every batch, still under V-trace's trace, credited the crouch +0.04..+0.22 against +0.73..+0.88 uncut")
-    g.add_argument("--kl", type=float, default=1.0, help="cost of leaving the anchor's target: the reference network's odds leaned by the credit head (--step); it is what keeps the brain readable to the policy")
-    g.add_argument("--effort", type=float, default=0.0005, help="cost of a new stick draw (a person's play costs effort; general: stamina, attention)")
-    g.add_argument("--press-cost", type=float, default=0.001, help="cost of each button newly pressed (11-25 hour 1: learning bodies pressed START 87 times a body-minute, their frozen start 50)")
-    g.add_argument("--still-cost", type=float, default=0.007, help="cost of a tick on a frozen picture (a pause screen): time is not free (11-25: the pause screen took 43%% of mountain game time; pausing deferred a fall's charge)")
-    g.add_argument("--stuck-cost", type=float, default=0.0, help="cost of a tick actively pushing stick into a solid obstacle with zero 1.5s visual scene translation (pure pixels+pad, 0 on menus/still/paused/moving)")
-    g.add_argument("--step", type=float, default=0.1, help="the anchor's target is the reference network's odds leaned by the credit head, scaled down where it would sit further than this many nats a decision from them; above 0 (11-25: the rule at 0, the odds just played re-leaned by --tilt, compounded each step on the last; it is gone)")
-    g.add_argument("--far-kl", type=float, default=1.0, help="a window whose taped odds sit further than this from the reference's (nats a decision) is neither leaned nor credited (11-25: old rehearsal clips sat 5-7 nats away and drew half of the anchor's pull)")
-    g.add_argument("--lean-cap", type=float, default=3.0, help="the most the lean moves any part of the pad, in logits")
-    g.add_argument("--fill", type=int, default=0, help="accepts 0 only: the lean is scaled down to the --step budget and never up to it, so a part of the pad moves in proportion to the credit head's worth of it (11-25: filled to the budget, 1, the lean was the sign of the worth times --lean-cap, the same step for strong evidence and weak; it is gone)")
-    g.add_argument("--ref", default="", help="the reference network, the anchor's base (default: the checkpoint the run starts from)")
-    g.add_argument("--tilt", type=float, default=10.0, help="how far the credit head leans that target, in logits per sd of advantage; the head is fitted on what was drawn less the played odds, so one tick's noise moves nothing")
-    g.add_argument("--keep-min", type=float, default=30.0, help="minutes between checkpoints")
-    a = ap.parse_args(argv)
-    for bad, why in ((a.step <= 0, "--step must be above 0: it is the anchor's budget in nats a decision from the reference (the rule at 0, the odds just played re-leaned by --tilt, is gone)"),
-                     (a.fill != 0, "--fill accepts 0 only: the lean is scaled down to the --step budget, never up to it (the filled lean, 1, is gone)"),
-                     (a.reach != 2, "--reach accepts 2 only: inside the trust region the credit head's advantage is the uncut lambda-return on the run's own and replayed play alike (V-trace's trace there, 0, and the uncut return on fresh play only, 1, are gone)"),
-                     (a.wonder_pay != 0, "--wonder-pay accepts 0 only: the curiosity pay is gone"),
-                     (a.repay != 2, "--repay accepts 2 only: the place pay is read at learn time with a sustained step paid at once (the taped went, 0, and the re-read without the step, 1, are gone; the life's record, 3, was never merged into this line: branch fast, 718e91f3)")):
-        if bad:
-            ap.error(why)
-    return a
+    g.add_argument("--far-kl", type=float, default=1.0)
+    g.add_argument("--ref", default="")
+    g.add_argument("--keep-min", type=float, default=30.0)
+    return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
