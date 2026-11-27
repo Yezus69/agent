@@ -1467,18 +1467,19 @@ class ExplorerConfig:
     ema_stats: float = 0.004  # Online running mean/std update rate (adaptive baseline, zero game constants!)
     warmup_ticks: int = 30  # Minimum lit/moving ticks before firing probes
     trigger_z: float = 2.45  # High epistemic-uncertainty threshold (keeps smooth unobstructed play < 1.5%!)
-    obstacle_z_thr: float = 0.90  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe
-    obstacle_min_streak: int = 4  # Consecutive obstructed ticks before firing Mode 1 Detour Probe
+    obstacle_z_thr: float = 1.45  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe (calibrated ~1.1% overall)
+    obstacle_min_streak: int = 5  # Consecutive obstructed ticks before firing Mode 1 Detour Probe
     entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for Mode 2 Interaction Probe
     detour_min: int = 4  # Minimum coherent Mode 1 detour duration (ticks, 0 buttons)
     detour_max: int = 8  # Maximum coherent Mode 1 detour duration (ticks, 0 buttons)
     burst_min: int = 3  # Minimum Mode 2 single-button probe duration (ticks)
     burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
     cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
-    p_btn_move: float = 0.70  # Probability of smooth stick + AT MOST ONE action button
+    p_btn_move: float = 0.70  # Legacy alias; single-button balance governed by p_nav_btn / p_entity_btn
     p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
-    p_still_btn: float = 0.15  # Probability of centered/still stick + single action button (crouch/interact/parry)
-    # Remaining 0.15 = pure stick flank/approach probe (0 buttons)
+    p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
+    p_nav_btn: float = 0.50  # Mode 2 frontier/nav (has_entity=False): 50% single-button, 50% clean 0-button directional arcs
+    p_entity_btn: float = 0.75  # Mode 2 dynamic entity (has_entity=True): 75% single-button, 25% 0-button flank probes
 
 
 class EpistemicExplorer:
@@ -1539,6 +1540,22 @@ class EpistemicExplorer:
         self._dur_vals = lens.astype(np.int64)
         self._dur_probs = p_len / p_len.sum()
 
+        # Coherent outer-ring stick mask & directional arc schedules (H6 universal across any stick_n)
+        mag = self._stick_lut[:, 2]
+        max_mag = float(mag.max()) if len(mag) > 0 else 0.0
+        outer = (mag >= max_mag - 1e-3) & (mag > 0.0)
+        self._outer_ring_mask = outer if outer.any() else (mag > 0.0)
+        # Relative directional offsets biased away from the policy's repeated stick direction (±45°, ±90°, ±135°)
+        self._rel_nav_angles = np.array(
+            [math.pi * 0.25, -math.pi * 0.25, math.pi * 0.50, -math.pi * 0.50, math.pi * 0.75, -math.pi * 0.75],
+            dtype=np.float32,
+        )
+        # Clean 8-way compass fallback when policy stick is centered/unknown
+        self._abs_nav_angles = np.array(
+            [0.0, math.pi * 0.5, math.pi, -math.pi * 0.5, math.pi * 0.25, math.pi * 0.75, -math.pi * 0.75, -math.pi * 0.25],
+            dtype=np.float32,
+        )
+
         # Per-body ring buffer of past (h, pad) for online realized prediction surprise
         K_ring = self.cfg.lag_ticks + 1
         self._ring_len = K_ring
@@ -1562,6 +1579,9 @@ class EpistemicExplorer:
         self.probe_mode = np.zeros(self.n, dtype=np.int64)  # 0=none, 1=obstacle_detour, 2=interaction
         self._last_mode = np.zeros(self.n, dtype=np.int64)  # last completed/fired mode for clean alternation when blocked in explore_mode
         self._btn_cursor = np.arange(self.n, dtype=np.int64)  # staggered clean single-button cycling across bodies
+        self._nav_probe_cursor = np.arange(self.n, dtype=np.int64)  # 50/50 0-button directional vs single-button nav probes
+        self._entity_probe_cursor = np.arange(self.n, dtype=np.int64)  # 75/25 single-button vs 0-button entity flank probes
+        self._nav_dir_cursor = np.arange(self.n, dtype=np.int64)  # clean cycling across outer-ring exploration arcs
         self._detour_side = np.where(np.arange(self.n) % 2 == 0, 1.0, -1.0).astype(np.float32)
         self._flank_cursor = np.arange(self.n, dtype=np.int64)
         self.burst_pad = np.zeros((self.n, 1 + self.n_buttons), dtype=np.uint8)
@@ -1627,59 +1647,118 @@ class EpistemicExplorer:
         mu = np.concatenate([p_s, p_b, np.array([DRAWN], dtype=np.float32)], axis=0)
         return pad, mu
 
+    def _sample_outer_nav_stick(self, body_i: int, policy_stick: int | None = None) -> tuple[int, np.ndarray]:
+        """Sample a coherent outer-ring stick direction cycling cleanly away from the policy's repeated direction."""
+        d_idx = int(self._nav_dir_cursor[body_i])
+        self._nav_dir_cursor[body_i] += 1
+        use_rel = False
+        pol_u = None
+        if policy_stick is not None:
+            ps_i = int(policy_stick) % self.stick_n
+            px, py, pmag = float(self._stick_lut[ps_i, 0]), float(self._stick_lut[ps_i, 1]), float(self._stick_lut[ps_i, 2])
+            pn = math.hypot(px, py)
+            if pmag > 0.0 and pn > 1e-4:
+                pol_u = (px / pn, py / pn)
+                ang = math.atan2(pol_u[1], pol_u[0]) + float(self._rel_nav_angles[d_idx % len(self._rel_nav_angles)])
+                use_rel = True
+        if not use_rel:
+            ang = float(self._abs_nav_angles[d_idx % len(self._abs_nav_angles)])
+        target_xy = np.array([math.cos(ang), math.sin(ang)], dtype=np.float32)
+        p_s = self._stick_probs_for_dir(target_xy, temp=6.0, allow_still=False)
+        cand_mask = self._outer_ring_mask
+        if pol_u is not None:
+            dots_pol = self._stick_lut[:, 0] * pol_u[0] + self._stick_lut[:, 1] * pol_u[1]
+            away_mask = cand_mask & (dots_pol <= 0.85)
+            if away_mask.any():
+                cand_mask = away_mask
+        if cand_mask.any():
+            p_s = np.where(cand_mask, p_s, 1e-4).astype(np.float32)
+            p_s = (p_s / p_s.sum()).astype(np.float32)
+        cand_idx = np.flatnonzero(cand_mask)
+        if len(cand_idx) > 0:
+            p_o = p_s[cand_idx]
+            p_o = p_o / max(float(p_o.sum()), 1e-8)
+            cell = int(self.rng.choice(cand_idx, p=p_o))
+        else:
+            cell = int(self.rng.choice(self.stick_n, p=p_s))
+        return cell, p_s
+
     def _sample_interaction_probe(
         self,
         body_i: int,
         entity_u: float | None = None,
         has_entity: bool = False,
+        policy_stick: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Mode 2 — Coherent single-action interactive probe (AT MOST ONE action button, 0% multi-button mash!)."""
+        """Mode 2 — Coherent single-action interactive & directional frontier probe (<= 1 button, 0% multi-button mash!).
+
+        - `has_entity=False` (frontier navigation / plateau / uncertainty): 50% clean 0-button outer-ring
+          directional arcs (biased away from the policy's repeated stick direction) and 50% AT MOST ONE
+          cleanly cycled active button + smooth stick.
+        - `has_entity=True` (dynamic entity): 75% clean single-button + approach/flank/still-interact probes
+          and 25% clean 0-button approach/flank probes (0% multi-button mashing, 0% masked/meta buttons).
+        """
         pad = np.zeros(1 + self.n_buttons, dtype=np.uint8)
         n_act = len(self.active_buttons)
 
-        # Systematic single-button cycling: cycles through each single active button + optional 0-button flank
+        # Clean button vs 0-button balance (exact 50/50 for frontier nav, 75/25 for dynamic entity!)
         p_b = np.full(self.n_buttons, 1e-4, dtype=np.float32)
-        chosen_btn = -1
-        if n_act > 0:
-            cycle_len = n_act + 1  # active_buttons[0..n_act-1], then 0-button flank/approach
-            slot = int(self._btn_cursor[body_i] % cycle_len)
-            self._btn_cursor[body_i] += 1
-            if slot < n_act:
-                chosen_btn = int(self.active_buttons[slot])
-                pad[1 + chosen_btn] = 1
-            p_b[self.active_buttons] = np.clip(1.0 / cycle_len, 1e-3, 1.0 - 1e-3)
+        use_btn = False
+        if has_entity:
+            btn_prob = float(np.clip(self.cfg.p_entity_btn, 0.0, 1.0))
+            if n_act > 0:
+                if abs(btn_prob - 0.75) < 1e-6:
+                    use_btn = int(self._entity_probe_cursor[body_i] % 4) < 3
+                else:
+                    use_btn = float(self.rng.random()) < btn_prob
+                self._entity_probe_cursor[body_i] += 1
+        else:
+            btn_prob = float(np.clip(self.cfg.p_nav_btn, 0.0, 1.0))
+            if n_act > 0:
+                if abs(btn_prob - 0.50) < 1e-6:
+                    use_btn = int(self._nav_probe_cursor[body_i] % 2) == 1
+                else:
+                    use_btn = float(self.rng.random()) < btn_prob
+                self._nav_probe_cursor[body_i] += 1
 
-        # Smooth human-like stick trajectory: approach / flank-left / flank-right / still-interact
+        if use_btn and n_act > 0:
+            chosen_btn = int(self.active_buttons[int(self._btn_cursor[body_i] % n_act)])
+            self._btn_cursor[body_i] += 1
+            pad[1 + chosen_btn] = 1
+        if n_act > 0:
+            p_b[self.active_buttons] = np.clip(btn_prob / n_act, 1e-3, 1.0 - 1e-3)
+
+        # Smooth human-like stick trajectory: approach / flank-left / flank-right / still-interact (entity)
+        # or clean outer-ring directional arc away from repeated habit (frontier navigation)
         if has_entity and entity_u is not None and math.isfinite(entity_u):
             u_b = float(np.clip(entity_u, -1.0, 1.0))
-            flank_mode = int(self._flank_cursor[body_i] % 4)
+            # Never waste a 0-button entity flank probe standing STILL; cycle approach / flank-L / flank-R!
+            flank_mod = 4 if use_btn else 3
+            flank_mode = int(self._flank_cursor[body_i] % flank_mod)
             self._flank_cursor[body_i] += 1
             if flank_mode == 0:
-                # Approach smoothly toward entity bearing
                 p_s = self._stick_probs_for_dir(np.array([u_b, 0.85], dtype=np.float32), temp=5.0)
                 pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
             elif flank_mode == 1:
-                # Flank/circle left around entity
                 p_s = self._stick_probs_for_dir(np.array([max(-1.0, u_b - 0.65), 0.55], dtype=np.float32), temp=5.0)
                 pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
             elif flank_mode == 2:
-                # Flank/circle right around entity
                 p_s = self._stick_probs_for_dir(np.array([min(1.0, u_b + 0.65), 0.55], dtype=np.float32), temp=5.0)
                 pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
             else:
-                # Centered/still stick + clean single button (interact / crouch / parry in place)
                 p_s = np.full(self.stick_n, 0.25 / max(self.stick_n - 1, 1), dtype=np.float32)
                 p_s[self.still_cell] = 0.75
                 pad[0] = self.still_cell
         else:
-            u_draw = float(self.rng.random())
-            p_s = np.full(self.stick_n, (1.0 - self.cfg.p_still_btn) / self.stick_n, dtype=np.float32)
-            p_s[self.still_cell] += self.cfg.p_still_btn
-            if u_draw < self.cfg.p_still_btn:
+            if not use_btn:
+                # 50% clean 0-button coherent outer-ring directional arc (never STILL!)
+                pad[0], p_s = self._sample_outer_nav_stick(body_i, policy_stick=policy_stick)
+            elif float(self.rng.random()) < self.cfg.p_still_btn:
+                p_s = np.full(self.stick_n, 0.25 / max(self.stick_n - 1, 1), dtype=np.float32)
+                p_s[self.still_cell] = 0.75
                 pad[0] = self.still_cell
             else:
-                non_still = np.flatnonzero(self._stick_lut[:, 2] > 0.0)
-                pad[0] = int(self.rng.choice(non_still)) if len(non_still) > 0 else int(self.rng.integers(0, self.stick_n))
+                pad[0], p_s = self._sample_outer_nav_stick(body_i, policy_stick=policy_stick)
 
         # Hard H6/H7 safety invariant: NEVER more than 1 button pressed simultaneously!
         assert int(pad[1:].sum()) <= 1
@@ -1906,15 +1985,29 @@ class EpistemicExplorer:
                     b_pad, b_mu = self._sample_detour_probe(i, b_xy)
                     self.obs_streak[i] = 0
                     mode_id = 1
-                # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity (clean single-button probe!)
+                # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity (clean single-button or directional probe!)
                 elif fr_arr[i] or has_dyn[i]:
-                    dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]))
+                    pol_st = int(out_pad[i, 0])
+                    b_pad, b_mu = self._sample_interaction_probe(
+                        i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]), policy_stick=pol_st
+                    )
+                    if not has_dyn[i] and int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
+                        m4 = self._dur_vals >= 4
+                        p4 = self._dur_probs[m4]
+                        dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
+                    else:
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
                     mode_id = 2
-                # Priority 3: Mode 2b — High World-Model Epistemic Surprise (clean single-button probe!)
+                # Priority 3: Mode 2b — High World-Model Epistemic Surprise (clean single-button or directional probe!)
                 elif unc["nov_z"][i] >= self.cfg.trigger_z:
-                    dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False)
+                    pol_st = int(out_pad[i, 0])
+                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False, policy_stick=pol_st)
+                    if int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
+                        m4 = self._dur_vals >= 4
+                        p4 = self._dur_probs[m4]
+                        dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
+                    else:
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
                     mode_id = 2
                 else:
                     mode_id = 0

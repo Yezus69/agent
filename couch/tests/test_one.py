@@ -3656,7 +3656,8 @@ def test_e2e_one_v7_play_loop_agency_frontier_planner_and_h7_refusals(tmp_path, 
     from scripts.one_surgery import read as surgery_read
     import scripts.one as one_script
 
-    # (a) Strict H7 refusals
+    # (a) Strict H7 refusals & elevated PrefEnsemble default (--pref-pay=1.0)
+    assert args(["--run", str(tmp_path / "r0")]).pref_pay == 1.0
     for bad_argv in (
         ["--run", str(tmp_path / "r1"), "--frozen", "1", "--frontier", "1"],
         ["--run", str(tmp_path / "r2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--frontier", "1"],

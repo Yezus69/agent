@@ -371,3 +371,96 @@ def test_refresh_embeddings_eliminates_weight_drift_and_voronoi_discovery_handof
     st, fr_d = fm.step_bodies(st, z_disc, np.zeros(N, dtype=np.bool_), discovered=obs_d["discovered_frontier"], rng=rng)
     assert bool(fr_d["discovered"][2]) and bool(fr_d["explore_mode"][2]) and not bool(fr_d["arrived"][2])
     assert int(st.explore_steps[2]) == cfg.t_explore
+
+
+def test_high_utility_plateau_trigger_constant_guard_selectivity_and_h7_refusal():
+    """Regression tests for High-Utility Frontier Plateau Trigger & boosted priority weights:
+    (a) FrontierConfig prioritizes high-utility & objective frontiers (`w_util=1.4, w_obj=1.2, w_unc=0.7, w_rarity=0.7`);
+    (b) Constant-utility archive (e.g. zero-pref Doom with u == 0.5, std <= 1e-3) triggers 0.0% plateau pulses;
+    (c) Warm archive with non-trivial utility spread triggers plateau pulses ONLY on valid bodies dwelling in
+        top-12% utility (`>= q88`), NEVER on low-utility or invalid/paused bodies, honors dwell + cooldown,
+        and resets cleanly on natural death (H4);
+    (d) `high_utility_plateau_mask(..., frozen=True)` strictly refuses frozen mode (H7)."""
+    cfg_def = FrontierConfig()
+    assert cfg_def.w_util == 1.4 and cfg_def.w_obj == 1.2
+    assert cfg_def.w_unc == 0.7 and cfg_def.w_rarity == 0.7
+    assert cfg_def.plateau_quantile == 0.88 and cfg_def.plateau_min_std == 1e-3
+
+    torch.manual_seed(107)
+    reach = QuasimetricReachability(d_in=32, d_hid=32, n_components=8, dim_per_component=4).eval()
+    rng = np.random.default_rng(107)
+
+    # (b) Constant-utility guard (zero-pref Doom): std == 0 <= 1e-3 -> strictly 0.0% triggers!
+    cfg_const = FrontierConfig(k_max=32, min_nodes_for_quantile=8, plateau_dwell=3, plateau_explore_ticks=6, plateau_cooldown=10)
+    fm_const = FrontierMemory(reach, cfg=cfg_const, device="cpu")
+    z_const = torch.randn(32, 3, 32) * 4.0
+    fm_const.observe(z_const, utility=torch.full((32,), 0.5), uncertainty=torch.rand(32))
+    assert fm_const.size >= 16
+    st_c = FrontierBodyState.zeros(4, 3, 32, device="cpu")
+    st_c.last_node[:] = np.arange(4, dtype=np.int64) % fm_const.size
+    z_step = fm_const.z[:4].clone()
+    # Keep goals far away so only plateau could trigger explore_mode
+    fm_const.step_bodies(st_c, z_step, np.ones(4, dtype=np.bool_), rng=rng)
+    st_c.last_node[:] = np.arange(4, dtype=np.int64) % fm_const.size
+    st_c.goal_z.copy_(-z_step * 5.0)
+    for _ in range(30):
+        st_c, fi_c = fm_const.step_bodies(st_c, z_step, np.zeros(4, dtype=np.bool_), rng=rng)
+        assert not fi_c["plateau"].any(), "Constant-utility archive (std <= 1e-3) falsely triggered plateau!"
+    mask_c, _, std_c = fm_const.high_utility_plateau_mask(st_c)
+    assert std_c <= 1e-6 and not mask_c.any()
+
+    # (d) H7 strict frozen refusal on high_utility_plateau_mask
+    with pytest.raises(RuntimeError, match="frozen=True"):
+        fm_const.high_utility_plateau_mask(st_c, frozen=True)
+
+    # (c) Warm archive with utility spread [0.10 .. 0.96]: top-12% selectivity, dwell, cooldown, invalid guard, death reset
+    cfg_p = FrontierConfig(k_max=32, min_nodes_for_quantile=8, plateau_dwell=4, plateau_explore_ticks=6, plateau_cooldown=12)
+    fm = FrontierMemory(reach, cfg=cfg_p, device="cpu")
+    z_nodes = torch.randn(32, 3, 32) * 5.0
+    u_nodes = torch.linspace(0.10, 0.96, steps=32)
+    fm.observe(z_nodes, utility=u_nodes, uncertainty=torch.rand(32))
+    assert fm.size >= 16
+    lo_node = int(torch.argmin(fm.utility[:fm.size]).item())
+    hi_node = int(torch.argmax(fm.utility[:fm.size]).item())
+
+    N = 4  # 0: low-utility; 1: high-utility valid; 2: high-utility paused/invalid; 3: high-utility via live utility fallback
+    st = FrontierBodyState.zeros(N, 3, 32, device="cpu")
+    z_b = torch.stack([fm.z[lo_node], fm.z[hi_node], fm.z[hi_node], fm.z[hi_node]], dim=0)
+    fm.step_bodies(st, z_b, np.ones(N, dtype=np.bool_), rng=rng)
+    st.goal_z.copy_(-z_b * 6.0)
+    st.goal_idx[:] = lo_node
+    asgn_fixed = np.array([lo_node, hi_node, hi_node, -1], dtype=np.int64)
+    st.last_node[:] = asgn_fixed
+    valid_m = np.array([True, True, False, True], dtype=np.bool_)
+    u_live = np.array([0.10, 0.96, 0.96, 0.96], dtype=np.float32)
+
+    b0_trigs = b1_trigs = b2_trigs = b3_trigs = 0
+    b1_trig_ticks: list[int] = []
+    for tick in range(45):
+        st.goal_z.copy_(-z_b * 6.0)
+        st, fi = fm.step_bodies(
+            st, z_b, np.zeros(N, dtype=np.bool_),
+            assigned=asgn_fixed, utility=u_live, valid_mask=valid_m, rng=rng,
+        )
+        b0_trigs += int(fi["plateau"][0])
+        b1_trigs += int(fi["plateau"][1])
+        b2_trigs += int(fi["plateau"][2])
+        b3_trigs += int(fi["plateau"][3])
+        if fi["plateau"][1]:
+            b1_trig_ticks.append(tick)
+            assert bool(fi["explore_mode"][1]) and int(st.explore_steps[1]) == cfg_p.plateau_explore_ticks
+
+    assert b0_trigs == 0, f"Low-utility body falsely triggered plateau {b0_trigs} times!"
+    assert b2_trigs == 0, f"Invalid/paused high-utility body falsely triggered plateau {b2_trigs} times!"
+    assert b1_trigs >= 2, f"High-utility body failed to trigger plateau cleanly: {b1_trigs}"
+    assert b3_trigs >= 2, f"Live-utility fallback body failed to trigger plateau cleanly: {b3_trigs}"
+    # First trigger strictly respects plateau_dwell (tick index == plateau_dwell - 1 = 3)
+    assert b1_trig_ticks[0] == cfg_p.plateau_dwell - 1
+    # Gap between consecutive triggers strictly respects explore_ticks + cooldown (6 + 12 = 18 ticks!)
+    assert b1_trig_ticks[1] - b1_trig_ticks[0] >= cfg_p.plateau_explore_ticks + cfg_p.plateau_cooldown
+
+    # Natural death (H4) cleanly resets last_node, plateau_cooldown, plateau_streak, and explore_mode!
+    died = np.array([False, True, False, False], dtype=np.bool_)
+    st, fi_d = fm.step_bodies(st, z_b, np.zeros(N, dtype=np.bool_), died=died, assigned=asgn_fixed, rng=rng)
+    assert int(st.last_node[1]) == -1 and int(st.plateau_cooldown[1]) == 0 and int(st.plateau_streak[1]) == 0
+    assert not bool(fi_d["explore_mode"][1]) and not bool(fi_d["plateau"][1])

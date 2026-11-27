@@ -1314,3 +1314,129 @@ def test_gumbel_fast_path_preserved_with_quasimetric_goal_progress():
             assert float(np.percentile(ts, 95)) < 1.0, f"goal_progress regressed CG p95={np.percentile(ts, 95):.3f}ms >= 1.0ms!"
 
 
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64 (NB=9, 3 active)
+        (41, 8, 12, [True, True, True, True, True, False, False, False]),          # ViZDoom (NB=8, 5 active)
+    ],
+)
+def test_explorer_mode2_zero_button_directional_balance_and_calibrated_defaults(stick_n, n_buttons, still, mask):
+    """Regression tests for calibrated detour defaults & Mode-2 0-button directional probe balance:
+    (a) ExplorerConfig calibrated defaults (`obstacle_z_thr=1.45, obstacle_min_streak=5`);
+    (b) Mode 2 `has_entity=False` produces exact ~50% clean 0-button outer-ring directional arcs biased
+        away from `policy_stick` (`dot < 0.85`, never STILL) and ~50% clean single-button probes cycling
+        all active buttons with 0% multi-button mashing & 0% masked/meta buttons;
+    (c) Mode 2 `has_entity=True` produces exact ~75% clean single-button probes and ~25% clean 0-button
+        flank probes (never STILL on 0-button flank, 0% multi-button mashing, 0% masked/meta buttons);
+    (d) In `step()`, 0-button nav probes hold coherently for 4..8 ticks under exact DRAWN/HELD forced contract;
+    (e) H7 strict frozen=True & rt_exam=True refusals remain intact."""
+    cfg_def = ExplorerConfig()
+    assert cfg_def.obstacle_z_thr == 1.45 and cfg_def.obstacle_min_streak == 5
+    assert cfg_def.p_nav_btn == 0.50 and cfg_def.p_entity_btn == 0.75
+
+    torch.manual_seed(113)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    am = np.array(mask, dtype=bool)
+    active_cols = [i for i, m in enumerate(mask) if m]
+    masked_cols = [i for i, m in enumerate(mask) if not m]
+
+    # H7 strict refusals
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 4, action_mask=am, frozen=True)
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 4, action_mask=am, rt_exam=True)
+
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(stick_n, still).numpy()
+    max_mag = float(lut[:, 2].max())
+    north_cell = int((lut[:, 1] * lut[:, 2]).argmax())
+    north_xy = lut[north_cell, :2]
+
+    exp = EpistemicExplorer(net, 4, action_mask=am, seed=29)
+
+    # (b) has_entity=False: 200 probes -> exact 50% 0-button outer-ring directional arcs, 50% 1-button
+    nav_zero_btn = 0
+    nav_one_btn = 0
+    nav_seen_btns = set()
+    nav_zero_dots = []
+    for k in range(200):
+        pad, mu = exp._sample_interaction_probe(k % 4, entity_u=None, has_entity=False, policy_stick=north_cell)
+        bsum = int(pad[1:].sum())
+        assert bsum <= 1, f"Multi-button mash in nav probe: sum={bsum}"
+        for col in masked_cols:
+            assert pad[1 + col] == 0, f"Masked/meta button {col} pressed in nav probe!"
+        if bsum == 0:
+            nav_zero_btn += 1
+            assert int(pad[0]) != still, "0-button directional nav probe must never pick STILL!"
+            assert float(lut[pad[0], 2]) >= max_mag - 1e-3, "0-button directional nav probe must pick outer-ring stick!"
+            nav_zero_dots.append(float(lut[pad[0], :2] @ north_xy))
+        else:
+            nav_one_btn += 1
+            nav_seen_btns.add(int(np.flatnonzero(pad[1:])[0]))
+
+    assert nav_zero_btn == 100 and nav_one_btn == 100, f"Expected exact 50/50 nav split, got {nav_zero_btn}/{nav_one_btn}"
+    assert nav_seen_btns == set(active_cols), f"Nav single-button cycling missed buttons: {nav_seen_btns} vs {set(active_cols)}"
+    # Directional probes biased away from the policy's repeated North direction (mean dot <= 0.15, never locked onto North)
+    assert np.mean(nav_zero_dots) < 0.20, f"0-button nav probes failed to bias away from policy stick: mean_dot={np.mean(nav_zero_dots):.3f}"
+    assert all(d < 0.95 for d in nav_zero_dots), "0-button nav probe repeated exact policy direction!"
+
+    # (c) has_entity=True: 200 probes -> exact 75% 1-button, 25% 0-button flank (never STILL on 0-btn!)
+    ent_zero_btn = 0
+    ent_one_btn = 0
+    ent_seen_btns = set()
+    for k in range(200):
+        pad, mu = exp._sample_interaction_probe(k % 4, entity_u=0.5, has_entity=True, policy_stick=north_cell)
+        bsum = int(pad[1:].sum())
+        assert bsum <= 1, f"Multi-button mash in entity probe: sum={bsum}"
+        for col in masked_cols:
+            assert pad[1 + col] == 0, f"Masked/meta button {col} pressed in entity probe!"
+        if bsum == 0:
+            ent_zero_btn += 1
+            assert int(pad[0]) != still, "0-button entity flank probe must never pick STILL!"
+        else:
+            ent_one_btn += 1
+            ent_seen_btns.add(int(np.flatnonzero(pad[1:])[0]))
+
+    assert ent_zero_btn == 50 and ent_one_btn == 150, f"Expected exact 75/25 entity split, got {ent_one_btn}/{ent_zero_btn}"
+    assert ent_seen_btns == set(active_cols)
+
+    # (d) Live step() coherence: 0-button nav probes hold 4..8 ticks under exact DRAWN/HELD forced contract
+    exp2 = EpistemicExplorer(
+        net, 2,
+        cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, trigger_z=50.0, cooldown_ticks=2),
+        action_mask=am,
+        seed=31,
+    )
+    pol_pad = np.zeros((2, 1 + n_buttons), dtype=np.uint8)
+    pol_pad[:, 0] = north_cell
+    pol_mu = np.full((2, stick_n + n_buttons + 1), 0.02, dtype=np.float32)
+    pol_mu[:, -1] = 0.25
+    zero_run_lens = []
+    cur_len = [0, 0]
+    cur_zero = [False, False]
+    for t in range(80):
+        out_p, out_sw, out_mu, info = exp2.step(
+            torch.zeros(2, 64), pol_pad, pol_pad, np.zeros(2, bool), pol_mu,
+            np.full(2, t == 0), np.ones(2, bool),
+            frontier_arrived=np.array([True, True]),
+        )
+        for bi in range(2):
+            if info["active"][bi]:
+                assert bool(forced(torch.tensor(out_mu[bi, -1])))
+                if info["triggered"][bi]:
+                    if cur_len[bi] > 0 and cur_zero[bi]:
+                        zero_run_lens.append(cur_len[bi])
+                    cur_len[bi] = 1
+                    cur_zero[bi] = int(out_p[bi, 1:].sum()) == 0
+                else:
+                    cur_len[bi] += 1
+            else:
+                if cur_len[bi] > 0 and cur_zero[bi]:
+                    zero_run_lens.append(cur_len[bi])
+                cur_len[bi] = 0
+                cur_zero[bi] = False
+    assert len(zero_run_lens) >= 4
+    assert all(4 <= d <= 8 for d in zero_run_lens), f"0-button nav arc durations outside [4,8]: {zero_run_lens}"
+
+

@@ -69,11 +69,17 @@ class FrontierConfig:
     r_ema: float = 0.10                   # EMA smoothing for adaptive r_novel & stream scale
     min_nodes_for_quantile: int = 24      # Nodes required before archive nn_dist quantile dominates
     iso_k: int = 5                        # k-NN neighborhood size for density-isolation scoring
-    # Rank-normalized goal-selection weights
-    w_rarity: float = 1.0
-    w_unc: float = 0.6
-    w_util: float = 0.5
-    w_obj: float = 0.8
+    # Rank-normalized goal-selection weights (prioritize high-utility & objective frontiers)
+    w_rarity: float = 0.7
+    w_unc: float = 0.7
+    w_util: float = 1.4
+    w_obj: float = 1.2
+    # High-utility frontier plateau exploration trigger (H6 scale-invariant, H7 training-only)
+    plateau_quantile: float = 0.88        # Top 12% of archive utility triggers plateau probes
+    plateau_min_std: float = 1e-3         # Guard against flat/constant-utility archives (e.g. zero-pref games)
+    plateau_dwell: int = 6                # Consecutive ticks in top-utility basin before pulse (0.6s @ 10Hz)
+    plateau_explore_ticks: int = 16       # Short coherent plateau explore pulse duration (1.6s @ 10Hz)
+    plateau_cooldown: int = 60            # Per-body cooldown between plateau pulses (6s @ 10Hz)
     # Intermediate-horizon reachability sweet spot (scale-invariant quantile of d(z_now, z_m))
     sweet_q: float = 0.25
     sweet_sigma: float = 0.35
@@ -106,6 +112,9 @@ class FrontierBodyState:
     arrived_last: np.ndarray    # [N] bool: arrival pulse on latest tick
     timed_out_last: np.ndarray  # [N] bool: timeout pulse on latest tick
     last_node: np.ndarray       # [N] int64: most recent nearest archive node (-1 if unknown)
+    plateau_cooldown: np.ndarray  # [N] int32: ticks remaining before next high-utility plateau pulse
+    plateau_streak: np.ndarray    # [N] int32: consecutive ticks dwelling in top-utility plateau basin
+    plateau_last: np.ndarray      # [N] bool: high-utility plateau trigger pulse on latest tick
 
     @classmethod
     def zeros(
@@ -125,6 +134,9 @@ class FrontierBodyState:
             arrived_last=np.zeros(n_bodies, dtype=np.bool_),
             timed_out_last=np.zeros(n_bodies, dtype=np.bool_),
             last_node=np.full(n_bodies, -1, dtype=np.int64),
+            plateau_cooldown=np.zeros(n_bodies, dtype=np.int32),
+            plateau_streak=np.zeros(n_bodies, dtype=np.int32),
+            plateau_last=np.zeros(n_bodies, dtype=np.bool_),
         )
 
 
@@ -936,6 +948,50 @@ class FrontierMemory:
         }
 
     @torch.no_grad()
+    def high_utility_plateau_mask(
+        self,
+        state: FrontierBodyState,
+        utility: torch.Tensor | np.ndarray | None = None,
+        *,
+        frozen: bool = False,
+    ) -> tuple[np.ndarray, float, float]:
+        """Scale-invariant top-quantile high-utility frontier plateau detector (H6/H7 training-only).
+
+        Returns `(in_top_q [N] bool, q_thr float, util_std float)`.
+        Strictly returns all-False when the archive is cold (`size < min_nodes_for_quantile`)
+        or when archive utilities lack spread (`std <= plateau_min_std`, guarding zero-pref
+        constant-utility games from false triggers). Refuses `frozen=True` (H7).
+        """
+        self._guard_not_frozen(frozen)
+        N = len(state.last_node)
+        out = np.zeros(N, dtype=np.bool_)
+        m = self.size
+        if m < max(2, int(self.cfg.min_nodes_for_quantile)) or N == 0:
+            return out, float("nan"), 0.0
+        ut_m = self.utility[:m]
+        u_std = float(ut_m.std(unbiased=False).item())
+        if not math.isfinite(u_std) or u_std <= self.cfg.plateau_min_std:
+            return out, float("nan"), u_std
+        q_thr = float(torch.quantile(ut_m, self.cfg.plateau_quantile).item())
+
+        u_body = np.full(N, np.nan, dtype=np.float32)
+        ln = state.last_node
+        ok_ln = (ln >= 0) & (ln < m)
+        if ok_ln.any():
+            ln_t = torch.as_tensor(ln[ok_ln], device=self.device, dtype=torch.long)
+            u_body[ok_ln] = ut_m[ln_t].detach().cpu().numpy()
+        if utility is not None:
+            u_in = np.asarray(
+                utility.detach().cpu().numpy() if torch.is_tensor(utility) else utility, dtype=np.float32
+            ).reshape(N)
+            missing = ~ok_ln
+            if missing.any():
+                u_body[missing] = u_in[missing]
+
+        out = np.isfinite(u_body) & (u_body >= q_thr)
+        return out, q_thr, u_std
+
+    @torch.no_grad()
     def step_bodies(
         self,
         state: FrontierBodyState,
@@ -946,6 +1002,8 @@ class FrontierMemory:
         died: torch.Tensor | np.ndarray | None = None,
         assigned: np.ndarray | torch.Tensor | None = None,
         discovered: np.ndarray | torch.Tensor | None = None,
+        utility: torch.Tensor | np.ndarray | None = None,
+        valid_mask: torch.Tensor | np.ndarray | None = None,
         rng: np.random.Generator | torch.Generator | None = None,
         frozen: bool = False,
     ) -> tuple[FrontierBodyState, dict[str, Any]]:
@@ -963,6 +1021,10 @@ class FrontierMemory:
         - `DISCOVERY_HANDOFF`: when archive is warm (`size >= min_nodes_for_quantile`) and `discovered[i]`
           is True, immediately enter `explore_mode=True` for `T_explore` ticks on the newly discovered
           high-merit frontier state.
+        - `PLATEAU_HANDOFF`: when archive is warm and archive utility has spread (`std > plateau_min_std`),
+          a valid body dwelling for `plateau_dwell` ticks in a top-`1 - plateau_quantile` utility basin
+          (with `plateau_cooldown == 0` and not already exploring) fires a short coherent
+          `plateau_explore_ticks` probe pulse and enters `plateau_cooldown`.
         - `FRONTIER_EXPLORE`: count down `explore_steps`; upon expiry, return to `GOAL_REACHING`
           and select a new frontier goal.
         """
@@ -979,10 +1041,17 @@ class FrontierMemory:
             if assigned is None
             else np.asarray(assigned.detach().cpu().numpy() if torch.is_tensor(assigned) else assigned, dtype=np.int64).reshape(N)
         )
+        if valid_mask is not None:
+            valid_np = np.asarray(
+                valid_mask.detach().cpu().numpy() if torch.is_tensor(valid_mask) else valid_mask, dtype=np.bool_
+            ).reshape(N)
+        else:
+            valid_np = np.ones(N, dtype=np.bool_)
 
         arrived = np.zeros(N, dtype=np.bool_)
         timed_out = np.zeros(N, dtype=np.bool_)
         discovered_out = np.zeros(N, dtype=np.bool_)
+        plateau_out = np.zeros(N, dtype=np.bool_)
         d_to_goal = np.full(N, np.nan, dtype=np.float32)
 
         # 1. Handle session hard resets (`first`) and natural deaths (`died & ~first`)
@@ -993,8 +1062,14 @@ class FrontierMemory:
             state.has_goal[reset_mask] = False
             state.goal_steps[reset_mask] = 0
             state.goal_idx[reset_mask] = -1
-        if first_np.any():
-            state.last_node[first_np] = -1
+            state.last_node[reset_mask] = -1
+            state.plateau_cooldown[reset_mask] = 0
+            state.plateau_streak[reset_mask] = 0
+        if asgn_np is not None and self.size > 0:
+            ok_asgn = (~reset_mask) & (asgn_np >= 0) & (asgn_np < self.size)
+            if ok_asgn.any():
+                state.last_node[ok_asgn] = asgn_np[ok_asgn]
+        state.plateau_cooldown = np.maximum(state.plateau_cooldown - 1, 0)
 
         # 2. Tick active frontier-exploration mode bodies
         exp_idx = np.flatnonzero(state.explore_mode)
@@ -1054,6 +1129,21 @@ class FrontierMemory:
                 state.goal_steps[trig_disc] = 0
                 state.goal_idx[trig_disc] = -1
 
+        # 3c. High-utility frontier plateau exploration pulse (strictly guarded on warm non-flat archives!)
+        in_top_q, _, _ = self.high_utility_plateau_mask(state, utility=utility, frozen=False)
+        plat_ok = valid_np & ~reset_mask & in_top_q & ~state.explore_mode & ~arrived & ~discovered_out
+        state.plateau_streak = np.where(plat_ok, state.plateau_streak + 1, 0).astype(np.int32)
+        trig_plat = plat_ok & (state.plateau_streak >= self.cfg.plateau_dwell) & (state.plateau_cooldown == 0)
+        if trig_plat.any():
+            plateau_out[trig_plat] = True
+            state.explore_mode[trig_plat] = True
+            state.explore_steps[trig_plat] = self.cfg.plateau_explore_ticks
+            state.plateau_cooldown[trig_plat] = self.cfg.plateau_cooldown + self.cfg.plateau_explore_ticks
+            state.plateau_streak[trig_plat] = 0
+            state.has_goal[trig_plat] = False
+            state.goal_steps[trig_plat] = 0
+            state.goal_idx[trig_plat] = -1
+
         # 4. Assign new frontier goals to bodies needing one
         need_idx = np.flatnonzero(~state.has_goal & ~state.explore_mode)
         if len(need_idx) > 0 and self.size > 0:
@@ -1072,11 +1162,13 @@ class FrontierMemory:
 
         state.arrived_last = arrived
         state.timed_out_last = timed_out
+        state.plateau_last = plateau_out
         return state, {
             "active_goal_mask": state.has_goal.copy(),
             "explore_mode": state.explore_mode.copy(),
             "arrived": arrived,
             "discovered": discovered_out,
+            "plateau": plateau_out,
             "timed_out": timed_out,
             "d_to_goal": d_to_goal,
             "r_novel": self.r_novel,

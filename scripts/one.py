@@ -509,13 +509,15 @@ def _play(a):
                         frontier_state.last_node[ok_asgn] = asgn_step[ok_asgn]
                 frontier_state, fr_info = frontier_mem.step_bodies(
                     frontier_state, z_now, first_np, sc_now=sc, died=died,
-                    assigned=asgn_step, discovered=disc_step, rng=frontier_rng, frozen=False,
+                    assigned=asgn_step, discovered=disc_step, valid_mask=lit & ~paused_np,
+                    rng=frontier_rng, frozen=False,
                 )
                 frontier_arrived = fr_info["arrived"] | fr_info["explore_mode"]
                 goal_ext = frontier_state.goal_z
                 has_ext = torch.as_tensor(fr_info["active_goal_mask"], device=dev, dtype=torch.bool)
                 acc["fr_arrived"] += int(fr_info["arrived"].sum())
                 acc["fr_explore"] += int(fr_info["explore_mode"].sum())
+                acc["fr_plateau"] += int(fr_info["plateau"].sum())
             lg = think_act(
                 h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
                 torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t,
@@ -694,7 +696,7 @@ def _play(a):
                        "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
                        "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
-                       "fr_size": frontier_mem.size if frontier_mem is not None else 0, "fr_arrived": acc["fr_arrived"], "fr_explore": acc["fr_explore"],
+                       "fr_size": frontier_mem.size if frontier_mem is not None else 0, "fr_arrived": acc["fr_arrived"], "fr_explore": acc["fr_explore"], "fr_plateau": acc["fr_plateau"],
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -1207,7 +1209,7 @@ def args(argv=None):
     g.add_argument("--death-cost", type=float, default=0.5)
     g.add_argument("--hurt-cost", type=float, default=0.1)
     g.add_argument("--place-pay", type=float, default=0.5)
-    g.add_argument("--pref-pay", type=float, default=0.5)
+    g.add_argument("--pref-pay", type=float, default=1.0)
     g.add_argument("--front", type=float, default=20.0)
     g.add_argument("--replay", nargs="*", default=[])
     g.add_argument("--replay-share", type=float, default=0.33)
