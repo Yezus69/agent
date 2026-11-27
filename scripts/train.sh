@@ -18,10 +18,14 @@ py=~/venvs/gpu/bin/python
 devices=(${DEVICES:-cuda:1 cuda:2 cuda:0})
 [ ! -e "$run/learn" ]
 game=${GAME:-sm64}
-places=${PLACES:-runs/core/one/places}; front=${FRONT:-runs/core/one/front}; hints=${HINTS:-runs/core/one/hints}; prefs=${PREFS:-runs/core/one/prefs}
-mkdir -p "$run/pool" runs/core/one/kept "$places" "$front" "$hints" "$prefs"
-ln -s "$(realpath runs/core/one/kept)" "$run/pool/kept"
-ln -s "$(realpath "$places")" "$run/pool/places"
+core_dir="runs/core/one"
+if [ "$game" != "sm64" ]; then
+  core_dir="runs/core/one/$game"
+fi
+kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; hints=${HINTS:-$core_dir/hints}; prefs=${PREFS:-$core_dir/prefs}
+mkdir -p "$run/pool" "$kept" "$places" "$front" "$hints" "$prefs"
+[ -e "$run/pool/kept" ] || ln -s "$(realpath "$kept")" "$run/pool/kept"
+[ -e "$run/pool/places" ] || ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
 [ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
 [ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
@@ -40,9 +44,10 @@ capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
+envs=${ENVS:-64}; shards=${SHARDS:-16}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
-  capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$i]}" \
+  capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
     --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
@@ -54,7 +59,7 @@ for i in $(seq 0 $((${CONTROL:-0} - 1))); do
     cp runs/core/saves/one-star.sav "$run/control$i.sav"
     ctrl_lin=(--lineage "$run/control$i.sav")
   fi
-  capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs 64 --shards 16 --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
+  capped --max 24G --name "control$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/C$i" --ckpt "$ck" --frozen 1 --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
     --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100 + i)) || echo $((RANDOM * 32768 + RANDOM + 100 + i))) "${ctrl_lin[@]}" --restart-every ${RESTART:-15} $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape) "${control_defaults[@]}" ${CONTROL_ARGS:-} > "$run/C$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
@@ -70,13 +75,24 @@ if [ "${TEACH:-0}" = 1 ]; then touch "$run/teach/STOP"; wait $teacher || true; f
 touch "$run/learn/STOP"
 wait $learner || status=1
 [ $status = 0 ]
-$py scripts/one_surgery.py --start "$ck" --end "$run/learn/net.pt" --tapes "$run"/pool/A*-* --out "$run/surgery.json" > /dev/null
-for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/summit.py "$a"; fi; done > "$run/ladder.jsonl"
+$py scripts/one_surgery.py --start "$ck" --end "$run/learn/net.pt" --tapes "$run"/pool/A*-* --device "${LEARNER:-cuda:0}" --out "$run/surgery.json" > /dev/null
+if [ "$game" = "sm64" ]; then
+  for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/summit.py "$a"; fi; done > "$run/ladder.jsonl"
+elif [ "$game" = "doom" ]; then
+  for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/doom_eval.py "$a"; fi; done > "$run/doom_eval.jsonl"
+fi
 $py -c "
 import json
+from pathlib import Path
 s = json.load(open('$run/surgery.json'))
 print(json.dumps({'updates': s['updates'], 'weights_moved': s['weights_moved'], 'policy_kl_from_start': s['policy']['kl_from_start'], 'forecast_error_over_copy': {k: v['error_over_copy'] for k, v in s['forecast'].items()},
                   'pads_explain': {k: v['pads_explain'] for k, v in s['forecast'].items()}, 'hindsight_nats': s['hindsight']['later_frame_tells']}))
-for line in open('$run/ladder.jsonl'):
-    r = json.loads(line)
-    print(json.dumps({k: r[k] for k in ('run', 'body_hours', 'bob_visits_per_bh', 'wall_visits', 'past_wall', 'slope_after_pass', 'summit_visits', 'grabs', 'stars_in_bob', 'nearest_king')}))"
+if '$game' == 'sm64' and Path('$run/ladder.jsonl').exists():
+    for line in open('$run/ladder.jsonl'):
+        r = json.loads(line)
+        print(json.dumps({k: r[k] for k in ('run', 'body_hours', 'bob_visits_per_bh', 'wall_visits', 'past_wall', 'slope_after_pass', 'summit_visits', 'grabs', 'stars_in_bob', 'nearest_king')}))
+elif '$game' == 'doom' and Path('$run/doom_eval.jsonl').exists():
+    for line in open('$run/doom_eval.jsonl'):
+        r = json.loads(line)
+        print(json.dumps({k: r.get(k) for k in ('run', 'body_hours', 'lives', 'frags_per_bh', 'pos_frags_per_bh', 'suicides_per_bh', 'kills_per_bh', 'deaths_per_bh', 'frag_to_death', 'pos_frag_to_death', 'hits_per_bh', 'damage_dealt_per_bh', 'damage_taken_per_bh', 'pickups_per_bh', 'mean_speed_ups', 'attack_rate', 'stuck_frac')}))
+"

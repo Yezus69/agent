@@ -463,3 +463,79 @@ def test_realtime_10hz_fleet_and_late_falsifier(tmp_path):
         assert env.deadline_stats()["late_decisions"] == n
     finally:
         env.close()
+
+
+def test_doom_eval_and_train_sh_dispatch(tmp_path):
+    """Verify scripts/doom_eval.py accurately aggregates DoomJudge telemetry, stuck_frac, attack_rate, windows,
+    and scripts/train.sh dispatches SM64 vs Doom cleanly with ENVS/SHARDS + per-game core isolation."""
+    import json
+    import subprocess
+    import sys
+
+    sys.path.insert(0, str(REPO / "scripts"))
+    import doom_eval
+
+    run_dir = tmp_path / "doom_run"
+    judge = DoomJudge(run_dir)
+    n, ticks = 2, 50
+    # Deterministic telemetry: body 0 moves steadily (40 u/tick -> 400 u/s, 0% stuck), scores 2 frags, 1 death, 1 pickup;
+    # body 1 stands still (0 u/tick -> 100% stuck), takes 100 damage, gets killed once, and crosses a match boundary
+    # at t=40 where ViZDoom resets frags to 0 while keeping cumulative deaths/hits/damage_taken monotonic!
+    for t in range(ticks):
+        tel = np.zeros(n, dtype=TELEM)
+        tel["tick"] = t * 3 if t < 40 else (t - 40) * 3
+        tel["match"] = 0 if t < 40 else 1
+        tel["life"] = np.array([0 if t < 25 else (1 if t < 40 else 2), 0 if t < 20 else (1 if t < 40 else 2)])
+        tel["x"] = np.array([t * 40.0, 100.0], dtype=np.float32)
+        tel["y"] = np.array([0.0, 100.0], dtype=np.float32)
+        tel["dead"] = np.array([1 if t == 24 else 0, 1 if t == 19 else 0], dtype=np.uint8)
+        tel["health"] = np.array([0 if t == 24 else (100 if t >= 25 else (90 if t >= 10 else 80)), 0 if t == 19 else 100])
+        tel["armor"] = np.array([0, 0])
+        # Body 0: +1 frag at t=15, match reset to 0 at t=40, +1 frag at t=42 -> 2 pos_frags, 0 suicides
+        # Body 1: -1 suicide at t=19, match reset to 0 at t=40 -> 0 pos_frags, 1 suicide
+        tel["frags"] = np.array([0 if t < 15 else (1 if t < 40 else (0 if t < 42 else 1)), 0 if t < 19 else (-1 if t < 40 else 0)])
+        tel["kills"] = np.array([0, 0])
+        tel["deaths"] = np.array([1 if t >= 24 else 0, 1 if t >= 19 else 0])
+        tel["hits"] = np.array([4 if t >= 15 else 0, 0])
+        tel["damage"] = np.array([200 if t >= 15 else 0, 0])
+        tel["damage_taken"] = np.array([100 if t >= 24 else 0, 100 if t >= 19 else 0])
+        judge.add(t, tel)
+    judge.flush()
+    jrep = judge.report()
+    assert jrep["deaths"] == 2 and jrep["hits"] == 4 and jrep["damage"] == 200 and jrep["damage_taken"] == 200 and jrep["frags"] == 1
+
+    # Archive with known attack_rate = 0.25 (body 0 fires half the time, body 1 never)
+    arch_dir = run_dir / "archive"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    act = np.zeros((20, n, 1 + NB), dtype=np.uint8)
+    act[:, :, 0] = STILL
+    act[::2, 0, 1] = 1  # A button on half of body 0 frames -> 0.25 overall attack_rate
+    np.savez(arch_dir / "a00000000.npz", jpg=np.zeros(1, np.uint8), off=np.zeros(2, np.int64), act=act, first=np.zeros((20, n), bool), n=n, stride=2)
+    (run_dir / "meta.json").write_text(json.dumps({"events": {"progress": [3.0, 1.0], "objective": [2.0, 0.0], "hurt": [1.0, 2.0]}}))
+
+    rep = doom_eval.read(run_dir)
+    assert rep["ticks"] == ticks and rep["bodies"] == n
+    assert rep["frags"] == 1 and rep["pos_frags"] == 2 and rep["suicides"] == 1 and rep["deaths"] == 2
+    assert rep["frag_to_death"] == 0.5 and rep["pos_frag_to_death"] == 1.0
+    assert rep["hits"] == 4 and rep["damage_dealt"] == 200 and rep["damage_taken"] == 200
+    assert rep["pickups"] == 4.0 and rep["telem_pickups"] == 1
+    assert rep["attack_rate"] == 0.25
+    assert 0.40 <= rep["stuck_frac"] <= 0.60, f"expected ~0.5 stuck_frac (body 0 moving, body 1 stuck), got {rep['stuck_frac']}"
+    assert rep["mean_speed_ups"] > 100.0
+    # Window additivity check across match boundary
+    w1, w2 = doom_eval.read(run_dir, 0, 25), doom_eval.read(run_dir, 25, 50)
+    assert w1["frags"] + w2["frags"] == rep["frags"]
+    assert w1["pos_frags"] + w2["pos_frags"] == rep["pos_frags"]
+    assert w1["suicides"] + w2["suicides"] == rep["suicides"]
+    assert w1["deaths"] + w2["deaths"] == rep["deaths"]
+    assert w1["hits"] + w2["hits"] == rep["hits"]
+
+    # Verify scripts/train.sh bash syntax and SM64 vs Doom guards
+    sh = (REPO / "scripts/train.sh").read_text()
+    res = subprocess.run(["bash", "-n", str(REPO / "scripts/train.sh")], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert 'if [ "$game" = "sm64" ]; then' in sh
+    assert 'elif [ "$game" = "doom" ]; then' in sh
+    assert 'scripts/doom_eval.py' in sh
+    assert 'ENVS:-64' in sh and 'SHARDS:-16' in sh
+    assert '--device "${LEARNER:-cuda:0}"' in sh

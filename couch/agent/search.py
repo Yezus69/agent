@@ -701,19 +701,20 @@ class GumbelPlanner(nn.Module):
         dev = next(self.net.parameters()).device
         if dev.type != "cuda":
             return
-        self._ensure_cache(dev, dtype)
-        static_h = torch.zeros(batch_size, int(self.net.d), device=dev, dtype=dtype)
-        static_lg = torch.zeros(batch_size, self.na + 1, device=dev, dtype=torch.float32)
-        stream = torch.cuda.Stream(device=dev)
-        stream.wait_stream(torch.cuda.current_stream(dev))
-        with torch.no_grad(), torch.cuda.stream(stream):
-            for _ in range(5):
-                self._plan_core(static_h, static_lg)
-        torch.cuda.current_stream(dev).wait_stream(stream)
-        cg = torch.cuda.CUDAGraph()
-        with torch.no_grad(), torch.cuda.graph(cg):
-            out_lg, out_info = self._plan_core(static_h, static_lg)
-        torch.cuda.synchronize(dev)
+        with torch.cuda.device(dev):
+            self._ensure_cache(dev, dtype)
+            static_h = torch.zeros(batch_size, int(self.net.d), device=dev, dtype=dtype)
+            static_lg = torch.zeros(batch_size, self.na + 1, device=dev, dtype=torch.float32)
+            stream = torch.cuda.Stream(device=dev)
+            stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.no_grad(), torch.cuda.stream(stream):
+                for _ in range(5):
+                    self._plan_core(static_h, static_lg)
+            torch.cuda.current_stream(dev).wait_stream(stream)
+            cg = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(cg, stream=stream):
+                out_lg, out_info = self._plan_core(static_h, static_lg)
+            torch.cuda.synchronize(dev)
         self._cg = cg
         self._cg_n = int(batch_size)
         self._cg_dtype = dtype

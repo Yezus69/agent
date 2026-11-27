@@ -203,6 +203,7 @@ def _play(a):
     dev = torch.device(a.device)
     if dev.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        torch.cuda.set_device(dev)
     game = adapter.game(a.game)
     stick_n = int(getattr(game, "STICK", STICK))
     nb = len(game.BUTTONS)

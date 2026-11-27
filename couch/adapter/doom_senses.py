@@ -559,7 +559,7 @@ class Judge:
             for k in ("kills", "deaths", "hits", "hits_taken", "damage", "damage_taken"):
                 cur = tel[k].astype(np.int64)
                 prv = self._prev_row[k].astype(np.int64)
-                inc = np.where(same_match, np.maximum(0, cur - prv), np.maximum(0, cur))
+                inc = np.where(cur >= prv, cur - prv, np.maximum(0, cur))
                 self._totals[k] += int(inc.sum())
             cur_f = tel["frags"].astype(np.int64)
             prv_f = self._prev_row["frags"].astype(np.int64)
