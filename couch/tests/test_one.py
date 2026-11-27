@@ -3797,3 +3797,72 @@ def test_e2e_one_v7_play_loop_agency_frontier_planner_and_h7_refusals(tmp_path, 
                   np.full(2, tt + 1, np.int64), np.zeros(2, np.float32), np.zeros(2, np.int8), np.zeros(2, np.int8))
     surg_out = surgery_read(net_base, [tp_s], torch.device("cpu"), start=net_base, batches=1, B=2, T=16, P=EFF)
     assert surg_out["modules"]["agency"] is True and surg_out["modules"]["quasimetric"] is True and surg_out["modules"]["search"] is True
+
+
+def test_one_v7_rt_vs_eager_act_goal_parity_and_identity_limit():
+    """Regression test: single cap_logits + unmutated h_raw into Quasimetric ensures exact RT-vs-eager parity.
+
+    Falsifies BOTH:
+      1. Double `cap_logits()` distortion in RT frozen exams (even at beta_g -> 0 identity limit),
+      2. Mutating `h` with `spatial_pi` before feeding `quasimetric.encode` / `goal_logits` in eager `Net.act`.
+    """
+    from couch.agent.one import PROP, cap_logits
+    from couch.agent.quasimetric import FrozenGoalRTGraph
+
+    torch.manual_seed(17)
+    net = Net("S", 32, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=True).eval()
+    # Non-zero spatial_pi, non-zero goal_policy output, and raw base logits well above logit_cap (12.0)!
+    with torch.no_grad():
+        for p in net.spatial_pi.parameters():
+            p.normal_(0.0, 0.35)
+        net.quasimetric.goal_policy.out_head.weight.normal_(0.0, 0.25)
+        net.quasimetric.goal_policy.out_head.bias.normal_(0.0, 0.25)
+        net.pi[2].bias.copy_(torch.linspace(-18.0, 18.0, net.na))
+        net.sw.bias.fill_(16.0)
+
+    N = 6
+    h = torch.randn(N, net.d)
+    ef = torch.randn(N, EFF * net.nb)
+    held = torch.arange(N) % 4
+    prev_stick = torch.arange(N) % net.stick_n
+    prop = torch.randn(N, PROP)
+    sc = torch.randn(N, NSC)
+    sp = (torch.randn(N, 16, 128), torch.rand(N, 16, 2))
+
+    # Verify raw base logits genuinely exceed logit_cap so double-capping would trigger a large discrepancy
+    lg_uncapped = net.act(h, ef, held, prev_stick, prop, sc, goal=None, spatial=sp, goal_scale=0.0, cap=False)
+    assert float(lg_uncapped.abs().max()) > net.logit_cap + 2.0
+    lg_capped_ref = net.act(h, ef, held, prev_stick, prop, sc, goal=None, spatial=sp, goal_scale=0.0, cap=True)
+
+    # 1. Zero-steering identity limit (beta_g = 1e-6): RT step_goal_rt + single cap_logits MUST match goal=None!
+    z_g0, s_lg0, b_lg0, _, _ = net.quasimetric.step_goal_rt(h, sc, lg_uncapped, beta_g=1e-6)
+    lg_rt_id = cap_logits(torch.cat([s_lg0.float(), b_lg0.float(), lg_uncapped[..., -1:]], -1), net.stick_n, net.logit_cap)
+    diff_id = float((lg_rt_id - lg_capped_ref).abs().max())
+    assert diff_id < 1e-4, f"Identity limit broken (double cap_logits?): max_diff={diff_id}"
+
+    # 2. Live steering parity (beta_g = 0.35): RT step_goal_rt + single cap_logits MUST match eager Net.act!
+    z_g, s_lg, b_lg, _, _ = net.quasimetric.step_goal_rt(h, sc, lg_uncapped, beta_g=0.35)
+    lg_rt = cap_logits(torch.cat([s_lg.float(), b_lg.float(), lg_uncapped[..., -1:]], -1), net.stick_n, net.logit_cap)
+    z_prop = net.propose_goal(h, sc=sc, deterministic=True, external_goal=None, frozen=True)
+    assert float((z_g - z_prop).abs().max()) < 1e-5
+    lg_eager = net.act(h, ef, held, prev_stick, prop, sc, goal=z_prop, spatial=sp, goal_scale=0.35, cap=True)
+    diff_eager = float((lg_rt - lg_eager).abs().max())
+    assert diff_eager < 1e-4, f"RT vs eager Net.act parity broken (h_raw or cap_logits mismatch): max_diff={diff_eager}"
+    assert float(lg_rt.abs().max()) <= net.logit_cap + 1e-5
+
+    # 3. CUDA FrozenGoalRTGraph bf16 parity against eager Net.act
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        net_g = net.to(dev).eval()
+        hg, efg, hdg, psg, prg, scg = h.to(dev), ef.to(dev), held.to(dev), prev_stick.to(dev), prop.to(dev), sc.to(dev)
+        spg = (sp[0].to(dev), sp[1].to(dev))
+        u_next_z = torch.zeros(N, net_g.quasimetric.reach.n_scales, net_g.quasimetric.reach.d_q, device=dev)
+        lg_base_g = net_g.act(hg, efg, hdg, psg, prg, scg, goal=None, spatial=spg, goal_scale=0.0, cap=False).float()
+        fg_cg = FrozenGoalRTGraph(net_g.quasimetric, N, n_candidates=1, device=dev, dtype=torch.bfloat16, beta_g=0.35)
+        z_cg, s_cg, b_cg, _, _ = fg_cg(hg, scg, lg_base_g, u_next_z)
+        lg_cg = cap_logits(torch.cat([s_cg.float(), b_cg.float(), lg_base_g[..., -1:]], -1), net_g.stick_n, net_g.logit_cap)
+        z_eg = net_g.propose_goal(hg, sc=scg, deterministic=True, external_goal=None, frozen=True)
+        lg_eg = net_g.act(hg, efg, hdg, psg, prg, scg, goal=z_eg, spatial=spg, goal_scale=0.35, cap=True).float()
+        diff_cg = float((lg_cg - lg_eg).abs().max())
+        assert diff_cg < 0.05, f"CUDA FrozenGoalRTGraph bf16 vs eager parity exceeded tolerance: max_diff={diff_cg}"
+        assert float((z_cg.float() - z_eg.float()).abs().max()) < 0.05

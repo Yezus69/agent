@@ -1199,7 +1199,8 @@ class Net(nn.Module):
                 self.redo_hind_n.add_(1)
         return softcap(self.hind[2](y).float(), self.logit_cap)
 
-    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False, goal_scale=1.0):
+    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False, goal_scale=1.0, cap=True):
+        h_raw = h
         if spatial is not None and self.spatial_pi is not None and spatial[0] is not None:
             h = h + self.spatial_pi(h, spatial[0], spatial[1]).to(h.dtype)
         pre = self.pi[0](h) + self.eff(e.to(h.dtype))
@@ -1218,12 +1219,13 @@ class Net(nn.Module):
         lg = torch.cat([pad, sw], -1)
         if self.quasimetric is not None and goal is not None and float(goal_scale) > 0.0:
             if hasattr(self.quasimetric, "goal_logits"):
-                u_s = self.quasimetric.encode(h)
-                gp = self.quasimetric.goal_logits(h, u_s, goal, base_logits=lg, tilt_scale=float(goal_scale))
+                u_s = self.quasimetric.encode(h_raw)
+                gp = self.quasimetric.goal_logits(h_raw, u_s, goal, base_logits=lg, tilt_scale=float(goal_scale))
                 lg = torch.cat([gp["stick_logits"], gp["btn_logits"], lg[..., -1:]], -1)
             elif hasattr(self.quasimetric, "policy_bias"):
-                lg = lg + float(goal_scale) * self.quasimetric.policy_bias(h, goal)
-        lg = cap_logits(lg, self.stick_n, self.logit_cap)
+                lg = lg + float(goal_scale) * self.quasimetric.policy_bias(h_raw, goal)
+        if cap:
+            lg = cap_logits(lg, self.stick_n, self.logit_cap)
         return (lg, y) if return_hid else lg
 
     def roll_init(self, h, spatial=None):

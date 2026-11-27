@@ -364,7 +364,7 @@ def _play(a):
         nonlocal active_goal
         with torch.no_grad():
             if goal_cg is not None:
-                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0).float()
+                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0, cap=False).float()
                 z_g, s_lg, b_lg, _, _ = goal_cg(hf, _sc_for_qm(sc_t), lg_base, u_next_zero)
                 active_goal = z_g
                 return cap_logits(torch.cat([s_lg.float(), b_lg.float(), lg_base[..., -1:]], -1), net.stick_n, net.logit_cap)
