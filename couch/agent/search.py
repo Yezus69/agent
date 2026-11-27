@@ -1560,6 +1560,7 @@ class EpistemicExplorer:
         self.cooldown = np.zeros(self.n, dtype=np.int64)
         self.obs_streak = np.zeros(self.n, dtype=np.int64)
         self.probe_mode = np.zeros(self.n, dtype=np.int64)  # 0=none, 1=obstacle_detour, 2=interaction
+        self._last_mode = np.zeros(self.n, dtype=np.int64)  # last completed/fired mode for clean alternation when blocked in explore_mode
         self._btn_cursor = np.arange(self.n, dtype=np.int64)  # staggered clean single-button cycling across bodies
         self._detour_side = np.where(np.arange(self.n) % 2 == 0, 1.0, -1.0).astype(np.float32)
         self._flank_cursor = np.arange(self.n, dtype=np.int64)
@@ -1574,6 +1575,7 @@ class EpistemicExplorer:
         self.cooldown[m] = 0
         self.obs_streak[m] = 0
         self.probe_mode[m] = 0
+        self._last_mode[m] = 0
         self.nov_ema[m] = 0.0
 
     def _stick_probs_for_dir(self, target_xy: np.ndarray, temp: float = 4.0, allow_still: bool = False) -> np.ndarray:
@@ -1847,6 +1849,7 @@ class EpistemicExplorer:
         self.rem[cancel] = 0
         self.obs_streak[cancel] = 0
         self.probe_mode[cancel] = 0
+        self._last_mode[cancel] = 0
 
         # Decrement cooldowns
         self.cooldown = np.maximum(self.cooldown - 1, 0)
@@ -1864,10 +1867,15 @@ class EpistemicExplorer:
         else:
             fr_arr = np.zeros(self.n, dtype=bool)
 
-        # Track consecutive static-obstacle ticks while pushing stick (ignores deliberate STILL!)
+        # Track static-obstacle streak while pushing stick (leaky decay survives 1-tick wall hops;
+        # hard-reset to 0 on cancel, deliberate STILL, or firing a detour!)
         pushing = (prev_pad_np[:, 0] != self.still_cell) & ~cancel
         is_obstructed = pushing & (obs_z >= self.cfg.obstacle_z_thr)
-        self.obs_streak = np.where(is_obstructed, self.obs_streak + 1, 0)
+        self.obs_streak = np.where(
+            cancel | ~pushing,
+            0,
+            np.where(is_obstructed, self.obs_streak + 1, np.maximum(self.obs_streak - 1, 0)),
+        )
 
         triggered = np.zeros(self.n, dtype=bool)
         active = np.zeros(self.n, dtype=bool)
@@ -1888,18 +1896,21 @@ class EpistemicExplorer:
                     self.cooldown[i] = self.cfg.cooldown_ticks
                     self.probe_mode[i] = 0
             elif warm and lit_np[i] and not paused_np[i] and self.cooldown[i] == 0:
-                # Priority 1: Mode 2 — Dynamic Interactive Entity or Frontier Arrival (clean single-button probe!)
-                if has_dyn[i] or fr_arr[i]:
-                    dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]))
-                    mode_id = 2
-                # Priority 2: Mode 1 — Static Obstacle Detour Probe (4-8t clean orthogonal/away stick arc, 0 buttons!)
-                elif self.obs_streak[i] >= self.cfg.obstacle_min_streak:
+                is_stuck = self.obs_streak[i] >= self.cfg.obstacle_min_streak
+                # Priority 1: Mode 1 — Static Obstacle Detour Probe (NEVER starved by has_dyn when stuck
+                # against a wall/bars/alcove near an entity; when in fr_arr, lets frontier probe fire first
+                # then cleanly alternates Mode 1 detour if stuck during explore_mode!)
+                if is_stuck and not (fr_arr[i] and self._last_mode[i] != 2):
                     dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
                     b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
                     b_pad, b_mu = self._sample_detour_probe(i, b_xy)
                     self.obs_streak[i] = 0
                     mode_id = 1
+                # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity (clean single-button probe!)
+                elif fr_arr[i] or has_dyn[i]:
+                    dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]))
+                    mode_id = 2
                 # Priority 3: Mode 2b — High World-Model Epistemic Surprise (clean single-button probe!)
                 elif unc["nov_z"][i] >= self.cfg.trigger_z:
                     dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
@@ -1912,6 +1923,7 @@ class EpistemicExplorer:
                     self.burst_pad[i] = b_pad
                     self.burst_mu[i] = b_mu
                     self.probe_mode[i] = mode_id
+                    self._last_mode[i] = mode_id
                     out_pad[i] = b_pad
                     out_sw[i] = True
                     out_mu[i] = b_mu  # already carries DRAWN at [na]

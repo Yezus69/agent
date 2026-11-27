@@ -966,6 +966,88 @@ def test_explorer_mode2_dynamic_entity_bearing_and_frontier_probe_falsifier():
     assert np.mean(ux_left) < -0.20, f"Left-bearing entity probes did not steer left: {np.mean(ux_left):.3f}"
 
 
+def test_explorer_leaky_obs_streak_and_detour_priority_over_has_dyn():
+    """Regression falsifiers for Bug 1 Part 3 (`EpistemicExplorer`):
+    (a) Leaky `obs_streak` survives a 1-tick hop dip (`obs_z < thr`) while pushing against walls/bars
+        (`1->2->3->2->3->4` fires Mode 1 detour), whereas deliberate STILL or `cancel` hard-resets to 0;
+    (b) Sustained blockage (`obs_streak >= obstacle_min_streak`) is NOT starved by `has_dyn=True`
+        when stuck pushing into a wall/alcove near an entity; once unblocked, `has_dyn` immediately
+        resumes Mode 2 probes;
+    (c) When stuck during `fr_arr=True`, Mode 2 fires on arrival and cleanly alternates Mode 1 detour
+        if the body remains physically blocked."""
+    torch.manual_seed(43)
+    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
+    am = np.array([True, True, True, False, False, False, False, False, False])
+    cfg = ExplorerConfig(
+        lag_ticks=2, warmup_ticks=3, trigger_z=50.0,
+        obstacle_z_thr=0.90, obstacle_min_streak=4, detour_min=4, detour_max=4,
+        burst_min=3, burst_max=3, cooldown_ticks=1,
+    )
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(41, 12).numpy()
+    push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
+
+    N = 4  # 0: leaky hop wall push; 1: wall push + has_dyn=True; 2: STILL hard-reset; 3: fr_arr + wall stuck
+    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=am, seed=19)
+    pad = np.zeros((N, 10), dtype=np.uint8)
+    pad[:, 0] = push_cell
+    mu = np.full((N, 51), 0.02, dtype=np.float32)
+    mu[:, 50] = 0.25
+
+    # Warmup 4 calm ticks so explorer is warm (`seen_ticks >= warmup_ticks`)
+    calm_ag = {
+        "obstacle_z": np.zeros(N, dtype=np.float32),
+        "blocked_dir": np.zeros((N, 2), dtype=np.float32),
+        "has_dynamic_entity": np.zeros(N, dtype=bool),
+        "entity_u_bearing": np.zeros(N, dtype=np.float32),
+    }
+    for t in range(4):
+        exp.step(torch.zeros(N, 64), pad, pad, np.zeros(N, bool), mu, np.full(N, t == 0), np.ones(N, bool), agency_info=calm_ag)
+
+    # (a) Body 0: 3 obstructed ticks, 1-tick hop dip (obs_z=0.1), then 2 obstructed ticks -> MUST trigger Mode 1 on step 5!
+    # (b) Body 1: continuously obstructed + has_dyn=True -> MUST trigger Mode 1 detour (NOT starved by has_dyn!)
+    # (c) Body 2: 3 obstructed ticks, then 1 STILL tick -> obs_streak MUST hard-reset to 0!
+    # (d) Body 3: fr_arr=True + continuously obstructed -> Mode 2 fires first, then alternates to Mode 1 detour!
+    hop_seq = [1.8, 1.8, 1.8, 0.1, 1.8, 1.8]
+    b0_detoured = False
+    b1_modes = []
+    b3_modes = []
+    for k in range(18):
+        p_cur = pad.copy()
+        if k == 3:
+            p_cur[2, 0] = 12  # deliberate STILL on body 2 at step 3
+        oz0 = hop_seq[k] if k < len(hop_seq) else 0.0
+        oz1 = 1.8 if k < 10 else 0.0  # body 1 escapes wall at k=10 while has_dyn stays True!
+        oz2 = 1.8 if k < 6 else 0.0
+        oz3 = 1.8
+        ag = {
+            "obstacle_z": np.array([oz0, oz1, oz2, oz3], dtype=np.float32),
+            "blocked_dir": np.tile(np.array([[0.0, 1.0]], dtype=np.float32), (N, 1)),
+            "has_dynamic_entity": np.array([False, True, False, False], dtype=bool),
+            "entity_u_bearing": np.array([0.0, 0.7, 0.0, 0.0], dtype=np.float32),
+        }
+        fr = np.array([False, False, False, True], dtype=bool)
+        out_p, _, _, info = exp.step(
+            torch.zeros(N, 64), p_cur, p_cur, np.zeros(N, bool), mu,
+            np.zeros(N, bool), np.ones(N, bool), agency_info=ag, frontier_arrived=fr,
+        )
+        if k == 3:
+            assert exp.obs_streak[0] == 2, f"Expected leaky obs_streak=2 after 1-tick hop, got {exp.obs_streak[0]}"
+            assert exp.obs_streak[2] == 0, f"Deliberate STILL must hard-reset obs_streak to 0, got {exp.obs_streak[2]}"
+        if info["triggered"][0] and info["probe_mode"][0] == 1:
+            b0_detoured = True
+            assert int(out_p[0, 1:].sum()) == 0
+        if info["triggered"][1]:
+            b1_modes.append((k, int(info["probe_mode"][1])))
+        if info["triggered"][3]:
+            b3_modes.append((k, int(info["probe_mode"][3])))
+
+    assert b0_detoured, "Leaky obs_streak failed to survive 1-tick hop and fire Mode 1 detour!"
+    assert any(m == 1 for k, m in b1_modes if k < 10), f"has_dyn starved Mode 1 detour while wall-stuck: {b1_modes}"
+    assert any(m == 2 for k, m in b1_modes if k >= 10), f"has_dyn failed to resume Mode 2 after unblocking: {b1_modes}"
+    assert b3_modes[0][1] == 2 and any(m == 1 for _, m in b3_modes[1:]), f"fr_arr+wall failed clean Mode2->Mode1 alternation: {b3_modes}"
+
+
 def test_gumbel_goal_aware_and_obstacle_aware_falsifiers():
     """Falsifiers for One-v7 goal-aware + obstacle-aware `GumbelPlanner`:
     (a) `_fast_iqe_distance` matches `QuasimetricReachability.distance` to `< 1e-5` in fp32 (including ties);

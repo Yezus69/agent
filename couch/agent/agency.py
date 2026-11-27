@@ -60,6 +60,7 @@ class AgencyConfig:
     hud_ratio: float = 0.55         # Activity fraction below median patch motion downweighted as static HUD
     hud_slope: float = 0.12         # Smoothness of self-calibrated non-HUD sigmoid mask
     rot_r2_scale: float = 0.25      # Self-supervised pan-action R^2 scale distinguishing 1st vs 3rd-person cameras
+    flow_log_eps: float = 0.05      # Positive shift for log-flow transform `log(flow + eps)` (fixes right-skew ceiling)
     obstacle_z_thr: float = 0.85    # Dimensionless z-score threshold for flagging a blocked obstacle
     entity_z_thr: float = 1.45      # Dimensionless z-score threshold for `has_dynamic_entity`
     bearing_temp: float = 3.0       # Softmax sharpness over standardized per-slot anomaly for `entity_u_bearing`
@@ -201,6 +202,15 @@ class CausalAgency(nn.Module):
         self.register_buffer("pan_var", torch.tensor(0.25 ** 2))
         self.register_buffer("slot_flow_mean", torch.tensor(0.15))
         self.register_buffer("slot_flow_var", torch.tensor(0.08 ** 2))
+        # Log-space flow stats (`log(flow + flow_log_eps)`) eliminating right-skew z-score ceilings
+        f_eps = self.cfg.flow_log_eps
+        self.register_buffer("log_trans_mean", torch.tensor(math.log(0.65 + f_eps)))
+        self.register_buffer("log_trans_var", torch.tensor(0.35 ** 2))
+        self.register_buffer("log_pan_mean", torch.tensor(math.log(0.35 + f_eps)))
+        self.register_buffer("log_pan_var", torch.tensor(0.85 ** 2))
+        self.register_buffer("log_slot_flow_mean", torch.tensor(math.log(0.15 + f_eps)))
+        self.register_buffer("log_slot_flow_var", torch.tensor(0.45 ** 2))
+        self.register_buffer("has_log_stats", torch.tensor(0.0))
         self.register_buffer("wm_surp_mean", torch.tensor(0.18))
         self.register_buffer("wm_surp_var", torch.tensor(0.06 ** 2))
         self.register_buffer("slot_surp_mean", torch.tensor(0.15))
@@ -536,12 +546,29 @@ class CausalAgency(nn.Module):
         self.pan_mean.copy_(pan_r[sel].mean())
         self.pan_var.copy_(pan_r[sel].var().clamp(min=1e-4))
 
+        f_eps = self.cfg.flow_log_eps
+        log_l2 = torch.log(l2_t[sel].clamp(min=0.0) + f_eps)
+        log_pr = torch.log(pan_r[sel].clamp(min=0.0) + f_eps)
+        self.log_trans_mean.copy_(log_l2.mean())
+        self.log_trans_var.copy_(log_l2.var().clamp(min=1e-4))
+        self.log_pan_mean.copy_(log_pr.mean())
+        self.log_pan_var.copy_(log_pr.var().clamp(min=1e-4))
+
         if slot_tokens_seq is not None and slot_coords_seq is not None:
             dt_s = (slot_tokens_seq[:, 1:].to(dev).float() - slot_tokens_seq[:, :-1].to(dev).float())[valid]
             dc_s = (slot_coords_seq[:, 1:].to(dev).float() - slot_coords_seq[:, :-1].to(dev).float())[valid]
             sf = (dt_s.norm(dim=-1).mean(-1) / math.sqrt(self.d_tok) + 10.0 * dc_s.norm(dim=-1).mean(-1))
             self.slot_flow_mean.copy_(sf[sel].mean())
             self.slot_flow_var.copy_(sf[sel].var().clamp(min=1e-4))
+            log_sf = torch.log(sf[sel].clamp(min=0.0) + f_eps)
+            self.log_slot_flow_mean.copy_(log_sf.mean())
+            self.log_slot_flow_var.copy_(log_sf.var().clamp(min=1e-4))
+        elif float(self.has_log_stats.item()) < 0.5:
+            ls_m, ls_v = self._moment_match_log(self.slot_flow_mean, self.slot_flow_var)
+            self.log_slot_flow_mean.copy_(ls_m)
+            self.log_slot_flow_var.copy_(ls_v)
+
+        self.has_log_stats.fill_(1.0)
 
         if slot_surps:
             ss_cat = torch.cat(slot_surps)
@@ -555,12 +582,16 @@ class CausalAgency(nn.Module):
             self.wm_surp_var.copy_(ws_v.var().clamp(min=1e-4))
 
         self.stat_seen.fill_(M)
+        w_rot_v = float(min(1.0, float(r2.item()) / max(self.cfg.rot_r2_scale, 1e-4)))
         return {
             "valid_transitions": float(M),
             "r2_pan": float(r2.item()),
-            "w_rot": float(min(1.0, float(r2.item()) / max(self.cfg.rot_r2_scale, 1e-4))),
+            "w_rot": w_rot_v,
+            "w_t": 0.55 + 0.45 * w_rot_v,
             "trans_mean": float(self.trans_mean.item()),
             "pan_mean": float(self.pan_mean.item()),
+            "log_trans_mean": float(self.log_trans_mean.item()),
+            "log_pan_mean": float(self.log_pan_mean.item()),
         }
 
     def self_supervised_loss(
@@ -594,6 +625,30 @@ class CausalAgency(nn.Module):
             "agency_crd_mse": float(e_crd.detach().mean()),
         }
 
+    def _moment_match_log(self, raw_m: torch.Tensor, raw_v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Branchless log-normal moment match for `log(max(x, 0) + eps)` from raw `(mean, var)`."""
+        mu_y = raw_m.float().clamp(min=0.0) + self.cfg.flow_log_eps
+        var_y = raw_v.float().clamp(min=1e-4)
+        v_log = torch.log1p(var_y / mu_y.pow(2).clamp(min=1e-4)).clamp(min=1e-4)
+        m_log = torch.log(mu_y) - 0.5 * v_log
+        return m_log, v_log
+
+    def _log_flow_stats(
+        self,
+        log_m: torch.Tensor,
+        log_v: torch.Tensor,
+        raw_m: torch.Tensor,
+        raw_v: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(mean, var)` in `log(flow + eps)` space with branchless backward-compatible fallback
+        from raw `(raw_m, raw_v)` when `has_log_stats == 0` (CUDA-Graph safe, zero `.item()` syncs)."""
+        hl = self.has_log_stats.to(device=device, dtype=torch.float32)
+        lm = log_m.to(device=device, dtype=torch.float32)
+        lv = log_v.to(device=device, dtype=torch.float32).clamp(min=1e-4)
+        fb_m, fb_v = self._moment_match_log(raw_m.to(device=device), raw_v.to(device=device))
+        return hl * lm + (1.0 - hl) * fb_m, (hl * lv + (1.0 - hl) * fb_v).clamp(min=1e-4)
+
     @torch.no_grad()
     def _update_online_stats(
         self,
@@ -609,27 +664,44 @@ class CausalAgency(nn.Module):
             return
         a = self.cfg.stat_ema
         first_seen = int(self.stat_seen.item()) == 0
+        first_log = first_seen or (float(self.has_log_stats.item()) < 0.5)
         sel_p = clean_mask & push_mask
         use_p = sel_p if sel_p.any() else clean_mask
+        f_eps = self.cfg.flow_log_eps
 
-        def _ema_buf(mean_buf: torch.Tensor, var_buf: torch.Tensor, vals: torch.Tensor) -> None:
+        def _ema_buf(mean_buf: torch.Tensor, var_buf: torch.Tensor, vals: torch.Tensor, is_init: bool, min_init_var: float = 1e-4) -> None:
             m = vals.mean()
-            v = (vals - mean_buf).pow(2).mean().clamp(min=1e-4)
-            if first_seen:
+            if is_init:
+                v = (vals - m).pow(2).mean().clamp(min=min_init_var if vals.numel() < 16 else 1e-4)
                 mean_buf.copy_(m)
                 var_buf.copy_(v)
             else:
+                v = (vals - mean_buf).pow(2).mean().clamp(min=1e-4)
                 mean_buf.lerp_(m, a)
                 var_buf.lerp_(v, a)
 
         if l2_trans is not None:
-            _ema_buf(self.trans_mean, self.trans_var, l2_trans[use_p])
+            _ema_buf(self.trans_mean, self.trans_var, l2_trans[use_p], first_seen)
+            _ema_buf(self.log_trans_mean, self.log_trans_var, torch.log(l2_trans[use_p].clamp(min=0.0) + f_eps), first_log, min_init_var=0.04)
+        elif first_log:
+            lm, lv = self._moment_match_log(self.trans_mean, self.trans_var)
+            self.log_trans_mean.copy_(lm)
+            self.log_trans_var.copy_(lv)
+
         if pan_r_mag is not None:
-            _ema_buf(self.pan_mean, self.pan_var, pan_r_mag[use_p])
-        _ema_buf(self.slot_flow_mean, self.slot_flow_var, slot_flow_scalar[use_p])
-        _ema_buf(self.slot_surp_mean, self.slot_surp_var, slot_surp_peak[clean_mask])
+            _ema_buf(self.pan_mean, self.pan_var, pan_r_mag[use_p], first_seen)
+            _ema_buf(self.log_pan_mean, self.log_pan_var, torch.log(pan_r_mag[use_p].clamp(min=0.0) + f_eps), first_log, min_init_var=0.04)
+        elif first_log:
+            lm, lv = self._moment_match_log(self.pan_mean, self.pan_var)
+            self.log_pan_mean.copy_(lm)
+            self.log_pan_var.copy_(lv)
+
+        _ema_buf(self.slot_flow_mean, self.slot_flow_var, slot_flow_scalar[use_p], first_seen)
+        _ema_buf(self.log_slot_flow_mean, self.log_slot_flow_var, torch.log(slot_flow_scalar[use_p].clamp(min=0.0) + f_eps), first_log, min_init_var=0.04)
+        self.has_log_stats.fill_(1.0)
+        _ema_buf(self.slot_surp_mean, self.slot_surp_var, slot_surp_peak[clean_mask], first_seen)
         if wm_surp is not None:
-            _ema_buf(self.wm_surp_mean, self.wm_surp_var, wm_surp[clean_mask])
+            _ema_buf(self.wm_surp_mean, self.wm_surp_var, wm_surp[clean_mask], first_seen)
         self.stat_seen.add_(int(clean_mask.sum().item()))
 
     def forward(
@@ -746,19 +818,34 @@ class CausalAgency(nn.Module):
         if update_stats:
             self._update_online_stats(l2_trans, pan_r_mag, slot_flow_scalar, slot_surp_peak, wm_s, valid, pushing)
 
-        # 3. Dimensionless static-obstacle z-score (auto-adapts 1st-person vs 3rd-person via self-sup `r2_pan`!)
+        # 3. Dimensionless log-flow static-obstacle z-score (eliminates right-skew z_pan ceiling and
+        # keeps 55%..100% weight on translational flow across both 3rd-person and 1st-person cameras!)
+        # Fused 2-element [trans, pan] vector op minimizes CUDA-Graph kernel launches (< 0.65 ms RT!).
+        f_eps = self.cfg.flow_log_eps
         if l2_trans is not None and pan_r_mag is not None:
-            z_trans = (self.trans_mean - l2_trans) / self.trans_var.clamp(min=1e-4).sqrt()
-            z_pan = (self.pan_mean - pan_r_mag) / self.pan_var.clamp(min=1e-4).sqrt()
+            log_tp = torch.log(torch.stack([l2_trans, pan_r_mag], dim=-1).clamp(min=0.0) + f_eps)
+            lm = torch.stack([self.log_trans_mean, self.log_pan_mean]).to(device=dev, dtype=torch.float32)
+            lv = torch.stack([self.log_trans_var, self.log_pan_var]).to(device=dev, dtype=torch.float32).clamp(min=1e-4)
+            rm = torch.stack([self.trans_mean, self.pan_mean]).to(device=dev, dtype=torch.float32).clamp(min=0.0) + f_eps
+            rv = torch.stack([self.trans_var, self.pan_var]).to(device=dev, dtype=torch.float32).clamp(min=1e-4)
+            fb_v = torch.log1p(rv / rm.pow(2).clamp(min=1e-4)).clamp(min=1e-4)
+            fb_m = torch.log(rm) - 0.5 * fb_v
+            hl = self.has_log_stats.to(device=dev, dtype=torch.float32)
+            m_tp = hl * lm + (1.0 - hl) * fb_m
+            s_tp = (hl * lv + (1.0 - hl) * fb_v).clamp(min=1e-4).sqrt()
+            z_tp = (m_tp - log_tp) / s_tp
             w_rot = (self.r2_pan / max(self.cfg.rot_r2_scale, 1e-4)).clamp(0.0, 1.0)
-            obs_z_raw = w_rot * z_trans + (1.0 - w_rot) * z_pan
+            w_t = 0.55 + 0.45 * w_rot
+            obs_z_raw = w_t * z_tp[:, 0] + (1.0 - w_t) * z_tp[:, 1]
         else:
             # Pure slot-only fallback (still 100% H1/H6)
-            obs_z_raw = (self.slot_flow_mean - slot_flow_scalar) / self.slot_flow_var.clamp(min=1e-4).sqrt()
+            log_sf = torch.log(slot_flow_scalar.clamp(min=0.0) + f_eps)
+            ls_m, ls_v = self._log_flow_stats(self.log_slot_flow_mean, self.log_slot_flow_var, self.slot_flow_mean, self.slot_flow_var, dev)
+            obs_z_raw = (ls_m - log_sf) / ls_v.clamp(min=1e-4).sqrt()
 
         active_push = valid & pushing
         obs_z = torch.where(active_push, obs_z_raw.clamp(-6.0, 6.0), torch.zeros_like(obs_z_raw))
-        obs_score = torch.where(active_push, torch.sigmoid(obs_z - 0.5), torch.zeros_like(obs_z))
+        obs_score = torch.where(active_push, torch.sigmoid(1.25 * (obs_z - 0.70)), torch.zeros_like(obs_z))
         blocked_dir = torch.where(
             (active_push & (obs_z >= self.cfg.obstacle_z_thr))[:, None],
             sd[:, :2],
@@ -864,7 +951,7 @@ class CausalAgency(nn.Module):
         dyn_ema = torch.where(discont, torch.zeros_like(state.dyn_ema), (1.0 - a_d) * state.dyn_ema + a_d * raw.dynamic_entity_z)
 
         active_push = valid & pushing
-        obs_score = torch.where(active_push, torch.sigmoid(obs_ema - 0.35), torch.zeros_like(obs_ema))
+        obs_score = torch.where(active_push, torch.sigmoid(1.25 * (obs_ema - 0.70)), torch.zeros_like(obs_ema))
         dyn_score = torch.where(valid, torch.sigmoid(dyn_ema - 0.5), torch.zeros_like(dyn_ema))
         is_blk = active_push & (obs_ema >= self.cfg.obstacle_z_thr)
         blk_streak = torch.where(is_blk, state.blocked_streak + 1, torch.zeros_like(state.blocked_streak))

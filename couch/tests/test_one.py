@@ -3605,7 +3605,16 @@ def test_e2e_one_v7_all_3_breakthroughs_sm64_and_doom(tmp_path, n_buttons):
     assert int(net.agency.stat_seen.item()) == 0, "eval() mode must NEVER mutate CausalAgency calibration stats!"
     net.train()
     l_ag, st_ag = agency_loss(net, h, bt, P, spatial=sp, calibrate=True)
-    assert int(net.agency.stat_seen.item()) > 0 and float(net.agency.has_patch_bias.item()) == 1.0
+    assert int(net.agency.stat_seen.item()) > 0 and float(net.agency.has_patch_bias.item()) == 1.0 and float(net.agency.has_log_stats.item()) == 1.0
+    # Legacy checkpoint resume falsifier: when stat_seen > 0 but has_log_stats == 0.0, agency_loss MUST snap
+    # log_* buffers cleanly to the calibrated batch (NEVER lerping against stale default values!).
+    with torch.no_grad():
+        net.agency.stat_seen.fill_(194755)
+        net.agency.has_log_stats.fill_(0.0)
+        net.agency.log_trans_mean.fill_(99.0)
+        net.agency._cal_calls = 0
+    agency_loss(net, h, bt, P, spatial=sp, calibrate=True, cal_every=1)
+    assert float(net.agency.has_log_stats.item()) == 1.0 and abs(float(net.agency.log_trans_mean.item())) < 10.0
     g_ag_fwd, g_sp_enc = torch.autograd.grad(
         l_ag, [net.agency.slot_fwd[-1].weight, net.spatial_enc.patch_proj.weight], allow_unused=True, retain_graph=True,
     )
@@ -3696,15 +3705,17 @@ def test_e2e_one_v7_play_loop_agency_frontier_planner_and_h7_refusals(tmp_path, 
         def add(self, *_a): pass
         def flush(self): pass
 
-    # (b) Learning actor E2E roundtrip
+    # (b) Learning actor E2E roundtrip (+ policy.pt reload triggers FrontierMemory.refresh_embeddings!)
     run_learn, pool_dir = tmp_path / "run_v7_learn", tmp_path / "pool_v7"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({"net": net_base.state_dict(), "updates": 6}, pool_dir / "policy.pt")
     fake_game_learn = SimpleNamespace(
         STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL,
         ACTION_MASK=np.array([True] * (NB - 1) + [False]),
         Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
         fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_learn / "STOP", max_t=10),
     )
-    rec = {"plan_goals": 0, "plan_agency": 0, "exp_agency": 0, "exp_fr": 0, "net_ref": None}
+    rec = {"plan_goals": 0, "plan_agency": 0, "exp_agency": 0, "exp_fr": 0, "fr_refresh": 0, "fr_obs_h": 0, "net_ref": None}
     orig_start = one_script.start_net
 
     def spy_start(a_in, dev_in, **kw):
@@ -3728,16 +3739,30 @@ def test_e2e_one_v7_play_loop_agency_frontier_planner_and_h7_refusals(tmp_path, 
             rec["exp_fr"] += 1
         return orig_exp_step(self, *ea, **ekw)
 
+    orig_fm_obs = FrontierMemory.observe
+    def spy_fm_obs(self, *oa, **okw):
+        if okw.get("h_batch") is not None:
+            rec["fr_obs_h"] += 1
+        return orig_fm_obs(self, *oa, **okw)
+
+    orig_fm_ref = FrontierMemory.refresh_embeddings
+    def spy_fm_ref(self, *ra, **rkw):
+        rec["fr_refresh"] += 1
+        return orig_fm_ref(self, *ra, **rkw)
+
     monkeypatch.setattr(adapter, "game", lambda _name: fake_game_learn)
     monkeypatch.setattr(one_script, "start_net", spy_start)
     monkeypatch.setattr(EpistemicExplorer, "step", spy_exp_step)
+    monkeypatch.setattr(FrontierMemory, "observe", spy_fm_obs)
+    monkeypatch.setattr(FrontierMemory, "refresh_embeddings", spy_fm_ref)
     _play(args([
         "--run", str(run_learn), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
         "--envs", "3", "--plan", "1.0", "--epistemic-exp", "1", "--frontier", "1", "--goal-steer", "0.35",
-        "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
+        "--pub-every", "0", "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
     ]))
     assert rec["plan_goals"] >= 8 and rec["plan_agency"] >= 8
     assert rec["exp_agency"] >= 9 and rec["exp_fr"] >= 9
+    assert rec["fr_obs_h"] >= 1 and rec["fr_refresh"] >= 1
     assert int(rec["net_ref"].agency.stat_seen.item()) > 0
 
     # (c) Frozen control E2E roundtrip: ZERO FrontierMemory, CausalAgency frozen (stat_seen==0), internal proposer active!

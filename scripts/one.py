@@ -485,21 +485,31 @@ def _play(a):
             if frontier_mem is not None:
                 with torch.no_grad():
                     z_now = net.quasimetric.encode(h_now)
-                    pf_raw, pf_std = net.pref_score(h_now)
-                    u_pref = torch.sigmoid(pf_raw.float().clamp(-6.0, 6.0))
-                    wm_unc = guessed(net, net.roll_init(h_now, spatial=cache.last_spatial)).float().std(dim=-2).mean(-1)
-                    unc = wm_unc + 0.5 * pf_std.float()
                 ev_obj = ev_tick[:, 0].clip(min=0.0) + 0.5 * ev_tick[:, 1].clip(min=0.0)
-                obs_info = frontier_mem.observe(
-                    z_now, utility=u_pref, uncertainty=unc, obj_event=ev_obj, sc=sc,
-                    valid_mask=lit & ~paused_np, parent_nodes=frontier_state.last_node, frozen=False,
+                asgn_step = disc_step = None
+                run_obs = (
+                    (t % 4 == 0)
+                    or (frontier_mem.size < frontier_mem.cfg.min_nodes_for_quantile)
+                    or bool((ev_obj > 0).any())
                 )
-                asgn = obs_info["assigned"]
-                ok_asgn = asgn >= 0
-                if ok_asgn.any():
-                    frontier_state.last_node[ok_asgn] = asgn[ok_asgn]
+                if run_obs:
+                    with torch.no_grad():
+                        pf_raw, pf_std = net.pref_score(h_now)
+                        u_pref = torch.sigmoid(pf_raw.float().clamp(-6.0, 6.0))
+                        wm_unc = guessed(net, net.roll_init(h_now, spatial=cache.last_spatial)).float().std(dim=-2).mean(-1)
+                        unc = wm_unc + 0.5 * pf_std.float()
+                    obs_info = frontier_mem.observe(
+                        z_now, h_batch=h_now, utility=u_pref, uncertainty=unc, obj_event=ev_obj, sc=sc,
+                        valid_mask=lit & ~paused_np, parent_nodes=frontier_state.last_node, frozen=False,
+                    )
+                    asgn_step = obs_info["assigned"]
+                    disc_step = obs_info["discovered_frontier"]
+                    ok_asgn = asgn_step >= 0
+                    if ok_asgn.any():
+                        frontier_state.last_node[ok_asgn] = asgn_step[ok_asgn]
                 frontier_state, fr_info = frontier_mem.step_bodies(
-                    frontier_state, z_now, first_np, sc_now=sc, died=died, rng=frontier_rng, frozen=False,
+                    frontier_state, z_now, first_np, sc_now=sc, died=died,
+                    assigned=asgn_step, discovered=disc_step, rng=frontier_rng, frozen=False,
                 )
                 frontier_arrived = fr_info["arrived"] | fr_info["explore_mode"]
                 goal_ext = frontier_state.goal_z
@@ -654,7 +664,10 @@ def _play(a):
                             net.load_state_dict(got["net"], strict=False)
                             if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
                                 net.search.invalidate()
-                            pol_up = got["updates"]
+                            new_up = got["updates"]
+                            if frontier_mem is not None and new_up != pol_up:
+                                frontier_mem.refresh_embeddings(frontier_state)
+                            pol_up = new_up
                         else:
                             net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
                         pol_mt = modified

@@ -254,3 +254,120 @@ def test_h6_frontier_cross_game_and_state_dict_roundtrip(n_buttons, n_sc, n_comp
     assert torch.allclose(fm_loaded.z[:fm.size], fm.z[:fm.size])
     assert torch.allclose(fm_loaded.visits[:fm.size], fm.visits[:fm.size])
     assert torch.allclose(fm_loaded.d_sym_mat[:fm.size, :fm.size], fm.d_sym_mat[:fm.size, :fm.size])
+
+
+def test_refresh_embeddings_eliminates_weight_drift_and_voronoi_discovery_handoff():
+    """Regression falsifiers for Bug 2 (`FrontierMemory`):
+    (a) Weight-drift staleness: perturbing `reach` weights after archive insertion breaks arrival
+        even at the EXACT SAME hidden state `h_goal`; calling `refresh_embeddings(state)` re-encodes
+        all stored `h`, updates `d_sym_mat`, `r_novel`, and active `state.goal_z`, restoring 0-drift
+        arrival immediately (and roundtripping `h`/`h_valid` through `state_dict`).
+    (b) Voronoi-basin arrival: when `r_reach <= d < 1.25 * r_novel`, body arrives iff `assigned == g_id`.
+    (c) Immediate frontier-discovery exploration handoff: when archive is warm (`size >= min_nodes_for_quantile`)
+        and a body discovers a novel high-merit state, `step_bodies(..., discovered=...)` immediately
+        activates `explore_mode=True` for `t_explore` ticks."""
+    torch.manual_seed(23)
+    reach = QuasimetricReachability(d_in=32, d_hid=32, n_components=8, dim_per_component=4).eval()
+    cfg = FrontierConfig(k_max=24, min_nodes_for_quantile=8, t_goal=20, t_explore=4)
+    fm = FrontierMemory(reach, cfg=cfg, device="cpu")
+
+    # Populate archive with stored hidden states `h_batch`
+    h_pool = torch.randn(36, 32) * 3.0
+    z_pool = reach.encode(h_pool)
+    obs0 = fm.observe(z_pool, h_batch=h_pool, utility=torch.rand(36), uncertainty=torch.rand(36))
+    assert fm.size >= 16 and bool(fm.h_valid[:fm.size].all().item())
+    assert obs0["newly_inserted_or_replaced"].sum() == obs0["inserted"] + obs0["replaced"]
+
+    # Assign goals to N=4 bodies
+    N = 4
+    rng = np.random.default_rng(99)
+    st = FrontierBodyState.zeros(N, reach.n_scales, reach.d_q, device="cpu")
+    h_now = torch.randn(N, 32) * 3.0
+    st, _ = fm.step_bodies(st, reach.encode(h_now), np.ones(N, dtype=np.bool_), rng=rng)
+    assert st.has_goal.all()
+    g0 = int(st.goal_idx[0])
+    h_goal0 = fm.h[g0].float().clone()
+
+    # Simulate learner weight reload: substantially perturb reach projection weights!
+    with torch.no_grad():
+        reach.scale_proj.weight.add_(torch.randn_like(reach.scale_proj.weight) * 0.8)
+        reach.scale_proj.bias.add_(torch.randn_like(reach.scale_proj.bias) * 0.8)
+
+    # WITHOUT refresh_embeddings(): even the EXACT same hidden state `h_goal0` has large drift!
+    z_exact_after = reach.encode(h_goal0.unsqueeze(0))
+    d_stale = float(reach.distance(z_exact_after, st.goal_z[0:1]).item())
+    assert d_stale > 1.0, f"Expected non-trivial weight drift before refresh, got {d_stale:.4f}"
+
+    # WITH refresh_embeddings(st): 0-drift exact match & immediate arrival!
+    ref_info = fm.refresh_embeddings(st)
+    assert ref_info["refreshed"] == fm.size and ref_info["goals_updated"] == N
+    assert ref_info["drift_p50"] > 0.5
+    d_fresh = float(reach.distance(z_exact_after, st.goal_z[0:1]).item())
+    assert d_fresh < 1e-4, f"Expected near-zero drift after refresh_embeddings, got {d_fresh:.6f}"
+    # Verify d_sym_mat matches recomputed pairwise distances exactly
+    d_check = fm._sym_pairwise(fm.z[:fm.size], fm.z[:fm.size])
+    d_check.fill_diagonal_(float("inf"))
+    assert torch.allclose(fm.d_sym_mat[:fm.size, :fm.size][torch.isfinite(d_check)], d_check[torch.isfinite(d_check)], atol=1e-4)
+
+    # Walk body 0 to h_goal0 -> arrives cleanly!
+    h_step = h_now.clone()
+    h_step[0] = h_goal0
+    st, fr_arr = fm.step_bodies(st, reach.encode(h_step), np.zeros(N, dtype=np.bool_), rng=rng)
+    assert bool(fr_arr["arrived"][0]) and bool(fr_arr["explore_mode"][0])
+
+    # State dict roundtrip preserves `h` and `h_valid`
+    sd = fm.state_dict()
+    fm_rt = FrontierMemory(reach, cfg=cfg, device="cpu")
+    fm_rt.load_state_dict(sd)
+    assert fm_rt.h is not None and torch.equal(fm_rt.h[:fm.size], fm.h[:fm.size])
+    assert torch.equal(fm_rt.h_valid[:fm.size], fm.h_valid[:fm.size])
+
+    # (b) Voronoi-basin arrival when r_reach <= d < 1.25 * r_novel:
+    # Construct a point between r_reach and 1.25 * r_novel of body 1's goal_z via bisection along a perturbation
+    g1 = int(st.goal_idx[1])
+    z_g1 = st.goal_z[1:2].clone()
+    delta = torch.randn_like(z_g1)
+    lo_s, hi_s = 0.0, 20.0
+    target_d = 1.05 * fm.r_novel  # strictly > r_reach (0.90*r_novel) and < 1.25*r_novel!
+    for _ in range(30):
+        mid = 0.5 * (lo_s + hi_s)
+        dm = float(reach.distance(z_g1 + mid * delta, z_g1).item())
+        if dm < target_d:
+            lo_s = mid
+        else:
+            hi_s = mid
+    z_mid = z_g1 + 0.5 * (lo_s + hi_s) * delta
+    d_mid = float(reach.distance(z_mid, z_g1).item())
+    assert fm.r_reach < d_mid < 1.25 * fm.r_novel
+    z_batch_v = reach.encode(h_step)
+    z_batch_v[1] = z_mid[0]
+    # Wrong assigned node -> must NOT arrive!
+    wrong_asgn = np.full(N, (g1 + 1) % fm.size, dtype=np.int64)
+    st, fr_no = fm.step_bodies(st, z_batch_v, np.zeros(N, dtype=np.bool_), assigned=wrong_asgn, rng=rng)
+    assert not bool(fr_no["arrived"][1])
+    # Matching assigned node -> Voronoi-basin arrival triggers!
+    right_asgn = wrong_asgn.copy()
+    right_asgn[1] = g1
+    st, fr_yes = fm.step_bodies(st, z_batch_v, np.zeros(N, dtype=np.bool_), assigned=right_asgn, rng=rng)
+    assert bool(fr_yes["arrived"][1]) and bool(fr_yes["explore_mode"][1])
+
+    # (c) Immediate frontier-discovery exploration handoff when warm:
+    # Fill archive to capacity, then feed an extreme novel high-merit state on body 2 -> triggers discovered_frontier!
+    fm.observe(torch.randn(32, 3, 32) * 5.0, h_batch=torch.randn(32, 32) * 5.0, utility=torch.zeros(32), uncertainty=torch.zeros(32))
+    assert fm.size == cfg.k_max
+    z_disc = reach.encode(h_step)
+    h_disc = h_step.clone()
+    h_disc[2] = torch.full((32,), -50.0)
+    z_disc[2] = torch.full((reach.n_scales, reach.d_q), -50.0)
+    obs_d = fm.observe(
+        z_disc, h_batch=h_disc,
+        utility=torch.tensor([0.0, 0.0, 1.0, 0.0]),
+        uncertainty=torch.tensor([0.0, 0.0, 1.0, 0.0]),
+        obj_event=torch.tensor([0.0, 0.0, 1.0, 0.0]),
+    )
+    assert bool(obs_d["newly_inserted_or_replaced"][2]) and bool(obs_d["discovered_frontier"][2])
+    st.explore_mode[2] = False
+    st.has_goal[2] = True
+    st, fr_d = fm.step_bodies(st, z_disc, np.zeros(N, dtype=np.bool_), discovered=obs_d["discovered_frontier"], rng=rng)
+    assert bool(fr_d["discovered"][2]) and bool(fr_d["explore_mode"][2]) and not bool(fr_d["arrived"][2])
+    assert int(st.explore_steps[2]) == cfg.t_explore

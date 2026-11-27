@@ -388,6 +388,66 @@ def test_first_tick_transition_0_to_1_not_dropped_falsifier():
     assert float(o4.slot_flow.abs().max()) > 0.05
 
 
+def test_log_flow_breaks_right_skew_pan_ceiling_and_legacy_strict_false_compat():
+    """Regression falsifiers for Bug 1 (One-v7 Leg 1):
+    (a) Right-skewed `pan_r_mag` (CV ~ 1.8, `pan_mean / pan_std < 0.6`) with low 3rd-person `r2_pan`
+        must NOT cap `obs_z` below `obstacle_z_thr` (0.90) during static wall pushes — log-flow +
+        `w_t = 0.55 + 0.45 * w_rot` pushes wall-stall `obs_z` cleanly above +1.2 while open motion stays low.
+    (b) Loading a legacy checkpoint state dict (raw buffers only, missing `log_*` & `has_log_stats`)
+        with `strict=False` works immediately in frozen/eval mode via moment-matched log fallback without
+        mutating `stat_seen`, and lazily calibrates `log_*` on first online/learner calibration."""
+    torch.manual_seed(29)
+    N, M, D, H, W, K = 4, 16, 128, 15, 20, 64
+    lut = build_stick_lut(41, 12)
+    push_cell = int((lut[:, 1] * lut[:, 2]).argmax().item())
+
+    # (a) Load exact SM64 Leg 1 skewed raw buffers (`pan_mean=0.289, pan_var=0.277` -> raw max_z_pan=0.549!)
+    # missing log_* keys to test BOTH right-skew ceiling fix AND strict=False backward-compat simultaneously!
+    ag = CausalAgency(stick_n=41, n_buttons=9, still_cell=12, grid_hw=(H, W)).eval()
+    legacy_sd = {k: v.clone() for k, v in ag.state_dict().items() if not k.startswith(("log_", "has_log"))}
+    legacy_sd["r2_pan"] = torch.tensor(0.0516)
+    legacy_sd["trans_mean"] = torch.tensor(0.5165)
+    legacy_sd["trans_var"] = torch.tensor(0.0327)
+    legacy_sd["pan_mean"] = torch.tensor(0.2891)
+    legacy_sd["pan_var"] = torch.tensor(0.2771)
+    legacy_sd["slot_flow_mean"] = torch.tensor(0.8273)
+    legacy_sd["slot_flow_var"] = torch.tensor(0.0535)
+    legacy_sd["stat_seen"] = torch.tensor(194755, dtype=torch.long)
+    missing, unexpected = ag.load_state_dict(legacy_sd, strict=False)
+    assert "has_log_stats" in missing and len(unexpected) == 0
+    assert float(ag.has_log_stats.item()) == 0.0
+
+    # Run frozen streaming step (update_stats=False): body 0 stuck on wall (tiny jitter), body 1 moving freely
+    st = AgencyState.zeros(N, M, D)
+    wall_tok = torch.randn(1, H, W, K)
+    pad = torch.zeros(N, 10, dtype=torch.uint8)
+    pad[:, 0] = push_cell
+    out = None
+    for t in range(12):
+        tok = torch.randn(N, H, W, K)
+        # Body 0: static wall push with realistic small animation noise (l2_trans ~ 0.12, pan ~ 0.0)
+        tok[0] = wall_tok[0] + 0.08 * torch.randn(H, W, K)
+        out, st = ag.step(
+            st, torch.randn(N, M, D), torch.zeros(N, M, 2), torch.full((N, M, 2), 0.15), pad,
+            tok=tok, lit=torch.ones(N, dtype=torch.bool), first=torch.full((N,), t == 0, dtype=torch.bool),
+            update_stats=False,
+        )
+    assert out is not None
+    assert int(ag.stat_seen.item()) == 194755 and float(ag.has_log_stats.item()) == 0.0, "Frozen mode must not mutate buffers!"
+    assert float(out.obstacle_z[0].item()) > 1.20, f"Log-flow fallback failed to break ceiling: obs_z={out.obstacle_z[0]:.3f}"
+    assert float(out.obstacle_z[1].item()) < 0.30, f"Open motion falsely flagged: obs_z={out.obstacle_z[1]:.3f}"
+
+    # (b) First online update lazily initializes log_* stats cleanly and flips has_log_stats -> 1.0
+    tok_live = torch.randn(N, H, W, K)
+    _, st = ag.step(
+        st, torch.randn(N, M, D), torch.zeros(N, M, 2), torch.full((N, M, 2), 0.15), pad,
+        tok=tok_live, lit=torch.ones(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool),
+        update_stats=True,
+    )
+    assert float(ag.has_log_stats.item()) == 1.0
+    assert torch.isfinite(ag.log_trans_mean) and torch.isfinite(ag.log_pan_mean) and torch.isfinite(ag.log_slot_flow_mean)
+
+
 # ---------------------------------------------------------------------------
 # 7. Real-Time CUDA Graph Zero-Diff Parity & < 1.0 ms Latency (cuda:0 & cuda:1)
 # ---------------------------------------------------------------------------

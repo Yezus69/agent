@@ -2404,11 +2404,18 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                     "slot_flow_mean", "slot_flow_var", "wm_surp_mean", "wm_surp_var",
                     "slot_surp_mean", "slot_surp_var",
                 )
+                log_buf_names = (
+                    "log_trans_mean", "log_trans_var",
+                    "log_pan_mean", "log_pan_var",
+                    "log_slot_flow_mean", "log_slot_flow_var",
+                )
                 saved_bufs = {bn: getattr(ag, bn).clone() for bn in buf_names}
+                saved_log_bufs = {bn: getattr(ag, bn).clone() for bn in log_buf_names}
                 saved_pan_w, saved_r2_pan = ag.pan_w.clone(), ag.r2_pan.clone()
                 prev_patch_seen = int(ag.patch_seen.item())
                 prev_has_pb = float(ag.has_patch_bias.item())
                 prev_has_ss = float(ag.has_slot_stats.item())
+                prev_has_log = float(ag.has_log_stats.item())
 
                 cal_st = ag.calibrate_from_unlabeled(
                     bt["tok"][:, s0:s1],
@@ -2426,22 +2433,30 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                 if m_new < 16:
                     for bn, old_v in saved_bufs.items():
                         getattr(ag, bn).copy_(old_v)
+                    for bn, old_v in saved_log_bufs.items():
+                        getattr(ag, bn).copy_(old_v)
                     ag.pan_w.copy_(saved_pan_w)
                     ag.r2_pan.copy_(saved_r2_pan)
                     ag.stat_seen.fill_(prev_seen)
                     ag.patch_seen.fill_(prev_patch_seen)
                     ag.has_patch_bias.fill_(prev_has_pb)
                     ag.has_slot_stats.fill_(prev_has_ss)
+                    ag.has_log_stats.fill_(prev_has_log)
                 elif prev_seen > 0:
                     alpha = max(0.03, min(0.25, float(m_new) / float(prev_seen + m_new)))
                     for bn, old_v in saved_bufs.items():
                         cur_b = getattr(ag, bn)
                         cur_b.copy_(old_v.lerp(cur_b, alpha))
+                    if prev_has_log >= 0.5:
+                        for bn, old_v in saved_log_bufs.items():
+                            cur_b = getattr(ag, bn)
+                            cur_b.copy_(old_v.lerp(cur_b, alpha))
                     med = ag.patch_act.median().clamp(min=1e-4)
                     ag.hud_w_buf.copy_(torch.sigmoid((ag.patch_act - ag.cfg.hud_ratio * med) / (ag.cfg.hud_slope * med)))
                     ag.has_patch_bias.fill_(1.0 if (prev_has_pb > 0.5 or (prev_patch_seen + m_new) >= 16) else 0.0)
                     if toks is not None:
                         ag.has_slot_stats.fill_(1.0 if (prev_has_ss > 0.5 or (prev_seen + m_new) >= 16) else 0.0)
+                    ag.has_log_stats.fill_(1.0)
                     ag.stat_seen.fill_(prev_seen + m_new)
                     ag.patch_seen.fill_(prev_patch_seen + m_new)
             st_ag["ag_r2_pan"] = float(ag.r2_pan.item())

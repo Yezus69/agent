@@ -62,8 +62,8 @@ class FrontierConfig:
     k_max: int = 512
     novel_quantile: float = 0.25          # Adaptive quantile of archive nearest-neighbor distances
     stream_floor_quantile: float = 0.04   # Scale-invariant camera-turn floor while archive fills
-    reach_ratio: float = 0.70             # Arrival threshold r_reach = reach_ratio * r_novel
-    t_goal: int = 150                     # Max ticks pursuing a goal before timeout (15s @ 10Hz)
+    reach_ratio: float = 0.90             # Arrival threshold r_reach = reach_ratio * r_novel
+    t_goal: int = 200                     # Max ticks pursuing a goal before timeout (20s @ 10Hz)
     t_explore: int = 40                   # Ticks in frontier-exploration mode on arrival (4s @ 10Hz)
     ema_decay: float = 0.15               # EMA rate for node utility/uncertainty/obj_near updates
     r_ema: float = 0.10                   # EMA smoothing for adaptive r_novel & stream scale
@@ -75,7 +75,7 @@ class FrontierConfig:
     w_util: float = 0.5
     w_obj: float = 0.8
     # Intermediate-horizon reachability sweet spot (scale-invariant quantile of d(z_now, z_m))
-    sweet_q: float = 0.55
+    sweet_q: float = 0.25
     sweet_sigma: float = 0.35
     select_temp: float = 0.50
     # Retention/eviction priority weights (protects isolated rare frontier & high-unc/util/event nodes)
@@ -175,6 +175,11 @@ class FrontierMemory:
 
         # Archive node buffers (strictly pixel-sensed, zero telemetry)
         self.z = torch.zeros(self.k_max, self.n_scales, self.d_q, device=dev, dtype=torch.float32)
+        self.d_h: int = int(getattr(self.reach, "d_in", 0))
+        self.h: torch.Tensor | None = (
+            torch.zeros(self.k_max, self.d_h, device=dev, dtype=torch.float16) if self.d_h > 0 else None
+        )
+        self.h_valid = torch.zeros(self.k_max, device=dev, dtype=torch.bool)
         self.sc_sig = torch.zeros(self.k_max, self.n_sc, device=dev, dtype=torch.float32)
         self.sc_seen = torch.zeros(self.k_max, device=dev, dtype=torch.bool)
         self.visits = torch.zeros(self.k_max, device=dev, dtype=torch.float32)
@@ -223,6 +228,21 @@ class FrontierMemory:
                 f"got {tuple(z.shape)}"
             )
         return zf
+
+    def _format_h(self, h: torch.Tensor | None, b: int) -> torch.Tensor | None:
+        if h is None:
+            return None
+        hf = h.detach().to(device=self.device, dtype=torch.float16)
+        if hf.ndim == 1:
+            hf = hf.unsqueeze(0)
+        if hf.shape[0] != b:
+            raise ValueError(f"Expected h_batch batch {b}, got {hf.shape[0]}")
+        if self.h is None:
+            self.d_h = int(hf.shape[-1])
+            self.h = torch.zeros(self.k_max, self.d_h, device=self.device, dtype=torch.float16)
+        elif hf.shape[-1] != self.d_h:
+            raise ValueError(f"Expected h_batch dim {self.d_h}, got {hf.shape[-1]}")
+        return hf
 
     def _format_sc(self, sc: torch.Tensor | None, b: int) -> torch.Tensor | None:
         if sc is None:
@@ -366,8 +386,14 @@ class FrontierMemory:
         sc_i: torch.Tensor | None,
         parent_i: int,
         d_to_existing: torch.Tensor | None = None,
+        h_i: torch.Tensor | None = None,
     ) -> None:
         self.z[slot].copy_(z_i)
+        if h_i is not None and self.h is not None:
+            self.h[slot].copy_(h_i)
+            self.h_valid[slot] = True
+        else:
+            self.h_valid[slot] = False
         self.visits[slot] = 1.0
         self.utility[slot] = u_i
         self.uncertainty[slot] = unc_i
@@ -401,26 +427,111 @@ class FrontierMemory:
         unc_i: float,
         obj_i: float,
         sc_i: torch.Tensor | None,
+        h_i: torch.Tensor | None = None,
+        sc_seen_hint: bool | None = None,
+        h_valid_hint: bool | None = None,
     ) -> None:
         a = self.cfg.ema_decay
         self.visits[slot] += 1.0
         self.utility[slot] = (1.0 - a) * self.utility[slot] + a * u_i
         self.uncertainty[slot] = (1.0 - a) * self.uncertainty[slot] + a * unc_i
-        # obj_near spikes cleanly on positive event proximity and decays slowly
-        self.obj_near[slot] = max(float(self.obj_near[slot].item()) * (1.0 - 0.25 * a), (1.0 - a) * float(self.obj_near[slot].item()) + a * obj_i)
+        # obj_near spikes cleanly on positive event proximity and decays slowly (zero CPU sync!)
+        prev_obj = self.obj_near[slot]
+        self.obj_near[slot] = torch.maximum(prev_obj * (1.0 - 0.25 * a), (1.0 - a) * prev_obj + a * obj_i)
         self.last_step[slot] = self.step_count
         if sc_i is not None:
-            if bool(self.sc_seen[slot].item()):
+            seen_now = bool(self.sc_seen[slot].item()) if sc_seen_hint is None else sc_seen_hint
+            if seen_now:
                 self.sc_sig[slot].lerp_(sc_i, a)
             else:
                 self.sc_sig[slot].copy_(sc_i)
                 self.sc_seen[slot] = True
+        if h_i is not None and self.h is not None:
+            hv_now = bool(self.h_valid[slot].item()) if h_valid_hint is None else h_valid_hint
+            if not hv_now:
+                self.h[slot].copy_(h_i)
+                self.h_valid[slot] = True
+
+    @torch.no_grad()
+    def refresh_embeddings(
+        self,
+        state: FrontierBodyState | None = None,
+        *,
+        frozen: bool = False,
+    ) -> dict[str, Any]:
+        """Re-encode stored archive hidden states `self.h[:size]` under updated `self.reach` weights.
+
+        Eliminates quasimetric weight-drift staleness after policy reloads by refreshing `self.z`,
+        recomputing exact `self.d_sym_mat`, snapping `r_novel` to the new geometry, and updating
+        active `state.goal_z` for all bodies pursuing an archive node.
+        """
+        self._guard_not_frozen(frozen)
+        m = self.size
+        if m == 0 or self.h is None:
+            return {
+                "refreshed": 0,
+                "goals_updated": 0,
+                "size": m,
+                "r_novel": self.r_novel,
+                "r_reach": self.r_reach,
+                "drift_p50": 0.0,
+            }
+        idx_ref = torch.nonzero(self.h_valid[:m], as_tuple=False).squeeze(-1)
+        n_ref = int(idx_ref.numel())
+        drift_p50 = 0.0
+        if n_ref > 0:
+            try:
+                p_dtype = next(self.reach.parameters()).dtype
+            except StopIteration:
+                p_dtype = torch.float32
+            h_in = self.h[idx_ref].to(device=self.device, dtype=p_dtype)
+            z_old = self.z[idx_ref].clone()
+            z_new = self.reach.encode(h_in).float()
+            d_drift = self.reach.distance(z_old, z_new)
+            drift_p50 = float(torch.median(d_drift).item())
+            self.z[idx_ref] = z_new
+
+        self.d_sym_mat.fill_(float("inf"))
+        if m >= 2:
+            d_all = self._sym_pairwise(self.z[:m], self.z[:m])
+            d_all.fill_diagonal_(float("inf"))
+            self.d_sym_mat[:m, :m].copy_(d_all)
+            # Snap stream scale & adaptive radius immediately to the refreshed geometry (zero stale EMA lag)
+            pos = d_all[torch.isfinite(d_all) & (d_all > 1e-6)]
+            if pos.numel() >= 4:
+                self._stream_floor = float(torch.quantile(pos, self.cfg.stream_floor_quantile).item())
+                self._stream_median = float(torch.quantile(pos, 0.50).item())
+            else:
+                self._stream_floor = 0.0
+                self._stream_median = 0.0
+            self.r_novel = 0.0
+            self._refresh_radius()
+
+        goals_updated = 0
+        if state is not None and m > 0:
+            upd_mask = state.has_goal & (state.goal_idx >= 0) & (state.goal_idx < m)
+            upd_idx = np.flatnonzero(upd_mask)
+            if len(upd_idx) > 0:
+                upd_t = torch.as_tensor(upd_idx, device=self.device, dtype=torch.long)
+                gidx_t = torch.as_tensor(state.goal_idx[upd_idx], device=self.device, dtype=torch.long)
+                state.goal_z[upd_t] = self.z[gidx_t]
+                goals_updated = int(len(upd_idx))
+
+        return {
+            "refreshed": n_ref,
+            "goals_updated": goals_updated,
+            "size": m,
+            "r_novel": self.r_novel,
+            "r_reach": self.r_reach,
+            "drift_p50": drift_p50,
+        }
 
     @torch.no_grad()
     def observe(
         self,
         z_batch: torch.Tensor,
         *,
+        h_batch: torch.Tensor | None = None,
         utility: torch.Tensor | np.ndarray | None = None,
         uncertainty: torch.Tensor | np.ndarray | None = None,
         obj_event: torch.Tensor | np.ndarray | None = None,
@@ -444,8 +555,20 @@ class FrontierMemory:
         zf = self._format_z(z_batch)
         B = zf.shape[0]
         assigned = np.full(B, -1, dtype=np.int64)
+        newly_admitted = np.zeros(B, dtype=np.bool_)
+        discovered_frontier = np.zeros(B, dtype=np.bool_)
         if B == 0:
-            return {"assigned": assigned, "inserted": 0, "replaced": 0, "merged": 0, "size": self.size, "r_novel": self.r_novel}
+            return {
+                "assigned": assigned,
+                "newly_inserted_or_replaced": newly_admitted,
+                "discovered_frontier": discovered_frontier,
+                "inserted": 0,
+                "replaced": 0,
+                "merged": 0,
+                "size": self.size,
+                "r_novel": self.r_novel,
+                "r_reach": self.r_reach,
+            }
 
         if valid_mask is not None:
             vm = torch.as_tensor(valid_mask, device=self.device, dtype=torch.bool).reshape(B)
@@ -454,9 +577,21 @@ class FrontierMemory:
         valid_idx = torch.nonzero(vm, as_tuple=False).squeeze(-1)
         n_val = int(valid_idx.numel())
         if n_val == 0:
-            return {"assigned": assigned, "inserted": 0, "replaced": 0, "merged": 0, "size": self.size, "r_novel": self.r_novel}
+            return {
+                "assigned": assigned,
+                "newly_inserted_or_replaced": newly_admitted,
+                "discovered_frontier": discovered_frontier,
+                "inserted": 0,
+                "replaced": 0,
+                "merged": 0,
+                "size": self.size,
+                "r_novel": self.r_novel,
+                "r_reach": self.r_reach,
+            }
 
         zv = zf[valid_idx]
+        h_all = self._format_h(h_batch, B)
+        hv = None if h_all is None else h_all[valid_idx]
         uv = torch.zeros(n_val, device=self.device) if utility is None else torch.as_tensor(utility, device=self.device, dtype=torch.float32).reshape(B)[valid_idx]
         uncv = torch.zeros(n_val, device=self.device) if uncertainty is None else torch.as_tensor(uncertainty, device=self.device, dtype=torch.float32).reshape(B)[valid_idx]
         objv = torch.zeros(n_val, device=self.device) if obj_event is None else torch.as_tensor(obj_event, device=self.device, dtype=torch.float32).reshape(B)[valid_idx]
@@ -479,6 +614,7 @@ class FrontierMemory:
             d_mat = self._sym_pairwise(zv, self.z[:self.size])  # [n_val, size]
             nn_d, nn_idx = d_mat.min(dim=1)
         else:
+            d_mat = None
             nn_d = torch.full((n_val,), float("inf"), device=self.device)
             nn_idx = torch.zeros(n_val, device=self.device, dtype=torch.long)
 
@@ -505,15 +641,27 @@ class FrontierMemory:
 
         near_pos = torch.nonzero(near_mask, as_tuple=False).squeeze(-1)
         if near_pos.numel() > 0:
+            near_pos_cpu = near_pos.cpu().tolist()
             v_idx_cpu = valid_idx[near_pos].cpu().numpy()
             tgt_cpu = nn_idx[near_pos].cpu().numpy()
             u_cpu = uv[near_pos].cpu().tolist()
             unc_cpu = uncv[near_pos].cpu().tolist()
             obj_cpu = objv[near_pos].cpu().tolist()
+            sc_seen_cpu = self.sc_seen[:self.size].cpu().numpy() if scv is not None else None
+            h_valid_cpu = self.h_valid[:self.size].cpu().numpy() if hv is not None else None
             for j, (orig_i, slot, u_val, unc_val, obj_val) in enumerate(zip(v_idx_cpu, tgt_cpu, u_cpu, unc_cpu, obj_cpu)):
-                sc_i = None if scv is None else scv[int(near_pos[j].item())]
-                self._merge_node(int(slot), u_val, unc_val, obj_val, sc_i)
-                assigned[int(orig_i)] = int(slot)
+                p_j = near_pos_cpu[j]
+                sl_i = int(slot)
+                sc_i = None if scv is None else scv[p_j]
+                h_i = None if hv is None else hv[p_j]
+                sc_hint = None if sc_seen_cpu is None else bool(sc_seen_cpu[sl_i])
+                hv_hint = None if h_valid_cpu is None else bool(h_valid_cpu[sl_i])
+                self._merge_node(sl_i, u_val, unc_val, obj_val, sc_i, h_i=h_i, sc_seen_hint=sc_hint, h_valid_hint=hv_hint)
+                if sc_seen_cpu is not None and sc_i is not None:
+                    sc_seen_cpu[sl_i] = True
+                if h_valid_cpu is not None and h_i is not None:
+                    h_valid_cpu[sl_i] = True
+                assigned[int(orig_i)] = sl_i
                 merged += 1
 
         # 2. Greedy novelty-first admission for uncovered candidates (prevents intra-batch clones!)
@@ -526,75 +674,122 @@ class FrontierMemory:
                 novel_pos = novel_pos[order]
 
             new_slots: list[int] = []
-            for p_t in novel_pos.tolist():
+            # Cache eviction priority tensors across candidates in this batch (invalidated only on replacement!)
+            cached_keep: tuple[torch.Tensor, torch.Tensor, float] | None = None
+            novel_pos_cpu = novel_pos.cpu().tolist()
+            u_nov_cpu = uv[novel_pos].cpu().tolist()
+            unc_nov_cpu = uncv[novel_pos].cpu().tolist()
+            obj_nov_cpu = objv[novel_pos].cpu().tolist()
+            par_nov_cpu = parv[novel_pos].cpu().tolist()
+            orig_nov_cpu = valid_idx[novel_pos].cpu().tolist()
+            nn_d_nov_cpu = nn_d[novel_pos].cpu().tolist()
+            nn_idx_nov_cpu = nn_idx[novel_pos].cpu().tolist()
+            hi_nov_cpu = high_sig[novel_pos].cpu().tolist()
+
+            for j_nov, p_t in enumerate(novel_pos_cpu):
                 z_i = zv[p_t]
-                u_val = float(uv[p_t].item())
-                unc_val = float(uncv[p_t].item())
-                obj_val = float(objv[p_t].item())
+                h_i = None if hv is None else hv[p_t]
+                u_val = u_nov_cpu[j_nov]
+                unc_val = unc_nov_cpu[j_nov]
+                obj_val = obj_nov_cpu[j_nov]
                 sc_i = None if scv is None else scv[p_t]
-                par_i = int(parv[p_t].item())
-                orig_i = int(valid_idx[p_t].item())
+                par_i = par_nov_cpu[j_nov]
+                orig_i = orig_nov_cpu[j_nov]
 
                 # Re-check against any newly added/replaced nodes in this same batch
-                cur_d_min = float(nn_d[p_t].item()) if self.size > 0 else float("inf")
-                cur_nn = int(nn_idx[p_t].item()) if self.size > 0 else -1
+                cur_d_min = nn_d_nov_cpu[j_nov] if self.size > 0 else float("inf")
+                cur_nn = nn_idx_nov_cpu[j_nov] if self.size > 0 else -1
+                d_new: torch.Tensor | None = None
+                new_idx_t: torch.Tensor | None = None
                 if new_slots:
                     new_idx_t = torch.tensor(new_slots, device=self.device, dtype=torch.long)
                     d_new = self._sym_pairwise(z_i.unsqueeze(0), self.z[new_idx_t]).squeeze(0)
                     min_new_v, min_new_pos = d_new.min(dim=0)
-                    if float(min_new_v.item()) < cur_d_min:
-                        cur_d_min = float(min_new_v.item())
+                    min_new_f = float(min_new_v.item())
+                    if min_new_f < cur_d_min:
+                        cur_d_min = min_new_f
                         cur_nn = int(new_slots[int(min_new_pos.item())])
 
                 r_cur = self.r_novel if self.r_novel > 0.0 else self._stream_floor
-                is_hi = bool(high_sig[p_t].item())
+                is_hi = bool(hi_nov_cpu[j_nov])
                 r_dup = (0.50 * r_cur) if (is_hi and self.size >= self.cfg.min_nodes_for_quantile) else r_cur
                 if self.size > 0 and r_dup > 0.0 and cur_d_min <= r_dup:
-                    self._merge_node(cur_nn, u_val, unc_val, obj_val, sc_i)
+                    self._merge_node(cur_nn, u_val, unc_val, obj_val, sc_i, h_i=h_i)
                     assigned[orig_i] = cur_nn
                     merged += 1
                     continue
 
                 # Admit genuinely novel frontier state (with intrinsic-merit priority eviction at capacity)
+                was_warm = self.size >= self.cfg.min_nodes_for_quantile
+                did_replace = False
+                is_major_frontier = False
                 if self.size < self.k_max:
                     slot = self.size
                     self.size += 1
                     inserted += 1
-                    self._write_node(slot, z_i, u_val, unc_val, obj_val, sc_i, par_i)
+                    self._write_node(slot, z_i, u_val, unc_val, obj_val, sc_i, par_i, h_i=h_i)
+                    cached_keep = None
+                    if was_warm and (obj_val >= 1.0 or (is_hi and r_cur > 0.0 and cur_d_min > 1.50 * r_cur)):
+                        is_major_frontier = True
                 else:
-                    d_to_all = self._sym_pairwise(z_i.unsqueeze(0), self.z[:self.size]).squeeze(0)
+                    # Reuse precomputed `d_mat[p_t]` (patching only the few `new_slots` changed this batch!)
+                    if d_mat is not None and d_mat.shape[1] == self.size:
+                        d_to_all = d_mat[p_t].clone()
+                        if d_new is not None and new_idx_t is not None:
+                            d_to_all[new_idx_t] = d_new
+                    else:
+                        d_to_all = self._sym_pairwise(z_i.unsqueeze(0), self.z[:self.size]).squeeze(0)
                     k_iso = min(max(1, int(self.cfg.iso_k)), self.size)
                     cand_knn = float(d_to_all.topk(k_iso, largest=False).values.mean().item())
-                    keep_s, knn_all = self._keep_scores()
+                    if cached_keep is None:
+                        keep_s, knn_all = self._keep_scores()
+                        q85_knn = float(torch.quantile(knn_all, 0.85).item())
+                        cached_keep = (keep_s, knn_all, q85_knn)
+                    else:
+                        keep_s, knn_all, q85_knn = cached_keep
                     slot = int(torch.argmin(keep_s).item())
                     v_knn = float(knn_all[slot].item())
                     m = self.size
                     cfg = self.cfg
                     # Compare ONLY intrinsic frontier merit (isolation + utility + uncertainty + obj_near),
                     # never giving new low-value candidates a free `visits==1` rarity bonus over existing frontier!
-                    c_iso = float((knn_all < cand_knn).float().mean().item())
-                    c_util = float((self.utility[:m] < u_val).float().mean().item())
-                    c_unc = float((self.uncertainty[:m] < unc_val).float().mean().item())
-                    c_obj = float((self.obj_near[:m] < obj_val).float().mean().item())
-                    v_iso = float((knn_all < v_knn).float().mean().item())
-                    v_util = float((self.utility[:m] < float(self.utility[slot].item())).float().mean().item())
-                    v_unc = float((self.uncertainty[:m] < float(self.uncertainty[slot].item())).float().mean().item())
-                    v_obj = float((self.obj_near[:m] < float(self.obj_near[slot].item())).float().mean().item())
+                    # Vectorized 8-stat comparison in ONE GPU-to-CPU pull!
+                    stats_t = torch.stack([
+                        (knn_all < cand_knn).float().mean(),
+                        (self.utility[:m] < u_val).float().mean(),
+                        (self.uncertainty[:m] < unc_val).float().mean(),
+                        (self.obj_near[:m] < obj_val).float().mean(),
+                        (knn_all < v_knn).float().mean(),
+                        (self.utility[:m] < self.utility[slot]).float().mean(),
+                        (self.uncertainty[:m] < self.uncertainty[slot]).float().mean(),
+                        (self.obj_near[:m] < self.obj_near[slot]).float().mean(),
+                    ]).cpu().tolist()
+                    c_iso, c_util, c_unc, c_obj, v_iso, v_util, v_unc, v_obj = stats_t
                     cand_merit = cfg.evict_iso_w * c_iso + cfg.evict_util_w * c_util + cfg.evict_unc_w * c_unc + cfg.evict_obj_w * c_obj
                     v_merit = cfg.evict_iso_w * v_iso + cfg.evict_util_w * v_util + cfg.evict_unc_w * v_unc + cfg.evict_obj_w * v_obj
                     expands_cov = (cur_d_min > r_cur) and (cand_knn > v_knn * 1.08)
                     beats_frontier = is_hi and (cand_merit > v_merit + 0.65) and (cand_knn >= v_knn * 0.70)
                     if not (expands_cov or beats_frontier):
                         nearest_now = int(torch.argmin(d_to_all).item())
-                        self._merge_node(nearest_now, u_val, unc_val, obj_val, sc_i)
+                        self._merge_node(nearest_now, u_val, unc_val, obj_val, sc_i, h_i=h_i)
                         assigned[orig_i] = nearest_now
                         merged += 1
                         continue
                     replaced += 1
-                    self._write_node(slot, z_i, u_val, unc_val, obj_val, sc_i, par_i, d_to_existing=d_to_all)
+                    did_replace = True
+                    self._write_node(slot, z_i, u_val, unc_val, obj_val, sc_i, par_i, d_to_existing=d_to_all, h_i=h_i)
+                    cached_keep = None
+                    # Trigger immediate discovery handoff ONLY on genuinely rare, high-merit frontiers
+                    # (direct objective event OR top-15% archive isolation + high intrinsic merit),
+                    # preventing routine archive refreshes from interrupting normal goal pursuit!
+                    if was_warm and (obj_val >= 1.0 or (is_hi and cand_knn >= q85_knn and cur_d_min > 1.20 * r_cur)):
+                        is_major_frontier = True
 
                 new_slots.append(slot)
                 assigned[orig_i] = slot
+                newly_admitted[orig_i] = True
+                if is_major_frontier:
+                    discovered_frontier[orig_i] = True
 
                 # Keep r_novel live as archive grows through bootstrap / eviction
                 if self.size >= self.cfg.min_nodes_for_quantile and (inserted + replaced) % 8 == 0:
@@ -607,6 +802,8 @@ class FrontierMemory:
 
         return {
             "assigned": assigned,
+            "newly_inserted_or_replaced": newly_admitted,
+            "discovered_frontier": discovered_frontier,
             "inserted": inserted,
             "replaced": replaced,
             "merged": merged,
@@ -747,6 +944,8 @@ class FrontierMemory:
         *,
         sc_now: torch.Tensor | np.ndarray | None = None,
         died: torch.Tensor | np.ndarray | None = None,
+        assigned: np.ndarray | torch.Tensor | None = None,
+        discovered: np.ndarray | torch.Tensor | None = None,
         rng: np.random.Generator | torch.Generator | None = None,
         frozen: bool = False,
     ) -> tuple[FrontierBodyState, dict[str, Any]]:
@@ -755,11 +954,15 @@ class FrontierMemory:
         Lifecycle for each body `i`:
         - `first[i]`: session start -> clear explore mode and assign a reachable frontier goal.
         - `died[i] & ~first[i]`: natural respawn -> exit explore mode, assign/keep a frontier
-          goal so `GoalPolicyHead` naturally walks back out to the frontier (zero savestates!).
+          goal so `GoalPolicyHead` naturally returns to the frontier (zero savestates!).
         - `GOAL_REACHING`: track asymmetric `d(z_now[i], goal_z[i])`.
-            * Arrival (`d < r_reach`): log reach success, switch body `i` to `explore_mode=True`
-              for `T_explore` ticks (clean handoff to Breakthrough C interactive probes!).
+            * Arrival (`d < r_reach` OR Voronoi-basin match `assigned == g_id` with `d < 1.25 * r_novel`):
+              log reach success, switch body `i` to `explore_mode=True` for `T_explore` ticks
+              (clean handoff to Breakthrough C interactive probes!).
             * Timeout (`goal_steps >= T_goal`): log reach attempt (unreached), pick a new goal.
+        - `DISCOVERY_HANDOFF`: when archive is warm (`size >= min_nodes_for_quantile`) and `discovered[i]`
+          is True, immediately enter `explore_mode=True` for `T_explore` ticks on the newly discovered
+          high-merit frontier state.
         - `FRONTIER_EXPLORE`: count down `explore_steps`; upon expiry, return to `GOAL_REACHING`
           and select a new frontier goal.
         """
@@ -771,9 +974,15 @@ class FrontierMemory:
             died_np = np.asarray(died.detach().cpu().numpy() if torch.is_tensor(died) else died, dtype=np.bool_).reshape(N)
         else:
             died_np = np.zeros(N, dtype=np.bool_)
+        asgn_np = (
+            None
+            if assigned is None
+            else np.asarray(assigned.detach().cpu().numpy() if torch.is_tensor(assigned) else assigned, dtype=np.int64).reshape(N)
+        )
 
         arrived = np.zeros(N, dtype=np.bool_)
         timed_out = np.zeros(N, dtype=np.bool_)
+        discovered_out = np.zeros(N, dtype=np.bool_)
         d_to_goal = np.full(N, np.nan, dtype=np.float32)
 
         # 1. Handle session hard resets (`first`) and natural deaths (`died & ~first`)
@@ -797,9 +1006,11 @@ class FrontierMemory:
                 state.explore_steps[done_exp] = 0
                 state.has_goal[done_exp] = False
 
-        # 3. Check arrival / timeout for bodies currently in goal-reaching mode
+        # 3. Check arrival (radius OR Voronoi-basin) / timeout for bodies currently in goal-reaching mode
         active_idx = np.flatnonzero(state.has_goal & ~state.explore_mode)
         r_reach = self.r_reach
+        r_base = self.r_novel if self.r_novel > 0.0 else self._stream_floor
+        r_voronoi = 1.25 * max(r_base, 1e-6)
         if len(active_idx) > 0:
             act_t = torch.as_tensor(active_idx, device=self.device, dtype=torch.long)
             d_act = self.reach.distance(zf[act_t], state.goal_z[act_t]).detach().cpu().numpy()
@@ -808,7 +1019,14 @@ class FrontierMemory:
 
             for loc, bi in enumerate(active_idx):
                 g_id = int(state.goal_idx[bi])
-                if d_act[loc] < r_reach:
+                in_radius = d_act[loc] < r_reach
+                in_voronoi = (
+                    asgn_np is not None
+                    and g_id >= 0
+                    and int(asgn_np[bi]) == g_id
+                    and d_act[loc] < r_voronoi
+                )
+                if in_radius or in_voronoi:
                     self.record_reach_outcome(g_id, True)
                     arrived[bi] = True
                     state.has_goal[bi] = False
@@ -821,6 +1039,20 @@ class FrontierMemory:
                     state.has_goal[bi] = False
                     state.goal_steps[bi] = 0
                     state.goal_idx[bi] = -1
+
+        # 3b. Immediate frontier-discovery exploration handoff when archive is warm
+        if discovered is not None and self.size >= self.cfg.min_nodes_for_quantile:
+            disc_np = np.asarray(
+                discovered.detach().cpu().numpy() if torch.is_tensor(discovered) else discovered, dtype=np.bool_
+            ).reshape(N)
+            trig_disc = disc_np & ~reset_mask & ~state.explore_mode & ~arrived
+            if trig_disc.any():
+                discovered_out[trig_disc] = True
+                state.explore_mode[trig_disc] = True
+                state.explore_steps[trig_disc] = self.cfg.t_explore
+                state.has_goal[trig_disc] = False
+                state.goal_steps[trig_disc] = 0
+                state.goal_idx[trig_disc] = -1
 
         # 4. Assign new frontier goals to bodies needing one
         need_idx = np.flatnonzero(~state.has_goal & ~state.explore_mode)
@@ -844,6 +1076,7 @@ class FrontierMemory:
             "active_goal_mask": state.has_goal.copy(),
             "explore_mode": state.explore_mode.copy(),
             "arrived": arrived,
+            "discovered": discovered_out,
             "timed_out": timed_out,
             "d_to_goal": d_to_goal,
             "r_novel": self.r_novel,
@@ -893,6 +1126,8 @@ class FrontierMemory:
             "stream_floor": self._stream_floor,
             "stream_median": self._stream_median,
             "z": self.z[:m].detach().cpu(),
+            "h": None if self.h is None else self.h[:m].detach().cpu(),
+            "h_valid": self.h_valid[:m].detach().cpu(),
             "sc_sig": self.sc_sig[:m].detach().cpu(),
             "sc_seen": self.sc_seen[:m].detach().cpu(),
             "visits": self.visits[:m].detach().cpu(),
@@ -918,8 +1153,21 @@ class FrontierMemory:
         self._stream_floor = float(state.get("stream_floor", 0.0))
         self._stream_median = float(state.get("stream_median", 0.0))
         self.d_sym_mat.fill_(float("inf"))
+        self.h_valid.zero_()
         if m > 0:
             self.z[:m].copy_(state["z"][:m].to(self.device))
+            h_sd = state.get("h")
+            if h_sd is not None:
+                if self.h is None:
+                    self.d_h = int(h_sd.shape[-1])
+                    self.h = torch.zeros(self.k_max, self.d_h, device=self.device, dtype=torch.float16)
+                if h_sd.shape[-1] == self.d_h:
+                    self.h[:m].copy_(h_sd[:m].to(device=self.device, dtype=torch.float16))
+                    hv_sd = state.get("h_valid")
+                    if hv_sd is not None:
+                        self.h_valid[:m].copy_(hv_sd[:m].to(device=self.device, dtype=torch.bool))
+                    else:
+                        self.h_valid[:m] = True
             self.sc_sig[:m].copy_(state["sc_sig"][:m].to(self.device))
             self.sc_seen[:m].copy_(state["sc_seen"][:m].to(self.device))
             self.visits[:m].copy_(state["visits"][:m].to(self.device))
