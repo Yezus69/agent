@@ -771,3 +771,389 @@ def test_real_leg2_rt_latency_under_1ms_and_ood_epistemic_separation():
     p95 = float(np.percentile(times_ms, 95))
     assert p50 < 1.0, f"H5 RT latency p50={p50:.3f} ms >= 1.0 ms!"
     assert p95 < 1.0, f"H5 RT latency p95={p95:.3f} ms >= 1.0 ms!"
+
+
+# ---------------------------------------------------------------------------
+# 10. One-v7 Breakthrough C: Zero Multi-Button Mashing, Coherent Mode 1 & Mode 2 Probes,
+#     Goal-Aware & Obstacle-Aware GumbelPlanner Falsifiers + Real One-v6 Multi-GPU Gate
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64
+        (41, 8, 12, [True, True, True, False, False, False, False, False]),        # Doom
+        (17, 4, 8, [True, True, False, True]),                                     # Custom
+    ],
+)
+def test_zero_multi_button_mashing_invariant_planner_and_explorer(stick_n, n_buttons, still, mask):
+    """Falsifier: BOTH `GumbelPlanner` root candidates AND `EpistemicExplorer` probes MUST enforce
+    `<= 1` simultaneous action button (0.0% multi-button mashing!) and `0.0%` masked/meta buttons."""
+    torch.manual_seed(101)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    am = np.array(mask, dtype=bool)
+    masked_cols = [i for i, m in enumerate(mask) if not m]
+    active_cols = [i for i, m in enumerate(mask) if m]
+
+    # 1. Planner root candidates: strictly <= 1 button per candidate, 0 masked buttons!
+    planner = GumbelPlanner(net, cfg=GumbelConfig(k_root=8, k_stick_root=4), action_mask=am)
+    planner.sync_fast_cache(dtype=torch.float32)
+    lg = torch.randn(24, stick_n + n_buttons + 1)
+    _, _, btn_vec, _ = planner._build_root_candidates(lg, torch.float32)
+    assert (btn_vec.sum(dim=-1) <= 1.0 + 1e-6).all(), "Planner generated multi-button chord (>1 btn)!"
+    for col in masked_cols:
+        assert (btn_vec[..., col] == 0.0).all(), f"Planner generated masked/meta button col={col}!"
+
+    # 2. Explorer probes (Mode 1 + Mode 2): strictly <= 1 button, 0 masked buttons, full single-button cycling!
+    N = 4
+    exp = EpistemicExplorer(
+        net, N,
+        cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, trigger_z=-10.0, cooldown_ticks=0, burst_min=2, burst_max=3),
+        action_mask=am,
+        seed=17,
+    )
+    pad = np.zeros((N, 1 + n_buttons), dtype=np.uint8)
+    pad[:, 0] = still
+    mu = np.full((N, stick_n + n_buttons + 1), 0.05, dtype=np.float32)
+    seen_single = set()
+    active_ticks = 0
+    for t in range(40):
+        ag = {
+            "obstacle_z": np.array([2.5, 0.0, 0.0, 0.0], dtype=np.float32),
+            "blocked_dir": np.array([[0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32),
+            "has_dynamic_entity": np.array([False, True, False, False], dtype=bool),
+            "entity_u_bearing": np.array([0.0, 0.6, 0.0, 0.0], dtype=np.float32),
+        }
+        out_p, _, _, info = exp.step(
+            torch.randn(N, 64), pad, pad, np.zeros(N, bool), mu,
+            np.full(N, t == 0), np.ones(N, bool),
+            agency_info=ag, frontier_arrived=np.array([False, False, t % 5 == 0, False]),
+        )
+        for i in np.flatnonzero(info["active"]):
+            active_ticks += 1
+            bs = int(out_p[i, 1:].sum())
+            assert bs <= 1, f"Multi-button mash detected (sum={bs}) on tick {t} body {i}!"
+            for col in masked_cols:
+                assert out_p[i, 1 + col] == 0, f"Masked/meta button {col} pressed in probe!"
+            if bs == 1:
+                seen_single.add(int(np.flatnonzero(out_p[i, 1:])[0]))
+    assert active_ticks >= 40
+    assert seen_single == set(active_cols), f"Single-button cycling missed active buttons: seen={seen_single} vs {set(active_cols)}"
+
+
+def test_explorer_mode1_obstacle_detour_probe_falsifier():
+    """Falsifier: sustained `CausalAgency` static-obstacle flag triggers Mode 1 Detour Probe with:
+    - ZERO buttons pressed on 100% of detour ticks;
+    - coherent 4..8 tick orthogonal/away stick arc (`dot(detour, blocked_dir) <= 0.25`);
+    - alternating left/right detour arcs across consecutive obstacle encounters;
+    - exact `DRAWN`/`HELD` `forced()` off-policy contract."""
+    torch.manual_seed(31)
+    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
+    am = np.array([True, True, True, False, False, False, False, False, False])
+    cfg = ExplorerConfig(
+        lag_ticks=3, warmup_ticks=4, trigger_z=50.0,  # disable uncertainty trigger so ONLY Mode 1 can fire!
+        obstacle_z_thr=1.0, obstacle_min_streak=3, detour_min=4, detour_max=6, cooldown_ticks=1,
+    )
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(41, 12).numpy()
+    push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
+
+    exp = EpistemicExplorer(net, 3, cfg=cfg, action_mask=am, seed=5)
+    # Body 0: pushing into wall; Body 1: pushing unobstructed; Body 2: deliberately STILL (must never detour!)
+    pad = np.zeros((3, 10), dtype=np.uint8)
+    pad[0, 0] = push_cell
+    pad[1, 0] = push_cell
+    pad[2, 0] = 12
+    mu = np.full((3, 51), 0.02, dtype=np.float32)
+    mu[:, 50] = 0.25
+
+    detour_ticks_b0 = 0
+    detour_ux_starts = []
+    detour_runs = []
+    cur_run = 0
+    for t in range(45):
+        ag = {
+            "obstacle_z": np.array([2.2, 0.0, 2.2], dtype=np.float32),
+            "blocked_dir": np.array([[0.0, 1.0], [0.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+            "has_dynamic_entity": np.array([False, False, False], dtype=bool),
+            "entity_u_bearing": np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        }
+        out_p, out_sw, out_mu, info = exp.step(
+            torch.zeros(3, 64), pad, pad, np.zeros(3, bool), mu,
+            np.full(3, t == 0), np.ones(3, bool), agency_info=ag,
+        )
+        # Body 1 (unobstructed) and Body 2 (deliberately STILL) must NEVER fire!
+        assert not info["active"][1], f"Unobstructed body 1 falsely triggered at tick {t}!"
+        assert not info["active"][2], f"Deliberately STILL body 2 falsely triggered detour at tick {t}!"
+        if info["active"][0]:
+            assert info["probe_mode"][0] == 1
+            assert int(out_p[0, 1:].sum()) == 0, "Mode 1 obstacle detour MUST press ZERO buttons!"
+            assert bool(forced(torch.tensor(out_mu[0, 50])))
+            ux, uy, mag = lut[out_p[0, 0]]
+            assert mag > 0.0, "Mode 1 detour must pick non-still escape stick!"
+            assert uy <= 0.25 + 1e-4, f"Mode 1 detour pushed back into blocked dir (0,1): uy={uy:.3f}"
+            detour_ticks_b0 += 1
+            cur_run += 1
+            if info["triggered"][0]:
+                assert abs(float(out_mu[0, 50]) - DRAWN) < 1e-4 and out_sw[0]
+                detour_ux_starts.append(float(ux))
+            else:
+                assert abs(float(out_mu[0, 50]) - HELD) < 1e-4 and not out_sw[0]
+        else:
+            if cur_run > 0:
+                detour_runs.append(cur_run)
+                cur_run = 0
+
+    assert detour_ticks_b0 >= 12
+    assert all(4 <= r <= 6 for r in detour_runs), f"Detour durations outside [4,6]: {detour_runs}"
+    assert len(detour_ux_starts) >= 2
+    # Must alternate left/right detour arcs across consecutive blocks!
+    assert any(u > 0.2 for u in detour_ux_starts) and any(u < -0.2 for u in detour_ux_starts), (
+        f"Detour failed to alternate left/right arcs: {detour_ux_starts}"
+    )
+
+
+def test_explorer_mode2_dynamic_entity_bearing_and_frontier_probe_falsifier():
+    """Falsifier: dynamic entity bearing & frontier arrival trigger Mode 2 clean single-button probes
+    with steering biased toward `entity_u_bearing` (right vs left), 0% multi-button mashing, and calm=0%."""
+    torch.manual_seed(37)
+    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
+    am = np.array([True, True, True, False, False, False, False, False, False])
+    cfg = ExplorerConfig(
+        lag_ticks=3, warmup_ticks=4, trigger_z=50.0,  # isolate Mode 2 entity + frontier triggers!
+        burst_min=3, burst_max=4, cooldown_ticks=1,
+    )
+    N = 4  # 0: entity right (+0.85), 1: entity left (-0.85), 2: frontier arrival, 3: calm
+    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=am, seed=11)
+    pad = np.zeros((N, 10), dtype=np.uint8)
+    pad[:, 0] = 12
+    mu = np.full((N, 51), 0.02, dtype=np.float32)
+    mu[:, 50] = 0.25
+
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(41, 12).numpy()
+
+    ux_right, ux_left = [], []
+    frontier_hits = 0
+    for t in range(50):
+        ag = {
+            "obstacle_z": np.zeros(N, dtype=np.float32),
+            "blocked_dir": np.zeros((N, 2), dtype=np.float32),
+            "has_dynamic_entity": np.array([True, True, False, False], dtype=bool),
+            "entity_u_bearing": np.array([+0.85, -0.85, 0.0, 0.0], dtype=np.float32),
+        }
+        fr = np.array([False, False, t in (10, 22, 34), False], dtype=bool)
+        out_p, _, _, info = exp.step(
+            torch.zeros(N, 64), pad, pad, np.zeros(N, bool), mu,
+            np.full(N, t == 0), np.ones(N, bool), agency_info=ag, frontier_arrived=fr,
+        )
+        assert not info["active"][3], f"Calm body 3 falsely fired at tick {t}!"
+        for i in np.flatnonzero(info["active"]):
+            assert info["probe_mode"][i] == 2
+            assert int(out_p[i, 1:].sum()) <= 1
+            assert (out_p[i, 1 + 3 :] == 0).all()
+        if info["triggered"][0] and out_p[0, 0] != 12:
+            ux_right.append(float(lut[out_p[0, 0], 0]))
+        if info["triggered"][1] and out_p[1, 0] != 12:
+            ux_left.append(float(lut[out_p[1, 0], 0]))
+        if info["triggered"][2]:
+            frontier_hits += 1
+
+    assert frontier_hits == 3, f"Frontier arrival failed to trigger cleanly: {frontier_hits}/3"
+    assert len(ux_right) >= 3 and len(ux_left) >= 3
+    assert np.mean(ux_right) > 0.20, f"Right-bearing entity probes did not steer right: {np.mean(ux_right):.3f}"
+    assert np.mean(ux_left) < -0.20, f"Left-bearing entity probes did not steer left: {np.mean(ux_left):.3f}"
+
+
+def test_gumbel_goal_aware_and_obstacle_aware_falsifiers():
+    """Falsifiers for One-v7 goal-aware + obstacle-aware `GumbelPlanner`:
+    (a) `_fast_iqe_distance` matches `QuasimetricReachability.distance` to `< 1e-5` in fp32 (including ties);
+    (b) With flat Q, providing `goal_emb = encode(h_goal)` steers stick argmax decisively toward the
+        goal-reaching branch (`stick 2`) and yields positive `info['goal_bonus']`;
+    (c) `goal_weight=0.0` produces exact identity with `goal_emb=None`;
+    (d) 100x reward+scale scaling leaves goal-aware logits invariant;
+    (e) `blocked_dir + obstacle_score >= obstacle_thr` branchlessly injects an orthogonal escape stick into
+        root candidates even when prior logits strongly suppress all orthogonal sticks."""
+    from couch.agent.quasimetric import QuasimetricReachability
+
+    torch.manual_seed(41)
+    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=32, r_dim=32).eval()
+    reach = QuasimetricReachability(d_in=32, d_hid=32, n_components=8, dim_per_component=4).eval()
+
+    class _QMWrap(nn.Module):
+        def __init__(self, r):
+            super().__init__()
+            self.reach = r
+
+    net.quasimetric = _QMWrap(reach)
+
+    # Wire deterministic roll: stick 2 drives roll_h(s) directly to h_goal; stick 5 drives away (-h_goal)!
+    h_goal = torch.zeros(32)
+    h_goal[0] = 2.0
+    h_goal[1] = -1.5
+    with torch.no_grad():
+        net.roll_in.weight.zero_()
+        net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_()
+        net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_()
+        net.roll.bias_hh.zero_()
+        net.roll.bias_ih[32:64].fill_(0.0)
+        net.roll.weight_ih[64 + 0, 2] = 3.0   # stick 2 -> s[0] > 0
+        net.roll.weight_ih[64 + 0, 5] = -3.0  # stick 5 -> s[0] < 0
+        net.roll_h.weight.zero_()
+        net.roll_h.bias.zero_()
+        net.roll_h.weight[:, 0].copy_(h_goal)  # s[0]=+1 -> +h_goal; s[0]=-1 -> -h_goal!
+        net.out.weight.zero_()
+        net.out.bias.fill_(-6.0)
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
+
+    # Flat Q with tiny non-zero head spread so epistemic SNR is well-defined and goal progress drives choice!
+    qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+    with torch.no_grad():
+        qe.ens.w1.zero_(); qe.ens.b1.zero_(); qe.ens.w2.zero_(); qe.ens.b2.zero_()
+        pat = torch.tensor([-1.5, -0.9, -0.3, +0.3, +0.9, +1.5])
+        qe.ens.b2[:, 0, 0] = 0.005 * pat
+        qe.q_p5.fill_(-1.0)
+        qe.q_p95.fill_(+1.0)
+
+    planner = GumbelPlanner(
+        net, q_ens=qe,
+        cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0, w_goal=0.5),
+    )
+    planner.sync_fast_cache(dtype=torch.float32)
+
+    # (a) Exact fp32 parity of `_fast_iqe_distance` vs `reach.distance` (including exact ties!)
+    u_a = torch.randn(4, 6, 3, 32)
+    u_a[..., 1] = u_a[..., 0]  # inject exact tie inside every 4-tuple!
+    u_g = torch.randn(4, 1, 3, 32)
+    d_fast = planner._fast_iqe_distance(u_a, u_g)
+    d_ref = reach.distance(u_a, u_g.expand_as(u_a))
+    assert (d_fast - d_ref).abs().max().item() < 1e-5, f"IQE parity failed: {(d_fast - d_ref).abs().max():.2e}"
+
+    # (b) Goal-aware steering toward stick 2 & positive goal_bonus
+    N = 4
+    h0 = torch.zeros(N, 32)
+    lg = torch.full((N, 41 + 9 + 1), -2.0)
+    lg[:, 5] = 0.5  # prior prefers retreating stick 5
+    lg[:, 2] = 0.2  # goal-reaching stick 2
+    lg[:, 0] = 0.0
+    lg[:, 1] = 0.0
+    z_g = reach.encode(h_goal.unsqueeze(0)).expand(N, -1, -1).contiguous()
+
+    lg_nog, _ = planner.plan(h0, lg, dtype=torch.float32)
+    lg_gw0, _ = planner.plan(h0, lg, dtype=torch.float32, goal_emb=z_g, goal_weight=0.0)
+    lg_goal, info_g = planner.plan(h0, lg, dtype=torch.float32, goal_emb=z_g, goal_weight=1.0)
+
+    # (c) goal_weight=0.0 exact identity with goal_emb=None
+    assert (lg_nog - lg_gw0).abs().max().item() < 1e-5
+    # Goal MUST steer stick argmax from 5 -> 2 and yield positive goal_bonus!
+    assert (lg_goal[:, :41].argmax(dim=-1) == 2).all(), f"Goal-aware planner failed to steer to stick 2: {lg_goal[:, :41].argmax(-1)}"
+    assert (info_g["goal_bonus"] > 0.05).all()
+
+    # (d) 100x reward+scale invariance with goal_emb active!
+    qe100 = copy.deepcopy(qe)
+    with torch.no_grad():
+        qe100.ens.b2.mul_(100.0)
+        qe100.q_p5.mul_(100.0)
+        qe100.q_p95.mul_(100.0)
+    p100 = GumbelPlanner(
+        net, q_ens=qe100,
+        cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0, w_goal=0.5),
+    )
+    lg_goal100, _ = p100.plan(h0, lg, dtype=torch.float32, goal_emb=z_g, goal_weight=1.0)
+    assert (lg_goal - lg_goal100).abs().max().item() < 1e-3
+
+    # (e) Obstacle-aware orthogonal stick injection falsifier!
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(41, 12)
+    # Suppress every orthogonal/away stick (uy <= 0.1) with -10.0 so top-k would NEVER pick one without obstacle hook!
+    lg_wall = torch.where((lut[:, 1] <= 0.1)[None], torch.tensor(-10.0), torch.tensor(1.0)).expand(N, 41).clone()
+    lg_wall = torch.cat([lg_wall, torch.zeros(N, 10)], dim=-1)
+    bdir = torch.tensor([[0.0, 1.0]]).expand(N, 2)
+    obs_hi = torch.full((N,), 0.90)
+    _, stick_no_obs, _, _ = planner._build_root_candidates(lg_wall, torch.float32)
+    _, stick_with_obs, _, _ = planner._build_root_candidates(lg_wall, torch.float32, blocked_dir=bdir, obstacle_score=obs_hi)
+    # Without obstacle signal, all pure-stick roots push into wall (uy > 0.1)
+    assert (lut[stick_no_obs[:, :4], 1] > 0.1).all()
+    # With obstacle signal, an orthogonal/away escape stick (uy <= 0.1) MUST be injected!
+    assert (lut[stick_with_obs[:, :4], 1] <= 0.1).any(dim=1).all(), "Obstacle hook failed to inject orthogonal escape stick!"
+
+
+REAL_V6_LEG3B_CKPT = Path("/home/yezus/agent/runs/lab/One-v6/20261126/leg3b/learn/net.pt")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not REAL_V6_LEG3B_CKPT.exists(), reason="Requires CUDA GPU and real One-v6 leg3b checkpoint")
+def test_real_v6_leg3b_goal_obstacle_cg_parity_and_under_1ms_multi_gpu():
+    """H5 Gate: Real One-v6 leg3b `GumbelPlanner` (`N=24`, bf16, `with_held_stick=True, with_goal=True,
+    with_obstacle=True`) MUST achieve `max_diff == 0.0` vs eager AND `p50, p95 < 1.0 ms` on BOTH `cuda:0` and `cuda:1`."""
+    devs = [torch.device("cuda:0")]
+    for idx in range(1, torch.cuda.device_count()):
+        free_b, _ = torch.cuda.mem_get_info(idx)
+        if free_b >= 2 * 1024**3:
+            devs.append(torch.device(f"cuda:{idx}"))
+            break
+
+    action_mask = np.array([True, True, True, False, False, False, False, False, False])
+    for dev in devs:
+        with torch.cuda.device(dev):
+            net, _, _ = load_net(str(REAL_V6_LEG3B_CKPT), dev)
+            net.eval()
+            planner = GumbelPlanner(
+                net,
+                q_ens=net.search.q_ens,
+                cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=8, h_ply1=8, h_ply2=8),
+                action_mask=action_mask,
+            ).to(dev)
+            N_RT = 24
+            h_rt = torch.randn(N_RT, int(net.d), device=dev, dtype=torch.bfloat16) * 0.5
+            lg_rt = torch.randn(N_RT, net.na + 1, device=dev, dtype=torch.float32)
+            held_rt = torch.randint(0, net.stick_n, (N_RT,), device=dev)
+            goal_rt = net.quasimetric.encode(torch.randn(N_RT, int(net.d), device=dev)).to(torch.bfloat16)
+            gw_rt = torch.ones(N_RT, device=dev, dtype=torch.float32)
+            bdir_rt = torch.nn.functional.normalize(torch.randn(N_RT, 2, device=dev), dim=-1)
+            obs_rt = torch.rand(N_RT, device=dev)
+
+            lg_e, inf_e = planner.plan(
+                h_rt, lg_rt, dtype=torch.bfloat16,
+                held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt,
+                blocked_dir=bdir_rt, obstacle_score=obs_rt,
+            )
+            planner.enable_cuda_graph(
+                batch_size=N_RT, dtype=torch.bfloat16,
+                with_held_stick=True, with_goal=True, with_obstacle=True,
+            )
+            lg_c, inf_c = planner.plan(
+                h_rt, lg_rt, dtype=torch.bfloat16,
+                held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt,
+                blocked_dir=bdir_rt, obstacle_score=obs_rt,
+            )
+            assert float((lg_e - lg_c).abs().max().item()) == 0.0, f"[{dev}] CG parity diff > 0"
+            assert torch.equal(inf_e["need_sw"], inf_c["need_sw"])
+
+            for _ in range(30):
+                planner.plan(
+                    h_rt, lg_rt, dtype=torch.bfloat16,
+                    held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt,
+                    blocked_dir=bdir_rt, obstacle_score=obs_rt,
+                )
+            torch.cuda.synchronize(dev)
+            ts = []
+            for _ in range(250):
+                t0 = time.perf_counter()
+                planner.plan(
+                    h_rt, lg_rt, dtype=torch.bfloat16,
+                    held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt,
+                    blocked_dir=bdir_rt, obstacle_score=obs_rt,
+                )
+                torch.cuda.synchronize(dev)
+                ts.append((time.perf_counter() - t0) * 1000.0)
+            p50 = float(np.median(ts))
+            p95 = float(np.percentile(ts, 95))
+            if dev.index in (0, 1):
+                assert p50 < 1.0, f"[{dev}] held+goal+obs CG p50={p50:.3f} ms >= 1.0 ms!"
+                assert p95 < 1.0, f"[{dev}] held+goal+obs CG p95={p95:.3f} ms >= 1.0 ms!"
+

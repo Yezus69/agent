@@ -35,6 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.agent.agency import build_stick_lut
 from couch.agent.one import (
     DRAWN,
     EFF,
@@ -299,12 +300,12 @@ class EpistemicQEnsemble(nn.Module):
 class GumbelConfig:
     """Configuration for 2-ply Gumbel-Top-k / Sequential Halving world-model search."""
 
-    k_root: int = 8  # Root joint (stick, button) candidates
+    k_root: int = 8  # Root joint (stick, single-button) candidates
     k_keep: int = 4  # Surviving root branches after Ply-1 halving
     k_ply2: int = 8  # Ply-2 continuations per surviving branch -> 4 x 8 = 32 leaves
     h_ply1: int = 8  # Ply-1 rollout horizon (ticks; 0.8s at 10 Hz)
     h_ply2: int = 8  # Ply-2 rollout horizon (ticks; 0.8s; total 1.6s = 16 ticks)
-    k_stick_root: int = 4  # Pure stick candidates in root set (rest are joint stick+button chords)
+    k_stick_root: int = 4  # Pure stick candidates in root set (rest are clean single-button candidates)
     beta_ep: float = 1.0  # Dimensionless 1-sigma epistemic-std pessimism on value ensemble
     beta_dyn: float = 0.15  # Dimensionless dynamics-disagreement pessimism (via P5-P95 scale)
     c_scale: float = 1.5  # Gumbel-MuZero within-state epistemic-SNR Q-to-logit scale
@@ -313,19 +314,24 @@ class GumbelConfig:
     backup_temp: float = 0.0  # 0 = hard max over Ply-2 leaves; >0 = soft-max Boltzmann backup
     gamma: float = 0.99
     use_continuation: bool = True  # Discount terminal value by learned continuation (1 - P(death))
+    w_goal: float = 0.35  # Scale-invariant quasimetric subgoal progress weight (0 disables goal shaping)
+    goal_scale: float = 2.0  # Pure-nat saturation scale for tanh((d(s_0, g) - d(s_k, g)) / goal_scale)
+    obstacle_thr: float = 0.55  # Obstacle score threshold above which an orthogonal escape stick is injected into root
 
 
 class GumbelPlanner(nn.Module):
     """Action-calibrated 2-ply Gumbel-Top-k / Sequential Halving world-model planner.
 
     Zero manual game heuristics (`w_haz`, `w_mot`, `wall_gate` completely eliminated!).
-    Jointly searches BOTH stick directions AND button chords across 2 plies (8+8=16 ticks,
-    8 root -> 4 x 8 = 32 leaves), penalizing out-of-distribution imagined branches with
-    scale-invariant epistemic pessimism (`E[Q] - beta_ep * std_ensemble`).
+    Jointly searches BOTH stick directions AND clean single-button interactive actions
+    (NEVER multi-button mashing!) across 2 plies (8+8=16 ticks, 8 root -> 4 x 8 = 32 leaves),
+    penalizing out-of-distribution imagined branches with scale-invariant epistemic pessimism
+    (`E[Q] - beta_ep * std_ensemble`) and optionally adding scale-invariant quasimetric
+    subgoal progress `d(s_0, z_g) - d(s_k, z_g)` + obstacle-aware orthogonal detour roots.
 
     Plugs cleanly into:
     - Legacy `One-v4/v5` `Net` (with or without calibrated `EpistemicQEnsemble`), AND
-    - `One-v6` dynamic `Net(stick_n, n_buttons)` with custom `value_fn` / `q_ens`.
+    - `One-v6/v7` dynamic `Net(stick_n, n_buttons)` with `quasimetric` / `value_fn` / `q_ens`.
     """
 
     def __init__(
@@ -335,6 +341,7 @@ class GumbelPlanner(nn.Module):
         cfg: GumbelConfig | None = None,
         action_mask: np.ndarray | torch.Tensor | None = None,
         value_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor] | None = None,
+        goal_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.net = net
@@ -344,10 +351,12 @@ class GumbelPlanner(nn.Module):
         self.na = self.stick_n + self.n_buttons
         self.r_dim = int(net.roll.hidden_size)
         self.value_fn = value_fn
+        self.goal_fn = goal_fn
         self._th = TwoHot()
 
         dev = next(net.parameters()).device
         self._th.to(dev)
+        self.register_buffer("_stick_lut", build_stick_lut(self.stick_n, self.still_cell).to(dev))
         if action_mask is not None:
             am = torch.as_tensor(action_mask, dtype=torch.bool, device=dev)
             if am.shape != (self.n_buttons,):
@@ -368,6 +377,10 @@ class GumbelPlanner(nn.Module):
         self._fast_roll_cell: nn.GRUCell | None = None
         self._fast_roll_n: nn.Module | None = None
         self._fast_roll_in: nn.Linear | None = None
+        self._fast_roll_h: nn.Linear | None = None
+        self._fast_qm_reach: nn.Module | None = None
+        self._fast_qm_alpha: torch.Tensor | None = None
+        self._fast_qm_scale: torch.Tensor | None = None
         self._fast_out_w: torch.Tensor | None = None
         self._fast_out_b: torch.Tensor | None = None
         self._fast_gw: tuple[Any, ...] | None = None
@@ -385,11 +398,14 @@ class GumbelPlanner(nn.Module):
         self._cg_dev: torch.device | None = None
         self._cg_c_scale: float = 0.0
         self._cg_has_held: bool = False
-        self._cg_in: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
+        self._cg_has_goal: bool = False
+        self._cg_has_obs: bool = False
+        self._cg_goal_shape: tuple[int, ...] | None = None
+        self._cg_in: dict[str, torch.Tensor | None] | None = None
         self._cg_out: tuple[torch.Tensor, dict[str, torch.Tensor]] | None = None
 
     def sync_fast_cache(self, device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16) -> None:
-        """Pack `net.roll`, `net.roll_n`, `net.guess`, `net.out`, and `q_ens` into contiguous fused RT tensors."""
+        """Pack `net.roll`, `net.roll_n`, `net.roll_h`, `net.quasimetric.reach`, `net.guess`, `net.out`, and `q_ens`."""
         dev = device or next(self.net.parameters()).device
         if dev.type == "cpu" and dtype == torch.bfloat16:
             dtype = torch.float32
@@ -404,6 +420,16 @@ class GumbelPlanner(nn.Module):
             self._fast_roll_cell = None
             self._fast_roll_n = None
         self._fast_roll_in = copy.deepcopy(self.net.roll_in).to(device=dev, dtype=dtype).eval()
+        self._fast_roll_h = copy.deepcopy(self.net.roll_h).to(device=dev, dtype=dtype).eval()
+        qm = getattr(self.net, "quasimetric", None)
+        if qm is not None and hasattr(qm, "reach"):
+            self._fast_qm_reach = copy.deepcopy(qm.reach).to(device=dev, dtype=dtype).eval()
+            self._fast_qm_alpha = torch.sigmoid(qm.reach.alpha_logit.detach().float()).to(device=dev, dtype=dtype).view(1, 1, -1).contiguous()
+            self._fast_qm_scale = (F.softplus(qm.reach.log_scale.detach().float()) + 1e-4).to(device=dev, dtype=dtype).view(1, 1, -1).contiguous()
+        else:
+            self._fast_qm_reach = None
+            self._fast_qm_alpha = None
+            self._fast_qm_scale = None
         death_idx = OUTCOMES.index("death")
         self._fast_out_w = self.net.out.weight[death_idx : death_idx + 1].detach().to(device=dev, dtype=dtype).contiguous()
         self._fast_out_b = self.net.out.bias[death_idx : death_idx + 1].detach().to(device=dev, dtype=dtype).contiguous()
@@ -447,17 +473,24 @@ class GumbelPlanner(nn.Module):
         dtype: torch.dtype,
         gumbel_noise: torch.Tensor | None = None,
         held_stick: torch.Tensor | None = None,
+        blocked_dir: torch.Tensor | None = None,
+        obstacle_score: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Construct `k_root` joint `(stick, button_chord)` candidates per body purely from `lg`.
+        """Construct `k_root` joint `(stick, single_button)` candidates per body purely from `lg`.
 
-        When `held_stick` (`[N]`) is supplied, guarantees it appears uniquely among the pure-stick
-        root candidates (branchlessly for CUDA Graph capture) so `q_pess_held` is always scored
-        apples-to-apples against the best escape branch.
+        STRICT SINGLE-BUTTON INVARIANT (0% multi-button mashing!):
+          Every button candidate activates AT MOST ONE action button (`btn_vec.sum(-1) <= 1.0`,
+          and strictly zero masked/meta buttons like `START`).
+        When `held_stick` (`[N]`) is supplied, guarantees it appears uniquely among pure-stick
+        root candidates (branchlessly for CUDA Graph capture).
+        When `blocked_dir` (`[N, 2]`) & `obstacle_score` (`[N]`) are supplied and `obstacle_score >= obstacle_thr`,
+        branchlessly injects an orthogonal detour stick into the pure-stick candidate set so 2-ply lookahead
+        always evaluates an obstacle-escape branch even if the prior is locked onto pushing into a wall/bars!
 
         Returns:
           - `act1`: `[N, k_root, na]` encoded action vectors
           - `stick_idx`: `[N, k_root]` long stick indices
-          - `btn_vec`: `[N, k_root, n_buttons]` float/dtype 0/1 button masks
+          - `btn_vec`: `[N, k_root, n_buttons]` float/dtype 0/1 single-button masks
           - `log_pi`: `[N, k_root]` exact factorized joint prior log-probability
         """
         N, dev = lg.shape[0], lg.device
@@ -470,38 +503,56 @@ class GumbelPlanner(nn.Module):
         score_s = s_lp if gumbel_noise is None else (s_lp + gumbel_noise[:, : self.stick_n])
         top_s = score_s.topk(k_st, dim=-1).indices  # [N, k_st]
 
-        if self.n_buttons > 0 and k_bt > 0:
+        def _inject_special_sticks(cand_s: torch.Tensor) -> torch.Tensor:
+            kc = cand_s.shape[1]
+            out_s = cand_s
+            if blocked_dir is not None and obstacle_score is not None and kc >= 2:
+                # Branchless orthogonal escape stick cell when pushing against a static obstacle
+                lut = self._stick_lut.to(dev)  # [stick_n, 3]: (ux, uy, mag)
+                bdir = blocked_dir.to(dev).float()  # [N, 2]
+                # Left-orthogonal (-by, bx) - 0.25*(bx, by)
+                ortho = torch.stack([-bdir[:, 1] - 0.25 * bdir[:, 0], bdir[:, 0] - 0.25 * bdir[:, 1]], dim=-1)
+                align = torch.matmul(ortho, lut[:, :2].T) * (lut[:, 2] > 0.5).float()[None] - (lut[:, 2] <= 0.5).float()[None] * 1e4
+                detour_cell = align.argmax(dim=-1)  # [N]
+                want_det = (obstacle_score.to(dev).float() >= self.cfg.obstacle_thr) & (bdir.norm(dim=-1) > 0.1)
+                in_c = (out_s == detour_cell[:, None]).any(dim=1)
+                use_det = want_det & ~in_c
+                # Inject into slot kc - 2 (leaving kc - 1 free for held_stick!) if kc >= 3 else kc - 1
+                slot_i = kc - 2 if (held_stick is not None and kc >= 3) else kc - 1
+                rep = torch.where(use_det, detour_cell, out_s[:, slot_i])
+                out_s = torch.cat([out_s[:, :slot_i], rep[:, None], out_s[:, slot_i + 1 :]], dim=1)
             if held_stick is not None:
                 hs = held_stick.long().clamp(0, self.stick_n - 1)
-                in_top = (top_s == hs[:, None]).any(dim=1)
-                last_s = torch.where(in_top, top_s[:, k_st - 1], hs)
-                top_s = torch.cat([top_s[:, : k_st - 1], last_s[:, None]], dim=1)
+                in_top = (out_s == hs[:, None]).any(dim=1)
+                last_s = torch.where(in_top, out_s[:, kc - 1], hs)
+                out_s = torch.cat([out_s[:, : kc - 1], last_s[:, None]], dim=1)
+            return out_s
+
+        if self.n_buttons > 0 and k_bt > 0:
+            top_s = _inject_special_sticks(top_s)
             b_lg = lg[:, self.stick_n : self.na].float()
             # Mask out non-action (meta/pause) buttons when constructing exploratory button candidates
             masked_b_lg = b_lg.masked_fill(~self.action_mask.to(dev)[None], -1e4)
             n_avail = int(self._active_btn_idx.numel())
-            # Pick top button candidates (with single buttons + optional 2-button chord if k_bt > n_avail)
+            # STRICTLY SINGLE-BUTTON CANDIDATES ONLY (NEVER 2+ simultaneous button mash!)
             n_single = min(k_bt, n_avail)
             top_b = masked_b_lg.topk(n_single, dim=-1).indices  # [N, n_single]
 
-            # Build button-candidate sticks: pair top-1 stick with each top action button,
-            # and if k_bt > n_single, pair still_cell + top-1 button (discovers crouch/warp/parry!)
-            # or top-1 stick + top-2 chord (discovers jump+dive / strafe+attack!)
+            # Build clean single-button candidates:
+            # - First `n_single`: top-1 stick + each single active action button (e.g. A alone, B alone, Z alone)
+            # - Next slot (`n_single`): centered/still stick + top-1 single action button (crouch/interact/grab in place)
+            # - Any remaining slots: secondary stick + single active action button (flank/approach + single action!)
             btn_sticks = top_s[:, :1].expand(N, k_bt).clone()
             btn_vecs_bt = torch.zeros(N, k_bt, self.n_buttons, device=dev, dtype=dtype)
             btn_vecs_bt[:, :n_single] = self._eye_btn[top_b]
             for extra_i in range(n_single, k_bt):
-                if extra_i == n_single and n_avail >= 2:
-                    # 2-button chord of top-2 action buttons on top-1 stick
-                    btn_vecs_bt[:, extra_i] = self._eye_btn[top_b[:, 0]] + self._eye_btn[top_b[:, 1]]
-                elif extra_i == n_single + 1:
-                    # Centered/still stick + top-1 action button (e.g., stand/crouch/interact)
+                off = extra_i - n_single
+                if off == 0:
                     btn_sticks[:, extra_i] = self.still_cell
                     btn_vecs_bt[:, extra_i] = self._eye_btn[top_b[:, 0]]
                 else:
-                    # Second-best stick + top-1 button
-                    btn_sticks[:, extra_i] = top_s[:, min(1, k_st - 1)]
-                    btn_vecs_bt[:, extra_i] = self._eye_btn[top_b[:, 0]]
+                    btn_sticks[:, extra_i] = top_s[:, min(off, k_st - 1)]
+                    btn_vecs_bt[:, extra_i] = self._eye_btn[top_b[:, (off - 1) % max(n_single, 1)]]
 
             stick_idx = torch.cat([top_s, btn_sticks], dim=1)  # [N, k1]
             btn_vec = torch.cat(
@@ -517,18 +568,91 @@ class GumbelPlanner(nn.Module):
             act1 = torch.cat([self._eye_stick[stick_idx], btn_vec], dim=-1)  # [N, k1, na]
         else:
             k_all = min(k1, self.stick_n)
-            top_all = score_s.topk(k_all, dim=-1).indices
-            if held_stick is not None:
-                hs = held_stick.long().clamp(0, self.stick_n - 1)
-                in_top = (top_all == hs[:, None]).any(dim=1)
-                last_s = torch.where(in_top, top_all[:, k_all - 1], hs)
-                top_all = torch.cat([top_all[:, : k_all - 1], last_s[:, None]], dim=1)
+            top_all = _inject_special_sticks(score_s.topk(k_all, dim=-1).indices)
             stick_idx = top_all
             btn_vec = torch.zeros(N, stick_idx.shape[1], self.n_buttons, device=dev, dtype=dtype)
             log_pi = s_lp.gather(1, stick_idx)
             act1 = self._eye_stick[stick_idx]
 
         return act1, stick_idx, btn_vec, log_pi
+
+    def _fast_iqe_distance(self, u_s: torch.Tensor, u_g: torch.Tensor) -> torch.Tensor:
+        """Exact 5-stage 4-element sorting-network IQE distance `[N, L, S, D_q]` vs `[N, 1, S, D_q]` -> `[N, L]`.
+
+        Mathematically identical to `QuasimetricReachability.distance` (even on ties, since Lebesgue
+        measure of interval unions is tie-order invariant) while eliminating CUB `torch.sort` +
+        expanded `g` memory copies (>2x faster inside CUDA Graphs!). Falls back automatically when
+        `dim_per_component != 4` or `symmetric=True`.
+        """
+        reach = self._fast_qm_reach
+        assert reach is not None
+        if reach.symmetric or reach.dim_per_component != 4:
+            N_b, L_b = u_s.shape[:2]
+            return reach.distance(u_s, u_g.expand_as(u_s)).float().view(N_b, L_b)
+        N_b, L_b, S, _ = u_s.shape
+        C = reach.n_components
+        uk = u_s.view(N_b, L_b, S, C, 4)
+        gk = u_g.to(u_s.dtype).view(N_b, 1, S, C, 4)
+        u0, u1, u2, u3 = uk.unbind(-1)
+        g0, g1, g2, g3 = gk.unbind(-1)
+        b0 = torch.maximum(u0, g0)
+        b1 = torch.maximum(u1, g1)
+        b2 = torch.maximum(u2, g2)
+        b3 = torch.maximum(u3, g3)
+
+        def _cswap(ua: torch.Tensor, ba: torch.Tensor, ub: torch.Tensor, bb: torch.Tensor):
+            sw = ua > ub
+            return (
+                torch.where(sw, ub, ua),
+                torch.where(sw, bb, ba),
+                torch.where(sw, ua, ub),
+                torch.where(sw, ba, bb),
+            )
+
+        u0, b0, u1, b1 = _cswap(u0, b0, u1, b1)
+        u2, b2, u3, b3 = _cswap(u2, b2, u3, b3)
+        u0, b0, u2, b2 = _cswap(u0, b0, u2, b2)
+        u1, b1, u3, b3 = _cswap(u1, b1, u3, b3)
+        u1, b1, u2, b2 = _cswap(u1, b1, u2, b2)
+
+        cmax = b0
+        tot = (b0 - u0) + F.relu(b1 - torch.maximum(u1, cmax))
+        cmax = torch.maximum(cmax, b1)
+        tot = tot + F.relu(b2 - torch.maximum(u2, cmax))
+        cmax = torch.maximum(cmax, b2)
+        tot = tot + F.relu(b3 - torch.maximum(u3, cmax))
+        alpha = self._fast_qm_alpha
+        scale = self._fast_qm_scale
+        d = scale * (alpha * tot.mean(dim=-1) + (1.0 - alpha) * tot.max(dim=-1).values)
+        return d.float().mean(dim=-1)
+
+    def _compute_goal_progress(
+        self,
+        h_pred: torch.Tensor,
+        n_bodies: int,
+        n_leaves: int,
+        u0_root: torch.Tensor,
+        d0_root: torch.Tensor,
+        g_root: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute quasimetric progress `d(u_0, z_g) - d(u_k, z_g)` in pure nats for `[N * L, d]` -> `[N * L]`."""
+        qm = getattr(self.net, "quasimetric", None)
+        M = n_bodies * n_leaves
+        if self.goal_fn is not None:
+            u0_e = u0_root[:, None].expand(n_bodies, n_leaves, *u0_root.shape[1:]).reshape(M, *u0_root.shape[1:])
+            g_e = g_root[:, None].expand(n_bodies, n_leaves, *g_root.shape[1:]).reshape(M, *g_root.shape[1:])
+            return self.goal_fn(h_pred, u0_e, g_e).float().reshape(M)
+        reach = self._fast_qm_reach if self._fast_qm_reach is not None else (getattr(qm, "reach", None) if qm is not None else None)
+        if reach is None:
+            return torch.zeros(M, device=h_pred.device, dtype=torch.float32)
+        u_k = reach.encode(h_pred.to(next(reach.parameters()).dtype))
+        if qm is not None and hasattr(qm, "goal_progress"):
+            u0_e = u0_root[:, None].expand(n_bodies, n_leaves, *u0_root.shape[1:]).reshape(M, *u0_root.shape[1:])
+            g_e = g_root[:, None].expand(n_bodies, n_leaves, *g_root.shape[1:]).reshape(M, *g_root.shape[1:])
+            return qm.goal_progress(u0_e, u_k, g_e).float().reshape(M)
+        u_k_4d = u_k.view(n_bodies, n_leaves, reach.n_scales, reach.d_q)
+        d_k = self._fast_iqe_distance(u_k_4d, g_root[:, None])  # [N, L]
+        return (d0_root[:, None] - d_k).reshape(M)
 
     def _score_latents_fast(
         self,
@@ -539,10 +663,17 @@ class GumbelPlanner(nn.Module):
         use_guess: bool = True,
         r_acc: torch.Tensor | None = None,
         disc: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Score flat batch of rolled latents `s_k` `[M, ROLL]` with epistemic pessimism.
+        n_bodies: int = 0,
+        n_leaves: int = 0,
+        u0_root: torch.Tensor | None = None,
+        d0_root: torch.Tensor | None = None,
+        g_root: torch.Tensor | None = None,
+        gw_root: torch.Tensor | None = None,
+        prog_pre: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Score flat batch of rolled latents `s_k` `[M, ROLL]` with epistemic pessimism + optional quasimetric goal progress.
 
-        Returns `(q_pess, q_mean, q_std, guess_std)`, all fp32 `[M]`.
+        Returns `(q_pess, q_mean, q_std, guess_std, goal_bonus)`, all fp32 `[M]`.
         """
         cfg = self.cfg
         cont = (
@@ -568,25 +699,38 @@ class GumbelPlanner(nn.Module):
             v_scale = self.q_ens.value_scale.to(s_k.device)
             g_ref = self.q_ens.g_ref.clamp(min=0.05).to(s_k.device)
             q_pess = q_mean - cfg.beta_ep * q_std - cfg.beta_dyn * v_scale * (g_std / g_ref)
-            return q_pess, q_mean, q_std, g_std
-
-        # Fallback mode (zero-calibration legacy / One-v6 custom value_fn):
-        # Q_hat = r_acc + disc * cont * V(roll_h(s_k)) - beta_ep * S_V * (g_std / g_ref)
-        h_pred = self.net.roll_h(s_k.float())
-        if self.value_fn is not None:
-            v_hat = self.value_fn(h_pred, sc).float().reshape(-1)
-        elif hasattr(self.net, "value_scalar"):
-            v_hat = self.net.value_scalar(h_pred, self._th, sc).float().reshape(-1)
         else:
-            v_hat = self._th.mean(self.net.value(h_pred, sc)).float().reshape(-1)
-        r_term = torch.zeros_like(v_hat) if r_acc is None else r_acc.float()
-        q_mean = r_term + disc * cont * v_hat
-        v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(s_k.device)
-        g_ref = self.fallback_g_ref.clamp(min=0.05).to(s_k.device)
-        # In fallback mode without a multi-head Q ensemble, `g_std` carries the epistemic pessimism!
-        q_std = v_scale * (g_std / g_ref)
-        q_pess = q_mean - (cfg.beta_ep + cfg.beta_dyn) * q_std
-        return q_pess, q_mean, q_std, g_std
+            # Fallback mode (zero-calibration legacy / One-v6 custom value_fn)
+            h_pred_fb = self.net.roll_h(s_k.float())
+            if self.value_fn is not None:
+                v_hat = self.value_fn(h_pred_fb, sc).float().reshape(-1)
+            elif hasattr(self.net, "value_scalar"):
+                v_hat = self.net.value_scalar(h_pred_fb, self._th, sc).float().reshape(-1)
+            else:
+                v_hat = self._th.mean(self.net.value(h_pred_fb, sc)).float().reshape(-1)
+            r_term = torch.zeros_like(v_hat) if r_acc is None else r_acc.float()
+            q_mean = r_term + disc * cont * v_hat
+            v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(s_k.device)
+            g_ref = self.fallback_g_ref.clamp(min=0.05).to(s_k.device)
+            q_std = v_scale * (g_std / g_ref)
+            q_pess = q_mean - (cfg.beta_ep + cfg.beta_dyn) * q_std
+
+        # Scale-invariant quasimetric subgoal leaf shaping (H6: dimensionless pure nats * v_scale!)
+        if (prog_pre is not None or (g_root is not None and u0_root is not None and d0_root is not None)) and cfg.w_goal > 0.0:
+            if prog_pre is not None:
+                prog = prog_pre
+            else:
+                assert u0_root is not None and d0_root is not None and g_root is not None
+                h_pred = self._fast_roll_h(s_k)
+                prog = self._compute_goal_progress(h_pred, n_bodies, n_leaves, u0_root, d0_root, g_root)
+            g_bonus = cfg.w_goal * v_scale * torch.tanh(prog / max(cfg.goal_scale, 1e-4))
+            if gw_root is not None:
+                g_bonus = (g_bonus.view(n_bodies, n_leaves) * gw_root[:, None]).reshape(-1)
+            q_pess = q_pess + g_bonus
+        else:
+            g_bonus = torch.zeros_like(q_pess)
+
+        return q_pess, q_mean, q_std, g_std, g_bonus
 
     def _plan_core(
         self,
@@ -595,6 +739,10 @@ class GumbelPlanner(nn.Module):
         sc: torch.Tensor | None = None,
         gumbel_noise: torch.Tensor | None = None,
         held_stick: torch.Tensor | None = None,
+        goal_emb: torch.Tensor | None = None,
+        goal_weight: torch.Tensor | None = None,
+        blocked_dir: torch.Tensor | None = None,
+        obstacle_score: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Core graph-capturable 2-ply Gumbel-Top-k + Sequential Halving search."""
         cfg = self.cfg
@@ -605,8 +753,37 @@ class GumbelPlanner(nn.Module):
         if self._fast_roll_n is not None:
             s0 = self._fast_roll_n(s0)
 
-        # 1. Root joint (stick, button) candidate generation (guarantees held_stick is scored when passed)
-        act1, stick1, btn1, log_pi1 = self._build_root_candidates(lg, dtype, gumbel_noise, held_stick=held_stick)
+        # Precompute goal root tensors ONCE (fuse root + Ply-1 into one encode+IQE call for fast RT CG!)
+        u0_root = d0_root = g_root = gw_root = None
+        qm = getattr(self.net, "quasimetric", None)
+        use_fast_iqe_goal = (
+            goal_emb is not None
+            and cfg.w_goal > 0.0
+            and self.goal_fn is None
+            and self._fast_qm_reach is not None
+            and not (qm is not None and hasattr(qm, "goal_progress"))
+        )
+        if goal_emb is not None and cfg.w_goal > 0.0 and (self.goal_fn is not None or self._fast_qm_reach is not None):
+            g_root = goal_emb.to(device=dev)
+            if self._fast_qm_reach is not None and g_root.ndim == 2 and g_root.shape[-1] == self._fast_qm_reach.flat_dim:
+                g_root = g_root.view(N, self._fast_qm_reach.n_scales, self._fast_qm_reach.d_q)
+            if not use_fast_iqe_goal:
+                if self._fast_qm_reach is not None:
+                    u0_root = self._fast_qm_reach.encode(h_in)
+                    d0_root = self._fast_iqe_distance(u0_root[:, None], g_root[:, None]).squeeze(1)
+                else:
+                    u0_root = h.float()
+                    d0_root = torch.zeros(N, device=dev, dtype=torch.float32)
+            gw_root = (
+                None
+                if goal_weight is None
+                else goal_weight.to(device=dev, dtype=torch.float32).reshape(N)
+            )
+
+        # 1. Root joint (stick, single-button) candidate generation
+        act1, stick1, btn1, log_pi1 = self._build_root_candidates(
+            lg, dtype, gumbel_noise, held_stick=held_stick, blocked_dir=blocked_dir, obstacle_score=obstacle_score
+        )
         k1 = act1.shape[1]
         k_keep = min(cfg.k_keep, k1)
         k2 = min(cfg.k_ply2, k1)
@@ -617,8 +794,25 @@ class GumbelPlanner(nn.Module):
         s0_p1_flat = s0[:, None].expand(N, k1, self.r_dim).reshape(M1, self.r_dim).contiguous()
         s8_flat = self._roll_const_fast(a1_flat, s0_p1_flat, cfg.h_ply1)  # [M1, ROLL]
         sc_p1 = None if sc is None else sc[:, None].expand(N, k1, -1).reshape(M1, -1)
-        q1_pess, q1_mean, q1_std, g1_std = self._score_latents_fast(
-            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1
+
+        # Fuse root + Ply-1 quasimetric encode & distance into a single batched GPU pass (saves ~34 tiny kernels!)
+        prog1_pre = None
+        if use_fast_iqe_goal:
+            assert self._fast_qm_reach is not None and g_root is not None
+            h_p1 = self._fast_roll_h(s8_flat).view(N, k1, -1)
+            h_cat = torch.cat([h_in[:, None, :], h_p1], dim=1)  # [N, 1 + k1, d]
+            u_cat = self._fast_qm_reach.encode(h_cat.reshape(N * (1 + k1), -1)).view(
+                N, 1 + k1, self._fast_qm_reach.n_scales, self._fast_qm_reach.d_q
+            )
+            d_cat = self._fast_iqe_distance(u_cat, g_root[:, None])  # [N, 1 + k1]
+            u0_root = u_cat[:, 0]
+            d0_root = d_cat[:, 0]
+            prog1_pre = (d0_root[:, None] - d_cat[:, 1:]).reshape(M1)
+
+        q1_pess, q1_mean, q1_std, g1_std, gb1 = self._score_latents_fast(
+            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1,
+            n_bodies=N, n_leaves=k1, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
+            prog_pre=prog1_pre,
         )
         q1_pess = q1_pess.view(N, k1)
         q1_std = q1_std.view(N, k1)
@@ -645,7 +839,7 @@ class GumbelPlanner(nn.Module):
         # 3. Ply 2: Expand top k_keep surviving branches x k2 continuations -> k_keep * k2 leaves (32)!
         s8_k = s8_flat.view(N, k1, self.r_dim).gather(1, keep_idx.unsqueeze(-1).expand(-1, -1, self.r_dim))
         act1_k = act1.gather(1, keep_idx.unsqueeze(-1).expand(-1, -1, self.na))  # [N, k_keep, na]
-        # Candidate 0 = hold Ply-1 action; Candidates 1..k2-1 = diverse root stick/button switches
+        # Candidate 0 = hold Ply-1 action; Candidates 1..k2-1 = diverse root stick/single-button switches
         act2 = act1[:, :k2][:, None].expand(N, k_keep, k2, self.na).clone()
         act2[:, :, 0] = act1_k
 
@@ -656,12 +850,14 @@ class GumbelPlanner(nn.Module):
         s0_p2 = s0[:, None, None].expand(N, k_keep, k2, self.r_dim).reshape(M2, self.r_dim)
         sc_p2 = None if sc is None else sc[:, None, None].expand(N, k_keep, k2, -1).reshape(M2, -1)
 
-        q2_pess, q2_mean, q2_std, g2_std = self._score_latents_fast(
-            s16, s0_p2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2)
+        q2_pess, q2_mean, q2_std, g2_std, gb2 = self._score_latents_fast(
+            s16, s0_p2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2),
+            n_bodies=N, n_leaves=k_keep * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
         )
         q2_pess_grid = q2_pess.view(N, k_keep, k2)
         q2_std_grid = q2_std.view(N, k_keep, k2)
         g2_std_grid = g2_std.view(N, k_keep, k2)
+        gb2_grid = gb2.view(N, k_keep, k2)
 
         # 4. 2-Ply Backup (max or soft-max Boltzmann backup over Ply-2 continuations)
         if cfg.backup_temp > 0.0:
@@ -672,8 +868,6 @@ class GumbelPlanner(nn.Module):
         q_backed_std = q2_std_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
 
         # 5. Completed-Q Gumbel-MuZero Policy Improvement Operator with Dimensionless Epistemic-SNR Gating!
-        # Align Ply-1 unkept baseline to Ply-2 backed-up baseline via matched mean offset so kept vs unkept
-        # comparisons carry zero horizon/max-backup bias.
         ply_offset = (q_backed - q1_pess.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
         q_root_full = (q1_pess + ply_offset).scatter(1, keep_idx, q_backed)
         q_std_full = q1_std.clone().scatter(1, keep_idx, q_backed_std)
@@ -691,9 +885,7 @@ class GumbelPlanner(nn.Module):
         stick_adv = cap * torch.tanh((gain_s * adv_s / (q_stick.std(dim=-1, keepdim=True, unbiased=False) + u_s)) / cap)  # [N, k_st]
         lg_plan[:, : self.stick_n].scatter_add_(1, stick1[:, :k_st], stick_adv)
 
-        # Dimensionless epistemic-confidence held-action interrupt (H6 universal, branchless for CUDA Graph):
-        # Interrupt a held stick IF AND ONLY IF the world-model ensemble is confident by >= 1.5 sigma that
-        # switching beats keeping the currently held action AND within-state epistemic SNR >= 1.5!
+        # Dimensionless epistemic-confidence held-action interrupt (H6 universal, branchless for CUDA Graph)
         if held_stick is not None:
             hs = held_stick.long().clamp(0, self.stick_n - 1)
             held_mask = stick1[:, :k_st] == hs[:, None]
@@ -703,8 +895,7 @@ class GumbelPlanner(nn.Module):
         else:
             need_sw = torch.zeros(N, dtype=torch.bool, device=dev)
 
-        # Apples-to-apples button policy improvement: compare each (stick_c, btn) candidate against
-        # its paired no-button base stick candidate (stick_0, no_btn) -> q_root_full[:, 0]!
+        # Apples-to-apples single-button policy improvement against paired no-button base stick
         if self.n_buttons > 0 and k1 > k_st:
             q_base_btn = q_root_full[:, :1]  # [N, 1]
             q_btn_cands = q_root_full[:, k_st:]  # [N, k1 - k_st]
@@ -717,7 +908,6 @@ class GumbelPlanner(nn.Module):
                 (gain_b * (q_btn_cands - q_base_btn) / (q_btn_grp.std(dim=-1, keepdim=True, unbiased=False) + u_b)) / cap
             )
             btn_mask_c = btn1[:, k_st:].float()  # [N, k_bt, NB]
-            # Average shift across candidates activating each button (masked strictly to action_mask)
             denom = btn_mask_c.sum(dim=1).clamp(min=1.0)
             b_shift = (btn_adv_c.unsqueeze(-1) * btn_mask_c).sum(dim=1) / denom
             b_shift = b_shift * self.action_mask.to(dev).float()[None]
@@ -728,8 +918,10 @@ class GumbelPlanner(nn.Module):
         kl_shift = (p1_s * (F.log_softmax(lg_plan[:, : self.stick_n], dim=-1) - F.log_softmax(lg[:, : self.stick_n].float(), dim=-1))).sum(dim=-1)
         best_root_pos = q_backed.argmax(dim=-1)  # [N]
         best_q = q_backed.gather(1, best_root_pos[:, None]).squeeze(1)
-        best_std = q2_std_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j.gather(1, best_root_pos[:, None])).squeeze(1)
-        best_gstd = g2_std_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j.gather(1, best_root_pos[:, None])).squeeze(1)
+        best_j_top = best_j.gather(1, best_root_pos[:, None])
+        best_std = q2_std_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j_top).squeeze(1)
+        best_gstd = g2_std_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j_top).squeeze(1)
+        best_gb = gb2_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j_top).squeeze(1)
         info = {
             "kl_shift": kl_shift,
             "snr": snr_s.squeeze(1),
@@ -738,14 +930,21 @@ class GumbelPlanner(nn.Module):
             "best_q": best_q,
             "q_std": best_std,
             "guess_std": best_gstd,
+            "goal_bonus": best_gb,
             "q_root": q_root_full,
         }
         return lg_plan, info
 
     def enable_cuda_graph(
-        self, batch_size: int = 24, dtype: torch.dtype = torch.bfloat16, with_held_stick: bool = False
+        self,
+        batch_size: int = 24,
+        dtype: torch.dtype = torch.bfloat16,
+        with_held_stick: bool = False,
+        with_goal: bool = False,
+        with_obstacle: bool = False,
+        goal_shape: tuple[int, ...] | None = None,
     ) -> None:
-        """Capture a static CUDA Graph for fixed RT fleet batch size (`N=24`) for ~0.36 ms execution."""
+        """Capture a static CUDA Graph for fixed RT fleet batch size (`N=24`) for < 1.0 ms execution."""
         dev = next(self.net.parameters()).device
         if dev.type != "cuda":
             return
@@ -754,15 +953,44 @@ class GumbelPlanner(nn.Module):
             static_h = torch.zeros(batch_size, int(self.net.d), device=dev, dtype=dtype)
             static_lg = torch.zeros(batch_size, self.na + 1, device=dev, dtype=torch.float32)
             static_held = torch.zeros(batch_size, device=dev, dtype=torch.long) if with_held_stick else None
+            static_goal = None
+            static_gw = None
+            g_sh = None
+            if with_goal:
+                if goal_shape is not None:
+                    g_sh = tuple(int(x) for x in goal_shape)
+                elif self._fast_qm_reach is not None:
+                    g_sh = (self._fast_qm_reach.n_scales, self._fast_qm_reach.d_q)
+                else:
+                    raise ValueError("with_goal=True requires net.quasimetric or explicit goal_shape")
+                static_goal = torch.zeros(batch_size, *g_sh, device=dev, dtype=dtype)
+                static_gw = torch.ones(batch_size, device=dev, dtype=torch.float32)
+            static_bdir = torch.zeros(batch_size, 2, device=dev, dtype=torch.float32) if with_obstacle else None
+            static_obs = torch.zeros(batch_size, device=dev, dtype=torch.float32) if with_obstacle else None
+
             stream = torch.cuda.Stream(device=dev)
             stream.wait_stream(torch.cuda.current_stream(dev))
             with torch.no_grad(), torch.cuda.stream(stream):
                 for _ in range(5):
-                    self._plan_core(static_h, static_lg, held_stick=static_held)
+                    self._plan_core(
+                        static_h, static_lg,
+                        held_stick=static_held,
+                        goal_emb=static_goal,
+                        goal_weight=static_gw,
+                        blocked_dir=static_bdir,
+                        obstacle_score=static_obs,
+                    )
             torch.cuda.current_stream(dev).wait_stream(stream)
             cg = torch.cuda.CUDAGraph()
             with torch.no_grad(), torch.cuda.graph(cg, stream=stream):
-                out_lg, out_info = self._plan_core(static_h, static_lg, held_stick=static_held)
+                out_lg, out_info = self._plan_core(
+                    static_h, static_lg,
+                    held_stick=static_held,
+                    goal_emb=static_goal,
+                    goal_weight=static_gw,
+                    blocked_dir=static_bdir,
+                    obstacle_score=static_obs,
+                )
             torch.cuda.synchronize(dev)
         self._cg = cg
         self._cg_n = int(batch_size)
@@ -770,7 +998,18 @@ class GumbelPlanner(nn.Module):
         self._cg_dev = dev
         self._cg_c_scale = float(self.cfg.c_scale)
         self._cg_has_held = bool(with_held_stick)
-        self._cg_in = (static_h, static_lg, static_held)
+        self._cg_has_goal = bool(with_goal)
+        self._cg_has_obs = bool(with_obstacle)
+        self._cg_goal_shape = g_sh
+        self._cg_in = {
+            "h": static_h,
+            "lg": static_lg,
+            "held": static_held,
+            "goal": static_goal,
+            "gw": static_gw,
+            "bdir": static_bdir,
+            "obs": static_obs,
+        }
         self._cg_out = (out_lg, out_info)
 
     @torch.no_grad()
@@ -783,15 +1022,36 @@ class GumbelPlanner(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         gen: torch.Generator | None = None,
         held_stick: torch.Tensor | None = None,
+        goal_emb: torch.Tensor | None = None,
+        goal_weight: torch.Tensor | float | None = None,
+        blocked_dir: torch.Tensor | None = None,
+        obstacle_score: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run 2-ply Gumbel world-model search and return `(improved_logits, info)`."""
         dev = h.device
         eff_dtype = torch.float32 if (dev.type == "cpu" and dtype == torch.bfloat16) else dtype
         self._ensure_cache(dev, eff_dtype)
 
-        # Fast CUDA Graph path when batch size matches and deterministic RT mode is active
+        gw_t = None
+        if goal_emb is not None:
+            if goal_weight is None:
+                gw_t = torch.ones(h.shape[0], device=dev, dtype=torch.float32)
+            elif torch.is_tensor(goal_weight):
+                gw_t = goal_weight.to(device=dev, dtype=torch.float32).reshape(h.shape[0])
+            else:
+                gw_t = torch.full((h.shape[0],), float(goal_weight), device=dev, dtype=torch.float32)
+
+        has_goal = goal_emb is not None
+        has_obs = blocked_dir is not None and obstacle_score is not None
+        g_shape_ok = (not has_goal) or (
+            self._cg_goal_shape is not None
+            and (tuple(goal_emb.shape[1:]) == self._cg_goal_shape or goal_emb.shape[1:].numel() == math.prod(self._cg_goal_shape))
+        )
+
+        # Fast CUDA Graph path when batch size & input flags match and deterministic RT mode is active
         if (
             self._cg is not None
+            and self._cg_in is not None
             and sc is None
             and self.cfg.gumbel_scale == 0.0
             and h.shape[0] == self._cg_n
@@ -799,21 +1059,32 @@ class GumbelPlanner(nn.Module):
             and dev == self._cg_dev
             and float(self.cfg.c_scale) == self._cg_c_scale
             and self._cg_has_held == (held_stick is not None)
+            and self._cg_has_goal == has_goal
+            and self._cg_has_obs == has_obs
+            and g_shape_ok
         ):
             with torch.cuda.device(dev):
-                self._cg_in[0].copy_(h.to(eff_dtype))
-                self._cg_in[1].copy_(lg.float())
-                if held_stick is not None and self._cg_in[2] is not None:
-                    self._cg_in[2].copy_(held_stick.long())
+                self._cg_in["h"].copy_(h.to(eff_dtype))
+                self._cg_in["lg"].copy_(lg.float())
+                if held_stick is not None and self._cg_in["held"] is not None:
+                    self._cg_in["held"].copy_(held_stick.long())
+                if has_goal and self._cg_in["goal"] is not None:
+                    self._cg_in["goal"].copy_(goal_emb.reshape(self._cg_in["goal"].shape).to(eff_dtype))
+                    self._cg_in["gw"].copy_(gw_t)
+                if has_obs and self._cg_in["bdir"] is not None:
+                    self._cg_in["bdir"].copy_(blocked_dir.float())
+                    self._cg_in["obs"].copy_(obstacle_score.float())
                 self._cg.replay()
                 return self._cg_out[0].clone(), {k: v.clone() for k, v in self._cg_out[1].items()}
 
         gumbel_noise = None
         if self.cfg.gumbel_scale > 0.0:
-            # Draw disjoint Gumbel noise slices for stick root sampling [0:stick_n] and halving [stick_n:stick_n+k_root]
             u = torch.rand(h.shape[0], self.stick_n + self.cfg.k_root, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
             gumbel_noise = -self.cfg.gumbel_scale * torch.log(-torch.log(u))
-        return self._plan_core(h, lg, sc=sc, gumbel_noise=gumbel_noise, held_stick=held_stick)
+        return self._plan_core(
+            h, lg, sc=sc, gumbel_noise=gumbel_noise, held_stick=held_stick,
+            goal_emb=goal_emb, goal_weight=gw_t, blocked_dir=blocked_dir, obstacle_score=obstacle_score,
+        )
 
     @torch.no_grad()
     def score_branches(
@@ -825,6 +1096,8 @@ class GumbelPlanner(nn.Module):
         beta_ep: float | None = None,
         beta_dyn: float | None = None,
         piecewise_2ply: bool = False,
+        goal_emb: torch.Tensor | None = None,
+        goal_weight: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Score arbitrary multi-tick action sequences `pads_seq` `[N, C, H, 1+NB]` from root `h` `[N, d]`.
 
@@ -862,21 +1135,44 @@ class GumbelPlanner(nn.Module):
 
         if self.q_ens is not None:
             qp, qm, qs = self.q_ens.score(s, s0_exp, beta_ep=b_ep, guess_std=g_std, beta_dyn=b_dyn, cont=cont)
-            return qp.view(N, C), qm.view(N, C), qs.view(N, C)
-
-        sc_exp = None if sc is None else sc[:, None].expand(N, C, -1).reshape(N * C, -1)
-        h_pred = self.net.roll_h(s)
-        if self.value_fn is not None:
-            v_hat = self.value_fn(h_pred, sc_exp).float().reshape(-1)
-        elif hasattr(self.net, "value_scalar"):
-            v_hat = self.net.value_scalar(h_pred, self._th, sc_exp).float().reshape(-1)
+            v_scale = self.q_ens.value_scale.to(dev)
         else:
-            v_hat = self._th.mean(self.net.value(h_pred, sc_exp)).float().reshape(-1)
-        qm = r_acc + disc * cont * v_hat
-        v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(dev)
-        g_ref = self.fallback_g_ref.clamp(min=0.05).to(dev)
-        qs = v_scale * (g_std / g_ref)
-        qp = qm - (b_ep + b_dyn) * qs
+            sc_exp = None if sc is None else sc[:, None].expand(N, C, -1).reshape(N * C, -1)
+            h_pred = self.net.roll_h(s)
+            if self.value_fn is not None:
+                v_hat = self.value_fn(h_pred, sc_exp).float().reshape(-1)
+            elif hasattr(self.net, "value_scalar"):
+                v_hat = self.net.value_scalar(h_pred, self._th, sc_exp).float().reshape(-1)
+            else:
+                v_hat = self._th.mean(self.net.value(h_pred, sc_exp)).float().reshape(-1)
+            qm = r_acc + disc * cont * v_hat
+            v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(dev)
+            g_ref = self.fallback_g_ref.clamp(min=0.05).to(dev)
+            qs = v_scale * (g_std / g_ref)
+            qp = qm - (b_ep + b_dyn) * qs
+
+        if goal_emb is not None and self.cfg.w_goal > 0.0 and float(goal_weight) != 0.0:
+            qm_mod = getattr(self.net, "quasimetric", None)
+            if self.goal_fn is not None or (qm_mod is not None and hasattr(qm_mod, "reach")):
+                h_pred_g = self.net.roll_h(s).float()
+                g_t = goal_emb.to(dev)
+                if qm_mod is not None and hasattr(qm_mod, "reach") and self.goal_fn is None:
+                    reach = qm_mod.reach
+                    if g_t.ndim == 2 and g_t.shape[-1] == reach.flat_dim:
+                        g_t = g_t.view(N, reach.n_scales, reach.d_q)
+                    u0 = reach.encode(h.to(next(reach.parameters()).dtype))
+                    d0 = reach.distance(u0, g_t)
+                    u0_e = u0[:, None].expand(N, C, *u0.shape[1:]).reshape(N * C, *u0.shape[1:])
+                    d0_e = d0[:, None].expand(N, C).reshape(N * C)
+                    g_e = g_t[:, None].expand(N, C, *g_t.shape[1:]).reshape(N * C, *g_t.shape[1:])
+                    uk = reach.encode(h_pred_g.to(next(reach.parameters()).dtype))
+                    prog = qm_mod.goal_progress(u0_e, uk, g_e).float().reshape(-1) if hasattr(qm_mod, "goal_progress") else (d0_e - reach.distance(uk, g_e))
+                else:
+                    u0_e = h.float()[:, None].expand(N, C, -1).reshape(N * C, -1)
+                    g_e = g_t[:, None].expand(N, C, *g_t.shape[1:]).reshape(N * C, *g_t.shape[1:])
+                    prog = self.goal_fn(h_pred_g, u0_e, g_e).float().reshape(-1)
+                qp = qp + self.cfg.w_goal * float(goal_weight) * v_scale * torch.tanh(prog / max(self.cfg.goal_scale, 1e-4))
+
         return qp.view(N, C), qm.view(N, C), qs.view(N, C)
 
 
@@ -931,12 +1227,19 @@ class SearchModule(nn.Module):
         enable_cg: bool = False,
         dtype: torch.dtype | None = None,
         held_stick: torch.Tensor | None = None,
+        goal_emb: torch.Tensor | None = None,
+        goal_weight: torch.Tensor | float | None = None,
+        blocked_dir: torch.Tensor | None = None,
+        obstacle_score: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del th, blk_streak
         planner = self.get_planner(net, action_mask=action_mask)
         planner.cfg.c_scale = float(self.cfg.c_scale) * float(plan_scale)
         eff_dtype = dtype or (torch.bfloat16 if h.device.type == "cuda" else torch.float32)
         has_held = held_stick is not None
+        has_goal = goal_emb is not None
+        has_obs = blocked_dir is not None and obstacle_score is not None
+        g_shape = None if not has_goal else tuple(int(x) for x in goal_emb.shape[1:])
         if enable_cg and h.device.type == "cuda" and sc is None and planner.cfg.gumbel_scale == 0.0:
             if (
                 planner._cg is None
@@ -945,9 +1248,22 @@ class SearchModule(nn.Module):
                 or planner._cg_dev != h.device
                 or planner._cg_c_scale != float(planner.cfg.c_scale)
                 or planner._cg_has_held != has_held
+                or planner._cg_has_goal != has_goal
+                or planner._cg_has_obs != has_obs
+                or (has_goal and planner._cg_goal_shape != g_shape)
             ):
-                planner.enable_cuda_graph(batch_size=h.shape[0], dtype=eff_dtype, with_held_stick=has_held)
-        return planner.plan(h, lg, sc=sc, dtype=eff_dtype, held_stick=held_stick)
+                planner.enable_cuda_graph(
+                    batch_size=h.shape[0],
+                    dtype=eff_dtype,
+                    with_held_stick=has_held,
+                    with_goal=has_goal,
+                    with_obstacle=has_obs,
+                    goal_shape=g_shape,
+                )
+        return planner.plan(
+            h, lg, sc=sc, dtype=eff_dtype, held_stick=held_stick,
+            goal_emb=goal_emb, goal_weight=goal_weight, blocked_dir=blocked_dir, obstacle_score=obstacle_score,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1133,46 +1449,52 @@ def world_model_calibration_loss(
 
 
 # ---------------------------------------------------------------------------
-# Epistemic-Uncertainty-Triggered Sustained Action Bursts (EpistemicExplorer)
+# Coherent Human-Like Single-Action Probes (Upgraded EpistemicExplorer)
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class ExplorerConfig:
-    """Purely game-agnostic configuration for uncertainty-triggered sustained exploration bursts."""
+    """Purely game-agnostic configuration for coherent single-action obstacle & interaction probes."""
 
     lag_ticks: int = 8  # Horizon for realized world-model prediction surprise (0.8s at 10 Hz)
     w_surp: float = 0.80  # Weight on standardized realized world-model cosine surprise
     w_ens: float = 0.20  # Weight on standardized prospective `guess` disagreement (gated by surprise!)
     ema_score: float = 0.30  # Temporal smoothing of combined novelty score
     ema_stats: float = 0.004  # Online running mean/std update rate (adaptive baseline, zero game constants!)
-    warmup_ticks: int = 30  # Minimum lit/moving ticks before firing bursts
-    trigger_z: float = 1.40  # Trigger threshold in running standard deviations above baseline
-    burst_min: int = 3  # Minimum burst duration (ticks)
-    burst_max: int = 12  # Maximum burst duration (ticks, Zeta(2)-distributed)
-    cooldown_ticks: int = 6  # Cooldown between bursts so policy can exploit discoveries
-    p_btn_move: float = 0.45  # Probability of stick + single action button burst
-    p_btn_chord: float = 0.25  # Probability of stick + 2-button chord burst
-    p_still_btn: float = 0.20  # Probability of centered/still stick + action button (crouch/interact/parry)
-    # Remaining 0.10 = pure novel stick burst (no buttons)
+    warmup_ticks: int = 30  # Minimum lit/moving ticks before firing probes
+    trigger_z: float = 2.45  # High epistemic-uncertainty threshold (keeps smooth unobstructed play < 1.5%!)
+    obstacle_z_thr: float = 0.90  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe
+    obstacle_min_streak: int = 4  # Consecutive obstructed ticks before firing Mode 1 Detour Probe
+    entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for Mode 2 Interaction Probe
+    detour_min: int = 4  # Minimum coherent Mode 1 detour duration (ticks, 0 buttons)
+    detour_max: int = 8  # Maximum coherent Mode 1 detour duration (ticks, 0 buttons)
+    burst_min: int = 3  # Minimum Mode 2 single-button probe duration (ticks)
+    burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
+    cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
+    p_btn_move: float = 0.70  # Probability of smooth stick + AT MOST ONE action button
+    p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
+    p_still_btn: float = 0.15  # Probability of centered/still stick + single action button (crouch/interact/parry)
+    # Remaining 0.15 = pure stick flank/approach probe (0 buttons)
 
 
 class EpistemicExplorer:
-    """Purely general epistemic-uncertainty-triggered exploration driver (H1/H6/H7).
+    """Coherent Human-Like Single-Action Interactive Probe Driver (H1/H6/H7).
 
-    Tracks TWO self-supervised world-model uncertainty signals per body online (zero telemetry,
-    zero per-game triggers):
-      1. **Realized Prediction Surprise** (`u_surp`): cosine error between the world model's
-         `lag_ticks`-ahead latent forecast `roll_h(s_{t|t-k})` under the actually executed pads
-         and the actual brain state `h_t` that arrived (`1 - cos(pred, LN(h_t))`).
-      2. **Prospective Ensemble Disagreement** (`u_ens`): inter-head std across `net.guess`
-         on the 16-tick imagined latent under the current action.
+    Replaces chaotic multi-button random chords (`A+B+Z+R`) with TWO clean, universal human-like
+    probe modes (strictly `<= 1` action button per probe, `0.0%` multi-button mashing, `0.0%` META/masked
+    buttons, `0.0%` when `frozen=True` / `rt_exam=True` per H7!):
+      - **Mode 1 — Obstacle Detour Probe (`probe_mode == 1`)**: when `CausalAgency` detects a sustained
+        static obstacle along the current stick direction, executes a **clean orthogonal/away stick arc**
+        with **ZERO buttons pressed**, held coherently for `4–8` ticks, alternating left/right arcs per body.
+      - **Mode 2 — Dynamic Entity / Frontier / High-Uncertainty Single-Button Probe (`probe_mode == 2`)**:
+        when `CausalAgency` detects a dynamic interactive entity, OR `FrontierMemory` signals frontier arrival,
+        OR world-model epistemic uncertainty spikes (`nov_z >= trigger_z`), executes a **clean smooth
+        approach/flank stick direction** (biased toward/circling `entity_u_bearing` when available) paired
+        with **AT MOST ONE** cleanly cycled action button (e.g. `B` alone, `A` alone, `Z` alone, or `0` buttons).
 
-    When combined standardized novelty `z_nov` exceeds `trigger_z` (e.g. face-to-face with an
-    unfamiliar boss, interactive object, or novel obstacle), automatically launches a
-    temporally-extended multi-tick burst covering BOTH stick AND button chords, taped as
-    forced exploratory draws (`DRAWN=0.995` on tick 0 with exact `mu_burst`, `HELD=0.005` on
-    ticks `1..L-1`) so `one.py`'s learner performs exact off-policy importance correction.
+    Every forced probe tick obeys `one.py`'s exact off-policy `DRAWN` (0.995 on tick 0) / `HELD` (0.005 on
+    ticks `1..L-1`) contract so the learner never clones exploratory probes and cleanly masks them out of `eff`.
     """
 
     def __init__(
@@ -1196,6 +1518,7 @@ class EpistemicExplorer:
         self.stick_n, self.n_buttons, self.still_cell = controller_dims(net)
         self.na = self.stick_n + self.n_buttons
         self.rng = np.random.default_rng(seed)
+        self._stick_lut = build_stick_lut(self.stick_n, self.still_cell).numpy()  # [stick_n, 3]: (ux, uy, mag)
 
         if action_mask is not None:
             am = np.asarray(action_mask, dtype=bool)
@@ -1208,7 +1531,7 @@ class EpistemicExplorer:
             self.active_buttons = np.arange(self.n_buttons, dtype=np.int64)
 
         # Zeta(2) burst duration distribution over [burst_min, burst_max] (Dabney et al. 2021)
-        lens = np.arange(self.cfg.burst_min, self.cfg.burst_max + 1, dtype=np.float64)
+        lens = np.arange(self.cfg.burst_min, max(self.cfg.burst_max, self.cfg.burst_min) + 1, dtype=np.float64)
         p_len = 1.0 / (lens ** 2)
         self._dur_vals = lens.astype(np.int64)
         self._dur_probs = p_len / p_len.sum()
@@ -1228,10 +1551,15 @@ class EpistemicExplorer:
         self.ens_var = 0.04 ** 2
         self.seen_ticks = 0
 
-        # Per-body burst state
+        # Per-body coherent probe state
         self.nov_ema = np.zeros(self.n, dtype=np.float32)
-        self.rem = np.zeros(self.n, dtype=np.int64)  # remaining ticks in current burst
+        self.rem = np.zeros(self.n, dtype=np.int64)  # remaining ticks in current probe
         self.cooldown = np.zeros(self.n, dtype=np.int64)
+        self.obs_streak = np.zeros(self.n, dtype=np.int64)
+        self.probe_mode = np.zeros(self.n, dtype=np.int64)  # 0=none, 1=obstacle_detour, 2=interaction
+        self._btn_cursor = np.arange(self.n, dtype=np.int64)  # staggered clean single-button cycling across bodies
+        self._detour_side = np.where(np.arange(self.n) % 2 == 0, 1.0, -1.0).astype(np.float32)
+        self._flank_cursor = np.arange(self.n, dtype=np.int64)
         self.burst_pad = np.zeros((self.n, 1 + self.n_buttons), dtype=np.uint8)
         self.burst_pad[:, 0] = self.still_cell
         self.burst_mu = np.zeros((self.n, self.na + 1), dtype=np.float32)
@@ -1241,46 +1569,121 @@ class EpistemicExplorer:
         self._life_age[m] = 0
         self.rem[m] = 0
         self.cooldown[m] = 0
+        self.obs_streak[m] = 0
+        self.probe_mode[m] = 0
         self.nov_ema[m] = 0.0
 
-    def _sample_burst_action(self) -> tuple[np.ndarray, np.ndarray]:
-        """Draw a single exploratory joint `(stick, button_chord)` and its exact factorized probability `mu`."""
+    def _stick_probs_for_dir(self, target_xy: np.ndarray, temp: float = 4.0, allow_still: bool = False) -> np.ndarray:
+        """Smooth softmax stick distribution centered on unit direction `target_xy` (H6 universal)."""
+        tn = float(np.linalg.norm(target_xy))
+        if tn < 1e-4:
+            p_s = np.full(self.stick_n, 1.0 / self.stick_n, dtype=np.float32)
+            return p_s
+        t_u = target_xy / tn
+        dots = self._stick_lut[:, :2] @ t_u  # [stick_n]
+        mag = self._stick_lut[:, 2]
+        # Prefer full-deflection cells aligned with target_xy
+        logits = temp * dots + 0.5 * mag
+        if not allow_still:
+            logits = np.where(mag > 0.0, logits, -1e4)
+        logits = logits - float(logits.max())
+        p_s = np.exp(logits).astype(np.float32)
+        p_s = p_s / max(float(p_s.sum()), 1e-8)
+        p_s = 0.98 * p_s + 0.02 / self.stick_n
+        return (p_s / p_s.sum()).astype(np.float32)
+
+    def _sample_detour_probe(self, body_i: int, blocked_xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Mode 1 — Clean orthogonal/away obstacle detour stick arc with ZERO buttons pressed."""
         pad = np.zeros(1 + self.n_buttons, dtype=np.uint8)
-        u = float(self.rng.random())
-        n_act = len(self.active_buttons)
-
-        # Exact mixture probabilities for off-policy importance correction (mu)
-        p_s = np.full(self.stick_n, (1.0 - self.cfg.p_still_btn) / self.stick_n, dtype=np.float32)
-        p_s[self.still_cell] += self.cfg.p_still_btn
-        p_b = np.full(self.n_buttons, 1e-4, dtype=np.float32)
-        if n_act > 0:
-            # Marginal button activation probability under the burst mixture
-            p_single = (self.cfg.p_btn_move + self.cfg.p_still_btn) / n_act
-            p_chord = self.cfg.p_btn_chord * (min(2, n_act) / n_act)
-            p_b[self.active_buttons] = np.clip(p_single + p_chord, 1e-3, 1.0 - 1e-3)
-
-        if n_act > 0 and u < self.cfg.p_btn_move:
-            # Mode 1: random stick + 1 action button (e.g. approach + B/grab/attack or A/jump)
-            pad[0] = int(self.rng.integers(0, self.stick_n))
-            b1 = int(self.rng.choice(self.active_buttons))
-            pad[1 + b1] = 1
-        elif n_act >= 2 and u < self.cfg.p_btn_move + self.cfg.p_btn_chord:
-            # Mode 2: random stick + 2-button chord
-            pad[0] = int(self.rng.integers(0, self.stick_n))
-            b_pair = self.rng.choice(self.active_buttons, size=2, replace=False)
-            for bi in b_pair:
-                pad[1 + int(bi)] = 1
-        elif n_act > 0 and u < self.cfg.p_btn_move + self.cfg.p_btn_chord + self.cfg.p_still_btn:
-            # Mode 3: centered/still stick + 1 action button (crouch/warp/interact/parry)
-            pad[0] = self.still_cell
-            b1 = int(self.rng.choice(self.active_buttons))
-            pad[1 + b1] = 1
+        bx, by = float(blocked_xy[0]), float(blocked_xy[1])
+        bn = math.hypot(bx, by)
+        side = float(self._detour_side[body_i])
+        self._detour_side[body_i] = -side  # Alternate left/right detour arcs on repeated blocks
+        if bn > 0.1:
+            bx, by = bx / bn, by / bn
+            # Orthogonal arc slightly angled away from wall: side * (-by, bx) - 0.30 * (bx, by)
+            tx = side * (-by) - 0.30 * bx
+            ty = side * bx - 0.30 * by
+            dots_blk = self._stick_lut[:, 0] * bx + self._stick_lut[:, 1] * by
+            valid_arc = (self._stick_lut[:, 2] > 0.0) & (dots_blk <= 0.25)
+            p_s = self._stick_probs_for_dir(np.array([tx, ty], dtype=np.float32), temp=5.0, allow_still=False)
+            if valid_arc.any():
+                p_s = np.where(valid_arc, p_s, 1e-4)
+                p_s = (p_s / p_s.sum()).astype(np.float32)
         else:
-            # Mode 4: pure novel stick direction (resting hands)
-            pad[0] = int(self.rng.integers(0, self.stick_n))
+            # Fallback if blocked direction unavailable: clean non-still outer-ring stick
+            valid_arc = self._stick_lut[:, 2] > 0.0
+            p_s = np.where(valid_arc, 1.0, 1e-4).astype(np.float32)
+            p_s = (p_s / p_s.sum()).astype(np.float32)
 
+        pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
+        # ZERO buttons during obstacle detour (eliminates button mashing against walls/bars!)
+        p_b = np.full(self.n_buttons, 1e-4, dtype=np.float32)
         mu = np.concatenate([p_s, p_b, np.array([DRAWN], dtype=np.float32)], axis=0)
         return pad, mu
+
+    def _sample_interaction_probe(
+        self,
+        body_i: int,
+        entity_u: float | None = None,
+        has_entity: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Mode 2 — Coherent single-action interactive probe (AT MOST ONE action button, 0% multi-button mash!)."""
+        pad = np.zeros(1 + self.n_buttons, dtype=np.uint8)
+        n_act = len(self.active_buttons)
+
+        # Systematic single-button cycling: cycles through each single active button + optional 0-button flank
+        p_b = np.full(self.n_buttons, 1e-4, dtype=np.float32)
+        chosen_btn = -1
+        if n_act > 0:
+            cycle_len = n_act + 1  # active_buttons[0..n_act-1], then 0-button flank/approach
+            slot = int(self._btn_cursor[body_i] % cycle_len)
+            self._btn_cursor[body_i] += 1
+            if slot < n_act:
+                chosen_btn = int(self.active_buttons[slot])
+                pad[1 + chosen_btn] = 1
+            p_b[self.active_buttons] = np.clip(1.0 / cycle_len, 1e-3, 1.0 - 1e-3)
+
+        # Smooth human-like stick trajectory: approach / flank-left / flank-right / still-interact
+        if has_entity and entity_u is not None and math.isfinite(entity_u):
+            u_b = float(np.clip(entity_u, -1.0, 1.0))
+            flank_mode = int(self._flank_cursor[body_i] % 4)
+            self._flank_cursor[body_i] += 1
+            if flank_mode == 0:
+                # Approach smoothly toward entity bearing
+                p_s = self._stick_probs_for_dir(np.array([u_b, 0.85], dtype=np.float32), temp=5.0)
+                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
+            elif flank_mode == 1:
+                # Flank/circle left around entity
+                p_s = self._stick_probs_for_dir(np.array([max(-1.0, u_b - 0.65), 0.55], dtype=np.float32), temp=5.0)
+                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
+            elif flank_mode == 2:
+                # Flank/circle right around entity
+                p_s = self._stick_probs_for_dir(np.array([min(1.0, u_b + 0.65), 0.55], dtype=np.float32), temp=5.0)
+                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
+            else:
+                # Centered/still stick + clean single button (interact / crouch / parry in place)
+                p_s = np.full(self.stick_n, 0.25 / max(self.stick_n - 1, 1), dtype=np.float32)
+                p_s[self.still_cell] = 0.75
+                pad[0] = self.still_cell
+        else:
+            u_draw = float(self.rng.random())
+            p_s = np.full(self.stick_n, (1.0 - self.cfg.p_still_btn) / self.stick_n, dtype=np.float32)
+            p_s[self.still_cell] += self.cfg.p_still_btn
+            if u_draw < self.cfg.p_still_btn:
+                pad[0] = self.still_cell
+            else:
+                non_still = np.flatnonzero(self._stick_lut[:, 2] > 0.0)
+                pad[0] = int(self.rng.choice(non_still)) if len(non_still) > 0 else int(self.rng.integers(0, self.stick_n))
+
+        # Hard H6/H7 safety invariant: NEVER more than 1 button pressed simultaneously!
+        assert int(pad[1:].sum()) <= 1
+        mu = np.concatenate([p_s, p_b, np.array([DRAWN], dtype=np.float32)], axis=0)
+        return pad, mu
+
+    def _sample_burst_action(self) -> tuple[np.ndarray, np.ndarray]:
+        """Backward-compatible alias delegating strictly to clean single-action interaction probe."""
+        return self._sample_interaction_probe(0, entity_u=None, has_entity=False)
 
     @torch.no_grad()
     def compute_uncertainty(
@@ -1390,6 +1793,17 @@ class EpistemicExplorer:
             "nov_z": self.nov_ema.copy(),
         }
 
+    @staticmethod
+    def _extract_agency_field(agency_info: Any, key: str, default: np.ndarray) -> np.ndarray:
+        if agency_info is None:
+            return default
+        val = agency_info.get(key) if isinstance(agency_info, dict) else getattr(agency_info, key, None)
+        if val is None:
+            return default
+        if torch.is_tensor(val):
+            return val.detach().cpu().numpy()
+        return np.asarray(val)
+
     def step(
         self,
         h: torch.Tensor,
@@ -1402,64 +1816,118 @@ class EpistemicExplorer:
         paused: np.ndarray | None = None,
         *,
         update_stats: bool = True,
+        agency_info: Any | None = None,
+        frontier_arrived: np.ndarray | torch.Tensor | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Update uncertainty trackers and override `(pad, sw, mu)` on triggered bodies.
+        """Update uncertainty + causal-agency trackers and override `(pad, sw, mu)` with coherent single-action probes.
 
-        Burst tick 0 writes `mu[..., NA] = DRAWN (0.995)` with the exact burst sampling odds
-        and `sw = True`. Burst ticks `1..L-1` hold the burst pad with `sw = False` and
+        Mode 1 (Static Obstacle Detour): coherent 4-8 tick orthogonal/away stick arc, ZERO buttons.
+        Mode 2 (Dynamic Entity / Frontier / High-Uncertainty Interaction): smooth approach/flank stick
+        paired with AT MOST ONE cleanly cycled action button (0% multi-button mashing, 0% META/START).
+
+        Burst tick 0 writes `mu[..., NA] = DRAWN (0.995)` with the exact probe sampling odds
+        and `sw = True`. Burst ticks `1..L-1` hold the probe pad with `sw = False` and
         `mu[..., NA] = HELD (0.005)`, matching `one.py`'s `forced()` off-policy contract!
         """
         unc = self.compute_uncertainty(h, prev_pad, first, lit, paused, update_stats=update_stats)
         first_np = np.asarray(first, dtype=bool)
         lit_np = np.asarray(lit, dtype=bool)
         paused_np = np.zeros(self.n, dtype=bool) if paused is None else np.asarray(paused, dtype=bool)
+        prev_pad_np = np.asarray(prev_pad.cpu() if torch.is_tensor(prev_pad) else prev_pad, dtype=np.uint8)
 
         out_pad = np.asarray(policy_pad, dtype=np.uint8).copy()
         out_sw = np.asarray(policy_sw, dtype=bool).copy()
         out_mu = np.asarray(policy_mu, dtype=np.float32).copy()
 
-        # Cancel active bursts on dark/paused/first frames
+        # Cancel active probes on dark/paused/first frames
         cancel = first_np | ~lit_np | paused_np
         self.rem[cancel] = 0
+        self.obs_streak[cancel] = 0
+        self.probe_mode[cancel] = 0
 
         # Decrement cooldowns
         self.cooldown = np.maximum(self.cooldown - 1, 0)
 
+        # Read optional CausalAgency & FrontierMemory signals (100% H1 pixel-sensed)
+        obs_z = self._extract_agency_field(agency_info, "obstacle_z", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
+        blk_dir = self._extract_agency_field(agency_info, "blocked_dir", np.zeros((self.n, 2), dtype=np.float32)).astype(np.float32)
+        dyn_z = self._extract_agency_field(agency_info, "dynamic_entity_z", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
+        has_dyn_raw = self._extract_agency_field(agency_info, "has_dynamic_entity", np.zeros(self.n, dtype=bool)).astype(bool)
+        ent_u = self._extract_agency_field(agency_info, "entity_u_bearing", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
+        has_dyn = (has_dyn_raw | (dyn_z >= self.cfg.entity_z_thr)) & ~cancel
+
+        if frontier_arrived is not None:
+            fr_arr = np.asarray(frontier_arrived.cpu() if torch.is_tensor(frontier_arrived) else frontier_arrived, dtype=bool) & ~cancel
+        else:
+            fr_arr = np.zeros(self.n, dtype=bool)
+
+        # Track consecutive static-obstacle ticks while pushing stick (ignores deliberate STILL!)
+        pushing = (prev_pad_np[:, 0] != self.still_cell) & ~cancel
+        is_obstructed = pushing & (obs_z >= self.cfg.obstacle_z_thr)
+        self.obs_streak = np.where(is_obstructed, self.obs_streak + 1, 0)
+
         triggered = np.zeros(self.n, dtype=bool)
         active = np.zeros(self.n, dtype=bool)
+        active_mode = np.zeros(self.n, dtype=np.int64)
         warm = self.seen_ticks >= self.cfg.warmup_ticks
 
         for i in range(self.n):
             if self.rem[i] > 0:
-                # Continue sustained burst (forced hold!)
+                # Continue sustained coherent probe (forced hold!)
                 out_pad[i] = self.burst_pad[i]
                 out_sw[i] = False
                 out_mu[i] = self.burst_mu[i]
                 out_mu[i, self.na] = HELD
                 self.rem[i] -= 1
                 active[i] = True
+                active_mode[i] = self.probe_mode[i]
                 if self.rem[i] == 0:
                     self.cooldown[i] = self.cfg.cooldown_ticks
+                    self.probe_mode[i] = 0
             elif warm and lit_np[i] and not paused_np[i] and self.cooldown[i] == 0:
-                if unc["nov_z"][i] >= self.cfg.trigger_z:
-                    # Trigger a new sustained stick+button burst!
+                # Priority 1: Mode 2 — Dynamic Interactive Entity or Frontier Arrival (clean single-button probe!)
+                if has_dyn[i] or fr_arr[i]:
                     dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    b_pad, b_mu = self._sample_burst_action()
+                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]))
+                    mode_id = 2
+                # Priority 2: Mode 1 — Static Obstacle Detour Probe (4-8t clean orthogonal/away stick arc, 0 buttons!)
+                elif self.obs_streak[i] >= self.cfg.obstacle_min_streak:
+                    dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
+                    b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
+                    b_pad, b_mu = self._sample_detour_probe(i, b_xy)
+                    self.obs_streak[i] = 0
+                    mode_id = 1
+                # Priority 3: Mode 2b — High World-Model Epistemic Surprise (clean single-button probe!)
+                elif unc["nov_z"][i] >= self.cfg.trigger_z:
+                    dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False)
+                    mode_id = 2
+                else:
+                    mode_id = 0
+
+                if mode_id > 0:
                     self.burst_pad[i] = b_pad
                     self.burst_mu[i] = b_mu
+                    self.probe_mode[i] = mode_id
                     out_pad[i] = b_pad
                     out_sw[i] = True
                     out_mu[i] = b_mu  # already carries DRAWN at [na]
                     self.rem[i] = max(dur - 1, 0)
                     if self.rem[i] == 0:
                         self.cooldown[i] = self.cfg.cooldown_ticks
+                        self.probe_mode[i] = 0
                     triggered[i] = True
                     active[i] = True
+                    active_mode[i] = mode_id
 
+        btn_sum = out_pad[:, 1:].sum(axis=1) if self.n_buttons > 0 else np.zeros(self.n, dtype=np.int64)
         info = unc | {
             "triggered": triggered,
             "active": active,
-            "btn_active": active & (out_pad[:, 1:].sum(axis=1) > 0) if self.n_buttons > 0 else np.zeros(self.n, bool),
+            "btn_active": active & (btn_sum > 0),
+            "probe_mode": active_mode,
+            "detour_active": active & (active_mode == 1),
+            "entity_probe_active": active & (active_mode == 2),
         }
         return out_pad, out_sw, out_mu, info
 
