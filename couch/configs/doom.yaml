@@ -16,26 +16,69 @@ brief: |
   OBJECTIVE: score frags. Every other player you kill is +1 frag; killing yourself (your own rocket blast, an exploding
   barrel) is -1. The FRAGS number on the status bar counts them. A match lasts 10 minutes; then a new match starts with
   every frag count at 0.
-  STRUCTURE (from the game's manual): everyone starts with fists and a pistol (50 bullets). Weapons (on this map: double-barreled
-  shotgun, chaingun, rocket launcher, plasma rifle, BFG 9000), ammunition, health (stimpacks, medikits) and armor lie on the
-  floor; walking over an item picks it up (the screen flashes gold and a message at the top left names it). Being hit
-  flashes the screen red and lowers health; at 0 health you die: the screen turns red and shows the scoreboard, and about a
-  second later you reappear at a spawn point inside a green teleport flash, with fists, a pistol and 100 health; your frags
-  are kept. Messages at the top left also announce every kill ("X was killed by Y's shotgun"); you are called AI.
-  CONTROLS: stick up / down moves forward / back, stick left / right turns left / right; the stick halfway walks and turns
-  slowly (about 6 degrees per tenth of a second, for aiming), all the way runs and turns fast (about 25 degrees per tenth). A fires the current weapon (hold it for continuous fire); B uses (opens doors,
-  presses switches); Z switches to the next weapon you carry; C_LEFT / C_RIGHT step sideways (strafe); C_UP / C_DOWN tilt
-  the view up / down, and it stays tilted until tilted back. Aiming up or down is not needed: a shot fired straight ahead
-  hits an opponent in that direction even above or below you. START does nothing.
+  STRUCTURE (from the game's manual):
+  - Everyone starts with fists and a pistol (50 bullets), 100% health, and 0% armor.
+  - Weapons, ammunition, health and armor lie on the floor and respawn over time in deathmatch; walking over an item
+    picks it up (the screen flashes gold and a message at the top left names it).
+  - Being hit flashes the screen red and lowers health (and armor, which absorbs part of incoming damage); at 0% health
+    you die: the screen turns red and shows the scoreboard, and about a second later you reappear at a spawn point inside
+    a green teleport flash with brief spawn protection, fists, a pistol and 100% health; your frags are kept across lives.
+  - Messages at the top left also announce every kill ("X was killed by Y's shotgun"); you are called AI.
+  - Standing on a teleport destination when another player teleports there kills you instantly (telefrag).
+  CONTROLS (41-cell stick, A, B, Z, four C buttons, START):
+  - Stick: up / down moves forward / back, left / right turns left / right. The stick has a centre rest cell, an inner
+    ring that walks and turns slowly (about 6 degrees per tenth of a second, for fine aiming), and an outer ring of 32
+    directions that runs and turns fast (about 25 degrees per tenth of a second).
+  - A: fires the current weapon (hold it for continuous fire).
+  - B: uses (opens doors, presses switches, activates lifts).
+  - Z: switches to the next weapon you carry.
+  - C_LEFT / C_RIGHT: step sideways (strafe). Combining forward movement with strafing moves faster (straferunning), and
+    combining strafing with turning lets you circle-strafe around opponents while keeping them in your sights.
+  - C_UP / C_DOWN: tilts the view up / down, and it stays tilted until tilted back. Aiming up or down is usually not
+    needed: Doom automatically aims shots vertically toward an opponent aligned horizontally ahead of you.
+  - START: does nothing.
+  WEAPONS (general properties from the manual; running out of ammo switches to another carried weapon):
+  - Fists: close-range melee punch; uses no ammo (AMMO counter is blank).
+  - Pistol: single bullet per shot, steady fire rate, low damage per shot; accurate on the first shot.
+  - Double-barreled super shotgun: fires a wide spread of pellets for heavy close-range damage; uses 2 shells per shot
+    with a slow reload between blasts.
+  - Chaingun: rapid continuous bullet fire; effective at short and medium range, drains bullets quickly.
+  - Rocket launcher: fires a fast explosive projectile that deals heavy splash damage on impact; firing at close range
+    or against a nearby wall injures or kills you too.
+  - Plasma rifle: rapid stream of high-damage energy bolts with travel time; uses cells.
+  - BFG 9000: heavy energy weapon consuming 40 cells per shot; fires a large plasma ball with wide area energy rays.
+  ITEMS AND PICKUPS (general rules across levels):
+  - Health: stimpacks (+10% health) and medikits (+25% health) restore up to 100%; health bonuses (+1%) and supercharge
+    or megasphere items can boost health above 100% up to 200%.
+  - Armor: security armor (100%, absorbs one third of damage) and combat armor (200%, absorbs half of damage); armor
+    bonuses add +1% up to 200%.
+  - Ammo: clips/boxes of bullets, shells, rockets, and energy cells replenish the matching weapon pool; picking up a
+    weapon you do not hold equips it and grants starting ammo.
+  OPPONENTS AND COMBAT:
+  - Opponents are other marines controlled by bots; they patrol, collect weapons and items, and engage any visible target.
+  - Hitscan weapons (pistol, shotgun, chaingun) strike instantaneously along your horizontal aim line; projectile weapons
+    (rockets, plasma) travel through space so moving targets must be led.
+  - Taking cover behind corners, collecting armor and stronger weapons, staying mobile via strafing, and avoiding
+    self-damage from explosives improve survival and frag rate.
   HUD (status bar along the bottom): AMMO (rounds left for the current weapon; blank for fists), HEALTH (%), FRAGS (two
   digits; -10 and below show without the minus sign), the marine's face (it looks battered as health drops and glances
   towards where damage comes from), ARMOR (%), key slots, and the carried / maximum totals of bullets, shells, rockets and
   cells.
 counters:
   frags: objective
-  health: ignore
+  pickups: progress
+  health: hurt
   armor: ignore
   ammo: ignore
+action_buttons: [A, B, Z, C_LEFT, C_RIGHT]
+meta_buttons: [START]
+senses:
+  dir: runs/core/senses
+  tokens: tokens_start.pt
+teach:
+  context: "The game is Doom (free-for-all deathmatch against 15 bots). Every life starts at a spawn point with fists, a pistol (50 bullets), and 100% health."
+  held: []
+  goal: runs/core/one/doom_goal.json
 hud_prompt: >-
   The image shows {n} numbered frames of Doom (first-person shooter, Freedoom graphics, deathmatch), each upscaled 2x, the number
   written above each frame. For EVERY frame read the status bar along the bottom: AMMO (rounds of the current weapon, blank for
