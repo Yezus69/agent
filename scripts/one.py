@@ -681,16 +681,17 @@ def learn(a):
     prefs = Prefs(pool / "prefs")
     self_prefs_pool = []
     reader = Reader(pool / "places", dev) if a.lookup else None
-    stepped, fronts = np.asarray(s0.get("stepped", np.zeros(256)), np.int64).copy(), np.zeros(256, np.int64)
-    seen = np.asarray(s0.get("seen", np.zeros(PLACES)), np.float64).copy()
+    stepped = np.asarray(np.zeros(256) if s0.get("stepped") is None else s0["stepped"], np.int64).copy()
+    fronts = np.zeros(256, np.int64)
+    seen = np.asarray(np.zeros(PLACES) if s0.get("seen") is None else s0["seen"], np.float64).copy()
     if len(seen) < PLACES:
         seen = np.pad(seen, (0, PLACES - len(seen)))
-    tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in s0.get("cursors", {}).items()})
+    tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in (s0.get("cursors") or {}).items()})
     replay = [Tape(p) for p in a.replay]
     for tp in replay:
         if not tp.native or tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
             raise SystemExit(f"{tp.path}: not a tape of this network's play that a window fits in")
-    rows, budget, updates, base = int(s0.get("rows", 0)), float(s0.get("budget", 0.0)), 0, int(s0.get("updates", s0.get("rl_updates", 0)))
+    rows, budget, updates, base = int(s0.get("rows") or 0), float(s0.get("budget") or 0.0), 0, int(s0.get("updates", s0.get("rl_updates", 0)) or 0)
     home = s0.get("home")
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash({k: v for k, v in net.state_dict().items() if k not in fresh})[:12]}, open(run / "config.json", "w"), indent=1)
 
