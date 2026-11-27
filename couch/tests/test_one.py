@@ -2528,3 +2528,249 @@ def test_one_v6_all_four_breakthroughs_end_to_end_sm64_and_doom(tmp_path, nb):
         assert not fr_l and st_l["updates"] == 12 and net_l.cfg["spatial"] and net_l.cfg["quasimetric"] and net_l.cfg["pref_ens"] and net_l.cfg["search"]
         rows = [json.loads(line) for line in (tmp_path / "learn_v6" / "learn.jsonl").read_text().splitlines() if "updates" in json.loads(line)]
         assert rows and "sp_loss" in rows[-1] and "qm_loss" in rows[-1] and "wm_q_loss" in rows[-1]
+
+
+def test_falsifier_plan_need_sw_never_inflates_switch_head(tmp_path, monkeypatch):
+    """Falsifier (v6-fix4): transient planner `need_sw` switch interrupts MUST:
+    (a) keep `fp16`-exact disjointness across `policy()` `[0.01, 0.99]`, `HELD`, `DRAWN`, and `PLAN_SW`;
+    (b) produce EXACTLY `0.0` gradient on `pi`'s `sw` head (`net.sw.weight/bias`, `net.hold_b`, `lg[..., NA]`)
+        from `PLAN_SW` ticks (both `sw=True` and `sw=False`, including E-step, M-step `kl_sw`, and `ref_lg`),
+        while STILL producing non-zero policy-improvement gradient on stick & button logits for `PLAN_SW & sw=True`
+        ticks and keeping `rho` / `kl_probs` / `kl_pp` clean;
+    (c) fail immediately when the `PLAN_SW` masking is removed (injected leg5 bug);
+    (d) stamp `PLAN_SW` in `scripts/one.py:_play` when `need_sw` fires and let `EpistemicExplorer` bursts
+        overwrite with `DRAWN`/`HELD` cleanly."""
+    from couch import adapter
+    from couch.agent.one import DRAWN, HELD, PLAN_SW, STILL, forced, kl_pp, logp_probs, plan_sw
+    from scripts.one import _play, args
+
+    # (a) fp16 exact disjointness across policy() [0.01, 0.99], HELD, DRAWN, PLAN_SW
+    z_grid = torch.linspace(-50.0, 50.0, 4097)
+    s_pol = (0.98 * torch.sigmoid(z_grid) + 0.01).half().float()
+    assert not forced(s_pol).any() and not plan_sw(s_pol).any()
+    s_held = torch.tensor([HELD], dtype=torch.float16).float()
+    s_drawn = torch.tensor([DRAWN], dtype=torch.float16).float()
+    s_plan = torch.tensor([PLAN_SW], dtype=torch.float16).float()
+    assert bool(forced(s_held)) and not bool(plan_sw(s_held))
+    assert bool(forced(s_drawn)) and not bool(plan_sw(s_drawn))
+    assert bool(plan_sw(s_plan)) and not bool(forced(s_plan))
+    assert not bool(plan_sw(torch.tensor([1.0], dtype=torch.float16).float()))
+
+    # (b) Exact 0.0 gradient on sw logit/head for PLAN_SW ticks, while stick/btn logits STILL learn!
+    torch.manual_seed(31)
+    net = lively(Net("S", ctx=32, init_seed=7))
+    th = TwoHot()
+    P, T = EFF, 16
+    L = P + T + 1
+    with torch.no_grad():
+        for head in (net.v_obj, net.v_surv, net.v_pref):
+            head.fc2.weight.zero_()
+            head.fc2.bias.zero_()
+        net.fast_w.zero_()
+        net.fast_b.zero_()
+        net.pi[2].weight.zero_()
+        net.pi[2].bias.zero_()
+        net.pi[2].bias[5] = -1.5
+        net.sw.weight.zero_()
+        net.sw.bias.fill_(-0.4)
+        net.ret_scale.seen[2] = True
+        net.ret_scale.lo[2].fill_(-1.0)
+        net.ret_scale.hi[2].fill_(1.0)
+        net.ret_scale.r_scale[2].fill_(0.2)
+    bt = random_window(2, L, seed=41)
+    bt["lit"][:] = True
+    bt["ok"][:] = True
+    bt["first"][:] = False
+    bt["cut"][:] = False
+    bt["lid"][:] = 0
+    bt["ev"][:] = 0.0
+    bt["went"][:] = 0.0
+    bt["went"][0, P + 1:P + T + 1] = torch.linspace(-0.2, 0.8, T)
+    bt["went"][1, P + 1:P + T + 1] = torch.linspace(-0.4, 0.6, T)
+    bt["pad"][:, P:P + T, 0] = 5
+    bt["pad"][:, P:P + T, 1:] = 0
+    bt["pad"][0, P:P + T, 1] = 1
+    bt["fresh"][:, P:P + T] = True
+    bt["fresh"][1, P + T - 3:P + T] = False  # include PLAN_SW & sw=False ticks too
+    bt["mu"] = torch.full((2, L, STICK + NB + 1), 1.0 / STICK)
+    bt["mu"][..., STICK:STICK + NB] = 0.5
+    bt["mu"][:, P:P + T, -1] = torch.tensor(PLAN_SW, dtype=torch.float16).float()
+    h = unroll(net, bt).detach()
+    ema_lg = own_logits(net, bt, P)
+    ref_lg = ema_lg.clone()
+    ref_lg[..., NA] += 1.2  # deliberately shift ref/ema sw logit to confirm kl_sw & ref kl_sw ALSO zero out!
+    ema_lg_shift = ema_lg.clone()
+    ema_lg_shift[..., NA] -= 0.9
+
+    loss, st, q = rl_loss_v6(net, th, bt, h, P, dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=1.0, pref=0.0),
+                             ema_lg=ema_lg_shift, ref_lg=ref_lg, return_q=True)
+    g_lg, g_sw_b, g_sw_w, g_hold, g_pi_b = torch.autograd.grad(
+        loss, [q["lg"], net.sw.bias, net.sw.weight, net.hold_b, net.pi[2].bias], allow_unused=True, retain_graph=True
+    )
+    assert g_lg is not None and float(g_lg[..., NA].abs().sum()) == 0.0, f"PLAN_SW leaked lg[..., NA] grad: {g_lg[..., NA]}"
+    assert float(g_lg[..., :STICK].abs().sum()) > 0.0
+    assert g_sw_b is None or float(g_sw_b.abs().sum()) == 0.0, f"PLAN_SW leaked sw.bias grad: {g_sw_b}"
+    assert g_sw_w is None or float(g_sw_w.abs().sum()) == 0.0, f"PLAN_SW leaked sw.weight grad: {g_sw_w}"
+    assert g_hold is None or float(g_hold.abs().sum()) == 0.0, f"PLAN_SW leaked hold_b grad: {g_hold}"
+    assert st["kl_sw"] == 0.0 and st["top_n"] > 0
+    # Stick cell 5 and button 0 MUST still receive strong negative loss grad (reinforcing planned escape!)
+    assert float(g_pi_b[5]) < -0.1 and float(g_pi_b[STICK + 0]) < -0.05
+    # Verify rho, kl_probs, and kl_pp are clean (no 300x rho spike on PLAN_SW & sw=False, zero switch KL!)
+    assert st["rho_mean"] < 5.0
+    p_cur = probs(q["lg"].detach(), net.floor, net.stick_n)
+    mu_plan = p_cur.clone()
+    mu_plan[..., NA] = float(np.float16(PLAN_SW))
+    assert float(kl_probs(mu_plan, q["lg"].detach(), net.floor, net.stick_n).abs().max()) < 1e-5
+    assert float(kl_pp(mu_plan, p_cur, net.stick_n).abs().max()) < 1e-5
+    lmu_sub = logp_probs(mu_plan, q["a"], q["sw"], net.stick_n, s_sub=p_cur[..., NA])
+    assert torch.allclose(q["lp"].detach(), lmu_sub, atol=1e-4)
+
+    # (c) Injected-bug falsifier: unmasked leg5 behavior (taping inflated s_mu without PLAN_SW) pushes sw.bias UP!
+    bt_bug = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt_bug["mu"][:, P:P + T, -1] = 0.85
+    loss_bug, st_bug = rl_loss_v6(net, th, bt_bug, h, P, dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=1.0, pref=0.0),
+                                  ema_lg=ema_lg_shift, ref_lg=ref_lg)
+    g_sw_bug, = torch.autograd.grad(loss_bug, net.sw.bias)
+    assert float(g_sw_bug) < -0.1 and st_bug["kl_sw"] > 0.01
+
+    # (d) Real scripts/one.py:_play actor loop stamps PLAN_SW on need_sw ticks and yields to EpistemicExplorer bursts!
+    from couch.agent.search import EpistemicExplorer
+    actor_net = Net("S", ctx=16, init_seed=5).eval()
+    ck = tmp_path / "actor.pt"
+    torch.save({"cfg": actor_net.cfg, "net": actor_net.state_dict(), "updates": 1}, ck)
+
+    class StubSearchPlan:
+        def __call__(self, _net, h_r, lg_in, _th, **_kw):
+            n_b = h_r.shape[0]
+            need = torch.zeros(n_b, dtype=torch.bool, device=h_r.device)
+            need[0] = True  # body 0 always gets need_sw=True; body 1 never does
+            return lg_in, {"need_sw": need, "kl_shift": torch.zeros(n_b, device=h_r.device)}
+
+    orig_start = __import__("scripts.one", fromlist=["start_net"]).start_net
+
+    def patched_start(a_in, dev_in, **kw):
+        n_m, s0_m, fr_m = orig_start(a_in, dev_in, **kw)
+        n_m.plan = lambda h_r, lg_in, th_in, **pkw: StubSearchPlan()(n_m, h_r, lg_in, th_in, **pkw)
+        return n_m, s0_m, fr_m
+
+    class FakeEnv:
+        frame_hw = (16, 16)
+
+        def __init__(self, n_env, stop_file):
+            self.n, self.t, self.stop_file = n_env, 0, stop_file
+
+        def initial_frames(self):
+            return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
+
+        def dones(self):
+            return np.full(self.n, self.t == 0, bool)
+
+        def send(self, _hp):
+            pass
+
+        def recv(self):
+            self.t += 1
+            if self.t >= 6:
+                self.stop_file.touch()
+            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
+
+        def telem(self):
+            return [{} for _ in range(self.n)]
+
+        def close(self):
+            pass
+
+    class FakeSenses:
+        identity = "stub"
+
+        def __init__(self, n_env, dev_in):
+            self.n, self.dev = n_env, dev_in
+            self.objective = (np.zeros(n_env, np.int64), np.zeros(n_env, np.int64))
+
+        def look(self, t_in, _frames, _first, _start):
+            return {
+                "tok": torch.full((self.n, *GRID, K), int(t_in * 7) % 50, device=self.dev, dtype=torch.int8),
+                "lit": np.ones(self.n, bool),
+                "sc": np.zeros((self.n, NSC), np.float32),
+                "unreadable": np.zeros(self.n, bool),
+                "deaths": [],
+                "events": [],
+                "levels": [],
+            }
+
+        def late(self, _t):
+            return []
+
+        def settled(self, t_in, _oldest, _start):
+            return np.full(self.n, t_in + 1, np.int64)
+
+        def pending(self):
+            return []
+
+    class FakeSaves:
+        def __init__(self, *_a):
+            pass
+
+        def start(self):
+            return []
+
+    class FakeJudge:
+        def __init__(self, *_a):
+            pass
+
+        def add(self, *_a):
+            pass
+
+        def flush(self):
+            pass
+
+    run_dir, pool_dir = tmp_path / "run_act", tmp_path / "pool_act"
+    fake_game = SimpleNamespace(
+        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL, ACTION_MASK=None,
+        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
+        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_dir / "STOP"),
+    )
+    orig_exp_step = EpistemicExplorer.step
+    call_cnt = {"n": 0}
+
+    def deterministic_exp_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=None, **kw):
+        t_cur = call_cnt["n"]
+        call_cnt["n"] += 1
+        # Force a 2-tick burst on body 0 at ticks 3 (DRAWN) and 4 (HELD) to verify explorer overwrites PLAN_SW!
+        if t_cur == 3:
+            self.seen_ticks = self.cfg.warmup_ticks
+            self.cooldown[:] = 0
+            self.rem[:] = 0
+            self._dur_vals = np.array([2])
+            self._dur_probs = np.array([1.0])
+            monkeypatch.setattr(self, "compute_uncertainty", lambda *ca, **ck: {"nov_z": np.array([10.0, -5.0]), "ep_u": np.zeros(2)})
+        else:
+            monkeypatch.setattr(self, "compute_uncertainty", lambda *ca, **ck: {"nov_z": np.array([-5.0, -5.0]), "ep_u": np.zeros(2)})
+        return orig_exp_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=paused, **kw)
+
+    import scripts.one as one_script
+    monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
+    monkeypatch.setattr(one_script, "start_net", patched_start)
+    monkeypatch.setattr(EpistemicExplorer, "step", deterministic_exp_step)
+
+    _play(args([
+        "--run", str(run_dir), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
+        "--envs", "2", "--plan", "1.0", "--epistemic-exp", "1", "--archive", "0", "--lookup", "0",
+        "--tape-cap", "32", "--log-every", "999",
+    ]))
+    tape_dirs = [p.parent for p in pool_dir.glob("*/meta.json")]
+    assert len(tape_dirs) == 1
+    tp_out = Tape(tape_dirs[0])
+    assert tp_out.t == 6
+    mu_sw = torch.as_tensor(np.asarray(tp_out.mu[:6, :, NA], np.float32))
+    # Tick 0 has first=True -> plan_m=False -> neither body stamped PLAN_SW
+    assert not bool(plan_sw(mu_sw[0, 0])) and not bool(plan_sw(mu_sw[0, 1]))
+    # Ticks 1, 2: body 0 has need_sw=True -> PLAN_SW; body 1 has need_sw=False -> normal policy() prob!
+    for tk in (1, 2):
+        assert bool(plan_sw(mu_sw[tk, 0])) and not bool(forced(mu_sw[tk, 0]))
+        assert not bool(plan_sw(mu_sw[tk, 1])) and not bool(forced(mu_sw[tk, 1])) and 0.01 <= float(mu_sw[tk, 1]) <= 0.991
+    # Tick 3 (DRAWN) & Tick 4 (HELD) on body 0: explorer burst takes precedence over PLAN_SW!
+    assert abs(float(mu_sw[3, 0]) - DRAWN) < 1e-3 and bool(forced(mu_sw[3, 0])) and not bool(plan_sw(mu_sw[3, 0]))
+    assert abs(float(mu_sw[4, 0]) - HELD) < 1e-3 and bool(forced(mu_sw[4, 0])) and not bool(plan_sw(mu_sw[4, 0]))
+    # Tick 5: burst ended, body 0 resumes PLAN_SW while body 1 stays normal!
+    assert bool(plan_sw(mu_sw[5, 0])) and not bool(plan_sw(mu_sw[5, 1]))

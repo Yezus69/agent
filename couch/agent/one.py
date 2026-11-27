@@ -49,7 +49,7 @@ CRITIC = ("v_obj.", "v_surv.", "v_pref.", "spatial_v.")
 DEPTH = ("where.", "pref.", "pref_n.", "pref_ens.")
 DUAL = ("dual.",)
 PARTS = {"eyes": EYES, "brain": BRAIN, "world": WORLD, "policy": POLICY, "critic": CRITIC, "depth": DEPTH, "dual": DUAL}
-DRAWN, HELD = 0.995, 0.005
+DRAWN, HELD, PLAN_SW = 0.995, 0.005, 0.998
 
 
 def fields_for(stick_n=STICK, n_buttons=NB, n_sc=NSC):
@@ -176,13 +176,20 @@ def logp(logits, a, sw, floor=0.01, stick_n=STICK):
     return choice_logp(*policy(logits, floor, stick_n), a, sw)
 
 
-def logp_probs(pp, a, sw, stick_n=STICK):
+def logp_probs(pp, a, sw, stick_n=STICK, s_sub=None):
     na = pp.shape[-1] - 1
-    return choice_logp(pp[..., :stick_n].float(), pp[..., stick_n:na].float(), pp[..., na].float().clamp(1e-6, 1 - 1e-6), a, sw)
+    s = pp[..., na].float()
+    if s_sub is not None:
+        s = torch.where(plan_sw(s), s_sub.detach().float(), s)
+    return choice_logp(pp[..., :stick_n].float(), pp[..., stick_n:na].float(), s.clamp(1e-6, 1 - 1e-6), a, sw)
 
 
 def forced(s):
     return ((s - DRAWN).abs() < 1e-3) | ((s - HELD).abs() < 1e-3)
+
+
+def plan_sw(s):
+    return (s - PLAN_SW).abs() < 1e-3
 
 
 def sample(logits, gen=None, floor=0.01, stick_n=STICK):
@@ -201,15 +208,18 @@ def kl_probs(pp, logits, floor=0.01, stick_n=STICK):
     na = logits.shape[-1] - 1
     p0, b0 = pp[..., :stick_n].float().clamp(min=1e-6), pp[..., stick_n:na].float().clamp(1e-6, 1 - 1e-6)
     p1, b1, s1 = policy(logits, floor, stick_n)
-    s0 = torch.where(forced(pp[..., na].float()), s1.detach(), pp[..., na].float().clamp(1e-6, 1 - 1e-6))
+    s_raw = pp[..., na].float()
+    s0 = torch.where(forced(s_raw) | plan_sw(s_raw), s1.detach(), s_raw.clamp(1e-6, 1 - 1e-6))
     kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
     return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
 
 
 def kl_pp(pp, qq, stick_n=STICK):
     na = pp.shape[-1] - 1
-    p0, b0, s0 = pp[..., :stick_n].float().clamp(min=1e-6), pp[..., stick_n:na].float().clamp(1e-6, 1 - 1e-6), pp[..., na].float().clamp(1e-6, 1 - 1e-6)
+    p0, b0 = pp[..., :stick_n].float().clamp(min=1e-6), pp[..., stick_n:na].float().clamp(1e-6, 1 - 1e-6)
     p1, b1, s1 = qq[..., :stick_n].float().clamp(min=1e-6), qq[..., stick_n:na].float().clamp(1e-6, 1 - 1e-6), qq[..., na].float().clamp(1e-6, 1 - 1e-6)
+    s_raw = pp[..., na].float()
+    s0 = torch.where(forced(s_raw) | plan_sw(s_raw), s1, s_raw.clamp(1e-6, 1 - 1e-6))
     kp = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
     return s0 * (s0.log() - s1.log()) + (1 - s0) * ((1 - s0).log() - (1 - s1).log()) + s0 * kp
 
@@ -219,7 +229,8 @@ def tilted(pp, w, stick_n=STICK):
     nb = na - stick_n
     stick = pp[..., :stick_n].float().clamp(min=1e-6) * w[..., :stick_n].exp()
     rest = torch.sigmoid(torch.logit(pp[..., stick_n:].float().clamp(1e-4, 1 - 1e-4)) + w[..., stick_n:])
-    return torch.cat([stick / stick.sum(-1, keepdim=True), rest[..., :nb], torch.where(forced(pp[..., na].float()), pp[..., na].float(), rest[..., nb])[..., None]], -1)
+    s_raw = pp[..., na].float()
+    return torch.cat([stick / stick.sum(-1, keepdim=True), rest[..., :nb], torch.where(forced(s_raw) | plan_sw(s_raw), s_raw, rest[..., nb])[..., None]], -1)
 
 
 class RMSNorm(nn.Module):
@@ -2631,7 +2642,8 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
 
     T = q["lp"].shape[1]
     mu = bt["mu"][:, P:P + T].float()
-    lmu = logp_probs(mu, q["a"], q["sw"], net.stick_n)
+    _, _, s_cur = policy(q["lg"].detach(), net.floor, net.stick_n)
+    lmu = logp_probs(mu, q["a"], q["sw"], net.stick_n, s_sub=s_cur)
     logged = torch.isfinite(mu).all(-1) & (mu[..., :net.stick_n].sum(-1) > 0) & lmu.isfinite() & q["lp"].isfinite()
     valid = q["valid"] & logged
     v_valid = (valid | q["fade"])
@@ -2642,6 +2654,8 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     has_clip = "clip" in bt
     near = bt["pg"] & ~bt["clip"] if has_clip else bt["pg"]
     free_sw = ~forced(mu[..., net.na])
+    is_plan_sw = plan_sw(mu[..., net.na])
+    free_sw_loss = free_sw & ~is_plan_sw
     free_w = torch.where(~free_sw, rho * valid, vm)
 
     # Decomposed geometric-timescale critics with DreamerV3 P5-P95 scale-invariant normalization
@@ -2683,7 +2697,7 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     dual = net.dual
     elig_base = (valid & q["f"]) & ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None]
     forced_bt = (~free_sw) & q["sw"] & (adv_eff > 1.5)
-    elig_mask = elig_base & (free_sw | forced_bt)
+    elig_mask = elig_base & (free_sw_loss | (is_plan_sw & q["sw"]) | forced_bt)
     l_pi = torch.zeros((), device=lg.device)
     l_eta = torch.zeros((), device=lg.device)
     has_signal = bool(net.ret_scale.seen.any())
@@ -2701,11 +2715,11 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
                 iw_all = torch.where(free_sw, torch.ones_like(rho), rho.clamp(max=1.0))
                 iw_top = iw_all[elig_mask][top_m]
                 psi = F.softmax(a_top / eta.detach(), dim=0) * iw_top
-                lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw, stick_n=net.stick_n)
+                lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw_loss, stick_n=net.stick_n)
                 l_pi = -(psi * lp_cur[elig_mask][top_m]).sum()
 
     # V-MPO M-step decoupled primal-dual KL trust regions (pure nats)
-    kl_s, kl_b_sum, kl_sw, s0 = pure_kl_parts(ema_lg, lg, free_sw, stick_n=net.stick_n)
+    kl_s, kl_b_sum, kl_sw, s0 = pure_kl_parts(ema_lg, lg, free_sw_loss, stick_n=net.stick_n)
     m_kl_s = (s0 * kl_s * dm).sum() / nd
     m_kl_b = (s0 * (kl_b_sum / max(net.nb, 1)) * dm).sum() / nd
     m_kl_sw = (kl_sw * dm).sum() / nd
@@ -2719,7 +2733,7 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     l_ref_d = torch.zeros((), device=lg.device)
     m_kl_ref_full = torch.zeros((), device=lg.device)
     if ref_lg is not None:
-        kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw, stick_n=net.stick_n)
+        kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw_loss, stick_n=net.stick_n)
         m_kl_ref_full = (kl_ref_t * dm).sum() / nd
         if "rp" in bt:
             keep_ref = bt["rp"][:, None] & (adv_eff <= 0.5) & ~is_clip

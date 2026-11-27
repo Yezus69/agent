@@ -19,7 +19,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
-    BRAIN, CRITIC, DEPTH, DUAL, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    BRAIN, CRITIC, DEPTH, DUAL, EFF, EVENTS, EYES, GRID, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v6, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
@@ -368,6 +368,7 @@ def _play(a):
             away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
             stuck, away[lost] = stuck | lost, 0
+            plan_sw_m = None
             if a.plan > 0:
                 plan_m = lit & ~paused_np & ~first_np
                 if plan_m.any():
@@ -389,6 +390,7 @@ def _play(a):
                             need_sw = pm_t & (((p_info["kl_shift"] > 0.45) & (since_t >= 6)) | ((haz > 0.12) if haz is not None else False))
                         if need_sw.any():
                             lg[need_sw, net.na] += 1.8
+                            plan_sw_m = need_sw.cpu().numpy()
                         acc["wm_plan"] += int(need_sw.sum())
                     else:
                         idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
@@ -412,7 +414,10 @@ def _play(a):
                             haz = p_info.get("haz_pi")
                             need_sw = ((p_info["kl_shift"] > 0.45) & (since_p >= 6)) | ((haz > 0.12) if haz is not None else False)
                         if need_sw.any():
-                            lg[idx_p[need_sw], net.na] += 1.8
+                            hit = idx_p[need_sw]
+                            lg[hit, net.na] += 1.8
+                            plan_sw_m = np.zeros(n, bool)
+                            plan_sw_m[hit.cpu().numpy()] = True
                         acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n)
@@ -426,6 +431,8 @@ def _play(a):
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             mu_play = probs(lg, net.floor, net.stick_n).cpu().numpy()
+            if plan_sw_m is not None:
+                mu_play[plan_sw_m, net.na] = PLAN_SW
             if explorer is not None:
                 hp, fresh, mu_play, exp_info = explorer.step(
                     h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
