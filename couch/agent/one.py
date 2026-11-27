@@ -2526,24 +2526,24 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
             u_all, u_std = net.pref_ens.bounded_utility(still[:, P:].float(), valid_mask=pf_mask)
             pref_std = u_std[:, 1:]
             if pr_c["pref"] > 0:
-                # Centered bounded utility around neutral 0.5 (eliminates unbounded survival rent in safe hubs/moat):
-                # valid active: RATE * (u - 0.5) in (-0.5*RATE, +0.5*RATE); invalid/wall-stuck/paused/frozen: -0.5*RATE;
-                # life boundary (~same_life): 0.0. Strictly degraded < valid active for all u > 0 (zero sign flip!).
-                both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
-                degraded = same_life & (~pf_mask[:, 1:] | frozen)
+                # Centered bounded utility around neutral 0.5 with strict partition of same_life (zero fallthrough to 0.0):
+                # valid active next state: RATE * (u - 0.5) in (-0.5*RATE, +0.5*RATE); degraded (wall-stuck/paused/frozen): -0.5*RATE;
+                # life boundary (~same_life): 0.0. Strictly degraded < valid active for all u > 0 (zero sign flip, zero toggle exploit!).
+                ok_next = pf_mask[:, 1:] & same_life & ~frozen
+                degraded = same_life & ~ok_next
                 pref_r = torch.where(
-                    both_ok,
+                    ok_next,
                     RATE * (u_all[:, 1:] - 0.5),
                     torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
                 )
         elif pr_c["pref"] > 0:
             pf_raw, _ = net.pref_score(still[:, P:].float())
-            # Centered bounded utility u = sigmoid(pref) around neutral 0.5 (zero sign-flip, zero survival rent!)
+            # Centered bounded utility u = sigmoid(pref) around neutral 0.5 with strict partition of same_life
             u_all = torch.sigmoid(pf_raw.clamp(-6.0, 6.0))
-            both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
-            degraded = same_life & (~pf_mask[:, 1:] | frozen)
+            ok_next = pf_mask[:, 1:] & same_life & ~frozen
+            degraded = same_life & ~ok_next
             pref_r = torch.where(
-                both_ok,
+                ok_next,
                 RATE * (u_all[:, 1:] - 0.5),
                 torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
             )

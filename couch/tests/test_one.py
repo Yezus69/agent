@@ -1619,6 +1619,27 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     assert abs(pe_stk + 0.5 * RATE) < 1e-6 and abs(pe_pau + 0.5 * RATE) < 1e-6
     assert pe_stk < pe_act and pe_pau < pe_act and pe_bnd == 0.0
 
+    # Wall-stuck toggle exploit falsifier (at u ~ 0.15 < 0.25, like MOAT): alternating active <-> wall_stuck MUST
+    # sum strictly LESS than continuous active play for BOTH pref_ens=False and pref_ens=True (zero 0.0 fallthrough!).
+    bt_tog = random_window(2, P + T + 1, seed=43)
+    bt_tog["lit"][:] = True
+    bt_tog["lid"][:] = 0
+    bt_tog["tok"][:, 1::2] = 60
+    bt_tog["tok"][:, 0::2] = -60
+    h_tog = torch.zeros(2, P + T + 1, net.d)
+    prop_tog = torch.zeros(2, P + T + 1, 6)
+    prop_tog[1, P + 1::2, 5] = 0.5  # body 1 alternates active <-> wall_stuck every tick; body 0 stays continuously active
+    low_score = math.log(0.15 / 0.85)  # sigmoid(low_score) == 0.15 < 0.25
+    with torch.no_grad():
+        net.pref[2].bias.fill_(low_score)
+        net_pe.pref_ens.b2.fill_(low_score)
+    pref_only = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=1.0)
+    for m_chk in (net, net_pe):
+        q_t = parts(m_chk, th, bt_tog, h_tog, P, pref_only, prop=prop_tog)
+        sum_cont = float(q_t["r_streams"]["pref"][0].sum())
+        sum_alt = float(q_t["r_streams"]["pref"][1].sum())
+        assert sum_alt < sum_cont - 1e-4, f"Wall-stuck toggle exploit at u=0.15: alt={sum_alt} >= cont={sum_cont}"
+
 
 def test_falsifier_self_outcome_batch_never_promotes_passive_zero_progress_hub():
     """Falsifier (Fix #1): in-batch self_outcome_batch_pref_loss MUST NEVER promote a passive zero-progress
