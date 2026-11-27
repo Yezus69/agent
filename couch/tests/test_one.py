@@ -1534,49 +1534,66 @@ def test_world_model_pure_nats_plan_and_no_dead_modules():
 
 
 def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pause():
-    """Falsifier #2: when net.pref has negative mean (-1.15), transitioning into wall-stuck or pause MUST NEVER pay +0.5
-    (unlike the injected old bug pf_pot = where(mask, pref, 0)), while climbing -1.15 -> +1.15 MUST pay strictly more."""
+    """Falsifier #2 (Fix #2 centered utility): for BOTH pref_ens=False and pref_ens=True:
+    - Low-value active play (pref=-1.15, u<0.5) pays RATE*(u-0.5) in (-0.5*RATE, 0), strictly > -0.5*RATE;
+    - Neutral active play (pref=0.0, u=0.5) pays EXACTLY 0.0 (ZERO survival rent!);
+    - High-value active play (pref=+1.15, u>0.5) pays strictly positive RATE*(u-0.5) > 0;
+    - Wall-stuck or paused/frozen transitions pay strictly -0.5*RATE < valid active (ZERO sign flip!);
+    - Life boundaries (~same_life) pay 0.0."""
     torch.manual_seed(7)
     net, th = lively(Net("S", ctx=32)), TwoHot()
     P, T = EFF, 20
-    bt = random_window(4, P + T + 1, seed=19)
+    bt = random_window(5, P + T + 1, seed=19)
     bt["lit"][:] = True
     # Make all frames moving so frozen=False
     bt["tok"][:, 1::2] = 60
     bt["tok"][:, 0::2] = -60
-    h = torch.zeros(4, P + T + 1, net.d)
-    prop = torch.zeros(4, P + T + 1, 6)
-    paused = torch.zeros(4, P + T + 1, dtype=torch.bool)
-    # Body 0: active & unblocked at pref=-1.15; Body 1: becomes wall-stuck at t=P+6; Body 2: pauses at t=P+6; Body 3: climbs to +1.15 at t>=P+6
+    # Life boundary on body 0 at tick P + 12
+    bt["lid"][0, P + 12:] = 1
+    h = torch.zeros(5, P + T + 1, net.d)
+    prop = torch.zeros(5, P + T + 1, 6)
+    paused = torch.zeros(5, P + T + 1, dtype=torch.bool)
+    # Body 0: low-value active at pref=-1.15; Body 1: wall-stuck at t>=P+6; Body 2: paused at t>=P+6;
+    # Body 3: high-value active at pref=+1.15 at t>=P+6; Body 4: neutral active at pref=0.0 (u=0.5)
     prop[1, P + 6:, 5] = 0.5
     paused[2, P + 6:] = True
     h[3, P + 6:, 0] = 10.0
-    # Configure pref head so h=0 -> -1.15 and h[...,0]=10 -> +1.15
+    h[4, :, 1] = 10.0
+    # Configure pref head so h=0 -> -1.15, h[...,0]=10 -> +1.15, h[...,1]=10 -> 0.0
+    g_scale = float(F.gelu(torch.tensor(math.sqrt(128.0))))
     with torch.no_grad():
         net.pref[0].weight.zero_()
         net.pref[0].bias.zero_()
         net.pref[0].weight[0, 0] = 1.0
+        net.pref[0].weight[1, 1] = 1.0
         net.pref[2].weight.zero_()
-        net.pref[2].weight[0, 0] = 2.3 / float(F.gelu(torch.tensor(math.sqrt(128.0))))
+        net.pref[2].weight[0, 0] = 2.3 / g_scale
+        net.pref[2].weight[0, 1] = 1.15 / g_scale
         net.pref[2].bias.fill_(-1.15)
     pf_raw, _ = net.pref_score(h[:, P:])
-    assert abs(float(pf_raw[0, 0]) + 1.15) < 0.05 and float(pf_raw[3, 8]) > 1.0
+    assert abs(float(pf_raw[0, 0]) + 1.15) < 0.05 and float(pf_raw[3, 8]) > 1.0 and abs(float(pf_raw[4, 5])) < 0.05
     q = parts(net, th, bt, h, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=1.0), paused=paused, prop=prop)
-    r_act = float(q["r_streams"]["pref"][0, 5])     # staying active at -1.15
+    r_act = float(q["r_streams"]["pref"][0, 5])     # active at -1.15 (u < 0.5)
     r_stk = float(q["r_streams"]["pref"][1, 5])     # transitioning active -> wall-stuck
     r_pau = float(q["r_streams"]["pref"][2, 5])     # transitioning active -> paused
-    r_clm = float(q["r_streams"]["pref"][3, 8])     # active at +1.15
-    assert r_act > 0.0 and r_stk == 0.0 and r_pau == 0.0 and r_stk < r_act and r_pau < r_act and r_clm > 2.5 * r_act
+    r_clm = float(q["r_streams"]["pref"][3, 8])     # active at +1.15 (u > 0.5)
+    r_neu = float(q["r_streams"]["pref"][4, 5])     # active at 0.0 (u == 0.5)
+    r_bnd = float(q["r_streams"]["pref"][0, 11])    # life boundary (~same_life)
+    assert -0.5 * RATE < r_act < 0.0
+    assert abs(r_neu) < 1e-4, f"Neutral u=0.5 must pay 0.0 (zero survival rent), got {r_neu}"
+    assert r_clm > 0.2 * RATE
+    assert abs(r_stk + 0.5 * RATE) < 1e-6 and abs(r_pau + 0.5 * RATE) < 1e-6
+    assert r_stk < r_act and r_pau < r_act and r_bnd == 0.0
     # Injected old bug falsifier: verify old pf_pot=where(mask, pf_raw, 0) WOULD falsely pay +0.5 for wall-stuck!
     pf_mask = bt["lit"][:, P:] & (prop[:, P:, 5] == 0) & ~paused[:, P:]
     old_pot = torch.where(pf_mask, pf_raw.clamp(-3.0, 3.0), torch.zeros_like(pf_raw))
     old_bug_r = (old_pot[:, 1:] - old_pot[:, :-1]).clamp(-0.5, 0.5)
     assert float(old_bug_r[1, 5]) >= 0.49  # proves old formula literally paid +0.5 for getting wall-stuck!
 
-    # Same falsifier with Breakthrough #3 PrefEnsemble attached (`pref_ens=True`): non-telescoping RATE * u level
-    # strictly pays > 0 on active states, 0.0 on wall-stuck/pause, and strictly higher on high-utility states!
+    # Same falsifier with Breakthrough #3 PrefEnsemble attached (`pref_ens=True`)
     net_pe = lively(Net("S", ctx=32, pref_ens=True))
     net_pe.eval()
+    g_pe = float(F.gelu(torch.tensor(math.sqrt(float(net_pe.pref_ens.hidden)))))
     with torch.no_grad():
         net_pe.pref_ens.w1.zero_()
         net_pe.pref_ens.b1.zero_()
@@ -1586,13 +1603,111 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
         net_pe.pref_ens.prior_w2.zero_()
         net_pe.pref_ens.log_temp.zero_()
         net_pe.pref_ens.w1[:, 0, 0] = 1.0
-        net_pe.pref_ens.w2[:, 0] = 0.5
+        net_pe.pref_ens.w1[:, 1, 1] = 1.0
+        net_pe.pref_ens.w2[:, 0] = 2.3 / g_pe
+        net_pe.pref_ens.w2[:, 1] = 1.15 / g_pe
     q_pe = parts(net_pe, th, bt, h, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=1.0), paused=paused, prop=prop)
     pe_act = float(q_pe["r_streams"]["pref"][0, 5])
     pe_stk = float(q_pe["r_streams"]["pref"][1, 5])
     pe_pau = float(q_pe["r_streams"]["pref"][2, 5])
     pe_clm = float(q_pe["r_streams"]["pref"][3, 8])
-    assert pe_act > 0.0 and pe_stk == 0.0 and pe_pau == 0.0 and pe_stk < pe_act and pe_pau < pe_act and pe_clm > 2.5 * pe_act
+    pe_neu = float(q_pe["r_streams"]["pref"][4, 5])
+    pe_bnd = float(q_pe["r_streams"]["pref"][0, 11])
+    assert -0.5 * RATE < pe_act < 0.0
+    assert abs(pe_neu) < 1e-4, f"PrefEnsemble neutral u=0.5 must pay 0.0, got {pe_neu}"
+    assert pe_clm > 0.2 * RATE
+    assert abs(pe_stk + 0.5 * RATE) < 1e-6 and abs(pe_pau + 0.5 * RATE) < 1e-6
+    assert pe_stk < pe_act and pe_pau < pe_act and pe_bnd == 0.0
+
+
+def test_falsifier_self_outcome_batch_never_promotes_passive_zero_progress_hub():
+    """Falsifier (Fix #1): in-batch self_outcome_batch_pref_loss MUST NEVER promote a passive zero-progress
+    safe-hub window (obj=0, prog=0, went=0, hurt=0, death=0, moving=True) as a winner over hurt/death/stuck!
+    Conversely, genuine positive progress (went>0, prog>0, or obj>0) cleanly beats passive & hurt/death windows."""
+    from couch.agent.one import self_outcome_batch_pref_loss
+    torch.manual_seed(5)
+    net = Net("S", ctx=32, pref_ens=True)
+    B, P, T = 4, EFF, 24
+    L = P + T + 1
+    bt = random_window(B, L, seed=31)
+    bt["lit"][:] = True
+    bt["first"][:] = False
+    bt["cut"][:] = False
+    bt["ev"][:] = 0.0
+    bt["went"][:] = 0.0
+    bt["lid"][:] = 0
+    # All frames moving except body 3 which is wall-stuck
+    bt["tok"][:, 1::2] = 60
+    bt["tok"][:, 0::2] = -60
+    prop = torch.zeros(B, L, 6)
+    prop[3, :, 5] = 1.0  # wall-stuck
+    bt["ev"][1, P + 10, 2] = 1.0  # body 1: hurt in risky active play
+    bt["cut"][2, P + 12] = True   # body 2: death in risky active play
+    h = torch.randn(B, L, net.d)
+
+    # Case 1: Body 0 is passive safe hub (moving, 0 hurt, 0 death, 0 obj, 0 prog, 0 went) -> MUST generate ZERO pairs!
+    loss0, st0 = self_outcome_batch_pref_loss(net, h, bt, prop, P)
+    assert float(loss0) == 0.0 and st0 == {}, f"Passive safe hub must never win over hurt/death/stuck: {st0}"
+
+    # Case 2: Body 0 has genuine ladder progress (went > 0), Body 1 is passive zero-progress -> fires & beats passive!
+    bt2 = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt2["ev"][1, :, :] = 0.0  # make body 1 pure passive zero-progress
+    bt2["went"][0, P + 4:P + 20] = 0.05
+    loss2, st2 = self_outcome_batch_pref_loss(net, h, bt2, prop, P)
+    assert float(loss2) > 0.0 and "self_pref_loss" in st2
+
+    # Case 3: Body 0 has genuine HUD progress (ev[..., 1] > 0, went == 0, as in Doom pickups) -> fires cleanly!
+    bt3 = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt3["ev"][1, :, :] = 0.0
+    bt3["ev"][0, P + 8, 1] = 1.0
+    loss3, st3 = self_outcome_batch_pref_loss(net, h, bt3, prop, P)
+    assert float(loss3) > 0.0 and "self_pref_loss" in st3
+
+
+def test_falsifier_primal_dual_bounds_and_hinged_button_guard():
+    """Falsifier (Fix #3): under prolonged low-KL / high-ref-KL / high-button-mashing dual steps:
+    (a) alpha_s/b/sw NEVER collapse below 0.05;
+    (b) alpha_ref stays <= 1.0 (never freezes cold-start learners like Doom);
+    (c) beta_btn stays <= 0.15;
+    (d) decisive single/dual peak action buttons (A/B in SM64 or ATTACK/SPEED in Doom) get ZERO mashing penalty!"""
+    torch.manual_seed(13)
+    net, th = lively(Net("S", ctx=32)), TwoHot()
+    P, T = EFF, 20
+    bt = random_window(2, P + T + 1, seed=29)
+    h = unroll(net, bt).detach()
+    with torch.no_grad():
+        net.pi[2].weight.zero_()
+        net.fast_w.zero_()
+        net.fast_b.zero_()
+        net.pi[2].bias[STICK:NA] = 2.0  # chronic all-button mashing (~0.88 on every button)
+    ema_lg = own_logits(net, bt, P)  # kl_s = kl_b = kl_sw = 0 (prolonged low KL!)
+    ref_far = ema_lg.clone()
+    ref_far[..., :STICK] = -4.0
+    ref_far[..., 0] = 8.0  # huge kl_ref (like cold-start Doom moving away from random init!)
+
+    opt_d = torch.optim.SGD(net.dual.parameters(), lr=0.5)
+    nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0)
+    for _ in range(120):
+        loss, st = rl_loss_v6(net, th, bt, h, P, nothing, ema_lg=ema_lg, ref_lg=ref_far)
+        opt_d.zero_grad()
+        loss.backward()
+        opt_d.step()
+        net.dual.clamp_()
+    assert float(net.dual.alpha_s) >= 0.05 and float(net.dual.alpha_b) >= 0.05 and float(net.dual.alpha_sw) >= 0.05
+    assert float(net.dual.alpha_ref) <= 1.0 + 1e-6
+    assert float(net.dual.beta_btn) <= 0.15 + 1e-6
+
+    # Hinged guard check: 2 decisive buttons pressed at p~0.95, rest idle at p~0.01 -> mean ~ 0.22 < 0.30 -> ZERO penalty!
+    with torch.no_grad():
+        net.pi[2].bias[STICK:NA] = -4.6
+        net.pi[2].bias[STICK + 0] = 3.0  # e.g. A jump / ATTACK
+        net.pi[2].bias[STICK + 1] = 3.0  # e.g. B grab / SPEED
+        net.dual.raw_beta_btn.fill_(6.0)  # beta_btn maxed near 0.15
+    ema_dec = own_logits(net, bt, P)
+    loss_dec, st_dec = rl_loss_v6(net, th, bt, h, P, nothing, ema_lg=ema_dec, ref_lg=ema_dec)
+    g_dec, = torch.autograd.grad(loss_dec, net.pi[2].bias)
+    assert st_dec["kl_rest"] == 0.0, f"Decisive 2-button play must incur ZERO mashing penalty, got {st_dec['kl_rest']}"
+    assert float(g_dec[STICK:NA].abs().max()) < 1e-6, f"Decisive peak buttons must not be squashed: {g_dec[STICK:NA]}"
 
 
 def test_falsifier_quasimetric_goal_policy_ignores_held_and_forced_ticks():

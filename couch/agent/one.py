@@ -405,15 +405,19 @@ class ReturnScale(nn.Module):
 
 
 class PrimalDual(nn.Module):
-    def __init__(self, eps_eta=0.5, eps_kl_s=0.05, eps_kl_b=0.02, eps_kl_sw=0.02, eps_kl_ref=0.05, ent_frac=0.25, eps_btn_prior=0.12, btn_rest=0.05):
+    ALPHA_MIN = 0.05
+    ALPHA_REF_MAX = 1.0
+    BETA_BTN_MAX = 0.15
+
+    def __init__(self, eps_eta=0.5, eps_kl_s=0.05, eps_kl_b=0.02, eps_kl_sw=0.02, eps_kl_ref=0.05, ent_frac=0.25, eps_btn_prior=0.05, btn_rest=0.30):
         super().__init__()
         self.eps_eta, self.eps_kl_s, self.eps_kl_b, self.eps_kl_sw = eps_eta, eps_kl_s, eps_kl_b, eps_kl_sw
         self.eps_kl_ref, self.ent_frac, self.eps_btn_prior, self.btn_rest = eps_kl_ref, ent_frac, eps_btn_prior, btn_rest
         self.raw_eta = nn.Parameter(torch.tensor(0.5413))
-        self.raw_alpha_s = nn.Parameter(torch.tensor(0.5413))
-        self.raw_alpha_b = nn.Parameter(torch.tensor(0.5413))
-        self.raw_alpha_sw = nn.Parameter(torch.tensor(0.5413))
-        self.raw_alpha_ref = nn.Parameter(torch.tensor(1.85))
+        self.raw_alpha_s = nn.Parameter(torch.tensor(0.49))
+        self.raw_alpha_b = nn.Parameter(torch.tensor(0.49))
+        self.raw_alpha_sw = nn.Parameter(torch.tensor(0.49))
+        self.raw_alpha_ref = nn.Parameter(torch.tensor(0.0))
         self.raw_beta_ent = nn.Parameter(torch.tensor(-4.6))
         self.raw_beta_btn = nn.Parameter(torch.tensor(-3.0))
 
@@ -423,19 +427,19 @@ class PrimalDual(nn.Module):
 
     @property
     def alpha_s(self):
-        return F.softplus(self.raw_alpha_s).clamp(min=1e-4, max=50.0)
+        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_s)).clamp(min=self.ALPHA_MIN, max=50.0)
 
     @property
     def alpha_b(self):
-        return F.softplus(self.raw_alpha_b).clamp(min=1e-4, max=50.0)
+        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_b)).clamp(min=self.ALPHA_MIN, max=50.0)
 
     @property
     def alpha_sw(self):
-        return F.softplus(self.raw_alpha_sw).clamp(min=1e-4, max=50.0)
+        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_sw)).clamp(min=self.ALPHA_MIN, max=50.0)
 
     @property
     def alpha_ref(self):
-        return F.softplus(self.raw_alpha_ref).clamp(min=1e-4, max=20.0)
+        return self.ALPHA_REF_MAX * torch.sigmoid(self.raw_alpha_ref)
 
     @property
     def beta_ent(self):
@@ -443,7 +447,7 @@ class PrimalDual(nn.Module):
 
     @property
     def beta_btn(self):
-        return F.softplus(self.raw_beta_btn).clamp(min=0.0, max=2.0)
+        return self.BETA_BTN_MAX * torch.sigmoid(self.raw_beta_btn)
 
     @torch.no_grad()
     def clamp_(self):
@@ -451,9 +455,9 @@ class PrimalDual(nn.Module):
         self.raw_alpha_s.clamp_(-6.0, 50.0)
         self.raw_alpha_b.clamp_(-6.0, 50.0)
         self.raw_alpha_sw.clamp_(-6.0, 50.0)
-        self.raw_alpha_ref.clamp_(-6.0, 20.0)
+        self.raw_alpha_ref.clamp_(-6.0, 6.0)
         self.raw_beta_ent.clamp_(-6.0, 4.0)
-        self.raw_beta_btn.clamp_(-6.0, 4.0)
+        self.raw_beta_btn.clamp_(-6.0, 6.0)
 
 
 @torch.no_grad()
@@ -2067,7 +2071,13 @@ def pref_loss(net, pb, boot_weights=None):
 
 
 def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
-    """Free H1 pixel-sensed own-outcome Bradley-Terry preference loss directly on the active replay batch `bt`."""
+    """Free H1 pixel-sensed own-outcome Bradley-Terry preference loss directly on the active replay batch `bt`.
+
+    Universal H6 rule: a window may ONLY be a self-generated winner when it achieved genuine positive
+    outcome/progress (`obj_sum > 0` OR `prog_sum > 0` OR `went_sum > 0`, AND not dead/wall-stuck/frozen).
+    Passive zero-progress windows (`obj==0 & prog<=0 & went<=0`) NEVER beat another window, and instead serve
+    as losers against genuine progress/objective windows.
+    """
     if getattr(net, "pref_ens", None) is None or not hasattr(net.pref_ens, "score_clip_states"):
         return h.sum() * 0.0, {}
     from couch.agent.pref import pref_ensemble_loss
@@ -2085,22 +2095,44 @@ def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
     act_w = lit_w & mov_w & ~stk_w
     if paused is not None:
         act_w = act_w & ~paused[:, P:P + T]
-    # Pure H1 per-window universal outcome quality tier: objective > clean active > hurt/stuck/death
+    if "went" in bt:
+        same_life_w = (
+            (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T])
+            & ~bt["first"][:, P + 1:P + T + 1]
+            & (bt["lid"][:, P:P + T] >= 0)
+        )
+        went_step = bt["went"][:, P + 1:P + T + 1].float() * same_life_w.float()
+    else:
+        went_step = torch.zeros_like(cut_w, dtype=torch.float32)
+    # Pure H1 per-window universal outcome quality tier:
+    # genuine positive outcome/progress (clean) > passive zero-progress / hurt / stuck / frozen / death
     with torch.no_grad():
         obj_s = ev_w[..., 0].sum(1)
         prg_s = ev_w[..., 1].sum(1)
         hrt_s = ev_w[..., 2].sum(1)
         ded_s = cut_w.float().sum(1)
+        went_s = went_step.sum(1)
+        went_tail = went_step[:, T // 2 :].sum(1)
         stk_f = stk_w.float().mean(1)
         act_f = act_w.float().mean(1)
-        good_idx = torch.nonzero((obj_s > 0) | ((ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50)), as_tuple=True)[0]
-        bad_idx = torch.nonzero((obj_s == 0) & ((ded_s > 0) | (hrt_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)), as_tuple=True)[0]
+        obj_win = (obj_s > 0) & (ded_s == 0) & (stk_f < 0.15) & (act_f >= 0.25)
+        prog_win = (
+            (ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50)
+            & (((prg_s > 0) & (went_s >= 0)) | ((went_s > 0) & (went_tail >= 0)))
+        )
+        good_mask = obj_win | prog_win
+        bad_mask = (obj_s == 0) & ~good_mask & (
+            (ded_s > 0) | (hrt_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)
+            | ((prg_s <= 0) & (went_s <= 0))
+        )
+        good_idx = torch.nonzero(good_mask, as_tuple=True)[0]
+        bad_idx = torch.nonzero(bad_mask, as_tuple=True)[0]
         if len(good_idx) == 0 or len(bad_idx) == 0:
             return h.sum() * 0.0, {}
         n_p = min(len(good_idx) * len(bad_idx), 16)
         ia = good_idx[torch.arange(n_p, device=dev) % len(good_idx)]
         ib = bad_idx[(torch.arange(n_p, device=dev) // len(good_idx) + torch.arange(n_p, device=dev)) % len(bad_idx)]
-        # Stronger label when separating objective or death vs mild hurt/stuck
+        # Stronger label when separating objective or death vs mild hurt/stuck/passive
         strong = (obj_s[ia] > 0) | (ded_s[ib] > 0)
         y = torch.where(strong, torch.full((n_p,), 2.0, device=dev), torch.full((n_p,), 1.0, device=dev))
         flip = (torch.arange(n_p, device=dev) % 2) == 1
@@ -2494,16 +2526,27 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
             u_all, u_std = net.pref_ens.bounded_utility(still[:, P:].float(), valid_mask=pf_mask)
             pref_std = u_std[:, 1:]
             if pr_c["pref"] > 0:
-                # Non-negative endpoint-masked per-tick level rate (avoids telescoping -u(s) inversion on 0-star play;
-                # strictly pays 0.0 on wall-stuck/pause/frozen transitions vs RATE * u > 0 on valid active play)
+                # Centered bounded utility around neutral 0.5 (eliminates unbounded survival rent in safe hubs/moat):
+                # valid active: RATE * (u - 0.5) in (-0.5*RATE, +0.5*RATE); invalid/wall-stuck/paused/frozen: -0.5*RATE;
+                # life boundary (~same_life): 0.0. Strictly degraded < valid active for all u > 0 (zero sign flip!).
                 both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
-                pref_r = RATE * u_all[:, 1:] * both_ok.float()
+                degraded = same_life & (~pf_mask[:, 1:] | frozen)
+                pref_r = torch.where(
+                    both_ok,
+                    RATE * (u_all[:, 1:] - 0.5),
+                    torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
+                )
         elif pr_c["pref"] > 0:
             pf_raw, _ = net.pref_score(still[:, P:].float())
-            # Bounded non-negative utility u = sigmoid(pref) masked on BOTH endpoints t and t+1 (fixes sign-flip bug; no raw Ng PBRS!)
+            # Centered bounded utility u = sigmoid(pref) around neutral 0.5 (zero sign-flip, zero survival rent!)
             u_all = torch.sigmoid(pf_raw.clamp(-6.0, 6.0))
             both_ok = pf_mask[:, :-1] & pf_mask[:, 1:] & same_life & ~frozen
-            pref_r = RATE * u_all[:, 1:] * both_ok.float()
+            degraded = same_life & (~pf_mask[:, 1:] | frozen)
+            pref_r = torch.where(
+                both_ok,
+                RATE * (u_all[:, 1:] - 0.5),
+                torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
+            )
     r_pref = pr_c["place"] * went + pr_c["pref"] * pref_r
     r_streams = {"obj": r_obj, "surv": r_surv, "pref": r_pref}
     r = r_obj + r_surv + r_pref
@@ -2670,10 +2713,11 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     l_ent_p = -dual.beta_ent.detach() * ent_s
     l_ent_d = dual.beta_ent * (ent_s.detach() - h_tgt)
 
-    p0 = dual.btn_rest
-    kl_rest = (p_b * (p_b.log() - math.log(p0)) + (1 - p_b) * ((1 - p_b).log() - math.log(1 - p0))).mean(-1)
+    # Hinged multi-button mashing guard (H6 universal): penalizes ONLY excessive simultaneous multi-button mashing
+    # above dual.btn_rest (0.30); NEVER squashes decisive single/dual action button presses or lifts idle buttons!
+    btn_mash = F.relu(p_b.mean(-1) - dual.btn_rest)
     calm_m = (adv_eff <= 0.5).float() * dm
-    m_kl_rest = (kl_rest * calm_m).sum() / calm_m.sum().clamp(min=1.0)
+    m_kl_rest = (btn_mash * calm_m).sum() / calm_m.sum().clamp(min=1.0)
     l_btn_p = dual.beta_btn.detach() * m_kl_rest
     l_btn_d = dual.beta_btn * (dual.eps_btn_prior - m_kl_rest.detach())
 

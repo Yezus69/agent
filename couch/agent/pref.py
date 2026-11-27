@@ -507,9 +507,10 @@ class SelfOutcomePairs:
 
     Extracts clips from own replay tapes and pairs strictly outcome-separated clips using ONLY universal
     pixel-sensed signals present in every game (SM64, Bloodborne, Doom):
-    - `ev[:, 0]` (objective rise: star / frag / boss kill) > non-objective
-    - clean active exploration / `ev[:, 1]` (progress rise) > `cut` (death), `ev[:, 2]` (hurt),
-      wall-blocked (`stuck_frac >= 0.30`), or frozen/stalled (`frozen_frac >= 0.45` or tiny scene displacement).
+    - Universal H6 winner rule: a clip may ONLY be a winner when it achieved genuine positive outcome/progress
+      (`ev[:, 0]` objective rise OR `ev[:, 1]` progress rise OR `went_sum > 0`, AND not dead/wall-stuck/frozen).
+    - Passive zero-progress clips (`obj==0 & prog<=0 & went<=0`, e.g. safe-hub/moat camping) are NEVER winners;
+      they serve strictly as losers against genuine progress/objective clips (alongside death/hurt/stuck/stall).
     """
 
     def __init__(self, span=80, stride=40, seed=0):
@@ -520,8 +521,7 @@ class SelfOutcomePairs:
     def extract_clips(self, tapes, max_per_tape=600, reader=None, rng=None):
         """Scan own replay `Tape` objects and classify valid clips into universal outcome buckets."""
         rng = np.random.default_rng(self.seed) if rng is None else rng
-        buckets = {k: [] for k in ("objective", "clean_prog", "active_clean", "death", "hurt", "stuck", "stall")}
-        raw_active = []
+        buckets = {k: [] for k in ("objective", "clean_prog", "passive", "death", "hurt", "stuck", "stall")}
 
         for tp in tapes:
             lo = tp.oldest + 2
@@ -535,21 +535,24 @@ class SelfOutcomePairs:
             lit_all = np.asarray(tp.lit)
             first_all = np.asarray(tp.first)
             cut_all = np.asarray(tp.cut)
+            lid_all = np.asarray(tp.lid) if hasattr(tp, "lid") and tp.lid is not None else None
             ev_all = np.asarray(tp.ev) if tp.ev is not None else None
+            went_all = np.asarray(tp.went, dtype=np.float32) if hasattr(tp, "went") and tp.went is not None else None
 
             cands = []
             for t in ticks:
                 rows = np.arange(t - self.span, t + 1) % tp.c
+                tr_rows = rows[1:]
                 lit_w = lit_all[rows]
                 fst_w = first_all[rows]
-                cut_w = cut_all[rows]
+                cut_w = cut_all[tr_rows]
                 # Require mostly lit frames and no session restart mid-clip
                 ok_b = (lit_w.mean(axis=0) >= 0.85) & (~fst_w[1:].any(axis=0))
                 bs = np.flatnonzero(ok_b)
                 if not len(bs):
                     continue
                 if ev_all is not None:
-                    ev_w = ev_all[rows][:, bs]  # [L, nb, 3]
+                    ev_w = ev_all[tr_rows][:, bs]  # [span, nb, 3]
                     obj_s = ev_w[:, :, 0].sum(axis=0)
                     prg_s = ev_w[:, :, 1].sum(axis=0)
                     hrt_s = ev_w[:, :, 2].sum(axis=0)
@@ -557,15 +560,31 @@ class SelfOutcomePairs:
                     obj_s = np.zeros(len(bs))
                     prg_s = np.zeros(len(bs))
                     hrt_s = np.zeros(len(bs))
+                if went_all is not None:
+                    if lid_all is not None:
+                        lid_w = lid_all[rows][:, bs]
+                        same_l = (lid_w[1:] == lid_w[:-1]) & (lid_w[:-1] >= 0)
+                    else:
+                        same_l = np.ones((len(tr_rows), len(bs)), dtype=bool)
+                    w_tr = went_all[tr_rows][:, bs] * same_l.astype(np.float32)
+                    went_s = w_tr.sum(axis=0)
+                    went_tail = w_tr[len(tr_rows) // 2 :].sum(axis=0)
+                else:
+                    went_s = np.zeros(len(bs), dtype=np.float32)
+                    went_tail = np.zeros(len(bs), dtype=np.float32)
                 ded_s = cut_w[:, bs].sum(axis=0)
                 for idx_b, b in enumerate(bs):
                     prio = (
                         (100 if obj_s[idx_b] > 0 else 0)
                         + (40 if ded_s[idx_b] > 0 else 0)
                         + (30 if hrt_s[idx_b] > 0 else 0)
-                        + (20 if prg_s[idx_b] > 0 else 0)
+                        + (20 if (prg_s[idx_b] > 0 or went_s[idx_b] > 0) else 0)
                     )
-                    cands.append((prio, int(b), int(t), float(obj_s[idx_b]), float(prg_s[idx_b]), float(hrt_s[idx_b]), float(ded_s[idx_b])))
+                    cands.append((
+                        prio, int(b), int(t),
+                        float(obj_s[idx_b]), float(prg_s[idx_b]), float(hrt_s[idx_b]),
+                        float(ded_s[idx_b]), float(went_s[idx_b]), float(went_tail[idx_b]),
+                    ))
 
             if not cands:
                 continue
@@ -578,7 +597,7 @@ class SelfOutcomePairs:
             take_norm = norm[: max(0, max_per_tape - len(take_rare))]
             chosen = take_rare + take_norm
 
-            for _, b, t, obj_s, prg_s, hrt_s, ded_s in chosen:
+            for _, b, t, obj_s, prg_s, hrt_s, ded_s, went_s, went_tail in chosen:
                 rows = np.arange(t - self.span, t + 1) % tp.c
                 tok_c = tp.frames(rows, b)
                 pad_c = np.asarray(tp.pad[rows, b])
@@ -599,32 +618,30 @@ class SelfOutcomePairs:
                         "t": t,
                         "obj": obj_s,
                         "prog": prg_s,
+                        "went": went_s,
                         "hurt": hrt_s,
                         "death": ded_s,
                         "pause_frac": pause_frac,
                         **st,
                     },
                 }
-                if obj_s > 0 and ded_s == 0:
+                clean_motion = st["frozen_frac"] < 0.25 and st["stuck_frac"] < 0.10 and pause_frac < 0.20
+                obj_motion = st["frozen_frac"] < 0.40 and st["stuck_frac"] < 0.15 and pause_frac < 0.30
+                if obj_s > 0 and ded_s == 0 and obj_motion:
                     buckets["objective"].append(clip)
                 elif ded_s > 0 and obj_s == 0:
                     buckets["death"].append(clip)
                 elif hrt_s > 0 and obj_s == 0:
                     buckets["hurt"].append(clip)
-                elif st["stuck_frac"] >= 0.30 and obj_s == 0 and prg_s == 0:
+                elif st["stuck_frac"] >= 0.30 and obj_s == 0 and prg_s <= 0 and went_s <= 0:
                     buckets["stuck"].append(clip)
-                elif (st["frozen_frac"] >= 0.45 or pause_frac >= 0.50 or st["scene_disp"] < 0.03) and obj_s == 0 and prg_s == 0:
+                elif (st["frozen_frac"] >= 0.45 or pause_frac >= 0.50 or st["scene_disp"] < 0.03) and obj_s == 0 and prg_s <= 0 and went_s <= 0:
                     buckets["stall"].append(clip)
-                elif prg_s > 0 and st["frozen_frac"] < 0.25 and st["stuck_frac"] < 0.10 and pause_frac < 0.20:
+                elif ((prg_s > 0 and went_s >= 0) or (went_s > 0 and went_tail >= 0)) and ded_s == 0 and hrt_s == 0 and clean_motion:
                     buckets["clean_prog"].append(clip)
-                elif st["frozen_frac"] < 0.20 and st["stuck_frac"] < 0.05 and pause_frac < 0.15:
-                    raw_active.append(clip)
+                elif obj_s == 0 and prg_s <= 0 and went_s <= 0 and ded_s == 0 and hrt_s == 0 and clean_motion:
+                    buckets["passive"].append(clip)
 
-        # Keep upper half of scene displacement for active_clean (genuine traversal, not micro-jitter)
-        if raw_active:
-            disps = np.array([c["meta"]["scene_disp"] for c in raw_active], dtype=np.float32)
-            thr = float(np.median(disps))
-            buckets["active_clean"] = [c for c in raw_active if c["meta"]["scene_disp"] >= max(thr, 0.08)]
         return buckets
 
     def _start_emb(self, tok_c):
@@ -636,31 +653,34 @@ class SelfOutcomePairs:
     def generate_pairs(self, tapes, n_pairs=160, max_per_tape=600, reader=None, rng=None, match_context=True, max_loser_reuse=3):
         """Generate balanced, strictly separated, context-matched own-outcome Bradley-Terry clip pairs.
 
+        - Universal H6 rule: ONLY genuine positive outcome/progress clips (`objective`, `clean_prog`) may
+          appear in a winner pool; passive zero-progress clips (`passive`) NEVER win and instead lose to
+          genuine progress/objective clips (preventing safe-hub / moat camping from beating risky frontier play).
         - Context matching (`match_context=True`, 100% H1 pixel-sensed via start-frame embedding cosine) pairs
-          `hurt`/`death` clips preferentially with `active_clean` clips from a *similar visual setting* so
-          taking damage during high-stakes frontier/boss action is contrasted against surviving cleanly in the
-          same setting rather than jogging safely in a starting lobby.
+          `hurt`/`death` clips preferentially with `clean_prog` clips from a *similar visual setting*.
         - `max_loser_reuse` prevents tiny buckets (e.g. 3 stall clips) from being duplicated dozens of times.
         """
         rng = np.random.default_rng(self.seed) if rng is None else rng
         buckets = self.extract_clips(tapes, max_per_tape=max_per_tape, reader=reader, rng=rng)
-        good_play = buckets["clean_prog"] + buckets["active_clean"]
-        non_obj = good_play + buckets["death"] + buckets["hurt"] + buckets["stuck"] + buckets["stall"]
+        good_prog = buckets["clean_prog"]
+        non_obj = good_prog + buckets["passive"] + buckets["death"] + buckets["hurt"] + buckets["stuck"] + buckets["stall"]
 
         # Precompute start embeddings for H1 pixel-only context matching
         if match_context:
-            for pool in (buckets["objective"], good_play, buckets["death"], buckets["hurt"], buckets["stuck"], buckets["stall"]):
+            for pool in (buckets["objective"], good_prog, buckets["passive"], buckets["death"], buckets["hurt"], buckets["stuck"], buckets["stall"]):
                 for c in pool:
                     if "_emb0" not in c:
                         c["_emb0"] = self._start_emb(c["tok"])
 
         # Contrast recipes: (name, winner_pool, loser_pool, strength, use_ctx_match)
+        # Passive zero-progress clips are NEVER in any winner_pool!
         recipes = [
             ("obj_vs_other", buckets["objective"], non_obj, 2.0, False),
-            ("active_vs_death", good_play, buckets["death"], 2.0, True),
-            ("active_vs_hurt", good_play, buckets["hurt"], 1.0, True),
-            ("active_vs_stuck", good_play, buckets["stuck"], 1.5, False),
-            ("active_vs_stall", good_play, buckets["stall"], 1.5, False),
+            ("prog_vs_passive", good_prog, buckets["passive"], 1.0, False),
+            ("prog_vs_death", good_prog, buckets["death"], 2.0, True),
+            ("prog_vs_hurt", good_prog, buckets["hurt"], 1.0, True),
+            ("prog_vs_stuck", good_prog, buckets["stuck"], 1.5, False),
+            ("prog_vs_stall", good_prog, buckets["stall"], 1.5, False),
         ]
         avail = [(name, wp, lp, s, cm) for name, wp, lp, s, cm in recipes if len(wp) > 0 and len(lp) > 0]
         if not avail:
@@ -684,8 +704,8 @@ class SelfOutcomePairs:
                     close = [int(i) for i in top_idx if sims[i] >= 0.45 and wp[int(i)] is not l_c]
                     if close:
                         w_c = wp[close[int(rng.integers(len(close)))]]
-                    elif name == "active_vs_hurt":
-                        # Skip cross-region hurt pairs (don't penalize boss combat hits vs lobby jogging)
+                    elif name == "prog_vs_hurt":
+                        # Skip cross-region hurt pairs (don't penalize boss combat hits vs unrelated zones)
                         continue
                     else:
                         w_c = wp[int(top_idx[int(rng.integers(top_k))])]

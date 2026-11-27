@@ -185,7 +185,7 @@ def test_active_query_selector_ranks_disagreement_and_stops_when_confident():
 
 def test_self_outcome_pair_generator_is_h1_clean_and_separates_outcomes(tmp_path):
     """SelfOutcomePairs constructs strictly separated pairs from own Tape channels only (no telemetry, H1/H6)."""
-    tp = Tape(tmp_path / "tape-x", n=4, cap=400, create=True)
+    tp = Tape(tmp_path / "tape-x", n=5, cap=400, create=True)
     T = 300
     rng = np.random.default_rng(123)
     tp.lit[:T] = True
@@ -193,10 +193,11 @@ def test_self_outcome_pair_generator_is_h1_clean_and_separates_outcomes(tmp_path
     tp.first[0] = True
     tp.cut[:T] = False
     tp.ev[:T] = 0
+    tp.went[:T] = 0
     tp.pad[:T] = 0
     tp.pad[:T, :, 0] = STILL
 
-    # Body 0: clean active motion (changing frames across time)
+    # Body 0: passive zero-progress motion (safe hub / moat swimming — MUST NOT be a winner!)
     for t in range(T):
         tp.tok[t, 0] = np.clip(rng.normal(loc=40.0 * np.sin(t / 5.0), scale=25.0, size=(*GRID, K)), -120, 120).astype(np.int8)
     tp.pad[:T, 0, 0] = 0  # running
@@ -215,20 +216,66 @@ def test_self_outcome_pair_generator_is_h1_clean_and_separates_outcomes(tmp_path
     tp.tok[:T, 3] = tp.tok[:T, 0]
     tp.ev[140, 3, 0] = 1.0  # objective
 
+    # Body 4: genuine clean progress (went > 0 or prog > 0)
+    tp.tok[:T, 4] = tp.tok[:T, 0]
+    tp.went[80:260, 4] = 0.05
+
     tp.head[:] = T
 
     gen = SelfOutcomePairs(span=40, stride=20, seed=0)
-    pairs, stats = gen.generate_pairs([tp], n_pairs=40, max_per_tape=200)
+    pairs, stats = gen.generate_pairs([tp], n_pairs=60, max_per_tape=200)
     assert len(pairs) > 0
     assert stats["buckets"]["objective"] > 0
+    assert stats["buckets"]["clean_prog"] > 0
+    assert stats["buckets"]["passive"] > 0
     assert stats["buckets"]["death"] > 0
     assert stats["buckets"]["hurt"] > 0
     assert stats["buckets"]["stuck"] > 0
-    assert stats["buckets"]["active_clean"] > 0
+    assert stats["pair_types"].get("prog_vs_passive", 0) > 0
     # Verify balanced signs (roughly half positive, half negative due to A/B randomization)
     ys = np.array([p["y"] for p in pairs])
     assert (ys > 0).any() and (ys < 0).any()
     assert all(p["tok_a"].shape == (41, *GRID, K) and p["pad_a"].shape == (41, 1 + NB) for p in pairs)
+
+
+def test_falsifier_passive_zero_progress_hub_never_wins_self_outcome_pairs(tmp_path):
+    """Falsifier (Fix #1): a passive zero-progress safe-hub window (obj=0, prog=0, went=0, hurt=0, death=0, moving=True)
+    MUST NEVER be generated as a winner over an active/risky hurt/death/stuck window!"""
+    tp = Tape(tmp_path / "tape-hub", n=3, cap=400, create=True)
+    T = 260
+    rng = np.random.default_rng(77)
+    tp.lit[:T] = True
+    tp.first[:T] = False
+    tp.first[0] = True
+    tp.cut[:T] = False
+    tp.ev[:T] = 0
+    tp.went[:T] = 0
+    tp.pad[:T] = 0
+    tp.pad[:T, :, 0] = 0  # moving
+
+    # Body 0: passive safe hub (moving, 0 hurts, 0 deaths, 0 progress, 0 went, 0 objective — like Peach's Castle moat)
+    for t in range(T):
+        tp.tok[t, 0] = np.clip(rng.normal(loc=45.0 * np.sin(t / 4.0), scale=25.0, size=(*GRID, K)), -120, 120).astype(np.int8)
+    # Body 1: active risky window taking hurt & dying
+    tp.tok[:T, 1] = tp.tok[:T, 0]
+    tp.ev[90, 1, 2] = 1.0
+    tp.cut[180, 1] = True
+    # Body 2: wall-stuck
+    tp.tok[:T, 2] = rng.integers(-50, 50, size=(*GRID, K), dtype=np.int8)[None]
+    tp.head[:] = T
+
+    gen = SelfOutcomePairs(span=40, stride=20, seed=3)
+    pairs, stats = gen.generate_pairs([tp], n_pairs=40, max_per_tape=200)
+    assert stats["buckets"]["passive"] > 0 and stats["buckets"]["death"] > 0 and stats["buckets"]["hurt"] > 0
+    assert stats["buckets"]["objective"] == 0 and stats["buckets"]["clean_prog"] == 0
+    assert len(pairs) == 0, f"Passive zero-progress hub MUST NEVER generate winning pairs, got {stats}"
+
+    # Now add genuine progress (ev[:, 1] > 0) on Body 0 in the second half -> ONLY those progress clips may win!
+    tp.ev[160, 0, 1] = 1.0
+    pairs2, stats2 = gen.generate_pairs([tp], n_pairs=40, max_per_tape=200)
+    assert len(pairs2) > 0 and stats2["buckets"]["clean_prog"] > 0
+    assert stats2["pair_types"].get("prog_vs_passive", 0) > 0
+    assert all(p["source"].startswith(("self:obj_", "self:prog_")) for p in pairs2)
 
 
 def test_replay_priority_scorer_scale_invariant_and_ladder_free():
