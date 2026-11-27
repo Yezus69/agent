@@ -406,6 +406,7 @@ class ReturnScale(nn.Module):
 
 class PrimalDual(nn.Module):
     ALPHA_MIN = 0.05
+    ALPHA_B_MIN = 0.08
     ALPHA_REF_MAX = 1.0
     BETA_BTN_MAX = 0.15
 
@@ -431,7 +432,7 @@ class PrimalDual(nn.Module):
 
     @property
     def alpha_b(self):
-        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_b)).clamp(min=self.ALPHA_MIN, max=50.0)
+        return (self.ALPHA_B_MIN + F.softplus(self.raw_alpha_b)).clamp(min=self.ALPHA_B_MIN, max=50.0)
 
     @property
     def alpha_sw(self):
@@ -2660,7 +2661,9 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     # V-MPO E-step (top-50% advantage weighting with learned dual temperature eta)
     lg = q["lg"]
     dual = net.dual
-    elig_mask = (valid & q["f"]) & ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None]
+    elig_base = (valid & q["f"]) & ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None]
+    forced_bt = (~free_sw) & q["sw"] & (adv_eff > 1.5)
+    elig_mask = elig_base & (free_sw | forced_bt)
     l_pi = torch.zeros((), device=lg.device)
     l_eta = torch.zeros((), device=lg.device)
     has_signal = bool(net.ret_scale.seen.any())
@@ -2675,7 +2678,9 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
                 n_top = int(top_m.sum())
                 eta = dual.eta
                 l_eta = eta * dual.eps_eta + eta * (torch.logsumexp(a_top / eta, dim=0) - math.log(n_top))
-                psi = F.softmax(a_top / eta.detach(), dim=0)
+                iw_all = torch.where(free_sw, torch.ones_like(rho), rho.clamp(max=1.0))
+                iw_top = iw_all[elig_mask][top_m]
+                psi = F.softmax(a_top / eta.detach(), dim=0) * iw_top
                 lp_cur = pure_logp_choice(lg, q["a"], q["sw"], free_sw, stick_n=net.stick_n)
                 l_pi = -(psi * lp_cur[elig_mask][top_m]).sum()
 

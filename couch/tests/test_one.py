@@ -1714,7 +1714,7 @@ def test_falsifier_primal_dual_bounds_and_hinged_button_guard():
         loss.backward()
         opt_d.step()
         net.dual.clamp_()
-    assert float(net.dual.alpha_s) >= 0.05 and float(net.dual.alpha_b) >= 0.05 and float(net.dual.alpha_sw) >= 0.05
+    assert float(net.dual.alpha_s) >= 0.05 and float(net.dual.alpha_b) >= 0.08 and float(net.dual.alpha_sw) >= 0.05
     assert float(net.dual.alpha_ref) <= 1.0 + 1e-6
     assert float(net.dual.beta_btn) <= 0.15 + 1e-6
 
@@ -1729,6 +1729,158 @@ def test_falsifier_primal_dual_bounds_and_hinged_button_guard():
     g_dec, = torch.autograd.grad(loss_dec, net.pi[2].bias)
     assert st_dec["kl_rest"] == 0.0, f"Decisive 2-button play must incur ZERO mashing penalty, got {st_dec['kl_rest']}"
     assert float(g_dec[STICK:NA].abs().max()) < 1e-6, f"Decisive peak buttons must not be squashed: {g_dec[STICK:NA]}"
+
+
+def test_falsifier_vmpo_never_clones_routine_forced_bursts():
+    """Falsifier (v6-fix2 Fix #1):
+    (a) Routine forced DRAWN bursts (free_sw == False, adv above batch median but < 1.0) MUST produce
+        EXACTLY ZERO policy gradient (preventing 3x-6.6x random button-spam cloning!).
+    (b) Genuine breakthrough forced DRAWN bursts (adv > 2.5) MUST produce NON-ZERO positive policy
+        gradient reinforcing that exact breakthrough pad, weighted by rho.clamp(max=1.0).
+    (c) Injecting the old bug (dropping the ~free_sw gate from elig_mask) immediately breaks (a)."""
+    from couch.agent.one import DRAWN, HELD, forced, logp_probs, pure_logp_choice, softcap
+    torch.manual_seed(21)
+    P, T = EFF, 16
+    L = P + T + 1
+    prices_pref = dict(objective=50.0, progress=0.0, hurt=0.0, death=0.0, place=1.0, pref=0.0)
+
+    def make_case(forced_stick, forced_btns, *, breakthrough=False, burst_mu_stick_p=1.0 / STICK, burst_mu_btn_p=0.5, all_forced=False):
+        torch.manual_seed(21)
+        net = lively(Net("S", ctx=32, init_seed=7))
+        th = TwoHot()
+        with torch.no_grad():
+            for head in (net.v_obj, net.v_surv, net.v_pref):
+                head.fc2.weight.zero_()
+                head.fc2.bias.zero_()
+            net.pi[2].weight.zero_()
+            net.pi[2].bias.zero_()
+            net.fast_w.zero_()
+            net.fast_b.zero_()
+            # Give policy a sharp non-uniform distribution so rho can be cleanly varied below & above 1.0
+            net.pi[2].bias[3] = 2.5
+            net.pi[2].bias[27] = -2.0
+            net.pi[2].bias[STICK + 0] = 1.5
+            net.pi[2].bias[STICK + 1] = -2.0
+            net.pi[2].bias[STICK + 2] = -2.0
+            # Pre-seed ret_scale so advantage normalization is exact and known
+            net.ret_scale.seen[0] = True
+            net.ret_scale.lo[0].fill_(0.0); net.ret_scale.hi[0].fill_(15.0); net.ret_scale.r_scale[0].fill_(1.0)
+            net.ret_scale.seen[2] = True
+            net.ret_scale.lo[2].fill_(-1.0); net.ret_scale.hi[2].fill_(1.0); net.ret_scale.r_scale[2].fill_(0.2)
+        bt = random_window(2, L, seed=17)
+        bt["lit"][:] = True
+        bt["ok"][:] = True
+        bt["first"][:] = False
+        bt["cut"][:] = False
+        bt["lid"][:] = 0
+        bt["ev"][:] = 0.0
+        bt["went"][:] = 0.0
+        bt["fresh"][:] = True
+        bt["mu"] = torch.full((2, L, STICK + NB + 1), 1.0 / STICK)
+        bt["mu"][..., STICK:STICK + NB] = 0.5
+        bt["mu"][..., -1] = 0.25
+        # Spread normal-tick went so median is ~0.0, with negative and positive ticks in [-0.8, +0.4]
+        bt["went"][0, P + 1:P + T] = torch.linspace(-0.8, 0.4, T - 1)
+        bt["went"][1, P + 1:P + T] = torch.linspace(-0.6, 0.3, T - 1)
+        # Put forced DRAWN burst at the final tick t_f = T - 1 on body 0 on a fresh session boundary
+        # so neither ef/prev_s nor backward V-trace coupling from rho[t_f] touches earlier ticks 0..T-2!
+        t_abs = P + T - 1
+        bt["first"][0, t_abs] = True
+        bt["pad"][0, t_abs, 0] = forced_stick
+        bt["pad"][0, t_abs, 1:] = 0
+        for bi in forced_btns:
+            bt["pad"][0, t_abs, 1 + bi] = 1
+        bt["mu"][0, t_abs, :STICK] = (1.0 - burst_mu_stick_p) / (STICK - 1)
+        bt["mu"][0, t_abs, forced_stick] = burst_mu_stick_p
+        bt["mu"][0, t_abs, STICK:STICK + NB] = burst_mu_btn_p
+        bt["mu"][0, t_abs, -1] = DRAWN
+        # Also mark body 1 tick t_abs - 1 as forced HELD to verify HELD is also ignored
+        bt["fresh"][1, t_abs - 1] = False
+        bt["mu"][1, t_abs - 1, -1] = HELD
+        if all_forced:
+            bt["mu"][:, P:P + T, -1] = DRAWN
+        if breakthrough:
+            # Objective reward +50 on transition t_abs -> t_abs+1 => adv_obj = softcap(50/15, 4) > 3.2 > 2.5!
+            bt["ev"][0, P + T, 0] = 1.0
+        else:
+            # Routine positive reward +0.9 on transition t_abs -> t_abs+1 => adv_pref ~ 0.45 (strictly above median ~0.0, < 1.0!)
+            bt["went"][0, P + T] = 0.9
+        h = unroll(net, bt).detach()
+        ema_lg = own_logits(net, bt, P)
+        return net, th, bt, h, ema_lg
+
+    # (a1) All-forced routine batch -> ZERO policy gradient from V-MPO E-step (top_n == 0, pg_loss == 0)
+    net_af, th_af, bt_af, h_af, ema_af = make_case(3, [0, 1, 2], breakthrough=False, all_forced=True)
+    _, st_af = rl_loss_v6(net_af, th_af, bt_af, h_af, P, prices_pref, ema_lg=ema_af, ref_lg=ema_af)
+    assert st_af["top_n"] == 0.0 and st_af["pg_loss"] == 0.0
+
+    # (a2) Mixed batch: routine forced DRAWN burst with adv above batch median (< 1.0) -> EXACTLY ZERO gradient!
+    net_a, th_a, bt_a, h_a, ema_a = make_case(3, [0, 1, 2], breakthrough=False)
+    net_b, th_b, bt_b, h_b, ema_b = make_case(27, [], breakthrough=False)
+    loss_a, st_a, q_a = rl_loss_v6(net_a, th_a, bt_a, h_a, P, prices_pref, ema_lg=ema_a, ref_lg=ema_a, return_q=True)
+    loss_b, st_b, q_b = rl_loss_v6(net_b, th_b, bt_b, h_b, P, prices_pref, ema_lg=ema_b, ref_lg=ema_b, return_q=True)
+    g_a, = torch.autograd.grad(loss_a, net_a.pi[2].bias, retain_graph=True)
+    g_b, = torch.autograd.grad(loss_b, net_b.pi[2].bias, retain_graph=True)
+    # Verify forced tick really had routine positive advantage strictly above batch median and < 1.0
+    adv_forced_routine = float(softcap(torch.tensor(0.9 / 2.0), 4.0))
+    assert 0.2 < adv_forced_routine < 1.0
+    assert torch.equal(g_a, g_b), f"Routine forced DRAWN burst leaked non-zero grad: {(g_a - g_b).abs().max().item()}"
+
+    # (c) Injected-bug falsifier: dropping the ~free_sw gate from elig_mask MUST immediately produce non-zero cloning grad!
+    mu_a = bt_a["mu"][:, P:P + T].float()
+    free_sw_a = ~forced(mu_a[..., net_a.na])
+    assert not bool(free_sw_a[0, T - 1])
+    # Recompute old buggy unweighted V-MPO E-step without ~free_sw gate on the exact same batch
+    r_pref_a = q_a["r_streams"]["pref"]
+    adv_bug = softcap(r_pref_a / 2.0, 4.0)  # v_pref == 0, gamma_0..5 lambda-return approx at final tick == r_pref
+    elig_bug = q_a["valid"] & q_a["f"]
+    a_bug = adv_bug[elig_bug]
+    top_bug = a_bug >= a_bug.median()
+    assert bool(top_bug[T - 1]), "Forced routine tick must sit above batch median to expose old cloning bug!"
+    psi_bug = torch.softmax(a_bug[top_bug] / net_a.dual.eta.detach(), dim=0)
+    lp_bug_a = pure_logp_choice(q_a["lg"], q_a["a"], q_a["sw"], free_sw_a, stick_n=net_a.stick_n)
+    lp_bug_b = pure_logp_choice(q_b["lg"], q_b["a"], q_b["sw"], free_sw_a, stick_n=net_b.stick_n)
+    g_bug_a, = torch.autograd.grad(-(psi_bug * lp_bug_a[elig_bug][top_bug]).sum(), net_a.pi[2].bias)
+    g_bug_b, = torch.autograd.grad(-(psi_bug * lp_bug_b[elig_bug][top_bug]).sum(), net_b.pi[2].bias)
+    assert float((g_bug_a - g_bug_b).abs().max()) > 0.01, "Injected old bug must break routine forced-burst zero-grad gate!"
+
+    # (b) Genuine breakthrough forced DRAWN burst (adv > 2.5) -> NON-ZERO positive reinforcement weighted by rho.clamp(max=1.0)!
+    # Low-rho pair (IDENTICAL rewards/a_top, forced pad swapped): forced rare pad (stick=27, btns=[1,2]) vs (stick=14, btns=[])
+    net_lo1, th_lo1, bt_lo1, h_lo1, ema_lo1 = make_case(27, [1, 2], breakthrough=True, burst_mu_stick_p=0.08, burst_mu_btn_p=0.5)
+    net_lo2, th_lo2, bt_lo2, h_lo2, ema_lo2 = make_case(14, [], breakthrough=True, burst_mu_stick_p=0.08, burst_mu_btn_p=0.5)
+    # High-rho (clamped at 1.0) cases: forced likely pad (stick=3, btns=[0]) under two tiny proposal probs => rho > 1.5 and rho > 5!
+    net_hi1, th_hi1, bt_hi1, h_hi1, ema_hi1 = make_case(3, [0], breakthrough=True, burst_mu_stick_p=0.005, burst_mu_btn_p=0.5)
+    net_hi2, th_hi2, bt_hi2, h_hi2, ema_hi2 = make_case(3, [0], breakthrough=True, burst_mu_stick_p=0.001, burst_mu_btn_p=0.5)
+    # Reference baseline with identical rewards/a_top & rho=1.0 (via tiny proposal) on stick=27, btns=[]
+    net_ref, th_ref, bt_ref, h_ref, ema_ref = make_case(27, [], breakthrough=True, burst_mu_stick_p=0.0005, burst_mu_btn_p=0.5)
+
+    l_lo1, _, q_lo1 = rl_loss_v6(net_lo1, th_lo1, bt_lo1, h_lo1, P, prices_pref, ema_lg=ema_lo1, ref_lg=ema_lo1, return_q=True)
+    l_lo2, _, q_lo2 = rl_loss_v6(net_lo2, th_lo2, bt_lo2, h_lo2, P, prices_pref, ema_lg=ema_lo2, ref_lg=ema_lo2, return_q=True)
+    l_hi1, _, q_hi1 = rl_loss_v6(net_hi1, th_hi1, bt_hi1, h_hi1, P, prices_pref, ema_lg=ema_hi1, ref_lg=ema_hi1, return_q=True)
+    l_hi2, _, q_hi2 = rl_loss_v6(net_hi2, th_hi2, bt_hi2, h_hi2, P, prices_pref, ema_lg=ema_hi2, ref_lg=ema_hi2, return_q=True)
+    l_ref, _, q_ref = rl_loss_v6(net_ref, th_ref, bt_ref, h_ref, P, prices_pref, ema_lg=ema_ref, ref_lg=ema_ref, return_q=True)
+
+    g_lo1, = torch.autograd.grad(l_lo1, net_lo1.pi[2].bias)
+    g_lo2, = torch.autograd.grad(l_lo2, net_lo2.pi[2].bias)
+    g_hi1, = torch.autograd.grad(l_hi1, net_hi1.pi[2].bias)
+    g_hi2, = torch.autograd.grad(l_hi2, net_hi2.pi[2].bias)
+    g_ref, = torch.autograd.grad(l_ref, net_ref.pi[2].bias)
+
+    # Check actual rho values at the forced breakthrough tick
+    rho_lo1 = float((q_lo1["lp"][0, T - 1] - logp_probs(bt_lo1["mu"][:, P:P + T].float(), q_lo1["a"], q_lo1["sw"], STICK)[0, T - 1]).exp())
+    rho_hi1 = float((q_hi1["lp"][0, T - 1] - logp_probs(bt_hi1["mu"][:, P:P + T].float(), q_hi1["a"], q_hi1["sw"], STICK)[0, T - 1]).exp())
+    rho_hi2 = float((q_hi2["lp"][0, T - 1] - logp_probs(bt_hi2["mu"][:, P:P + T].float(), q_hi2["a"], q_hi2["sw"], STICK)[0, T - 1]).exp())
+    assert 0.0 < rho_lo1 < 0.2 and rho_hi1 > 1.5 and rho_hi2 > 5.0
+
+    # Reinforcement direction: gradient descent (-g) must increase logits for the breakthrough stick & pressed button!
+    assert float(g_hi1[3] - g_ref[3]) < -0.05, f"Breakthrough stick 3 not reinforced: diff={float(g_hi1[3] - g_ref[3])}"
+    assert float(g_hi1[STICK + 0] - g_ref[STICK + 0]) < -0.05, f"Breakthrough btn 0 not reinforced: diff={float(g_hi1[STICK + 0] - g_ref[STICK + 0])}"
+    # Clamping at rho <= 1.0: rho_hi1 > 1.5 and rho_hi2 > 5.0 must yield IDENTICAL policy gradient!
+    assert torch.allclose(g_hi1, g_hi2, atol=1e-6), f"rho > 1.0 not clamped: max_diff={(g_hi1 - g_hi2).abs().max().item()}"
+    # Low-rho breakthrough receives non-zero positive reinforcement on stick 27 & btn 1, scaled strictly down by rho_lo1 < 1.0!
+    assert float(g_lo1[27] - g_lo2[27]) < -1e-4, f"Low-rho breakthrough stick 27 must get non-zero reinforcement: {float(g_lo1[27] - g_lo2[27])}"
+    assert float(g_lo1[STICK + 1] - g_lo2[STICK + 1]) < -1e-4, f"Low-rho breakthrough btn 1 must get non-zero reinforcement: {float(g_lo1[STICK + 1] - g_lo2[STICK + 1])}"
+    assert abs(float(g_lo1[27] - g_lo2[27])) < 0.25 * abs(float(g_hi1[3] - g_ref[3]))
 
 
 def test_falsifier_quasimetric_goal_policy_ignores_held_and_forced_ticks():

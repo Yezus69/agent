@@ -322,6 +322,75 @@ def test_gumbel_2ply_discovers_button_and_prefers_high_value_branch():
     assert torch.allclose(lg_plan[:, 17 + 3], lg[:, 17 + 3], atol=1e-6)
 
 
+def test_gumbel_within_state_epistemic_snr_gating():
+    """Falsifier (v6-fix2 Fix #2): within-state epistemic-SNR scaling MUST:
+    (a) act decisively (kl_shift > 0.05 & flip stick argmax) when WM is confident (high SNR) EVEN IF global
+        value_scale is huge (10.0) — proving within-state advantages are never crushed by global P5-P95 scale;
+    (b) stay quiet (kl_shift < 0.01 & preserve prior argmax) when WM is uncertain (low SNR, high q_std);
+    (c) stay strictly bounded within ±max_logit_shift (±2.5) logits."""
+    torch.manual_seed(19)
+    net = _DynamicNet(stick_n=17, n_buttons=4, still=8, d=32, r_dim=32).eval()
+    with torch.no_grad():
+        net.roll_in.weight.zero_()
+        net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_()
+        net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_()
+        net.roll.bias_hh.zero_()
+        # Moderate update gate z ~ 0.77 + distinct per-action dims so Ply-1 root choice persists into RMSNorm(s_16)!
+        net.roll_in.bias[4] = 2.0
+        net.roll.bias_ih[32:64].fill_(1.2)
+        net.roll.weight_ih[64 + 0, 2] = 3.0  # stick 2 -> dim 0 (better branch)
+        net.roll.weight_ih[64 + 1, 5] = 3.0  # stick 5 -> dim 1 (worse branch)
+        net.roll.weight_ih[64 + 2, 0] = 3.0  # stick 0 -> dim 2
+        net.roll.weight_ih[64 + 3, 1] = 3.0  # stick 1 -> dim 3
+        net.out.weight.zero_()
+        net.out.bias.fill_(-6.0)
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
+
+    def make_qe(head_noise_sd: float, global_scale: float = 10.0) -> EpistemicQEnsemble:
+        qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+        with torch.no_grad():
+            qe.n_s.weight.fill_(1.0)
+            qe.n_d.weight.fill_(1.0)
+            qe.ens.w1.zero_(); qe.ens.b1.zero_(); qe.ens.w2.zero_(); qe.ens.b2.zero_()
+            qe.q_p5.fill_(-0.5 * global_scale)
+            qe.q_p95.fill_(+0.5 * global_scale)
+            # Modest within-state spread (~0.10) vs HUGE global value_scale=10.0!
+            pat = torch.tensor([-1.5, -0.9, -0.3, +0.3, +0.9, +1.5])
+            pat = pat / pat.std()
+            qe.ens.w1[:, 0, 0] = 1.0
+            qe.ens.w2[:, 0, 0] = 0.15
+            # Add exact controllable epistemic head uncertainty across all branches via bias
+            qe.ens.b2[:, 0, 0] = head_noise_sd * pat
+        return qe
+
+    N = 4
+    h = torch.zeros(N, 32)
+    lg = torch.full((N, 17 + 4 + 1), -2.0)
+    lg[:, 5] = 1.0   # Prior slightly prefers worse stick 5 over better stick 2
+    lg[:, 2] = 0.4
+    lg[:, 0] = 0.0
+    lg[:, 1] = 0.0
+
+    # (a) Confident WM (tiny q_std => high SNR) despite huge global value_scale=10.0 -> decisive steer to stick 2!
+    p_hi = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=0.005, global_scale=10.0), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0))
+    lg_hi, info_hi = p_hi.plan(h, lg, dtype=torch.float32)
+    assert (info_hi["snr"] > 2.0).all()
+    assert float(info_hi["kl_shift"].mean()) > 0.05, f"High-SNR planner failed to act decisively: kl={float(info_hi['kl_shift'].mean())}"
+    assert (lg_hi[:, :17].argmax(dim=-1) == 2).all(), "High-SNR planner must steer stick argmax from 5 -> 2!"
+    assert float((lg_hi - lg).abs().max()) <= 2.5 + 1e-5
+
+    # (b) Uncertain WM (large q_std => low SNR) -> near-zero shift, prior untouched!
+    p_lo = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=1.2, global_scale=10.0), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0))
+    lg_lo, info_lo = p_lo.plan(h, lg, dtype=torch.float32)
+    assert (info_lo["snr"] < 0.25).all()
+    assert float(info_lo["kl_shift"].mean()) < 0.01, f"Low-SNR uncertain WM shifted policy too much: kl={float(info_lo['kl_shift'].mean())}"
+    assert (lg_lo[:, :17].argmax(dim=-1) == 5).all(), "Low-SNR planner must leave prior argmax untouched!"
+
+
 # ---------------------------------------------------------------------------
 # 5. Adversarial OOD Hallucination Rejection Falsifier
 # ---------------------------------------------------------------------------

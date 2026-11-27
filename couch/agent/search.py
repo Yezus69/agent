@@ -305,10 +305,10 @@ class GumbelConfig:
     h_ply1: int = 8  # Ply-1 rollout horizon (ticks; 0.8s at 10 Hz)
     h_ply2: int = 8  # Ply-2 rollout horizon (ticks; 0.8s; total 1.6s = 16 ticks)
     k_stick_root: int = 4  # Pure stick candidates in root set (rest are joint stick+button chords)
-    beta_ep: float = 0.75  # Dimensionless epistemic-std pessimism on value ensemble
+    beta_ep: float = 1.0  # Dimensionless 1-sigma epistemic-std pessimism on value ensemble
     beta_dyn: float = 0.15  # Dimensionless dynamics-disagreement pessimism (via P5-P95 scale)
-    c_scale: float = 1.0  # Gumbel-MuZero Q-to-logit sigma scale
-    max_logit_shift: float = 2.0  # Smooth tanh cap on policy-improvement logit shift
+    c_scale: float = 1.5  # Gumbel-MuZero within-state epistemic-SNR Q-to-logit scale
+    max_logit_shift: float = 2.5  # Smooth tanh cap on policy-improvement logit shift
     gumbel_scale: float = 0.0  # >0 for stochastic Gumbel-Top-k root exploration; 0 for deterministic frozen RT
     backup_temp: float = 0.0  # 0 = hard max over Ply-2 leaves; >0 = soft-max Boltzmann backup
     gamma: float = 0.99
@@ -382,6 +382,8 @@ class GumbelPlanner(nn.Module):
         self._cg: torch.cuda.CUDAGraph | None = None
         self._cg_n: int = 0
         self._cg_dtype: torch.dtype | None = None
+        self._cg_dev: torch.device | None = None
+        self._cg_c_scale: float = 0.0
         self._cg_in: tuple[torch.Tensor, torch.Tensor] | None = None
         self._cg_out: tuple[torch.Tensor, dict[str, torch.Tensor]] | None = None
 
@@ -598,19 +600,25 @@ class GumbelPlanner(nn.Module):
         s8_flat = self._roll_const_fast(a1_flat, s0_p1_flat, cfg.h_ply1)  # [M1, ROLL]
         sc_p1 = None if sc is None else sc[:, None].expand(N, k1, -1).reshape(M1, -1)
         q1_pess, q1_mean, q1_std, g1_std = self._score_latents_fast(
-            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=(self._fast_qw is None), disc=cfg.gamma ** cfg.h_ply1
+            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1
         )
         q1_pess = q1_pess.view(N, k1)
+        q1_std = q1_std.view(N, k1)
 
-        # Gumbel-MuZero Sequential Halving score: g_i + log pi(a_i) + sigma(Q_pess^(1))
+        # Gumbel-MuZero Sequential Halving score with dimensionless within-state epistemic SNR scaling
         v_scale = (
             self.q_ens.value_scale.to(dev)
             if self.q_ens is not None
             else (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(dev)
         )
+        u_eps = 1e-4 * v_scale
+        cap = max(cfg.max_logit_shift, 1e-6)
         p_cand = F.softmax(log_pi1, dim=-1)
-        v_mix1 = (p_cand * q1_pess).sum(dim=-1, keepdim=True)
-        sigma1 = cfg.c_scale * torch.tanh((q1_pess - v_mix1) / v_scale)
+        u_s1 = q1_std.median(dim=-1, keepdim=True).values + u_eps
+        snr1 = ((q1_pess.max(dim=-1, keepdim=True).values - q1_pess.median(dim=-1, keepdim=True).values) / u_s1).clamp(min=0.0)
+        gain1 = cfg.c_scale * torch.tanh(0.5 * snr1)
+        adv1 = q1_pess - q1_pess.mean(dim=-1, keepdim=True)
+        sigma1 = cap * torch.tanh((gain1 * adv1 / (q1_pess.std(dim=-1, keepdim=True, unbiased=False) + u_s1)) / cap)
         halve_score = log_pi1 + sigma1
         if gumbel_noise is not None and gumbel_noise.shape[-1] >= self.stick_n + k1:
             halve_score = halve_score + gumbel_noise[:, self.stick_n : self.stick_n + k1]
@@ -643,24 +651,26 @@ class GumbelPlanner(nn.Module):
             best_j = q2_pess_grid.argmax(dim=-1)
         else:
             q_backed, best_j = q2_pess_grid.max(dim=-1)  # [N, k_keep]
+        q_backed_std = q2_std_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
 
-        # 5. Completed-Q Gumbel-MuZero Policy Improvement Operator on BOTH sticks AND buttons!
-        # Replace kept candidates' Ply-1 Q with sharper 2-ply backed-up Q
-        q_root_full = q1_pess.clone()
-        q_root_full.scatter_(1, keep_idx, q_backed)
+        # 5. Completed-Q Gumbel-MuZero Policy Improvement Operator with Dimensionless Epistemic-SNR Gating!
+        # Align Ply-1 unkept baseline to Ply-2 backed-up baseline via matched mean offset so kept vs unkept
+        # comparisons carry zero horizon/max-backup bias.
+        ply_offset = (q_backed - q1_pess.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
+        q_root_full = (q1_pess + ply_offset).scatter(1, keep_idx, q_backed)
+        q_std_full = q1_std.clone().scatter(1, keep_idx, q_backed_std)
         v_mix = (p_cand * q_root_full).sum(dim=-1, keepdim=True)  # [N, 1]
 
         lg_plan = lg.float().clone()
         k_st = min(cfg.k_stick_root, k1, self.stick_n)
-        # Apples-to-apples stick policy improvement: compare the k_st matched base-button stick candidates
-        # against their own stick-marginal v_mix_stick so high-value button chords on stick 0 never
-        # artificially depress the base stick's advantage!
+        # Apples-to-apples stick policy improvement with dimensionless within-state epistemic-SNR gating
         q_stick = q_root_full[:, :k_st]  # [N, k_st]
-        p_stick_c = F.softmax(log_pi1[:, :k_st], dim=-1)
-        v_mix_stick = (p_stick_c * q_stick).sum(dim=-1, keepdim=True)
-        stick_adv = cfg.max_logit_shift * torch.tanh(
-            cfg.c_scale * (q_stick - v_mix_stick) / (v_scale * max(cfg.max_logit_shift, 1e-6))
-        )  # [N, k_st]
+        q_stick_std = q_std_full[:, :k_st]
+        u_s = q_stick_std.median(dim=-1, keepdim=True).values + u_eps
+        snr_s = ((q_stick.max(dim=-1, keepdim=True).values - q_stick.median(dim=-1, keepdim=True).values) / u_s).clamp(min=0.0)
+        gain_s = cfg.c_scale * torch.tanh(0.5 * snr_s)
+        adv_s = q_stick - q_stick.mean(dim=-1, keepdim=True)
+        stick_adv = cap * torch.tanh((gain_s * adv_s / (q_stick.std(dim=-1, keepdim=True, unbiased=False) + u_s)) / cap)  # [N, k_st]
         lg_plan[:, : self.stick_n].scatter_add_(1, stick1[:, :k_st], stick_adv)
 
         # Apples-to-apples button policy improvement: compare each (stick_c, btn) candidate against
@@ -668,8 +678,13 @@ class GumbelPlanner(nn.Module):
         if self.n_buttons > 0 and k1 > k_st:
             q_base_btn = q_root_full[:, :1]  # [N, 1]
             q_btn_cands = q_root_full[:, k_st:]  # [N, k1 - k_st]
-            btn_adv_c = cfg.max_logit_shift * torch.tanh(
-                cfg.c_scale * (q_btn_cands - q_base_btn) / (v_scale * max(cfg.max_logit_shift, 1e-6))
+            q_btn_grp = torch.cat([q_base_btn, q_btn_cands], dim=1)
+            q_btn_std_grp = torch.cat([q_std_full[:, :1], q_std_full[:, k_st:]], dim=1)
+            u_b = q_btn_std_grp.median(dim=-1, keepdim=True).values + u_eps
+            snr_b = ((q_btn_grp.max(dim=-1, keepdim=True).values - q_btn_grp.median(dim=-1, keepdim=True).values) / u_b).clamp(min=0.0)
+            gain_b = cfg.c_scale * torch.tanh(0.5 * snr_b)
+            btn_adv_c = cap * torch.tanh(
+                (gain_b * (q_btn_cands - q_base_btn) / (q_btn_grp.std(dim=-1, keepdim=True, unbiased=False) + u_b)) / cap
             )
             btn_mask_c = btn1[:, k_st:].float()  # [N, k_bt, NB]
             # Average shift across candidates activating each button (masked strictly to action_mask)
@@ -679,7 +694,6 @@ class GumbelPlanner(nn.Module):
             lg_plan[:, self.stick_n : self.na] = lg_plan[:, self.stick_n : self.na] + b_shift
 
         # Diagnostics
-        p0_s = F.softmax(lg[:, : self.stick_n].float(), dim=-1)
         p1_s = F.softmax(lg_plan[:, : self.stick_n], dim=-1)
         kl_shift = (p1_s * (F.log_softmax(lg_plan[:, : self.stick_n], dim=-1) - F.log_softmax(lg[:, : self.stick_n].float(), dim=-1))).sum(dim=-1)
         best_root_pos = q_backed.argmax(dim=-1)  # [N]
@@ -688,6 +702,7 @@ class GumbelPlanner(nn.Module):
         best_gstd = g2_std_grid.gather(1, best_root_pos[:, None, None].expand(-1, 1, k2)).squeeze(1).gather(1, best_j.gather(1, best_root_pos[:, None])).squeeze(1)
         info = {
             "kl_shift": kl_shift,
+            "snr": snr_s.squeeze(1),
             "v_mix": v_mix.squeeze(1),
             "best_q": best_q,
             "q_std": best_std,
@@ -718,6 +733,8 @@ class GumbelPlanner(nn.Module):
         self._cg = cg
         self._cg_n = int(batch_size)
         self._cg_dtype = dtype
+        self._cg_dev = dev
+        self._cg_c_scale = float(self.cfg.c_scale)
         self._cg_in = (static_h, static_lg)
         self._cg_out = (out_lg, out_info)
 
@@ -743,11 +760,14 @@ class GumbelPlanner(nn.Module):
             and self.cfg.gumbel_scale == 0.0
             and h.shape[0] == self._cg_n
             and eff_dtype == self._cg_dtype
+            and dev == self._cg_dev
+            and float(self.cfg.c_scale) == self._cg_c_scale
         ):
-            self._cg_in[0].copy_(h.to(eff_dtype))
-            self._cg_in[1].copy_(lg.float())
-            self._cg.replay()
-            return self._cg_out[0].clone(), {k: v.clone() for k, v in self._cg_out[1].items()}
+            with torch.cuda.device(dev):
+                self._cg_in[0].copy_(h.to(eff_dtype))
+                self._cg_in[1].copy_(lg.float())
+                self._cg.replay()
+                return self._cg_out[0].clone(), {k: v.clone() for k, v in self._cg_out[1].items()}
 
         gumbel_noise = None
         if self.cfg.gumbel_scale > 0.0:
@@ -877,7 +897,13 @@ class SearchModule(nn.Module):
         planner.cfg.c_scale = float(self.cfg.c_scale) * float(plan_scale)
         eff_dtype = dtype or (torch.bfloat16 if h.device.type == "cuda" else torch.float32)
         if enable_cg and h.device.type == "cuda" and sc is None and planner.cfg.gumbel_scale == 0.0:
-            if planner._cg is None or planner._cg_n != h.shape[0] or planner._cg_dtype != eff_dtype:
+            if (
+                planner._cg is None
+                or planner._cg_n != h.shape[0]
+                or planner._cg_dtype != eff_dtype
+                or planner._cg_dev != h.device
+                or planner._cg_c_scale != float(planner.cfg.c_scale)
+            ):
                 planner.enable_cuda_graph(batch_size=h.shape[0], dtype=eff_dtype)
         return planner.plan(h, lg, sc=sc, dtype=eff_dtype)
 
