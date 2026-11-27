@@ -3390,3 +3390,137 @@ def test_falsifier_v7_m_kl_ref_weighted_denom_and_active_pair_recycle():
     assert dorm_after < 0.01, f"Recycled units went dormant again on mean-shifted legacy_norm net: {dorm_after}"
 
 
+def test_falsifier_v7_phase2_b_and_c_cross_module_hooks():
+    """Falsifier (One-v7 #6): exact cross-module integration hooks for verified Breakthrough B (489c46fe)
+    and verified Breakthrough C (70f529b5), plus One-v6 warm-start bit-exact safety (`--goal-steer 0.0`)."""
+    from scripts.one import args as parse_args
+
+    torch.manual_seed(53)
+    th = TwoHot()
+    N = 4
+    net = lively(Net("S", ctx=16, search=True, init_seed=7)).eval()
+    h = torch.randn(N, net.d)
+    ef = torch.zeros(N, EFF * NB)
+    sc = torch.zeros(N, NSC)
+    since = torch.zeros(N, dtype=torch.long)
+
+    # 1. Breakthrough B-shaped QuasimetricModule:
+    #    - subgoal_proposer.forward(h, sc, u_now=...) returns a dict {'z_g', 'z_cands', 'logits', 'probs', 'selected_idx'}
+    #    - resolve_goal(h, sc, external_goal=..., has_external=..., frozen=..., sample=...) returns (z_g, info)
+    #    - goal_logits(h, u_s, u_g, base_logits=..., tilt_scale=...) returns {'stick_logits', 'btn_logits'}
+    calls_b = {}
+
+    class BSubgoalProposer(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.proj = torch.nn.Linear(d, 16)
+
+        def forward(self, h_in, sc=None, u_now=None, sample=True):
+            assert u_now is not None, "Breakthrough B SubgoalProposer requires u_now anchor!"
+            calls_b["prop_sample"] = sample
+            z_g = u_now + 0.1 * self.proj(h_in)
+            return {"z_g": z_g, "z_cands": z_g[:, None], "logits": torch.zeros(h_in.shape[0], 1),
+                    "probs": torch.ones(h_in.shape[0], 1), "selected_idx": torch.zeros(h_in.shape[0], dtype=torch.long)}
+
+    class BQuasimetric(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.enc = torch.nn.Linear(d, 16)
+            self.subgoal_proposer = BSubgoalProposer(d)
+
+        def encode(self, h_in):
+            return self.enc(h_in)
+
+        def resolve_goal(self, h_in, sc=None, external_goal=None, has_external=None, frozen=False, sample=True):
+            calls_b["resolve"] = dict(frozen=frozen, sample=sample, ext=external_goal is not None)
+            out = self.subgoal_proposer(h_in, sc, u_now=self.encode(h_in), sample=sample)
+            return out["z_g"], out
+
+        def goal_logits(self, h_s, u_s, u_g, *, pi_beta_probs=None, base_logits=None, tilt_scale=1.0):
+            assert torch.is_tensor(u_g) and u_g.shape == (h_s.shape[0], 16)
+            calls_b["tilt_scale"] = tilt_scale
+            tilt = tilt_scale * 0.5
+            return {
+                "stick_logits": base_logits[..., :STICK] + tilt,
+                "btn_logits": base_logits[..., STICK:NA] - tilt,
+            }
+
+    qm_b = BQuasimetric(net.d).eval()
+    net.quasimetric = qm_b
+
+    # (a) resolve_goal path returns strict Tensor (never dict/tuple), enforces frozen/sample, slices cleanly on idx_p
+    g_res = net.propose_goal(h, sc=sc, deterministic=True)
+    assert torch.is_tensor(g_res) and g_res.shape == (N, 16)
+    assert calls_b["resolve"] == {"frozen": True, "sample": False, "ext": False}
+    idx_p = torch.tensor([0, 2])
+    assert g_res[idx_p].shape == (2, 16)
+
+    # (b) Standalone dict-returning subgoal_proposer (when resolve_goal is absent) passes u_now and unwraps out["z_g"]
+    class BQuasiNoResolve(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.enc = torch.nn.Linear(d, 16)
+            self.subgoal_proposer = BSubgoalProposer(d)
+        def encode(self, h_in):
+            return self.enc(h_in)
+
+    net.quasimetric = BQuasiNoResolve(net.d).eval()
+    g_dict = net.propose_goal(h, sc=sc, deterministic=False)
+    assert torch.is_tensor(g_dict) and g_dict.shape == (N, 16) and calls_b["prop_sample"] is True
+
+    # (c) propose_subgoal(sample=...) fallback returning dict also unwraps cleanly to Tensor
+    class BQuasiProposeOnly(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.enc = torch.nn.Linear(d, 16)
+        def propose_subgoal(self, h_in, sc=None, sample=True):
+            calls_b["propose_subgoal_sample"] = sample
+            return {"z_g": self.enc(h_in)}
+
+    net.quasimetric = BQuasiProposeOnly(net.d).eval()
+    g_fb = net.propose_goal(h, sc=sc, deterministic=True)
+    assert torch.is_tensor(g_fb) and g_fb.shape == (N, 16) and calls_b["propose_subgoal_sample"] is False
+
+    # (d) Warm-start safety: goal_scale=0.0 is BIT-EXACT to goal=None; goal_scale=0.5 passes tilt_scale=0.5
+    net.quasimetric = qm_b
+    with torch.no_grad():
+        lg_none = net.act(h, ef, since, sc=sc, goal=None)
+        lg_zero = net.act(h, ef, since, sc=sc, goal=g_res, goal_scale=0.0)
+        lg_half = net.act(h, ef, since, sc=sc, goal=g_res, goal_scale=0.5)
+    assert torch.equal(lg_none, lg_zero), "goal_scale=0.0 must preserve One-v6 logits bit-exact!"
+    assert calls_b["tilt_scale"] == 0.5 and not torch.allclose(lg_none, lg_half)
+    assert parse_args(["--run", "/tmp/dummy_r"]).goal_steer == 0.0
+
+    # 2. Breakthrough C-shaped SearchModule.forward:
+    #    Accepts exact kwargs (goal_emb, goal_weight, blocked_dir, obstacle_score) — NO agency_info and NO **kwargs!
+    calls_c = []
+
+    class CSearchModule(torch.nn.Module):
+        def get_planner(self):
+            return self
+
+        def forward(self, net_in, h_in, lg_in, th_in, blk_streak=None, sc=None,
+                    action_mask=None, plan_scale=1.0, enable_cg=False, held_stick=None,
+                    goal_emb=None, goal_weight=1.0, blocked_dir=None, obstacle_score=None):
+            calls_c.append(dict(goal_emb=goal_emb, goal_weight=goal_weight,
+                                blocked_dir=blocked_dir, obstacle_score=obstacle_score))
+            return lg_in, {"kl_shift": torch.zeros(h_in.shape[0])}
+
+    net.search = CSearchModule()
+    net._search_kw = None
+    bd = torch.randn(N, 2)
+    obs = torch.rand(N)
+    # Dict agency_info
+    lg_c1, _ = net.plan(h, lg_none, th, goal=g_res, goal_weight=0.75,
+                        agency_info={"blocked_dir": bd, "obstacle_score": obs})
+    assert lg_c1.shape == lg_none.shape and len(calls_c) == 1
+    assert torch.equal(calls_c[0]["goal_emb"], g_res) and calls_c[0]["goal_weight"] == 0.75
+    assert torch.equal(calls_c[0]["blocked_dir"], bd) and torch.equal(calls_c[0]["obstacle_score"], obs)
+    # Attribute-based AgencyOutput object
+    agency_obj = SimpleNamespace(blocked_dir=bd * 2.0, obstacle_score=obs * 0.5)
+    lg_c2, _ = net.plan(h, lg_none, th, goal=g_res, agency_info=agency_obj)
+    assert lg_c2.shape == lg_none.shape and len(calls_c) == 2
+    assert torch.equal(calls_c[1]["blocked_dir"], bd * 2.0) and torch.equal(calls_c[1]["obstacle_score"], obs * 0.5)
+
+
+

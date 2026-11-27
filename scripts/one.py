@@ -285,9 +285,12 @@ def _play(a):
             h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died, goal=goal), mem, first)
         with torch.no_grad():
             hf = h.float()
-            goal_use = net.propose_goal(hf, sc=sc, deterministic=bool(a.frozen)) if goal is None else goal
+            goal_use = goal
+            if goal_use is None and a.goal_steer > 0.0:
+                goal_use = net.propose_goal(hf, sc=sc, deterministic=bool(a.frozen), frozen=bool(a.frozen))
             active_goal = goal_use
-            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, goal=goal_use, spatial=cache.last_spatial).float()
+            g_scale = a.goal_steer if goal is None else (a.goal_steer if a.goal_steer > 0.0 else 1.0)
+            lg = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale).float()
             if reader is not None:
                 soft, off, sim, paused = reader.read(tok, return_paused=True)
                 return lg, hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
@@ -320,7 +323,8 @@ def _play(a):
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                 net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else torch.zeros(n, NSC, device=dev),
                          spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None),
-                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long), goal=active_goal)
+                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long),
+                         goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None)
         sample(lg_w, gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
@@ -384,7 +388,8 @@ def _play(a):
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
                                                     spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan,
-                                                    enable_cg=True, held_stick=held_t, goal=active_goal)
+                                                    enable_cg=True, held_stick=held_t,
+                                                    goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None)
                         pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
                         lg = lg.clone()
                         lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
@@ -411,7 +416,8 @@ def _play(a):
                             lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
                                                     w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
                                                     spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
-                                                    held_stick=held_p, goal=goal_p)
+                                                    held_stick=held_p, goal=goal_p,
+                                                    goal_weight=a.goal_steer if goal_p is not None else None)
                         lg = lg.clone()
                         lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
                         if "need_sw" in p_info:
@@ -1019,6 +1025,7 @@ def args(argv=None):
     g.add_argument("--hint-half", type=int, default=0)
     g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: uncertainty-triggered sustained action bursts (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
+    g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
     g = ap.add_argument_group("learner")

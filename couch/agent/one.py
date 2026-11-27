@@ -1183,7 +1183,7 @@ class Net(nn.Module):
                 self.redo_hind_n.add_(1)
         return softcap(self.hind[2](y).float(), self.logit_cap)
 
-    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False):
+    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False, goal_scale=1.0):
         if spatial is not None and self.spatial_pi is not None and spatial[0] is not None:
             h = h + self.spatial_pi(h, spatial[0], spatial[1]).to(h.dtype)
         pre = self.pi[0](h) + self.eff(e.to(h.dtype))
@@ -1200,13 +1200,13 @@ class Net(nn.Module):
             k = since.long()
             sw = sw + torch.where(k > 0, self.hold_b[k.clamp(1, HK) - 1], 0.0)[..., None]
         lg = torch.cat([pad, sw], -1)
-        if self.quasimetric is not None and goal is not None:
+        if self.quasimetric is not None and goal is not None and float(goal_scale) > 0.0:
             if hasattr(self.quasimetric, "goal_logits"):
                 u_s = self.quasimetric.encode(h)
-                gp = self.quasimetric.goal_logits(h, u_s, goal, base_logits=lg)
+                gp = self.quasimetric.goal_logits(h, u_s, goal, base_logits=lg, tilt_scale=float(goal_scale))
                 lg = torch.cat([gp["stick_logits"], gp["btn_logits"], lg[..., -1:]], -1)
             elif hasattr(self.quasimetric, "policy_bias"):
-                lg = lg + self.quasimetric.policy_bias(h, goal)
+                lg = lg + float(goal_scale) * self.quasimetric.policy_bias(h, goal)
         lg = cap_logits(lg, self.stick_n, self.logit_cap)
         return (lg, y) if return_hid else lg
 
@@ -1228,40 +1228,101 @@ class Net(nn.Module):
         return {"h": h_p, "rew": rew, "out": out_p, "v": v_all, "guess": g, "ep_std": ep_std}
 
     @torch.no_grad()
-    def propose_goal(self, h, sc=None, deterministic=False):
-        """Query internal frozen SubgoalProposer hook (Breakthrough B, H7-clean) when attached."""
-        prop_mod = self.subgoal_proposer
-        if prop_mod is None and self.quasimetric is not None:
-            prop_mod = getattr(self.quasimetric, "subgoal_proposer", None)
+    def propose_goal(self, h, sc=None, deterministic=False, *, external_goal=None, has_external=None, frozen=None):
+        """Query internal frozen SubgoalProposer hook (Breakthrough B, H7-clean) when attached.
+        Always unwraps dict/tuple outputs and strictly returns `torch.Tensor | None`."""
+        def _unwrap(out):
+            if out is None:
+                return None
+            if isinstance(out, dict):
+                for k in ("z_g", "goal", "goal_emb"):
+                    if k in out and torch.is_tensor(out[k]):
+                        return out[k]
+                return None
+            if isinstance(out, (tuple, list)):
+                return _unwrap(out[0]) if out else None
+            return out if torch.is_tensor(out) else None
+
+        is_frozen = bool(deterministic if frozen is None else frozen)
+        qm = self.quasimetric
+        # 1. Prefer QuasimetricModule.resolve_goal (enforces H7, passes u_now, returns (z_g, ...))
+        if (qm is not None and hasattr(qm, "resolve_goal")
+                and (self.subgoal_proposer is None or self.subgoal_proposer is getattr(qm, "subgoal_proposer", None))):
+            out = qm.resolve_goal(
+                h, sc, external_goal=external_goal, has_external=has_external,
+                frozen=is_frozen, sample=not deterministic,
+            )
+            return _unwrap(out)
+        # 2. Standalone subgoal_proposer (either on Net or on QuasimetricModule)
+        prop_mod = self.subgoal_proposer if self.subgoal_proposer is not None else (getattr(qm, "subgoal_proposer", None) if qm is not None else None)
         if prop_mod is not None:
-            if hasattr(prop_mod, "propose"):
-                return prop_mod.propose(h, sc=sc, deterministic=deterministic)
-            return prop_mod(h, sc)
-        if self.quasimetric is not None and hasattr(self.quasimetric, "propose_subgoal"):
-            return self.quasimetric.propose_subgoal(h, sc=sc, deterministic=deterministic)
+            import inspect
+            u_now = qm.encode(h) if (qm is not None and hasattr(qm, "encode")) else None
+            fn = prop_mod.propose if hasattr(prop_mod, "propose") else prop_mod.forward
+            pnames = set(inspect.signature(fn).parameters.keys())
+            kw = {}
+            if "sc" in pnames:
+                kw["sc"] = sc
+            if "u_now" in pnames and u_now is not None:
+                kw["u_now"] = u_now
+            if "sample" in pnames:
+                kw["sample"] = not deterministic
+            elif "deterministic" in pnames:
+                kw["deterministic"] = deterministic
+            return _unwrap(fn(h, **kw) if hasattr(prop_mod, "propose") else prop_mod(h, **kw))
+        # 3. QuasimetricModule.propose_subgoal fallback
+        if qm is not None and hasattr(qm, "propose_subgoal"):
+            import inspect
+            pnames = set(inspect.signature(qm.propose_subgoal).parameters.keys())
+            kw = {}
+            if "sc" in pnames:
+                kw["sc"] = sc
+            if "sample" in pnames:
+                kw["sample"] = not deterministic
+            elif "deterministic" in pnames:
+                kw["deterministic"] = deterministic
+            return _unwrap(qm.propose_subgoal(h, **kw))
         return None
 
     @torch.no_grad()
     def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None,
              spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False, held_stick=None,
-             goal=None, agency_info=None):
+             goal=None, goal_weight=None, agency_info=None):
         h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if (spatial is not None and self.spatial_roll is not None and spatial[0] is not None) else h
         if self.search is not None:
             if hasattr(self.search, "get_planner"):
                 extra = {}
-                if goal is not None or agency_info is not None:
+                if goal is not None or goal_weight is not None or agency_info is not None:
                     if self._search_kw is None or self._search_kw[0] != id(self.search):
                         import inspect
                         sig = inspect.signature(self.search.forward)
                         has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                         self._search_kw = (id(self.search), set(sig.parameters.keys()), has_var)
                     _, pnames, has_var = self._search_kw
-                    if goal is not None and (has_var or "goal" in pnames):
-                        extra["goal"] = goal
-                    if goal is not None and "goal" not in extra and (has_var or "goal_emb" in pnames):
-                        extra["goal_emb"] = goal
-                    if agency_info is not None and (has_var or "agency_info" in pnames):
-                        extra["agency_info"] = agency_info
+                    if goal is not None:
+                        if "goal" in pnames:
+                            extra["goal"] = goal
+                        elif "goal_emb" in pnames or has_var:
+                            extra["goal_emb"] = goal
+                    if goal_weight is not None and (has_var or "goal_weight" in pnames):
+                        extra["goal_weight"] = goal_weight
+                    if agency_info is not None:
+                        if "agency_info" in pnames:
+                            extra["agency_info"] = agency_info
+                        else:
+                            extracted = False
+                            for k_a in ("blocked_dir", "obstacle_score"):
+                                if has_var or k_a in pnames:
+                                    val = agency_info.get(k_a) if isinstance(agency_info, dict) else getattr(agency_info, k_a, None)
+                                    if val is not None:
+                                        extra[k_a] = val
+                                        extracted = True
+                            if "goal_weight" not in extra and (has_var or "goal_weight" in pnames):
+                                gw = agency_info.get("goal_weight") if isinstance(agency_info, dict) else getattr(agency_info, "goal_weight", None)
+                                if gw is not None:
+                                    extra["goal_weight"] = gw
+                            if has_var and not extracted:
+                                extra["agency_info"] = agency_info
                 lg_p, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc,
                                          action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg,
                                          held_stick=held_stick, **extra)
