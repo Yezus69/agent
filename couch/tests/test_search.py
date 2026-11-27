@@ -1440,3 +1440,157 @@ def test_explorer_mode2_zero_button_directional_balance_and_calibrated_defaults(
     assert all(4 <= d <= 8 for d in zero_run_lens), f"0-button nav arc durations outside [4,8]: {zero_run_lens}"
 
 
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64 (NB=9, 3 active)
+        (41, 8, 12, [True, True, True, True, True, False, False, False]),          # ViZDoom (NB=8, 5 active)
+    ],
+)
+def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n_buttons, still, mask):
+    """Falsifiers for heterogeneous portfolio `entity_only=True`, snappy entity cadence, and Dialog/Entity Safety:
+    (a) Default ExplorerConfig carries `entity_only=False`, `entity_burst_min=2`, `entity_burst_max=4`,
+        `entity_cooldown_ticks=3` while keeping routine `burst_min=3, burst_max=8, cooldown_ticks=10`;
+    (b) `entity_only=True` fires ZERO Mode-1 obstacle detours (even under sustained `obs_z=4.0`), ZERO `fr_arr`
+        navigation bursts, and ZERO `nov_z` surprise bursts, while firing snappy `2..4`-tick dynamic-entity
+        probes with `entity_cooldown_ticks=3`, cycling all active buttons with 0% multi-button mashing,
+        0% masked/meta buttons, and exact DRAWN/HELD forced contract;
+    (c) Strict H7 refusal (`frozen=True` / `rt_exam=True`) applies equally when `entity_only=True`;
+    (d) Under `entity_only=False` (full explorer), routine `fr_arr` & Mode-1 detours still set `cooldown_ticks=10`
+        while `has_dyn=True` entity probes set `entity_cooldown_ticks=3`;
+    (e) Dialog/Entity Safety (`entity_only=False`): when movement is frozen by an NPC/boss dialog (`obs_z=2.3`
+        continuously) while `has_dyn=True` (`dyn_z=1.7`), `obs_streak` NEVER permanently locks out single-button
+        entity probes — Mode 2 entity probes cleanly alternate with Mode 1 detours."""
+    cfg_def = ExplorerConfig()
+    assert cfg_def.entity_only is False
+    assert cfg_def.entity_burst_min == 2 and cfg_def.entity_burst_max == 4 and cfg_def.entity_cooldown_ticks == 3
+    assert cfg_def.burst_min == 3 and cfg_def.burst_max == 8 and cfg_def.cooldown_ticks == 10
+
+    torch.manual_seed(127)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    am = np.array(mask, dtype=bool)
+    active_cols = [i for i, m in enumerate(mask) if m]
+    masked_cols = [i for i, m in enumerate(mask) if not m]
+
+    # (c) H7 strict refusals when entity_only=True
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 2, cfg=ExplorerConfig(entity_only=True), action_mask=am, frozen=True)
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 2, cfg=ExplorerConfig(entity_only=True), action_mask=am, rt_exam=True)
+
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(stick_n, still).numpy()
+    push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
+
+    # (b) entity_only=True: body 0 gets extreme obs_z + fr_arr + huge h-jump (nov_z) with has_dyn=False -> MUST fire 0!
+    #     body 1 gets has_dyn=True (dyn_z=1.8) -> MUST fire snappy 2..4t probes w/ 3t cooldown cycling all active buttons!
+    cfg_eo = ExplorerConfig(
+        lag_ticks=2, warmup_ticks=3, trigger_z=0.1, obstacle_z_thr=0.5, obstacle_min_streak=3,
+        entity_only=True, entity_burst_min=2, entity_burst_max=4, entity_cooldown_ticks=3, cooldown_ticks=10,
+    )
+    exp_eo = EpistemicExplorer(net, 2, cfg=cfg_eo, action_mask=am, seed=41)
+    pol_pad = np.zeros((2, 1 + n_buttons), dtype=np.uint8)
+    pol_pad[:, 0] = push_cell
+    pol_mu = np.full((2, stick_n + n_buttons + 1), 0.02, dtype=np.float32)
+    pol_mu[:, -1] = 0.25
+
+    b1_runs: list[int] = []
+    b1_cur = 0
+    b1_cooldowns: list[int] = []
+    b1_seen_btns: set[int] = set()
+    for t in range(100):
+        # Inject massive surprise jump on body 0 every 5 ticks
+        h_in = torch.zeros(2, 64)
+        if t % 5 == 0:
+            h_in[0] = torch.randn(64) * 5.0
+        ag = {
+            "obstacle_z": np.array([4.0, 2.5], dtype=np.float32),
+            "blocked_dir": np.array([[0.0, 1.0], [0.0, 1.0]], dtype=np.float32),
+            "dynamic_entity_z": np.array([0.0, 1.8], dtype=np.float32),
+            "has_dynamic_entity": np.array([False, True], dtype=bool),
+            "entity_u_bearing": np.array([0.0, 0.5], dtype=np.float32),
+        }
+        fr = np.array([True, True], dtype=bool)
+        out_p, out_sw, out_mu, info = exp_eo.step(
+            h_in, pol_pad, pol_pad, np.zeros(2, bool), pol_mu,
+            np.full(2, t == 0), np.ones(2, bool), agency_info=ag, frontier_arrived=fr,
+        )
+        # Body 0 MUST NEVER fire (0 detours, 0 fr_arr, 0 nov_z)!
+        assert not info["active"][0] and not info["detour_active"][0], f"entity_only fired on non-entity body 0 at t={t}"
+        assert not info["detour_active"][1], f"entity_only fired Mode 1 detour on body 1 at t={t}"
+        if info["active"][1]:
+            assert info["probe_mode"][1] == 2 and info["entity_probe_active"][1] and info["dyn_entity_active"][1]
+            bsum = int(out_p[1, 1:].sum())
+            assert bsum <= 1, f"Multi-button mash in entity_only probe: sum={bsum}"
+            for col in masked_cols:
+                assert out_p[1, 1 + col] == 0, f"Masked/meta button {col} pressed in entity_only probe!"
+            assert bool(forced(torch.tensor(out_mu[1, -1])))
+            if info["triggered"][1]:
+                assert abs(float(out_mu[1, -1]) - DRAWN) < 1e-4 and bool(out_sw[1])
+                b1_cur = 1
+                if bsum == 1:
+                    b1_seen_btns.add(int(np.flatnonzero(out_p[1, 1:])[0]))
+            else:
+                assert abs(float(out_mu[1, -1]) - HELD) < 1e-4 and not bool(out_sw[1])
+                b1_cur += 1
+            if exp_eo.rem[1] == 0:
+                b1_runs.append(b1_cur)
+                b1_cooldowns.append(int(exp_eo.cooldown[1]))
+                b1_cur = 0
+
+    assert len(b1_runs) >= 10, f"Too few snappy entity probes fired: {len(b1_runs)}"
+    assert all(2 <= r <= 4 for r in b1_runs), f"Entity probe durations outside [2,4]: {b1_runs}"
+    assert all(c == 3 for c in b1_cooldowns), f"Entity probe cooldowns != 3: {b1_cooldowns}"
+    assert b1_seen_btns == set(active_cols), f"Entity cycling missed active buttons: {b1_seen_btns} vs {set(active_cols)}"
+
+    # (d) + (e) Full explorer (`entity_only=False`): routine fr_arr/detour uses cooldown=10, entity uses cooldown=3,
+    #     and dialog-frozen movement (obs_z=2.3 + has_dyn=True, dyn_z=1.7) cleanly alternates Mode 2 entity & Mode 1 detour!
+    cfg_full = ExplorerConfig(
+        lag_ticks=2, warmup_ticks=3, trigger_z=50.0,
+        obstacle_z_thr=1.45, obstacle_min_streak=5,
+        detour_min=4, detour_max=4, burst_min=5, burst_max=5, cooldown_ticks=10,
+        entity_only=False, entity_burst_min=2, entity_burst_max=3, entity_cooldown_ticks=3,
+    )
+    # 3 bodies: 0=fr_arr only (routine cooldown=10), 1=wall only (detour cooldown=10), 2=dialog+boss (obs_z=2.3 & dyn_z=1.7)
+    exp_full = EpistemicExplorer(net, 3, cfg=cfg_full, action_mask=am, seed=53)
+    p3 = np.zeros((3, 1 + n_buttons), dtype=np.uint8)
+    p3[:, 0] = push_cell
+    m3 = np.full((3, stick_n + n_buttons + 1), 0.02, dtype=np.float32)
+    m3[:, -1] = 0.25
+    cd_b0, cd_b1, cd_b2_ent, cd_b2_det = [], [], [], []
+    b2_seq: list[tuple[int, int]] = []  # (mode, btn_sum)
+    for t in range(80):
+        ag = {
+            "obstacle_z": np.array([0.0, 2.3, 2.3], dtype=np.float32),
+            "blocked_dir": np.tile(np.array([[0.0, 1.0]], dtype=np.float32), (3, 1)),
+            "dynamic_entity_z": np.array([0.0, 0.0, 1.7], dtype=np.float32),
+            "has_dynamic_entity": np.array([False, False, True], dtype=bool),
+            "entity_u_bearing": np.array([0.0, 0.0, -0.8], dtype=np.float32),
+        }
+        fr = np.array([True, False, False], dtype=bool)
+        out_p, _, _, info = exp_full.step(
+            torch.zeros(3, 64), p3, p3, np.zeros(3, bool), m3,
+            np.full(3, t == 0), np.ones(3, bool), agency_info=ag, frontier_arrived=fr,
+        )
+        if info["active"][0] and exp_full.rem[0] == 0:
+            cd_b0.append(int(exp_full.cooldown[0]))
+        if info["active"][1] and exp_full.rem[1] == 0:
+            cd_b1.append(int(exp_full.cooldown[1]))
+        if info["triggered"][2]:
+            b2_seq.append((int(info["probe_mode"][2]), int(out_p[2, 1:].sum())))
+        if info["active"][2] and exp_full.rem[2] == 0:
+            if info["dyn_entity_active"][2]:
+                cd_b2_ent.append(int(exp_full.cooldown[2]))
+            else:
+                cd_b2_det.append(int(exp_full.cooldown[2]))
+
+    assert cd_b0 and all(c == 10 for c in cd_b0), f"Routine fr_arr cooldown != 10: {cd_b0}"
+    assert cd_b1 and all(c == 10 for c in cd_b1), f"Routine Mode-1 detour cooldown != 10: {cd_b1}"
+    assert cd_b2_ent and all(c == 3 for c in cd_b2_ent), f"Dialog entity probe cooldown != 3: {cd_b2_ent}"
+    assert cd_b2_det and all(c == 10 for c in cd_b2_det), f"Dialog detour cooldown != 10: {cd_b2_det}"
+    # Dialog safety: MUST fire BOTH Mode-2 entity single-button probes AND Mode-1 detours (never locked out by obs_streak!)
+    assert sum(1 for m, bs in b2_seq if m == 2 and bs == 1) >= 2, f"Dialog entity single-button probes locked out: {b2_seq}"
+    assert sum(1 for m, _ in b2_seq if m == 1) >= 2, f"Dialog detour alternation broken: {b2_seq}"
+
+
+

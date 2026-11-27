@@ -200,6 +200,8 @@ def play(a):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
+    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2):
+        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
@@ -246,12 +248,16 @@ def _play(a):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
+    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2):
+        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     explorer = None
-    if getattr(a, "epistemic_exp", 0):
-        from couch.agent.search import EpistemicExplorer
-        explorer = EpistemicExplorer(net, n, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
+    ep_mode = int(getattr(a, "epistemic_exp", 0))
+    if ep_mode:
+        from couch.agent.search import EpistemicExplorer, ExplorerConfig
+        exp_cfg = ExplorerConfig(entity_only=(ep_mode == 2))
+        explorer = EpistemicExplorer(net, n, cfg=exp_cfg, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
     frontier_mem = frontier_state = frontier_rng = None
     if getattr(a, "frontier", 0) and net.quasimetric is not None:
         from couch.agent.frontier import FrontierBodyState, FrontierMemory
@@ -1194,7 +1200,7 @@ def args(argv=None):
     g.add_argument("--tape-cap", type=int, default=13500)
     g.add_argument("--hints", type=int, default=0)
     g.add_argument("--hint-half", type=int, default=0)
-    g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: uncertainty-triggered sustained action bursts (H7 refused on frozen/rt)")
+    g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: 0=off, 1=full Mode1+Mode2 probes, 2=entity-only Mode2 probes (H7 refused on frozen/rt)")
     g.add_argument("--frontier", type=int, default=0, help="learning actors only: pixel-only FrontierMemory H4-clean Go-Explore (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")

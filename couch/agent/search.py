@@ -1475,6 +1475,10 @@ class ExplorerConfig:
     burst_min: int = 3  # Minimum Mode 2 single-button probe duration (ticks)
     burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
     cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
+    entity_only: bool = False  # Portfolio exploit actor: ONLY fire Mode-2 has_entity=True probes (0 detours, 0 nav/surprise bursts)
+    entity_burst_min: int = 2  # Snappy minimum dynamic-entity single-action tap duration (ticks; 0.2s at 10 Hz)
+    entity_burst_max: int = 4  # Snappy maximum dynamic-entity single-action tap duration (ticks; 0.4s at 10 Hz)
+    entity_cooldown_ticks: int = 3  # Snappy cooldown after dynamic-entity probes so 1-3s boss/enemy windows cycle clean taps
     p_btn_move: float = 0.70  # Legacy alias; single-button balance governed by p_nav_btn / p_entity_btn
     p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
     p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
@@ -1540,6 +1544,16 @@ class EpistemicExplorer:
         self._dur_vals = lens.astype(np.int64)
         self._dur_probs = p_len / p_len.sum()
 
+        # Snappy Zeta(2) duration distribution for Mode-2 dynamic-entity probes ([entity_burst_min, entity_burst_max])
+        e_lens = np.arange(
+            self.cfg.entity_burst_min,
+            max(self.cfg.entity_burst_max, self.cfg.entity_burst_min) + 1,
+            dtype=np.float64,
+        )
+        ep_len = 1.0 / (e_lens ** 2)
+        self._entity_dur_vals = e_lens.astype(np.int64)
+        self._entity_dur_probs = ep_len / ep_len.sum()
+
         # Coherent outer-ring stick mask & directional arc schedules (H6 universal across any stick_n)
         mag = self._stick_lut[:, 2]
         max_mag = float(mag.max()) if len(mag) > 0 else 0.0
@@ -1577,7 +1591,8 @@ class EpistemicExplorer:
         self.cooldown = np.zeros(self.n, dtype=np.int64)
         self.obs_streak = np.zeros(self.n, dtype=np.int64)
         self.probe_mode = np.zeros(self.n, dtype=np.int64)  # 0=none, 1=obstacle_detour, 2=interaction
-        self._last_mode = np.zeros(self.n, dtype=np.int64)  # last completed/fired mode for clean alternation when blocked in explore_mode
+        self._probe_is_entity = np.zeros(self.n, dtype=bool)  # True while current probe is a dynamic-entity probe (snappy cooldown)
+        self._last_mode = np.zeros(self.n, dtype=np.int64)  # last completed/fired mode for clean alternation when blocked in explore_mode/entity dialog
         self._btn_cursor = np.arange(self.n, dtype=np.int64)  # staggered clean single-button cycling across bodies
         self._nav_probe_cursor = np.arange(self.n, dtype=np.int64)  # 50/50 0-button directional vs single-button nav probes
         self._entity_probe_cursor = np.arange(self.n, dtype=np.int64)  # 75/25 single-button vs 0-button entity flank probes
@@ -1595,6 +1610,7 @@ class EpistemicExplorer:
         self.cooldown[m] = 0
         self.obs_streak[m] = 0
         self.probe_mode[m] = 0
+        self._probe_is_entity[m] = False
         self._last_mode[m] = 0
         self.nov_ema[m] = 0.0
 
@@ -1928,6 +1944,7 @@ class EpistemicExplorer:
         self.rem[cancel] = 0
         self.obs_streak[cancel] = 0
         self.probe_mode[cancel] = 0
+        self._probe_is_entity[cancel] = False
         self._last_mode[cancel] = 0
 
         # Decrement cooldowns
@@ -1959,6 +1976,7 @@ class EpistemicExplorer:
         triggered = np.zeros(self.n, dtype=bool)
         active = np.zeros(self.n, dtype=bool)
         active_mode = np.zeros(self.n, dtype=np.int64)
+        active_is_entity = np.zeros(self.n, dtype=bool)
         warm = self.seen_ticks >= self.cfg.warmup_ticks
 
         for i in range(self.n):
@@ -1971,62 +1989,92 @@ class EpistemicExplorer:
                 self.rem[i] -= 1
                 active[i] = True
                 active_mode[i] = self.probe_mode[i]
+                active_is_entity[i] = self._probe_is_entity[i]
                 if self.rem[i] == 0:
-                    self.cooldown[i] = self.cfg.cooldown_ticks
+                    self.cooldown[i] = (
+                        self.cfg.entity_cooldown_ticks if self._probe_is_entity[i] else self.cfg.cooldown_ticks
+                    )
                     self.probe_mode[i] = 0
+                    self._probe_is_entity[i] = False
             elif warm and lit_np[i] and not paused_np[i] and self.cooldown[i] == 0:
                 is_stuck = self.obs_streak[i] >= self.cfg.obstacle_min_streak
-                # Priority 1: Mode 1 — Static Obstacle Detour Probe (NEVER starved by has_dyn when stuck
-                # against a wall/bars/alcove near an entity; when in fr_arr, lets frontier probe fire first
-                # then cleanly alternates Mode 1 detour if stuck during explore_mode!)
-                if is_stuck and not (fr_arr[i] and self._last_mode[i] != 2):
-                    dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
-                    b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
-                    b_pad, b_mu = self._sample_detour_probe(i, b_xy)
-                    self.obs_streak[i] = 0
-                    mode_id = 1
-                # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity (clean single-button or directional probe!)
-                elif fr_arr[i] or has_dyn[i]:
-                    pol_st = int(out_pad[i, 0])
-                    b_pad, b_mu = self._sample_interaction_probe(
-                        i, entity_u=float(ent_u[i]), has_entity=bool(has_dyn[i]), policy_stick=pol_st
-                    )
-                    if not has_dyn[i] and int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
-                        m4 = self._dur_vals >= 4
-                        p4 = self._dur_probs[m4]
-                        dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
+                is_entity_probe = False
+                if self.cfg.entity_only:
+                    # Entity-only mode (portfolio exploit actor): ZERO Mode-1 detours, ZERO fr_arr
+                    # nav bursts, ZERO nov_z surprise bursts! Fires ONLY snappy Mode-2 dynamic-entity probes.
+                    if has_dyn[i]:
+                        pol_st = int(out_pad[i, 0])
+                        b_pad, b_mu = self._sample_interaction_probe(
+                            i, entity_u=float(ent_u[i]), has_entity=True, policy_stick=pol_st
+                        )
+                        dur = int(self.rng.choice(self._entity_dur_vals, p=self._entity_dur_probs))
+                        mode_id = 2
+                        is_entity_probe = True
                     else:
-                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    mode_id = 2
-                # Priority 3: Mode 2b — High World-Model Epistemic Surprise (clean single-button or directional probe!)
-                elif unc["nov_z"][i] >= self.cfg.trigger_z:
-                    pol_st = int(out_pad[i, 0])
-                    b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False, policy_stick=pol_st)
-                    if int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
-                        m4 = self._dur_vals >= 4
-                        p4 = self._dur_probs[m4]
-                        dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
-                    else:
-                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
-                    mode_id = 2
+                        mode_id = 0
                 else:
-                    mode_id = 0
+                    # Priority 1: Mode 1 — Static Obstacle Detour Probe.
+                    # Cleanly alternates with Mode 2 when `fr_arr` OR `has_dyn` (e.g., NPC/boss dialog box
+                    # freezing movement while entity is present!) is active so `obs_streak` never permanently
+                    # locks out single-button interaction probes during encounters, while `has_dyn` still never
+                    # starves Mode 1 detours when wall/alcove-stuck!
+                    if is_stuck and not ((fr_arr[i] or has_dyn[i]) and self._last_mode[i] != 2):
+                        dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
+                        b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
+                        b_pad, b_mu = self._sample_detour_probe(i, b_xy)
+                        self.obs_streak[i] = 0
+                        mode_id = 1
+                    # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity
+                    elif fr_arr[i] or has_dyn[i]:
+                        pol_st = int(out_pad[i, 0])
+                        ent_now = bool(has_dyn[i])
+                        b_pad, b_mu = self._sample_interaction_probe(
+                            i, entity_u=float(ent_u[i]), has_entity=ent_now, policy_stick=pol_st
+                        )
+                        if ent_now:
+                            dur = int(self.rng.choice(self._entity_dur_vals, p=self._entity_dur_probs))
+                            is_entity_probe = True
+                        elif int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
+                            m4 = self._dur_vals >= 4
+                            p4 = self._dur_probs[m4]
+                            dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
+                        else:
+                            dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        mode_id = 2
+                    # Priority 3: Mode 2b — High World-Model Epistemic Surprise
+                    elif unc["nov_z"][i] >= self.cfg.trigger_z:
+                        pol_st = int(out_pad[i, 0])
+                        b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False, policy_stick=pol_st)
+                        if int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
+                            m4 = self._dur_vals >= 4
+                            p4 = self._dur_probs[m4]
+                            dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
+                        else:
+                            dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        mode_id = 2
+                    else:
+                        mode_id = 0
 
                 if mode_id > 0:
                     self.burst_pad[i] = b_pad
                     self.burst_mu[i] = b_mu
                     self.probe_mode[i] = mode_id
+                    self._probe_is_entity[i] = is_entity_probe
                     self._last_mode[i] = mode_id
                     out_pad[i] = b_pad
                     out_sw[i] = True
                     out_mu[i] = b_mu  # already carries DRAWN at [na]
                     self.rem[i] = max(dur - 1, 0)
                     if self.rem[i] == 0:
-                        self.cooldown[i] = self.cfg.cooldown_ticks
+                        self.cooldown[i] = (
+                            self.cfg.entity_cooldown_ticks if is_entity_probe else self.cfg.cooldown_ticks
+                        )
                         self.probe_mode[i] = 0
+                        self._probe_is_entity[i] = False
                     triggered[i] = True
                     active[i] = True
                     active_mode[i] = mode_id
+                    active_is_entity[i] = is_entity_probe
 
         btn_sum = out_pad[:, 1:].sum(axis=1) if self.n_buttons > 0 else np.zeros(self.n, dtype=np.int64)
         info = unc | {
@@ -2036,6 +2084,7 @@ class EpistemicExplorer:
             "probe_mode": active_mode,
             "detour_active": active & (active_mode == 1),
             "entity_probe_active": active & (active_mode == 2),
+            "dyn_entity_active": active & active_is_entity,
         }
         return out_pad, out_sw, out_mu, info
 

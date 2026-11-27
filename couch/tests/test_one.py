@@ -3892,3 +3892,101 @@ def test_one_v7_rt_vs_eager_act_goal_parity_and_identity_limit():
         diff_cg = float((lg_cg - lg_eg).abs().max())
         assert diff_cg < 0.05, f"CUDA FrozenGoalRTGraph bf16 vs eager parity exceeded tolerance: max_diff={diff_cg}"
         assert float((z_cg.float() - z_eg.float()).abs().max()) < 0.05
+
+
+def test_epistemic_exp_mode2_h7_refusal_and_entity_only_wiring(tmp_path, monkeypatch):
+    """Falsifiers for `--epistemic-exp 2` (entity-only portfolio exploit actor):
+    (a) Strict H7 refusal on `--frozen 1`, `--rt 1`, or missing `--pool`, plus rejection of invalid modes (`3`);
+    (b) Learning actor `--epistemic-exp 2 --frontier 0 --plan 1.0 --goal-steer 0.35` wires
+        `EpistemicExplorer(cfg=ExplorerConfig(entity_only=True))`, skips `FrontierMemory` cleanly, and
+        passes `agency_info` with `frontier_arrived=None`."""
+    from couch import adapter
+    from couch.agent.frontier import FrontierMemory
+    from couch.agent.one import STILL
+    from couch.agent.search import EpistemicExplorer
+    from scripts.one import _play, args, play
+
+    for bad_argv in (
+        ["--run", str(tmp_path / "f1"), "--frozen", "1", "--epistemic-exp", "2"],
+        ["--run", str(tmp_path / "f2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "2"],
+        ["--run", str(tmp_path / "f3"), "--epistemic-exp", "2"],
+        ["--run", str(tmp_path / "f4"), "--pool", str(tmp_path / "p"), "--epistemic-exp", "3"],
+    ):
+        with pytest.raises(SystemExit, match="epistemic-exp"):
+            play(args(bad_argv))
+
+    torch.manual_seed(89)
+    net_base = lively(Net("S", ctx=16, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=True, init_seed=9)).eval()
+    ck = tmp_path / "v7_eo.pt"
+    torch.save({"cfg": net_base.cfg, "net": net_base.state_dict(), "updates": 5}, ck)
+    pool_dir = tmp_path / "pool_eo"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    run_eo = tmp_path / "run_eo"
+
+    class FakeEnv:
+        frame_hw = (16, 16)
+        def __init__(self, n_e, stop_f, max_t=6): self.n, self.t, self.stop_f, self.max_t = n_e, 0, stop_f, max_t
+        def initial_frames(self): return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
+        def dones(self): return np.full(self.n, self.t == 0, bool)
+        def send(self, _hp): pass
+        def recv(self):
+            self.t += 1
+            if self.t >= self.max_t: self.stop_f.touch()
+            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
+        def telem(self): return [{} for _ in range(self.n)]
+        def close(self): pass
+
+    class FakeSenses:
+        identity = "stub"
+        def __init__(self, n_e, d_in): self.n, self.dev, self.objective = n_e, d_in, (np.zeros(n_e, np.int64), np.zeros(n_e, np.int64))
+        def look(self, t_in, *_a):
+            g = torch.Generator().manual_seed(2000 + int(t_in))
+            tok = torch.randint(-64, 64, (self.n, *GRID, K), generator=g, dtype=torch.int8).to(self.dev)
+            return {"tok": tok, "lit": np.ones(self.n, bool), "sc": np.zeros((self.n, NSC), np.float32),
+                    "unreadable": np.zeros(self.n, bool), "deaths": [], "events": [], "levels": []}
+        def late(self, _t): return []
+        def settled(self, t_in, *_a): return np.full(self.n, t_in + 1, np.int64)
+        def pending(self): return []
+
+    class FakeSaves:
+        def __init__(self, *_a): pass
+        def start(self): return []
+    class FakeJudge:
+        def __init__(self, *_a): pass
+        def add(self, *_a): pass
+        def flush(self): pass
+
+    fake_game = SimpleNamespace(
+        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL,
+        ACTION_MASK=np.array([True] * (NB - 1) + [False]),
+        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
+        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_eo / "STOP", max_t=6),
+    )
+
+    seen = {"entity_only": [], "steps": 0, "fr_none": 0, "ag_ok": 0}
+    orig_step = EpistemicExplorer.step
+
+    def spy_step(self, *sa, **skw):
+        seen["entity_only"].append(bool(self.cfg.entity_only))
+        seen["steps"] += 1
+        if skw.get("frontier_arrived") is None:
+            seen["fr_none"] += 1
+        if skw.get("agency_info") is not None:
+            seen["ag_ok"] += 1
+        return orig_step(self, *sa, **skw)
+
+    def forbid_fm(*_a, **_kw):
+        raise AssertionError("FrontierMemory must not be instantiated when --frontier 0!")
+
+    monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
+    monkeypatch.setattr(EpistemicExplorer, "step", spy_step)
+    monkeypatch.setattr(FrontierMemory, "__init__", forbid_fm)
+    _play(args([
+        "--run", str(run_eo), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
+        "--envs", "2", "--plan", "1.0", "--epistemic-exp", "2", "--frontier", "0", "--goal-steer", "0.35",
+        "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
+    ]))
+    assert seen["steps"] >= 5
+    assert all(seen["entity_only"]), f"Expected entity_only=True on every step: {seen['entity_only']}"
+    assert seen["fr_none"] == seen["steps"] and seen["ag_ok"] == seen["steps"]
+
