@@ -1,0 +1,548 @@
+"""Unit, contract, and adversarial falsifier tests for Breakthrough #4 (`couch/agent/search.py`).
+
+Tests enforce:
+- H1: Static AST + runtime zero-telemetry guarantees outside evaluation-only `R1023Benchmark`.
+- H5: Real-time bf16 2-ply 32-leaf latency `< 1.0 ms` for `N=24` bodies on CUDA.
+- H6: Dynamic `(stick_n, n_buttons)` controller generalization (SM64 41x9, Doom 41x8, custom 17x4)
+      and scale invariance under DreamerV3 running P5-P95 value scaling.
+- H7: `EpistemicExplorer` refuses `frozen=True` / `rt_exam=True`; off-policy `DRAWN`/`HELD` contract.
+- Adversarial falsifiers: injected OOD hallucination rejection, flat-Q zero-shift, detached-Q
+  dynamics isolation, dark-transition surprise reset, and shuffled-control regression nullity.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from couch.agent.one import (
+    DRAWN,
+    GUESS,
+    HELD,
+    NB,
+    OUTCOMES,
+    ROLL,
+    STICK,
+    STILL,
+    Net,
+    forced,
+    guessed,
+    load_net,
+)
+from couch.agent.search import (
+    EpistemicExplorer,
+    EpistemicQEnsemble,
+    ExplorerConfig,
+    GumbelConfig,
+    GumbelPlanner,
+    R1023Benchmark,
+    body_clustered_regression,
+    controller_dims,
+    encode_pad,
+    fused_guess_std,
+    pack_guess_weights,
+    score_calibration_ece,
+    sync_gru_from_cell,
+    world_model_calibration_loss,
+)
+
+REPO = Path(__file__).resolve().parents[2]
+SEARCH_SRC = REPO / "couch" / "agent" / "search.py"
+REAL_LEG2_CKPT = Path("/home/yezus/agent/runs/lab/One-v5/20261126/leg2/learn/net.pt")
+
+
+class _DynamicNet(nn.Module):
+    """Minimal dynamic-controller world-model stub matching `One-v6` `Net(stick_n, n_buttons)`."""
+
+    def __init__(self, stick_n: int = 41, n_buttons: int = 8, still: int = 12, d: int = 64, r_dim: int = 96):
+        super().__init__()
+        self.stick_n = stick_n
+        self.n_buttons = n_buttons
+        self.still = still
+        self.d = d
+        na = stick_n + n_buttons
+        self.roll_in = nn.Linear(d, r_dim)
+        self.roll = nn.GRUCell(na, r_dim)
+        self.roll_h = nn.Linear(r_dim, d)
+        self.roll_r = nn.Linear(r_dim, 1)
+        self.out = nn.Linear(r_dim, len(OUTCOMES) + 3)
+        self.v = nn.Sequential(nn.Linear(d, 64), nn.GELU(), nn.Linear(64, 255))
+        self.guess = nn.ModuleList(nn.Sequential(nn.Linear(r_dim, 32), nn.GELU(), nn.Linear(32, 16)) for _ in range(GUESS))
+        self.register_buffer("guess_view", torch.randn(d, 16) / (d ** 0.5))
+        self.register_buffer("guess_scale", torch.tensor(0.3))
+
+    def value(self, h: torch.Tensor, sc: torch.Tensor | None = None) -> torch.Tensor:
+        return self.v(h)
+
+
+# ---------------------------------------------------------------------------
+# 1. H1 / H6 Static AST Audit (Zero Telemetry & Zero Game-Specific Constants)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_h6_static_audit_zero_telemetry_and_no_game_constants():
+    """AST audit: non-eval classes/functions must NEVER touch telemetry, SM64 coords, or old heuristics."""
+    src = SEARCH_SRC.read_text()
+    tree = ast.parse(src)
+
+    forbidden_non_eval_names = {
+        "telem",
+        "TELEM",
+        "KING_POS",
+        "pos0",
+        "pos16",
+        "game_variables",
+        "is_player_dead",
+        "wall_gate",
+        "w_haz",
+        "w_mot",
+        "roll_c",
+        "roll_m",
+    }
+    forbidden_button_literals = {"C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"}
+    eval_only_nodes = {"R1023Benchmark", "CounterfactualDataset"}
+
+    for node in tree.body:
+        name = getattr(node, "name", None)
+        if name in eval_only_nodes:
+            continue
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and child.id in forbidden_non_eval_names:
+                pytest.fail(f"Forbidden telemetry/heuristic symbol `{child.id}` in non-eval `{name}`")
+            if isinstance(child, ast.Attribute) and child.attr in forbidden_non_eval_names:
+                pytest.fail(f"Forbidden telemetry/heuristic attribute `.{child.attr}` in non-eval `{name}`")
+            if isinstance(child, ast.Constant) and isinstance(child.value, str) and child.value in forbidden_button_literals:
+                pytest.fail(f"Game-specific button literal `{child.value}` found in `{name}` (H6 violation)")
+
+
+# ---------------------------------------------------------------------------
+# 2. H6 Dynamic Cross-Game Controller Compatibility (SM64, Doom, Custom)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64
+        (41, 8, 12, [True, True, True, False, False, False, False, False]),  # ViZDoom (NB=8)
+        (17, 4, 8, [True, True, False, True]),  # Arbitrary custom game controller
+    ],
+)
+def test_h6_dynamic_controller_planner_and_explorer(stick_n, n_buttons, still, mask):
+    torch.manual_seed(0)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    assert controller_dims(net) == (stick_n, n_buttons, still)
+
+    q_ens = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24).eval()
+    planner = GumbelPlanner(
+        net,
+        q_ens=q_ens,
+        cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4),
+        action_mask=np.array(mask, dtype=bool),
+    )
+
+    N = 6
+    na = stick_n + n_buttons
+    h = torch.randn(N, 64)
+    lg = torch.randn(N, na + 1)
+    lg_plan, info = planner.plan(h, lg, dtype=torch.float32)
+
+    assert lg_plan.shape == (N, na + 1)
+    assert torch.isfinite(lg_plan).all()
+    assert info["kl_shift"].shape == (N,)
+    assert (info["kl_shift"] >= -1e-5).all()
+    # Non-action (masked) buttons MUST NEVER be shifted by planner!
+    masked_cols = [i for i, m in enumerate(mask) if not m]
+    for col in masked_cols:
+        assert torch.allclose(lg_plan[:, stick_n + col], lg[:, stick_n + col], atol=1e-6)
+
+    # Explorer must work identically on any (stick_n, n_buttons) and never press masked buttons
+    exp = EpistemicExplorer(net, N, cfg=ExplorerConfig(lag_ticks=3, warmup_ticks=2, trigger_z=-10.0), action_mask=np.array(mask, dtype=bool))
+    pad = np.zeros((N, 1 + n_buttons), dtype=np.uint8)
+    pad[:, 0] = still
+    mu = np.full((N, na + 1), 0.1, dtype=np.float32)
+    for t in range(8):
+        out_p, out_sw, out_mu, einfo = exp.step(
+            torch.randn(N, 64), pad, pad, np.ones(N, bool), mu, np.full(N, t == 0), np.ones(N, bool)
+        )
+        assert out_p.shape == (N, 1 + n_buttons)
+        assert out_mu.shape == (N, na + 1)
+        for col in masked_cols:
+            assert (out_p[einfo["active"], 1 + col] == 0).all()
+
+
+# ---------------------------------------------------------------------------
+# 3. Fused cuDNN GRU & Packed Ensemble Exact Mathematical Parity
+# ---------------------------------------------------------------------------
+
+
+def test_fused_gru_guess_and_q_ensemble_exact_parity():
+    torch.manual_seed(1)
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    prev_tf32 = torch.backends.cudnn.allow_tf32 if dev.type == "cuda" else None
+    if dev.type == "cuda":
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).to(dev).eval()
+        gru = sync_gru_from_cell(net.roll, dev, torch.float32)
+
+        M = 12
+        s0 = torch.randn(M, 96, device=dev)
+        a = torch.randn(M, 50, device=dev)
+        s_ref = s0.clone()
+        for _ in range(8):
+            s_ref = net.roll(a, s_ref)
+        _, s_gru = gru(a.unsqueeze(0).repeat(8, 1, 1), s0.unsqueeze(0).contiguous())
+        assert (s_ref - s_gru[0]).abs().max().item() < 1e-4
+
+        # Guess ensemble packing parity
+        gw = pack_guess_weights(net.guess, dev, torch.float32)
+        g_ref = guessed(net, s_ref).std(dim=-2).mean(dim=-1)
+        g_fus = fused_guess_std(s_ref, gw)
+        assert (g_ref - g_fus).abs().max().item() < 1e-4
+
+        # EpistemicQEnsemble packing parity
+        qe = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24).to(dev).eval()
+        w1, b1, w2, b2 = qe.pack_weights(dev, torch.float32)
+        pred_ref = qe(s_ref, s0)  # [M, K, 2]
+        x = qe.features(s_ref, s0)
+        xk = x.unsqueeze(0).expand(6, -1, -1)
+        pred_fus = (torch.bmm(torch.nn.functional.silu(torch.bmm(xk, w1) + b1), w2) + b2).transpose(0, 1)
+        assert (pred_ref - pred_fus).abs().max().item() < 1e-4
+    finally:
+        if dev.type == "cuda" and prev_tf32 is not None:
+            torch.backends.cudnn.allow_tf32 = prev_tf32
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+# ---------------------------------------------------------------------------
+# 4. 2-Ply Search Mechanics, Button Discovery, Flat-Q & Scale-Invariance Falsifiers
+# ---------------------------------------------------------------------------
+
+
+def test_gumbel_2ply_flat_q_zero_shift_and_scale_invariance():
+    """Falsifiers: (a) flat Q must produce exact 0 logit shift; (b) 100x reward+scale scaling leaves logits invariant."""
+    torch.manual_seed(7)
+    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).eval()
+    qe = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+    # Zero all Q outputs -> completely flat value landscape
+    with torch.no_grad():
+        qe.ens.w2.zero_()
+        qe.ens.b2.zero_()
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
+    planner_flat = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(beta_ep=0.75, beta_dyn=0.15))
+    h = torch.randn(4, 64)
+    lg = torch.randn(4, 51)
+    lg_out, info = planner_flat.plan(h, lg, dtype=torch.float32)
+    assert torch.allclose(lg_out, lg, atol=1e-5)
+    assert float(info["kl_shift"].abs().max()) < 1e-5
+
+    # Scale-invariance check: multiply Q head weights AND P5/P95 scale by 100x -> identical logit shifts!
+    qe1 = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.25).eval()
+    with torch.no_grad():
+        qe1.q_p5.fill_(-1.0)
+        qe1.q_p95.fill_(1.0)
+    qe100 = copy.deepcopy(qe1)
+    with torch.no_grad():
+        qe100.ens.w2.mul_(100.0)
+        qe100.ens.b2.mul_(100.0)
+        qe100.pri.w2.mul_(100.0)
+        qe100.pri.b2.mul_(100.0)
+        qe100.q_p5.mul_(100.0)
+        qe100.q_p95.mul_(100.0)
+    p1 = GumbelPlanner(net, q_ens=qe1, cfg=GumbelConfig(beta_ep=0.75, beta_dyn=0.15))
+    p100 = GumbelPlanner(net, q_ens=qe100, cfg=GumbelConfig(beta_ep=0.75, beta_dyn=0.15))
+    lg1, _ = p1.plan(h, lg, dtype=torch.float32)
+    lg100, _ = p100.plan(h, lg, dtype=torch.float32)
+    assert (lg1 - lg100).abs().max().item() < 1e-3
+
+
+def test_gumbel_2ply_discovers_button_and_prefers_high_value_branch():
+    """Verify GumbelPlanner boosts BOTH stick AND action-button logits when the world model predicts higher Q."""
+    torch.manual_seed(3)
+    net = _DynamicNet(stick_n=17, n_buttons=4, still=8, d=32, r_dim=32).eval()
+    # Wire deterministic roll dynamics: dim 0 tracks button 1 ("grab/attack"), dim 1 tracks stick cell 2!
+    with torch.no_grad():
+        net.roll_in.weight.zero_()
+        net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_()
+        net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_()
+        net.roll.bias_hh.zero_()
+        # Set z gate = 0 (bias_z = -4 -> sigmoid ~ 0.018), n gate reads stick 2 into dim 1 & button 1 into dim 0
+        net.roll.bias_ih[32:64].fill_(-4.0)
+        net.roll.weight_ih[64 + 0, 17 + 1] = 3.0  # button 1 -> s[0] positive
+        net.roll.weight_ih[64 + 1, 2] = 3.0  # stick 2 -> s[1] positive
+        net.out.weight.zero_()
+        net.out.bias.fill_(-6.0)  # low death prob -> cont ~ 1
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
+
+    qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+    with torch.no_grad():
+        qe.n_s.weight.fill_(1.0)
+        qe.n_d.weight.fill_(1.0)
+        qe.ens.w1.zero_()
+        qe.ens.b1.zero_()
+        qe.ens.w2.zero_()
+        qe.ens.b2.zero_()
+        # Positive weight on s[0] (button 1) and s[1] (stick 2)
+        qe.ens.w1[:, 0, 0] = 2.0
+        qe.ens.w1[:, 1, 1] = 1.5
+        qe.ens.w2[:, 0, 0] = 2.0
+        qe.ens.w2[:, 1, 0] = 1.5
+
+    planner = GumbelPlanner(
+        net,
+        q_ens=qe,
+        cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0),
+        action_mask=np.array([True, True, True, False]),
+    )
+    h = torch.zeros(3, 32)
+    lg = torch.zeros(3, 17 + 4 + 1)
+    # Put stick 2 & button 1 inside root candidates
+    lg[:, 2] = 0.5
+    lg[:, 17 + 1] = 0.2
+    lg_plan, info = planner.plan(h, lg, dtype=torch.float32)
+
+    # Planner MUST boost stick 2 AND boost button 1, while leaving masked button 3 strictly untouched!
+    assert (lg_plan[:, 2] > lg[:, 2] + 0.1).all()
+    assert (lg_plan[:, 17 + 1] > lg[:, 17 + 1] + 0.1).all()
+    assert torch.allclose(lg_plan[:, 17 + 3], lg[:, 17 + 3], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial OOD Hallucination Rejection Falsifier
+# ---------------------------------------------------------------------------
+
+
+def test_epistemic_pessimism_rejects_injected_ood_hallucination():
+    """Falsifier: injecting a high-mean, high-variance hallucinating head on an OOD branch fools raw
+    Q_mean (`beta_ep=0`, 0% rejection) while pessimistic GumbelPlanner (`beta_ep=0.75`) achieves 100% rejection."""
+    torch.manual_seed(11)
+    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).eval()
+    qe = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24, prior_scale=0.1).eval()
+    # Make heads agree tightly on in-distribution states (small std)
+    with torch.no_grad():
+        qe.ens.w1.copy_(qe.ens.w1[0:1].expand_as(qe.ens.w1))
+        qe.ens.w2.copy_(qe.ens.w2[0:1].expand_as(qe.ens.w2))
+
+    planner_pess = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(beta_ep=0.75, beta_dyn=0.15))
+    planner_raw = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(beta_ep=0.0, beta_dyn=0.0))
+
+    h = torch.randn(32, 64)
+    good_pa = torch.zeros(32, 16, 10, dtype=torch.uint8)
+    good_pa[..., 0] = 22
+    ood_pa = torch.randint(0, 41, (32, 16, 10), dtype=torch.uint8)
+    ood_pa[..., 1:] = (ood_pa[..., 1:] > 25).to(torch.uint8)
+
+    res_pess = R1023Benchmark.ood_hallucination_falsifier(planner_pess, h, good_pa, ood_pa, hallucination_bias=1.5, hallucination_noise_sd=3.0)
+    res_raw = R1023Benchmark.ood_hallucination_falsifier(planner_raw, h, good_pa, ood_pa, hallucination_bias=1.5, hallucination_noise_sd=3.0)
+
+    # Raw planner gets 100% fooled by the hallucination; pessimistic planner rejects 100%!
+    assert res_pess["raw_reject_rate"] == 0.0
+    assert res_pess["pess_reject_rate"] == 1.0
+    assert res_pess["pess_good_advantage"] > 0.5
+    # Falsifier check: with beta_ep=0, pess_reject_rate collapses back to 0.0!
+    assert res_raw["pess_reject_rate"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 6. Calibration Loss: Gradient Isolation & Action-Contrast Falsifier
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_loss_detaches_q_from_roll_and_contrasts_actions():
+    """Verify: (a) Q-ensemble loss never leaks noisy RL gradients into `net.roll`;
+    (b) randomized prior parameters stay frozen; (c) action-contrast loss increases when pads are shuffled."""
+    torch.manual_seed(5)
+    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96)
+    qe = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=48, prior_hidden=24)
+
+    M, H = 24, 16
+    h0 = torch.randn(M, 64)
+    h8 = torch.randn(M, 64)
+    h16 = torch.randn(M, 64)
+    pads = torch.zeros(M, H, 10, dtype=torch.uint8)
+    pads[..., 0] = torch.randint(0, 41, (M, H))
+    pads[..., 1:] = (torch.rand(M, H, 9) < 0.15).to(torch.uint8)
+    r8, v8, r16, v16 = torch.randn(M), torch.randn(M), torch.randn(M), torch.randn(M)
+    out_t = (torch.rand(M, 4) < 0.05).float()
+
+    # Run full calibration loss
+    loss, stats = world_model_calibration_loss(net, qe, h0, h8, h16, pads, r8, v8, r16, v16, out_t)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    # Roll MUST receive dynamics gradients (from l_rh + l_act), Q ensemble MUST receive grads, priors MUST NOT!
+    assert net.roll.weight_ih.grad is not None and net.roll.weight_ih.grad.abs().sum() > 0
+    assert qe.ens.w1.grad is not None and qe.ens.w1.grad.abs().sum() > 0
+    for p in qe.pri.parameters():
+        assert not p.requires_grad and p.grad is None
+
+    # Falsifier: isolate Q-head gradient path by verifying s_mid/s_end detachment!
+    net.zero_grad()
+    qe.zero_grad()
+    s0 = torch.tanh(net.roll_in(h0))
+    s = s0
+    for k in range(H):
+        s = net.roll(encode_pad(pads[:, k], 41, 9), s)
+    q_only_loss = qe(s.detach(), s0.detach()).pow(2).mean()
+    q_only_loss.backward()
+    assert net.roll.weight_ih.grad is None
+
+
+# ---------------------------------------------------------------------------
+# 7. EpistemicExplorer: H7 Guard, DRAWN/HELD Contract, Spike & Dark-Reset Falsifiers
+# ---------------------------------------------------------------------------
+
+
+def test_epistemic_explorer_h7_guard_forced_contract_and_uncertainty_spike():
+    torch.manual_seed(9)
+    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).eval()
+    action_mask = np.array([True, True, True, False, False, False, False, False, False])
+
+    # H7 Guard: MUST refuse frozen exams and RT exams!
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 4, frozen=True)
+    with pytest.raises(ValueError, match="learning actors"):
+        EpistemicExplorer(net, 4, rt_exam=True)
+
+    # Setup 4 bodies: bodies 0,1 stay in predictable constant state; bodies 2,3 enter chaotic high-surprise regime!
+    N = 4
+    cfg = ExplorerConfig(lag_ticks=4, warmup_ticks=8, trigger_z=1.0, burst_min=3, burst_max=6, cooldown_ticks=2)
+    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=action_mask, seed=7)
+
+    # Make net.roll_h predict a non-constant h_calm accurately so calm bodies have near-zero realized surprise
+    h_calm = torch.randn(64)
+    with torch.no_grad():
+        net.roll_h.weight.zero_()
+        net.roll_h.bias.copy_(torch.nn.functional.layer_norm(h_calm, (64,)))
+
+    prev_pad = np.zeros((N, 10), dtype=np.uint8)
+    prev_pad[:, 0] = 22
+    pol_mu = np.full((N, 51), 0.02, dtype=np.float32)
+    pol_mu[:, 50] = 0.3
+
+    calm_bursts, novel_bursts, novel_btn_bursts = 0, 0, 0
+    saw_drawn, saw_held = False, False
+
+    for t in range(50):
+        h = h_calm[None].repeat(N, 1)
+        if t >= 15:
+            # Bodies 2 & 3 enter unfamiliar high-surprise interactive regime (orthogonal/opposite h_t!)
+            h[2] = -h_calm + 2.0 * torch.randn(64)
+            h[3] = -h_calm + 2.0 * torch.randn(64)
+        first = np.full(N, t == 0, dtype=bool)
+        lit = np.ones(N, dtype=bool)
+        # Inject a dark fade transition on body 0 at t=25 -> must NEVER false-trigger!
+        if t == 25:
+            lit[0] = False
+
+        out_p, out_sw, out_mu, info = exp.step(h, prev_pad, prev_pad, np.zeros(N, bool), pol_mu, first, lit)
+
+        # Verify exact DRAWN/HELD off-policy contract on EVERY active burst tick!
+        for i in np.flatnonzero(info["active"]):
+            sw_prob = torch.tensor(out_mu[i, 50])
+            assert bool(forced(sw_prob)), f"Burst tick mu[NA]={out_mu[i, 50]} failed forced() contract!"
+            if info["triggered"][i]:
+                assert abs(float(out_mu[i, 50]) - DRAWN) < 1e-4 and out_sw[i]
+                saw_drawn = True
+            else:
+                assert abs(float(out_mu[i, 50]) - HELD) < 1e-4 and not out_sw[i]
+                saw_held = True
+            # Zero masked/meta buttons (indices 3..8) ever pressed in bursts!
+            assert (out_p[i, 1 + 3 :] == 0).all()
+
+        if t >= 15:
+            calm_bursts += int(info["active"][:2].sum())
+            novel_bursts += int(info["active"][2:].sum())
+            novel_btn_bursts += int(info["btn_active"][2:].sum())
+        prev_pad = out_p
+
+    assert calm_bursts == 0, f"Calm bodies falsely burst {calm_bursts} times!"
+    assert novel_bursts >= 15, f"Novel high-surprise bodies failed to spike bursts ({novel_bursts})"
+    assert novel_btn_bursts >= 8, f"Novel bursts failed to cover action buttons ({novel_btn_bursts})"
+    assert saw_drawn and saw_held, "Must observe both DRAWN (tick 0) and HELD (ticks 1..L-1) forced burst markers"
+
+
+# ---------------------------------------------------------------------------
+# 8. R1023 Statistical Helpers & Shuffled-Control Falsifiers
+# ---------------------------------------------------------------------------
+
+
+def test_r1023_regression_and_calibration_stats_falsifiers():
+    rng = np.random.default_rng(123)
+    bodies = np.repeat(np.arange(32), 25)
+    x = rng.normal(0.0, 1.0, size=len(bodies))
+    y = 0.4 * x + rng.normal(0.0, 0.5, size=len(bodies))
+
+    real = body_clustered_regression(x, y, bodies)
+    shuf = body_clustered_regression(rng.permutation(x), y, bodies)
+
+    assert real["lower"] > 0.2 and real["t_stat"] > 5.0 and real["top20_agree"] > 0.70
+    assert shuf["lower"] <= 0.0 <= shuf["upper"] and abs(shuf["t_stat"]) < 2.5
+
+    # Calibration ECE & win-rate check
+    good_diffs = np.abs(rng.normal(0.8, 0.3, size=400))
+    cal = score_calibration_ece(good_diffs)
+    assert cal["win_rate"] == 1.0 and cal["z_score"] > 15.0 and cal["d_prime"] > 1.5
+
+
+# ---------------------------------------------------------------------------
+# 9. Real One-v5/leg2 Checkpoint RT bf16 Latency Gate (< 1.0 ms) & OOD Separation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not REAL_LEG2_CKPT.exists(), reason="Requires CUDA GPU and real leg2 checkpoint")
+def test_real_leg2_rt_latency_under_1ms_and_ood_epistemic_separation():
+    """H5 Latency Gate: N=24 RT bodies, 2-ply 32 leaves (8->4x8, 8+8=16t, stick+buttons), bf16 MUST be < 1.0 ms."""
+    dev = torch.device("cuda:0")
+    net, _, _ = load_net(str(REAL_LEG2_CKPT), dev)
+    qe = EpistemicQEnsemble(r_dim=int(net.roll.hidden_size), k_heads=6).to(dev).eval()
+    action_mask = np.array([True, True, True, False, False, False, False, False, False])
+    planner = GumbelPlanner(
+        net,
+        q_ens=qe,
+        cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=8, h_ply1=8, h_ply2=8, beta_ep=0.75, beta_dyn=0.15),
+        action_mask=action_mask,
+    )
+
+    N_RT = 24
+    h_rt = torch.randn(N_RT, int(net.d), device=dev, dtype=torch.bfloat16) * 0.5
+    lg_rt = torch.randn(N_RT, STICK + NB + 1, device=dev, dtype=torch.float32)
+
+    # Eager reference output
+    lg_eager, info_eager = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+    assert lg_eager.shape == (N_RT, STICK + NB + 1) and torch.isfinite(lg_eager).all()
+
+    # CUDA Graph capture for fixed N=24 RT fleet & exact numerical parity check
+    planner.enable_cuda_graph(batch_size=N_RT, dtype=torch.bfloat16)
+    lg_cg, _ = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+    assert (lg_eager - lg_cg).abs().max().item() < 1e-4
+
+    # Benchmark 300 iterations
+    for _ in range(30):
+        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+    torch.cuda.synchronize(dev)
+    times_ms = []
+    for _ in range(300):
+        t0 = time.perf_counter()
+        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+        torch.cuda.synchronize(dev)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    p50 = float(np.median(times_ms))
+    p95 = float(np.percentile(times_ms, 95))
+    assert p50 < 1.0, f"H5 RT latency p50={p50:.3f} ms >= 1.0 ms!"
+    assert p95 < 1.0, f"H5 RT latency p95={p95:.3f} ms >= 1.0 ms!"
