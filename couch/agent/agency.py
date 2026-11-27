@@ -62,8 +62,8 @@ class AgencyConfig:
     rot_r2_scale: float = 0.25      # Self-supervised pan-action R^2 scale distinguishing 1st vs 3rd-person cameras
     obstacle_z_thr: float = 0.85    # Dimensionless z-score threshold for flagging a blocked obstacle
     entity_z_thr: float = 1.45      # Dimensionless z-score threshold for `has_dynamic_entity`
-    bearing_temp: float = 10.0      # Softmax sharpness for slot-weighted `entity_u_bearing`
-    wm_surp_weight: float = 0.80    # Blend weight on world-model autonomous surprise when provided
+    bearing_temp: float = 3.0       # Softmax sharpness over standardized per-slot anomaly for `entity_u_bearing`
+    wm_surp_weight: float = 0.70    # Blend weight on world-model autonomous surprise when provided
 
 
 @dataclass
@@ -190,6 +190,9 @@ class CausalAgency(nn.Module):
         self.register_buffer("hud_w_buf", torch.ones(1, H, W))
         self.register_buffer("has_patch_bias", torch.tensor(0.0))
         self.register_buffer("patch_seen", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("slot_mean", torch.zeros(1, self.num_slots, self.d_tok))
+        self.register_buffer("slot_var", torch.ones(1, self.num_slots, self.d_tok))
+        self.register_buffer("has_slot_stats", torch.tensor(0.0))
 
         # Running dimensionless normalization buffers (H6 scale-invariant across games)
         self.register_buffer("trans_mean", torch.tensor(0.65))
@@ -353,6 +356,7 @@ class CausalAgency(nn.Module):
         vf = valid.float() * hud_w  # [N, H, W]
         vsum = vf.sum(dim=(1, 2)).clamp(min=1e-4)
         l2_map = (xp_c - xc_w).pow(2).mean(dim=-1).sqrt()  # [N, H, W]
+        pz_map = xc_c.pow(2).mean(dim=-1).sqrt() * hud_w   # [N, H, W] per-patch appearance novelty (HUD-masked)
         l2_trans = (l2_map * vf).sum(dim=(1, 2)) / vsum
         pan_r_mag = (pu_r.pow(2) + pv_r.pow(2)).sqrt()
         pan_d_mag = (pu_d.pow(2) + pv_d.pow(2)).sqrt()
@@ -365,6 +369,7 @@ class CausalAgency(nn.Module):
             "l2_trans": l2_trans,
             "err_d": err_d,
             "l2_map": l2_map * vf,
+            "pz_map": pz_map,
             "hud_w": hud_w,
         }
 
@@ -431,20 +436,55 @@ class CausalAgency(nn.Module):
             self.has_patch_bias.fill_(1.0 if int(x_cur.shape[0]) >= 16 else 0.0)
             self.patch_seen.fill_(int(x_cur.shape[0]))
 
-        # 2. Compute flow in chunks (avoid OOM on large calibration batches)
+        # 2. Optional self-calibrated per-slot appearance baseline (zero telemetry!)
+        st_cur_v = None
+        if slot_tokens_seq is not None:
+            st_cur_v = slot_tokens_seq[:, 1:].to(dev).float()[valid]  # [M, num_slots, d_tok]
+            self.slot_mean.copy_(st_cur_v.mean(dim=0, keepdim=True))
+            self.slot_var.copy_(st_cur_v.var(dim=0, keepdim=True).clamp(min=0.01))
+            self.has_slot_stats.fill_(1.0 if int(st_cur_v.shape[0]) >= 16 else 0.0)
+
+        # 3. Compute flow & ego-debiased slot anomaly in chunks (avoid OOM on large calibration batches)
         pad_v = pad_seq[:, :-1].to(dev)[valid]  # [M, 1+NB]
         M = int(x_prev.shape[0])
         pus, pvs, prs, l2s, slot_surps = [], [], [], [], []
         attn_v = slot_attn_seq[:, 1:].to(dev).float()[valid] if slot_attn_seq is not None else None
+        st_prev_v = slot_tokens_seq[:, :-1].to(dev).float()[valid] if slot_tokens_seq is not None else None
+        sc_prev_v = slot_coords_seq[:, :-1].to(dev).float()[valid] if slot_coords_seq is not None else None
+        sc_cur_v = slot_coords_seq[:, 1:].to(dev).float()[valid] if slot_coords_seq is not None else None
+        ss_prev_v = slot_spread_seq[:, :-1].to(dev).float()[valid] if slot_spread_seq is not None else None
+        ss_cur_v = slot_spread_seq[:, 1:].to(dev).float()[valid] if slot_spread_seq is not None else None
+        slot_std = self.slot_var.clamp(min=0.01).sqrt()
+        hs = float(self.has_slot_stats.item())
         for i0 in range(0, M, 512):
-            fl = self._compute_patch_flow(x_prev[i0 : i0 + 512], x_cur[i0 : i0 + 512])
+            i1 = min(i0 + 512, M)
+            fl = self._compute_patch_flow(x_prev[i0:i1], x_cur[i0:i1])
             pus.append(fl["pan_u"])
             pvs.append(fl["pan_v"])
             prs.append(fl["pan_r_mag"])
             l2s.append(fl["l2_trans"])
             if attn_v is not None:
-                se = torch.bmm(attn_v[i0 : i0 + 512], fl["l2_map"].reshape(-1, H * W, 1)).squeeze(-1)
-                slot_surps.append((se.max(dim=-1).values - se.median(dim=-1).values).clamp(min=0.0))
+                sp_pz = torch.bmm(attn_v[i0:i1], fl["pz_map"].reshape(-1, H * W, 1)).squeeze(-1)
+                if st_cur_v is not None and hs > 0.5:
+                    sp_tz = ((st_cur_v[i0:i1] - self.slot_mean) / slot_std).pow(2).mean(dim=-1).sqrt()
+                    s_anom = 0.65 * sp_pz + 0.35 * sp_tz
+                else:
+                    s_anom = sp_pz
+                if st_prev_v is not None and sc_prev_v is not None and sc_cur_v is not None and ss_prev_v is not None and ss_cur_v is not None:
+                    p_dt, p_dc, p_ds = self.predict_slot_delta(st_prev_v[i0:i1], sc_prev_v[i0:i1], ss_prev_v[i0:i1], pad_v[i0:i1])
+                    fres = (
+                        ((st_cur_v[i0:i1] - st_prev_v[i0:i1]) - p_dt).pow(2).mean(dim=-1).sqrt()
+                        + 5.0 * ((sc_cur_v[i0:i1] - sc_prev_v[i0:i1]) - p_dc).norm(dim=-1)
+                        + 5.0 * ((ss_cur_v[i0:i1] - ss_prev_v[i0:i1]) - p_ds).norm(dim=-1)
+                    )
+                    dec_m = (fres - fres.median(dim=-1, keepdim=True).values).clamp(min=0.0) / (fl["l2_trans"][:, None] + 0.25)
+                    dm_pk = 0.10 * dec_m.max(dim=-1).values
+                else:
+                    dm_pk = 0.0
+                slot_surps.append(s_anom.mean(dim=-1) + 0.35 * (s_anom.max(dim=-1).values - s_anom.mean(dim=-1)) + dm_pk)
+            elif st_cur_v is not None and hs > 0.5:
+                sp_tz = ((st_cur_v[i0:i1] - self.slot_mean) / slot_std).pow(2).mean(dim=-1).sqrt()
+                slot_surps.append(sp_tz.mean(dim=-1) + 0.35 * (sp_tz.max(dim=-1).values - sp_tz.mean(dim=-1)))
 
         pan_uv = torch.stack([torch.cat(pus), torch.cat(pvs)], dim=-1)  # [M, 2]
         pan_r = torch.cat(prs)
@@ -625,24 +665,55 @@ class CausalAgency(nn.Module):
 
         l2_trans: torch.Tensor | None = None
         pan_r_mag: torch.Tensor | None = None
+        hs = self.has_slot_stats.to(device=dev, dtype=torch.float32)
+        slot_std = self.slot_var.to(device=dev, dtype=torch.float32).clamp(min=0.01).sqrt()
+        slot_tz = ((cur_tokens.float() - self.slot_mean.to(device=dev, dtype=torch.float32)) / slot_std).pow(2).mean(dim=-1).sqrt()
+
         if prev_tok is not None and cur_tok is not None:
             fl = self._compute_patch_flow(prev_tok, cur_tok)
             l2_trans = fl["l2_trans"]
             pan_r_mag = fl["pan_r_mag"]
             ego_pan = torch.stack([fl["pan_u"], fl["pan_v"]], dim=-1)
+            ego_scale = l2_trans
+            dec_motion = (fwd_res_slot - fwd_res_slot.median(dim=-1, keepdim=True).values).clamp(min=0.0) / (
+                ego_scale[:, None] + 0.25
+            )
             if cur_attn is not None:
                 H, W = cur_tok.shape[1], cur_tok.shape[2]
                 slot_l2 = torch.bmm(cur_attn.float(), fl["l2_map"].reshape(N, H * W, 1)).squeeze(-1)  # [N, M]
+                slot_pz = torch.bmm(cur_attn.float(), fl["pz_map"].reshape(N, H * W, 1)).squeeze(-1)  # [N, M]
                 slot_flow = slot_l2
-                slot_surp_raw = (slot_l2 - slot_l2.median(dim=-1, keepdim=True).values).clamp(min=0.0) + 0.25 * (
-                    fwd_res_slot - fwd_res_slot.median(dim=-1, keepdim=True).values
-                ).clamp(min=0.0)
+                slot_anom = slot_pz * (1.0 - 0.35 * hs) + (0.35 * hs) * slot_tz
+                slot_surp_raw = slot_anom + 0.10 * dec_motion
+                slot_surp_peak = (
+                    slot_anom.mean(dim=-1)
+                    + 0.35 * (slot_anom.max(dim=-1).values - slot_anom.mean(dim=-1))
+                    + 0.10 * dec_motion.max(dim=-1).values
+                )
             else:
-                slot_surp_raw = (fwd_res_slot - fwd_res_slot.median(dim=-1, keepdim=True).values).clamp(min=0.0) + 5.0 * dc_decoupled
+                dm_w = 1.0 - 0.90 * hs
+                dec_full = dec_motion + (5.0 * dc_decoupled / (ego_scale[:, None] + 0.25))
+                slot_anom = hs * slot_tz
+                slot_surp_raw = slot_anom + dm_w * dec_full
+                slot_surp_peak = (
+                    slot_anom.mean(dim=-1)
+                    + 0.35 * (slot_anom.max(dim=-1).values - slot_anom.mean(dim=-1))
+                    + dm_w * dec_full.max(dim=-1).values
+                )
         else:
-            slot_surp_raw = (fwd_res_slot - fwd_res_slot.median(dim=-1, keepdim=True).values).clamp(min=0.0) + 5.0 * dc_decoupled
+            ego_scale = slot_flow_scalar
+            dm_w = 1.0 - 0.90 * hs
+            dec_motion = (fwd_res_slot - fwd_res_slot.median(dim=-1, keepdim=True).values).clamp(min=0.0) / (
+                ego_scale[:, None] + 0.25
+            ) + (5.0 * dc_decoupled / (ego_scale[:, None] + 0.25))
+            slot_anom = hs * slot_tz
+            slot_surp_raw = slot_anom + dm_w * dec_motion
+            slot_surp_peak = (
+                slot_anom.mean(dim=-1)
+                + 0.35 * (slot_anom.max(dim=-1).values - slot_anom.mean(dim=-1))
+                + dm_w * dec_motion.max(dim=-1).values
+            )
 
-        slot_surp_peak = slot_surp_raw.max(dim=-1).values  # [N]
         wm_s = wm_surp.to(dev).float() if wm_surp is not None else None
 
         if update_stats:
@@ -680,8 +751,9 @@ class CausalAgency(nn.Module):
         dyn_score = torch.where(valid, torch.sigmoid(dyn_z - 0.5), torch.zeros_like(dyn_z))
         has_dyn = valid & (dyn_z >= self.cfg.entity_z_thr)
 
-        # Entity bearing: attention-weighted horizontal coordinate u in [-1, 1] of highest-surprise slot(s)
-        w_b = F.softmax(slot_surp_raw * self.cfg.bearing_temp, dim=-1)  # [N, M]
+        # Entity bearing: scale-free softmax over per-slot autonomous anomaly weighted onto horizontal coords [-1, 1]
+        s_rel = (slot_surp_raw - slot_surp_raw.mean(dim=-1, keepdim=True)) / slot_surp_raw.std(dim=-1, keepdim=True).clamp(min=0.05)
+        w_b = F.softmax(s_rel * self.cfg.bearing_temp, dim=-1)  # [N, M]
         ent_u = (w_b * cur_coords.float()[..., 0]).sum(dim=-1).clamp(-1.0, 1.0)
         ent_u = torch.where(valid, ent_u, torch.zeros_like(ent_u))
 
@@ -790,7 +862,8 @@ class CausalAgency(nn.Module):
             prev_spread=spread.detach().float(),
             prev_tok=None if tok is None else tok.detach(),
             prev_h=state.prev_h,
-            has_prev=~discont,
+            # A lit, unpaused first frame IS a valid previous frame for transition 0 -> 1!
+            has_prev=lit_b & ~paused_b,
             obs_ema=obs_ema,
             dyn_ema=dyn_ema,
             blocked_streak=blk_streak,

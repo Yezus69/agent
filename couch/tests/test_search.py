@@ -1157,3 +1157,78 @@ def test_real_v6_leg3b_goal_obstacle_cg_parity_and_under_1ms_multi_gpu():
                 assert p50 < 1.0, f"[{dev}] held+goal+obs CG p50={p50:.3f} ms >= 1.0 ms!"
                 assert p95 < 1.0, f"[{dev}] held+goal+obs CG p95={p95:.3f} ms >= 1.0 ms!"
 
+
+def test_gumbel_fast_path_preserved_with_quasimetric_goal_progress():
+    """Falsifier (Defect 2): attaching `net.quasimetric.goal_progress(u0, uk, g)` (Breakthrough B interface)
+    MUST NOT disable the fused root+Ply-1 + `_fast_iqe_distance` path:
+    (a) in fp32, `plan()` matches explicit `goal_fn` calling `qm.goal_progress` to `< 1e-4`;
+    (b) on real `One-v6 leg3b` CUDA (`N=24` bf16 CG), latency stays strictly `< 1.0 ms` with `max_diff == 0.0`."""
+    from couch.agent.quasimetric import QuasimetricReachability
+
+    torch.manual_seed(53)
+    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=32, r_dim=32).eval()
+    reach = QuasimetricReachability(d_in=32, d_hid=32, n_components=8, dim_per_component=4).eval()
+
+    class _QMWithGoalProgress(nn.Module):
+        def __init__(self, r):
+            super().__init__()
+            self.reach = r
+
+        def goal_progress(self, z_now: torch.Tensor, z_next: torch.Tensor, z_g: torch.Tensor) -> torch.Tensor:
+            return self.reach.distance(z_now, z_g) - self.reach.distance(z_next, z_g)
+
+    net.quasimetric = _QMWithGoalProgress(reach)
+    qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.1).eval()
+
+    # Reference planner explicitly using qm.goal_progress via goal_fn
+    def _ref_goal_fn(h_pred: torch.Tensor, h_root: torch.Tensor, g_emb: torch.Tensor) -> torch.Tensor:
+        u0 = reach.encode(h_root.float())
+        uk = reach.encode(h_pred.float())
+        return net.quasimetric.goal_progress(u0, uk, g_emb.float())
+
+    p_fast = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, w_goal=0.5))
+    p_ref = GumbelPlanner(net, q_ens=qe, cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, w_goal=0.5), goal_fn=_ref_goal_fn)
+
+    h = torch.randn(4, 32)
+    lg = torch.randn(4, 51)
+    z_g = reach.encode(torch.randn(4, 32))
+    lg_fast, _ = p_fast.plan(h, lg, dtype=torch.float32, goal_emb=z_g)
+    lg_ref, _ = p_ref.plan(h, lg, dtype=torch.float32, goal_emb=z_g)
+    assert (lg_fast - lg_ref).abs().max().item() < 1e-4, f"Fast path diverged from qm.goal_progress: {(lg_fast - lg_ref).abs().max():.2e}"
+
+    if torch.cuda.is_available() and REAL_V6_LEG3B_CKPT.exists():
+        dev = torch.device("cuda:0")
+        with torch.cuda.device(dev):
+            net_v6, _, _ = load_net(str(REAL_V6_LEG3B_CKPT), dev)
+            net_v6.eval()
+            # Attach Breakthrough B `goal_progress` method directly on `net_v6.quasimetric`!
+            r_v6 = net_v6.quasimetric.reach
+            net_v6.quasimetric.goal_progress = lambda u0, uk, g: r_v6.distance(u0, g) - r_v6.distance(uk, g)
+            am = np.array([True, True, True, False, False, False, False, False, False])
+            pl = GumbelPlanner(net_v6, q_ens=net_v6.search.q_ens, cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=8, h_ply1=8, h_ply2=8), action_mask=am).to(dev)
+            N_RT = 24
+            h_rt = torch.randn(N_RT, int(net_v6.d), device=dev, dtype=torch.bfloat16) * 0.5
+            lg_rt = torch.randn(N_RT, net_v6.na + 1, device=dev, dtype=torch.float32)
+            held_rt = torch.randint(0, net_v6.stick_n, (N_RT,), device=dev)
+            goal_rt = net_v6.quasimetric.encode(torch.randn(N_RT, int(net_v6.d), device=dev)).to(torch.bfloat16)
+            gw_rt = torch.ones(N_RT, device=dev, dtype=torch.float32)
+            bdir_rt = torch.nn.functional.normalize(torch.randn(N_RT, 2, device=dev), dim=-1)
+            obs_rt = torch.rand(N_RT, device=dev)
+
+            le, _ = pl.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt, blocked_dir=bdir_rt, obstacle_score=obs_rt)
+            pl.enable_cuda_graph(batch_size=N_RT, dtype=torch.bfloat16, with_held_stick=True, with_goal=True, with_obstacle=True)
+            lc, _ = pl.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt, blocked_dir=bdir_rt, obstacle_score=obs_rt)
+            assert float((le - lc).abs().max().item()) == 0.0
+            for _ in range(30):
+                pl.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt, blocked_dir=bdir_rt, obstacle_score=obs_rt)
+            torch.cuda.synchronize(dev)
+            ts = []
+            for _ in range(250):
+                t0 = time.perf_counter()
+                pl.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt, goal_emb=goal_rt, goal_weight=gw_rt, blocked_dir=bdir_rt, obstacle_score=obs_rt)
+                torch.cuda.synchronize(dev)
+                ts.append((time.perf_counter() - t0) * 1000.0)
+            assert float(np.median(ts)) < 1.0, f"goal_progress regressed CG p50={np.median(ts):.3f}ms >= 1.0ms!"
+            assert float(np.percentile(ts, 95)) < 1.0, f"goal_progress regressed CG p95={np.percentile(ts, 95):.3f}ms >= 1.0ms!"
+
+

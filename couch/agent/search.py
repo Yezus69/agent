@@ -646,12 +646,16 @@ class GumbelPlanner(nn.Module):
         if reach is None:
             return torch.zeros(M, device=h_pred.device, dtype=torch.float32)
         u_k = reach.encode(h_pred.to(next(reach.parameters()).dtype))
+        if self._fast_qm_reach is not None:
+            u_k_4d = u_k.view(n_bodies, n_leaves, reach.n_scales, reach.d_q)
+            d_k = self._fast_iqe_distance(u_k_4d, g_root[:, None])  # [N, L]
+            return (d0_root[:, None] - d_k).reshape(M)
         if qm is not None and hasattr(qm, "goal_progress"):
             u0_e = u0_root[:, None].expand(n_bodies, n_leaves, *u0_root.shape[1:]).reshape(M, *u0_root.shape[1:])
             g_e = g_root[:, None].expand(n_bodies, n_leaves, *g_root.shape[1:]).reshape(M, *g_root.shape[1:])
             return qm.goal_progress(u0_e, u_k, g_e).float().reshape(M)
         u_k_4d = u_k.view(n_bodies, n_leaves, reach.n_scales, reach.d_q)
-        d_k = self._fast_iqe_distance(u_k_4d, g_root[:, None])  # [N, L]
+        d_k = reach.distance(u_k_4d, g_root[:, None].expand_as(u_k_4d)).float().view(n_bodies, n_leaves)
         return (d0_root[:, None] - d_k).reshape(M)
 
     def _score_latents_fast(
@@ -753,22 +757,21 @@ class GumbelPlanner(nn.Module):
         if self._fast_roll_n is not None:
             s0 = self._fast_roll_n(s0)
 
-        # Precompute goal root tensors ONCE (fuse root + Ply-1 into one encode+IQE call for fast RT CG!)
+        # Precompute goal root tensors ONCE (always keep fused root + Ply-1 encode & _fast_iqe_distance
+        # when _fast_qm_reach is present and goal_fn is None, even if net.quasimetric exposes goal_progress!)
         u0_root = d0_root = g_root = gw_root = None
-        qm = getattr(self.net, "quasimetric", None)
         use_fast_iqe_goal = (
             goal_emb is not None
             and cfg.w_goal > 0.0
             and self.goal_fn is None
             and self._fast_qm_reach is not None
-            and not (qm is not None and hasattr(qm, "goal_progress"))
         )
         if goal_emb is not None and cfg.w_goal > 0.0 and (self.goal_fn is not None or self._fast_qm_reach is not None):
             g_root = goal_emb.to(device=dev)
             if self._fast_qm_reach is not None and g_root.ndim == 2 and g_root.shape[-1] == self._fast_qm_reach.flat_dim:
                 g_root = g_root.view(N, self._fast_qm_reach.n_scales, self._fast_qm_reach.d_q)
             if not use_fast_iqe_goal:
-                if self._fast_qm_reach is not None:
+                if self._fast_qm_reach is not None and self.goal_fn is None:
                     u0_root = self._fast_qm_reach.encode(h_in)
                     d0_root = self._fast_iqe_distance(u0_root[:, None], g_root[:, None]).squeeze(1)
                 else:

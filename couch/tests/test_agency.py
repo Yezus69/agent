@@ -338,6 +338,56 @@ def test_self_supervised_slot_loss_gradients_and_valid_mask():
     assert agency.act_in.weight.grad is not None and agency.act_in.weight.grad.abs().sum() > 0
 
 
+def test_first_tick_transition_0_to_1_not_dropped_falsifier():
+    """Falsifier (Defect 1): tick 0 (`first=True, lit=True, paused=False`) MUST store `has_prev=True`
+    so transition `0 -> 1` on tick 1 computes non-zero `slot_flow` (never dropped!), while a dark/paused
+    frame sets `has_prev=False` so no bogus transition is computed across a fade."""
+    torch.manual_seed(17)
+    N, M, D, H, W, K = 3, 16, 128, 15, 20, 64
+    ag = CausalAgency(stick_n=41, n_buttons=9, still_cell=12, grid_hw=(H, W)).eval()
+    st = AgencyState.zeros(N, M, D)
+    lut = build_stick_lut(41, 12)
+    push_cell = int((lut[:, 1] * lut[:, 2]).argmax().item())
+    pad = torch.zeros(N, 10, dtype=torch.uint8)
+    pad[:, 0] = push_cell
+
+    def _mk_frame():
+        return (
+            torch.randn(N, M, D),
+            torch.randn(N, M, 2).tanh(),
+            torch.rand(N, M, 2) * 0.25,
+            torch.randint(-64, 64, (N, H, W, K), dtype=torch.int8),
+            F.softmax(torch.randn(N, M, H * W), dim=-1),
+        )
+
+    # Tick 0: episode start (`first=True, lit=True`) -> tick-0 output is 0, but `has_prev` MUST be True!
+    t0, c0, s0, x0, a0 = _mk_frame()
+    o0, st = ag.step(st, t0, c0, s0, pad, tok=x0, attn=a0, lit=torch.ones(N, dtype=torch.bool), first=torch.ones(N, dtype=torch.bool))
+    assert float(o0.slot_flow.abs().max()) == 0.0
+    assert st.has_prev.all(), "Tick 0 (first=True, lit=True) must set has_prev=True for transition 0 -> 1!"
+
+    # Tick 1: first real transition `0 -> 1` -> MUST be valid & produce non-zero slot_flow!
+    t1, c1, s1, x1, a1 = _mk_frame()
+    o1, st = ag.step(st, t1, c1, s1, pad, tok=x1, attn=a1, lit=torch.ones(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool))
+    assert float(o1.slot_flow.abs().max()) > 0.05, f"Transition 0 -> 1 was dropped! slot_flow={o1.slot_flow.abs().max():.6f}"
+    assert float(o1.obstacle_score.abs().max()) > 0.0
+
+    # Tick 2: dark fade (`lit=False`) -> resets `has_prev=False` and outputs 0
+    t2, c2, s2, x2, a2 = _mk_frame()
+    o2, st = ag.step(st, t2, c2, s2, pad, tok=x2, attn=a2, lit=torch.zeros(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool))
+    assert not st.has_prev.any() and float(o2.slot_flow.abs().max()) == 0.0
+
+    # Tick 3: first lit frame after fade -> no cross-fade transition (flow==0), primes `has_prev=True`
+    t3, c3, s3, x3, a3 = _mk_frame()
+    o3, st = ag.step(st, t3, c3, s3, pad, tok=x3, attn=a3, lit=torch.ones(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool))
+    assert float(o3.slot_flow.abs().max()) == 0.0 and st.has_prev.all()
+
+    # Tick 4: second lit frame after fade -> real transition resumes (`slot_flow > 0`)!
+    t4, c4, s4, x4, a4 = _mk_frame()
+    o4, st = ag.step(st, t4, c4, s4, pad, tok=x4, attn=a4, lit=torch.ones(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool))
+    assert float(o4.slot_flow.abs().max()) > 0.05
+
+
 # ---------------------------------------------------------------------------
 # 7. Real-Time CUDA Graph Zero-Diff Parity & < 1.0 ms Latency (cuda:0 & cuda:1)
 # ---------------------------------------------------------------------------
@@ -378,6 +428,9 @@ def test_causal_agency_rt_graph_zero_diff_and_under_1ms_multi_gpu():
 
                 o_e, st_e = ag.step(st_e, tokens, coords, spread, pad, tok=tok, attn=attn, wm_surp=wm, lit=lit, first=first)
                 o_c = cg(tokens, coords, spread, pad, tok=tok, attn=attn, wm_surp=wm, lit=lit, first=first)
+                if t >= 1:
+                    # Non-vacuous check: tick 1+ MUST carry real non-zero signals (never all-zero parity!)
+                    assert float(o_c.slot_flow.abs().max().item()) > 0.0, f"[{dev}] tick {t} slot_flow vacuous 0.0!"
                 for field_name in AgencyOutput._fields:
                     te, tc = getattr(o_e, field_name), getattr(o_c, field_name)
                     if te.dtype == torch.bool:
