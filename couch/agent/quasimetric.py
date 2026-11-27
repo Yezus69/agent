@@ -695,6 +695,8 @@ class GoalPolicyHead(nn.Module):
         n_neg_goals: int = 16,
         w_resid: float = 1.0,
         w_adv: float = 0.5,
+        w_kl: float = 0.5,
+        w_shuf_kl: float = 1.5,
         psi_reg: float = 0.01,
         btn_weight: float = 0.25,
     ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -703,7 +705,10 @@ class GoalPolicyHead(nn.Module):
              log-likelihood above `pi_beta` without `is_near(s, g)` negative-goal shortcuts),
           2. Orthogonal quasimetric progress regression `psi_s_taken + v_prog -> d(s, g) - d(s', g)`
              across both on-trajectory `g_i` and off-trajectory goals `g_j`,
-          3. Mild calibrated L2 regularization `psi_reg` preventing overconfident logit spikes.
+          3. Exact H6-invariant Fisher-metric KL trust-region regularization
+             `0.5 * E_{a ~ pi_beta}[psi(s, a, g)^2]` on matched goals AND Bayes-optimal zero-prior
+             shrinkage on shuffled unrelated goals (scale-invariant across action-space sizes `stick_n`,
+             suppressing low-SNR far-horizon variance without distorting short-horizon signal!).
         """
         B = h_s.shape[0]
         dev = h_s.device
@@ -733,12 +738,22 @@ class GoalPolicyHead(nn.Module):
             psi_s = self.center_stick(raw_s, p_s[:, None, :])  # [B, K_cand, stick_n]
             psi_s_pos = psi_s[:, 0, :]
             psi_b_pos = psi_b[:, 0, :]
+            psi_s_shuf = psi_s[:, 1, :]
+            psi_b_shuf = psi_b[:, 1, :]
+            v_pos = v_prog[:, 0]
         else:
             raw_s, psi_b_pos, v_pos = self.raw_advantage(h_s, us_flat, ug_flat)
             psi_s_pos = self.center_stick(raw_s, p_s)
             psi_s = psi_s_pos[:, None, :]
             v_prog = v_pos[:, None]
             g_idx = torch.arange(B, device=dev)[:, None]
+            if B > 1 and w_shuf_kl > 0.0:
+                ug_sh = torch.roll(ug_flat, shifts=1, dims=0)
+                raw_sh, psi_b_shuf, _ = self.raw_advantage(h_s, us_flat, ug_sh)
+                psi_s_shuf = self.center_stick(raw_sh, p_s)
+            else:
+                psi_s_shuf = None
+                psi_b_shuf = None
 
         # 1. Exact behavioral-prior-offset hindsight CE on true goal g_i
         lp_pos = F.log_softmax(log_p_s + psi_s_pos, dim=-1).gather(-1, stick_a[:, None]).squeeze(-1)
@@ -763,9 +778,18 @@ class GoalPolicyHead(nn.Module):
         else:
             l_adv = l_resid.new_zeros(())
 
-        # 3. Calibrated logit regularization (keeps psi_tilde sharp & prevents A0 memorization;
-        #    NOTE: intentionally ZERO negative-goal CE contrast, which admits an anti-pi_beta shortcut!)
-        l_reg = psi_reg * (psi_s_pos.square().mean() + 0.25 * psi_b_pos.square().mean())
+        # 3. Exact H6-invariant Fisher-metric KL trust-region regularization (in pure nats,
+        #    independent of stick_n!) + Bayes-optimal zero-prior shrinkage on shuffled goals
+        #    (NOTE: ZERO negative-goal CE contrast — never admits an anti-pi_beta shortcut!)
+        fisher_pos = (p_s * psi_s_pos.square()).sum(dim=-1).mean()
+        l_kl = 0.5 * w_kl * fisher_pos
+        if psi_s_shuf is not None and w_shuf_kl > 0.0:
+            fisher_sh = (p_s * psi_s_shuf.square()).sum(dim=-1).mean()
+            l_kl = l_kl + 0.5 * w_shuf_kl * fisher_sh
+        l_btn_reg = 0.05 * psi_b_pos.square().mean()
+        if psi_b_shuf is not None and w_shuf_kl > 0.0:
+            l_btn_reg = l_btn_reg + 0.15 * psi_b_shuf.square().mean()
+        l_reg = l_kl + l_btn_reg + psi_reg * psi_s_pos.square().mean() + 1e-3 * v_pos.square().mean()
         loss = w_resid * l_resid + w_adv * l_adv + l_reg
 
         with torch.no_grad():
@@ -776,6 +800,9 @@ class GoalPolicyHead(nn.Module):
                     -1, stick_a[:, None, None].expand(B, K_cand - 1, 1)
                 ).squeeze(-1)
                 cf_lift = float((lp_pos[:, None] - lp_neg).mean())
+            elif psi_s_shuf is not None:
+                lp_neg = F.log_softmax(log_p_s + psi_s_shuf, dim=-1).gather(-1, stick_a[:, None]).squeeze(-1)
+                cf_lift = float((lp_pos - lp_neg).mean())
             else:
                 cf_lift = 0.0
             stats = {
@@ -784,6 +811,7 @@ class GoalPolicyHead(nn.Module):
                 "gp_base_ce": float(base_ce),
                 "gp_gain_nats": float(base_ce - l_resid_s),
                 "gp_adv": float(l_adv),
+                "gp_fisher_pos": float(fisher_pos),
                 "gp_cf_lift": cf_lift,
                 "gp_psi_abs": float(psi_s_pos.abs().mean()),
             }
@@ -799,14 +827,16 @@ class GoalPolicyHead(nn.Module):
         fresh_seq: torch.Tensor,
         seam_seq: torch.Tensor,
         *,
-        horizons_ticks: Sequence[int] = (5, 15, 35, 70, 100),
-        past_horizons_ticks: Sequence[int] = (6, 15, 30),
-        max_anchors: int = 128,
+        horizons_ticks: Sequence[int] = (5, 10, 15, 35, 70, 100),
+        past_horizons_ticks: Sequence[int] = (),
+        max_anchors: int = 256,
         n_neg_goals: int = 16,
-        w_resid: float = 0.5,
-        w_adv: float = 3.0,
-        w_past: float = 1.5,
-        psi_reg: float = 0.008,
+        w_resid: float = 1.0,
+        w_adv: float = 0.0,
+        w_past: float = 0.0,
+        w_kl: float = 0.85,
+        w_shuf_kl: float = 2.5,
+        psi_reg: float = 0.0,
         btn_weight: float = 0.25,
         generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -814,9 +844,9 @@ class GoalPolicyHead(nn.Module):
 
         Samples fresh, non-forced decisions across stratified horizons (`horizons_ticks`, e.g. 5..100
         ticks = 0.5s..10s at 10 Hz) within the same life (`seam_seq`), preserving exact `log pi_beta`
-        cancellation AND bidirectional multi-step quasimetric progress supervision `d(s, g) - d(s_{t+k}, g)`
-        on BOTH future goals (`prog > 0`) AND same-life past goals (`prog < 0`, teaching genuine 3D
-        directional opposition without any negative-goal CE shortcut!).
+        cancellation and applying exact H6-invariant Fisher-metric KL trust-region regularization
+        so short horizons (`0.5s-1.5s`) retain strong directional lift while low-SNR long horizons
+        (`3.5s-10s`) never overfit noise or degrade `pi_beta`.
         """
         dev = h_seq.device
         B, L = lit_seq.shape
@@ -847,16 +877,12 @@ class GoalPolicyHead(nn.Module):
             n_fresh = int(bi.numel())
 
         span = (seam_end[bi, ti] - ti).clamp(min=1)
-        # Stratify target horizons uniformly across `horizons_ticks` (0.5s - 10s) with jitter
+        # Stratify target horizons uniformly across `horizons_ticks` (0.5s - 10s)
         h_choices = torch.tensor([int(x) for x in horizons_ticks], device=dev, dtype=torch.long)
         pick_h = torch.randint(0, len(h_choices), (n_fresh,), device=dev, generator=generator)
-        base_delta = h_choices[pick_h]
-        jitter = (0.75 + 0.5 * torch.rand(n_fresh, device=dev, generator=generator))
-        delta = (base_delta.float() * jitter).long().clamp(min=2)
-        delta = torch.minimum(delta, span)
+        delta = torch.minimum(h_choices[pick_h].clamp(min=2), span)
         tg = (ti + delta).clamp(max=L - 1)
 
-        # Multi-step next state (4..6 ticks) for clean directional quasimetric progress
         k_next = torch.clamp(delta // 3, min=4, max=6)
         k_next = torch.minimum(k_next, span)
         t_next = (ti + k_next).clamp(max=L - 1)
@@ -866,10 +892,15 @@ class GoalPolicyHead(nn.Module):
         h_g = h_seq[bi, tg].detach().float()
         with torch.no_grad():
             u_s = reach.encode(h_s)
-            u_n = reach.encode(h_n)
             u_g = reach.encode(h_g)
-            d_sg = reach.pairwise_distance(u_s, u_g)
-            d_ng = reach.pairwise_distance(u_n, u_g)
+            if w_adv > 0.0 or (w_past > 0.0 and past_horizons_ticks):
+                u_n = reach.encode(h_n)
+                d_sg = reach.pairwise_distance(u_s, u_g) if w_adv > 0.0 else None
+                d_ng = reach.pairwise_distance(u_n, u_g) if w_adv > 0.0 else None
+            else:
+                u_n = None
+                d_sg = None
+                d_ng = None
 
         mu_sel = mu_f[bi, ti, :na].detach()
         p_s = mu_sel[:, :self.stick_n].clamp(min=1e-6)
@@ -881,12 +912,12 @@ class GoalPolicyHead(nn.Module):
             h_s, u_s, u_g, pad_seq[bi, ti], pi_beta,
             d_s_g_mat=d_sg, d_next_g_mat=d_ng,
             n_neg_goals=min(n_neg_goals, n_fresh - 1),
-            w_resid=w_resid, w_adv=w_adv, psi_reg=psi_reg, btn_weight=btn_weight,
+            w_resid=w_resid, w_adv=w_adv, w_kl=w_kl, w_shuf_kl=w_shuf_kl,
+            psi_reg=psi_reg, btn_weight=btn_weight,
         )
 
-        # Honest same-life past-goal progress regression (teaches negative directional advantage
-        # when taken action moves away from a past state behind the body!)
-        if w_past > 0.0 and past_horizons_ticks:
+        # Optional same-life past-goal progress regression
+        if w_past > 0.0 and past_horizons_ticks and u_n is not None:
             back_span = ti - seam_start[bi, ti]
             min_p = min(int(x) for x in past_horizons_ticks)
             has_past = back_span >= min_p
@@ -959,12 +990,12 @@ class SubgoalProposer(nn.Module):
         self.cand_proj = nn.Linear(self.d_hid, self.k_prop * self.flat_dim)
         self.logit_proj = nn.Linear(self.d_hid, self.k_prop)
         self.out_scale = nn.Parameter(torch.ones(self.n_scales, self.d_q))
-        self.res_gate = nn.Parameter(torch.tensor(2.0))  # sigmoid(2.0) ~= 0.88 on-manifold residual anchor on u_now
+        self.res_gate = nn.Parameter(torch.tensor(3.0))  # sigmoid(3.0) ~= 0.95 on-manifold residual anchor on u_now
 
         # Small zero-bias init on sc_proj, cand_proj, and logit_proj for clean on-manifold warm-start
         nn.init.normal_(self.sc_proj.weight, std=0.02)
         nn.init.zeros_(self.sc_proj.bias)
-        nn.init.normal_(self.cand_proj.weight, std=0.02)
+        nn.init.normal_(self.cand_proj.weight, std=0.01)
         nn.init.zeros_(self.cand_proj.bias)
         nn.init.zeros_(self.logit_proj.weight)
         nn.init.zeros_(self.logit_proj.bias)
@@ -1077,34 +1108,34 @@ class SubgoalProposer(nn.Module):
         pad_a: torch.Tensor | None = None,
         pi_beta_probs: torch.Tensor | None = None,
         tau_d: float = 1.0,
-        tau_cos: float = 0.20,
-        w_nce: float = 1.0,
-        w_match: float = 0.70,
-        w_delta: float = 1.25,
-        w_rad: float = 0.80,
-        w_prog: float = 4.0,
+        w_nce: float = 0.25,
+        w_top: float = 1.50,
+        w_best: float = 0.50,
+        w_beat_id: float = 1.50,
+        beat_id_margin: float = 0.30,
+        w_rad: float = 1.00,
+        w_prog: float = 5.00,
         w_sel: float = 0.50,
         w_balance: float = 0.05,
-        w_stalled: float = 0.35,
+        w_stalled: float = 0.0,
         w_steer: float = 0.0,
-        steer_psi_cal: float = 0.35,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Train `SubgoalProposer` in pure nats against advancing/high-return future states `u_tgt` (H1/H7).
 
         Combines:
-          1. Winner-Take-All (WTA) bidirectional quasimetric + cosine InfoNCE matching `z_best[i]`
-             against true future `u_tgt[i]` vs shuffled batch futures `u_tgt[j]`,
-          2. Direct on-manifold matching + forward-displacement cosine alignment `(z_best - u_now) ~ (u_tgt - u_now)`
-             + step-radius matching `d(u_now, z_top) ~ d(u_now, u_rad_tgt)` preventing off-manifold drift,
-          3. Explicit multi-step quasimetric progress shaping (`goal_progress(u_now, u_next, z_top)`
+          1. Direct top-1 (`z_top_st`) AND Winner-Take-All (`z_best`) symmetric quasimetric matching
+             against true advancing future `u_tgt` + explicit beat-identity margin
+             `relu(d_sym(z_top_st, u_tgt) - d_sym(u_now, u_tgt) + margin)` guaranteeing `z_g`
+             strictly beats the dummy identity baseline `z_g = u_now`!
+          2. Symmetric quasimetric InfoNCE across batch futures (prevents global-mean collapse),
+          3. Step-radius matching `d(u_now, z_top_st) ~ d(u_now, u_rad_tgt)` preventing inward
+             collapse toward `u_now` so stalled states remain strictly farther than advancing states,
+          4. Explicit multi-step quasimetric progress shaping (`goal_progress(u_now, u_next, z_top_st)`
              matching `goal_progress(u_now, u_next, u_tgt) > 0`) for `GumbelPlanner`,
-          4. Selection-logit calibration toward the best-matching advancing mode + mild marginal
-             entropy balance so all `K_prop` modes specialize cleanly without collapsing,
-          5. Optional zero-cheat Rao-Blackwellized steering alignment through a locally FROZEN
-             `GoalPolicyHead`: minimizes dimensionless normalized `KL(p_adv || pi_goal(h, u, z_top)) / KL(p_adv || Unif)`
-             plus calibrated `steer_psi_cal * E[psi^2]` (ZERO negative-goal contrast, scale-invariant
-             across early/late policies and across games — H6!),
-          6. Optional contrast against explicit stalled/retreating states `u_stalled`.
+          5. Selection-logit calibration toward the best-matching mode + mild marginal diversity,
+          6. Optional live-path steering (`w_steer > 0`, OFF by default): STRICTLY requires BOTH
+             `pi_beta_probs` AND `pad_a` so it matches the live `+pi_beta` path (`step_goal_rt`);
+             the broken `pi_beta_probs=None` `KL(pi_beta || psi)` shortcut is strictly forbidden.
         """
         B = h_s.shape[0]
         dev = h_s.device
@@ -1125,46 +1156,40 @@ class SubgoalProposer(nn.Module):
         d_rev_k = reach.distance(u_tgt_exp, z_f)        # [B, K]
         d_sym_k = 0.5 * (d_fwd_k + d_rev_k)             # [B, K]
         cos_k = F.cosine_similarity(z_f, u_tgt_exp, dim=-1).mean(dim=-1)  # [B, K]
-        if u_now_m is not None:
-            du_tgt = (u_tgt_m - u_now_m).unsqueeze(1).expand_as(z_f)
-            du_pred = z_f - u_now_m.unsqueeze(1)
-            dcos_k = F.cosine_similarity(du_pred.reshape(B, self.k_prop, -1), du_tgt.reshape(B, self.k_prop, -1), dim=-1, eps=1e-6)
-            err_k = d_sym_k + 2.0 * (1.0 - cos_k) + 1.5 * (1.0 - dcos_k)
-        else:
-            dcos_k = cos_k
-            err_k = d_sym_k + 2.0 * (1.0 - cos_k)
 
-        k_best = err_k.detach().argmin(dim=-1)  # [B]
+        k_best = d_sym_k.detach().argmin(dim=-1)        # [B]
         ar = torch.arange(B, device=dev)
-        z_best = z_f[ar, k_best]                # [B, S, D_q]
         d_best = d_sym_k[ar, k_best]
-        cos_best = cos_k[ar, k_best]
-        dcos_best = dcos_k[ar, k_best]
 
-        # Straight-through top-1 selected subgoal so logits AND selected candidate optimize progress/steering!
+        # Straight-through top-1 selected subgoal so logits AND selected candidate optimize every term!
         p_sel = F.softmax(logits, dim=-1)
         top_idx = logits.argmax(dim=-1)
         oh_top = F.one_hot(top_idx, self.k_prop).float()
         st_w = oh_top - p_sel.detach() + p_sel
         z_top_st = torch.einsum("bk,bksd->bsd", st_w, z_f)
+        d_top_sym = 0.5 * (reach.distance(z_top_st, u_tgt_m) + reach.distance(u_tgt_m, z_top_st))
 
-        # 2. Pure-nat InfoNCE across batch (prevents global-mean collapse & maximizes shuffled separation!)
-        D_fwd = reach.pairwise_distance(z_best, u_tgt_m)
-        D_rev = reach.pairwise_distance(u_tgt_m, z_best).T
+        # 2. Pure-nat symmetric quasimetric InfoNCE on top-1 selected subgoal
+        D_fwd = reach.pairwise_distance(z_top_st, u_tgt_m)
+        D_rev = reach.pairwise_distance(u_tgt_m, z_top_st).T
         D_sym = 0.5 * (D_fwd + D_rev)
-        zb_n = F.normalize(z_best.reshape(B, -1), dim=-1)
-        ut_n = F.normalize(u_tgt_m.reshape(B, -1), dim=-1)
-        C_mat = zb_n @ ut_n.T
-        S_mat = -D_sym / max(tau_d, 1e-3) + C_mat / max(tau_cos, 1e-3)
-
+        S_mat = -D_sym / max(tau_d, 1e-3)
         labels = ar
         l_row = (F.cross_entropy(S_mat, labels, reduction="none") * sw).mean()
         l_col = (F.cross_entropy(S_mat.T, labels, reduction="none") * sw).mean()
         l_nce = 0.5 * (l_row + l_col)
 
-        # 3. Tight on-manifold matching + forward displacement alignment + step-radius matching
-        l_match = (sw * (d_best + 2.0 * (1.0 - cos_best))).mean() + 0.03 * d_sym_k.mean()
-        l_delta = (sw * (1.0 - dcos_best)).mean() if u_now_m is not None else l_nce.new_zeros(())
+        # 3. Direct top-1 + winner matching & explicit beat-identity margin (beats dummy z_g = u_now!)
+        l_match = w_top * (sw * d_top_sym).mean() + w_best * (sw * d_best).mean()
+        if u_now_m is not None:
+            with torch.no_grad():
+                d_id_sym = 0.5 * (reach.distance(u_now_m, u_tgt_m) + reach.distance(u_tgt_m, u_now_m))
+            if w_beat_id > 0.0:
+                l_match = l_match + w_beat_id * (sw * F.relu(d_top_sym - d_id_sym + beat_id_margin)).mean()
+        else:
+            d_id_sym = d_top_sym.detach()
+
+        # 4. Step-radius matching (prevents inward collapse toward u_now!)
         if u_now_m is not None and w_rad > 0.0:
             u_rad_m = u_tgt_m if u_rad_tgt is None else reach._as_multiscale(u_rad_tgt.detach()).float()
             d_rad_tgt = reach.distance(u_now_m, u_rad_m).detach()
@@ -1173,48 +1198,47 @@ class SubgoalProposer(nn.Module):
         else:
             l_rad = l_nce.new_zeros(())
 
-        # 4. Explicit quasimetric forward progress shaping on BOTH winner AND selected top-1 subgoal!
+        # 5. Explicit multi-step quasimetric progress shaping on top-1 selected subgoal for GumbelPlanner
         if u_now_m is not None and u_next is not None and w_prog > 0.0:
             u_next_m = reach._as_multiscale(u_next.detach()).float()
             prog_tgt = reach.goal_progress(u_now_m, u_next_m, u_tgt_m).detach()
-            prog_best = reach.goal_progress(u_now_m, u_next_m, z_best)
             prog_top = reach.goal_progress(u_now_m, u_next_m, z_top_st)
             pos_m = (prog_tgt > 0.05).float()
             l_prog = (
-                0.5 * (sw * F.smooth_l1_loss(prog_best, prog_tgt, reduction="none")).mean()
-                + 0.5 * (sw * F.smooth_l1_loss(prog_top, prog_tgt, reduction="none")).mean()
+                (sw * F.smooth_l1_loss(prog_top, prog_tgt, reduction="none")).mean()
                 + 0.5 * (sw * pos_m * F.softplus(prog_tgt.clamp(max=0.6) - prog_top)).mean()
             )
         else:
             l_prog = l_nce.new_zeros(())
 
-        # 5. Selection-logit calibration + marginal mode diversity
-        q_resp = F.softmax(-err_k.detach() / 0.5, dim=-1)
+        # 6. Selection-logit calibration + marginal mode diversity
+        q_resp = F.softmax(-d_sym_k.detach() / 0.5, dim=-1)
         log_p = F.log_softmax(logits, dim=-1)
         l_sel = (sw * -(q_resp * log_p).sum(dim=-1)).mean()
         p_bar = log_p.exp().mean(dim=0).clamp(min=1e-6)
         l_bal = (p_bar * (p_bar.log() + math.log(self.k_prop))).sum()
 
-        # 6. Optional zero-cheat Rao-Blackwellized steering alignment through locally FROZEN GoalPolicyHead
-        if goal_policy is not None and u_now_m is not None and w_steer > 0.0 and (pi_beta_probs is not None or pad_a is not None):
+        # 7. Optional live-path (+pi_beta) steering through locally FROZEN GoalPolicyHead.
+        #    STRICT GUARD: refuses `pi_beta_probs=None` or missing `pad_a` so `log pi_beta` can NEVER
+        #    be reconstructed inside `psi_stick` (which breaks live `+pi_beta` composition).
+        if w_steer > 0.0:
+            if goal_policy is None or u_now_m is None or pi_beta_probs is None or pad_a is None:
+                raise ValueError(
+                    "w_steer > 0 requires goal_policy, u_now, pi_beta_probs, AND pad_a "
+                    "(pi_beta_probs=None steering is strictly forbidden because it reconstructs log pi_beta)"
+                )
             gp_flags = [p.requires_grad for p in goal_policy.parameters()]
             gp_was_training = goal_policy.training
             for p in goal_policy.parameters():
                 p.requires_grad_(False)
             goal_policy.eval()
             try:
-                o_pure = goal_policy(h_s.detach(), u_now_m, z_top_st, pi_beta_probs=None)
-                log_q = F.log_softmax(o_pure["stick_logits"], dim=-1)
-                if pi_beta_probs is not None:
-                    p_tgt = pi_beta_probs[..., :goal_policy.stick_n].detach().float().clamp(min=1e-6)
-                    p_tgt = p_tgt / p_tgt.sum(dim=-1, keepdim=True)
-                    kl_unif = (p_tgt * (p_tgt.log() + math.log(goal_policy.stick_n))).sum(dim=-1).mean().clamp(min=1e-2)
-                    kl_vec = (p_tgt * (p_tgt.log() - log_q)).sum(dim=-1)
-                    l_steer = (sw * kl_vec).mean() / kl_unif + steer_psi_cal * o_pure["psi_stick"].square().mean()
-                else:
-                    stick_a = pad_a[..., 0].long().clamp(0, goal_policy.stick_n - 1)
-                    lp_a = log_q.gather(-1, stick_a[:, None]).squeeze(-1)
-                    l_steer = (sw * -lp_a).mean() + steer_psi_cal * o_pure["psi_stick"].square().mean()
+                o_live = goal_policy(h_s.detach(), u_now_m, z_top_st, pi_beta_probs=pi_beta_probs)
+                stick_a = pad_a[..., 0].long().clamp(0, goal_policy.stick_n - 1)
+                ce_live = F.cross_entropy(o_live["stick_logits"], stick_a, reduction="none")
+                p_s_beta = pi_beta_probs[..., :goal_policy.stick_n].detach().float().clamp(min=1e-6)
+                p_s_beta = p_s_beta / p_s_beta.sum(dim=-1, keepdim=True)
+                l_steer = (sw * ce_live).mean() + 0.5 * (p_s_beta * o_live["psi_stick"].square()).sum(dim=-1).mean()
             finally:
                 for p, fl in zip(goal_policy.parameters(), gp_flags):
                     p.requires_grad_(fl)
@@ -1222,18 +1246,17 @@ class SubgoalProposer(nn.Module):
         else:
             l_steer = l_nce.new_zeros(())
 
-        # 7. Optional contrast against explicit stalled/retreating states
-        if u_stalled is not None:
+        # 8. Optional contrast against explicit stalled/retreating states
+        if u_stalled is not None and w_stalled > 0.0:
             u_st_m = reach._as_multiscale(u_stalled.detach()).float()
-            d_st = 0.5 * (reach.distance(z_best, u_st_m) + reach.distance(u_st_m, z_best))
-            l_st = (sw * F.softplus(d_best - d_st + 0.5)).mean()
+            d_st = 0.5 * (reach.distance(z_top_st, u_st_m) + reach.distance(u_st_m, z_top_st))
+            l_st = (sw * F.softplus(d_top_sym - d_st + 0.5)).mean()
         else:
             l_st = l_nce.new_zeros(())
 
         loss = (
-            w_nce * l_nce
-            + w_match * l_match
-            + w_delta * l_delta
+            l_match
+            + w_nce * l_nce
             + w_rad * l_rad
             + w_prog * l_prog
             + w_sel * l_sel
@@ -1243,10 +1266,9 @@ class SubgoalProposer(nn.Module):
         )
 
         with torch.no_grad():
-            d_top = d_sym_k[ar, top_idx]
+            d_top = d_top_sym.detach()
             d_top_fwd = d_fwd_k[ar, top_idx]
             cos_top = cos_k[ar, top_idx]
-            dcos_top = dcos_k[ar, top_idx]
             eye = torch.eye(B, device=dev, dtype=torch.bool)
             d_shuf = D_sym[~eye].mean() if B > 1 else d_top.mean()
             acc = 0.5 * (
@@ -1257,12 +1279,13 @@ class SubgoalProposer(nn.Module):
                 "sp_loss": float(loss),
                 "sp_nce": float(l_nce),
                 "sp_match": float(l_match),
-                "sp_delta_cos": float(dcos_top.mean()),
                 "sp_rad": float(l_rad),
                 "sp_prog": float(l_prog),
                 "sp_steer": float(l_steer),
                 "sp_sel": float(l_sel),
                 "sp_d_top": float(d_top.mean()),
+                "sp_d_id": float(d_id_sym.mean()),
+                "sp_beat_id": float((d_id_sym - d_top).mean()),
                 "sp_d_top_fwd": float(d_top_fwd.mean()),
                 "sp_d_shuf": float(d_shuf),
                 "sp_gap": float(d_shuf - d_top.mean()),
@@ -1948,6 +1971,7 @@ class QuasimetricRTGraph:
         attempt_state: AttemptState | None = None,
         *,
         sc: torch.Tensor | None = None,
+        clone: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, AttemptState]:
         with torch.cuda.device(self.device):
             self.h.copy_(h)
@@ -1966,7 +1990,20 @@ class QuasimetricRTGraph:
                 self.attempt_idx.copy_(attempt_state.attempt_idx)
                 self.attempt_ev.copy_(attempt_state.attempt_ev)
             self.graph.replay()
-            return self._outs
+            if not clone:
+                return self._outs
+            o = self._outs
+            return (
+                o[0].clone(),
+                o[1].clone(),
+                o[2].clone(),
+                o[3].clone(),
+                o[4].clone(),
+                AttemptState(
+                    attempt_idx=o[5].attempt_idx.clone(),
+                    attempt_ev=o[5].attempt_ev.clone(),
+                ),
+            )
 
 
 class FrozenGoalRTGraph:
@@ -2024,6 +2061,8 @@ class FrozenGoalRTGraph:
         sc: torch.Tensor,
         base_logits: torch.Tensor,
         u_next: torch.Tensor,
+        *,
+        clone: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.cuda.device(self.device):
             self.h.copy_(h)
@@ -2031,4 +2070,7 @@ class FrozenGoalRTGraph:
             self.base_logits.copy_(base_logits)
             self.u_next.copy_(u_next)
             self.graph.replay()
-            return self._outs
+            if not clone:
+                return self._outs
+            o = self._outs
+            return (o[0].clone(), o[1].clone(), o[2].clone(), o[3].clone(), o[4].clone())

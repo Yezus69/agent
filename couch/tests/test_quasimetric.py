@@ -661,21 +661,32 @@ def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforceme
     loss.backward()
     for name, p in mod.subgoal_proposer.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on subgoal_proposer.{name}"
-    assert "sp_gap" in st and "sp_acc" in st and "sp_mode_ent" in st and "sp_rad" in st
+    assert "sp_gap" in st and "sp_acc" in st and "sp_mode_ent" in st and "sp_rad" in st and "sp_beat_id" in st
 
-    # Verify Rao-Blackwellized w_steer + w_rad locally freezes goal_policy (zero gp grad, preserves gp.training)
-    mod.zero_grad()
-    mod.goal_policy.train()
-    # Non-zero out_head weight so steering gradients flow cleanly into SubgoalProposer
-    with torch.no_grad():
-        mod.goal_policy.out_head.weight.normal_(0.0, 0.05)
+    # Guard against Defect 1 shortcut: w_steer > 0 MUST refuse pi_beta_probs=None or missing pad_a!
     p_stick = F.softmax(torch.randn(B, 41), dim=-1)
     p_btn = torch.sigmoid(torch.randn(B, 9))
     pi_beta = torch.cat([p_stick, p_btn], dim=-1)
+    pad_a = torch.zeros(B, 10, dtype=torch.uint8)
+    pad_a[:, 0] = torch.randint(0, 41, (B,), dtype=torch.uint8)
     u_next = mod.encode(torch.randn(B, 64)).detach()
+    with pytest.raises(ValueError, match="pi_beta_probs"):
+        mod.subgoal_proposer.proposer_loss(
+            mod.reach, h_s, sc_1, u_tgt, u_now=u_now, goal_policy=mod.goal_policy, pad_a=pad_a, pi_beta_probs=None, w_steer=1.0,
+        )
+    with pytest.raises(ValueError, match="pad_a"):
+        mod.subgoal_proposer.proposer_loss(
+            mod.reach, h_s, sc_1, u_tgt, u_now=u_now, goal_policy=mod.goal_policy, pad_a=None, pi_beta_probs=pi_beta, w_steer=1.0,
+        )
+
+    # Verify live-path (+pi_beta) optional w_steer locally freezes goal_policy (zero gp grad, preserves gp.training)
+    mod.zero_grad()
+    mod.goal_policy.train()
+    with torch.no_grad():
+        mod.goal_policy.out_head.weight.normal_(0.0, 0.05)
     loss_st, st2 = mod.subgoal_proposer.proposer_loss(
         mod.reach, h_s, sc_1, u_tgt, u_now=u_now, u_next=u_next, u_rad_tgt=u_next,
-        goal_policy=mod.goal_policy, pi_beta_probs=pi_beta, w_rad=0.8, w_steer=2.0,
+        goal_policy=mod.goal_policy, pad_a=pad_a, pi_beta_probs=pi_beta, w_rad=1.0, w_steer=1.0,
     )
     assert torch.isfinite(loss_st) and st2["sp_steer"] > 0.0 and st2["sp_rad"] >= 0.0
     loss_st.backward()
@@ -897,7 +908,16 @@ def test_h5_frozen_subgoal_goal_policy_progress_under_0p5ms_and_cudagraph():
             for a, b in zip(ref, cg):
                 assert torch.allclose(a, b, atol=1e-5), f"FrozenGoalRTGraph mismatch on {dev}: {(a - b).abs().max()}"
 
-            # Benchmark CUDA Graph latency (must be << 0.5 ms) AND eager latency (must be < 0.5 ms)
+            # Verify default clone=True prevents consecutive calls from aliasing static CUDA Graph buffers!
+            h2 = torch.randn_like(h)
+            cg_first_snap = tuple(t.clone() for t in cg)
+            cg2 = fg(h2, sc, base_lg, u_next)
+            torch.cuda.synchronize(dev)
+            for s0, c0 in zip(cg_first_snap, cg):
+                assert torch.equal(s0, c0), "FrozenGoalRTGraph default call aliased previous output buffers!"
+            assert not torch.allclose(cg[0], cg2[0]), "Distinct inputs should produce distinct subgoals"
+
+            # Benchmark CUDA Graph latency (default clone=True MUST STILL be << 0.5 ms!)
             for _ in range(30):
                 fg(h, sc, base_lg, u_next)
             torch.cuda.synchronize(dev)
@@ -910,7 +930,7 @@ def test_h5_frozen_subgoal_goal_policy_progress_under_0p5ms_and_cudagraph():
             p50_cg = float(np.percentile(cg_t, 50))
             assert p50_cg < 0.5, f"FrozenGoalRTGraph p50={p50_cg:.4f}ms >= 0.5ms on {dev}"
 
-            # Also check frozen QuasimetricRTGraph on dev (with internal SubgoalProposer!)
+            # Also check frozen QuasimetricRTGraph on dev (with internal SubgoalProposer + non-aliasing!)
             ev = torch.zeros(N, 3, device=dev)
             died = torch.zeros(N, dtype=torch.bool, device=dev)
             u_prev = torch.zeros(N, device=dev)
@@ -923,3 +943,7 @@ def test_h5_frozen_subgoal_goal_policy_progress_under_0p5ms_and_cudagraph():
             torch.cuda.synchronize(dev)
             for a, b in zip(ref_rt[:5], cg_rt[:5]):
                 assert torch.allclose(a, b, atol=1e-5), f"Frozen QuasimetricRTGraph mismatch on {dev}: {(a - b).abs().max()}"
+            rt_snap = cg_rt[3].clone()
+            _ = rt_g(h2, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc)
+            torch.cuda.synchronize(dev)
+            assert torch.equal(rt_snap, cg_rt[3]), "QuasimetricRTGraph default call aliased previous output buffers!"
