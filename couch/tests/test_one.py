@@ -1685,10 +1685,65 @@ def test_falsifier_self_outcome_batch_never_promotes_passive_zero_progress_hub()
     assert float(loss3) > 0.0 and "self_pref_loss" in st3
 
 
+def test_falsifier_self_outcome_batch_blocks_shallow_progress_beating_deeper_stage():
+    """Falsifier (v6-fix3 Fix #3b): transient `went > 0` in an earlier stage (e.g. safe foyer `rung=3`)
+    MUST NEVER beat a deeper-stage passive window (`rung=10`), preventing early-stage utility inversion!
+    Meanwhile: (a) deeper progress (`rung=12`) cleanly beats shallower passive (`rung=8`);
+    (b) equal-depth (`rung=0`, ladder-free games) blocks cross-region passive pairs (`cos < 0.45`) while
+        allowing visually matched pairs (`cos >= 0.45`) and global objective (`ev[..., 0] > 0`) winners."""
+    from couch.agent.one import self_outcome_batch_pref_loss
+    torch.manual_seed(17)
+    net = Net("S", ctx=32, pref_ens=True)
+    B, P, T = 2, EFF, 24
+    L = P + T + 1
+    bt = random_window(B, L, seed=41)
+    bt["lit"][:] = True
+    bt["first"][:] = False
+    bt["cut"][:] = False
+    bt["ev"][:] = 0.0
+    bt["went"][:] = 0.0
+    bt["lid"][:] = 0
+    # Visually orthogonal start frames (body 0 positive, body 1 negative -> cosine == -1.0 < 0.45)
+    bt["tok"][0, 0::2] = 60
+    bt["tok"][0, 1::2] = 20
+    bt["tok"][1, 0::2] = -60
+    bt["tok"][1, 1::2] = -20
+    prop = torch.zeros(B, L, 6)
+    h = torch.randn(B, L, net.d)
+
+    # 1. Shallow progress (body 0: rung=3, went>0) vs deeper passive (body 1: rung=10, went=0) -> BLOCKED (0 loss)!
+    bt["went"][0, P + 4 : P + 20] = 0.05
+    bt["rung"] = torch.zeros(B, L, dtype=torch.int8)
+    bt["rung"][0, :] = 3
+    bt["rung"][1, :] = 10
+    loss_inv, st_inv = self_outcome_batch_pref_loss(net, h, bt, prop, P)
+    assert float(loss_inv) == 0.0 and st_inv == {}, f"Shallow rung=3 progress must never beat deeper rung=10: {st_inv}"
+
+    # 2. Deeper progress (body 0: rung=12, went>0) vs shallower passive (body 1: rung=8, went=0) -> FIRES!
+    bt_deep = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt_deep["rung"][0, :] = 12
+    bt_deep["rung"][1, :] = 8
+    loss_deep, st_deep = self_outcome_batch_pref_loss(net, h, bt_deep, prop, P)
+    assert float(loss_deep) > 0.0 and "self_pref_loss" in st_deep
+
+    # 3. Ladder-free (rung=0 everywhere): cross-region passive blocked (cos=-1.0), visually matched & objective win fire!
+    bt_nl = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
+    bt_nl["rung"][:] = 0
+    loss_xr, st_xr = self_outcome_batch_pref_loss(net, h, bt_nl, prop, P)
+    assert float(loss_xr) == 0.0 and st_xr == {}
+    bt_match = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_nl.items()}
+    bt_match["tok"][1] = bt_match["tok"][0].clone()  # cos == 1.0 >= 0.45
+    loss_m, st_m = self_outcome_batch_pref_loss(net, h, bt_match, prop, P)
+    assert float(loss_m) > 0.0 and "self_pref_loss" in st_m
+    bt_nl["ev"][0, P + 10, 0] = 1.0  # genuine objective win beats any non-obj loser globally
+    loss_obj, st_obj = self_outcome_batch_pref_loss(net, h, bt_nl, prop, P)
+    assert float(loss_obj) > 0.0 and "self_pref_loss" in st_obj
+
+
 def test_falsifier_primal_dual_bounds_and_hinged_button_guard():
     """Falsifier (Fix #3): under prolonged low-KL / high-ref-KL / high-button-mashing dual steps:
-    (a) alpha_s/b/sw NEVER collapse below 0.05;
-    (b) alpha_ref stays <= 1.0 (never freezes cold-start learners like Doom);
+    (a) alpha_s/sw NEVER collapse below 0.08 and alpha_b NEVER collapses below 0.12;
+    (b) alpha_ref stays <= 1.0 with NO high floor (never freezes cold-start learners like Doom);
     (c) beta_btn stays <= 0.15;
     (d) decisive single/dual peak action buttons (A/B in SM64 or ATTACK/SPEED in Doom) get ZERO mashing penalty!"""
     torch.manual_seed(13)
@@ -1714,9 +1769,13 @@ def test_falsifier_primal_dual_bounds_and_hinged_button_guard():
         loss.backward()
         opt_d.step()
         net.dual.clamp_()
-    assert float(net.dual.alpha_s) >= 0.05 and float(net.dual.alpha_b) >= 0.08 and float(net.dual.alpha_sw) >= 0.05
+    assert float(net.dual.alpha_s) >= 0.08 and float(net.dual.alpha_b) >= 0.12 and float(net.dual.alpha_sw) >= 0.08
     assert float(net.dual.alpha_ref) <= 1.0 + 1e-6
     assert float(net.dual.beta_btn) <= 0.15 + 1e-6
+    # Verify alpha_ref has NO high floor (drops cleanly below 0.02 when raw_alpha_ref is pushed to -6)
+    with torch.no_grad():
+        net.dual.raw_alpha_ref.fill_(-6.0)
+    assert float(net.dual.alpha_ref) < 0.02
 
     # Hinged guard check: 2 decisive buttons pressed at p~0.95, rest idle at p~0.01 -> mean ~ 0.22 < 0.30 -> ZERO penalty!
     with torch.no_grad():
@@ -2162,6 +2221,56 @@ def test_falsifier_plasticity_softcap_redo_agc_and_l2_init():
     other_r = torch.rand(4)
     assert torch.equal(expected_r, actual_r) and not torch.equal(expected_r, other_r)
     assert torch.equal(n_det_a.pi[0].weight, n_det_b.pi[0].weight) and torch.equal(ip[n_det_a.pi[0].weight], n_det_b.pi[0].weight)
+
+
+def test_falsifier_l2init_none_seed_anchors_to_theta0_not_zero(tmp_path):
+    """Falsifier (v6-fix3 Fix #2): when `init_seed=None` (warm-started/resumed checkpoint with no fresh seed),
+    `L2InitAdamW` and `make_init_params` MUST anchor 2D+ weights to `theta_0` (NEVER shrinking toward 0.0!),
+    and persisting `init_params` across checkpoint saves keeps the exact original `theta_0` anchor across legs."""
+    from scripts.one import make_init_params
+
+    # 1. Direct L2InitAdamW(init_params=None): snapshots theta_0 at construction and pulls toward theta_0 (NOT 0!)
+    p2 = torch.nn.Parameter(torch.full((4, 4), 2.0))
+    p1 = torch.nn.Parameter(torch.full((4,), 2.0))
+    opt = L2InitAdamW([p2, p1], lr=0.1, weight_decay=1.0, init_params=None)
+    # Zero grad at theta_0 -> MUST remain 2.0 (old zero-shrinkage bug decayed 2.0 -> 1.8!)
+    p2.grad = torch.zeros_like(p2)
+    p1.grad = torch.zeros_like(p1)
+    opt.step()
+    assert torch.allclose(p2, torch.full((4, 4), 2.0), atol=1e-6), f"L2InitAdamW shrunk toward 0: {p2[0, 0].item()}"
+    # Perturb p2 to 3.0 -> decay pulls toward theta_0=2.0 (3.0 -> 2.9), NOT toward 0.0 (3.0 -> 2.7)!
+    with torch.no_grad():
+        p2.fill_(3.0)
+    p2.grad = torch.zeros_like(p2)
+    opt.step()
+    assert torch.allclose(p2, torch.full((4, 4), 2.9), atol=1e-5), f"Expected pull to theta_0 (2.9), got {p2[0, 0].item()}"
+    assert torch.allclose(p1, torch.full((4,), 2.0), atol=1e-6)
+
+    # 2. Warm-started Net(init_seed=None) + make_init_params(net, saved=...) preserves theta_0 across legs!
+    net = Net("S", ctx=16, init_seed=None)
+    assert net.cfg["init_seed"] is None
+    with torch.no_grad():
+        net.pi[2].weight.fill_(4.0)
+    ip0 = make_init_params(net)
+    assert ip0 is not None and net.pi[2].weight in ip0
+    assert torch.allclose(ip0[net.pi[2].weight], torch.full_like(net.pi[2].weight, 4.0))
+
+    # Simulate leg 1 checkpoint persisting init_params (theta_0=4.0) while trained weight drifted to 5.0
+    saved = {
+        "cfg": net.cfg,
+        "net": {k: (torch.full_like(v, 5.0) if k == "pi.2.weight" else v) for k, v in net.state_dict().items()},
+        "init_params": {k: ip0[p].detach().cpu() for k, p in net.named_parameters() if p in ip0},
+    }
+    ck = tmp_path / "warm_none_seed.pt"
+    torch.save(saved, ck)
+    net2, s2, _ = load_net(ck, "cpu")
+    assert net2.cfg["init_seed"] is None
+    ip2 = make_init_params(net2, saved=s2)
+    opt2 = L2InitAdamW(net2.parameters(), lr=0.1, weight_decay=1.0, init_params=ip2)
+    net2.pi[2].weight.grad = torch.zeros_like(net2.pi[2].weight)
+    opt2.step()
+    # Drifted 5.0 pulls toward persisted theta_0=4.0 -> 5.0 + 0.1*(4.0 - 5.0) = 4.9 (NOT 4.5 toward 0!)
+    assert torch.allclose(net2.pi[2].weight, torch.full_like(net2.pi[2].weight, 4.9), atol=1e-5)
 
 
 def test_falsifier_diagnostics_went_same_filter_and_plugin_hooks():

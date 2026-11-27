@@ -384,7 +384,8 @@ class GumbelPlanner(nn.Module):
         self._cg_dtype: torch.dtype | None = None
         self._cg_dev: torch.device | None = None
         self._cg_c_scale: float = 0.0
-        self._cg_in: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._cg_has_held: bool = False
+        self._cg_in: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
         self._cg_out: tuple[torch.Tensor, dict[str, torch.Tensor]] | None = None
 
     def sync_fast_cache(self, device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16) -> None:
@@ -445,8 +446,13 @@ class GumbelPlanner(nn.Module):
         lg: torch.Tensor,
         dtype: torch.dtype,
         gumbel_noise: torch.Tensor | None = None,
+        held_stick: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Construct `k_root` joint `(stick, button_chord)` candidates per body purely from `lg`.
+
+        When `held_stick` (`[N]`) is supplied, guarantees it appears uniquely among the pure-stick
+        root candidates (branchlessly for CUDA Graph capture) so `q_pess_held` is always scored
+        apples-to-apples against the best escape branch.
 
         Returns:
           - `act1`: `[N, k_root, na]` encoded action vectors
@@ -465,6 +471,11 @@ class GumbelPlanner(nn.Module):
         top_s = score_s.topk(k_st, dim=-1).indices  # [N, k_st]
 
         if self.n_buttons > 0 and k_bt > 0:
+            if held_stick is not None:
+                hs = held_stick.long().clamp(0, self.stick_n - 1)
+                in_top = (top_s == hs[:, None]).any(dim=1)
+                last_s = torch.where(in_top, top_s[:, k_st - 1], hs)
+                top_s = torch.cat([top_s[:, : k_st - 1], last_s[:, None]], dim=1)
             b_lg = lg[:, self.stick_n : self.na].float()
             # Mask out non-action (meta/pause) buttons when constructing exploratory button candidates
             masked_b_lg = b_lg.masked_fill(~self.action_mask.to(dev)[None], -1e4)
@@ -505,7 +516,13 @@ class GumbelPlanner(nn.Module):
             log_pi = lp_s_cand + lp_b_cand
             act1 = torch.cat([self._eye_stick[stick_idx], btn_vec], dim=-1)  # [N, k1, na]
         else:
-            top_all = score_s.topk(min(k1, self.stick_n), dim=-1).indices
+            k_all = min(k1, self.stick_n)
+            top_all = score_s.topk(k_all, dim=-1).indices
+            if held_stick is not None:
+                hs = held_stick.long().clamp(0, self.stick_n - 1)
+                in_top = (top_all == hs[:, None]).any(dim=1)
+                last_s = torch.where(in_top, top_all[:, k_all - 1], hs)
+                top_all = torch.cat([top_all[:, : k_all - 1], last_s[:, None]], dim=1)
             stick_idx = top_all
             btn_vec = torch.zeros(N, stick_idx.shape[1], self.n_buttons, device=dev, dtype=dtype)
             log_pi = s_lp.gather(1, stick_idx)
@@ -577,6 +594,7 @@ class GumbelPlanner(nn.Module):
         lg: torch.Tensor,
         sc: torch.Tensor | None = None,
         gumbel_noise: torch.Tensor | None = None,
+        held_stick: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Core graph-capturable 2-ply Gumbel-Top-k + Sequential Halving search."""
         cfg = self.cfg
@@ -587,8 +605,8 @@ class GumbelPlanner(nn.Module):
         if self._fast_roll_n is not None:
             s0 = self._fast_roll_n(s0)
 
-        # 1. Root joint (stick, button) candidate generation
-        act1, stick1, btn1, log_pi1 = self._build_root_candidates(lg, dtype, gumbel_noise)
+        # 1. Root joint (stick, button) candidate generation (guarantees held_stick is scored when passed)
+        act1, stick1, btn1, log_pi1 = self._build_root_candidates(lg, dtype, gumbel_noise, held_stick=held_stick)
         k1 = act1.shape[1]
         k_keep = min(cfg.k_keep, k1)
         k2 = min(cfg.k_ply2, k1)
@@ -662,7 +680,7 @@ class GumbelPlanner(nn.Module):
         v_mix = (p_cand * q_root_full).sum(dim=-1, keepdim=True)  # [N, 1]
 
         lg_plan = lg.float().clone()
-        k_st = min(cfg.k_stick_root, k1, self.stick_n)
+        k_st = k1 if (self.n_buttons == 0 or k1 <= cfg.k_stick_root) else min(cfg.k_stick_root, k1, self.stick_n)
         # Apples-to-apples stick policy improvement with dimensionless within-state epistemic-SNR gating
         q_stick = q_root_full[:, :k_st]  # [N, k_st]
         q_stick_std = q_std_full[:, :k_st]
@@ -672,6 +690,18 @@ class GumbelPlanner(nn.Module):
         adv_s = q_stick - q_stick.mean(dim=-1, keepdim=True)
         stick_adv = cap * torch.tanh((gain_s * adv_s / (q_stick.std(dim=-1, keepdim=True, unbiased=False) + u_s)) / cap)  # [N, k_st]
         lg_plan[:, : self.stick_n].scatter_add_(1, stick1[:, :k_st], stick_adv)
+
+        # Dimensionless epistemic-confidence held-action interrupt (H6 universal, branchless for CUDA Graph):
+        # Interrupt a held stick IF AND ONLY IF the world-model ensemble is confident by >= 1.5 sigma that
+        # switching beats keeping the currently held action AND within-state epistemic SNR >= 1.5!
+        if held_stick is not None:
+            hs = held_stick.long().clamp(0, self.stick_n - 1)
+            held_mask = stick1[:, :k_st] == hs[:, None]
+            q_pess_held = (q_stick * held_mask.float()).sum(dim=-1, keepdim=True)
+            q_pess_max = q_stick.max(dim=-1, keepdim=True).values
+            need_sw = (((q_pess_max - q_pess_held) > 1.5 * u_s) & (snr_s >= 1.5)).squeeze(1)
+        else:
+            need_sw = torch.zeros(N, dtype=torch.bool, device=dev)
 
         # Apples-to-apples button policy improvement: compare each (stick_c, btn) candidate against
         # its paired no-button base stick candidate (stick_0, no_btn) -> q_root_full[:, 0]!
@@ -703,6 +733,7 @@ class GumbelPlanner(nn.Module):
         info = {
             "kl_shift": kl_shift,
             "snr": snr_s.squeeze(1),
+            "need_sw": need_sw,
             "v_mix": v_mix.squeeze(1),
             "best_q": best_q,
             "q_std": best_std,
@@ -711,7 +742,9 @@ class GumbelPlanner(nn.Module):
         }
         return lg_plan, info
 
-    def enable_cuda_graph(self, batch_size: int = 24, dtype: torch.dtype = torch.bfloat16) -> None:
+    def enable_cuda_graph(
+        self, batch_size: int = 24, dtype: torch.dtype = torch.bfloat16, with_held_stick: bool = False
+    ) -> None:
         """Capture a static CUDA Graph for fixed RT fleet batch size (`N=24`) for ~0.36 ms execution."""
         dev = next(self.net.parameters()).device
         if dev.type != "cuda":
@@ -720,22 +753,24 @@ class GumbelPlanner(nn.Module):
             self._ensure_cache(dev, dtype)
             static_h = torch.zeros(batch_size, int(self.net.d), device=dev, dtype=dtype)
             static_lg = torch.zeros(batch_size, self.na + 1, device=dev, dtype=torch.float32)
+            static_held = torch.zeros(batch_size, device=dev, dtype=torch.long) if with_held_stick else None
             stream = torch.cuda.Stream(device=dev)
             stream.wait_stream(torch.cuda.current_stream(dev))
             with torch.no_grad(), torch.cuda.stream(stream):
                 for _ in range(5):
-                    self._plan_core(static_h, static_lg)
+                    self._plan_core(static_h, static_lg, held_stick=static_held)
             torch.cuda.current_stream(dev).wait_stream(stream)
             cg = torch.cuda.CUDAGraph()
             with torch.no_grad(), torch.cuda.graph(cg, stream=stream):
-                out_lg, out_info = self._plan_core(static_h, static_lg)
+                out_lg, out_info = self._plan_core(static_h, static_lg, held_stick=static_held)
             torch.cuda.synchronize(dev)
         self._cg = cg
         self._cg_n = int(batch_size)
         self._cg_dtype = dtype
         self._cg_dev = dev
         self._cg_c_scale = float(self.cfg.c_scale)
-        self._cg_in = (static_h, static_lg)
+        self._cg_has_held = bool(with_held_stick)
+        self._cg_in = (static_h, static_lg, static_held)
         self._cg_out = (out_lg, out_info)
 
     @torch.no_grad()
@@ -747,6 +782,7 @@ class GumbelPlanner(nn.Module):
         *,
         dtype: torch.dtype = torch.bfloat16,
         gen: torch.Generator | None = None,
+        held_stick: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run 2-ply Gumbel world-model search and return `(improved_logits, info)`."""
         dev = h.device
@@ -762,10 +798,13 @@ class GumbelPlanner(nn.Module):
             and eff_dtype == self._cg_dtype
             and dev == self._cg_dev
             and float(self.cfg.c_scale) == self._cg_c_scale
+            and self._cg_has_held == (held_stick is not None)
         ):
             with torch.cuda.device(dev):
                 self._cg_in[0].copy_(h.to(eff_dtype))
                 self._cg_in[1].copy_(lg.float())
+                if held_stick is not None and self._cg_in[2] is not None:
+                    self._cg_in[2].copy_(held_stick.long())
                 self._cg.replay()
                 return self._cg_out[0].clone(), {k: v.clone() for k, v in self._cg_out[1].items()}
 
@@ -774,7 +813,7 @@ class GumbelPlanner(nn.Module):
             # Draw disjoint Gumbel noise slices for stick root sampling [0:stick_n] and halving [stick_n:stick_n+k_root]
             u = torch.rand(h.shape[0], self.stick_n + self.cfg.k_root, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
             gumbel_noise = -self.cfg.gumbel_scale * torch.log(-torch.log(u))
-        return self._plan_core(h, lg, sc=sc, gumbel_noise=gumbel_noise)
+        return self._plan_core(h, lg, sc=sc, gumbel_noise=gumbel_noise, held_stick=held_stick)
 
     @torch.no_grad()
     def score_branches(
@@ -891,11 +930,13 @@ class SearchModule(nn.Module):
         plan_scale: float = 1.0,
         enable_cg: bool = False,
         dtype: torch.dtype | None = None,
+        held_stick: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del th, blk_streak
         planner = self.get_planner(net, action_mask=action_mask)
         planner.cfg.c_scale = float(self.cfg.c_scale) * float(plan_scale)
         eff_dtype = dtype or (torch.bfloat16 if h.device.type == "cuda" else torch.float32)
+        has_held = held_stick is not None
         if enable_cg and h.device.type == "cuda" and sc is None and planner.cfg.gumbel_scale == 0.0:
             if (
                 planner._cg is None
@@ -903,9 +944,10 @@ class SearchModule(nn.Module):
                 or planner._cg_dtype != eff_dtype
                 or planner._cg_dev != h.device
                 or planner._cg_c_scale != float(planner.cfg.c_scale)
+                or planner._cg_has_held != has_held
             ):
-                planner.enable_cuda_graph(batch_size=h.shape[0], dtype=eff_dtype)
-        return planner.plan(h, lg, sc=sc, dtype=eff_dtype)
+                planner.enable_cuda_graph(batch_size=h.shape[0], dtype=eff_dtype, with_held_stick=has_held)
+        return planner.plan(h, lg, sc=sc, dtype=eff_dtype, held_stick=held_stick)
 
 
 # ---------------------------------------------------------------------------

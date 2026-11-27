@@ -405,8 +405,10 @@ class ReturnScale(nn.Module):
 
 
 class PrimalDual(nn.Module):
-    ALPHA_MIN = 0.05
-    ALPHA_B_MIN = 0.08
+    ALPHA_S_MIN = 0.08
+    ALPHA_B_MIN = 0.12
+    ALPHA_SW_MIN = 0.08
+    ALPHA_MIN = ALPHA_S_MIN
     ALPHA_REF_MAX = 1.0
     BETA_BTN_MAX = 0.15
 
@@ -428,7 +430,7 @@ class PrimalDual(nn.Module):
 
     @property
     def alpha_s(self):
-        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_s)).clamp(min=self.ALPHA_MIN, max=50.0)
+        return (self.ALPHA_S_MIN + F.softplus(self.raw_alpha_s)).clamp(min=self.ALPHA_S_MIN, max=50.0)
 
     @property
     def alpha_b(self):
@@ -436,7 +438,7 @@ class PrimalDual(nn.Module):
 
     @property
     def alpha_sw(self):
-        return (self.ALPHA_MIN + F.softplus(self.raw_alpha_sw)).clamp(min=self.ALPHA_MIN, max=50.0)
+        return (self.ALPHA_SW_MIN + F.softplus(self.raw_alpha_sw)).clamp(min=self.ALPHA_SW_MIN, max=50.0)
 
     @property
     def alpha_ref(self):
@@ -493,6 +495,12 @@ class L2InitAdamW(torch.optim.AdamW):
         super().__init__(params, lr=lr, betas=betas, eps=eps, weight_decay=0.0)
         self.l2_wd = weight_decay
         self.init_params = {p: p0.detach().clone() for p, p0 in init_params.items()} if init_params else {}
+        # Never shrink unanchored 2D+ parameters toward 0.0 (e.g. resumed/warm-started checkpoints with init_seed=None):
+        # snapshot initial theta_0 cleanly for any 2D+ parameter not already provided in init_params.
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim >= 2 and p not in self.init_params:
+                    self.init_params[p] = p.detach().clone()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -506,13 +514,13 @@ class L2InitAdamW(torch.optim.AdamW):
                 if p.ndim < 2 or not p.requires_grad:
                     continue
                 p0 = self.init_params.get(p)
-                if p0 is not None:
-                    if p0.device != p.device or p0.dtype != p.dtype:
-                        p0 = p0.to(device=p.device, dtype=p.dtype)
-                        self.init_params[p] = p0
-                    p.add_(p0 - p, alpha=lr * wd)
-                else:
-                    p.mul_(1.0 - lr * wd)
+                if p0 is None:
+                    p0 = p.detach().clone()
+                    self.init_params[p] = p0
+                if p0.device != p.device or p0.dtype != p.dtype:
+                    p0 = p0.to(device=p.device, dtype=p.dtype)
+                    self.init_params[p] = p0
+                p.add_(p0 - p, alpha=lr * wd)
         return loss
 
 
@@ -1183,12 +1191,13 @@ class Net(nn.Module):
 
     @torch.no_grad()
     def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None,
-             spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False):
+             spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False, held_stick=None):
         h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if (spatial is not None and self.spatial_roll is not None and spatial[0] is not None) else h
         if self.search is not None:
             if hasattr(self.search, "get_planner"):
                 lg_p, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc,
-                                         action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg)
+                                         action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg,
+                                         held_stick=held_stick)
                 return cap_logits(lg_p, self.stick_n, self.logit_cap), info
             return self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc)
         N, dev = h_r.shape[0], h_r.device
@@ -2126,13 +2135,24 @@ def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
             (ded_s > 0) | (hrt_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)
             | ((prg_s <= 0) & (went_s <= 0))
         )
-        good_idx = torch.nonzero(good_mask, as_tuple=True)[0]
-        bad_idx = torch.nonzero(bad_mask, as_tuple=True)[0]
-        if len(good_idx) == 0 or len(bad_idx) == 0:
+        # Universal H6 depth & visual-context guard: transient progress (`went > 0`) in an earlier stage
+        # (e.g. safe early corridor/foyer) NEVER teaches the state-preference model that an earlier stage
+        # beats a deeper stage (`rung_end[w] >= rung_end[l]`, trivially True when no ladder exists / rung==0),
+        # and at equal depth only beats passive/hurt losers from a matched visual context (cos >= 0.45).
+        rung_end = bt["rung"][:, P + T].float() if "rung" in bt else torch.zeros(B, device=dev)
+        emb0 = Reader.see(bt["tok"][:, P]).float()
+        sim_mat = emb0 @ emb0.T
+        depth_ok = rung_end[:, None] >= rung_end[None, :]
+        degraded_j = (ded_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)
+        ctx_or_deeper = (sim_mat >= 0.45) | (rung_end[:, None] > rung_end[None, :]) | degraded_j[None, :]
+        pair_ok = (obj_win[:, None] & bad_mask[None, :]) | (prog_win[:, None] & bad_mask[None, :] & depth_ok & ctx_or_deeper)
+        ia, ib = torch.nonzero(pair_ok, as_tuple=True)
+        if len(ia) == 0:
             return h.sum() * 0.0, {}
-        n_p = min(len(good_idx) * len(bad_idx), 16)
-        ia = good_idx[torch.arange(n_p, device=dev) % len(good_idx)]
-        ib = bad_idx[(torch.arange(n_p, device=dev) // len(good_idx) + torch.arange(n_p, device=dev)) % len(bad_idx)]
+        if len(ia) > 16:
+            sel = torch.linspace(0, len(ia) - 1, 16, device=dev).long()
+            ia, ib = ia[sel], ib[sel]
+        n_p = len(ia)
         # Stronger label when separating objective or death vs mild hurt/stuck/passive
         strong = (obj_s[ia] > 0) | (ded_s[ib] > 0)
         y = torch.where(strong, torch.full((n_p,), 2.0, device=dev), torch.full((n_p,), 1.0, device=dev))

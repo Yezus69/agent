@@ -89,25 +89,34 @@ def carry_opt(saved, opt, net=None, old_keys=None):
     return len(state)
 
 
-def make_init_params(net):
+def make_init_params(net, saved=None):
     seed = net.cfg.get("init_seed")
-    if seed is None:
-        return None
-    ref = Net(
-        net.cfg["size"], net.cfg["ctx"], net.cfg.get("button_floor", 0.01),
-        stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc,
-        with_where=net.cfg.get("with_where", True),
-        qk_norm=net.cfg.get("qk_norm", True),
-        legacy_norm=net.cfg.get("legacy_norm", False),
-        logit_cap=net.cfg.get("logit_cap", 12.0),
-        init_seed=seed,
-        spatial=net.cfg.get("spatial", False),
-        quasimetric=net.cfg.get("quasimetric", False),
-        pref_ens=net.cfg.get("pref_ens", False),
-        search=net.cfg.get("search", False),
-    )
-    ref_sd = dict(ref.named_parameters())
-    return {p: ref_sd[k].detach().clone() for k, p in net.named_parameters() if k in ref_sd and ref_sd[k].shape == p.shape and p.ndim >= 2}
+    if seed is not None:
+        ref = Net(
+            net.cfg["size"], net.cfg["ctx"], net.cfg.get("button_floor", 0.01),
+            stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc,
+            with_where=net.cfg.get("with_where", True),
+            qk_norm=net.cfg.get("qk_norm", True),
+            legacy_norm=net.cfg.get("legacy_norm", False),
+            logit_cap=net.cfg.get("logit_cap", 12.0),
+            init_seed=seed,
+            spatial=net.cfg.get("spatial", False),
+            quasimetric=net.cfg.get("quasimetric", False),
+            pref_ens=net.cfg.get("pref_ens", False),
+            search=net.cfg.get("search", False),
+        )
+        ref_sd = dict(ref.named_parameters())
+        return {
+            p: (ref_sd[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in ref_sd and ref_sd[k].shape == p.shape else p.detach().clone())
+            for k, p in net.named_parameters() if p.ndim >= 2
+        }
+    # Resumed/warm-started checkpoint with init_seed=None: restore persisted theta_0 anchor when available,
+    # otherwise snapshot the loaded initial parameters so L2InitAdamW NEVER shrinks pretrained weights toward 0.0!
+    saved_init = (saved or {}).get("init_params") or {}
+    return {
+        p: (saved_init[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in saved_init and tuple(saved_init[k].shape) == tuple(p.shape) else p.detach().clone())
+        for k, p in net.named_parameters() if p.ndim >= 2
+    }
 
 
 def _opt_bool(v):
@@ -305,7 +314,8 @@ def _play(a):
         if a.plan > 0:
             with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                 net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else torch.zeros(n, NSC, device=dev),
-                         spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None))
+                         spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None),
+                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long))
         sample(lg_w, gen, net.floor, net.stick_n)
         cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
         if half:
@@ -363,20 +373,26 @@ def _play(a):
                 if plan_m.any():
                     use_cg_all = bool(net.search is not None and a.rt and a.frozen and half)
                     if use_cg_all:
+                        held_t = torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long)
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
-                                                    spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=True)
+                                                    spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan,
+                                                    enable_cg=True, held_stick=held_t)
                         pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
                         lg = lg.clone()
                         lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
-                        since_t = torch.as_tensor(since, device=dev)
-                        haz = p_info.get("haz_pi")
-                        need_sw = pm_t & (((p_info["kl_shift"] > 0.45) & (since_t >= 6)) | ((haz > 0.12) if haz is not None else False))
+                        if "need_sw" in p_info:
+                            need_sw = pm_t & p_info["need_sw"]
+                        else:
+                            since_t = torch.as_tensor(since, device=dev)
+                            haz = p_info.get("haz_pi")
+                            need_sw = pm_t & (((p_info["kl_shift"] > 0.45) & (since_t >= 6)) | ((haz > 0.12) if haz is not None else False))
                         if need_sw.any():
                             lg[need_sw, net.na] += 1.8
                         acc["wm_plan"] += int(need_sw.sum())
                     else:
                         idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
+                        held_p = torch.as_tensor(prev_pad[plan_m, 0], device=dev, dtype=torch.long)
                         sc_p = None if net.search is not None else torch.as_tensor(sc[plan_m], device=dev)
                         sp_p = None if cache.last_spatial is None else (
                             cache.last_spatial[0][idx_p],
@@ -385,12 +401,16 @@ def _play(a):
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
                                                     w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
-                                                    spatial=sp_p, action_mask=action_mask, plan_scale=a.plan)
+                                                    spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
+                                                    held_stick=held_p)
                         lg = lg.clone()
                         lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
-                        since_p = torch.as_tensor(since[plan_m], device=dev)
-                        haz = p_info.get("haz_pi")
-                        need_sw = ((p_info["kl_shift"] > 0.45) & (since_p >= 6)) | ((haz > 0.12) if haz is not None else False)
+                        if "need_sw" in p_info:
+                            need_sw = p_info["need_sw"]
+                        else:
+                            since_p = torch.as_tensor(since[plan_m], device=dev)
+                            haz = p_info.get("haz_pi")
+                            need_sw = ((p_info["kl_shift"] > 0.45) & (since_p >= 6)) | ((haz > 0.12) if haz is not None else False)
                         if need_sw.any():
                             lg[idx_p[need_sw], net.na] += 1.8
                         acc["wm_plan"] += int(need_sw.sum())
@@ -660,7 +680,7 @@ def learn(a):
     mu_scale = 384.0 / net.d
     rates = (a.lr * mu_scale, a.pi_lr * mu_scale, a.v_lr * mu_scale, a.v_lr * mu_scale, a.dual_lr)
     wds = (a.wd, a.wd, a.wd, a.wd, 0.0)
-    init_params = make_init_params(net)
+    init_params = make_init_params(net, saved=s0)
     opt = L2InitAdamW([{"params": g, "lr": lr, "l2_wd": wd} for g, lr, wd in zip(groups, rates, wds, strict=True)], eps=1e-6, weight_decay=a.wd, init_params=init_params)
     resumed = 0
     if "opt" in s0 and not a.fresh_opt:
@@ -755,11 +775,28 @@ def learn(a):
                 sp_gen = SelfOutcomePairs(span=sp_span, stride=max(10, sp_span // 2), seed=a.seed + updates)
                 new_sp, _ = sp_gen.generate_pairs(avail_tapes, n_pairs=96, max_per_tape=160, reader=reader, rng=rng)
                 if new_sp:
-                    self_prefs_pool[:] = new_sp
+                    # Universal H6 visual-context guard for prog_vs_passive: prevent easy early-stage
+                    # went>0 clips (e.g. safe foyer/corridor) from beating unrelated deeper-stage passive clips.
+                    filtered_sp = []
+                    for sp_item in new_sp:
+                        if sp_item.get("source") == "self:prog_vs_passive":
+                            ea = Reader.see(torch.as_tensor(sp_item["tok_a"][:1]))
+                            eb = Reader.see(torch.as_tensor(sp_item["tok_b"][:1]))
+                            if float((ea * eb).sum()) < 0.45:
+                                continue
+                        filtered_sp.append(sp_item)
+                    # Avoid overfitting on a tiny filtered pool: require >=16 diverse pairs (always keep genuine objective wins)
+                    if len(filtered_sp) >= 16:
+                        self_prefs_pool[:] = filtered_sp
+                    else:
+                        self_prefs_pool[:] = [sp_item for sp_item in filtered_sp if sp_item.get("source") == "self:obj_vs_other"]
 
     def state():
-        return {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
-                "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal, "home": home}
+        out_st = {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
+                  "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal, "home": home}
+        if net.cfg.get("init_seed") is None:
+            out_st["init_params"] = {k: opt.init_params[p].detach().cpu() for k, p in named.items() if p in opt.init_params}
+        return out_st
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,

@@ -391,6 +391,92 @@ def test_gumbel_within_state_epistemic_snr_gating():
     assert (lg_lo[:, :17].argmax(dim=-1) == 5).all(), "Low-SNR planner must leave prior argmax untouched!"
 
 
+def test_gumbel_held_action_interrupt_need_sw_falsifier():
+    """Falsifier (v6-fix3 Fix #1): dimensionless epistemic-confidence held-action interrupt `need_sw` MUST:
+    (a) fire (`need_sw == True`) when `held_stick` is a low-value branch (`q_pess_max - q_pess_held > 1.5 * u_s` &
+        `snr >= 1.5`), BOTH when `held_stick` is in top-4 prior sticks AND when `held_stick` is outside top-4;
+    (b) stay `False` when `held_stick` is already the optimal high-value stick (even under high SNR);
+    (c) stay `False` when epistemic uncertainty `u_s` is noisy (`snr < 1.5`), even for a low-value `held_stick`;
+    (d) default cleanly to `False` when `held_stick=None`."""
+    torch.manual_seed(23)
+    net = _DynamicNet(stick_n=17, n_buttons=4, still=8, d=32, r_dim=32).eval()
+    with torch.no_grad():
+        net.roll_in.weight.zero_()
+        net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_()
+        net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_()
+        net.roll.bias_hh.zero_()
+        net.roll_in.bias[4] = 2.0
+        net.roll.bias_ih[32:64].fill_(1.2)
+        net.roll.weight_ih[64 + 0, 2] = 3.0   # stick 2 -> dim 0 (optimal high-value branch)
+        net.roll.weight_ih[64 + 1, 5] = 3.0   # stick 5 -> dim 1 (low-value held branch)
+        net.roll.weight_ih[64 + 2, 0] = 3.0   # stick 0 -> dim 2 (mid branch)
+        net.roll.weight_ih[64 + 3, 1] = 3.0   # stick 1 -> dim 3 (mid branch)
+        net.roll.weight_ih[64 + 4, 3] = 3.0   # stick 3 -> dim 4 (mid branch)
+        net.out.weight.zero_()
+        net.out.bias.fill_(-6.0)
+        for g in net.guess:
+            g[2].weight.zero_()
+            g[2].bias.zero_()
+
+    def make_qe(head_noise_sd: float) -> EpistemicQEnsemble:
+        qe = EpistemicQEnsemble(r_dim=32, k_heads=6, hidden=32, prior_hidden=16, prior_scale=0.0).eval()
+        with torch.no_grad():
+            qe.n_s.weight.fill_(1.0)
+            qe.n_d.weight.fill_(1.0)
+            qe.ens.w1.zero_(); qe.ens.b1.zero_(); qe.ens.w2.zero_(); qe.ens.b2.zero_()
+            pat = torch.tensor([-1.5, -0.9, -0.3, +0.3, +0.9, +1.5])
+            pat = pat / pat.std()
+            qe.ens.w1[:, 0, 0] = 1.0   # dim 0 (stick 2) -> positive value
+            qe.ens.w2[:, 0, 0] = 0.25
+            qe.ens.w1[:, 1, 1] = 1.0   # dim 1 (stick 5) -> negative value
+            qe.ens.w2[:, 1, 0] = -0.25
+            qe.ens.b2[:, 0, 0] = head_noise_sd * pat
+        return qe
+
+    N = 4
+    h = torch.zeros(N, 32)
+    lg = torch.full((N, 17 + 4 + 1), -2.0)
+    lg[:, 5] = 1.0   # prior favors low-value stick 5 (inside top-4)
+    lg[:, 2] = 0.5   # optimal escape stick 2
+    lg[:, 0] = 0.2
+    lg[:, 1] = 0.1
+    lg[:, 3] = 0.0
+
+    p_hi = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=0.005), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0))
+
+    # (a1) Low-value held_stick=5 (in top-4) + high SNR -> MUST interrupt (need_sw == True)!
+    held_bad = torch.full((N,), 5, dtype=torch.long)
+    lg_out, info_bad = p_hi.plan(h, lg, dtype=torch.float32, held_stick=held_bad)
+    assert (info_bad["snr"] >= 1.5).all()
+    assert info_bad["need_sw"].all(), f"Expected need_sw=True for low-value held stick 5, got {info_bad['need_sw']}"
+    assert (lg_out[:, :17].argmax(dim=-1) == 2).all()
+
+    # (a2) Low-value held_stick=5 OUTSIDE top-4 prior sticks -> MUST still be included & trigger need_sw == True!
+    lg_out4 = lg.clone()
+    lg_out4[:, 5] = -6.0  # force stick 5 well outside top-4 prior sticks [2, 0, 1, 3]
+    _, info_out4 = p_hi.plan(h, lg_out4, dtype=torch.float32, held_stick=held_bad)
+    assert (info_out4["snr"] >= 1.5).all()
+    assert info_out4["need_sw"].all(), "Held stick outside top-4 must still be scored and trigger need_sw!"
+
+    # (b) Optimal held_stick=2 + high SNR -> MUST NOT interrupt (need_sw == False)!
+    held_opt = torch.full((N,), 2, dtype=torch.long)
+    _, info_opt = p_hi.plan(h, lg, dtype=torch.float32, held_stick=held_opt)
+    assert (info_opt["snr"] >= 1.5).all()
+    assert (~info_opt["need_sw"]).all(), f"Optimal held stick 2 must not trigger need_sw, got {info_opt['need_sw']}"
+
+    # (c) Noisy WM (high u_s => snr < 1.5) with low-value held_stick=5 -> MUST stay quiet (need_sw == False)!
+    p_lo = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=1.2), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0))
+    _, info_noisy = p_lo.plan(h, lg, dtype=torch.float32, held_stick=held_bad)
+    assert (info_noisy["snr"] < 1.5).all()
+    assert (~info_noisy["need_sw"]).all(), f"Noisy WM (snr < 1.5) must keep need_sw=False, got {info_noisy['need_sw']}"
+
+    # (d) Omitting held_stick defaults cleanly to False
+    _, info_none = p_hi.plan(h, lg, dtype=torch.float32)
+    assert (~info_none["need_sw"]).all()
+
+
 # ---------------------------------------------------------------------------
 # 5. Adversarial OOD Hallucination Rejection Falsifier
 # ---------------------------------------------------------------------------
@@ -663,19 +749,22 @@ def test_real_leg2_rt_latency_under_1ms_and_ood_epistemic_separation():
     lg_eager, info_eager = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
     assert lg_eager.shape == (N_RT, STICK + NB + 1) and torch.isfinite(lg_eager).all()
 
-    # CUDA Graph capture for fixed N=24 RT fleet & exact numerical parity check
-    planner.enable_cuda_graph(batch_size=N_RT, dtype=torch.bfloat16)
-    lg_cg, _ = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
-    assert (lg_eager - lg_cg).abs().max().item() < 1e-4
+    # CUDA Graph capture for fixed N=24 RT fleet (with held_stick) & exact numerical parity check
+    held_rt = torch.randint(0, STICK, (N_RT,), device=dev)
+    lg_eager_h, info_eager_h = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt)
+    planner.enable_cuda_graph(batch_size=N_RT, dtype=torch.bfloat16, with_held_stick=True)
+    lg_cg, info_cg = planner.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt)
+    assert (lg_eager_h - lg_cg).abs().max().item() == 0.0
+    assert torch.equal(info_eager_h["need_sw"], info_cg["need_sw"])
 
     # Benchmark 300 iterations
     for _ in range(30):
-        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt)
     torch.cuda.synchronize(dev)
     times_ms = []
     for _ in range(300):
         t0 = time.perf_counter()
-        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16)
+        planner.plan(h_rt, lg_rt, dtype=torch.bfloat16, held_stick=held_rt)
         torch.cuda.synchronize(dev)
         times_ms.append((time.perf_counter() - t0) * 1000.0)
     p50 = float(np.median(times_ms))
