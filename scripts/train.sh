@@ -22,21 +22,20 @@ core_dir="runs/core/one"
 if [ "$game" != "sm64" ]; then
   core_dir="runs/core/one/$game"
 fi
-kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; hints=${HINTS:-$core_dir/hints}; prefs=${PREFS:-$core_dir/prefs}; critiques=${CRITIQUES:-$core_dir/critiques}
-mkdir -p "$run/pool" "$kept" "$places" "$front" "$hints" "$prefs" "$critiques"
+kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; hints=${HINTS:-$core_dir/hints}; prefs=${PREFS:-$core_dir/prefs}
+mkdir -p "$run/pool" "$kept" "$places" "$front" "$hints" "$prefs"
 [ -e "$run/pool/kept" ] || ln -s "$(realpath "$kept")" "$run/pool/kept"
 [ -e "$run/pool/places" ] || ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
 [ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
 [ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
-[ -e "$run/pool/critiques" ] || ln -s "$(realpath "$critiques")" "$run/pool/critiques"
 film=(--archive 20 --archive-size 320)
 lineage_args=()
 if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/lineage.sav"
   lineage_args=(--lineage "$run/lineage.sav")
 fi
-v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 1 --dream-v7 1}})
+v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 0 --dream-v7 0}})
 portfolio=${PORTFOLIO:-0}
 actor_exploit_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 0 --frontier 0 --goal-steer 0.35)
 actor_explore_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 0 --frontier 0 --goal-steer 0.35)

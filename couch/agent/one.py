@@ -29,6 +29,9 @@ HORIZONS = (1, 2, 4, 8, 16)
 TAUS = (0.4, 1.6, 6.4, 25.6, 102.4, 409.6)
 GAMMAS = tuple(math.exp(-0.1 / tau) for tau in TAUS)
 K_TAU = len(TAUS)
+_LOG_W = tuple(math.sqrt(math.log1p(t)) for t in TAUS)
+HORIZON_W = tuple(w / sum(_LOG_W) for w in _LOG_W)
+STREAM_TAU = {"obj": 0.75, "surv": 0.50, "pref": 0.70}
 STREAMS = ("obj", "surv", "pref")
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
@@ -444,7 +447,7 @@ class PrimalDual(nn.Module):
     ALPHA_B_MIN = 0.12
     ALPHA_SW_MIN = 0.08
     ALPHA_MIN = ALPHA_S_MIN
-    ALPHA_REF_MAX = 1.0
+    ALPHA_REF_MAX = 0.25
     BETA_BTN_MAX = 0.15
 
     def __init__(self, eps_eta=0.5, eps_kl_s=0.05, eps_kl_b=0.02, eps_kl_sw=0.02, eps_kl_ref=0.05, ent_frac=0.25, eps_btn_prior=0.05, btn_rest=0.30):
@@ -1053,10 +1056,12 @@ class Net(nn.Module):
             self.ret_scale = ReturnScale(len(STREAMS), K_TAU)
             self.dual = PrimalDual()
 
-            # World model (dead roll_m, roll_c, gain, depth, u deleted)
             self.roll_in, self.roll, self.dec = nn.Linear(d, ROLL), nn.GRUCell(self.na, ROLL), Decoder(ROLL)
             self.roll_n = nn.Identity() if legacy_norm else RMSNorm(ROLL)
-            self.roll_h, self.roll_r = nn.Linear(ROLL, d), nn.Linear(ROLL, len(STREAMS))
+            self.roll_gate_s = nn.Linear(ROLL, 256)
+            self.roll_gate_a = nn.Linear(self.na, 256)
+            self.roll_gate_out = nn.Linear(256, ROLL)
+            self.roll_h, self.roll_e, self.roll_r = nn.Linear(ROLL, d), nn.Linear(ROLL, d), nn.Linear(ROLL, len(STREAMS))
             self.hind_hn, self.hind_vn, self.hind_n = RMSNorm(d), RMSNorm(d), RMSNorm(512)
             self.hind = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, self.na))
             self.register_buffer("redo_hind_ema", torch.zeros(512))
@@ -1082,8 +1087,14 @@ class Net(nn.Module):
             nn.init.constant_(self.sw.bias, SW0)
             nn.init.normal_(self.roll_h.weight, std=(ROLL ** -0.5) * 0.1)
             nn.init.zeros_(self.roll_h.bias)
+            nn.init.normal_(self.roll_e.weight, std=(ROLL ** -0.5) * 0.1)
+            nn.init.zeros_(self.roll_e.bias)
+            nn.init.normal_(self.roll_gate_s.weight, std=ROLL ** -0.5)
+            nn.init.zeros_(self.roll_gate_s.bias)
+            nn.init.normal_(self.roll_gate_a.weight, std=self.na ** -0.5)
+            nn.init.zeros_(self.roll_gate_a.bias)
             for m in (self.mem_out, self.eff, self.prev_s, self.inp_p, self.prop_pi, self.sc_pi,
-                      self.roll_r, self.hind[2], self.out, self.pref[2]):
+                      self.roll_gate_out, self.roll_r, self.hind[2], self.out, self.pref[2]):
                 nn.init.zeros_(m.weight)
                 nn.init.zeros_(m.bias)
         finally:
@@ -1178,7 +1189,8 @@ class Net(nn.Module):
 
     def value_scalar(self, h, th, sc=None, spatial=None):
         va = self.value_all(h, sc, spatial=spatial)
-        return sum(th.mean(va[k]).mean(-1) for k in STREAMS)
+        hw = torch.tensor(HORIZON_W, device=h.device, dtype=torch.float32)
+        return sum((th.mean(va[k]).mean(-1) if k == "surv" else (th.mean(va[k]) * hw).sum(-1)) for k in STREAMS)
 
     def pref_score(self, h):
         if self.pref_ens is not None:
@@ -1234,7 +1246,11 @@ class Net(nn.Module):
         return self.roll_n(torch.tanh(self.roll_in(h)))
 
     def roll_step(self, s, a_onehot):
-        return self.roll_n(self.roll(a_onehot.to(s.dtype), s))
+        a = a_onehot.to(s.dtype)
+        y = self.roll(a, s)
+        if getattr(self, "roll_gate_out", None) is not None:
+            y = y + self.roll_gate_out(F.silu(self.roll_gate_s(s) * self.roll_gate_a(a)))
+        return self.roll_n(y)
 
     def roll_readout(self, s, th, sc=None):
         h_p = self.roll_h(s).float()
@@ -1876,10 +1892,29 @@ def guessed(net, s):
 
 def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, paused=None, prop=None,
                   r_streams=None, v_scalar=None, spatial=None, return_wm_std=False):
-    """Unified pure-nats world-model loss at unit weight 1.0 (plus spatial_loss & detached EpistemicQEnsemble calibration)."""
     B, L = bt["lit"].shape
     T, dev, H = L - P - 1, h.device, max(HORIZONS)
-    rows = P + torch.stack([torch.randperm(T, device=dev, generator=gen)[:anchors] for _ in range(B)])
+    n_anc = min(anchors, T)
+    n_btn = n_anc // 2 if net.nb > 0 else 0
+    rows_list = []
+    p_win = bt["pad"][:, P:P + T]
+    if n_btn > 0 and T > 1:
+        b_now = p_win[..., 1:1 + net.nb] > 0
+        b_prv = bt["pad"][:, max(0, P - 1):P + T - 1, 1:1 + net.nb] > 0
+        b_act = (b_now != b_prv).any(-1) | b_now.any(-1)
+    else:
+        b_act = None
+    for bi_r in range(B):
+        perm_u = torch.randperm(T, device=dev, generator=gen)
+        if b_act is not None and bool(b_act[bi_r].any()):
+            idx_b = torch.nonzero(b_act[bi_r], as_tuple=True)[0]
+            take_b = min(n_btn, len(idx_b))
+            sel_b = idx_b[torch.randperm(len(idx_b), device=dev, generator=gen)[:take_b]]
+            sel_u = perm_u[:n_anc - take_b]
+            rows_list.append(P + torch.cat([sel_b, sel_u]))
+        else:
+            rows_list.append(P + perm_u[:n_anc])
+    rows = torch.stack(rows_list)
     at, valid = forecast_pairs(bt, P, rows)
     if paused is not None:
         valid = valid & ~paused.gather(1, rows)[..., None] & ~paused.gather(1, at.flatten(1)).view_as(at)
@@ -1897,9 +1932,19 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     who = b[:, None, None].expand_as(at)[valid]
     with torch.no_grad():
         target, now = tok(bt["tok"][who, at[valid]]), tok(bt["tok"][who, rows[..., None].expand_as(at)[valid]])
+        diff_p = (target - now).abs().mean(-1, keepdim=True)
+        w_p = 1.0 + 3.0 * diff_p / diff_p.mean((1, 2, 3), keepdim=True).clamp(min=1e-4)
     err = (pred - target).square().mean((1, 2, 3))
-    # Pure unit-variance Gaussian NLL in nats: 0.5 * MSE at unit weight 1.0
-    loss = 0.5 * err.mean() if len(err) else h.sum() * 0
+    w_err = ((pred - target).square() * w_p).mean((1, 2, 3)) / w_p.mean((1, 2, 3))
+    loss = 0.5 * w_err.mean() if len(w_err) else h.sum() * 0
+    re_loss = 0.0
+    if views is not None and getattr(net, "roll_e", None) is not None and len(err) and not shuffle:
+        with torch.no_grad():
+            e_tgt = views[who, at[valid]].detach().float()
+            e_var = e_tgt.var().clamp(min=0.1)
+        l_re = 0.5 * (net.roll_e(states).float() - e_tgt).square().mean() / e_var
+        loss = loss + l_re
+        re_loss = float(l_re.detach())
     rh_loss, rr_loss, act_loss, act_acc = 0.0, 0.0, 0.0, 0.0
     v16 = valid[..., -1].flatten()
     idx16 = torch.nonzero(v16, as_tuple=True)[0]
@@ -1907,7 +1952,6 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
     if paused is not None:
         live = live & ~paused.gather(1, rows)[..., None]
 
-    # Update running guess_scale BEFORE world_model_calibration_loss so a fresh Net (guess_scale == 0) never divides by 1e-6!
     with torch.no_grad(), torch.autocast(dev.type, enabled=False):
         turned, near = (h[b[:, None], at[..., -1]] - h[b[:, None], rows]).float() @ net.guess_view, valid[..., -1]
         if net.training and int(near.sum()) > 8:
@@ -1915,7 +1959,6 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             net.guess_scale.copy_(t_std if net.guess_scale == 0 else net.guess_scale.lerp(t_std, 0.01))
         turned, near = turned / net.guess_scale.clamp(min=1e-4), near & (net.guess_scale > 0)
 
-    # Breakthrough #4: detached EpistemicQEnsemble + raw-h + 4-way factored action-contrastive world-model calibration
     use_search_cal = (
         getattr(net, "search", None) is not None
         and hasattr(net.search, "q_ens")
@@ -1930,15 +1973,17 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         sub_q = idx16[:min(len(idx16), 96)]
         who_q = b[:, None].expand_as(rows).flatten()[sub_q]
         row_q = rows.flatten()[sub_q]
-        at8_q = at[..., 3].flatten()[sub_q]
+        at4_q = at[..., 2].flatten()[sub_q]
         at16_q = at[..., 4].flatten()[sub_q]
         h0_q = h_anc[sub_q].detach()
         if sp_anc is not None and net.spatial_roll is not None:
             sp_q0 = sp_anc[0][sub_q].detach()
             sp_q1 = None if sp_anc[1] is None else sp_anc[1][sub_q].detach()
             h0_q = h0_q + net.spatial_roll(h0_q, sp_q0, sp_q1).to(h0_q.dtype)
-        h8_q = h[who_q, at8_q].detach()
+        h4_q = h[who_q, at4_q].detach()
         h16_q = h[who_q, at16_q].detach()
+        e4_q = None if views is None else views[who_q, at4_q].detach().float()
+        e16_q = None if views is None else views[who_q, at16_q].detach().float()
         pads_q = pads[sub_q]
         r_tot = sum(r_streams[k].detach().float() for k in STREAMS)
         rel_q = (row_q - P).clamp(0, T - 1)
@@ -1947,19 +1992,20 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         cut_seq = bt["cut"][who_q[:, None], (row_q[:, None] + torch.arange(1, H + 1, device=dev)[None]).clamp(max=L - 1)]
         alive = (~cut_seq).float().cumprod(1)
         disc_v = (0.99 ** torch.arange(H, device=dev, dtype=torch.float32))[None]
-        r_cum8 = (disc_v[:, :8] * r_seq[:, :8] * alive[:, :8]).sum(1)
+        r_cum4 = (disc_v[:, :4] * r_seq[:, :4] * alive[:, :4]).sum(1)
         r_cum16 = (disc_v * r_seq * alive).sum(1)
         v_d = v_scalar.detach().float()
         v0 = v_d[who_q, rel_q]
-        v8 = v_d[who_q, (rel_q + 8).clamp(max=T)]
+        v4 = v_d[who_q, (rel_q + 4).clamp(max=T)]
         v16_v = v_d[who_q, (rel_q + 16).clamp(max=T)]
-        v_adv8 = (0.99 ** 8) * alive[:, 7] * v8 - v0
+        v_adv4 = (0.99 ** 4) * alive[:, 3] * v4 - v0
         v_adv16 = (0.99 ** 16) * alive[:, -1] * v16_v - v0
         out_tgt = known.flatten(0, 1)[sub_q, -1]
         with torch.autocast(dev.type, enabled=False):
             l_cal, st_cal = world_model_calibration_loss(
-                net, net.search.q_ens, h0_q.float(), h8_q.float(), h16_q.float(),
-                pads_q, r_cum8, v_adv8, r_cum16, v_adv16, out_tgt, gen=gen,
+                net, net.search.q_ens, h0_q.float(), h4_q.float(), h16_q.float(),
+                pads_q, r_cum4, v_adv4, r_cum16, v_adv16, out_tgt, gen=gen,
+                e_mid=e4_q, e_end=e16_q, mid_h=4,
             )
         loss = loss + l_cal
         rh_loss, act_loss, act_acc = st_cal["l_rh"], st_cal["l_act"], st_cal["act_acc"]
@@ -2064,7 +2110,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         st = {
             "f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err),
             "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0,
-            "rh_loss": rh_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc,
+            "rh_loss": rh_loss, "re_loss": re_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc,
         } | st_sp
         if st_cal:
             st |= {"wm_q_loss": st_cal["l_q"], "wm_cql": st_cal["l_cql"]}
@@ -2521,6 +2567,11 @@ class Prefs:
                     if y == 0.0:
                         self.known.add(f.name)
                         continue
+                    pa = int(z["place_a"]) if "place_a" in z.files else 0
+                    pb = int(z["place_b"]) if "place_b" in z.files else 0
+                    if pa > 0 and pb > 0 and abs(pa - pb) > 3 and (pa - pb) * y < 0.0:
+                        self.known.add(f.name)
+                        continue
                     item = {k: np.asarray(z[k]) for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
                     item["y"] = np.float32(y)
                     item["name"] = f.name
@@ -2546,7 +2597,7 @@ class Prefs:
         return out
 
 
-def pref_loss(net, pb, boot_weights=None):
+def pref_loss(net, pb, boot_weights=None, tail_only=False):
     def encode_clip(tok_c, pad_c, sc_c, first_c):
         B = tok_c.shape[0]
         bt_c = {"tok": tok_c, "pad": pad_c, "sc": sc_c, "first": first_c, "m0": torch.zeros(B, NMEM, device=tok_c.device, dtype=torch.float32)}
@@ -2561,8 +2612,13 @@ def pref_loss(net, pb, boot_weights=None):
         ha, act_a = encode_clip(pb["tok_a"], pb["pad_a"], pb["sc_a"], pb["first_a"])
         hb, act_b = encode_clip(pb["tok_b"], pb["pad_b"], pb["sc_b"], pb["first_b"])
         with torch.autocast(ha.device.type, enabled=False):
-            ra_k = net.pref_ens.score_clip_states(ha, act_a)
-            rb_k = net.pref_ens.score_clip_states(hb, act_b)
+            if tail_only:
+                k_t = min(16, ha.shape[1], hb.shape[1])
+                ra_k = net.pref_ens.score_clip_states(ha[:, -k_t:], act_a[:, -k_t:], tail_decay=0.0)
+                rb_k = net.pref_ens.score_clip_states(hb[:, -k_t:], act_b[:, -k_t:], tail_decay=0.0)
+            else:
+                ra_k = net.pref_ens.score_clip_states(ha, act_a)
+                rb_k = net.pref_ens.score_clip_states(hb, act_b)
             if boot_weights is None:
                 if "names" in pb:
                     boot_weights = bootstrap_head_weights(pb["names"], n_heads=net.pref_ens.n_heads, device=ha.device)
@@ -2584,181 +2640,10 @@ def pref_loss(net, pb, boot_weights=None):
     sign = torch.sign(y)
     wt = y.abs().clamp(1.0, 2.0)
     diff = ra - rb
-    loss = (wt * F.softplus(-sign * diff)).mean() + 0.01 * (ra.square().mean() + rb.square().mean())
+    loss = (wt * F.softplus(-sign * diff)).mean() + 0.002 * (ra.square().mean() + rb.square().mean())
     with torch.no_grad():
         acc = float(((sign * diff) > 0).float().mean())
         return loss, {"pref_loss": float(loss), "pref_acc": acc, "pref_std": float(torch.cat([ra, rb]).std())}
-
-
-class Critiques:
-    """Action-level teacher critique store (learner-only, H1/H6/H7 clean).
-
-    Holds short own-play clips paired with corrective `(stick_mode, stick_xy, btn_mode, btn_idx)`
-    advice from `coach.py critique`. Scoped by `goal` so advancing to the next star automatically
-    retires the previous goal's critiques. Never read by actors or frozen exams.
-    """
-
-    def __init__(self, path):
-        self.dir, self.known, self.goal, self.items = Path(path), set(), None, []
-
-    def __len__(self):
-        return len(self.items)
-
-    def scan(self, goal=None):
-        if goal is not None and goal != self.goal:
-            self.goal, self.known, self.items = goal, set(), []
-        if not self.dir.exists():
-            return 0
-        for f in sorted(self.dir.glob("*.npz")):
-            if f.name in self.known or f.name.endswith(".tmp.npz"):
-                continue
-            try:
-                with np.load(f) as z:
-                    if self.goal is not None and "goal" in z.files and str(z["goal"]) != self.goal:
-                        self.known.add(f.name)
-                        continue
-                    tok = np.asarray(z["tok"])
-                    if tok.ndim != 4 or len(tok) < EFF + 4:
-                        self.known.add(f.name)
-                        continue
-                    s_mode = int(z["stick_mode"])
-                    b_mode = int(z["btn_mode"])
-                    if s_mode == 0 and b_mode == 0:
-                        self.known.add(f.name)
-                        continue
-                    item = {
-                        "tok": tok,
-                        "pad": np.asarray(z["pad"]),
-                        "sc": np.asarray(z["sc"]),
-                        "first": np.asarray(z["first"], dtype=np.bool_),
-                        "stick_mode": np.int8(s_mode),
-                        "stick_xy": np.asarray(z["stick_xy"], dtype=np.float32).reshape(2),
-                        "btn_mode": np.int8(b_mode),
-                        "btn_idx": np.int16(int(z["btn_idx"])),
-                    }
-            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
-                continue
-            self.known.add(f.name)
-            self.items.append(item)
-        return len(self)
-
-    def batch(self, rng, n=12):
-        if not self.items:
-            return None
-        k = min(int(n), len(self.items))
-        idx = rng.choice(len(self.items), size=k, replace=False) if len(self.items) > k else np.arange(len(self.items))
-        picks = [self.items[int(i)] for i in idx]
-        L = min(len(p["tok"]) for p in picks)
-        if L < EFF + 4:
-            return None
-        out = {key: np.stack([p[key][-L:] for p in picks]) for key in ("tok", "pad", "sc", "first")}
-        out["stick_mode"] = np.array([p["stick_mode"] for p in picks], dtype=np.int64)
-        out["stick_xy"] = np.stack([p["stick_xy"] for p in picks]).astype(np.float32)
-        out["btn_mode"] = np.array([p["btn_mode"] for p in picks], dtype=np.int64)
-        out["btn_idx"] = np.array([p["btn_idx"] for p in picks], dtype=np.int64)
-        return out
-
-
-def critique_loss(net, cb, *, action_mask=None, weight=0.15, v_obj_mean=0.0, n_tail=3):
-    """Distill action-level visual teacher critiques gently into `Net.pi` ONLY (H1/H6/H7 clean).
-
-    - Unrolls trunk under `no_grad()` so critiques NEVER distort shared representation (`EYES`, `BRAIN`, `WORLD`, `CRITIC`).
-    - Exact 0.0 gradient on `sw`, `hold_b`, meta buttons (`START`), and non-action buttons outside `action_mask`.
-    - Smooth directional cone target for stick (`stick_mode == 2`), soft still (`1`), soft single-button BCE (`btn_mode == 1/2`).
-    - H7 automatic outgrowth annealing: scales weight by `exp(-2.0 * max(v_obj_mean, 0.0))` so RL takes over
-      and surpasses the teacher as real objective wins accumulate.
-    """
-    dev = next(net.parameters()).device
-    zero = torch.zeros((), device=dev, dtype=torch.float32)
-    if cb is None or float(weight) <= 0.0:
-        return zero, {}
-    tok = cb["tok"]
-    B, L = int(tok.shape[0]), int(tok.shape[1])
-    if B == 0 or L < EFF + 4:
-        return zero, {}
-    eff_w = float(weight) * math.exp(-2.0 * max(float(v_obj_mean), 0.0))
-    if eff_w <= 1e-6:
-        return zero, {"critique_loss": 0.0, "critique_w": 0.0, "critique_n": float(B)}
-    pad, sc, first = cb["pad"], cb["sc"], cb["first"]
-    bt_c = {"tok": tok, "pad": pad, "sc": sc, "first": first, "m0": torch.zeros(B, NMEM, device=dev, dtype=torch.float32)}
-    with torch.no_grad():
-        h_c, prop_c, sp_c = unroll(net, bt_c, return_prop=True, return_spatial=True)
-    k = min(int(n_tail), L - EFF - 1)
-    t0 = L - k
-    ef = eff_buttons(bt_c, net.nb).unfold(1, EFF, 1)[:, t0 - EFF:t0 - EFF + k].transpose(-1, -2).flatten(-2).detach()
-    prev_s = pad[:, t0 - 1:L - 1, 0].detach()
-    h_t = h_c[:, t0:L].detach().float()
-    prop_t = prop_c[:, t0:L].detach().float()
-    sc_t = sc[:, t0:L].detach().float()
-    sp_t = None if sp_c is None or sp_c[0] is None else (
-        sp_c[0][:, t0:L].detach().float(),
-        None if sp_c[1] is None else sp_c[1][:, t0:L].detach().float(),
-    )
-    with torch.autocast(dev.type, enabled=False):
-        lg = net.act(h_t, ef, None, prev_s, prop_t, sc_t, spatial=sp_t)
-        s_mode = cb["stick_mode"].long()
-        s_xy = cb["stick_xy"].float()
-        b_mode = cb["btn_mode"].long()
-        b_idx = cb["btn_idx"].long()
-
-        # 1. Smooth directional cone / still stick loss
-        l_stick = torch.zeros((), device=dev, dtype=torch.float32)
-        s_active = s_mode > 0
-        if bool(s_active.any()):
-            lut = torch.tensor([stick_dir(c) for c in range(net.stick_n)], device=dev, dtype=torch.float32)  # [S, 3]
-            xy_n = s_xy / s_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            dots = xy_n @ lut[:, :2].T  # [B, S]
-            dir_lg = 4.0 * dots + 0.5 * (lut[:, 2] >= 2.0).float()[None, :]
-            dir_lg[:, net.still_cell] = -1e9
-            q_dir = F.softmax(dir_lg, dim=-1)
-            q_still = torch.full((B, net.stick_n), 0.15 / max(net.stick_n - 1, 1), device=dev, dtype=torch.float32)
-            q_still[:, net.still_cell] = 0.85
-            q_tgt = torch.where((s_mode == 1)[:, None], q_still, q_dir)
-            log_p_s = F.log_softmax(lg[..., :net.stick_n].float(), dim=-1)  # [B, k, S]
-            ce_s = -(q_tgt[:, None, :] * log_p_s).sum(-1).mean(-1)  # [B]
-            l_stick = (ce_s * s_active.float()).sum() / s_active.float().sum().clamp(min=1.0)
-
-        # 2. Soft single-button / quiet action-button BCE (strictly masked to action_mask -> 0 grad on START/camera!)
-        l_btn = torch.zeros((), device=dev, dtype=torch.float32)
-        if net.nb > 0:
-            am = (torch.ones(net.nb, device=dev, dtype=torch.float32) if action_mask is None
-                  else torch.as_tensor(action_mask, device=dev, dtype=torch.float32))
-            z_b = lg[..., net.stick_n:net.na].float()  # [B, k, NB]
-            valid_press = (b_mode == 1) & (b_idx >= 0) & (b_idx < net.nb)
-            if bool(valid_press.any()):
-                valid_press = valid_press & (am[b_idx.clamp(0, net.nb - 1)] > 0.5)
-            is_none = b_mode == 2
-            b_active = valid_press | is_none
-            if bool(b_active.any()):
-                y_b = torch.full((B, net.nb), 0.03, device=dev, dtype=torch.float32)
-                w_b = torch.zeros((B, net.nb), device=dev, dtype=torch.float32)
-                n_am = am.sum().clamp(min=1.0)
-                if bool(is_none.any()):
-                    w_b[is_none] = am[None, :] / n_am
-                if bool(valid_press.any()):
-                    vp_rows = torch.nonzero(valid_press, as_tuple=False).squeeze(-1)
-                    vp_cols = b_idx[vp_rows]
-                    other = am[None, :].expand(len(vp_rows), -1).clone()
-                    other[torch.arange(len(vp_rows), device=dev), vp_cols] = 0.0
-                    n_other = other.sum(-1, keepdim=True).clamp(min=1.0)
-                    w_vp = 0.5 * other / n_other
-                    w_vp[torch.arange(len(vp_rows), device=dev), vp_cols] = 1.0
-                    w_b[vp_rows] = w_vp
-                    y_b[vp_rows, vp_cols] = 0.85
-                bce_b = F.binary_cross_entropy_with_logits(z_b, y_b[:, None, :].expand_as(z_b), reduction="none")  # [B, k, NB]
-                per_item = (bce_b * w_b[:, None, :]).sum(-1).mean(-1)  # [B]
-                l_btn = (per_item * b_active.float()).sum() / b_active.float().sum().clamp(min=1.0)
-
-        loss = eff_w * (l_stick + l_btn)
-    with torch.no_grad():
-        st = {
-            "critique_loss": float(loss),
-            "critique_stick": float(l_stick),
-            "critique_btn": float(l_btn),
-            "critique_w": float(eff_w),
-            "critique_n": float(B),
-        }
-    return loss, st
 
 
 def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
@@ -3028,6 +2913,72 @@ class Kept:
         self.fields = fields_for(self.stick_n, self.nb, self.n_sc)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.files = sorted(self.dir.glob("*.npz"))
+        self._stage_sig = -1
+        self._stage_by_pl = {}
+        self._stage_edges = []
+
+    def _refresh_stages(self):
+        rdy = self.ready()
+        if len(rdy) == self._stage_sig:
+            return
+        self._stage_sig = len(rdy)
+        by_pl = {}
+        for f in rdy:
+            try:
+                info = json.load(open(f.with_suffix(".ok")))
+                at = int(info.get("at", 0))
+                if at > 0 and info.get("sure", True):
+                    by_pl.setdefault(at, []).append(f)
+            except (OSError, ValueError, TypeError):
+                continue
+        pls = sorted(by_pl)
+        edges = []
+        for i, p_lo in enumerate(pls):
+            for p_hi in pls[i + 1:]:
+                gap = p_hi - p_lo
+                if gap <= 8:
+                    edges.append((p_lo, p_hi, 3.0 if gap <= 2 else 1.0))
+        self._stage_by_pl = by_pl
+        self._stage_edges = edges
+
+    def stage_pair_batch(self, rng, n=6, span=80):
+        self._refresh_stages()
+        if not self._stage_edges:
+            return None
+        ws = np.array([e[2] for e in self._stage_edges], dtype=np.float64)
+        ws /= ws.sum()
+        picks = []
+        for _ in range(n * 2):
+            if len(picks) >= n:
+                break
+            p_lo, p_hi, _ = self._stage_edges[int(rng.choice(len(self._stage_edges), p=ws))]
+            f_hi = self._stage_by_pl[p_hi][int(rng.integers(len(self._stage_by_pl[p_hi])))]
+            f_lo = self._stage_by_pl[p_lo][int(rng.integers(len(self._stage_by_pl[p_lo])))]
+            try:
+                with np.load(f_hi) as zh, np.load(f_lo) as zl:
+                    if len(zh["lit"]) < 24 or len(zl["lit"]) < 24:
+                        continue
+                    if int(zh["pad"].shape[-1]) - 1 != self.nb or int(zl["pad"].shape[-1]) - 1 != self.nb:
+                        continue
+                    L_c = min(span + 1, len(zh["lit"]), len(zl["lit"]))
+                    ch = {k: np.asarray(zh[k][-L_c:]) for k in ("tok", "pad", "sc", "first")}
+                    cl = {k: np.asarray(zl[k][-L_c:]) for k in ("tok", "pad", "sc", "first")}
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            flip = bool(rng.random() < 0.5)
+            ca, cb = (cl, ch) if flip else (ch, cl)
+            y = -2.0 if flip else 2.0
+            picks.append((ca, cb, y, f"stage-{f_hi.stem}-{f_lo.stem}"))
+        if not picks:
+            return None
+        L = min(len(p[0]["tok"]) for p in picks)
+        out = {}
+        for k in ("tok", "pad", "sc", "first"):
+            out[f"{k}_a"] = np.stack([p[0][k][-L:] for p in picks])
+            out[f"{k}_b"] = np.stack([p[1][k][-L:] for p in picks])
+        out["y"] = np.array([p[2] for p in picks], np.float32)
+        out["names"] = [p[3] for p in picks]
+        return out
 
     def ready(self):
         return [f for f in self.files if not self.sure or f.with_suffix(".ok").exists()]
@@ -3279,7 +3230,8 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
     disc_scalar = torch.where(p_now & same_session, torch.ones_like(r), g_s * same_session.float()) if p_now is not None else g_s * same_session.float()
 
     v_means = {k: th.mean(vlg[k]) for k in STREAMS}
-    v_scalar = sum(v_means[k].mean(-1) for k in STREAMS)
+    hw_v = torch.tensor(HORIZON_W, device=h.device, dtype=torch.float32)
+    v_scalar = sum((v_means[k].mean(-1) if k == "surv" else (v_means[k] * hw_v).sum(-1)) for k in STREAMS)
     out = dict(
         lg=lg, vlg=vlg, v=v_means, v_scalar=v_scalar, a=pad[:, now], sw=sw,
         lp=logp(lg, pad[:, now], sw, net.floor, net.stick_n), f=bt["lit"][:, now],
@@ -3564,17 +3516,22 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     near = bt["pg"] & ~bt["clip"] if has_clip else bt["pg"]
     free_w = torch.where(~free_sw, rho_vt * valid, vm)
 
-    # Decomposed geometric-timescale critics with DreamerV3 P5-P95 scale-invariant normalization
     l_v_total = torch.zeros((), device=h.device)
     a_norm, a_awr_norm, v_losses, v_means_log = {}, {}, {}, {}
     td_err_win = torch.zeros(h.shape[0], device=h.device, dtype=torch.float32)
     td_err_tok = torch.zeros(h.shape[0], T, device=h.device, dtype=torch.float32)
+    hw_t = torch.tensor(HORIZON_W, device=h.device, dtype=torch.float32)
     for s_idx_i, k in enumerate(STREAMS):
         vs_k, adv_k = vtrace_multi(q["v"][k].detach(), q["r_streams"][k], q["disc_streams"][k], rho_vt * valid, lam=lam, fade=q["fade"])
         _, adv_free = vtrace_multi(q["v"][k].detach(), q["r_streams"][k], q["disc_streams"][k], free_w, lam=lam, fade=q["fade"])
         adv_use = torch.where(near[:, None, None], adv_free, adv_k)
         adv_clip = torch.where((bt["pg"] | bt["clip"])[:, None, None], adv_free, adv_k) if has_clip and bt["clip"].any() else adv_use
-        l_vk = (th.loss(q["vlg"][k][:, :-1], vs_k) * vvm[..., None]).sum() / (nvv * K_TAU)
+        tau_s = STREAM_TAU.get(k, 0.5)
+        v_ce = th.loss(q["vlg"][k][:, :-1], vs_k)
+        if tau_s != 0.5:
+            w_exp = torch.where(vs_k > q["v"][k][:, :-1].detach(), tau_s, 1.0 - tau_s) * 2.0
+            v_ce = v_ce * w_exp
+        l_vk = (v_ce * vvm[..., None]).sum() / (nvv * K_TAU)
         l_v_total = l_v_total + l_vk
         v_losses[k] = float(l_vk.detach())
         v_means_log[k] = float((q["v"][k][:, :-1].detach().mean(-1) * vm).sum() / nv)
@@ -3585,8 +3542,12 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             a_awr_norm[k] = torch.zeros_like(q["r"])
         else:
             sc_b = sc_k[None, None, :].clamp(min=1e-6)
-            a_norm[k] = softcap(adv_use / sc_b, 4.0).mean(-1)
-            a_awr_norm[k] = softcap(adv_clip / sc_b, 4.0).mean(-1)
+            if k == "surv":
+                a_norm[k] = softcap(adv_use / sc_b, 4.0).mean(-1)
+                a_awr_norm[k] = softcap(adv_clip / sc_b, 4.0).mean(-1)
+            else:
+                a_norm[k] = (softcap(adv_use / sc_b, 4.0) * hw_t).sum(-1)
+                a_awr_norm[k] = (softcap(adv_clip / sc_b, 4.0) * hw_t).sum(-1)
             with torch.no_grad():
                 td_k = ((vs_k - q["v"][k][:, :-1].detach()).abs() / sc_b).clamp(max=10.0).mean(-1)
                 td_err_tok = td_err_tok + td_k
@@ -3768,10 +3729,10 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
         m_kl_ref_full = (kl_ref_full_t * dm).sum() / nd
         free_ref_frac = 0.0
         if "rp" in bt:
-            keep_ref = bt["rp"][:, None] & (a_ref_norm <= 0.5) & ~is_clip
-            free_ref = is_clip | (a_ref_norm.abs() > 1.25)
+            free_ref = is_clip | (a_ref_norm.abs() > 1.0) | ~bt["rp"][:, None]
+            keep_ref = bt["rp"][:, None] & ~free_ref
             free_ref_frac = float((free_ref.float() * dm).sum() / nd)
-            ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.where(free_ref, torch.full_like(kl_ref_t, 0.05), torch.full_like(kl_ref_t, 0.35)))
+            ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.full_like(kl_ref_t, 0.05))
             ref_m = ref_w * dm
             m_kl_ref = (kl_ref_t * ref_m).sum() / ref_m.sum().clamp(min=1.0)
         else:

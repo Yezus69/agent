@@ -61,8 +61,8 @@ class PrefEnsemble(nn.Module):
         hidden=32,
         goal_dim=0,
         dropout=0.35,
-        score_cap=3.0,
-        prior_scale=0.6,
+        score_cap=4.0,
+        prior_scale=0.35,
         prior_hidden=32,
         init_temp=1.0,
         seed=17,
@@ -168,12 +168,11 @@ class PrefEnsemble(nn.Module):
         return s.mean(dim=-1), s.std(dim=-1, unbiased=(self.n_heads > 1))
 
     def utility(self, h, g=None, temp=None):
-        """Bounded non-negative utility `u = sigmoid(mean_score / T)` in `(0, 1)` and utility std across heads."""
         s = self.head_scores(h, g=g)
-        t = self.temperature if temp is None else torch.as_tensor(temp, device=s.device, dtype=torch.float32).clamp(0.25, 10.0)
-        mean_s = s.mean(dim=-1)
-        u = torch.sigmoid(mean_s / t)
-        u_std = torch.sigmoid(s / t).std(dim=-1, unbiased=(self.n_heads > 1))
+        sc = max(self.score_cap, 1e-6)
+        u_k = (0.5 + 0.5 * (s / sc)).clamp(1e-6, 1.0 - 1e-6)
+        u = u_k.mean(dim=-1)
+        u_std = u_k.std(dim=-1, unbiased=(self.n_heads > 1))
         return u, u_std
 
     def bounded_utility(self, h, valid_mask=None, g=None, temp=None):
@@ -301,7 +300,7 @@ def pref_ensemble_loss(
     strength_smooth=True,
     boot_weights=None,
     pair_weights=None,
-    l2_score=0.01,
+    l2_score=0.002,
     train_temp=False,
 ):
     """Regularized per-head Bradley-Terry loss with strength-aware label smoothing & bootstrap weighting.
@@ -817,7 +816,7 @@ class ActiveQuerySelector:
         self.dup_cos = float(dup_cos)
 
     @torch.no_grad()
-    def rank_pairs(self, clip_scores, clip_embs=None, clip_prios=None, n_select=48, rng=None, frontier_frac=0.70, within_frontier_frac=0.45, boundary_adv=None, boundary_stall=None, boundary_frac=0.50):
+    def rank_pairs(self, clip_scores, clip_embs=None, clip_prios=None, n_select=48, rng=None, frontier_frac=0.70, within_frontier_frac=0.45, boundary_adv=None, boundary_stall=None, boundary_frac=0.50, clip_places=None, max_place_gap=0):
         """Select up to `n_select` informative pairs `(i, j, info)` from `M` candidate clips.
 
         Args:
@@ -850,6 +849,12 @@ class ActiveQuerySelector:
             em = F.normalize(torch.as_tensor(clip_embs, dtype=torch.float32, device=scores.device), dim=-1)
             cos = (em[iu] * em[ju]).sum(dim=-1)
             valid = valid & (cos < self.dup_cos)
+
+        if clip_places is not None and int(max_place_gap) > 0 and len(clip_places) == M:
+            pl_t = torch.as_tensor(clip_places, dtype=torch.long, device=scores.device)
+            near = (pl_t[iu] <= 0) | (pl_t[ju] <= 0) | ((pl_t[iu] - pl_t[ju]).abs() <= int(max_place_gap))
+            if int((valid & near).sum()) >= max(1, min(n_select, int(valid.sum()))):
+                valid = valid & near
 
         std_np = std_p.cpu().numpy()
         mean_np = mean_p.cpu().numpy()

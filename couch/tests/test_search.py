@@ -1606,7 +1606,8 @@ def test_falsifier_scripts_one_thompson_h7_refusals_and_defaults():
     assert abs(float(parsed.redo_tau) - 0.05) < 1e-9, f"Expected --redo-tau default 0.05, got {parsed.redo_tau}"
     assert int(parsed.plan_explore) == 0
     assert abs(float(parsed.gumbel_scale)) < 1e-9
-    assert abs(float(parsed.critique_weight)) < 1e-9  # disabled by default per D090
+    assert abs(float(parsed.pi_distill)) < 1e-9
+    assert abs(float(parsed.dream_v7)) < 1e-9
 
     # Strict H7 refusals: frozen, rt, or missing pool MUST refuse --plan-explore and --gumbel-scale > 0!
     for bad_argv in (

@@ -24,6 +24,21 @@ section) is at the git tag `pre-cleanup-2026-11-11`; none of that ceremony is in
   trying toward a goal as a person does; nothing brittle, no per-game tricks, every part a learning signal.
 - He wants blunt reports with the number first, play shown with a number, and work that does not stop to ask permission.
 
+## The owner's direction since (his words, dated; 11-26 to 11-28 said to Neon, the last to Fable)
+
+- 11-26: "dont hypertune code to star 1 on sumit make sure it needs to get all star. dont run useless runs and time and compute on
+  hyper paramerter tunning." And: "dont make brittle system".
+- 11-26: "i am seeing lot of hyper parameters that you are using and i am certian those parameter will need handtuning for other
+  game or other stars within the game. is it possible to only have hyper parameter or constants that are fundamental truths of
+  current universe like speed of light or know truths of the universe. all the other parameter we will leave it to NN and other
+  better optimizers."
+- 11-27: "i am after results not another sets of failures. i will know it when it beats the boss on summit for Star 1 and starts the
+  approach for Star 2".
+- 11-28: "you are making system brittle".
+- 11-28: "please dont waste time doing hyperparameter tuning, yall need to solve the core intelligence problem ... we wanted to make
+  system less brittle but opposite is true. I dont think our agent has learned any useful skills that matters to get all stars.
+  like it has learned nothing important after spending all this time in game."
+
 ## The goal
 
 One agent that learns to play any video game from the screen, the controller and a text brief, from its own experience. SM64 is
@@ -136,108 +151,6 @@ We are one team. Say "I don't know" and "this will not work, because ..." when t
 Give the result before the explanation. Disagreement with the owner, with another agent or with this charter is expected: argue it
 with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `lab/results.jsonl`.
 
-## Where things are
-
-- `docs/STATE.md`: where the work stands and how to run things. Read it first. `docs/FAILED.md`: every failed idea with
-  its number, the prior-art corpus; `grep` it before proposing anything.
-- `lab/results.jsonl`, `lab/decisions.jsonl`, `lab/baselines.json`: the record of results (R###), of the owner's
-  decisions (D###) and of the frozen baselines. Append to them; never rewrite them.
-- `runs/` is untracked working data and is never deleted (checkpoints, replays, saves, films): `runs/core` holds the
-  lineage's senses, saves and baselines, `runs/lab/<card>/` every experiment since 10-25.
-- Code:
-  - `couch/adapter`: the SM64 lock-step and real-time fleets, the ViZDoom fleet and `make(game, ...)`; per game there is
-    an adapter and `couch/configs/<game>.yaml` (the brief, which screen counter plays which role, where the senses'
-    weights are), nothing else (H6). `couch/adapter/sm64_senses.py` is everything One knows of SM64: the pad, the fleet,
-    the senses that turn the screen into frame tokens, gauges and events (objective, progress, hurt, death), the save
-    file and the telemetry archive for the judge. `game(name)` hands it to One. Doom has a fleet and no senses yet.
-  - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers (lives, coins, stars,
-    health) and the ledger that confirms a counter's rise. `couch/agent/replay.py`: frame tokens.
-    `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: One, the network and what trains it. Its own eyes on the frozen frame tokens, a brain that reads 256 ticks back, a memory,
-    the policy (stick, nine buttons, hold or redraw), the critic and the credit head (which says which drawn pads did better than the odds they
-    were played with and leans the anchor that moves the policy), and the world model (a latent roll that forecasts the frames, what the pads lead
-    to (hurt, counters, death) and the pay 1 to 16 ticks on, hindsight on the pad that led to a frame, and six heads whose disagreement is what the
-    model does not know). Since 11-24 every pay is one of four general kinds, each a learned read of the agent's own experience:
-    - **objective**: a rise of the game's objective counter read from the screen (`--objective-pay`);
-    - **depth**: getting nearer the deepest scene the play reaches, from scene changes since power-on (`--depth-pay`; nothing inside a scene);
-    - **place**: a step along the teacher's ladder of places to the goal (`--place-pay`). The network reads from each frame where on that
-      ladder the body is (`net.where`, fitted in the learner on the frames the teacher has placed, `pool/places` -> `runs/core/one/places`); the
-      actor tracks each body along the ladder one place at a time (`Ladder`): a step on to the next place needs the present place read in the
-      last 5 s, so a look-alike place out of turn is never paid (a field that looks like the far bank, reached by a lift, is not the far bank);
-      the step, both signs, goes on the tape (`went`, the place in `rung`, the furthest since power-on in `top`); 11-25: paying
-      only new ground left the known way unpaid and the policy's entropy drifted up;
-    - (11-26: the **wonder** pay - the model's disagreement, paid each tick within 3 places of the furthest reached - is gone: at the top it was ~90% of all
-      pay and a rent for staying there, paid as much while paused (0.011-0.013 a tick against 0.001-0.007 of place pay), and the fleet camped and paused;
-      `--wonder-pay` accepts only 0. The forecast heads stay for the world model; `wonders()` lives in coach.py for the teacher's snap.)
-    `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on (`pool/front` -> `runs/core/one/front`) and rehearses
-    those the teacher confirms (`NAME.ok`, written by `coach.py confirm`): a first success changes the next try, in every later run. The look ahead (`--plan B`, `plan()`, the `gain` head on the roll) leans the stick by the forecast pay under each
-    stick cell held 1.6 s; off unless asked for. `scripts/one.py`: actors (`--pool`), frozen exams (`--frozen 1`, `--rt 1`) and the learner
-    (`--learn 1`). `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it; the learning actors keep
-    their frames at 320 px for the teacher) and the King exam, as run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
-    `couch/tests/test_one_sm64.py`: the whole loop on the real game (`COUCH_LIVE=1`).
-  - `scripts/coach.py`: the teacher (since 11-24; replaces `scripts/teach.py`, at commit 3190b3cb). The goal's ladder of places (from where a life
-    begins to the star, with what each looks like and what to do there) is written once by the teacher from what it knows of the game
-    (`runs/core/one/places/goal.json`). `snap` picks moments from a run's tapes without telemetry (evenly where the network reads the course, 2 to
-    20 s after a paid step at the top of the fleet's ladder, where the model's disagreement is highest, where the place reading is least sure);
-    `ask` shows each moment's last 6 s at 320 px, twelve to a call, and files the place the teacher names with the moment's frame tokens; `confirm`
-    shows the teacher each frontier clip the learner kept and marks it `.ok` when the teacher places its end within one place of the step the actor
-    claimed (exactly, on a choice stage), filing only the frame the teacher saw; `loop` does progress, confirm, snap and ask every `--round` minutes beside
-    a run (`TEACH=1 scripts/train.sh`) and survives any failed step; `fit` fits the place reading on the store; `seed` files an older store by place name.
-    Every filed frame carries the ladder it is numbered on (`ladder`), the store has one writer at a time (`.lock`), and checkpoints record their ladder.
-    Since 11-25 (branch `teach`): the teacher says whether it is sure of a place and an unsure answer is never filed; `films` shows it the lives that climbed
-    to the frontier of a finished run, each in time order with the standing pictures left out, and it places them row by row and says how each ended; `debrief`
-    has it review those films between legs, write notes that stand before every later question, and rewrite the list where the lives stall (new places are
-    staged, `land` applies them when nothing plays on the old numbers; the loop never rewrites the ladder); `check` tells before a launch whether a checkpoint's
-    place reading would be kept; `agree.json` keeps the reader's record against the teacher and `snap` asks less where the reader has been confirmed.
-    Choices are stages (since 11-24 evening): `stages` has the teacher name the choice screens on the way (which act or star, where to travel, which
-    answer) and puts each in after its place; on such a screen a frame is at the stage only while an option that leads to the goal, given what the
-    player holds, is highlighted, otherwise at the place before; the store is renumbered (resumable, `relabel.json`) and `shift` carries a network's
-    place reading over. SM64 loads the first star not yet held whatever higher star is picked, so for star 1 under the lineage save every option leads
-    there. `snap --screen N --closes 20` draws screens between two fades (menus, choice and title screens) and files only the shown frame. Goals
-    advance (`progress`, first in every loop round; so far run only in mocked unit tests): when a body's star counter rises the teacher names the star
-    taken and the next goal and writes the way to it; the learner then clears its place reading, every actor starts its ladder over (`Ladder.reset`,
-    `follow`) and the old goal's frontier clips retire; bodies play the next goal's act from the next run, when every actor starts from the lineage's
-    save. The teacher says whether a star was taken and whether it was held; names are compared as it may rewrite them (`words`, `key`, `same`).
-  - Practice in imagination (since 11-25): varied play (`Bursts`, learning-actor flags `--explore`, `--explore-max`, `--explore-half`: temporally extended
-    epsilon-greedy, a uniformly drawn stick cell held for a zeta(2) number of ticks; a burst's first tick is taped as a forced draw and its rest as forced
-    holds, so the learner corrects for it and never anchors the policy on it; exams and controls refuse it); a world model that must use the pads
-    (`act_loss`, `--act`; with `--act` or `--dream` the bridge and the per-tick pay and survival heads `im.rew`, `im.cont` are taught along the real pads
-    and into the roll); and Dreamer's actor in the roll (`dream_loss`, `--dream`): from real decisions the learner imagines futures 16 ticks long, the
-    policy acting through the bridge plus imagination's correction `im.delta` (read on the brain's state, as the policy is), priced by `im.rew`,
-    `im.cont` and the wonder-free critic `im.vx`; delta learns by REINFORCE with a leave-one-out baseline (a roll blind to the pads gives it no push),
-    held near the policy by `--dream-kl` (imagined play stays near the policy the critic was fitted under), and leans the real policy's anchor by
-    `--dream` x trust x tilt x delta / sigma (the credit head's units), capped at `--dream-budget` logits; trust is the running correlation of the credit
-    delta implies with what really happened, over the real credit head's (`im.agree`). Imagination rolls in a roll of its own (`im.roll_in`, `im.roll`:
-    a copy of the world model's roll when a network without one loads), taught only by the action contrast and imagination's heads; legs 9-11 showed that
-    teaching the shared roll with them makes the frame forecast worse and moves the wonder pay. The single-decision branches and their trust reads of 11-25 morning are at 276782ca. Two general fixes of 11-25: the actor's ladder
-    steps over a place the reader cannot read yet (fewer than 3 placed files; the learner publishes the readable places), and (until 11-26, when the
-    wonder pay went) it was withheld in proportion to how little the picture moves (a pause, a menu or a load is a frozen picture: leg 8 paused 24% of its course ticks).
-    The teacher is gpt-6.2-astra through `couch/agent/s2.py` (Claude Haiku was
-    graded on the same test and misplaces the trench and the far bank: 40 of 70 against 65, R1003). On this ladder the teacher calls the field
-    the lift leads to the far bank: only the ladder's order keeps it from being paid.
-  - Evaluation reads of 11-22 night, in `runs/lab/One-summit/20261122/`: `walk.py` and `walk_at.py` (the walk distance
-    to the King over the game's collision mesh), `route.py` (progress along the game's own race route and the gate
-    side, by session), `aim_read.py` (how much of a network's stick odds points up the route), `grill_read.py` (how
-    bodies get behind the barred gate and what they do there), `judge_local.py` (the open model on this box asked the
-    teacher's stretch question; `dir1` is its test set).
-  - Reads (telemetry, evaluation only): `scripts/summit.py` (Bob-omb Battlefield: the barred wall, the slope, height,
-    distance to King Bob-omb, the summit; the share of time in the course, the castle and the moat),
-    `scripts/depth_read.py` (the depth read on a tape it was not fitted on: where its frontier lies, what it would
-    pay by zone, into and out of the moat, standing still, at the gate, and whether the same map cell reads the same
-    early and late in a visit, after a hurt and after a counter rise), `scripts/state_read.py` (how much of the body's position a linear reader
-    finds in the network's state), `scripts/frozen_read.py` (stages from the castle to the Chomp star), `post_read.py`,
-    `climb_read.py`, `ladder.py`, `landings.py`; `scripts/film.py` makes contact sheets.
-- Old code and notes: tag `intent-2026-11-22` (One with an intent: a stick direction the policy drew, kept 32 ticks,
-  taped, withheld at random, valued at its own clock; a lever on motion that moved no rung, R902 to R908; its read
-  `scripts/intent_read.py`) and the branch `kept-noise` (one sampling noise kept per intent, not run, R909); tags
-  `pre-unify-2026-11-21` (One with its add-ons: the reach metric, the place memory, episodic
-  memory, novelty drives, the move planner, reviewed moves and practice pairs, 106 flags; and the dated history of its
-  experiments in `docs/ONE-HISTORY.md` and `docs/HANDOFF.md`), `pre-cleanup-2026-11-11` (everything up to the cleanup:
-  the touch agent, the world-model agent, 493 experiment cards), `pre-trim-2026-09-28`, `pre-map-2026-09-25`,
-  `pre-cleanup-2026-09-20`, `couch-final`, `pre-one-2026-10-03`, `pre-replay-2026-10-03`, and the branch `fusion`.
-- Game binary: `binaries/sm64.us.strict` with `manifest.json`, built by `scripts/build_sm64.sh` from `extern/sm64-port`
-  (branch `codex/dxgi-render-device`, commits on this box only). `binaries/diag` (WARP/SETPOS) is excluded by H4.
-
 **Tooling.** Linux workstation (Ubuntu 24.04, EPYC 9575F, 128 GB, no display). Two RTX 4090s at CUDA indices 0 and 1, and an RTX
 PRO 5000 72 GB at index 2. Python is `~/venvs/gpu/bin/python` (3.12, torch 2.14 cu130); use bash. The game renders headless through
 EGL on the GPU each env is given (`--gpus` takes CUDA indices, round-robin over envs), so the fleet can live on the PRO 5000 while
@@ -249,3 +162,39 @@ the 4090s learn. The thinker is the Codex CLI at `~/.local/bin/codex` (app-serve
 - `rg` is unavailable.
 - Code is small and direct: delete before adding, no comments or docstrings.
 - Commit with the box's git identity. The owner pushes.
+
+## Where things are
+
+- `docs/STATE.md`: where the work stands and how to run things. Read it first. `docs/FAILED.md`: every failed idea with
+  its number, the prior-art corpus; `grep` it before proposing anything.
+- `lab/results.jsonl`, `lab/decisions.jsonl`, `lab/baselines.json`: the record of results (R###), of the owner's
+  decisions (D###) and of the frozen baselines. Append to them; never rewrite them.
+- `runs/` is untracked working data and is never deleted (checkpoints, replays, saves, films): `runs/core` holds the
+  lineage's senses, saves and baselines, `runs/lab/<card>/` every experiment since 10-25.
+- Code, one line a part. What each part does in detail and how it came to be is in this file at commit 9afd76da, in
+  `docs/STATE.md` and in the git history; read a file whole before relying on it.
+  - `couch/adapter`: the SM64 lock-step and real-time fleets, the ViZDoom fleet and `make(game, ...)`. Per game there is an
+    adapter and `couch/configs/<game>.yaml` (the brief and the senses), nothing else (H6). `couch/adapter/sm64_senses.py` is
+    everything One knows of SM64.
+  - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers. `couch/agent/replay.py`:
+    frame tokens. `couch/agent/climb.py`: the death sense.
+  - `couch/agent/one.py`: One, the network and every loss that trains it. `scripts/one.py`: actors (`--pool`), frozen exams
+    (`--frozen 1`, `--rt 1`) and the learner (`--learn 1`). `couch/tests/test_one_sm64.py`: the whole loop on the real game
+    (`COUCH_LIVE=1`).
+  - Added on branch `neon-v4` from 11-26 (One-v6, One-v7), each behind a flag that `scripts/train.sh` passes:
+    `couch/agent/search.py` (`--search`, `--plan`: a look-ahead over the world model's roll), `couch/agent/pref.py`
+    (`--pref-ens`: an ensemble that scores states from the teacher's pairwise preferences), `couch/agent/quasimetric.py`
+    (`--quasimetric`), `couch/agent/agency.py` (`--agency`), `couch/agent/frontier.py` (`--frontier`),
+    `couch/agent/spatial.py` (`--spatial`).
+  - `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it) and the King exam, as
+    run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
+  - `scripts/coach.py`: the teacher, gpt-6.2-astra through `couch/agent/s2.py`: the goal's ladder of places, placed frames,
+    confirmed frontier clips and pairwise preferences. Its stores are under `runs/core/one/`.
+  - Reads (telemetry, evaluation only): `scripts/summit.py`, `scripts/state_read.py`, `scripts/frozen_read.py`,
+    `scripts/post_read.py`, `scripts/climb_read.py`, `scripts/ladder.py`, `scripts/landings.py`; `scripts/film.py` makes
+    contact sheets.
+- Old code and notes: tags `intent-2026-11-22`, `pre-unify-2026-11-21`, `pre-cleanup-2026-11-11`, `pre-trim-2026-09-28`,
+  `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`, `pre-one-2026-10-03`, `pre-replay-2026-10-03`; branches
+  `kept-noise` and `fusion`.
+- Game binary: `binaries/sm64.us.strict` with `manifest.json`, built by `scripts/build_sm64.sh` from `extern/sm64-port`
+  (branch `codex/dxgi-render-device`, commits on this box only). `binaries/diag` (WARP/SETPOS) is excluded by H4.

@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
-    Cache, Critiques, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, agency_loss, cap_logits, critique_loss, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    agc_clip_, agency_loss, cap_logits, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
 
@@ -921,7 +921,6 @@ def learn(a):
     places = Places(pool / "places")
     front = Kept(pool / "front", sure=True, stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
     prefs = Prefs(pool / "prefs")
-    critiques = Critiques(pool / "critiques")
     self_prefs_pool = []
     reader = Reader(pool / "places", dev) if a.lookup else None
     stepped = np.asarray(np.zeros(256) if s0.get("stepped") is None else s0["stepped"], np.int64).copy()
@@ -943,7 +942,6 @@ def learn(a):
         before = places.goal
         places.scan()
         prefs.scan(goal=places.goal[0] if places.goal else None)
-        critiques.scan(goal=places.goal[0] if places.goal else None)
         if reader is not None:
             reader.scan()
         if before is not None and places.goal is not None and places.goal != before:
@@ -1119,12 +1117,13 @@ def learn(a):
                     else:
                         l_pf, st_pf = 0.0, {}
                     if net.pref_ens is not None:
-                        # Free H1 self-generated own-outcome preference pairs:
-                        # When grounded teacher preference pairs exist (>=32), do NOT let noisy `went>0`
-                        # self-pairs inflate frequently-visited local bottlenecks above rare breakthroughs;
-                        # keep strictly noiseless own objective wins (`self:obj_vs_other`)! On teacher-free
-                        # games (e.g. ViZDoom, len(prefs)<32), full self-outcome pairs remain active (H6).
-                        has_teacher_prefs = len(prefs) >= 32
+                        sb_f = front.stage_pair_batch(rng, n=6)
+                        if sb_f is not None:
+                            sb_ft = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in sb_f.items()}
+                            l_st_pf, st_st_pf = pref_loss(net, sb_ft, tail_only=True)
+                            l_pf = l_pf + l_st_pf
+                            st_pf["stage_pref_acc"] = st_st_pf["pref_acc"]
+                        has_teacher_prefs = len(prefs) >= 32 or sb_f is not None
                         if self_prefs_pool:
                             pool_use = [p for p in self_prefs_pool if p.get("source") == "self:obj_vs_other"] if has_teacher_prefs else self_prefs_pool
                             if pool_use:
@@ -1145,7 +1144,6 @@ def learn(a):
                                 st_pf |= st_sb_pf
                     if pb is not None and updates % 20 == 0 and prefs.val_items:
                         with torch.no_grad():
-                            # Chunk validation evaluation (<= 16 pairs/chunk) so VRAM stays O(1) as prefs grows over 120 stars
                             v_accs, v_cnt = 0.0, 0
                             for vi in range(0, len(prefs.val_items), 16):
                                 chunk = prefs.val_items[vi:vi + 16]
@@ -1159,13 +1157,7 @@ def learn(a):
                             if v_cnt > 0:
                                 prefs.val_acc = v_accs / v_cnt
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                    cb = critiques.batch(rng, a.critique_bs) if float(getattr(a, "critique_weight", 0.0)) > 0.0 else None
-                    if cb is not None:
-                        cb_t = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in cb.items()}
-                        l_cr, st_cr = critique_loss(net, cb_t, action_mask=action_mask, weight=a.critique_weight, v_obj_mean=st_rl.get("v_obj", 0.0))
-                    else:
-                        l_cr, st_cr = 0.0, {}
-                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_cr + l_qm + l_ag
+                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_qm + l_ag
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -1187,7 +1179,7 @@ def learn(a):
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_cr | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -1203,7 +1195,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "critiques": len(critiques), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, acc_n, cnt, t_log = collections.Counter(), collections.Counter(), 0, now
@@ -1296,13 +1288,11 @@ def args(argv=None):
     g.add_argument("--rl-v7", type=int, default=1, help="1 uses One-v7 two-sided factored SPO + resting-hand control; 0 uses legacy v6 V-MPO")
     g.add_argument("--spo-eps", type=float, default=0.2, help="SPO symmetric trust-region epsilon")
     g.add_argument("--btn-rest-min", type=float, default=0.005, help="minimum floor for per-state A<=0 resting-hand Bernoulli KL prior")
-    g.add_argument("--pi-distill", type=float, default=1.0, help=">0 enables Gumbel-MuZero policy-iteration distillation on high-SNR states")
-    g.add_argument("--distill-snr", type=float, default=1.5, help="minimum epistemic SNR threshold for pi_distill_loss")
-    g.add_argument("--dream-v7", type=float, default=1.0, help=">0 enables H3 world-model latent imagination practice (2-ply M-branch LOO)")
-    g.add_argument("--dream-roots", type=int, default=32, help="number of prioritized root states imagined per update")
-    g.add_argument("--dream-branches", type=int, default=4, help="number of imagined futures M per root for LOO baseline")
-    g.add_argument("--critique-weight", type=float, default=0.0, help="disabled by default per D090 (action-BC memorizes instead of generalizing)")
-    g.add_argument("--critique-bs", type=int, default=12, help="batch size for critique_loss")
+    g.add_argument("--pi-distill", type=float, default=0.0)
+    g.add_argument("--distill-snr", type=float, default=1.5)
+    g.add_argument("--dream-v7", type=float, default=0.0)
+    g.add_argument("--dream-roots", type=int, default=32)
+    g.add_argument("--dream-branches", type=int, default=4)
     return ap.parse_args(argv)
 
 
