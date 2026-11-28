@@ -4155,4 +4155,162 @@ def test_falsifier_v7_localized_legitimate_button_not_crushed_by_antispam():
     assert float(g1[zone_mask, STICK + 0].abs().max()) < 1e-6, f"Localized healthy action got non-zero anti-spam grad: {g1[zone_mask, STICK + 0]}"
 
 
+def test_falsifier_v7_advantage_norm_releases_ref_and_forced_bt():
+    """Falsifier for the 3 `rl_loss_v7` normalization fixes (large return tail -> small raw adv_eff.std ~= 0.04):
+    (a) Even when `ret_scale[pref]` is huge (`P95-P5 = 20.0`, mirroring leg10 falls so raw `adv_sd_batch ~ 0.04`),
+        normalized `a_hat` achieves unit scale (`std >= 0.85`, not damped 3.4x by `clamp(min=0.15)`!);
+    (b) `free_ref_frac >= 0.10` on real decisive ticks (was 0.000 under the 28-sigma `adv_eff.abs() > 1.25` bug!);
+    (c) A forced exploration breakthrough (`DRAWN` tick at >1.5 sigma despite small raw `|adv_eff| ~ 0.12`)
+        passes `forced_bt` and enters `elig_pad` (was 0 under the 34-sigma `adv_eff.abs() > 1.5` bug!)."""
+    from couch.agent.one import DRAWN, rl_loss_v7
+
+    torch.manual_seed(313)
+    net = lively(Net("S", ctx=32, init_seed=19))
+    th = TwoHot()
+    P, T, B = EFF, 24, 4
+    L = P + T + 1
+    bt = random_window(B, L, seed=61)
+    bt["ev"][:] = 0.0
+    bt["went"][:] = 0.0
+    bt["cut"][:] = False
+    bt["lit"][:] = True
+    bt["ok"][:] = True
+    bt["pg"] = torch.ones(B, dtype=torch.bool)
+    bt["rp"] = torch.tensor([False, False, True, True], dtype=torch.bool)
+    # Give varied place steps + one strong breakthrough on a forced DRAWN tick (b=0, t=P+10)
+    rng = np.random.default_rng(7)
+    bt["went"][:, P + 1 : P + T + 1] = torch.as_tensor(rng.normal(0.0, 0.12, size=(B, T)), dtype=torch.float32)
+    bt["went"][0, P + 11] = 1.25  # strong positive breakthrough (>2 sigma)
+    bt["fresh"][0, P + 10] = True
+    bt["mu"][0, P + 10, NA] = DRAWN  # forced exploration draw!
+
+    # Stretch ret_scale[pref] to [-17.5, +3.5] (P95-P5 = 21.0, exact leg10 scale!) and zero initial critic outputs
+    # so raw adv_eff comes purely from `went / 21.0` -> adv_sd_batch ~= 0.04!
+    with torch.no_grad():
+        for head in (net.v_obj, net.v_surv, net.v_pref):
+            head.fc2.weight.zero_()
+            head.fc2.bias.zero_()
+        net.ret_scale.seen[:] = True
+        net.ret_scale.lo[2, :] = -17.5
+        net.ret_scale.hi[2, :] = 3.5
+
+    prices = dict(objective=50.0, progress=0.0, hurt=0.1, death=0.5, place=1.0, pref=0.0)
+    am = np.array([True, True, True, False, False, False, False, False, False], dtype=bool)
+    h = unroll(net, bt).detach()
+    ema_lg = own_logits(net, bt, P).detach()
+    ref_lg = ema_lg.clone()
+    ref_lg[..., :STICK] += 0.3
+    _, st, q = rl_loss_v7(net, th, bt, h, P, prices, ema_lg=ema_lg, ref_lg=ref_lg, action_mask=am, return_q=True)
+
+    assert 0.01 < st["adv_sd_batch"] < 0.12, f"Test setup expected small raw adv_sd (~0.04), got {st['adv_sd_batch']}"
+    a_hat_sd = float(q["a_hat"].std())
+    assert a_hat_sd >= 0.70, f"Normalized a_hat still over-damped: std={a_hat_sd:.3f}"
+    assert st["free_ref_frac"] >= 0.06, f"free_ref still handcuffed (28-sigma bug!): free_ref_frac={st['free_ref_frac']:.4f}"
+    # Verify the forced DRAWN breakthrough at (0, 10) passed 1.5 sigma normalized threshold!
+    assert float(q["a_hat"][0, 10]) > 1.5, f"Forced breakthrough tick did not reach >1.5 sigma: a_hat={float(q['a_hat'][0, 10]):.3f}"
+
+
+@pytest.mark.parametrize(
+    "nb,mask,btn_idx",
+    [
+        (9, [True, True, True, False, False, False, False, False, False], 1),  # SM64: B
+        (8, [True, True, True, True, True, False, False, False], 0),          # ViZDoom: A (fire)
+    ],
+)
+def test_falsifier_critiques_store_and_loss_h6_h7_invariants(tmp_path, nb, mask, btn_idx):
+    """Falsifier for `Critiques` store and `critique_loss` across SM64 (NB=9) & ViZDoom (NB=8):
+    (a) Goal scoping loads only active goal's critiques and clears them on goal change (Star 1 -> Star 2);
+    (b) Moves `Net.pi` stick probabilities toward the advised cone AND boosts `P(btn_idx)` on `btn_mode=1`
+        while keeping `btn_mode=2` quiet;
+    (c) EXACT 0.0 gradient on EYES, BRAIN, CRITIC, WORLD, `sw.`, `hold_b`, AND on masked/meta buttons (START/camera);
+    (d) H7 automatic outgrowth annealing scales `critique_w` & loss by `exp(-2.0 * max(v_obj_mean, 0))`."""
+    from couch.agent.one import BRAIN, CRITIC, EYES, STILL, WORLD, Critiques, critique_loss, probs
+
+    torch.manual_seed(521)
+    net = lively(Net("S", ctx=32, n_buttons=nb, init_seed=23, spatial=True))
+    am = np.array(mask, dtype=bool)
+    L = EFF + 12
+    rng = np.random.default_rng(19)
+
+    def _mk_clip(seed_i, goal, s_mode, s_xy, b_mode, b_i):
+        r = np.random.default_rng(seed_i)
+        tok = r.integers(0, 255, size=(L, *GRID, K), dtype=np.uint8)
+        pad = np.zeros((L, 1 + nb), dtype=np.uint8)
+        pad[:, 0] = STILL
+        sc = np.zeros((L, NSC), dtype=np.float32)
+        first = np.zeros(L, dtype=np.bool_)
+        first[0] = True
+        np.savez(
+            tmp_path / f"crit_{seed_i}.npz",
+            tok=tok, pad=pad, sc=sc, first=first,
+            stick_mode=np.int8(s_mode), stick_xy=np.asarray(s_xy, np.float32),
+            btn_mode=np.int8(b_mode), btn_idx=np.int16(b_i), goal=goal,
+        )
+
+    # 2 clips for star1 (clip 1: dir up-left + press btn_idx; clip 2: still + none) + 1 retired star0 clip
+    _mk_clip(1, "star1", 2, [-0.7071, 0.7071], 1, btn_idx)
+    _mk_clip(2, "star1", 1, [0.0, 0.0], 2, -1)
+    _mk_clip(3, "star0", 2, [1.0, 0.0], 1, 0)
+
+    store = Critiques(tmp_path)
+    assert store.scan(goal="star1") == 2, f"Expected 2 star1 critiques (excluding star0), got {len(store)}"
+    cb = store.batch(rng, n=4)
+    assert cb is not None and cb["tok"].shape == (2, L, *GRID, K)
+    assert store.scan(goal="star2") == 0, "Goal advance (Star 1 -> Star 2) failed to retire old critiques!"
+
+    cb_t = {k: torch.as_tensor(v) for k, v in cb.items()}
+    # (c) Gradient isolation falsifier: EXACT 0.0 grad on trunk/critic/world/sw/hold_b AND masked buttons!
+    net.zero_grad(set_to_none=True)
+    l0, st0 = critique_loss(net, cb_t, action_mask=am, weight=0.15, v_obj_mean=0.0)
+    assert l0.isfinite() and float(l0) > 0.0 and abs(st0["critique_w"] - 0.15) < 1e-6
+    l0.backward()
+    for name, p in net.named_parameters():
+        if name.startswith(EYES + BRAIN + CRITIC + WORLD + ("sw.", "hold_b")):
+            assert p.grad is None or float(p.grad.abs().max()) == 0.0, f"Critique leaked grad into {name}!"
+    # Masked/meta buttons in net.pi[2].bias MUST have exact 0.0 gradient!
+    g_bias = net.pi[2].bias.grad
+    assert g_bias is not None
+    for col, is_act in enumerate(mask):
+        if not is_act:
+            assert float(g_bias[STICK + col].abs()) == 0.0, f"Critique leaked grad into masked button col={col}!"
+    assert float(g_bias[STICK + btn_idx].abs()) > 1e-5, "Target action button received zero critique gradient!"
+
+    # (d) H7 automatic outgrowth annealing by v_obj_mean
+    l_mid, st_mid = critique_loss(net, cb_t, action_mask=am, weight=0.15, v_obj_mean=0.5)
+    l_hi, st_hi = critique_loss(net, cb_t, action_mask=am, weight=0.15, v_obj_mean=2.0)
+    assert abs(st_mid["critique_w"] - 0.15 * np.exp(-1.0)) < 1e-5
+    assert abs(st_hi["critique_w"] - 0.15 * np.exp(-4.0)) < 1e-5
+    assert float(l0) > float(l_mid) > float(l_hi) > 0.0
+
+    # (b) Optimization check: starting from a low button prior (~5%), 30 steps cleanly boost P(btn_idx) on clip 1
+    #     while keeping clip 2 (`none`) quiet!
+    with torch.no_grad():
+        net.pi[2].bias[STICK : STICK + nb].fill_(-3.0)
+        net.fast_w.zero_()
+        net.fast_b.zero_()
+    idx_press = int(np.flatnonzero(cb["btn_mode"] == 1)[0])
+    idx_none = int(np.flatnonzero(cb["btn_mode"] == 2)[0])
+    opt = torch.optim.Adam([p for n, p in net.named_parameters() if n.startswith(("pi", "fast_", "spatial_pi."))], lr=3e-3)
+    def _eval_p_btn():
+        with torch.no_grad():
+            bt_c = {"tok": cb_t["tok"], "pad": cb_t["pad"], "sc": cb_t["sc"], "first": cb_t["first"], "m0": torch.zeros(2, NMEM)}
+            hc, prc, spc = unroll(net, bt_c, return_prop=True, return_spatial=True)
+            ef = (cb_t["pad"][:, -EFF - 1 : -1, 1:1 + nb] > 0).float().transpose(-1, -2).flatten(-2)
+            sp1 = (spc[0][:, -1], None if spc[1] is None else spc[1][:, -1])
+            lg1 = net.act(hc[:, -1], ef, None, cb_t["pad"][:, -2, 0], prc[:, -1], cb_t["sc"][:, -1], spatial=sp1)
+            return probs(lg1, net.floor, net.stick_n)
+    p_before = float(_eval_p_btn()[idx_press, STICK + btn_idx])
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        lc, _ = critique_loss(net, cb_t, action_mask=am, weight=0.15, v_obj_mean=0.0)
+        lc.backward()
+        opt.step()
+    p_end = _eval_p_btn()
+    p_after = float(p_end[idx_press, STICK + btn_idx])
+    p_none = float(p_end[idx_none, STICK + btn_idx])
+    assert p_after > p_before + 0.35 and p_after > 0.55, f"Critique optimization failed to boost P(btn): {p_before:.3f} -> {p_after:.3f}"
+    assert p_none < 0.20, f"Critique optimization failed to keep none-clip quiet: {p_none:.3f}"
+
+
+
 

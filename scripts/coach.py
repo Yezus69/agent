@@ -1925,14 +1925,453 @@ def prefs(a):
     print(json.dumps(meta, indent=1), flush=True)
 
 
+def _stick_name(cell: int, still_cell: int = STILL) -> str:
+    if int(cell) == int(still_cell):
+        return "still"
+    dx, dy, mag = stick_dir(int(cell))
+    ang = (np.degrees(np.arctan2(dy, dx)) + 360.0) % 360.0
+    names = ("right", "up_right", "up", "up_left", "left", "down_left", "down", "down_right")
+    name = names[int((ang + 22.5) // 45) % 8]
+    return f"half_{name}" if mag < 2 else name
+
+
+def _describe_pad(pad_seq: np.ndarray, buttons: tuple[str, ...], still_cell: int = STILL) -> str:
+    """Summarize the executed controller pad at the decision frame and across the prior ~2s."""
+    last = pad_seq[-1]
+    s_last = _stick_name(int(last[0]), still_cell)
+    b_last = [buttons[i] for i in range(min(len(buttons), len(last) - 1)) if int(last[1 + i]) > 0]
+    win = pad_seq[-min(20, len(pad_seq)):]
+    s_counts = {}
+    for c in win[:, 0]:
+        nm = _stick_name(int(c), still_cell)
+        s_counts[nm] = s_counts.get(nm, 0) + 1
+    top_s = sorted(s_counts.items(), key=lambda kv: kv[1], reverse=True)[:2]
+    s_hist = ", ".join(f"{k}({int(round(100 * v / len(win)))}%)" for k, v in top_s)
+    b_hist = []
+    for i in range(min(len(buttons), win.shape[1] - 1)):
+        frac = float((win[:, 1 + i] > 0).mean())
+        if frac >= 0.05:
+            b_hist.append(f"{buttons[i]}({int(round(100 * frac))}%)")
+    return f"at DECISION: stick={s_last}, buttons={'+'.join(b_last) or 'none'} | prior 2s: stick={s_hist}, buttons={','.join(b_hist) or 'none'}"
+
+
+def critique_sheet(clips_part, step_f: int, first: int = 1):
+    """Render 4-frame causal strips: [-2*dt, -dt, DECISION (green frame), +dt OUTCOME]."""
+    dt = step_f / 10.0
+    rows = []
+    for idx, c in enumerate(clips_part):
+        tiles = []
+        tags = [f"-{2 * dt:.1f}s", f"-{dt:.1f}s", f"DECISION (0.0s) [{c['pad_short']}]", f"+{dt:.1f}s OUTCOME {c['out_tag']}".strip()]
+        for fi, (f, label) in enumerate(zip(c["fs"], tags, strict=True)):
+            img = full(f).copy()
+            cap = np.zeros((22, 320, 3), np.uint8)
+            if fi == 2:
+                cv2.rectangle(img, (1, 1), (318, 238), (40, 230, 80), 3)
+                cap[:] = (15, 70, 20)
+                col = (220, 255, 220)
+            elif fi == 3 and c["out_tag"]:
+                cv2.rectangle(img, (1, 1), (318, 238), (235, 70, 50), 2)
+                cap[:] = (80, 20, 15)
+                col = (255, 220, 200)
+            else:
+                col = (235, 235, 235)
+            cv2.putText(cap, label[:44], (4, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
+            tiles += [np.concatenate([img, cap], 0), np.full((262, 6, 3), 255, np.uint8)]
+        tag = np.zeros((262, 56, 3), np.uint8)
+        text = str(first + idx)
+        cv2.putText(tag, text, (4, 136), cv2.FONT_HERSHEY_SIMPLEX, 1.4 if len(text) < 2 else 0.9, (255, 255, 255), 3 if len(text) < 2 else 2, cv2.LINE_AA)
+        rows.append(np.concatenate([tag] + tiles[:-1], 1))
+    gap = np.full((10, rows[0].shape[1], 3), 255, np.uint8)
+    return np.concatenate(sum([[r, gap] for r in rows], [])[:-1], 0)
+
+
+def critique_schema(action_buttons):
+    btn_enum = ["keep", "none"] + [str(b).strip().upper() for b in action_buttons]
+    return {
+        "type": "object",
+        "properties": {
+            "clips": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "clip": {"type": "integer"},
+                        "mistake": {"type": "boolean"},
+                        "confidence": {"type": "string", "enum": ["high", "low"]},
+                        "stick": {"type": "string", "enum": ["keep", "still", "up", "up_right", "right", "down_right", "down", "down_left", "left", "up_left"]},
+                        "button": {"type": "string", "enum": btn_enum},
+                        "why": {"type": "string"},
+                    },
+                    "required": ["clip", "mistake", "confidence", "stick", "button", "why"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["clips"],
+        "additionalProperties": False,
+    }
+
+
+def critique_question(cfg, goal, clips_part, step_f: int, action_buttons):
+    dt = step_f / 10.0
+    btns = ", ".join(action_buttons)
+    header = cfg.get("brief", "").strip() + "\n"
+    if goal is not None:
+        header += setting(cfg["teach"]["context"], goal) + coach(goal["know"]) + "\n"
+    else:
+        header += cfg.get("teach", {}).get("context", "") + "\n"
+    pad_lines = "\n".join(f"Clip {i + 1} (frame spacing {c['step_f'] / 10.0:.1f}s): {c['pad_desc']}." for i, c in enumerate(clips_part))
+    return (
+        header
+        + f"You are coaching a learning player by reviewing {len(clips_part)} short gameplay clips numbered 1 to {len(clips_part)} at the left. "
+        + "Each row has 4 frames in time order (exact spacing labeled under each frame and listed below): Frame 1 (-2*dt), Frame 2 (-dt), "
+        + "Frame 3 (GREEN BORDER = the DECISION moment), and Frame 4 (the OUTCOME +dt later).\n"
+        + f"Recorded controller input for each clip:\n{pad_lines}\n"
+        + "For EVERY clip, examine Frame 3 (the DECISION moment) and compare it with Frame 4 (the OUTCOME) and the recorded controller input. "
+        + "Decide whether the player made a clear mistake, missed a critical opportunity (such as grabbing/attacking/interacting with an enemy or boss, jumping an obstacle, turning around a wall, or avoiding a fall/hit), "
+        + "or pressed an unhelpful button at Frame 3:\n"
+        + "- mistake: true if a clear corrective controller action AT FRAME 3 would directly improve survival, traversal, or beating the objective.\n"
+        + "- confidence: 'high' ONLY if Frame 3 is a clear, unpaused gameplay frame where the exact camera-relative stick direction and/or action button is unambiguous; "
+        + "otherwise 'low' (low-confidence answers are discarded so never guess).\n"
+        + "- stick: the camera-relative stick direction AT FRAME 3 among [keep, still, up, up_right, right, down_right, down, down_left, left, up_left]. "
+        + "Use 'keep' if stick movement was already fine (e.g. only a button press was missing). Remember stick 'up' moves away from the camera, 'down' toward the camera, 'left'/'right' across the screen.\n"
+        + f"- button: choose ONE among [keep, none, {btns}]. Use 'keep' if button usage was fine, 'none' if the player pressed an unhelpful button (e.g. jumping off a narrow ledge), "
+        + f"or the exact single action button ({btns}) to press AT FRAME 3. NEVER suggest pause or camera buttons.\n"
+        + "- why: one crisp concrete sentence explaining what went wrong or was missed and why the prescribed action at Frame 3 fixes it.\n"
+        + "Answer with JSON {\"clips\": [{\"clip\": 1, \"mistake\": ..., \"confidence\": ..., \"stick\": ..., \"button\": ..., \"why\": ...}, ...]}."
+    )
+
+
+def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_embs):
+    """H1-pure pixel-only mining of high-leverage decision moments across one or more runs (ZERO telemetry)."""
+    clip_len = 65  # 6.5s history ending at Decision Frame 3 (L >= EFF + 4 for Net unroll)
+    raw = []  # (prio, place_est, bucket_kind, meta)
+    for run in run_dirs:
+        for actor, tape_path in players(run):
+            tp, shots = Tape(tape_path), archive(actor)
+            if not shots:
+                continue
+            arch_stride = next(iter(shots.values()))[2]
+            step_f = arch_stride if step_req <= arch_stride else ((step_req + arch_stride - 1) // arch_stride) * arch_stride
+            lo = max(tp.oldest + clip_len + 2, min(shots) + 2 * step_f)
+            hi = min(int(tp.t) - 2 * step_f - 1, max(t0 + v[3] * v[2] for t0, v in shots.items()) - step_f - 1)
+            if hi <= lo:
+                continue
+            ticks = np.arange(-(-lo // arch_stride) * arch_stride, hi, arch_stride)
+            if len(ticks) == 0:
+                continue
+            lit_all, cut_all, first_all, rung_all, ev_all, went_all = (
+                np.asarray(getattr(tp, k)) for k in ("lit", "cut", "first", "rung", "ev", "went")
+            )
+            lit = lit_all[ticks % tp.c]
+            rung = rung_all[ticks % tp.c]
+            top_t = np.asarray(tp.top)[ticks % tp.c]
+            for ti, t in enumerate(ticks):
+                t_i = int(t)
+                hist_rows = np.arange(t_i - clip_len + 1, t_i + 1) % tp.c
+                fut_rows = np.arange(t_i + 1, t_i + step_f + 1) % tp.c
+                fut2_rows = np.arange(t_i + step_f + 1, t_i + 2 * step_f + 1) % tp.c
+                recent_rows = hist_rows[-max(10, step_f // 2):]
+                # Decision Frame 3 must be clean live play BEFORE any death wipe, hurt knockback, or mid-fall drop!
+                ok_b = (
+                    lit[ti]
+                    & (lit_all[hist_rows].mean(0) > 0.85)
+                    & (~first_all[hist_rows[1:]].any(0))
+                    & (~cut_all[hist_rows].any(0))
+                    & (~cut_all[fut_rows].any(0))  # avoids Frame 3 landing inside the death wipe!
+                    & (ev_all[recent_rows, :, 2].sum(0) == 0)
+                    & (went_all[recent_rows].sum(0) >= -0.005)
+                )
+                bs = np.flatnonzero(ok_b)
+                if not len(bs):
+                    continue
+                ev_fut = ev_all[fut_rows][:, bs]
+                cut_fut2 = cut_all[fut2_rows][:, bs]
+                went_fut = went_all[fut_rows][:, bs]
+                rung_h = rung_all[hist_rows[-step_f:]][:, bs]
+                for bi, b in enumerate(bs):
+                    r_at = int(max(int(rung[ti, b]), int(rung_h[:, bi].max())))
+                    r_top = int(top_t[ti, b])
+                    fut_hurt = bool(ev_fut[:, bi, 2].sum() > 0)
+                    fut_cut = bool(cut_fut2[:, bi].any())
+                    fut_drop = bool(went_fut[:, bi].sum() < -0.005)
+                    fut_obj = bool(ev_fut[:, bi, 0].sum() > 0)
+                    if fut_obj:
+                        continue  # Already succeeded at objective; no mistake critique needed
+                    has_bad = fut_hurt or fut_cut or fut_drop
+                    out_tags = []
+                    if fut_cut:
+                        out_tags.append("DIED")
+                    if fut_hurt:
+                        out_tags.append("HURT")
+                    if fut_drop:
+                        out_tags.append("DROP")
+                    prio = (
+                        float(r_at) * 1.5
+                        + 0.25 * float(r_top)
+                        + (18.0 if fut_cut else 0.0)
+                        + (14.0 if fut_hurt else 0.0)
+                        + (12.0 if fut_drop else 0.0)
+                    )
+                    raw.append((
+                        prio, r_at, has_bad,
+                        {
+                            "run": run.name, "actor": actor, "tp": tp, "shots": shots, "b": int(b), "t": t_i,
+                            "step_f": int(step_f), "out_tag": f"[{'/'.join(out_tags)}]" if out_tags else "",
+                            "fut_hurt": fut_hurt, "fut_cut": fut_cut, "fut_drop": fut_drop,
+                        },
+                    ))
+    if not raw:
+        return []
+    min_pl = int(getattr(a, "frontier_min_place", 0))
+    pl_vals = np.array([x[1] for x in raw if x[1] > 0], dtype=np.int64)
+    high_thr = max(min_pl, int(np.quantile(pl_vals, 0.90)) if len(pl_vals) else 0)
+    top_pl = int(np.quantile(pl_vals, 0.99)) if len(pl_vals) else 0
+
+    b_front_bad = [x for x in raw if x[1] >= high_thr and x[2]]
+    b_front_top = [x for x in raw if x[1] >= max(high_thr, top_pl - 2) and not x[2]]
+    b_any_bad = [x for x in raw if x[1] < high_thr and x[2]]
+    b_front_bad.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    b_front_top.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    rng.shuffle(b_any_bad)
+    b_any_bad.sort(key=lambda x: x[0], reverse=True)
+
+    # Light jitter inside identical-place bands so we sample diverse bodies/moments rather than one episode
+    def _jitter_sort(bucket):
+        if not bucket:
+            return []
+        scored = [(x[0] + float(rng.uniform(0.0, 2.5)), x) for x in bucket]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [pair[1] for pair in scored]
+
+    b_front_bad = _jitter_sort(b_front_bad)
+    b_front_top = _jitter_sort(b_front_top)
+    b_any_bad = _jitter_sort(b_any_bad)
+
+    target_n = int(a.n)
+    quotas = [
+        (b_front_bad, int(round(target_n * 0.50))),
+        (b_front_top, int(round(target_n * 0.35))),
+        (b_any_bad, target_n),
+    ]
+    game = adapter.game(a.game)
+    still_cell = int(getattr(game, "STILL", STILL))
+    clips = []
+    embs = list(existing_embs)
+    seen_pos = set()
+
+    def _collect(bucket, cap_total):
+        for prio, r_est, _, meta in bucket:
+            if len(clips) >= cap_total or len(clips) >= target_n:
+                break
+            actor, tp, b, t, step_f = meta["actor"], meta["tp"], meta["b"], meta["t"], meta["step_f"]
+            pos_key = (meta["run"], actor.name, b, t // (step_f * 2))
+            if pos_key in seen_pos:
+                continue
+            rows = np.arange(t - clip_len + 1, t + 1) % tp.c
+            tk = tp.frames(rows, b)
+            emb = Reader.see(torch.as_tensor(tk[-1:]).to(dev))
+            r_read = r_est
+            if reader is not None and len(reader) > 0:
+                if float(reader.pause_prob_emb(emb)[0]) > 0.5:
+                    continue
+                soft_r, off_r, _, paused_r = reader.read(torch.as_tensor(tk[-1:]).to(dev), return_paused=True)
+                if bool(paused_r[0]):
+                    continue
+                if float(off_r[0]) < 0.5:
+                    r_read = max(r_read, int(round(float(soft_r[0]))))
+            if min_pl > 0 and r_read < min_pl:
+                continue
+            emb_cpu = emb[0].cpu()
+            if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.88:
+                continue
+            fs = frames(meta["shots"], b, [t - 2 * step_f, t - step_f, t, t + step_f])
+            if fs is None or fs[2].shape[1] < 160:
+                continue
+            pad_c = np.asarray(tp.pad[rows, b])
+            sc_c = np.asarray(tp.sc[rows, b])
+            fst_c = np.asarray(tp.first[rows, b])
+            last_p = pad_c[-1]
+            b_now = [game.BUTTONS[i] for i in range(min(len(game.BUTTONS), len(last_p) - 1)) if int(last_p[1 + i]) > 0]
+            pad_short = f"{_stick_name(int(last_p[0]), still_cell)}/{'+'.join(b_now) or '-'}"
+            seen_pos.add(pos_key)
+            embs.append(emb_cpu)
+            clips.append({
+                "prio": float(prio),
+                "place": int(r_read),
+                "run": meta["run"],
+                "actor": actor.name,
+                "body": int(b),
+                "t": int(t),
+                "step_f": int(step_f),
+                "out_tag": meta["out_tag"],
+                "fs": fs,
+                "tok": tk,
+                "pad": pad_c,
+                "sc": sc_c,
+                "first": fst_c,
+                "pad_short": pad_short,
+                "pad_desc": _describe_pad(pad_c, game.BUTTONS, still_cell),
+            })
+
+    cum = 0
+    for bucket, q_n in quotas:
+        cum = min(target_n, cum + q_n) if q_n < target_n else target_n
+        _collect(bucket, cum)
+    if len(clips) < target_n:
+        _collect(b_front_bad + b_front_top + b_any_bad, target_n)
+    return clips
+
+
+def critique(a):
+    """Show causal 4-frame failure/frontier clips from the agent's own play (ZERO telemetry, H1/H6/H7)
+    to the teacher and file high-confidence corrective `(stick, button)` critiques for learner distillation."""
+    from couch.agent.s2 import S2
+    run_list = list(getattr(a, "runs", []) or [])
+    if getattr(a, "run", ""):
+        run_list = [p.strip() for p in str(a.run).split(",") if p.strip()] + run_list
+    run_dirs = [Path(p) for p in run_list if Path(p).is_dir()]
+    if not run_dirs:
+        raise SystemExit("critique requires --run <dir> or --runs <dir1> <dir2> ...")
+    store, out = Path(a.store), Path(a.critiques_dir)
+    dry = bool(getattr(a, "dry", 0))
+    if not dry:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "preview").mkdir(exist_ok=True)
+    goal_path = store / "goal.json"
+    goal = json.load(open(goal_path)) if goal_path.exists() else None
+    goal_name = goal["star"] if goal is not None else a.game
+    cfg = load(a.game)
+    game = adapter.game(a.game)
+    action_buttons = [str(b).strip().upper() for b in cfg.get("action_buttons", list(game.BUTTONS))]
+    dev = torch.device(a.device)
+    reader = Reader(store, dev) if store.exists() else None
+    if reader is not None:
+        reader.scan()
+
+    # Visual deduplication against already-filed critiques for this goal
+    existing_embs = []
+    if out.exists():
+        for f in sorted(out.glob("*.npz")):
+            try:
+                with np.load(f) as z:
+                    if "goal" in z.files and str(z["goal"]) != goal_name:
+                        continue
+                    tk_e = np.asarray(z["tok"])[-1:]
+                    existing_embs.append(Reader.see(torch.as_tensor(tk_e).to(dev))[0].cpu())
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+
+    rng = np.random.default_rng(a.seed)
+    clips = _mine_critique_clips(run_dirs, reader, dev, int(getattr(a, "stride", 10)), a, rng, existing_embs)
+    if not clips:
+        raise SystemExit("no clean unpaused critique clips mined")
+
+    per_call = 6
+    max_calls = int(getattr(a, "max_calls", 6))
+    if max_calls > 0:
+        clips = clips[: max_calls * per_call]
+
+    pl_hist = {}
+    tag_hist = {}
+    for c in clips:
+        pl_hist[str(c["place"])] = pl_hist.get(str(c["place"]), 0) + 1
+        k_t = c["out_tag"] or "FRONTIER"
+        tag_hist[k_t] = tag_hist.get(k_t, 0) + 1
+    summary = {
+        "clips_selected": len(clips),
+        "estimated_calls": -(-len(clips) // per_call),
+        "place_hist": dict(sorted(pl_hist.items(), key=lambda kv: int(kv[0]))),
+        "tag_hist": tag_hist,
+        "existing_critiques": len(existing_embs),
+        "action_buttons": action_buttons,
+    }
+    if dry:
+        pdir = Path(getattr(a, "preview_dir", "") or "/tmp/critique_dry_preview")
+        pdir.mkdir(parents=True, exist_ok=True)
+        for j in range(0, len(clips), PER):
+            part = clips[j:j + PER]
+            im = critique_sheet(part, part[0]["step_f"], first=j + 1)
+            cv2.imwrite(str(pdir / f"sheet_{j // PER + 1:02d}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88])
+        print(json.dumps(summary | {"dry": True, "preview_dir": str(pdir)}, indent=1), flush=True)
+        return
+
+    schema = critique_schema(action_buttons)
+    s2 = S2(model=a.model, effort=a.effort, base=BASE, instructions=DEV, log=str(out / "s2.jsonl"), timeout=900, workers=4, max_weekly=a.max_weekly)
+    jobs = []
+    for i in range(0, len(clips), per_call):
+        part = clips[i:i + per_call]
+        imgs = [critique_sheet(part[j:j + PER], part[j]["step_f"], first=j + 1) for j in range(0, len(part), PER)]
+        jobs.append((part, s2.ask(critique_question(cfg, goal, part, part[0]["step_f"], action_buttons), imgs, schema=schema, key=f"critique{i // per_call}", scale=1, timeout=900)))
+    try:
+        answers = [(part, (f.result() or {}).get("clips", [])) for part, f in jobs]
+        meta = {"time": time.strftime("%F %T"), "asked": len(clips), "calls": len(jobs), "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter()} | summary
+    finally:
+        s2.close()
+
+    all_btns = [str(b).strip().upper() for b in game.BUTTONS]
+    allowed_set = set(action_buttons)
+    stamp, saved, dropped = time.strftime("%m%d%H%M%S"), [], 0
+    with locked(out):
+        for ci, (part, rows) in enumerate(answers):
+            for e in rows:
+                idx = int(e["clip"]) - 1
+                if not (0 <= idx < len(part)):
+                    continue
+                if not e.get("mistake") or str(e.get("confidence", "")).lower() != "high":
+                    dropped += 1
+                    continue
+                stick_str = str(e.get("stick", "keep")).strip().lower()
+                btn_str = str(e.get("button", "keep")).strip().upper()
+                if stick_str == "still":
+                    s_mode, s_xy = 1, np.zeros(2, dtype=np.float32)
+                elif stick_str in _DIRS:
+                    s_mode, s_xy = 2, np.asarray(_DIRS[stick_str], dtype=np.float32)
+                else:
+                    s_mode, s_xy = 0, np.zeros(2, dtype=np.float32)
+                if btn_str == "NONE":
+                    b_mode, b_idx = 2, -1
+                elif btn_str in allowed_set and btn_str in all_btns:
+                    b_mode, b_idx = 1, all_btns.index(btn_str)
+                else:
+                    b_mode, b_idx = 0, -1
+                if s_mode == 0 and b_mode == 0:
+                    dropped += 1
+                    continue
+                c = part[idx]
+                fname = f"crit-{stamp}-{ci:02d}-{idx:02d}-p{c['place']}-{c['run']}-{c['actor']}_b{c['body']}_t{c['t']}.npz"
+                save(
+                    out / fname,
+                    tok=c["tok"], pad=c["pad"], sc=c["sc"], first=c["first"],
+                    stick_mode=np.int8(s_mode), stick_xy=s_xy, btn_mode=np.int8(b_mode), btn_idx=np.int16(b_idx),
+                    goal=goal_name, stick=stick_str, button=btn_str.lower(), why=str(e.get("why", "")),
+                    place=np.int16(c["place"]), actor=f"{c['run']}/{c['actor']}", body=np.int16(c["body"]), tick=np.int64(c["t"]),
+                )
+                im = critique_sheet([c], c["step_f"], first=c["place"])
+                banner = np.zeros((28, im.shape[1], 3), np.uint8)
+                txt = f"p{c['place']} {c['run']}/{c['actor']} b{c['body']} t{c['t']} | ACT: stick={stick_str} btn={btn_str.lower()} | {str(e.get('why', ''))[:110]}"
+                cv2.putText(banner, txt, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 255, 255), 1, cv2.LINE_AA)
+                prev_im = np.concatenate([banner, im], 0)
+                cv2.imwrite(str(out / "preview" / f"{Path(fname).stem}.jpg"), prev_im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88])
+                saved.append({"file": fname, "place": c["place"], "run": c["run"], "actor": c["actor"], "body": c["body"], "t": c["t"],
+                              "pad": c["pad_short"], "stick": stick_str, "button": btn_str.lower(), "why": e.get("why", "")})
+        meta |= {"saved": len(saved), "dropped": dropped, "critiques": saved}
+        with open(out / "critiques.jsonl", "a") as fh:
+            fh.write(json.dumps(meta) + "\n")
+    print(json.dumps(meta, indent=1), flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="The teacher places frames of the agent's own play on its ladder of places to the goal (the places from where a life begins to the star, in order, written "
                                              "once by the teacher from what it knows of the game). snap picks moments from a run's tapes without telemetry (evenly, where the network's own place reading is least sure, and "
                                              "where it reads furthest) and keeps each one's frame tokens and its last 6 s at 320 px; ask shows them to the teacher twelve to a call and files each frame it placed in the "
                                              "store, which every run's learner fits the place reading on; films has it watch the lives that climbed furthest, of every actor that keeps a tape")
-    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise", "prefs"))
+    ap.add_argument("what", choices=("snap", "ask", "fit", "confirm", "loop", "stages", "shift", "progress", "check", "films", "debrief", "land", "advise", "prefs", "critique"))
     ap.add_argument("--hints-dir", default=str(REPO / "runs/core/one/hints"), help="advise: folder where exploration hint .npz files are written")
     ap.add_argument("--prefs-dir", default=str(REPO / "runs/core/one/prefs"), help="prefs: folder where pairwise temporal preference clips .npz are written")
+    ap.add_argument("--critiques-dir", default=str(REPO / "runs/core/one/critiques"), help="critique: folder where learner-only action critique clips .npz are written")
+    ap.add_argument("--runs", nargs="*", default=[], help="critique: one or more run directories to mine causal decision clips from")
+    ap.add_argument("--stride", type=int, default=10, help="critique: desired tick spacing between frames (automatically aligned to archive stride)")
     ap.add_argument("--pref-ckpt", default="", help="prefs: optional saved PrefEnsemble checkpoint for active epistemic-disagreement selection")
     ap.add_argument("--active", type=int, default=1, help="prefs: 1 uses PrefEnsemble epistemic disagreement std(p_k) to actively rank clip pairs (H7)")
     ap.add_argument("--min-disagree", type=float, default=0.03, help="prefs: minimum ensemble epistemic disagreement std(p_k) required to query teacher (H7)")
@@ -1982,4 +2421,4 @@ if __name__ == "__main__":
     ap.add_argument("--least", type=float, default=0.0, help="ask: only pending moments the place reader read at least this far along when they were picked")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land, "advise": advise, "prefs": prefs}[a.what](a)
+    {"snap": snap, "ask": ask, "fit": fit, "confirm": confirm, "loop": loop, "stages": stages, "shift": shift, "progress": progress, "check": check, "films": films, "debrief": debrief, "land": land, "advise": advise, "prefs": prefs, "critique": critique}[a.what](a)

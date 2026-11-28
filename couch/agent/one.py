@@ -1305,12 +1305,13 @@ class Net(nn.Module):
     @torch.no_grad()
     def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None,
              spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False, held_stick=None,
-             goal=None, goal_weight=None, agency_info=None):
+             goal=None, goal_weight=None, agency_info=None, head_idx=None, gumbel_scale=None, gen=None):
         h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if (spatial is not None and self.spatial_roll is not None and spatial[0] is not None) else h
         if self.search is not None:
             if hasattr(self.search, "get_planner"):
                 extra = {}
-                if goal is not None or goal_weight is not None or agency_info is not None:
+                if (goal is not None or goal_weight is not None or agency_info is not None
+                        or head_idx is not None or gumbel_scale is not None or gen is not None):
                     if self._search_kw is None or self._search_kw[0] != id(self.search):
                         import inspect
                         sig = inspect.signature(self.search.forward)
@@ -1324,6 +1325,12 @@ class Net(nn.Module):
                             extra["goal_emb"] = goal
                     if goal_weight is not None and (has_var or "goal_weight" in pnames):
                         extra["goal_weight"] = goal_weight
+                    if head_idx is not None and (has_var or "head_idx" in pnames):
+                        extra["head_idx"] = head_idx
+                    if gumbel_scale is not None and (has_var or "gumbel_scale" in pnames):
+                        extra["gumbel_scale"] = gumbel_scale
+                    if gen is not None and (has_var or "gen" in pnames):
+                        extra["gen"] = gen
                     if agency_info is not None:
                         if "agency_info" in pnames:
                             extra["agency_info"] = agency_info
@@ -2583,6 +2590,177 @@ def pref_loss(net, pb, boot_weights=None):
         return loss, {"pref_loss": float(loss), "pref_acc": acc, "pref_std": float(torch.cat([ra, rb]).std())}
 
 
+class Critiques:
+    """Action-level teacher critique store (learner-only, H1/H6/H7 clean).
+
+    Holds short own-play clips paired with corrective `(stick_mode, stick_xy, btn_mode, btn_idx)`
+    advice from `coach.py critique`. Scoped by `goal` so advancing to the next star automatically
+    retires the previous goal's critiques. Never read by actors or frozen exams.
+    """
+
+    def __init__(self, path):
+        self.dir, self.known, self.goal, self.items = Path(path), set(), None, []
+
+    def __len__(self):
+        return len(self.items)
+
+    def scan(self, goal=None):
+        if goal is not None and goal != self.goal:
+            self.goal, self.known, self.items = goal, set(), []
+        if not self.dir.exists():
+            return 0
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name in self.known or f.name.endswith(".tmp.npz"):
+                continue
+            try:
+                with np.load(f) as z:
+                    if self.goal is not None and "goal" in z.files and str(z["goal"]) != self.goal:
+                        self.known.add(f.name)
+                        continue
+                    tok = np.asarray(z["tok"])
+                    if tok.ndim != 4 or len(tok) < EFF + 4:
+                        self.known.add(f.name)
+                        continue
+                    s_mode = int(z["stick_mode"])
+                    b_mode = int(z["btn_mode"])
+                    if s_mode == 0 and b_mode == 0:
+                        self.known.add(f.name)
+                        continue
+                    item = {
+                        "tok": tok,
+                        "pad": np.asarray(z["pad"]),
+                        "sc": np.asarray(z["sc"]),
+                        "first": np.asarray(z["first"], dtype=np.bool_),
+                        "stick_mode": np.int8(s_mode),
+                        "stick_xy": np.asarray(z["stick_xy"], dtype=np.float32).reshape(2),
+                        "btn_mode": np.int8(b_mode),
+                        "btn_idx": np.int16(int(z["btn_idx"])),
+                    }
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            self.known.add(f.name)
+            self.items.append(item)
+        return len(self)
+
+    def batch(self, rng, n=12):
+        if not self.items:
+            return None
+        k = min(int(n), len(self.items))
+        idx = rng.choice(len(self.items), size=k, replace=False) if len(self.items) > k else np.arange(len(self.items))
+        picks = [self.items[int(i)] for i in idx]
+        L = min(len(p["tok"]) for p in picks)
+        if L < EFF + 4:
+            return None
+        out = {key: np.stack([p[key][-L:] for p in picks]) for key in ("tok", "pad", "sc", "first")}
+        out["stick_mode"] = np.array([p["stick_mode"] for p in picks], dtype=np.int64)
+        out["stick_xy"] = np.stack([p["stick_xy"] for p in picks]).astype(np.float32)
+        out["btn_mode"] = np.array([p["btn_mode"] for p in picks], dtype=np.int64)
+        out["btn_idx"] = np.array([p["btn_idx"] for p in picks], dtype=np.int64)
+        return out
+
+
+def critique_loss(net, cb, *, action_mask=None, weight=0.15, v_obj_mean=0.0, n_tail=3):
+    """Distill action-level visual teacher critiques gently into `Net.pi` ONLY (H1/H6/H7 clean).
+
+    - Unrolls trunk under `no_grad()` so critiques NEVER distort shared representation (`EYES`, `BRAIN`, `WORLD`, `CRITIC`).
+    - Exact 0.0 gradient on `sw`, `hold_b`, meta buttons (`START`), and non-action buttons outside `action_mask`.
+    - Smooth directional cone target for stick (`stick_mode == 2`), soft still (`1`), soft single-button BCE (`btn_mode == 1/2`).
+    - H7 automatic outgrowth annealing: scales weight by `exp(-2.0 * max(v_obj_mean, 0.0))` so RL takes over
+      and surpasses the teacher as real objective wins accumulate.
+    """
+    dev = next(net.parameters()).device
+    zero = torch.zeros((), device=dev, dtype=torch.float32)
+    if cb is None or float(weight) <= 0.0:
+        return zero, {}
+    tok = cb["tok"]
+    B, L = int(tok.shape[0]), int(tok.shape[1])
+    if B == 0 or L < EFF + 4:
+        return zero, {}
+    eff_w = float(weight) * math.exp(-2.0 * max(float(v_obj_mean), 0.0))
+    if eff_w <= 1e-6:
+        return zero, {"critique_loss": 0.0, "critique_w": 0.0, "critique_n": float(B)}
+    pad, sc, first = cb["pad"], cb["sc"], cb["first"]
+    bt_c = {"tok": tok, "pad": pad, "sc": sc, "first": first, "m0": torch.zeros(B, NMEM, device=dev, dtype=torch.float32)}
+    with torch.no_grad():
+        h_c, prop_c, sp_c = unroll(net, bt_c, return_prop=True, return_spatial=True)
+    k = min(int(n_tail), L - EFF - 1)
+    t0 = L - k
+    ef = eff_buttons(bt_c, net.nb).unfold(1, EFF, 1)[:, t0 - EFF:t0 - EFF + k].transpose(-1, -2).flatten(-2).detach()
+    prev_s = pad[:, t0 - 1:L - 1, 0].detach()
+    h_t = h_c[:, t0:L].detach().float()
+    prop_t = prop_c[:, t0:L].detach().float()
+    sc_t = sc[:, t0:L].detach().float()
+    sp_t = None if sp_c is None or sp_c[0] is None else (
+        sp_c[0][:, t0:L].detach().float(),
+        None if sp_c[1] is None else sp_c[1][:, t0:L].detach().float(),
+    )
+    with torch.autocast(dev.type, enabled=False):
+        lg = net.act(h_t, ef, None, prev_s, prop_t, sc_t, spatial=sp_t)
+        s_mode = cb["stick_mode"].long()
+        s_xy = cb["stick_xy"].float()
+        b_mode = cb["btn_mode"].long()
+        b_idx = cb["btn_idx"].long()
+
+        # 1. Smooth directional cone / still stick loss
+        l_stick = torch.zeros((), device=dev, dtype=torch.float32)
+        s_active = s_mode > 0
+        if bool(s_active.any()):
+            lut = torch.tensor([stick_dir(c) for c in range(net.stick_n)], device=dev, dtype=torch.float32)  # [S, 3]
+            xy_n = s_xy / s_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            dots = xy_n @ lut[:, :2].T  # [B, S]
+            dir_lg = 4.0 * dots + 0.5 * (lut[:, 2] >= 2.0).float()[None, :]
+            dir_lg[:, net.still_cell] = -1e9
+            q_dir = F.softmax(dir_lg, dim=-1)
+            q_still = torch.full((B, net.stick_n), 0.15 / max(net.stick_n - 1, 1), device=dev, dtype=torch.float32)
+            q_still[:, net.still_cell] = 0.85
+            q_tgt = torch.where((s_mode == 1)[:, None], q_still, q_dir)
+            log_p_s = F.log_softmax(lg[..., :net.stick_n].float(), dim=-1)  # [B, k, S]
+            ce_s = -(q_tgt[:, None, :] * log_p_s).sum(-1).mean(-1)  # [B]
+            l_stick = (ce_s * s_active.float()).sum() / s_active.float().sum().clamp(min=1.0)
+
+        # 2. Soft single-button / quiet action-button BCE (strictly masked to action_mask -> 0 grad on START/camera!)
+        l_btn = torch.zeros((), device=dev, dtype=torch.float32)
+        if net.nb > 0:
+            am = (torch.ones(net.nb, device=dev, dtype=torch.float32) if action_mask is None
+                  else torch.as_tensor(action_mask, device=dev, dtype=torch.float32))
+            z_b = lg[..., net.stick_n:net.na].float()  # [B, k, NB]
+            valid_press = (b_mode == 1) & (b_idx >= 0) & (b_idx < net.nb)
+            if bool(valid_press.any()):
+                valid_press = valid_press & (am[b_idx.clamp(0, net.nb - 1)] > 0.5)
+            is_none = b_mode == 2
+            b_active = valid_press | is_none
+            if bool(b_active.any()):
+                y_b = torch.full((B, net.nb), 0.03, device=dev, dtype=torch.float32)
+                w_b = torch.zeros((B, net.nb), device=dev, dtype=torch.float32)
+                n_am = am.sum().clamp(min=1.0)
+                if bool(is_none.any()):
+                    w_b[is_none] = am[None, :] / n_am
+                if bool(valid_press.any()):
+                    vp_rows = torch.nonzero(valid_press, as_tuple=False).squeeze(-1)
+                    vp_cols = b_idx[vp_rows]
+                    other = am[None, :].expand(len(vp_rows), -1).clone()
+                    other[torch.arange(len(vp_rows), device=dev), vp_cols] = 0.0
+                    n_other = other.sum(-1, keepdim=True).clamp(min=1.0)
+                    w_vp = 0.5 * other / n_other
+                    w_vp[torch.arange(len(vp_rows), device=dev), vp_cols] = 1.0
+                    w_b[vp_rows] = w_vp
+                    y_b[vp_rows, vp_cols] = 0.85
+                bce_b = F.binary_cross_entropy_with_logits(z_b, y_b[:, None, :].expand_as(z_b), reduction="none")  # [B, k, NB]
+                per_item = (bce_b * w_b[:, None, :]).sum(-1).mean(-1)  # [B]
+                l_btn = (per_item * b_active.float()).sum() / b_active.float().sum().clamp(min=1.0)
+
+        loss = eff_w * (l_stick + l_btn)
+    with torch.no_grad():
+        st = {
+            "critique_loss": float(loss),
+            "critique_stick": float(l_stick),
+            "critique_btn": float(l_btn),
+            "critique_w": float(eff_w),
+            "critique_n": float(B),
+        }
+    return loss, st
+
+
 def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
     """Free H1 pixel-sensed own-outcome Bradley-Terry preference loss directly on the active replay batch `bt`.
 
@@ -3414,27 +3592,37 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     elig_base = (valid & q["f"]) & ((bt["pg"] | bt["clip"]) if has_clip else bt["pg"])[:, None]
     elig_sw = elig_base & free_sw_loss
     elig_pad_norm = elig_base & (free_sw_loss | is_plan_sw) & sw
-    forced_bt = (~free_sw) & sw & (adv_eff.abs() > 1.5)
-    elig_pad = elig_pad_norm | (elig_base & forced_bt)
-    elig_any = elig_sw | elig_pad
 
     l_pi = torch.zeros((), device=lg.device)
     l_pi_s = torch.zeros((), device=lg.device)
     l_pi_b = torch.zeros((), device=lg.device)
     l_pi_sw = torch.zeros((), device=lg.device)
     a_hat = torch.zeros_like(adv_eff)
+    a_ref_norm = torch.zeros_like(adv_eff)
     has_signal = bool(net.ret_scale.seen.any())
+
+    with torch.no_grad():
+        def _norm_adv(mask):
+            if int(mask.sum()) >= 2 and float(adv_eff[mask].std()) > 1e-6:
+                a_b = adv_eff[mask]
+                return ((adv_eff - a_b.mean()) / a_b.std().clamp(min=0.02)).clamp(-4.0, 4.0)
+            return adv_eff.clamp(-4.0, 4.0)
+
+        if has_signal:
+            a_hat_pad = _norm_adv(elig_pad_norm & ~is_clip)
+            a_hat_sw = _norm_adv(elig_sw & ~is_clip)
+            a_ref_norm = _norm_adv((valid & q["f"]) & ~is_clip)
+        else:
+            a_hat_pad = torch.zeros_like(adv_eff)
+            a_hat_sw = torch.zeros_like(adv_eff)
+
+    forced_bt = (~free_sw) & sw & (a_hat_pad.abs() > 1.5)
+    elig_pad = elig_pad_norm | (elig_base & forced_bt)
+    elig_any = elig_sw | elig_pad
+
     n_pos, n_neg = 0, 0
     if has_signal and int(elig_any.sum()) >= 1:
         with torch.no_grad():
-            def _norm_adv(mask):
-                if int(mask.sum()) >= 2 and float(adv_eff[mask].std()) > 1e-6:
-                    a_b = adv_eff[mask]
-                    return ((adv_eff - a_b.mean()) / a_b.std().clamp(min=0.15)).clamp(-4.0, 4.0)
-                return adv_eff.clamp(-4.0, 4.0)
-
-            a_hat_pad = _norm_adv(elig_pad_norm & ~is_clip)
-            a_hat_sw = _norm_adv(elig_sw & ~is_clip)
             a_obj_eff = torch.where(is_clip, a_awr_norm["obj"], a_norm["obj"]).detach()
             # Universal H6 positive-objective saliency: real positive objective wins (SM64 stars, Doom frags)
             # are never drowned 300:1 inside flat non-objective ticks; 1.0 everywhere when no win occurred.
@@ -3563,9 +3751,11 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             kl_ref_full_t = kl_ref_sw + ref_p_sw * kl_ref_s
             kl_ref_t = kl_ref_full_t
         m_kl_ref_full = (kl_ref_full_t * dm).sum() / nd
+        free_ref_frac = 0.0
         if "rp" in bt:
-            keep_ref = bt["rp"][:, None] & (adv_eff <= 0.5) & ~is_clip
-            free_ref = is_clip | (adv_eff.abs() > 1.25)
+            keep_ref = bt["rp"][:, None] & (a_ref_norm <= 0.5) & ~is_clip
+            free_ref = is_clip | (a_ref_norm.abs() > 1.25)
+            free_ref_frac = float((free_ref.float() * dm).sum() / nd)
             ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.where(free_ref, torch.full_like(kl_ref_t, 0.05), torch.full_like(kl_ref_t, 0.35)))
             ref_m = ref_w * dm
             m_kl_ref = (kl_ref_t * ref_m).sum() / ref_m.sum().clamp(min=1.0)
@@ -3573,6 +3763,8 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             m_kl_ref = (kl_ref_t * dm).sum() / nd
         l_ref_p = dual.alpha_ref.detach() * m_kl_ref
         l_ref_d = dual.alpha_ref * (dual.eps_kl_ref - m_kl_ref.detach())
+    else:
+        free_ref_frac = 0.0
 
     loss = l_v_total + l_pi + l_kl_p + l_kl_d + l_ref_p + l_ref_d + l_ent_p + l_ent_d + l_btn_p + l_btn_d + l_btn_viab
 
@@ -3585,7 +3777,7 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             "pos_n": float(n_pos), "neg_n": float(n_neg), "top_n": float(n_pos + n_neg),
             "ent": float(ent_s), "kl": float(m_kl_s + m_kl_b * net.nb + m_kl_sw),
             "kl_s": float(m_kl_s), "kl_b": float(m_kl_b), "kl_sw": float(m_kl_sw),
-            "kl_base": float(m_kl_ref_full), "kl_rest": float(m_kl_rest), "btn_viab": float(l_btn_viab),
+            "kl_base": float(m_kl_ref_full), "free_ref_frac": float(free_ref_frac), "kl_rest": float(m_kl_rest), "btn_viab": float(l_btn_viab),
             "eta": float(dual.eta), "alpha_s": float(dual.alpha_s), "alpha_b": float(dual.alpha_b),
             "alpha_sw": float(dual.alpha_sw), "alpha_ref": float(dual.alpha_ref),
             "beta_ent": float(dual.beta_ent), "beta_btn": float(dual.beta_btn),

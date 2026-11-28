@@ -674,10 +674,14 @@ class GumbelPlanner(nn.Module):
         g_root: torch.Tensor | None = None,
         gw_root: torch.Tensor | None = None,
         prog_pre: torch.Tensor | None = None,
+        head_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Score flat batch of rolled latents `s_k` `[M, ROLL]` with epistemic pessimism + optional quasimetric goal progress.
+        """Score flat batch of rolled latents `s_k` `[M, ROLL]`.
 
-        Returns `(q_pess, q_mean, q_std, guess_std, goal_bonus)`, all fp32 `[M]`.
+        - Frozen / evaluation (`head_idx is None`): pessimistic LCB `E[Q_k] - beta_ep * std(Q_k) - beta_dyn * S * u_guess`.
+        - Learning actors (`head_idx` `[N]` in `0..K-1`): pure Osband Bootstrapped Thompson Sampling using each body's
+          sampled ensemble head `Q_{head_idx}` (zero pessimism penalty, zero hand-coded exploration heuristics).
+        Returns `(q_score, q_mean, q_std, guess_std, goal_bonus)`, all fp32 `[M]`.
         """
         cfg = self.cfg
         cont = (
@@ -702,7 +706,11 @@ class GumbelPlanner(nn.Module):
             q_std = q_k.std(dim=0)
             v_scale = self.q_ens.value_scale.to(s_k.device)
             g_ref = self.q_ens.g_ref.clamp(min=0.05).to(s_k.device)
-            q_pess = q_mean - cfg.beta_ep * q_std - cfg.beta_dyn * v_scale * (g_std / g_ref)
+            if head_idx is not None and n_bodies > 0 and n_leaves > 0:
+                h_flat = head_idx.long().clamp(0, q_k.shape[0] - 1)[:, None].expand(n_bodies, n_leaves).reshape(-1)
+                q_pess = q_k.gather(0, h_flat[None]).squeeze(0)
+            else:
+                q_pess = q_mean - cfg.beta_ep * q_std - cfg.beta_dyn * v_scale * (g_std / g_ref)
         else:
             # Fallback mode (zero-calibration legacy / One-v6 custom value_fn)
             h_pred_fb = self.net.roll_h(s_k.float())
@@ -717,7 +725,7 @@ class GumbelPlanner(nn.Module):
             v_scale = (self.fallback_p95 - self.fallback_p5).clamp(min=0.25).to(s_k.device)
             g_ref = self.fallback_g_ref.clamp(min=0.05).to(s_k.device)
             q_std = v_scale * (g_std / g_ref)
-            q_pess = q_mean - (cfg.beta_ep + cfg.beta_dyn) * q_std
+            q_pess = q_mean if head_idx is not None else (q_mean - (cfg.beta_ep + cfg.beta_dyn) * q_std)
 
         # Scale-invariant quasimetric subgoal leaf shaping (H6: dimensionless pure nats * v_scale!)
         if (prog_pre is not None or (g_root is not None and u0_root is not None and d0_root is not None)) and cfg.w_goal > 0.0:
@@ -747,6 +755,7 @@ class GumbelPlanner(nn.Module):
         goal_weight: torch.Tensor | None = None,
         blocked_dir: torch.Tensor | None = None,
         obstacle_score: torch.Tensor | None = None,
+        head_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Core graph-capturable 2-ply Gumbel-Top-k + Sequential Halving search."""
         cfg = self.cfg
@@ -815,7 +824,7 @@ class GumbelPlanner(nn.Module):
         q1_pess, q1_mean, q1_std, g1_std, gb1 = self._score_latents_fast(
             s8_flat, s0_p1_flat, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1,
             n_bodies=N, n_leaves=k1, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
-            prog_pre=prog1_pre,
+            prog_pre=prog1_pre, head_idx=head_idx,
         )
         q1_pess = q1_pess.view(N, k1)
         q1_exp = (q1_mean + gb1).view(N, k1)
@@ -830,7 +839,8 @@ class GumbelPlanner(nn.Module):
         u_eps = 1e-4 * v_scale
         cap = max(cfg.max_logit_shift, 1e-6)
         p_cand = F.softmax(log_pi1, dim=-1)
-        u_s1 = q1_std.median(dim=-1, keepdim=True).values + u_eps
+        u_scale_ts = 0.25 if head_idx is not None else 1.0
+        u_s1 = u_scale_ts * q1_std.median(dim=-1, keepdim=True).values + u_eps
         snr1 = ((q1_pess.max(dim=-1, keepdim=True).values - q1_pess.median(dim=-1, keepdim=True).values) / u_s1).clamp(min=0.0)
         gain1 = cfg.c_scale * torch.tanh(0.5 * snr1)
         adv1 = q1_pess - q1_pess.mean(dim=-1, keepdim=True)
@@ -857,6 +867,7 @@ class GumbelPlanner(nn.Module):
         q2_pess, q2_mean, q2_std, g2_std, gb2 = self._score_latents_fast(
             s16, s0_p2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2),
             n_bodies=N, n_leaves=k_keep * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
+            head_idx=head_idx,
         )
         q2_pess_grid = q2_pess.view(N, k_keep, k2)
         q2_exp_grid = (q2_mean + gb2).view(N, k_keep, k2)
@@ -886,7 +897,7 @@ class GumbelPlanner(nn.Module):
         # Apples-to-apples stick policy improvement with dimensionless within-state epistemic-SNR gating
         q_stick = q_root_full[:, :k_st]  # [N, k_st]
         q_stick_std = q_std_full[:, :k_st]
-        u_s = q_stick_std.median(dim=-1, keepdim=True).values + u_eps
+        u_s = u_scale_ts * q_stick_std.median(dim=-1, keepdim=True).values + u_eps
         snr_s = ((q_stick.max(dim=-1, keepdim=True).values - q_stick.median(dim=-1, keepdim=True).values) / u_s).clamp(min=0.0)
         gain_s = cfg.c_scale * torch.tanh(0.5 * snr_s)
         adv_s = q_stick - q_stick.mean(dim=-1, keepdim=True)
@@ -904,9 +915,9 @@ class GumbelPlanner(nn.Module):
             need_sw = torch.zeros(N, dtype=torch.bool, device=dev)
 
         # Apples-to-apples single-button policy improvement against paired no-button base stick:
-        # Positive boosts require beating baseline under pessimistic Q (100% OOD-safe); negative suppression
-        # requires worse expected value (q_exp) so rare/uncertain action buttons are never driven to extinction
-        # purely by epistemic/dynamics uncertainty!
+        # - Frozen/eval (`head_idx is None`): OOD-safe asymmetric (positive needs pessimistic Q, negative needs expected Q).
+        # - Thompson training (`head_idx is not None`): direct signed head advantage `q_btn - q_base` so sampled
+        #   ensemble heads naturally explore uncertain buttons where they predict gain!
         if self.n_buttons > 0 and k1 > k_st:
             q_base_btn = q_root_full[:, :1]  # [N, 1]
             q_btn_cands = q_root_full[:, k_st:]  # [N, k1 - k_st]
@@ -917,10 +928,10 @@ class GumbelPlanner(nn.Module):
             q_pair_exp = q_exp_full[:, :k_st].gather(1, pair_idx)  # [N, k_bt]
             diff_pess = q_btn_cands - q_pair_base
             diff_exp = q_exp_full[:, k_st:] - q_pair_exp
-            btn_diff = torch.where(diff_pess > 0.0, diff_pess, torch.minimum(diff_exp, torch.zeros_like(diff_exp)))
+            btn_diff = diff_pess if head_idx is not None else torch.where(diff_pess > 0.0, diff_pess, torch.minimum(diff_exp, torch.zeros_like(diff_exp)))
             q_btn_grp = torch.cat([q_base_btn, q_btn_cands], dim=1)
             q_btn_std_grp = torch.cat([q_std_full[:, :1], q_std_full[:, k_st:]], dim=1)
-            u_b = q_btn_std_grp.median(dim=-1, keepdim=True).values + u_eps
+            u_b = u_scale_ts * q_btn_std_grp.median(dim=-1, keepdim=True).values + u_eps
             snr_b = ((q_btn_grp.max(dim=-1, keepdim=True).values - q_btn_grp.median(dim=-1, keepdim=True).values) / u_b).clamp(min=0.0)
             gain_b = cfg.c_scale * torch.tanh(0.5 * snr_b)
             btn_adv_c = cap * torch.tanh(
@@ -1045,10 +1056,13 @@ class GumbelPlanner(nn.Module):
         goal_weight: torch.Tensor | float | None = None,
         blocked_dir: torch.Tensor | None = None,
         obstacle_score: torch.Tensor | None = None,
+        head_idx: torch.Tensor | None = None,
+        gumbel_scale: float | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run 2-ply Gumbel world-model search and return `(improved_logits, info)`."""
         dev = h.device
         eff_dtype = torch.float32 if (dev.type == "cpu" and dtype == torch.bfloat16) else dtype
+        eff_gumbel = self.cfg.gumbel_scale if gumbel_scale is None else float(gumbel_scale)
         self._ensure_cache(dev, eff_dtype)
 
         gw_t = None
@@ -1072,7 +1086,8 @@ class GumbelPlanner(nn.Module):
             self._cg is not None
             and self._cg_in is not None
             and sc is None
-            and self.cfg.gumbel_scale == 0.0
+            and head_idx is None
+            and eff_gumbel == 0.0
             and h.shape[0] == self._cg_n
             and eff_dtype == self._cg_dtype
             and dev == self._cg_dev
@@ -1097,12 +1112,13 @@ class GumbelPlanner(nn.Module):
                 return self._cg_out[0].clone(), {k: v.clone() for k, v in self._cg_out[1].items()}
 
         gumbel_noise = None
-        if self.cfg.gumbel_scale > 0.0:
+        if eff_gumbel > 0.0:
             u = torch.rand(h.shape[0], self.stick_n + self.cfg.k_root, device=dev, generator=gen).clamp(1e-6, 1.0 - 1e-6)
-            gumbel_noise = -self.cfg.gumbel_scale * torch.log(-torch.log(u))
+            gumbel_noise = -eff_gumbel * torch.log(-torch.log(u))
         return self._plan_core(
             h, lg, sc=sc, gumbel_noise=gumbel_noise, held_stick=held_stick,
             goal_emb=goal_emb, goal_weight=gw_t, blocked_dir=blocked_dir, obstacle_score=obstacle_score,
+            head_idx=head_idx,
         )
 
     @torch.no_grad()
@@ -1250,16 +1266,20 @@ class SearchModule(nn.Module):
         goal_weight: torch.Tensor | float | None = None,
         blocked_dir: torch.Tensor | None = None,
         obstacle_score: torch.Tensor | None = None,
+        head_idx: torch.Tensor | None = None,
+        gumbel_scale: float | None = None,
+        gen: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del th, blk_streak
         planner = self.get_planner(net, action_mask=action_mask)
         planner.cfg.c_scale = float(self.cfg.c_scale) * float(plan_scale)
         eff_dtype = dtype or (torch.bfloat16 if h.device.type == "cuda" else torch.float32)
+        eff_gumbel = planner.cfg.gumbel_scale if gumbel_scale is None else float(gumbel_scale)
         has_held = held_stick is not None
         has_goal = goal_emb is not None
         has_obs = blocked_dir is not None and obstacle_score is not None
         g_shape = None if not has_goal else tuple(int(x) for x in goal_emb.shape[1:])
-        if enable_cg and h.device.type == "cuda" and sc is None and planner.cfg.gumbel_scale == 0.0:
+        if enable_cg and h.device.type == "cuda" and sc is None and head_idx is None and eff_gumbel == 0.0:
             if (
                 planner._cg is None
                 or planner._cg_n != h.shape[0]
@@ -1280,8 +1300,9 @@ class SearchModule(nn.Module):
                     goal_shape=g_shape,
                 )
         return planner.plan(
-            h, lg, sc=sc, dtype=eff_dtype, held_stick=held_stick,
+            h, lg, sc=sc, dtype=eff_dtype, gen=gen, held_stick=held_stick,
             goal_emb=goal_emb, goal_weight=goal_weight, blocked_dir=blocked_dir, obstacle_score=obstacle_score,
+            head_idx=head_idx, gumbel_scale=eff_gumbel,
         )
 
 
@@ -1468,90 +1489,13 @@ def world_model_calibration_loss(
 
 
 # ---------------------------------------------------------------------------
-# Coherent Human-Like Single-Action Probes (Upgraded EpistemicExplorer)
+# Coherent Human-Like Single-Action Probes (Optional Legacy Explorer, Off by Default)
 # ---------------------------------------------------------------------------
-
-
-def compute_frontier_rung(
-    seen: np.ndarray | list[float] | tuple[float, ...] | torch.Tensor | None,
-    min_total: float = 10_000.0,
-    min_share: float = 1e-4,
-    min_count: float = 100.0,
-) -> int:
-    """Compute empirical visitation-frontier rung `k_front` from the learner's `seen` histogram (H1/H6 universal).
-
-    Returns `0` (frontier open everywhere) on cold-start or zero-LLM games without a populated
-    ladder histogram (`seen is None`, `len(seen) <= 1`, or `sum(seen[1:]) < min_total`).
-    Otherwise returns the highest place index `k >= 1` with `seen[k] >= max(min_count, min_share * sum(seen[1:]))`
-    (or `0` if none qualify).
-    """
-    if seen is None:
-        return 0
-    arr = seen.detach().cpu().numpy() if torch.is_tensor(seen) else np.asarray(seen, dtype=np.float64)
-    arr = np.asarray(arr, dtype=np.float64).reshape(-1)
-    if arr.size <= 1:
-        return 0
-    tail = np.where(np.isfinite(arr[1:]), np.maximum(arr[1:], 0.0), 0.0)
-    tot = float(tail.sum())
-    if tot < float(min_total):
-        return 0
-    thr = max(float(min_count), float(min_share) * tot)
-    hits = np.flatnonzero(tail >= thr)
-    if hits.size == 0:
-        return 0
-    return int(hits[-1]) + 1
-
-
-def update_frontier_gate(
-    fr_grace: np.ndarray,
-    ladder_at: np.ndarray,
-    off: np.ndarray,
-    lit: np.ndarray,
-    paused: np.ndarray,
-    first: np.ndarray,
-    died: np.ndarray,
-    has_dyn: np.ndarray,
-    k_front: int,
-    *,
-    soft: np.ndarray | None = None,
-    grace_ticks: int = 100,
-    off_thr: float = 0.25,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Update per-body sticky frontier grace & `at_frontier` mask (100% H1 pixel-sensed, H6 universal).
-
-    - When `k_front <= 0` (cold-start or zero-LLM games without a populated ladder `seen` histogram),
-      the frontier is open everywhere (`at_frontier = True`).
-    - Otherwise activates on `(ladder_at >= k_front) & lit & ~paused`, refreshes `grace_ticks` (10s at 10 Hz)
-      sticky grace so close-up novel entity views where `Reader` briefly dips (`off >= 0.25`, `ladder_at >= k_front - 1`,
-      or `has_dyn`) stay open, resets on `first | died`, and clears immediately on confident return to lower
-      mastered ground (`ladder_at > 0 & ladder_at <= k_front - 2 & off < 0.25`, and when `soft` is given,
-      `soft <= k_front - 1.5` so `Progress` EMA lag while standing on `soft >= k_front` never clears grace).
-    """
-    n = int(fr_grace.shape[0])
-    if int(k_front) <= 0:
-        return np.zeros(n, dtype=np.int32), np.ones(n, dtype=bool)
-    first_b = np.asarray(first, dtype=bool)
-    died_b = np.asarray(died, dtype=bool)
-    lit_b = np.asarray(lit, dtype=bool)
-    paused_b = np.asarray(paused, dtype=bool)
-    lat = np.asarray(ladder_at, dtype=np.int64)
-    off_f = np.asarray(off, dtype=np.float32)
-    dyn_b = np.asarray(has_dyn, dtype=bool)
-    reset = first_b | died_b
-    grace = np.where(reset, np.int32(0), fr_grace.astype(np.int32, copy=False))
-    on_front = (lat >= int(k_front)) & lit_b & ~paused_b & ~reset
-    grace = np.where(on_front, np.int32(grace_ticks), np.maximum(grace - np.int32(1), np.int32(0))).astype(np.int32)
-    dropped = lit_b & ~paused_b & (lat > 0) & (lat <= int(k_front) - 2) & (off_f < float(off_thr))
-    if soft is not None:
-        dropped = dropped & (np.asarray(soft, dtype=np.float32) <= float(k_front) - 1.5)
-    grace = np.where(dropped, np.int32(0), grace).astype(np.int32)
-    at_front = on_front | ((grace > 0) & ((off_f >= float(off_thr)) | (lat >= int(k_front) - 1) | dyn_b))
-    return grace, at_front.astype(bool)
 
 
 @dataclass
 class ExplorerConfig:
-    """Purely game-agnostic configuration for coherent single-action obstacle & interaction probes."""
+    """Purely game-agnostic configuration for optional single-action obstacle & uncertainty probes."""
 
     lag_ticks: int = 8  # Horizon for realized world-model prediction surprise (0.8s at 10 Hz)
     w_surp: float = 0.80  # Weight on standardized realized world-model cosine surprise
@@ -1560,24 +1504,20 @@ class ExplorerConfig:
     ema_stats: float = 0.004  # Online running mean/std update rate (adaptive baseline, zero game constants!)
     warmup_ticks: int = 30  # Minimum lit/moving ticks before firing probes
     trigger_z: float = 2.45  # High epistemic-uncertainty threshold (keeps smooth unobstructed play < 1.5%!)
-    obstacle_z_thr: float = 1.45  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe (calibrated ~1.1% overall)
+    obstacle_z_thr: float = 1.45  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe
     obstacle_min_streak: int = 5  # Consecutive obstructed ticks before firing Mode 1 Detour Probe
-    entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for global / un-gated Mode 2 probes
-    frontier_entity_z_thr: float = 0.35  # Sensitive positive-salience threshold strictly inside selective empirical frontier (`frontier_gated=True & at_frontier=True`)
+    entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for Mode 2 probes
     detour_min: int = 4  # Minimum coherent Mode 1 detour duration (ticks, 0 buttons)
     detour_max: int = 8  # Maximum coherent Mode 1 detour duration (ticks, 0 buttons)
     burst_min: int = 3  # Minimum Mode 2 single-button probe duration (ticks)
     burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
     cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
-    entity_only: bool = False  # Portfolio exploit actor: ONLY fire Mode-2 has_entity=True probes (0 detours, 0 nav/surprise bursts)
-    entity_burst_min: int = 1  # Crisp rising-edge minimum dynamic-entity single-action tap duration (ticks; 0.1s at 10 Hz)
-    entity_burst_max: int = 2  # Crisp rising-edge maximum dynamic-entity single-action tap duration (ticks; 0.2s at 10 Hz)
-    entity_cooldown_ticks: int = 1  # Crisp 1t cooldown after frontier dynamic-entity probes (1.5x denser clean rising-edge taps)
-    p_btn_move: float = 0.70  # Legacy alias; single-button balance governed by p_nav_btn / p_entity_btn
-    p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
+    entity_only: bool = False  # If True, fire only Mode-2 dynamic-entity probes
+    p_btn_move: float = 0.70  # Legacy alias
+    p_btn_chord: float = 0.0  # Strictly enforced 0.0 (ZERO multi-button mashing!)
     p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
-    p_nav_btn: float = 0.50  # Mode 2 frontier/nav (has_entity=False): 50% single-button, 50% clean 0-button directional arcs
-    p_entity_btn: float = 0.75  # Mode 2 dynamic entity (has_entity=True): 75% single-button, 25% 0-button flank probes
+    p_nav_btn: float = 0.50  # Mode 2 frontier/nav: 50% single-button, 50% 0-button directional arcs
+    p_entity_btn: float = 0.75  # Mode 2 dynamic entity: 75% single-button, 25% 0-button probes
 
 
 class EpistemicExplorer:
@@ -1637,16 +1577,6 @@ class EpistemicExplorer:
         p_len = 1.0 / (lens ** 2)
         self._dur_vals = lens.astype(np.int64)
         self._dur_probs = p_len / p_len.sum()
-
-        # Snappy Zeta(2) duration distribution for Mode-2 dynamic-entity probes ([entity_burst_min, entity_burst_max])
-        e_lens = np.arange(
-            self.cfg.entity_burst_min,
-            max(self.cfg.entity_burst_max, self.cfg.entity_burst_min) + 1,
-            dtype=np.float64,
-        )
-        ep_len = 1.0 / (e_lens ** 2)
-        self._entity_dur_vals = e_lens.astype(np.int64)
-        self._entity_dur_probs = ep_len / ep_len.sum()
 
         # Coherent outer-ring stick mask & directional arc schedules (H6 universal across any stick_n)
         mag = self._stick_lut[:, 2]
@@ -1838,39 +1768,18 @@ class EpistemicExplorer:
         if n_act > 0:
             p_b[self.active_buttons] = np.clip(btn_prob / n_act, 1e-3, 1.0 - 1e-3)
 
-        # Smooth human-like 6-mode 3D combat orbit (circle-L, circle-R, turn-back-L, turn-back-R, approach, stand-&-interact)
-        # or clean outer-ring directional arc away from repeated habit (frontier navigation)
         if has_entity and entity_u is not None and math.isfinite(entity_u):
             u_b = float(np.clip(entity_u, -1.0, 1.0))
-            flank_mode = int(self._flank_cursor[body_i] % 6)
+            flank_mode = int(self._flank_cursor[body_i] % 3)
             self._flank_cursor[body_i] += 1
-            if not use_btn and flank_mode == 5:
-                # Never waste a 0-button entity probe standing STILL; skip mode 5 so 0-btn always moves!
-                flank_mode = 0
-                self._flank_cursor[body_i] += 1
-            if flank_mode == 5:
-                p_s = np.full(self.stick_n, 0.25 / max(self.stick_n - 1, 1), dtype=np.float32)
-                p_s[self.still_cell] = 0.75
-                pad[0] = self.still_cell
+            if flank_mode == 0:
+                target_xy = np.array([u_b, 0.70], dtype=np.float32)
+            elif flank_mode == 1:
+                target_xy = np.array([max(-1.0, u_b - 0.65), 0.45], dtype=np.float32)
             else:
-                if flank_mode == 0:
-                    target_xy = np.array([max(-1.0, u_b - 0.85), 0.25], dtype=np.float32)
-                elif flank_mode == 1:
-                    target_xy = np.array([min(1.0, u_b + 0.85), 0.25], dtype=np.float32)
-                elif flank_mode == 2:
-                    target_xy = np.array([max(-1.0, u_b - 0.75), -0.45], dtype=np.float32)
-                elif flank_mode == 3:
-                    target_xy = np.array([min(1.0, u_b + 0.75), -0.45], dtype=np.float32)
-                else:
-                    target_xy = np.array([u_b, 0.60], dtype=np.float32)
-                p_s = self._stick_probs_for_dir(target_xy, temp=5.0, allow_still=False)
-                non_still = np.flatnonzero(self._stick_lut[:, 2] > 0.0)
-                if len(non_still) > 0:
-                    p_m = p_s[non_still]
-                    p_m = p_m / max(float(p_m.sum()), 1e-8)
-                    pad[0] = int(self.rng.choice(non_still, p=p_m))
-                else:
-                    pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
+                target_xy = np.array([min(1.0, u_b + 0.65), 0.45], dtype=np.float32)
+            p_s = self._stick_probs_for_dir(target_xy, temp=4.5, allow_still=False)
+            pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
         else:
             if not use_btn:
                 # 50% clean 0-button coherent outer-ring directional arc (never STILL!)
@@ -2024,19 +1933,8 @@ class EpistemicExplorer:
         update_stats: bool = True,
         agency_info: Any | None = None,
         frontier_arrived: np.ndarray | torch.Tensor | None = None,
-        at_frontier: np.ndarray | torch.Tensor | None = None,
-        frontier_gated: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Update uncertainty + causal-agency trackers and override `(pad, sw, mu)` with coherent single-action probes.
-
-        Mode 1 (Static Obstacle Detour): coherent 4-8 tick orthogonal/away stick arc, ZERO buttons.
-        Mode 2 (Dynamic Entity / Frontier / High-Uncertainty Interaction): smooth approach/flank stick
-        paired with AT MOST ONE cleanly cycled action button (0% multi-button mashing, 0% META/START).
-
-        Burst tick 0 writes `mu[..., NA] = DRAWN (0.995)` with the exact probe sampling odds
-        and `sw = True`. Burst ticks `1..L-1` hold the probe pad with `sw = False` and
-        `mu[..., NA] = HELD (0.005)`, matching `one.py`'s `forced()` off-policy contract!
-        """
+        """Update uncertainty + causal-agency trackers and override `(pad, sw, mu)` with coherent single-action probes."""
         unc = self.compute_uncertainty(h, prev_pad, first, lit, paused, update_stats=update_stats)
         first_np = np.asarray(first, dtype=bool)
         lit_np = np.asarray(lit, dtype=bool)
@@ -2055,7 +1953,6 @@ class EpistemicExplorer:
         self._probe_is_entity[cancel] = False
         self._last_mode[cancel] = 0
 
-        # Read optional CausalAgency & FrontierMemory signals (100% H1 pixel-sensed)
         obs_z = self._extract_agency_field(agency_info, "obstacle_z", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
         blk_dir = self._extract_agency_field(agency_info, "blocked_dir", np.zeros((self.n, 2), dtype=np.float32)).astype(np.float32)
         dyn_z = self._extract_agency_field(agency_info, "dynamic_entity_z", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
@@ -2063,28 +1960,11 @@ class EpistemicExplorer:
         ent_u = self._extract_agency_field(agency_info, "entity_u_bearing", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
         has_dyn = (has_dyn_raw | (dyn_z >= self.cfg.entity_z_thr)) & ~cancel
 
-        if at_frontier is not None:
-            at_fr_np = np.asarray(at_frontier.cpu() if torch.is_tensor(at_frontier) else at_frontier, dtype=bool).reshape(self.n)
-        else:
-            at_fr_np = np.ones(self.n, dtype=bool)
-        if self.cfg.entity_only and at_frontier is not None:
-            if frontier_gated:
-                # Selective empirical frontier (`k_front > 0`): 0% on mastered corridors (`~at_fr_np`),
-                # and sensitive positive-salience threshold (`frontier_entity_z_thr`) strictly on the frontier!
-                has_dyn_fr = (has_dyn_raw | (dyn_z >= self.cfg.frontier_entity_z_thr)) & ~cancel
-                has_dyn_eff = has_dyn_fr & at_fr_np
-            else:
-                has_dyn_eff = has_dyn & at_fr_np
-        else:
-            has_dyn_eff = has_dyn
-
         if frontier_arrived is not None:
             fr_arr = np.asarray(frontier_arrived.cpu() if torch.is_tensor(frontier_arrived) else frontier_arrived, dtype=bool) & ~cancel
         else:
             fr_arr = np.zeros(self.n, dtype=bool)
 
-        # Track static-obstacle streak while pushing stick (leaky decay survives 1-tick wall hops;
-        # hard-reset to 0 on cancel, deliberate STILL, or firing a detour!)
         pushing = (prev_pad_np[:, 0] != self.still_cell) & ~cancel
         is_obstructed = pushing & (obs_z >= self.cfg.obstacle_z_thr)
         self.obs_streak = np.where(
@@ -2101,7 +1981,6 @@ class EpistemicExplorer:
 
         for i in range(self.n):
             if self.rem[i] > 0:
-                # Continue sustained coherent probe (forced hold!)
                 out_pad[i] = self.burst_pad[i]
                 out_sw[i] = False
                 out_mu[i] = self.burst_mu[i]
@@ -2111,70 +1990,45 @@ class EpistemicExplorer:
                 active_mode[i] = self.probe_mode[i]
                 active_is_entity[i] = self._probe_is_entity[i]
                 if self.rem[i] == 0:
-                    self.cooldown[i] = (
-                        self.cfg.entity_cooldown_ticks if self._probe_is_entity[i] else self.cfg.cooldown_ticks
-                    )
+                    self.cooldown[i] = self.cfg.cooldown_ticks
                     self.probe_mode[i] = 0
                     self._probe_is_entity[i] = False
             elif self.cooldown[i] > 0:
-                # Consume exactly 1 un-overridden policy gap tick per unit of cooldown
                 self.cooldown[i] -= 1
             elif warm and lit_np[i] and not paused_np[i]:
                 is_stuck = self.obs_streak[i] >= self.cfg.obstacle_min_streak
                 is_entity_probe = False
                 if self.cfg.entity_only:
-                    # Entity-only mode (portfolio exploit actor): ZERO Mode-1 detours, ZERO fr_arr
-                    # nav bursts, ZERO nov_z surprise bursts! Fires ONLY snappy Mode-2 dynamic-entity probes
-                    # strictly gated by `at_frontier` so mastered corridors stay at 0.0% exploration.
-                    if has_dyn_eff[i]:
+                    if has_dyn[i]:
                         pol_st = int(out_pad[i, 0])
                         b_pad, b_mu = self._sample_interaction_probe(
                             i, entity_u=float(ent_u[i]), has_entity=True, policy_stick=pol_st
                         )
-                        dur = int(self.rng.choice(self._entity_dur_vals, p=self._entity_dur_probs))
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
                         mode_id = 2
                         is_entity_probe = True
                     else:
                         mode_id = 0
                 else:
-                    # Priority 1: Mode 1 — Static Obstacle Detour Probe.
-                    # Cleanly alternates with Mode 2 when `fr_arr` OR `has_dyn` (e.g., NPC/boss dialog box
-                    # freezing movement while entity is present!) is active so `obs_streak` never permanently
-                    # locks out single-button interaction probes during encounters, while `has_dyn` still never
-                    # starves Mode 1 detours when wall/alcove-stuck!
                     if is_stuck and not ((fr_arr[i] or has_dyn[i]) and self._last_mode[i] != 2):
                         dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
                         b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
                         b_pad, b_mu = self._sample_detour_probe(i, b_xy)
                         self.obs_streak[i] = 0
                         mode_id = 1
-                    # Priority 2: Mode 2 — Frontier Arrival / Exploration or Dynamic Interactive Entity
                     elif fr_arr[i] or has_dyn[i]:
                         pol_st = int(out_pad[i, 0])
                         ent_now = bool(has_dyn[i])
                         b_pad, b_mu = self._sample_interaction_probe(
                             i, entity_u=float(ent_u[i]), has_entity=ent_now, policy_stick=pol_st
                         )
-                        if ent_now:
-                            dur = int(self.rng.choice(self._entity_dur_vals, p=self._entity_dur_probs))
-                            is_entity_probe = True
-                        elif int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
-                            m4 = self._dur_vals >= 4
-                            p4 = self._dur_probs[m4]
-                            dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
-                        else:
-                            dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        is_entity_probe = ent_now
                         mode_id = 2
-                    # Priority 3: Mode 2b — High World-Model Epistemic Surprise
                     elif unc["nov_z"][i] >= self.cfg.trigger_z:
                         pol_st = int(out_pad[i, 0])
                         b_pad, b_mu = self._sample_interaction_probe(i, entity_u=None, has_entity=False, policy_stick=pol_st)
-                        if int(b_pad[1:].sum()) == 0 and (self._dur_vals >= 4).any():
-                            m4 = self._dur_vals >= 4
-                            p4 = self._dur_probs[m4]
-                            dur = int(self.rng.choice(self._dur_vals[m4], p=p4 / p4.sum()))
-                        else:
-                            dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
                         mode_id = 2
                     else:
                         mode_id = 0
@@ -2187,12 +2041,10 @@ class EpistemicExplorer:
                     self._last_mode[i] = mode_id
                     out_pad[i] = b_pad
                     out_sw[i] = True
-                    out_mu[i] = b_mu  # already carries DRAWN at [na]
+                    out_mu[i] = b_mu
                     self.rem[i] = max(dur - 1, 0)
                     if self.rem[i] == 0:
-                        self.cooldown[i] = (
-                            self.cfg.entity_cooldown_ticks if is_entity_probe else self.cfg.cooldown_ticks
-                        )
+                        self.cooldown[i] = self.cfg.cooldown_ticks
                         self.probe_mode[i] = 0
                         self._probe_is_entity[i] = False
                     triggered[i] = True
@@ -2209,7 +2061,6 @@ class EpistemicExplorer:
             "detour_active": active & (active_mode == 1),
             "entity_probe_active": active & (active_mode == 2),
             "dyn_entity_active": active & active_is_entity,
-            "at_frontier": at_fr_np,
         }
         return out_pad, out_sw, out_mu, info
 

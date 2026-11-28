@@ -21,11 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
-    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, agency_loss, cap_logits, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    Cache, Critiques, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    agc_clip_, agency_loss, cap_logits, critique_loss, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
-from couch.agent.search import compute_frontier_rung, update_frontier_gate
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
 
@@ -205,6 +204,10 @@ def play(a):
         raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
+    if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
+    if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -237,8 +240,6 @@ def _play(a):
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
     rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
-    seen_hist = np.asarray(s0["seen"], dtype=np.float64) if s0.get("seen") is not None else None
-    k_front = compute_frontier_rung(seen_hist)
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
@@ -255,6 +256,15 @@ def _play(a):
         raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
+    if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
+    if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
+    thompson_head = None
+    thompson_k = 0
+    if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
+        thompson_k = int(getattr(net.search.q_ens, "k_heads", 6))
+        thompson_head = torch.randint(0, thompson_k, (n,), generator=gen, device=dev, dtype=torch.long)
     explorer = None
     ep_mode = int(getattr(a, "epistemic_exp", 0))
     if ep_mode:
@@ -291,7 +301,6 @@ def _play(a):
     prev_tok = None
     away = np.zeros(n, np.int64)
     ladder, hot = Progress(n), None
-    fr_grace = np.zeros(n, dtype=np.int32)
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
@@ -539,10 +548,10 @@ def _play(a):
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
             went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)
-            fr_grace, at_frontier = update_frontier_gate(
-                fr_grace, ladder.at, read[1], lit, paused_np, first_np, died, has_dyn_now, k_front, soft=read[0],
-            )
-            acc["at_fr"] += int(at_frontier.sum())
+            if thompson_head is not None:
+                rst_h = torch.as_tensor(first_np | died, device=dev, dtype=torch.bool)
+                if rst_h.any():
+                    thompson_head[rst_h] = torch.randint(0, thompson_k, (int(rst_h.sum()),), generator=gen, device=dev, dtype=torch.long)
             away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
             stuck, away[lost] = stuck | lost, 0
@@ -585,13 +594,17 @@ def _play(a):
                             "blocked_dir": agency_out.blocked_dir[idx_p],
                             "obstacle_score": agency_out.obstacle_score[idx_p],
                         }
+                        head_p = None if thompson_head is None else thompson_head[idx_p]
+                        g_scale = float(a.gumbel_scale) if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 else None
                         with torch.autocast(dev.type, torch.bfloat16, enabled=half):
                             lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
                                                     w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
                                                     spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
                                                     held_stick=held_p, goal=goal_p,
                                                     goal_weight=a.goal_steer if goal_p is not None else None,
-                                                    agency_info=agency_p)
+                                                    agency_info=agency_p,
+                                                    head_idx=head_p, gumbel_scale=g_scale,
+                                                    gen=gen if g_scale is not None else None)
                         lg = lg.clone()
                         lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
                         if "need_sw" in p_info:
@@ -624,7 +637,6 @@ def _play(a):
                 hp, fresh, mu_play, exp_info = explorer.step(
                     h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
                     agency_info=agency_out, frontier_arrived=frontier_arrived,
-                    at_frontier=at_frontier, frontier_gated=(k_front > 0),
                 )
                 acc["ep_bursts"] += int(exp_info["active"].sum())
                 acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
@@ -671,9 +683,6 @@ def _play(a):
                 t_load = now
                 if reader is not None and reader.scan():
                     ladder.reset()
-                    seen_hist = None
-                    k_front = compute_frontier_rung(seen_hist)
-                    fr_grace[:] = 0
                     jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
                 if hints is not None:
                     hints.scan(goal=reader.goal[0] if reader is not None and reader.goal else None)
@@ -700,21 +709,11 @@ def _play(a):
                             home_ref = float(got["home"])
                         if a.bold > 1 and got.get("seen") is not None:
                             hot = heat(got["seen"], a.bold)
-                        reset_by_ladder = False
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
-                                seen_hist = None
-                                k_front = compute_frontier_rung(seen_hist)
-                                fr_grace[:] = 0
-                                reset_by_ladder = True
                                 jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": got["ladder"][0], "places": len(got["ladder"][1])})
                             goal_seen = got["ladder"]
-                        got_ladder = got.get("ladder")
-                        stale_ladder = reader is not None and reader.goal is not None and got_ladder is not None and got_ladder != reader.goal
-                        if got.get("seen") is not None and not reset_by_ladder and not stale_ladder:
-                            seen_hist = np.asarray(got["seen"], dtype=np.float64)
-                            k_front = compute_frontier_rung(seen_hist)
                     except Exception as error:
                         print(json.dumps({"policy_load_failed": repr(error)}), flush=True)
             if a.lineage and now - t_save >= 900:
@@ -726,7 +725,7 @@ def _play(a):
                        "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
                        "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
-                       "fr_rung": int(k_front), "at_fr_ticks": int(acc["at_fr"]),
+                       "plan_explore": int(thompson_head is not None),
                        "fr_size": frontier_mem.size if frontier_mem is not None else 0, "fr_arrived": acc["fr_arrived"], "fr_explore": acc["fr_explore"], "fr_plateau": acc["fr_plateau"],
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
@@ -922,6 +921,7 @@ def learn(a):
     places = Places(pool / "places")
     front = Kept(pool / "front", sure=True, stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
     prefs = Prefs(pool / "prefs")
+    critiques = Critiques(pool / "critiques")
     self_prefs_pool = []
     reader = Reader(pool / "places", dev) if a.lookup else None
     stepped = np.asarray(np.zeros(256) if s0.get("stepped") is None else s0["stepped"], np.int64).copy()
@@ -943,6 +943,7 @@ def learn(a):
         before = places.goal
         places.scan()
         prefs.scan(goal=places.goal[0] if places.goal else None)
+        critiques.scan(goal=places.goal[0] if places.goal else None)
         if reader is not None:
             reader.scan()
         if before is not None and places.goal is not None and places.goal != before:
@@ -1141,7 +1142,13 @@ def learn(a):
                                 vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
                                 prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_qm + l_ag
+                    cb = critiques.batch(rng, a.critique_bs) if float(getattr(a, "critique_weight", 0.0)) > 0.0 else None
+                    if cb is not None:
+                        cb_t = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in cb.items()}
+                        l_cr, st_cr = critique_loss(net, cb_t, action_mask=action_mask, weight=a.critique_weight, v_obj_mean=st_rl.get("v_obj", 0.0))
+                    else:
+                        l_cr, st_cr = 0.0, {}
+                loss = l_f + l_rl + l_dist + l_drm + l_w + l_pf + l_cr + l_qm + l_ag
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -1163,7 +1170,7 @@ def learn(a):
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_dist | st_drm | st_w | st_pf | st_cr | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -1179,7 +1186,7 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "critiques": len(critiques), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, acc_n, cnt, t_log = collections.Counter(), collections.Counter(), 0, now
@@ -1228,6 +1235,8 @@ def args(argv=None):
     g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: 0=off, 1=full Mode1+Mode2 probes, 2=entity-only Mode2 probes (H7 refused on frozen/rt)")
     g.add_argument("--frontier", type=int, default=0, help="learning actors only: pixel-only FrontierMemory H4-clean Go-Explore (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
+    g.add_argument("--plan-explore", type=int, default=0, help="learning actors only: 1 uses pure Osband Bootstrapped Thompson Sampling inside GumbelPlanner (H7 refused on frozen/rt)")
+    g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
@@ -1275,6 +1284,8 @@ def args(argv=None):
     g.add_argument("--dream-v7", type=float, default=1.0, help=">0 enables H3 world-model latent imagination practice (2-ply M-branch LOO)")
     g.add_argument("--dream-roots", type=int, default=32, help="number of prioritized root states imagined per update")
     g.add_argument("--dream-branches", type=int, default=4, help="number of imagined futures M per root for LOO baseline")
+    g.add_argument("--critique-weight", type=float, default=0.15, help="weight of learner-only action-level teacher critique distillation (H7 auto-annealed by V_obj)")
+    g.add_argument("--critique-bs", type=int, default=12, help="batch size for critique_loss")
     return ap.parse_args(argv)
 
 
