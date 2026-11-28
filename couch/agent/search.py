@@ -300,7 +300,7 @@ class EpistemicQEnsemble(nn.Module):
 class GumbelConfig:
     """Configuration for 2-ply Gumbel-Top-k / Sequential Halving world-model search."""
 
-    k_root: int = 8  # Root joint (stick, single-button) candidates
+    k_root: int = 12  # Root joint (stick, single-button) candidates (4 sticks + 8 single-button slots)
     k_keep: int = 4  # Surviving root branches after Ply-1 halving
     k_ply2: int = 8  # Ply-2 continuations per surviving branch -> 4 x 8 = 32 leaves
     h_ply1: int = 8  # Ply-1 rollout horizon (ticks; 0.8s at 10 Hz)
@@ -324,7 +324,7 @@ class GumbelPlanner(nn.Module):
 
     Zero manual game heuristics (`w_haz`, `w_mot`, `wall_gate` completely eliminated!).
     Jointly searches BOTH stick directions AND clean single-button interactive actions
-    (NEVER multi-button mashing!) across 2 plies (8+8=16 ticks, 8 root -> 4 x 8 = 32 leaves),
+    (NEVER multi-button mashing!) across 2 plies (8+8=16 ticks, 12 root -> 4 x 8 = 32 leaves),
     penalizing out-of-distribution imagined branches with scale-invariant epistemic pessimism
     (`E[Q] - beta_ep * std_ensemble`) and optionally adding scale-invariant quasimetric
     subgoal progress `d(s_0, z_g) - d(s_k, z_g)` + obstacle-aware orthogonal detour roots.
@@ -767,7 +767,7 @@ class GumbelPlanner(nn.Module):
             and self._fast_qm_reach is not None
         )
         if goal_emb is not None and cfg.w_goal > 0.0 and (self.goal_fn is not None or self._fast_qm_reach is not None):
-            g_root = goal_emb.to(device=dev)
+            g_root = goal_emb.to(device=dev, dtype=dtype) if self._fast_qm_reach is not None else goal_emb.to(device=dev)
             if self._fast_qm_reach is not None and g_root.ndim == 2 and g_root.shape[-1] == self._fast_qm_reach.flat_dim:
                 g_root = g_root.view(N, self._fast_qm_reach.n_scales, self._fast_qm_reach.d_q)
             if not use_fast_iqe_goal:
@@ -818,6 +818,7 @@ class GumbelPlanner(nn.Module):
             prog_pre=prog1_pre,
         )
         q1_pess = q1_pess.view(N, k1)
+        q1_exp = (q1_mean + gb1).view(N, k1)
         q1_std = q1_std.view(N, k1)
 
         # Gumbel-MuZero Sequential Halving score with dimensionless within-state epistemic SNR scaling
@@ -858,6 +859,7 @@ class GumbelPlanner(nn.Module):
             n_bodies=N, n_leaves=k_keep * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
         )
         q2_pess_grid = q2_pess.view(N, k_keep, k2)
+        q2_exp_grid = (q2_mean + gb2).view(N, k_keep, k2)
         q2_std_grid = q2_std.view(N, k_keep, k2)
         g2_std_grid = g2_std.view(N, k_keep, k2)
         gb2_grid = gb2.view(N, k_keep, k2)
@@ -868,11 +870,14 @@ class GumbelPlanner(nn.Module):
             best_j = q2_pess_grid.argmax(dim=-1)
         else:
             q_backed, best_j = q2_pess_grid.max(dim=-1)  # [N, k_keep]
+        q_backed_exp = q2_exp_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
         q_backed_std = q2_std_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
 
         # 5. Completed-Q Gumbel-MuZero Policy Improvement Operator with Dimensionless Epistemic-SNR Gating!
         ply_offset = (q_backed - q1_pess.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
         q_root_full = (q1_pess + ply_offset).scatter(1, keep_idx, q_backed)
+        ply_offset_exp = (q_backed_exp - q1_exp.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
+        q_exp_full = (q1_exp + ply_offset_exp).scatter(1, keep_idx, q_backed_exp)
         q_std_full = q1_std.clone().scatter(1, keep_idx, q_backed_std)
         v_mix = (p_cand * q_root_full).sum(dim=-1, keepdim=True)  # [N, 1]
 
@@ -898,19 +903,30 @@ class GumbelPlanner(nn.Module):
         else:
             need_sw = torch.zeros(N, dtype=torch.bool, device=dev)
 
-        # Apples-to-apples single-button policy improvement against paired no-button base stick
+        # Apples-to-apples single-button policy improvement against paired no-button base stick:
+        # Positive boosts require beating baseline under pessimistic Q (100% OOD-safe); negative suppression
+        # requires worse expected value (q_exp) so rare/uncertain action buttons are never driven to extinction
+        # purely by epistemic/dynamics uncertainty!
         if self.n_buttons > 0 and k1 > k_st:
             q_base_btn = q_root_full[:, :1]  # [N, 1]
             q_btn_cands = q_root_full[:, k_st:]  # [N, k1 - k_st]
+            same_s = stick1[:, k_st:, None] == stick1[:, None, :k_st]  # [N, k_bt, k_st]
+            has_pair = same_s.any(dim=-1)  # [N, k_bt]
+            pair_idx = same_s.float().argmax(dim=-1)  # [N, k_bt]
+            q_pair_base = q_root_full[:, :k_st].gather(1, pair_idx)  # [N, k_bt]
+            q_pair_exp = q_exp_full[:, :k_st].gather(1, pair_idx)  # [N, k_bt]
+            diff_pess = q_btn_cands - q_pair_base
+            diff_exp = q_exp_full[:, k_st:] - q_pair_exp
+            btn_diff = torch.where(diff_pess > 0.0, diff_pess, torch.minimum(diff_exp, torch.zeros_like(diff_exp)))
             q_btn_grp = torch.cat([q_base_btn, q_btn_cands], dim=1)
             q_btn_std_grp = torch.cat([q_std_full[:, :1], q_std_full[:, k_st:]], dim=1)
             u_b = q_btn_std_grp.median(dim=-1, keepdim=True).values + u_eps
             snr_b = ((q_btn_grp.max(dim=-1, keepdim=True).values - q_btn_grp.median(dim=-1, keepdim=True).values) / u_b).clamp(min=0.0)
             gain_b = cfg.c_scale * torch.tanh(0.5 * snr_b)
             btn_adv_c = cap * torch.tanh(
-                (gain_b * (q_btn_cands - q_base_btn) / (q_btn_grp.std(dim=-1, keepdim=True, unbiased=False) + u_b)) / cap
+                (gain_b * btn_diff / (q_btn_grp.std(dim=-1, keepdim=True, unbiased=False) + u_b)) / cap
             )
-            btn_mask_c = btn1[:, k_st:].float()  # [N, k_bt, NB]
+            btn_mask_c = btn1[:, k_st:].float() * has_pair.float().unsqueeze(-1)  # [N, k_bt, NB]
             denom = btn_mask_c.sum(dim=1).clamp(min=1.0)
             b_shift = (btn_adv_c.unsqueeze(-1) * btn_mask_c).sum(dim=1) / denom
             b_shift = b_shift * self.action_mask.to(dev).float()[None]

@@ -3050,7 +3050,7 @@ def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv
     qc = parts(net, TwoHot(), bt_c, h_fixed, P, PRICES, prop=prop_fixed)
     assert not torch.allclose(qa["lg"][0, 0], qc["lg"][0, 0], atol=1e-4)
 
-    # (b) Per-state advantage-gated resting-hand Bernoulli KL prior
+    # (b) Per-state advantage-gated excess-duty anti-spam + chord suppression
     net_r = lively(Net("S", ctx=32, init_seed=7))
     th_r = TwoHot()
     with torch.no_grad():
@@ -3060,7 +3060,7 @@ def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv
         net_r.pi[2].weight.zero_(); net_r.pi[2].bias.zero_()
         net_r.dual.raw_beta_btn.fill_(-6.0)  # completely asleep in v6 (beta_btn=0.00037)!
         net_r.pi[2].bias[STICK:STICK + 5] = -0.4  # 5 buttons at ~0.40 -> sum ~ 2.0 > 1.0 (below v6's mean 0.30 threshold!)
-        net_r.pi[2].bias[STICK + 5:NA] = -4.6
+        net_r.pi[2].bias[STICK + 5:NA] = -3.0     # idle buttons at ~0.047 (in [p_min=0.02, p_excess=0.15])
     bt_r = random_window(2, L, seed=23)
     bt_r["ev"][:] = 0.0; bt_r["went"][:] = 0.0; bt_r["cut"][:] = False; bt_r["lit"][:] = True; bt_r["ok"][:] = True
     h_r = unroll(net_r, bt_r).detach()
@@ -3073,21 +3073,20 @@ def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv
     g7, = torch.autograd.grad(l7, net_r.pi[2].bias)
     assert st6["kl_rest"] == 0.0, "v6 batch-mean 0.30 hinge misses localized sum=2.0 surge!"
     assert st7["kl_rest"] > 0.05 and (g7[STICK:STICK + 5] > 1e-4).all()
-    assert float(g7[STICK + 5:NA].abs().max()) < 1e-6  # idle buttons (< 0.05) untouched!
+    assert float(g7[STICK + 5:NA].abs().max()) < 1e-6  # idle buttons in [0.02, 0.15] untouched!
 
-    # Case 2: Single decisive button (p_0 = 0.90, rest 0.005 -> sum = 0.94 <= 1.0) on A<=0 -> ZERO penalty!
+    # Case 2: All buttons in healthy range [p_min=0.02, p_excess=0.15] on A<=0 -> ZERO spam & ZERO viability penalty!
     with torch.no_grad():
-        net_r.pi[2].bias[STICK:NA] = -5.3
-        net_r.pi[2].bias[STICK + 0] = 2.2  # p ~ 0.90
-    ema_one = own_logits(net_r, bt_r, P)
-    l_one, st_one = rl_loss_v7(net_r, th_r, bt_r, h_r, P, nothing, ema_lg=ema_one, ref_lg=ema_one, btn_rest_min=0.05)
-    g_one, = torch.autograd.grad(l_one, net_r.pi[2].bias)
-    assert st_one["kl_rest"] == 0.0 and float(g_one[STICK:NA].abs().max()) < 1e-6
+        net_r.pi[2].bias[STICK:NA] = -2.2  # p ~ 0.10 (<= 0.15 and >= 0.02)
+    ema_ok = own_logits(net_r, bt_r, P)
+    l_ok, st_ok = rl_loss_v7(net_r, th_r, bt_r, h_r, P, nothing, ema_lg=ema_ok, ref_lg=ema_ok, btn_rest_min=0.05)
+    g_ok, = torch.autograd.grad(l_ok, net_r.pi[2].bias)
+    assert st_ok["kl_rest"] == 0.0 and st_ok["btn_viab"] == 0.0 and float(g_ok[STICK:NA].abs().max()) < 1e-6
 
-    # Case 3: Multi-button decisive press (sum = 2.0) on A > 0 states -> ZERO resting-hand penalty!
+    # Case 3: Multi-button decisive press (sum = 2.0) on A > 0 states -> ZERO anti-spam penalty!
     with torch.no_grad():
         net_r.pi[2].bias[STICK:STICK + 2] = 2.2  # 2 buttons at 0.90 -> sum ~ 1.84 > 1.0
-        net_r.pi[2].bias[STICK + 2:NA] = -5.3
+        net_r.pi[2].bias[STICK + 2:NA] = -3.0    # p ~ 0.047 (>= 0.02)
         net_r.ret_scale.seen[0] = True
         net_r.ret_scale.lo[0].fill_(0.0); net_r.ret_scale.hi[0].fill_(10.0); net_r.ret_scale.r_scale[0].fill_(1.0)
     bt_pos = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt_r.items()}
@@ -3095,7 +3094,7 @@ def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv
     ema_pos = own_logits(net_r, bt_pos, P)
     _, st_pos = rl_loss_v7(net_r, th_r, bt_pos, h_r, P, dict(objective=10.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0),
                            ema_lg=ema_pos, ref_lg=ema_pos, btn_rest_min=0.05)
-    assert st_pos["kl_rest"] == 0.0, f"A > 0 decisive presses must get 0 resting-hand penalty, got {st_pos['kl_rest']}"
+    assert st_pos["kl_rest"] == 0.0, f"A > 0 decisive presses must get 0 anti-spam penalty, got {st_pos['kl_rest']}"
 
 
 def test_falsifier_v7_actor_play_masks_forced_bursts_from_eff_history(tmp_path, monkeypatch):
@@ -3989,4 +3988,98 @@ def test_epistemic_exp_mode2_h7_refusal_and_entity_only_wiring(tmp_path, monkeyp
     assert seen["steps"] >= 5
     assert all(seen["entity_only"]), f"Expected entity_only=True on every step: {seen['entity_only']}"
     assert seen["fr_none"] == seen["steps"] and seen["ag_ok"] == seen["steps"]
+
+
+def test_falsifier_v7_button_viability_anti_extinction_and_excess_anti_spam():
+    """Falsifiers (Leg-5 button extinction & spam monopoly fix, 100% H6 universal):
+    (a) Log-odds anti-extinction floor revives a dead active button at logit -8.5 (p=0.0002) via non-vanishing
+        gradient (d(logsigmoid)/dz = 1-p ~ 1.0), leaves >= 2% buttons at EXACT 0.0 viability loss/grad, leaves
+        masked/meta buttons (e.g. START) at EXACT 0.0 grad, and applies ZERO upward push to states already >= 2%.
+    (b) A<=0 excess-duty anti-spam pushes a single 50% spam button down WITHOUT sparing is_top1, while leaving
+        <= 15% buttons AND A>0 decisive states at EXACT 0.0 spam penalty.
+    (c) Net.plan() does NOT double-softcap dead -8.5 logits upward when b_shift == 0."""
+    from couch.agent.one import pure_policy, rl_loss_v7
+
+    torch.manual_seed(107)
+    net = lively(Net("S", ctx=32, init_seed=9, search=True))
+    th = TwoHot()
+    P, T = EFF, 16
+    L = P + T + 1
+    bt = random_window(2, L, seed=41)
+    bt["ev"][:] = 0.0; bt["went"][:] = 0.0; bt["cut"][:] = False; bt["lit"][:] = True; bt["ok"][:] = True
+    nothing = dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0)
+    # Action mask: buttons 0,1,2 active; button 6 = high-duty non-action spam; button 7 = masked meta (START)
+    am = np.array([True, True, True, False, False, False, False, False, False], dtype=bool)
+
+    with torch.no_grad():
+        for head in (net.v_obj, net.v_surv, net.v_pref):
+            head.fc2.weight.zero_(); head.fc2.bias.zero_()
+        net.fast_w.zero_(); net.fast_b.zero_()
+        net.pi[2].weight.zero_(); net.pi[2].bias.zero_()
+        # Active btn 0: healthy 5% (-2.94); Active btn 1: dead -8.5 (p=0.0002); Active btn 2: healthy 12% (-1.99)
+        # Non-action btn 6: 50% spam monopoly (0.0); Masked meta btn 7: dead -8.5 (MUST stay 0.0 grad!)
+        net.pi[2].bias[STICK + 0] = -2.94
+        net.pi[2].bias[STICK + 1] = -8.50
+        net.pi[2].bias[STICK + 2] = -1.99
+        net.pi[2].bias[STICK + 3:STICK + 6] = -2.50  # ~7.6% (<= 15%)
+        net.pi[2].bias[STICK + 6] = 0.00             # 50% single-button spam (top-1, sum < 1.0!)
+        net.pi[2].bias[STICK + 7] = -8.50            # masked meta button (START)
+        net.pi[2].bias[STICK + 8] = -2.50
+        net.dual.raw_beta_btn.fill_(2.0)
+
+    h = unroll(net, bt).detach()
+    ema_lg = own_logits(net, bt, P)
+
+    # 1. Exact gradient checks on single step
+    loss, st = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_lg, ref_lg=ema_lg,
+                          action_mask=am, btn_rest_min=0.05)
+    g_bias, = torch.autograd.grad(loss, net.pi[2].bias)
+    assert st["btn_viab"] > 0.05, f"Dead active btn 1 (-8.5) must trigger viability loss, got {st['btn_viab']}"
+    assert st["kl_rest"] > 0.01, f"Single 50% spam btn 6 must trigger excess-duty anti-spam without sparing is_top1, got {st['kl_rest']}"
+    # Active btn 1 (-8.5) gets strong NEGATIVE loss grad (pushes logit UP strongly despite p=0.0002!)
+    assert float(g_bias[STICK + 1]) < -0.02, f"Dead btn 1 gradient vanished: {g_bias[STICK + 1]}"
+    # Healthy active btns 0 (5%) & 2 (12%) and non-spam btns 3..5, 8 (7.6%) get EXACT 0.0 grad!
+    assert float(g_bias[STICK + 0].abs()) < 1e-6, f"Healthy 5% btn 0 disturbed: {g_bias[STICK + 0]}"
+    assert float(g_bias[STICK + 2].abs()) < 1e-6, f"Healthy 12% btn 2 disturbed: {g_bias[STICK + 2]}"
+    assert float(g_bias[STICK + 3:STICK + 6].abs().max()) < 1e-6
+    assert float(g_bias[STICK + 8].abs()) < 1e-6
+    # Masked meta btn 7 (-8.5) MUST receive EXACT 0.0 grad (NEVER revived!)
+    assert float(g_bias[STICK + 7].abs()) < 1e-6, f"Masked meta btn 7 leaked gradient: {g_bias[STICK + 7]}"
+    # Single 50% spam btn 6 (even though it is is_top1 and sum < 1.0!) gets POSITIVE loss grad (pushed DOWN!)
+    assert float(g_bias[STICK + 6]) > 1e-4, f"50% spam btn 6 was spared by is_top1: {g_bias[STICK + 6]}"
+
+    # 2. Iterative revival & spam suppression check: dead -8.5 active btn revives to ~2%, 50% spam drops, START untouched!
+    opt = torch.optim.SGD([net.pi[2].bias], lr=2.5)
+    for _ in range(100):
+        ema_cur = own_logits(net, bt, P)
+        l_it, _ = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_cur, ref_lg=ema_cur,
+                             action_mask=am, btn_rest_min=0.05)
+        opt.zero_grad(); l_it.backward(); opt.step()
+    _, pb_after, _ = pure_policy(own_logits(net, bt, P), STICK)
+    p_after = pb_after.mean((0, 1))
+    assert float(p_after[1]) >= 0.019, f"Dead btn 1 failed to revive from 0.0002: {float(p_after[1])}"
+    assert float(p_after[6]) < 0.30, f"50% spam btn 6 failed to drop: {float(p_after[6])}"
+    assert abs(float(net.pi[2].bias[STICK + 7].detach()) - (-8.5)) < 1e-5, "Masked START button moved!"
+    assert abs(float(net.pi[2].bias[STICK + 0].detach()) - (-2.94)) < 1e-4, "Healthy 5% button moved!"
+    # Once btn 1 >= p_min (0.03), viability loss is EXACT 0.0!
+    with torch.no_grad():
+        net.pi[2].bias[STICK + 1] = -3.3  # capped p >= 0.03
+    _, st_rev = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=own_logits(net, bt, P), action_mask=am)
+    assert st_rev["btn_viab"] == 0.0, f"Viability loss must be exact 0.0 when all active btns >= p_min, got {st_rev['btn_viab']}"
+
+    # 3. Net.plan() with zero shift (b_shift == 0) MUST preserve dead -8.5 logits bit-for-bit (NO double softcap!)
+    with torch.no_grad():
+        net.search.invalidate()
+        h_p = torch.zeros(4, net.d)
+        lg_p = torch.zeros(4, NA + 1)
+        lg_p[:, STICK:NA] = -8.5
+        lg_out0, _ = net.eval().plan(h_p, lg_p, th, action_mask=am, plan_scale=0.0, enable_cg=False)
+        lg_out1, _ = net.eval().plan(h_p, lg_p, th, action_mask=am, plan_scale=1.0, enable_cg=False)
+    assert float((lg_out0[:, STICK:NA] - (-8.5)).abs().max()) == 0.0, (
+        f"Net.plan artificially clamped dead -8.5 logits upward when b_shift==0: {lg_out0[0, STICK:NA]}"
+    )
+    assert float((lg_out1[:, STICK + 7] - (-8.5)).abs().max()) == 0.0, (
+        f"Net.plan artificially clamped masked START -8.5 logit upward: {lg_out1[0, STICK + 7]}"
+    )
+
 

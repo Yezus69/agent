@@ -1344,7 +1344,11 @@ class Net(nn.Module):
                 lg_p, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc,
                                          action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg,
                                          held_stick=held_stick, **extra)
-                return cap_logits(lg_p, self.stick_n, self.logit_cap), info
+                if self.logit_cap and self.logit_cap > 0:
+                    zs = (lg_p[..., :self.stick_n] - lg_p[..., :self.stick_n].mean(-1, keepdim=True)).clamp(-self.logit_cap, self.logit_cap)
+                    rest = lg_p[..., self.stick_n:].clamp(-self.logit_cap, self.logit_cap)
+                    lg_p = torch.cat([zs, rest], -1)
+                return lg_p, info
             return self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc)
         N, dev = h_r.shape[0], h_r.device
         s0 = self.roll_init(h_r.float())
@@ -3264,8 +3268,9 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
 
 
 def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None,
-               spatial=None, *, ema_lg, ref_lg=None,
-               spo_eps=0.2, btn_rest_min=0.005, btn_rest_max=0.01, p_rest=0.05,
+               spatial=None, *, ema_lg, ref_lg=None, action_mask=None,
+               spo_eps=0.2, btn_rest_min=0.005, btn_rest_max=0.95, p_rest=0.05,
+               p_excess=0.15, p_min=0.03, w_viab=0.30,
                obj_boost=8.0, return_q=False):
     """One-v7 Monotonic Two-Sided Factored Off-Policy SPO + Decomposed Geometric-Timescale Critics
     + Per-State Advantage-Gated Natural Human-Hand Control (H1-H7 universal, zero game constants).
@@ -3466,13 +3471,86 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
               dual.alpha_b * (dual.eps_kl_b - m_kl_b.detach()) +
               dual.alpha_sw * (dual.eps_kl_sw - m_kl_sw.detach()))
 
-    # Retention KL tether to ref_lg (replayed / non-breakthrough states)
+    # Primal-dual stick entropy target & policy probabilities
+    p_s, p_b, p_sw = pure_policy(lg, stick_n=net.stick_n)
+    ent_s = (p_sw.detach() * -(p_s * p_s.log()).sum(-1) * dm).sum() / (p_sw.detach() * dm).sum().clamp(min=1.0)
+    h_tgt = dual.ent_frac * math.log(net.stick_n)
+    l_ent_p = -dual.beta_ent.detach() * ent_s
+    l_ent_d = dual.beta_ent * (ent_s.detach() - h_tgt)
+
+    # Per-state advantage-gated button anti-spam + symmetric log-odds anti-extinction floor (H6 universal):
+    # 1. Excess-duty anti-spam on calm (A <= 0) states ONLY using reverse KL(Bern(p_excess) || Bern(p_b)) gated to
+    #    p_b > p_excess (0.15): exact 0.0 value & grad at p_b <= 0.15 (C^1 smooth), while d/dz = (p_b - p_excess) stays
+    #    non-vanishing (~0.85) even on saturated spam buttons (p=0.997, z=+6), matching l_ref_p/l_kl_p units!
+    #    Gated by max(excess_duty, over_rest_clean) WITHOUT sparing is_top1: high-duty spam buttons never drag an
+    #    innocent sparse button down via sum>1, while true localized multi-button chords still get full suppression.
+    # 2. Log-odds anti-extinction viability floor across active (action_mask) buttons: fires ONLY when a button's
+    #    decision-weighted batch mean p_b_bar < p_min (exact 0.000 when >= p_min!), using logsigmoid(z_b) on sub-floor
+    #    states so gradients stay non-vanishing (~1.0) even at p=0.0002 (logit -8.5) without boosting states >= p_min.
+    calm_m = (adv_eff <= 0.0).float() * dm
+    am_btn = None
+    spam_w = None
+    if net.nb > 0:
+        z_b = lg[..., net.stick_n:net.na].float()
+        p_b_bar = (s0[..., None] * p_b * dm[..., None]).sum((0, 1)) / n_s0
+        lp_e1, lp_e0 = math.log(p_excess), math.log(1.0 - p_excess)
+        kl_b_e = p_excess * (lp_e1 - F.logsigmoid(z_b)) + (1.0 - p_excess) * (lp_e0 - F.logsigmoid(-z_b))
+        kl_b_e = torch.where(p_b > p_excess, kl_b_e, torch.zeros_like(kl_b_e))
+        excess_duty = ((p_b_bar.detach() - p_excess) / 0.10).clamp(0.0, 1.0)
+        # Non-spam button sum > 1.5 allows normal 2-button plays (e.g. jump+camera, strafe+fire) while killing 3+ button chords!
+        non_spam_sum = (p_b.detach() * (1.0 - excess_duty[None, None, :])).sum(-1)
+        over_rest = ((non_spam_sum - 1.5) / 0.5).clamp(0.0, 1.0)
+        spam_w = torch.maximum(excess_duty[None, None, :], over_rest[..., None])
+        rest_state = (kl_b_e * spam_w).sum(-1)
+        m_kl_rest = (s0 * rest_state * calm_m).sum() / n_s0
+        w_btn_cap = max(float(btn_rest_min), float(btn_rest_max))
+        w_btn_rest = (dual.beta_btn.detach() * (w_btn_cap / max(float(dual.BETA_BTN_MAX), 1e-6))).clamp(min=float(btn_rest_min), max=w_btn_cap)
+        l_btn_p = w_btn_rest * m_kl_rest
+        l_btn_d = dual.beta_btn * (dual.eps_btn_prior - m_kl_rest.detach())
+
+        am_btn = torch.ones(net.nb, device=lg.device, dtype=torch.float32) if action_mask is None else torch.as_tensor(action_mask, device=lg.device, dtype=torch.float32)
+        if float(w_viab) > 0.0 and float(p_min) > 0.0:
+            log_p_min = math.log(float(p_min))
+            deficit = torch.tanh(F.relu(log_p_min - torch.log(p_b_bar.detach().clamp(min=1e-6))))
+            state_def = F.relu(log_p_min - F.logsigmoid(z_b))
+            m_state_def = (s0[..., None] * state_def * dm[..., None]).sum((0, 1)) / n_s0
+            l_btn_viab = float(w_viab) * (deficit * m_state_def * am_btn).sum()
+        else:
+            l_btn_viab = torch.zeros((), device=lg.device)
+    else:
+        m_kl_rest = torch.zeros((), device=lg.device)
+        l_btn_p = torch.zeros((), device=lg.device)
+        l_btn_d = torch.zeros((), device=lg.device)
+        l_btn_viab = torch.zeros((), device=lg.device)
+
+    # Retention KL tether to ref_lg (replayed / non-breakthrough states):
+    # Retains 100% of stick navigation, switch timing, A>0 decisions, and healthy buttons, while never dragging an
+    # extinct active button back below viability or dragging a calm-state (A<=0) spamming button back into spam.
     l_ref_p = torch.zeros((), device=lg.device)
     l_ref_d = torch.zeros((), device=lg.device)
     m_kl_ref_full = torch.zeros((), device=lg.device)
     if ref_lg is not None:
-        kl_ref_t = pure_kl_logits(ref_lg, lg, free_sw_loss, stick_n=net.stick_n)
-        m_kl_ref_full = (kl_ref_t * dm).sum() / nd
+        ref_p_s, ref_p_b, ref_p_sw = pure_policy(ref_lg.detach(), stick_n=net.stick_n)
+        kl_ref_s = (ref_p_s * (ref_p_s.log() - F.log_softmax(lg[..., :net.stick_n].float(), dim=-1))).sum(-1)
+        z_sw = lg[..., net.na].float()
+        kl_ref_sw = torch.where(
+            free_sw_loss,
+            ref_p_sw * (ref_p_sw.log() - F.logsigmoid(z_sw)) + (1.0 - ref_p_sw) * ((1.0 - ref_p_sw).log() - F.logsigmoid(-z_sw)),
+            torch.zeros_like(kl_ref_s),
+        )
+        if net.nb > 0:
+            z_b = lg[..., net.stick_n:net.na].float()
+            kl_ref_b_el = ref_p_b * (ref_p_b.log() - F.logsigmoid(z_b)) + (1.0 - ref_p_b) * ((1.0 - ref_p_b).log() - F.logsigmoid(-z_b))
+            kl_ref_full_t = kl_ref_sw + ref_p_sw * (kl_ref_s + kl_ref_b_el.sum(-1))
+            # Release ONLY sick ref buttons moving in the healing direction (reviving from extinction or dropping from excess spam)
+            heal_ext = (am_btn[None, None, :] > 0.5) & (ref_p_b < float(p_min)) & (p_b.detach() > ref_p_b) & (p_b.detach() <= 0.10)
+            heal_spam = (spam_w > 0.0) & (ref_p_b > float(p_excess)) & (p_b.detach() < ref_p_b)
+            kl_ref_b_keep = torch.where(heal_ext | heal_spam, torch.zeros_like(kl_ref_b_el), kl_ref_b_el)
+            kl_ref_t = kl_ref_sw + ref_p_sw * (kl_ref_s + kl_ref_b_keep.sum(-1))
+        else:
+            kl_ref_full_t = kl_ref_sw + ref_p_sw * kl_ref_s
+            kl_ref_t = kl_ref_full_t
+        m_kl_ref_full = (kl_ref_full_t * dm).sum() / nd
         if "rp" in bt:
             keep_ref = bt["rp"][:, None] & (adv_eff <= 0.5) & ~is_clip
             free_ref = is_clip | (adv_eff.abs() > 1.25)
@@ -3480,42 +3558,11 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             ref_m = ref_w * dm
             m_kl_ref = (kl_ref_t * ref_m).sum() / ref_m.sum().clamp(min=1.0)
         else:
-            m_kl_ref = m_kl_ref_full
+            m_kl_ref = (kl_ref_t * dm).sum() / nd
         l_ref_p = dual.alpha_ref.detach() * m_kl_ref
         l_ref_d = dual.alpha_ref * (dual.eps_kl_ref - m_kl_ref.detach())
 
-    # Primal-dual stick entropy target
-    p_s, p_b, p_sw = pure_policy(lg, stick_n=net.stick_n)
-    ent_s = (p_sw.detach() * -(p_s * p_s.log()).sum(-1) * dm).sum() / (p_sw.detach() * dm).sum().clamp(min=1.0)
-    h_tgt = dual.ent_frac * math.log(net.stick_n)
-    l_ent_p = -dual.beta_ent.detach() * ent_s
-    l_ent_d = dual.beta_ent * (ent_s.detach() - h_tgt)
-
-    # Per-state advantage-gated resting-hand Bernoulli KL prior (H6 universal):
-    # Active ONLY on individual states where A <= 0 AND sum(p_b) > 1.0 (more than 1 expected simultaneous button).
-    # Spares the state's single primary button (top-1 p_b) 4x so intentional primary holds (e.g. Doom ATTACK, SM64 jump)
-    # are never crushed while secondary simultaneous button chords are cleanly suppressed.
-    if net.nb > 0:
-        lp_r1, lp_r0 = math.log(p_rest), math.log(1.0 - p_rest)
-        kl_b_r = p_b * (p_b.log() - lp_r1) + (1.0 - p_b) * ((1.0 - p_b).log() - lp_r0)
-        kl_b_r = torch.where(p_b > p_rest, kl_b_r, torch.zeros_like(kl_b_r))
-        is_top1 = F.one_hot(p_b.detach().argmax(-1), net.nb).float()
-        has_primary = (p_b.detach().max(-1, keepdim=True).values > 0.5).float()
-        btn_w = 1.0 - 0.75 * is_top1 * has_primary
-        btn_sum = p_b.sum(-1)
-        over_rest = ((btn_sum.detach() - 1.0) / 0.5).clamp(0.0, 1.0)
-        calm_m = (adv_eff <= 0.0).float() * dm
-        rest_state = over_rest * ((kl_b_r * btn_w).sum(-1) / max(net.nb, 1))
-        m_kl_rest = (s0 * rest_state * calm_m).sum() / n_s0
-        w_btn_rest = dual.beta_btn.detach().clamp(min=float(btn_rest_min), max=max(float(btn_rest_min), float(btn_rest_max)))
-        l_btn_p = w_btn_rest * m_kl_rest
-        l_btn_d = dual.beta_btn * (dual.eps_btn_prior - m_kl_rest.detach())
-    else:
-        m_kl_rest = torch.zeros((), device=lg.device)
-        l_btn_p = torch.zeros((), device=lg.device)
-        l_btn_d = torch.zeros((), device=lg.device)
-
-    loss = l_v_total + l_pi + l_kl_p + l_kl_d + l_ref_p + l_ref_d + l_ent_p + l_ent_d + l_btn_p + l_btn_d
+    loss = l_v_total + l_pi + l_kl_p + l_kl_d + l_ref_p + l_ref_d + l_ent_p + l_ent_d + l_btn_p + l_btn_d + l_btn_viab
 
     with torch.no_grad():
         st = {
@@ -3526,7 +3573,7 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             "pos_n": float(n_pos), "neg_n": float(n_neg), "top_n": float(n_pos + n_neg),
             "ent": float(ent_s), "kl": float(m_kl_s + m_kl_b * net.nb + m_kl_sw),
             "kl_s": float(m_kl_s), "kl_b": float(m_kl_b), "kl_sw": float(m_kl_sw),
-            "kl_base": float(m_kl_ref_full), "kl_rest": float(m_kl_rest),
+            "kl_base": float(m_kl_ref_full), "kl_rest": float(m_kl_rest), "btn_viab": float(l_btn_viab),
             "eta": float(dual.eta), "alpha_s": float(dual.alpha_s), "alpha_b": float(dual.alpha_b),
             "alpha_sw": float(dual.alpha_sw), "alpha_ref": float(dual.alpha_ref),
             "beta_ent": float(dual.beta_ent), "beta_btn": float(dual.beta_btn),

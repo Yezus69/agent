@@ -1059,7 +1059,7 @@ def learn(a):
                         l_rl, st_rl, q_out = rl_loss_v7(
                             net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
                             paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg,
-                            spo_eps=a.spo_eps, btn_rest_min=a.btn_rest_min, return_q=True,
+                            action_mask=action_mask, spo_eps=a.spo_eps, btn_rest_min=a.btn_rest_min, return_q=True,
                         )
                     else:
                         l_rl, st_rl, q_out = rl_loss_v6(net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,

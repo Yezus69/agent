@@ -1593,4 +1593,51 @@ def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n
     assert sum(1 for m, _ in b2_seq if m == 1) >= 2, f"Dialog detour alternation broken: {b2_seq}"
 
 
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        # SM64 NB=9: all 8 non-START buttons active, START (idx 7) masked
+        (41, 9, 12, [True, True, True, True, True, True, True, False, True]),
+        # SM64 NB=9: 3 core action buttons (A, B, Z)
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),
+        # Doom NB=8: all 7 non-START buttons active, START (idx 7) masked
+        (41, 8, 12, [True, True, True, True, True, True, True, False]),
+        # Doom NB=8: 5 core action buttons (A, B, Z, C_L, C_R) — previously starved A under k_bt=4!
+        (41, 8, 12, [True, True, True, True, True, False, False, False]),
+    ],
+)
+def test_falsifier_gumbel_k_root_12_full_active_button_inclusion_sm64_and_doom(stick_n, n_buttons, still, mask):
+    """Falsifier (Leg-5 GumbelPlanner k_root=12 fix): default GumbelConfig(k_root=12, k_stick_root=4 -> k_bt=8)
+    MUST include 100.0% of all active buttons on EVERY tick even when dead buttons sit at -8.5 while 4 other
+    buttons sit at +3.0, while keeping masked/meta buttons (START) at 0.0% and simultaneous buttons <= 1."""
+    cfg = GumbelConfig()
+    assert cfg.k_root == 12 and cfg.k_stick_root == 4 and cfg.k_keep == 4 and cfg.k_ply2 == 8
+    torch.manual_seed(202)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    am = np.array(mask, dtype=bool)
+    pl = GumbelPlanner(net, cfg=cfg, action_mask=am)
+    pl.sync_fast_cache(dtype=torch.float32)
+
+    N = 32
+    lg = torch.randn(N, stick_n + n_buttons + 1)
+    # Adversarial logits mirroring leg5: buttons 0,1,2 dead at -8.5, while last 4 non-meta buttons hog top logits at +3.0!
+    lg[:, stick_n : stick_n + n_buttons] = 3.0
+    lg[:, stick_n + 0] = -7.4
+    lg[:, stick_n + 1] = -8.5
+    lg[:, stick_n + 2] = -9.7
+    lg[:, stick_n + 7] = 5.0  # Masked START has the highest raw logit -> MUST still have 0.0% inclusion!
+
+    _, _, btn_vec, _ = pl._build_root_candidates(lg, torch.float32)
+    assert btn_vec.shape == (N, 12, n_buttons)
+    assert (btn_vec.sum(dim=-1) <= 1.0 + 1e-6).all(), "Multi-button chord generated!"
+    bt_part = btn_vec[:, cfg.k_stick_root :]  # [N, 8, NB]
+    for col, is_act in enumerate(mask):
+        inc = float((bt_part[..., col] > 0.5).any(dim=1).float().mean())
+        if is_act:
+            assert inc == 1.0, f"Active button col={col} starved (inclusion={inc:.3f} < 1.0) on NB={n_buttons}!"
+        else:
+            assert inc == 0.0, f"Masked button col={col} leaked into candidates (inclusion={inc:.3f})!"
+
+
+
 
