@@ -3270,7 +3270,7 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
 def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None,
                spatial=None, *, ema_lg, ref_lg=None, action_mask=None,
                spo_eps=0.2, btn_rest_min=0.005, btn_rest_max=0.95, p_rest=0.05,
-               p_excess=0.15, p_min=0.03, w_viab=0.30,
+               p_excess=0.15, p_min=0.015, w_viab=0.15,
                obj_boost=8.0, return_q=False):
     """One-v7 Monotonic Two-Sided Factored Off-Policy SPO + Decomposed Geometric-Timescale Critics
     + Per-State Advantage-Gated Natural Human-Hand Control (H1-H7 universal, zero game constants).
@@ -3497,10 +3497,13 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
         kl_b_e = p_excess * (lp_e1 - F.logsigmoid(z_b)) + (1.0 - p_excess) * (lp_e0 - F.logsigmoid(-z_b))
         kl_b_e = torch.where(p_b > p_excess, kl_b_e, torch.zeros_like(kl_b_e))
         excess_duty = ((p_b_bar.detach() - p_excess) / 0.10).clamp(0.0, 1.0)
-        # Non-spam button sum > 1.5 allows normal 2-button plays (e.g. jump+camera, strafe+fire) while killing 3+ button chords!
+        # Non-spam button sum > 1.5 allows normal 2-button plays (e.g. jump+camera, strafe+fire) while killing 3+ button chords;
+        # per-state loc_excess (> 0.20) catches localized zone spam (e.g. water/menus/corners) diluted in batch-mean p_b_bar,
+        # while calm_m = (A <= 0) keeps productive A > 0 plays at ANY duty 100% untouched!
         non_spam_sum = (p_b.detach() * (1.0 - excess_duty[None, None, :])).sum(-1)
         over_rest = ((non_spam_sum - 1.5) / 0.5).clamp(0.0, 1.0)
-        spam_w = torch.maximum(excess_duty[None, None, :], over_rest[..., None])
+        loc_excess = ((p_b.detach() - max(float(p_excess), 0.20)) / 0.15).clamp(0.0, 1.0)
+        spam_w = torch.maximum(torch.maximum(excess_duty[None, None, :], over_rest[..., None]), loc_excess)
         rest_state = (kl_b_e * spam_w).sum(-1)
         m_kl_rest = (s0 * rest_state * calm_m).sum() / n_s0
         w_btn_cap = max(float(btn_rest_min), float(btn_rest_max))

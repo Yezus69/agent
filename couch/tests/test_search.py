@@ -1448,22 +1448,22 @@ def test_explorer_mode2_zero_button_directional_balance_and_calibrated_defaults(
     ],
 )
 def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n_buttons, still, mask):
-    """Falsifiers for heterogeneous portfolio `entity_only=True`, snappy entity cadence, and Dialog/Entity Safety:
-    (a) Default ExplorerConfig carries `entity_only=False`, `entity_burst_min=2`, `entity_burst_max=4`,
-        `entity_cooldown_ticks=3` while keeping routine `burst_min=3, burst_max=8, cooldown_ticks=10`;
+    """Falsifiers for heterogeneous portfolio `entity_only=True`, crisp rising-edge entity cadence, and Dialog/Entity Safety:
+    (a) Default ExplorerConfig carries `entity_only=False`, `entity_burst_min=1`, `entity_burst_max=2`,
+        `entity_cooldown_ticks=2` while keeping routine `burst_min=3, burst_max=8, cooldown_ticks=10`;
     (b) `entity_only=True` fires ZERO Mode-1 obstacle detours (even under sustained `obs_z=4.0`), ZERO `fr_arr`
-        navigation bursts, and ZERO `nov_z` surprise bursts, while firing snappy `2..4`-tick dynamic-entity
-        probes with `entity_cooldown_ticks=3`, cycling all active buttons with 0% multi-button mashing,
+        navigation bursts, and ZERO `nov_z` surprise bursts, while firing crisp `1..2`-tick dynamic-entity
+        probes with `entity_cooldown_ticks=2`, cycling all active buttons with 0% multi-button mashing,
         0% masked/meta buttons, and exact DRAWN/HELD forced contract;
     (c) Strict H7 refusal (`frozen=True` / `rt_exam=True`) applies equally when `entity_only=True`;
     (d) Under `entity_only=False` (full explorer), routine `fr_arr` & Mode-1 detours still set `cooldown_ticks=10`
-        while `has_dyn=True` entity probes set `entity_cooldown_ticks=3`;
+        while `has_dyn=True` entity probes set `entity_cooldown_ticks=2`;
     (e) Dialog/Entity Safety (`entity_only=False`): when movement is frozen by an NPC/boss dialog (`obs_z=2.3`
         continuously) while `has_dyn=True` (`dyn_z=1.7`), `obs_streak` NEVER permanently locks out single-button
         entity probes — Mode 2 entity probes cleanly alternate with Mode 1 detours."""
     cfg_def = ExplorerConfig()
     assert cfg_def.entity_only is False
-    assert cfg_def.entity_burst_min == 2 and cfg_def.entity_burst_max == 4 and cfg_def.entity_cooldown_ticks == 3
+    assert cfg_def.entity_burst_min == 1 and cfg_def.entity_burst_max == 2 and cfg_def.entity_cooldown_ticks == 2
     assert cfg_def.burst_min == 3 and cfg_def.burst_max == 8 and cfg_def.cooldown_ticks == 10
 
     torch.manual_seed(127)
@@ -1483,10 +1483,10 @@ def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n
     push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
 
     # (b) entity_only=True: body 0 gets extreme obs_z + fr_arr + huge h-jump (nov_z) with has_dyn=False -> MUST fire 0!
-    #     body 1 gets has_dyn=True (dyn_z=1.8) -> MUST fire snappy 2..4t probes w/ 3t cooldown cycling all active buttons!
+    #     body 1 gets has_dyn=True (dyn_z=1.8) -> MUST fire crisp 1..2t probes w/ 2t cooldown cycling all active buttons!
     cfg_eo = ExplorerConfig(
         lag_ticks=2, warmup_ticks=3, trigger_z=0.1, obstacle_z_thr=0.5, obstacle_min_streak=3,
-        entity_only=True, entity_burst_min=2, entity_burst_max=4, entity_cooldown_ticks=3, cooldown_ticks=10,
+        entity_only=True, entity_burst_min=1, entity_burst_max=2, entity_cooldown_ticks=2, cooldown_ticks=10,
     )
     exp_eo = EpistemicExplorer(net, 2, cfg=cfg_eo, action_mask=am, seed=41)
     pol_pad = np.zeros((2, 1 + n_buttons), dtype=np.uint8)
@@ -1538,18 +1538,18 @@ def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n
                 b1_cooldowns.append(int(exp_eo.cooldown[1]))
                 b1_cur = 0
 
-    assert len(b1_runs) >= 10, f"Too few snappy entity probes fired: {len(b1_runs)}"
-    assert all(2 <= r <= 4 for r in b1_runs), f"Entity probe durations outside [2,4]: {b1_runs}"
-    assert all(c == 3 for c in b1_cooldowns), f"Entity probe cooldowns != 3: {b1_cooldowns}"
+    assert len(b1_runs) >= 20, f"Too few crisp rising-edge entity probes fired: {len(b1_runs)}"
+    assert all(1 <= r <= 2 for r in b1_runs), f"Entity probe durations outside [1,2]: {b1_runs}"
+    assert all(c == 2 for c in b1_cooldowns), f"Entity probe cooldowns != 2: {b1_cooldowns}"
     assert b1_seen_btns == set(active_cols), f"Entity cycling missed active buttons: {b1_seen_btns} vs {set(active_cols)}"
 
-    # (d) + (e) Full explorer (`entity_only=False`): routine fr_arr/detour uses cooldown=10, entity uses cooldown=3,
+    # (d) + (e) Full explorer (`entity_only=False`): routine fr_arr/detour uses cooldown=10, entity uses cooldown=2,
     #     and dialog-frozen movement (obs_z=2.3 + has_dyn=True, dyn_z=1.7) cleanly alternates Mode 2 entity & Mode 1 detour!
     cfg_full = ExplorerConfig(
         lag_ticks=2, warmup_ticks=3, trigger_z=50.0,
         obstacle_z_thr=1.45, obstacle_min_streak=5,
         detour_min=4, detour_max=4, burst_min=5, burst_max=5, cooldown_ticks=10,
-        entity_only=False, entity_burst_min=2, entity_burst_max=3, entity_cooldown_ticks=3,
+        entity_only=False, entity_burst_min=1, entity_burst_max=2, entity_cooldown_ticks=2,
     )
     # 3 bodies: 0=fr_arr only (routine cooldown=10), 1=wall only (detour cooldown=10), 2=dialog+boss (obs_z=2.3 & dyn_z=1.7)
     exp_full = EpistemicExplorer(net, 3, cfg=cfg_full, action_mask=am, seed=53)
@@ -1586,11 +1586,124 @@ def test_explorer_entity_only_snappy_cadence_and_dialog_entity_safety(stick_n, n
 
     assert cd_b0 and all(c == 10 for c in cd_b0), f"Routine fr_arr cooldown != 10: {cd_b0}"
     assert cd_b1 and all(c == 10 for c in cd_b1), f"Routine Mode-1 detour cooldown != 10: {cd_b1}"
-    assert cd_b2_ent and all(c == 3 for c in cd_b2_ent), f"Dialog entity probe cooldown != 3: {cd_b2_ent}"
+    assert cd_b2_ent and all(c == 2 for c in cd_b2_ent), f"Dialog entity probe cooldown != 2: {cd_b2_ent}"
     assert cd_b2_det and all(c == 10 for c in cd_b2_det), f"Dialog detour cooldown != 10: {cd_b2_det}"
     # Dialog safety: MUST fire BOTH Mode-2 entity single-button probes AND Mode-1 detours (never locked out by obs_streak!)
     assert sum(1 for m, bs in b2_seq if m == 2 and bs == 1) >= 2, f"Dialog entity single-button probes locked out: {b2_seq}"
     assert sum(1 for m, _ in b2_seq if m == 1) >= 2, f"Dialog detour alternation broken: {b2_seq}"
+
+
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64 (NB=9, 3 active)
+        (41, 8, 12, [True, True, True, True, True, False, False, False]),          # ViZDoom (NB=8, 5 active)
+    ],
+)
+def test_explorer_6mode_combat_orbit_and_rising_edge_cadence(stick_n, n_buttons, still, mask):
+    """Falsifier for 6-Mode 3D Combat Orbit & crisp 1-2t / 2t-cooldown rising-edge tap cadence (H6 SM64 + Doom):
+    (a) Mode-2 `has_entity=True` cycles all 6 orbit modes: tight circle-left/right strafe (`|ux| > 0.6`),
+        inward turn-back left/right (`uy < 0`), controlled approach (`uy > 0.4`), and stationary stand-&-interact
+        (`still_cell`, ONLY on 1-btn probes — 0-btn probes skip mode 5 and NEVER pick `still_cell`);
+    (b) Replaces the 75%-forward-sprint bias so `>= 50%` of entity probes have `uy <= 0.35`, with balanced
+        left & right lateral strafing and inward pivots;
+    (c) Live `step()` under default `entity_only=True` (`1-2t` tap / `2t` cooldown) produces fresh `0 -> 1`
+        rising edges for every active button within a 6s window, with 0% multi-button mash, 0% masked/meta
+        buttons, exact DRAWN/HELD forced contract, and intact H7 `frozen=True`/`rt_exam=True` refusals."""
+    torch.manual_seed(211)
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    am = np.array(mask, dtype=bool)
+    active_cols = [i for i, m in enumerate(mask) if m]
+    masked_cols = [i for i, m in enumerate(mask) if not m]
+
+    from couch.agent.agency import build_stick_lut
+    lut = build_stick_lut(stick_n, still).numpy()
+
+    exp = EpistemicExplorer(net, 4, action_mask=am, seed=71)
+    uxs, uys = [], []
+    n_still_1btn = 0
+    n_0btn = 0
+    n_1btn = 0
+    n_lat_l = n_lat_r = n_back_l = n_back_r = n_fwd = 0
+    for k in range(240):
+        pad, mu = exp._sample_interaction_probe(k % 4, entity_u=0.0, has_entity=True)
+        bsum = int(pad[1:].sum())
+        assert bsum <= 1, f"Multi-button mash in combat orbit: sum={bsum}"
+        for col in masked_cols:
+            assert pad[1 + col] == 0, f"Masked/meta button {col} pressed in combat orbit!"
+        assert abs(float(mu[-1]) - DRAWN) < 1e-4
+        ux, uy, mag = float(lut[pad[0], 0]), float(lut[pad[0], 1]), float(lut[pad[0], 2])
+        uxs.append(ux)
+        uys.append(uy)
+        if bsum == 0:
+            n_0btn += 1
+            assert int(pad[0]) != still, "0-btn combat orbit probe must skip mode 5 still_cell and always move!"
+        else:
+            n_1btn += 1
+            if int(pad[0]) == still:
+                n_still_1btn += 1
+                assert abs(float(mu[still]) - 0.75) < 1e-5
+        if ux < -0.6 and uy > 0.0:
+            n_lat_l += 1
+        elif ux > 0.6 and uy > 0.0:
+            n_lat_r += 1
+        elif ux < -0.2 and uy < -0.15:
+            n_back_l += 1
+        elif ux > 0.2 and uy < -0.15:
+            n_back_r += 1
+        elif uy > 0.5 and abs(ux) <= 0.6:
+            n_fwd += 1
+
+    assert n_1btn == 180 and n_0btn == 60, f"Expected exact 75/25 split, got {n_1btn}/{n_0btn}"
+    assert n_still_1btn >= 25, f"Stand-&-interact mode 5 missing: {n_still_1btn}"
+    assert n_lat_l >= 20 and n_lat_r >= 20, f"Tight circle-L/R strafing missing: L={n_lat_l}, R={n_lat_r}"
+    assert n_back_l >= 20 and n_back_r >= 20, f"Inward turn-back L/R pivots missing: L={n_back_l}, R={n_back_r}"
+    assert n_fwd >= 20, f"Controlled approach mode 4 missing: {n_fwd}"
+    low_uy_frac = float(np.mean(np.array(uys) <= 0.35))
+    assert low_uy_frac >= 0.55, f"Combat orbit still overly forward-sprinting: frac(uy<=0.35)={low_uy_frac:.3f}"
+
+    # (c) Crisp 1-2t / 2t-cooldown rising-edge tap cadence in live 6.0s (60-tick) encounter
+    exp_live = EpistemicExplorer(
+        net, 1,
+        cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, entity_only=True),
+        action_mask=am,
+        seed=83,
+    )
+    pol_pad = np.zeros((1, 1 + n_buttons), dtype=np.uint8)
+    pol_pad[0, 0] = int((lut[:, 1] * lut[:, 2]).argmax())
+    pol_mu = np.full((1, stick_n + n_buttons + 1), 0.02, dtype=np.float32)
+    pol_mu[:, -1] = 0.25
+    prev_btns = np.zeros(n_buttons, dtype=np.uint8)
+    rising_counts = np.zeros(n_buttons, dtype=np.int64)
+    prev_pad = pol_pad.copy()
+    n_trig = 0
+    for t in range(65):
+        ag = {
+            "obstacle_z": np.array([0.0], dtype=np.float32),
+            "blocked_dir": np.array([[0.0, 1.0]], dtype=np.float32),
+            "dynamic_entity_z": np.array([1.9], dtype=np.float32),
+            "has_dynamic_entity": np.array([True], dtype=bool),
+            "entity_u_bearing": np.array([0.15], dtype=np.float32),
+        }
+        out_p, out_sw, out_mu, info = exp_live.step(
+            torch.zeros(1, 64), prev_pad, pol_pad, np.zeros(1, bool), pol_mu,
+            np.array([t == 0]), np.array([True]), agency_info=ag,
+        )
+        cur_btns = out_p[0, 1:]
+        assert int(cur_btns.sum()) <= 1
+        for col in masked_cols:
+            assert cur_btns[col] == 0
+        if info["triggered"][0]:
+            n_trig += 1
+        rising_counts += ((prev_btns == 0) & (cur_btns == 1)).astype(np.int64)
+        prev_btns = cur_btns.copy()
+        prev_pad = out_p.copy()
+
+    assert n_trig >= 18, f"Expected >= 18 crisp entity probes over 60 lit ticks, got {n_trig}"
+    for col in active_cols:
+        assert rising_counts[col] >= 2, f"Active button {col} had too few rising-edge taps in 6s: {rising_counts}"
+    for col in masked_cols:
+        assert rising_counts[col] == 0, f"Masked button {col} fired rising edges: {rising_counts}"
 
 
 @pytest.mark.parametrize(

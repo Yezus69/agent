@@ -1492,9 +1492,9 @@ class ExplorerConfig:
     burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
     cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
     entity_only: bool = False  # Portfolio exploit actor: ONLY fire Mode-2 has_entity=True probes (0 detours, 0 nav/surprise bursts)
-    entity_burst_min: int = 2  # Snappy minimum dynamic-entity single-action tap duration (ticks; 0.2s at 10 Hz)
-    entity_burst_max: int = 4  # Snappy maximum dynamic-entity single-action tap duration (ticks; 0.4s at 10 Hz)
-    entity_cooldown_ticks: int = 3  # Snappy cooldown after dynamic-entity probes so 1-3s boss/enemy windows cycle clean taps
+    entity_burst_min: int = 1  # Crisp rising-edge minimum dynamic-entity single-action tap duration (ticks; 0.1s at 10 Hz)
+    entity_burst_max: int = 2  # Crisp rising-edge maximum dynamic-entity single-action tap duration (ticks; 0.2s at 10 Hz)
+    entity_cooldown_ticks: int = 2  # Crisp cooldown after dynamic-entity probes (~3.5t cycle -> 2x faster rising-edge taps)
     p_btn_move: float = 0.70  # Legacy alias; single-button balance governed by p_nav_btn / p_entity_btn
     p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
     p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
@@ -1760,27 +1760,39 @@ class EpistemicExplorer:
         if n_act > 0:
             p_b[self.active_buttons] = np.clip(btn_prob / n_act, 1e-3, 1.0 - 1e-3)
 
-        # Smooth human-like stick trajectory: approach / flank-left / flank-right / still-interact (entity)
+        # Smooth human-like 6-mode 3D combat orbit (circle-L, circle-R, turn-back-L, turn-back-R, approach, stand-&-interact)
         # or clean outer-ring directional arc away from repeated habit (frontier navigation)
         if has_entity and entity_u is not None and math.isfinite(entity_u):
             u_b = float(np.clip(entity_u, -1.0, 1.0))
-            # Never waste a 0-button entity flank probe standing STILL; cycle approach / flank-L / flank-R!
-            flank_mod = 4 if use_btn else 3
-            flank_mode = int(self._flank_cursor[body_i] % flank_mod)
+            flank_mode = int(self._flank_cursor[body_i] % 6)
             self._flank_cursor[body_i] += 1
-            if flank_mode == 0:
-                p_s = self._stick_probs_for_dir(np.array([u_b, 0.85], dtype=np.float32), temp=5.0)
-                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
-            elif flank_mode == 1:
-                p_s = self._stick_probs_for_dir(np.array([max(-1.0, u_b - 0.65), 0.55], dtype=np.float32), temp=5.0)
-                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
-            elif flank_mode == 2:
-                p_s = self._stick_probs_for_dir(np.array([min(1.0, u_b + 0.65), 0.55], dtype=np.float32), temp=5.0)
-                pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
-            else:
+            if not use_btn and flank_mode == 5:
+                # Never waste a 0-button entity probe standing STILL; skip mode 5 so 0-btn always moves!
+                flank_mode = 0
+                self._flank_cursor[body_i] += 1
+            if flank_mode == 5:
                 p_s = np.full(self.stick_n, 0.25 / max(self.stick_n - 1, 1), dtype=np.float32)
                 p_s[self.still_cell] = 0.75
                 pad[0] = self.still_cell
+            else:
+                if flank_mode == 0:
+                    target_xy = np.array([max(-1.0, u_b - 0.85), 0.25], dtype=np.float32)
+                elif flank_mode == 1:
+                    target_xy = np.array([min(1.0, u_b + 0.85), 0.25], dtype=np.float32)
+                elif flank_mode == 2:
+                    target_xy = np.array([max(-1.0, u_b - 0.75), -0.45], dtype=np.float32)
+                elif flank_mode == 3:
+                    target_xy = np.array([min(1.0, u_b + 0.75), -0.45], dtype=np.float32)
+                else:
+                    target_xy = np.array([u_b, 0.60], dtype=np.float32)
+                p_s = self._stick_probs_for_dir(target_xy, temp=5.0, allow_still=False)
+                non_still = np.flatnonzero(self._stick_lut[:, 2] > 0.0)
+                if len(non_still) > 0:
+                    p_m = p_s[non_still]
+                    p_m = p_m / max(float(p_m.sum()), 1e-8)
+                    pad[0] = int(self.rng.choice(non_still, p=p_m))
+                else:
+                    pad[0] = int(self.rng.choice(self.stick_n, p=p_s))
         else:
             if not use_btn:
                 # 50% clean 0-button coherent outer-ring directional arc (never STILL!)
