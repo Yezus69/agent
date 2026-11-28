@@ -4235,7 +4235,7 @@ def test_falsifier_action_gated_roll_expectile_and_stage_pref(tmp_path, nb):
     th = TwoHot()
     ema_lg = own_logits(net, bt, 16)
     l_rl, st_rl, q_out = rl_loss_v7(net, th, bt, h, 16, {"objective": 50.0, "death": 0.5, "hurt": 0.1, "place": 0.5, "pref": 1.0}, ema_lg=ema_lg, prop=prop, return_q=True)
-    assert l_rl.isfinite() and STREAM_TAU["obj"] > STREAM_TAU["surv"] and STREAM_TAU["pref"] > STREAM_TAU["surv"]
+    assert l_rl.isfinite() and all(v == 0.50 for v in STREAM_TAU.values())
     assert abs(sum(HORIZON_W) - 1.0) < 1e-6 and HORIZON_W[-1] > HORIZON_W[0] * 3.0
 
     net.zero_grad(set_to_none=True)

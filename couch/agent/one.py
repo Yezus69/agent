@@ -31,7 +31,7 @@ GAMMAS = tuple(math.exp(-0.1 / tau) for tau in TAUS)
 K_TAU = len(TAUS)
 _LOG_W = tuple(math.sqrt(math.log1p(t)) for t in TAUS)
 HORIZON_W = tuple(w / sum(_LOG_W) for w in _LOG_W)
-STREAM_TAU = {"obj": 0.75, "surv": 0.50, "pref": 0.70}
+STREAM_TAU = {"obj": 0.50, "surv": 0.50, "pref": 0.50}
 STREAMS = ("obj", "surv", "pref")
 EVENTS = ("objective", "progress", "hurt")
 OUTCOMES = EVENTS + ("death",)
@@ -447,7 +447,7 @@ class PrimalDual(nn.Module):
     ALPHA_B_MIN = 0.12
     ALPHA_SW_MIN = 0.08
     ALPHA_MIN = ALPHA_S_MIN
-    ALPHA_REF_MAX = 0.25
+    ALPHA_REF_MAX = 0.60
     BETA_BTN_MAX = 0.15
 
     def __init__(self, eps_eta=0.5, eps_kl_s=0.05, eps_kl_b=0.02, eps_kl_sw=0.02, eps_kl_ref=0.05, ent_frac=0.25, eps_btn_prior=0.05, btn_rest=0.30):
