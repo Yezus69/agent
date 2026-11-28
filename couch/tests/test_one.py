@@ -1580,10 +1580,10 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     r_clm_hold = float(q["r_streams"]["pref"][3, 8])  # staying at +1.15 (zero camping rent -> 0.0!)
     r_neu = float(q["r_streams"]["pref"][4, 5])     # constant active at 0.0 (zero rent -> 0.0!)
     r_bnd = float(q["r_streams"]["pref"][0, 11])    # life boundary (~same_life -> 0.0)
-    assert abs(r_act) < 1e-4, f"Constant active state must pay 0.0 camping rent, got {r_act}"
-    assert abs(r_clm_hold) < 1e-4, f"Constant high state must pay 0.0 camping rent, got {r_clm_hold}"
+    assert -0.5 * RATE < r_act < 0.0, f"Low-value constant state must pay RATE*(u-0.5) in (-0.5*RATE, 0), got {r_act}"
+    assert 0.0 < r_clm_hold < 0.5 * RATE, f"High-value constant state must pay RATE*(u-0.5) > 0, got {r_clm_hold}"
     assert abs(r_neu) < 1e-4, f"Neutral constant state must pay 0.0, got {r_neu}"
-    assert r_clm > 0.2, f"Rising preference potential must pay positive delta_u, got {r_clm}"
+    assert r_clm > 0.2, f"Rising preference potential must pay positive delta_u + rate_u, got {r_clm}"
     assert abs(r_stk + 0.5 * RATE) < 1e-6 and abs(r_pau + 0.5 * RATE) < 1e-6
     assert r_stk < r_act and r_pau < r_act and r_bnd == 0.0
     # Injected old bug falsifier: verify old pf_pot=where(mask, pf_raw, 0) WOULD falsely pay +0.5 for wall-stuck!
@@ -1616,10 +1616,10 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     pe_clm_hold = float(q_pe["r_streams"]["pref"][3, 8])
     pe_neu = float(q_pe["r_streams"]["pref"][4, 5])
     pe_bnd = float(q_pe["r_streams"]["pref"][0, 11])
-    assert abs(pe_act) < 1e-4, f"PrefEnsemble constant active state must pay 0.0 camping rent, got {pe_act}"
-    assert abs(pe_clm_hold) < 1e-4, f"PrefEnsemble constant high state must pay 0.0 camping rent, got {pe_clm_hold}"
+    assert -0.5 * RATE < pe_act < 0.0, f"PrefEnsemble low-value constant state must pay RATE*(u-0.5) < 0, got {pe_act}"
+    assert 0.0 < pe_clm_hold < 0.5 * RATE, f"PrefEnsemble high-value constant state must pay RATE*(u-0.5) > 0, got {pe_clm_hold}"
     assert abs(pe_neu) < 1e-4, f"PrefEnsemble neutral constant state must pay 0.0, got {pe_neu}"
-    assert pe_clm > 0.2, f"PrefEnsemble rising potential must pay positive delta_u, got {pe_clm}"
+    assert pe_clm > 0.2, f"PrefEnsemble rising potential must pay positive delta_u + rate_u, got {pe_clm}"
     assert abs(pe_stk + 0.5 * RATE) < 1e-6 and abs(pe_pau + 0.5 * RATE) < 1e-6
     assert pe_stk < pe_act and pe_pau < pe_act and pe_bnd == 0.0
 

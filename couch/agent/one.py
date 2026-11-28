@@ -3235,12 +3235,12 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
                 #   pay strictly `-0.5 * RATE < 0`.
                 ok_prev = pf_mask[:, :-1] & ~frozen
                 ok_next = pf_mask[:, 1:] & same_life & ~frozen
-                both_ok = ok_prev & ok_next
                 degraded = same_life & ~ok_next
                 delta_u = (u_all[:, 1:] - u_all[:, :-1]).clamp(-0.5, 0.5)
+                rate_u = RATE * (u_all[:, 1:] - 0.5)
                 pref_r = torch.where(
-                    both_ok,
-                    delta_u,
+                    ok_next,
+                    torch.where(ok_prev, delta_u, torch.zeros_like(delta_u)) + rate_u,
                     torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
                 )
         elif pr_c["pref"] > 0:
@@ -3248,12 +3248,12 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
             u_all = torch.sigmoid(pf_raw.clamp(-6.0, 6.0))
             ok_prev = pf_mask[:, :-1] & ~frozen
             ok_next = pf_mask[:, 1:] & same_life & ~frozen
-            both_ok = ok_prev & ok_next
             degraded = same_life & ~ok_next
             delta_u = (u_all[:, 1:] - u_all[:, :-1]).clamp(-0.5, 0.5)
+            rate_u = RATE * (u_all[:, 1:] - 0.5)
             pref_r = torch.where(
-                both_ok,
-                delta_u,
+                ok_next,
+                torch.where(ok_prev, delta_u, torch.zeros_like(delta_u)) + rate_u,
                 torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
             )
     r_pref = pr_c["place"] * went + pr_c["pref"] * pref_r
@@ -3769,15 +3769,16 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             kl_ref_t = kl_ref_full_t
         m_kl_ref_full = (kl_ref_full_t * dm).sum() / nd
         free_ref_frac = 0.0
-        if "rp" in bt:
+        if "rp" in bt and bool(bt["rp"].any()):
             free_ref = is_clip | (a_ref_norm.abs() > 1.0) | ~bt["rp"][:, None]
             keep_ref = bt["rp"][:, None] & ~free_ref
-            free_ref_frac = float((free_ref.float() * dm).sum() / nd)
-            ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.full_like(kl_ref_t, 0.05))
-            ref_m = ref_w * dm
-            m_kl_ref = (kl_ref_t * ref_m).sum() / ref_m.sum().clamp(min=1.0)
         else:
-            m_kl_ref = (kl_ref_t * dm).sum() / nd
+            free_ref = is_clip | (a_ref_norm.abs() > 1.0)
+            keep_ref = ~free_ref
+        free_ref_frac = float((free_ref.float() * dm).sum() / nd)
+        ref_w = torch.where(keep_ref, torch.ones_like(kl_ref_t), torch.full_like(kl_ref_t, 0.05))
+        ref_m = ref_w * dm
+        m_kl_ref = (kl_ref_t * ref_m).sum() / ref_m.sum().clamp(min=1.0)
         l_ref_p = dual.alpha_ref.detach() * m_kl_ref
         l_ref_d = dual.alpha_ref * (dual.eps_kl_ref - m_kl_ref.detach())
     else:
