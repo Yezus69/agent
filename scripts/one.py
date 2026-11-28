@@ -23,7 +23,7 @@ from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, agency_loss, cap_logits, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
-    read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
+    read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash, where_loss,
 )
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
@@ -1123,6 +1123,10 @@ def learn(a):
                             l_st_pf, st_st_pf = pref_loss(net, sb_ft, tail_only=True)
                             l_pf = l_pf + l_st_pf
                             st_pf["stage_pref_acc"] = st_st_pf["pref_acc"]
+                        l_way_pf, st_way_pf = way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=paused)
+                        if st_way_pf:
+                            l_pf = l_pf + 0.5 * l_way_pf
+                            st_pf |= st_way_pf
                         has_teacher_prefs = len(prefs) >= 32 or sb_f is not None
                         if self_prefs_pool:
                             pool_use = [p for p in self_prefs_pool if p.get("source") == "self:obj_vs_other"] if has_teacher_prefs else self_prefs_pool

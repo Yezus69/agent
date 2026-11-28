@@ -4268,6 +4268,12 @@ def test_falsifier_action_gated_roll_expectile_and_stage_pref(tmp_path, nb):
     sb_t = {k: (v if k == "names" else torch.as_tensor(v)) for k, v in sb.items()}
     l_pf, st_pf = pref_loss(net, sb_t, tail_only=True)
     assert l_pf.isfinite() and "pref_acc" in st_pf
+    from couch.agent.one import way_anchor_pref_loss
+    sr = torch.full((2, bt["lit"].shape[1]), 10.0)
+    of = torch.full((2, bt["lit"].shape[1]), 0.1)
+    sr[0, 16:28] = 0.0; of[0, 16:28] = 0.9; sr[1, 16:28] = 2.0
+    l_way, st_way = way_anchor_pref_loss(net, h, bt, 16, sr, of)
+    assert l_way.isfinite() and "way_pref_acc" in st_way
 
 
 

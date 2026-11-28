@@ -2597,6 +2597,47 @@ class Prefs:
         return out
 
 
+def way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=None, n=16):
+    if getattr(net, "pref_ens", None) is None or not hasattr(net.pref_ens, "head_scores"):
+        return torch.zeros((), device=h.device), {}
+    from couch.agent.pref import pref_ensemble_loss
+    dev = h.device
+    hw = h[:, P:-1].detach().float().reshape(-1, net.d)
+    sr = torch.as_tensor(soft_r, device=dev, dtype=torch.float32)[:, P:-1].reshape(-1)
+    of = torch.as_tensor(off_r, device=dev, dtype=torch.float32)[:, P:-1].reshape(-1)
+    ok = bt["lit"][:, P:-1].to(dev).reshape(-1)
+    if paused is not None:
+        ok = ok & ~torch.as_tensor(paused, device=dev, dtype=torch.bool)[:, P:-1].reshape(-1)
+    on_i = torch.nonzero(ok & (of < 0.35) & (sr >= 1.0), as_tuple=True)[0]
+    off_i = torch.nonzero(ok & (of > 0.65), as_tuple=True)[0]
+    ha_l, hb_l, y_l = [], [], []
+    if len(on_i) >= 2 and len(off_i) >= 2:
+        k = min(n, len(on_i), len(off_i))
+        ia = on_i[torch.randint(len(on_i), (k,), device=dev)]
+        ib = off_i[torch.randint(len(off_i), (k,), device=dev)]
+        flip = torch.rand(k, device=dev) < 0.5
+        ha_l.append(torch.where(flip[:, None], hw[ib], hw[ia]))
+        hb_l.append(torch.where(flip[:, None], hw[ia], hw[ib]))
+        y_l.append(torch.where(flip, torch.full((k,), -2.0, device=dev), torch.full((k,), 2.0, device=dev)))
+    if len(on_i) >= 4:
+        m = n * 4
+        ia = on_i[torch.randint(len(on_i), (m,), device=dev)]
+        ib = on_i[torch.randint(len(on_i), (m,), device=dev)]
+        diff = sr[ia] - sr[ib]
+        keep = torch.nonzero(diff.abs() >= 2.0, as_tuple=True)[0][:n]
+        if len(keep) >= 2:
+            ha_l.append(hw[ia[keep]])
+            hb_l.append(hw[ib[keep]])
+            y_l.append(torch.where(diff[keep] > 0, torch.full((len(keep),), 2.0, device=dev), torch.full((len(keep),), -2.0, device=dev)))
+    if not y_l:
+        return torch.zeros((), device=dev), {}
+    with torch.autocast(dev.type, enabled=False):
+        sa = net.pref_ens.head_scores(torch.cat(ha_l, 0))
+        sb = net.pref_ens.head_scores(torch.cat(hb_l, 0))
+        loss, st = pref_ensemble_loss(net.pref_ens, sa, sb, torch.cat(y_l, 0))
+    return loss, {"way_pref_acc": st["pref_acc"]}
+
+
 def pref_loss(net, pb, boot_weights=None, tail_only=False):
     def encode_clip(tok_c, pad_c, sc_c, first_c):
         B = tok_c.shape[0]
