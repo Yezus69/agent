@@ -38,7 +38,7 @@ fi
 v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 0 --dream-v7 0}})
 portfolio=${PORTFOLIO:-0}
 actor_exploit_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 0 --frontier 0 --goal-steer 0.35)
-actor_explore_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 0 --frontier 0 --goal-steer 0.35)
+actor_explore_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 2 --frontier 0 --goal-steer 0.35)
 control_defaults=(--plan 1.0 --goal-steer 0.35)
 echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors portfolio=$portfolio v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
@@ -49,10 +49,10 @@ trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>
 envs=${ENVS:-64}; shards=${SHARDS:-16}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
-  if [ "$portfolio" = 1 ] && [ "$actors" -ge 2 ] && [ "$i" -eq 0 ]; then
-    actor_defaults=("${actor_exploit_defaults[@]}")
-  else
+  if [ "$portfolio" = 1 ] && [ "$actors" -ge 2 ] && [ "$i" -ge 1 ]; then
     actor_defaults=("${actor_explore_defaults[@]}")
+  else
+    actor_defaults=("${actor_exploit_defaults[@]}")
   fi
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
     --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
