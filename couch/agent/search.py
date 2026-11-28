@@ -2055,9 +2055,6 @@ class EpistemicExplorer:
         self._probe_is_entity[cancel] = False
         self._last_mode[cancel] = 0
 
-        # Decrement cooldowns
-        self.cooldown = np.maximum(self.cooldown - 1, 0)
-
         # Read optional CausalAgency & FrontierMemory signals (100% H1 pixel-sensed)
         obs_z = self._extract_agency_field(agency_info, "obstacle_z", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
         blk_dir = self._extract_agency_field(agency_info, "blocked_dir", np.zeros((self.n, 2), dtype=np.float32)).astype(np.float32)
@@ -2119,7 +2116,10 @@ class EpistemicExplorer:
                     )
                     self.probe_mode[i] = 0
                     self._probe_is_entity[i] = False
-            elif warm and lit_np[i] and not paused_np[i] and self.cooldown[i] == 0:
+            elif self.cooldown[i] > 0:
+                # Consume exactly 1 un-overridden policy gap tick per unit of cooldown
+                self.cooldown[i] -= 1
+            elif warm and lit_np[i] and not paused_np[i]:
                 is_stuck = self.obs_streak[i] >= self.cfg.obstacle_min_streak
                 is_entity_probe = False
                 if self.cfg.entity_only:

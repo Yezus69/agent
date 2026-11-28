@@ -1959,6 +1959,11 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
     b1_trig = 0
     b1_cds: list[int] = []
     b1_uys: list[float] = []
+    b1_prev_active = False
+    b1_gap_ticks = 0
+    b1_gaps_between_trigs: list[int] = []
+    b1_cur_gap = 0
+    b1_seen_first_trig = False
     at_fr = np.array([False, True], dtype=bool)
 
     for t in range(65):
@@ -1979,7 +1984,11 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
         assert not info["active"][0] and not info["entity_probe_active"][0] and not info["btn_active"][0]
         assert np.array_equal(out_p[0], pol_pad[0]) and (not out_sw[0]) and np.array_equal(out_mu[0], pol_mu[0])
 
-        # Body 1 (frontier): crisp 1-2t / 1t-cd combat orbit probes!
+        # Cooldown falsifier: with entity_cooldown_ticks=1, NEVER allow back-to-back active[t-1] -> trigger[t]!
+        assert not (b1_prev_active and bool(info["triggered"][1])), (
+            f"Back-to-back probe with 0 policy gap ticks at t={t} (cooldown off-by-one bug!)"
+        )
+        # Body 1 (frontier): crisp 1-2t / 1t-cd combat orbit probes with exact >=1 policy gap tick between triggers!
         cur_b1 = out_p[1, 1:]
         assert int(cur_b1.sum()) <= 1, f"Multi-button mash on frontier probe: {cur_b1}"
         for col in masked_cols:
@@ -1988,21 +1997,34 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
             assert bool(forced(torch.tensor(out_mu[1, -1])))
             if info["triggered"][1]:
                 assert abs(float(out_mu[1, -1]) - DRAWN) < 1e-4 and bool(out_sw[1])
+                if b1_seen_first_trig:
+                    b1_gaps_between_trigs.append(b1_cur_gap)
+                b1_seen_first_trig = True
+                b1_cur_gap = 0
                 b1_trig += 1
                 b1_uys.append(float(lut[out_p[1, 0], 1]))
             else:
                 assert abs(float(out_mu[1, -1]) - HELD) < 1e-4 and not bool(out_sw[1])
             if exp.rem[1] == 0:
                 b1_cds.append(int(exp.cooldown[1]))
+        else:
+            if b1_seen_first_trig:
+                b1_gap_ticks += 1
+                b1_cur_gap += 1
+        b1_prev_active = bool(info["active"][1])
         b1_rising += ((prev_b1_btns == 0) & (cur_b1 == 1)).astype(np.int64)
         prev_b1_btns = cur_b1.copy()
         prev_pad = out_p.copy()
 
-    assert b1_trig >= 30, f"1t-cooldown frontier density too low: {b1_trig} triggers in 60 lit ticks"
+    assert b1_trig >= 20, f"1t-cooldown frontier density too low: {b1_trig} triggers in 60 lit ticks"
     assert b1_cds and all(c == 1 for c in b1_cds), f"Expected 1t cooldown, got {set(b1_cds)}"
+    assert b1_gaps_between_trigs and all(g >= 1 for g in b1_gaps_between_trigs), (
+        f"Missing un-overridden policy gap tick between consecutive probes: {b1_gaps_between_trigs}"
+    )
+    assert b1_gap_ticks >= 20, f"Too few un-overridden policy breathing-room ticks: {b1_gap_ticks}"
     assert float(np.mean(np.array(b1_uys) <= 0.35)) >= 0.45, "6-mode combat orbit lateral/pivot diversity lost!"
     for col in active_cols:
-        assert b1_rising[col] >= 4, f"Active button {col} got too few rising edges: {b1_rising}"
+        assert b1_rising[col] >= 3, f"Active button {col} got too few rising edges: {b1_rising}"
     for col in masked_cols:
         assert b1_rising[col] == 0
 
@@ -2016,7 +2038,7 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
         p1, _, _, inf1 = exp_compat.step(torch.zeros(1, 64), p1, pol_pad[:1], np.zeros(1, bool), m1, np.array([t == 0]), np.array([True]), agency_info=ag1)
         assert inf1["at_frontier"].all()
         fired_compat += int(inf1["entity_probe_active"][0])
-    assert fired_compat >= 8
+    assert fired_compat >= 6
 
     # (e) Broad mode (entity_only=False) MUST remain untouched even when at_frontier=False!
     exp_broad = EpistemicExplorer(net, 1, cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, entity_only=False), action_mask=am, seed=7)
@@ -2030,7 +2052,7 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
         )
         assert not infb["at_frontier"][0]
         fired_broad += int(infb["entity_probe_active"][0])
-    assert fired_broad >= 8, f"Broad mode (entity_only=False) was wrongly gated by at_frontier=False: {fired_broad}"
+    assert fired_broad >= 6, f"Broad mode (entity_only=False) was wrongly gated by at_frontier=False: {fired_broad}"
 
     # (g) Selective frontier sensitivity (`frontier_gated=True` uses `frontier_entity_z_thr=0.35`,
     #     while `frontier_gated=False` e.g. ViZDoom `k_front==0` stays strictly at `entity_z_thr=1.45`!)
@@ -2061,7 +2083,7 @@ def test_explorer_frontier_gating_zero_mastered_dense_frontier_and_broad_untouch
         f_fg += ifg["entity_probe_active"].astype(np.int64)
         f_ng += ing["entity_probe_active"].astype(np.int64)
     assert f_fg[0] == 0, f"Mastered body fired under frontier_gated=True: {f_fg}"
-    assert f_fg[1] >= 15, f"Frontier positive-salience body (dz=0.60) failed to fire under frontier_gated=True: {f_fg}"
+    assert f_fg[1] >= 10, f"Frontier positive-salience body (dz=0.60) failed to fire under frontier_gated=True: {f_fg}"
     assert f_fg[2] == 0, f"Zero-salience body (dz=0.0) falsely fired under frontier_gated=True: {f_fg}"
     assert f_ng[0] == 0 and f_ng[1] == 0 and f_ng[2] == 0, f"Un-gated (k_front==0) must stay strictly at 1.45: {f_ng}"
 
