@@ -2806,10 +2806,11 @@ def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
         went_tail = went_step[:, T // 2 :].sum(1)
         stk_f = stk_w.float().mean(1)
         act_f = act_w.float().mean(1)
+        act_tail = act_w[:, T // 2 :].float().mean(1)
         obj_win = (obj_s > 0) & (ded_s == 0) & (stk_f < 0.15) & (act_f >= 0.25)
         prog_win = (
-            (ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50)
-            & (((prg_s > 0) & (went_s >= 0)) | ((went_s > 0) & (went_tail >= 0)))
+            (ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50) & (act_tail >= 0.50)
+            & (((prg_s > 0) & (went_s >= 0)) | ((went_s >= 0.25) & (went_tail >= 0)))
         )
         good_mask = obj_win | prog_win
         bad_mask = (obj_s == 0) & ~good_mask & (
@@ -3217,7 +3218,14 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
     pref_std = torch.zeros_like(went)
     with torch.no_grad():
         lit_now = bt["lit"][:, now]
-        frozen = (bt["tok"][:, P + 1:P + T + 1].float() - bt["tok"][:, P:P + T].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
+        # Only penalize a sustained frozen/camped screen (>=10 ticks = 1.0s unmoving) or explicit pause menu,
+        # NEVER a brief 1-9 tick stand (doors, elevators, switches, waiting out a boss attack — H6 universal).
+        still_all = (bt["tok"][:, 1:].float() - bt["tok"][:, :-1].float()).abs().mean((-3, -2, -1)) < STILL_PICTURE
+        st_win = min(10, P + 1)
+        if st_win > 1 and P >= st_win - 1:
+            frozen = still_all[:, P - st_win + 1 : P + T].unfold(1, st_win, 1).all(dim=-1)
+        else:
+            frozen = still_all[:, P : P + T]
         if p_now is not None:
             frozen = frozen | p_now
         stuck_mask = lit_now & (pr_now[..., 5] > 0) & (~p_now if p_now is not None else True)
@@ -3228,25 +3236,32 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
             u_all, u_std = net.pref_ens.bounded_utility(still[:, P:].float(), valid_mask=pf_mask)
             pref_std = u_std[:, 1:]
             if pr_c["pref"] > 0:
-                # Centered bounded utility around neutral 0.5 with strict partition of same_life (zero fallthrough to 0.0):
-                # valid active next state: RATE * (u - 0.5) in (-0.5*RATE, +0.5*RATE); degraded (wall-stuck/paused/frozen): -0.5*RATE;
-                # life boundary (~same_life): 0.0. Strictly degraded < valid active for all u > 0 (zero sign flip, zero toggle exploit!).
+                # Telescoping potential-based preference shaping (Ng-Harada-Russell 1999, H6 universal):
+                # - Zero camping rent at any constant-u bottleneck (`u[t+1] - u[t] == 0.0`!).
+                # - Both endpoints must be active/unfrozen so entering or leaving degraded states can never
+                #   be sign-flipped or toggle-farmed; sustained degraded ticks (`>=1s` frozen / paused / wall-stuck)
+                #   pay strictly `-0.5 * RATE < 0`.
+                ok_prev = pf_mask[:, :-1] & ~frozen
                 ok_next = pf_mask[:, 1:] & same_life & ~frozen
+                both_ok = ok_prev & ok_next
                 degraded = same_life & ~ok_next
+                delta_u = (u_all[:, 1:] - u_all[:, :-1]).clamp(-0.5, 0.5)
                 pref_r = torch.where(
-                    ok_next,
-                    RATE * (u_all[:, 1:] - 0.5),
+                    both_ok,
+                    delta_u,
                     torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
                 )
         elif pr_c["pref"] > 0:
             pf_raw, _ = net.pref_score(still[:, P:].float())
-            # Centered bounded utility u = sigmoid(pref) around neutral 0.5 with strict partition of same_life
             u_all = torch.sigmoid(pf_raw.clamp(-6.0, 6.0))
+            ok_prev = pf_mask[:, :-1] & ~frozen
             ok_next = pf_mask[:, 1:] & same_life & ~frozen
+            both_ok = ok_prev & ok_next
             degraded = same_life & ~ok_next
+            delta_u = (u_all[:, 1:] - u_all[:, :-1]).clamp(-0.5, 0.5)
             pref_r = torch.where(
-                ok_next,
-                RATE * (u_all[:, 1:] - 0.5),
+                both_ok,
+                delta_u,
                 torch.where(degraded, torch.full_like(went, -0.5 * RATE), torch.zeros_like(went)),
             )
     r_pref = pr_c["place"] * went + pr_c["pref"] * pref_r

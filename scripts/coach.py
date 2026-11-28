@@ -1564,9 +1564,12 @@ def _mine_pref_clips(run, reader, net, dev, span, a, rng):
             arch_cache[actor_dir.name] = archive(actor_dir)
         return arch_cache[actor_dir.name]
 
-    # 1. Live actor tapes (A0, A1, C0, ...)
+    # 1. Live actor tapes (default learning actors A* only so C* frozen controls remain strictly held-out!)
+    actors_only = bool(getattr(a, "actors_only", 1))
     tapes_of = []
     for actor, tape_path in players(run):
+        if actors_only and not actor.name.startswith("A"):
+            continue
         tp, shots = Tape(tape_path), _shots(actor)
         if not shots:
             continue
@@ -1597,14 +1600,18 @@ def _mine_pref_clips(run, reader, net, dev, span, a, rng):
             cut_w = cut_all[rows_w][:, bs]
             rung_w = rung_all[rows_w][:, bs]
             for bi, b in enumerate(bs):
-                r_max = int(max(int(rung[ti, b]), int(rung_w[:, bi].max())))
+                r_col = rung_w[:, bi]
+                r_start = int(r_col[0])
+                r_end = int(r_col[-1])
+                r_max = int(max(int(rung[ti, b]), int(r_col.max())))
+                r_drop = max(0, r_max - r_end)
                 r_top = int(top_t[ti, b])
                 has_obj = bool(ev_w[:, bi, 0].sum() > 0)
                 has_prog = bool(ev_w[:, bi, 1].sum() > 0)
                 has_hurt = bool(ev_w[:, bi, 2].sum() > 0)
                 has_cut = bool(cut_w[:, bi].any() or cut[ti, b])
-                prio = float(r_max) + 0.25 * float(r_top) + (30.0 if has_obj else 0.0) + (14.0 if has_hurt else 0.0) + (12.0 if has_cut else 0.0) + (6.0 if has_prog else 0.0)
-                raw.append((prio, r_max, "tape", {"actor": actor, "tp": tp, "shots": shots, "b": int(b), "t": int(t), "hurt": has_hurt, "cut": has_cut, "obj": has_obj}))
+                prio = float(r_max) + 0.25 * float(r_top) + (30.0 if has_obj else 0.0) + (14.0 if has_hurt else 0.0) + (12.0 if has_cut else 0.0) + (6.0 if has_prog else 0.0) + (8.0 if r_drop >= 2 else 0.0)
+                raw.append((prio, r_max, "tape", {"actor": actor, "tp": tp, "shots": shots, "b": int(b), "t": int(t), "hurt": has_hurt, "cut": has_cut, "obj": has_obj, "r_start": r_start, "r_end": r_end, "r_drop": r_drop, "r_top": r_top}))
 
     # Optional world-model epistemic disagreement (`wonders`) bonus on sampled tape windows
     if net is not None and tapes_of and getattr(a, "windows", 0) > 0:
@@ -1677,24 +1684,34 @@ def _mine_pref_clips(run, reader, net, dev, span, a, rng):
     if len(raw) < 4:
         return []
 
-    # Stratified candidate sub-pool: preserve frontier/summit clips AND hurt/death/wonder AND general contrast clips
+    # Stratified candidate sub-pool (100% H1 pixel-sensed from own rung/top/front/events, ZERO telemetry, H6 universal):
+    # Compute the fleet's own bottleneck ceiling `r_stall` directly from where lives top out (`r_top` 80th pct)
+    # so we explicitly contrast breakthroughs (`front` / rung > r_stall) DIRECTLY against bottleneck stall/drop-off clips!
     min_pl = int(getattr(a, "frontier_min_place", 0))
     raw.sort(key=lambda x: x[0], reverse=True)
-    # Adaptive frontier threshold from tape's own pixel-sensed place distribution (no hardcoded game numbers)
+    top_vals = np.array([x[3].get("r_top", x[1]) for x in raw if x[2] == "tape" and x[3].get("r_top", x[1]) > 0], dtype=np.int64)
+    r_stall = int(np.quantile(top_vals, 0.80)) if len(top_vals) else 1
     pl_vals = np.array([x[1] for x in raw if x[1] > 0], dtype=np.int64)
-    high_thr = max(min_pl, int(np.quantile(pl_vals, 0.90)) if len(pl_vals) else 1)
-    tier_front = [x for x in raw if x[2] == "front" or x[1] >= high_thr]
+    high_thr = max(min_pl, r_stall + 1, int(np.quantile(pl_vals, 0.90)) if len(pl_vals) else 1)
+    tier_front = [x for x in raw if x[2] == "front" or (x[1] >= high_thr and x[3].get("r_drop", 0) <= 1)]
+    tier_stall = [x for x in raw if x[2] == "tape" and (
+        (r_stall - 1 <= x[1] <= r_stall + 1 and x[3].get("r_end", x[1]) <= x[3].get("r_start", x[1]))
+        or (x[1] >= r_stall - 1 and x[3].get("r_drop", 0) >= 2)
+    )]
     tier_event = [x for x in raw if (x[3].get("hurt") or x[3].get("cut") or x[3].get("obj") or x[3].get("wonder", 0) > 0) and x not in tier_front]
     tier_gen = [raw[int(i)] for i in rng.integers(len(raw), size=min(len(raw), 320))]
     rng.shuffle(tier_front)
     tier_front.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    rng.shuffle(tier_stall)
+    tier_stall.sort(key=lambda x: (x[3].get("r_drop", 0) >= 2, x[1]), reverse=True)
     rng.shuffle(tier_event)
     rng.shuffle(tier_gen)
 
     pool_cap = max(4 * a.n, 160) if getattr(a, "active", 1) else 2 * a.n
     quotas = [
-        (tier_front, int(round(pool_cap * 0.60))),
-        (tier_event, int(round(pool_cap * 0.25))),
+        (tier_front, int(round(pool_cap * 0.45))),
+        (tier_stall, int(round(pool_cap * 0.35))),
+        (tier_event, int(round(pool_cap * 0.12))),
         (tier_gen, pool_cap),
     ]
     clips, embs = [], []
@@ -1752,10 +1769,19 @@ def _mine_pref_clips(run, reader, net, dev, span, a, rng):
                 continue
             seen_pos.add(pos_key)
             embs.append(emb_cpu)
+            r_drop = int(meta.get("r_drop", 0))
+            is_adv = bool(kind == "front" or (r_read > r_stall and r_drop <= 1))
+            is_stall = bool(kind == "tape" and (
+                (r_stall - 1 <= r_read <= r_stall + 1 and int(meta.get("r_end", r_read)) <= int(meta.get("r_start", r_read)))
+                or (r_read >= r_stall - 1 and r_drop >= 2)
+            ))
             clips.append({
                 "prio": float(max(prio, r_read)),
                 "place": int(r_read),
                 "src": kind,
+                "is_adv": is_adv,
+                "is_stall": is_stall,
+                "r_drop": r_drop,
                 "actor": actor.name,
                 "body": int(b),
                 "t": int(t),
@@ -1840,9 +1866,15 @@ def prefs(a):
             clip_scores = ens.score_clip_states(hs, ms)  # [M, K]
         clip_embs = torch.stack([c["emb"] for c in clips])
         clip_prios = np.array([c["prio"] for c in clips], dtype=np.float32)
+        b_adv = np.array([c.get("is_adv", False) for c in clips], dtype=bool)
+        b_stall = np.array([c.get("is_stall", False) for c in clips], dtype=bool)
         min_dis = float(getattr(a, "min_disagree", 0.03))
         sel = ActiveQuerySelector(ens, min_disagree=min_dis, max_uses_per_clip=1)
-        ranked, sel_sum = sel.rank_pairs(clip_scores, clip_embs=clip_embs, clip_prios=clip_prios, n_select=a.n, rng=rng, frontier_frac=0.80, within_frontier_frac=0.50)
+        ranked, sel_sum = sel.rank_pairs(
+            clip_scores, clip_embs=clip_embs, clip_prios=clip_prios, n_select=a.n, rng=rng,
+            frontier_frac=0.80, within_frontier_frac=0.50,
+            boundary_adv=b_adv, boundary_stall=b_stall, boundary_frac=0.55,
+        )
         active_info |= {"mode": "active_epistemic"} | sel_sum
         pairs = [(clips[i], clips[j], info) for i, j, info in ranked]
     else:

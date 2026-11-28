@@ -376,7 +376,7 @@ def test_gumbel_within_state_epistemic_snr_gating():
     lg[:, 1] = 0.0
 
     # (a) Confident WM (tiny q_std => high SNR) despite huge global value_scale=10.0 -> decisive steer to stick 2!
-    p_hi = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=0.005, global_scale=10.0), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0))
+    p_hi = GumbelPlanner(net, q_ens=make_qe(head_noise_sd=0.005, global_scale=10.0), cfg=GumbelConfig(k_root=8, k_keep=4, k_ply2=4, h_ply1=4, h_ply2=4, beta_ep=0.5, beta_dyn=0.0, max_logit_shift=2.5, prior_temper=0.0))
     lg_hi, info_hi = p_hi.plan(h, lg, dtype=torch.float32)
     assert (info_hi["snr"] > 2.0).all()
     assert float(info_hi["kl_shift"].mean()) > 0.05, f"High-SNR planner failed to act decisively: kl={float(info_hi['kl_shift'].mean())}"
@@ -1458,7 +1458,7 @@ def test_falsifier_gumbel_k_root_12_full_active_button_inclusion_sm64_and_doom(s
     MUST include 100.0% of all active buttons on EVERY tick even when dead buttons sit at -8.5 while 4 other
     buttons sit at +3.0, while keeping masked/meta buttons (START) at 0.0% and simultaneous buttons <= 1."""
     cfg = GumbelConfig()
-    assert cfg.k_root == 12 and cfg.k_stick_root == 4 and cfg.k_keep == 4 and cfg.k_ply2 == 8
+    assert cfg.k_root == 18 and cfg.k_stick_root == 10 and cfg.k_keep == 6 and cfg.k_keep_btn == 2 and cfg.k_ply2 == 8
     torch.manual_seed(202)
     net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
     am = np.array(mask, dtype=bool)
@@ -1474,9 +1474,15 @@ def test_falsifier_gumbel_k_root_12_full_active_button_inclusion_sm64_and_doom(s
     lg[:, stick_n + 2] = -9.7
     lg[:, stick_n + 7] = 5.0  # Masked START has the highest raw logit -> MUST still have 0.0% inclusion!
 
-    _, _, btn_vec, _ = pl._build_root_candidates(lg, torch.float32)
-    assert btn_vec.shape == (N, 12, n_buttons)
+    _, stick_idx, btn_vec, _ = pl._build_root_candidates(lg, torch.float32)
+    assert btn_vec.shape == (N, 18, n_buttons)
     assert (btn_vec.sum(dim=-1) <= 1.0 + 1e-6).all(), "Multi-button chord generated!"
+    # Pure-stick slots must have 10 strictly distinct sticks covering all 8 compass octants + still_cell!
+    st_pure = stick_idx[:, : cfg.k_stick_root]
+    for bi in range(N):
+        row = st_pure[bi].tolist()
+        assert len(set(row)) == cfg.k_stick_root, f"Duplicate pure-stick slot in row {bi}: {row}"
+        assert still in row, f"still_cell={still} missing from pure-stick root slots: {row}"
     bt_part = btn_vec[:, cfg.k_stick_root :]  # [N, 8, NB]
     for col, is_act in enumerate(mask):
         inc = float((bt_part[..., col] > 0.5).any(dim=1).float().mean())
@@ -1600,7 +1606,7 @@ def test_falsifier_scripts_one_thompson_h7_refusals_and_defaults():
     assert abs(float(parsed.redo_tau) - 0.05) < 1e-9, f"Expected --redo-tau default 0.05, got {parsed.redo_tau}"
     assert int(parsed.plan_explore) == 0
     assert abs(float(parsed.gumbel_scale)) < 1e-9
-    assert abs(float(parsed.critique_weight) - 0.15) < 1e-9
+    assert abs(float(parsed.critique_weight)) < 1e-9  # disabled by default per D090
 
     # Strict H7 refusals: frozen, rt, or missing pool MUST refuse --plan-explore and --gumbel-scale > 0!
     for bad_argv in (
@@ -1613,6 +1619,89 @@ def test_falsifier_scripts_one_thompson_h7_refusals_and_defaults():
     ):
         with pytest.raises(SystemExit):
             mod.play(mod.args(bad_argv))
+
+
+@pytest.mark.parametrize(
+    "stick_n,n_buttons,still,mask",
+    [
+        (41, 9, 12, [True, True, True, True, True, True, True, False, True]),
+        (41, 8, 12, [True, True, True, True, True, True, True, False]),
+    ],
+)
+def test_falsifier_360_compass_escape_and_rare_button_ply2_survival(stick_n, n_buttons, still, mask):
+    """Falsifier for Full-360° Compass GumbelPlanner + Stratified Button Survival + SNR-Regret Prior Relaxation:
+    (a) Collapsed 99% bad prior on West stick (`c_west = +5.0`, all other sticks `-2.5`, 7.5-logit gap!):
+        when world model confidently favors opposite East stick (`c_east`), default 360° planner MUST include
+        `c_east` in root candidates and override argmax `c_west -> c_east`, whereas tunnel-vision `k_stick_root=4`
+        with `prior_temper=0.0` FAILS to escape;
+    (b) Rare decisive button (`p_b ~ 0.01`, logit `-4.5`) whose payoff appears after 1-ply tap + 1-ply release
+        MUST survive Ply-1 stratified halving (`k_keep_btn=2`) and boost `lg_plan[:, stick_n + 0]` strongly,
+        while leaving masked buttons bit-exact untouched."""
+    from couch.agent.agency import build_stick_lut
+
+    torch.manual_seed(707)
+    lut = build_stick_lut(stick_n, still)
+    c_west = int(((-lut[:, 0]) * (lut[:, 2] > 0.5).float() - (lut[:, 2] <= 0.5).float() * 10.0).argmax())
+    c_east = int(((+lut[:, 0]) * (lut[:, 2] > 0.5).float() - (lut[:, 2] <= 0.5).float() * 10.0).argmax())
+    assert c_west != c_east and c_west != still and c_east != still
+
+    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
+    with torch.no_grad():
+        net.roll_in.weight.zero_(); net.roll_in.bias.zero_()
+        net.roll.weight_ih.zero_(); net.roll.weight_hh.zero_()
+        net.roll.bias_ih.zero_(); net.roll.bias_hh.zero_()
+        net.out.weight.zero_(); net.out.bias.fill_(-6.0)
+        for p in net.guess.parameters():
+            p.zero_()
+        H = 96
+        net.roll.bias_ih[H : 2 * H].fill_(0.8)  # moderate retention so Ply-1 signal persists through Ply-2!
+        east_mask = (lut[:, 0] > 0.5) & (lut[:, 2] > 0.5)
+        for ci in torch.nonzero(east_mask, as_tuple=True)[0].tolist():
+            net.roll.weight_ih[2 * H + 0, ci] = 3.0  # all East cells escape East!
+        west_scores = (-lut[:, 0]) * (lut[:, 2] > 0.5).float() - (lut[:, 2] <= 0.5).float() * 10.0
+        for ci in west_scores.topk(4).indices.tolist():
+            net.roll.weight_ih[2 * H + 1, ci] = 3.0  # all 4 West cells push into the West wall!
+        net.roll.weight_ih[2 * H + 2, stick_n + 0] = 3.0  # button 0
+
+    q_ens = EpistemicQEnsemble(r_dim=96, k_heads=6, hidden=32, prior_scale=0.0).eval()
+    with torch.no_grad():
+        q_ens.q_p5.fill_(-1.0); q_ens.q_p95.fill_(1.0); q_ens.g_ref.fill_(1.0)
+        q_ens.n_s.weight.fill_(1.0); q_ens.n_d.weight.fill_(1.0)
+        q_ens.ens.w1.zero_(); q_ens.ens.b1.zero_(); q_ens.ens.w2.zero_(); q_ens.ens.b2.zero_()
+        pat = torch.tensor([-1.5, -0.9, -0.3, 0.3, 0.9, 1.5])
+        # Confident high value on East escape (dim 0) & rare button 0 (dim 2); negative on West wall-push (dim 1)
+        q_ens.ens.w1[:, 0, 0] = 2.0; q_ens.ens.w2[:, 0, 0] = 2.0
+        q_ens.ens.w1[:, 1, 1] = 2.0; q_ens.ens.w2[:, 1, 0] = -2.0
+        q_ens.ens.w1[:, 2, 2] = 2.0; q_ens.ens.w2[:, 2, 0] = 2.5
+        q_ens.ens.b2[:, 0, 0] = 0.005 * pat
+
+    am = np.array(mask, dtype=bool)
+    pl_new = GumbelPlanner(net, q_ens=q_ens, cfg=GumbelConfig(), action_mask=am)
+    pl_old = GumbelPlanner(
+        net, q_ens=q_ens,
+        cfg=GumbelConfig(k_root=12, k_stick_root=4, k_keep=4, k_keep_btn=0, max_logit_shift=2.5, prior_temper=0.0),
+        action_mask=am,
+    )
+    h = torch.zeros(4, 64)
+    # Collapsed 99% bad West prior (4 nearby West cells dominate top-4; East is at -2.5; button 0 is rare at -4.5)
+    lg = torch.full((4, stick_n + n_buttons + 1), -2.5)
+    west_scores = (-lut[:, 0]) * (lut[:, 2] > 0.5).float() - (lut[:, 2] <= 0.5).float() * 10.0
+    for rank, ci in enumerate(west_scores.topk(4).indices.tolist()):
+        lg[:, ci] = 5.0 - 0.5 * rank
+    lg[:, stick_n : stick_n + n_buttons] = -4.5
+
+    lg_new, _ = pl_new.plan(h, lg, dtype=torch.float32)
+    lg_old, _ = pl_old.plan(h, lg, dtype=torch.float32)
+
+    # Old tunnel-vision planner stays trapped pushing West (ux < -0.5); 360° planner escapes straight East (ux > 0.5)!
+    old_arg = lg_old[:, :stick_n].argmax(dim=-1)
+    new_arg = lg_new[:, :stick_n].argmax(dim=-1)
+    assert (lut[old_arg, 0] < -0.5).all(), f"Old tunnel-vision planner unexpectedly escaped West: {old_arg}"
+    assert (lut[new_arg, 0] > 0.5).all(), f"360° planner failed to escape collapsed West mode to East: got {new_arg} (ux={lut[new_arg, 0]})"
+    assert (lg_new[:, stick_n + 0] > lg[:, stick_n + 0] + 1.0).all(), "Stratified planner failed to boost rare button 0"
+    for col, is_act in enumerate(mask):
+        if not is_act:
+            assert torch.allclose(lg_new[:, stick_n + col], lg[:, stick_n + col], atol=1e-6)
 
 
 

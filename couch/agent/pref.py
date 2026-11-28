@@ -817,7 +817,7 @@ class ActiveQuerySelector:
         self.dup_cos = float(dup_cos)
 
     @torch.no_grad()
-    def rank_pairs(self, clip_scores, clip_embs=None, clip_prios=None, n_select=48, rng=None, frontier_frac=0.70, within_frontier_frac=0.45):
+    def rank_pairs(self, clip_scores, clip_embs=None, clip_prios=None, n_select=48, rng=None, frontier_frac=0.70, within_frontier_frac=0.45, boundary_adv=None, boundary_stall=None, boundary_frac=0.50):
         """Select up to `n_select` informative pairs `(i, j, info)` from `M` candidate clips.
 
         Args:
@@ -881,6 +881,16 @@ class ActiveQuerySelector:
             neither_front = np.zeros(len(iu_np), dtype=bool)
 
         pool_idx = above if len(above) > 0 else np.array([], dtype=np.int64)
+        # Optional universal H1/H6 bottleneck-boundary contrast pairs: breakthrough/front clips directly vs
+        # modal-bottleneck stall/drop-off clips, ranked by epistemic disagreement `std(p_k)`!
+        if boundary_adv is not None and boundary_stall is not None and len(boundary_adv) == M and len(boundary_stall) == M:
+            ba = np.asarray(boundary_adv, dtype=bool)
+            bs = np.asarray(boundary_stall, dtype=bool)
+            is_bnd = (ba[iu_np] & bs[ju_np]) | (bs[iu_np] & ba[ju_np])
+            bnd_order = pool_idx[is_bnd[pool_idx]]
+            bnd_order = bnd_order[np.argsort(-score_rank[bnd_order])]
+        else:
+            bnd_order = np.array([], dtype=np.int64)
         both_order = pool_idx[both_front[pool_idx]]
         both_order = both_order[np.argsort(-score_rank[both_order])]
         cross_order = pool_idx[cross_front[pool_idx]]
@@ -888,8 +898,9 @@ class ActiveQuerySelector:
         other_order = pool_idx[neither_front[pool_idx]]
         other_order = other_order[np.argsort(-score_rank[other_order])]
 
-        want_both = int(round(n_select * min(within_frontier_frac, frontier_frac))) if len(both_order) > 0 else 0
-        want_front = int(round(n_select * frontier_frac)) if (len(both_order) + len(cross_order)) > 0 else 0
+        want_bnd = int(round(n_select * boundary_frac)) if len(bnd_order) > 0 else 0
+        want_both = min(n_select, want_bnd + (int(round((n_select - want_bnd) * min(within_frontier_frac, frontier_frac))) if len(both_order) > 0 else 0))
+        want_front = min(n_select, want_bnd + (int(round((n_select - want_bnd) * frontier_frac)) if (len(both_order) + len(cross_order)) > 0 else 0))
         uses = np.zeros(M, dtype=np.int64)
         selected = []
         used_pairs = set()
@@ -918,10 +929,12 @@ class ActiveQuerySelector:
                     "prio": float(max(pr[i], pr[j])),
                 }))
 
+        _take(bnd_order, want_bnd)
         _take(both_order, want_both)
         _take(cross_order, want_front)
         _take(other_order, n_select)
         # Top up from remaining high-disagreement pairs if any bucket ran dry
+        _take(bnd_order, n_select)
         _take(both_order, n_select)
         _take(cross_order, n_select)
         _take(other_order, n_select)

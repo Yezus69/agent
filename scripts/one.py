@@ -1119,28 +1119,45 @@ def learn(a):
                     else:
                         l_pf, st_pf = 0.0, {}
                     if net.pref_ens is not None:
-                        # Free H1 self-generated own-outcome preference pairs (tape-mined + zero-cost in-batch)
+                        # Free H1 self-generated own-outcome preference pairs:
+                        # When grounded teacher preference pairs exist (>=32), do NOT let noisy `went>0`
+                        # self-pairs inflate frequently-visited local bottlenecks above rare breakthroughs;
+                        # keep strictly noiseless own objective wins (`self:obj_vs_other`)! On teacher-free
+                        # games (e.g. ViZDoom, len(prefs)<32), full self-outcome pairs remain active (H6).
+                        has_teacher_prefs = len(prefs) >= 32
                         if self_prefs_pool:
-                            sp_idx = rng.integers(len(self_prefs_pool), size=min(4, len(self_prefs_pool)))
-                            sp_picks = [self_prefs_pool[int(ii)] for ii in sp_idx]
-                            L_sp = min(min(len(p["tok_a"]) for p in sp_picks), min(len(p["tok_b"]) for p in sp_picks))
-                            sp_b = {k: torch.as_tensor(np.stack([p[k][-L_sp:] for p in sp_picks])).to(dev, non_blocking=True)
-                                    for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
-                            sp_b["y"] = torch.as_tensor(np.array([p["y"] for p in sp_picks], np.float32)).to(dev, non_blocking=True)
-                            sp_b["names"] = [p.get("name", f"sp-{ii}") for ii, p in enumerate(sp_picks)]
-                            l_sp_pf, st_sp_pf = pref_loss(net, sp_b)
-                            l_pf = l_pf + 0.25 * l_sp_pf
-                            st_pf["self_tape_pref_acc"] = st_sp_pf["pref_acc"]
-                        l_sb_pf, st_sb_pf = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused)
-                        if st_sb_pf:
-                            l_pf = l_pf + 0.25 * l_sb_pf
-                            st_pf |= st_sb_pf
+                            pool_use = [p for p in self_prefs_pool if p.get("source") == "self:obj_vs_other"] if has_teacher_prefs else self_prefs_pool
+                            if pool_use:
+                                sp_idx = rng.integers(len(pool_use), size=min(4, len(pool_use)))
+                                sp_picks = [pool_use[int(ii)] for ii in sp_idx]
+                                L_sp = min(min(len(p["tok_a"]) for p in sp_picks), min(len(p["tok_b"]) for p in sp_picks))
+                                sp_b = {k: torch.as_tensor(np.stack([p[k][-L_sp:] for p in sp_picks])).to(dev, non_blocking=True)
+                                        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
+                                sp_b["y"] = torch.as_tensor(np.array([p["y"] for p in sp_picks], np.float32)).to(dev, non_blocking=True)
+                                sp_b["names"] = [p.get("name", f"sp-{ii}") for ii, p in enumerate(sp_picks)]
+                                l_sp_pf, st_sp_pf = pref_loss(net, sp_b)
+                                l_pf = l_pf + 0.25 * l_sp_pf
+                                st_pf["self_tape_pref_acc"] = st_sp_pf["pref_acc"]
+                        if not has_teacher_prefs:
+                            l_sb_pf, st_sb_pf = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused)
+                            if st_sb_pf:
+                                l_pf = l_pf + 0.25 * l_sb_pf
+                                st_pf |= st_sb_pf
                     if pb is not None and updates % 20 == 0 and prefs.val_items:
                         with torch.no_grad():
-                            vb = prefs.batch(rng, len(prefs.val_items), val=True)
-                            if vb is not None:
-                                vb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in vb.items()}
-                                prefs.val_acc = pref_loss(net, vb_t)[1]["pref_acc"]
+                            # Chunk validation evaluation (<= 16 pairs/chunk) so VRAM stays O(1) as prefs grows over 120 stars
+                            v_accs, v_cnt = 0.0, 0
+                            for vi in range(0, len(prefs.val_items), 16):
+                                chunk = prefs.val_items[vi:vi + 16]
+                                L_v = min(min(len(it["tok_a"]) for it in chunk), min(len(it["tok_b"]) for it in chunk))
+                                vb_t = {k: torch.as_tensor(np.stack([it[k][-L_v:] for it in chunk])).to(dev, non_blocking=True)
+                                        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
+                                vb_t["y"] = torch.as_tensor(np.array([it["y"] for it in chunk], np.float32)).to(dev, non_blocking=True)
+                                vb_t["names"] = [it["name"] for it in chunk]
+                                v_accs += float(pref_loss(net, vb_t)[1]["pref_acc"]) * len(chunk)
+                                v_cnt += len(chunk)
+                            if v_cnt > 0:
+                                prefs.val_acc = v_accs / v_cnt
                                 st_pf["pref_val_acc"] = prefs.val_acc
                     cb = critiques.batch(rng, a.critique_bs) if float(getattr(a, "critique_weight", 0.0)) > 0.0 else None
                     if cb is not None:
@@ -1284,7 +1301,7 @@ def args(argv=None):
     g.add_argument("--dream-v7", type=float, default=1.0, help=">0 enables H3 world-model latent imagination practice (2-ply M-branch LOO)")
     g.add_argument("--dream-roots", type=int, default=32, help="number of prioritized root states imagined per update")
     g.add_argument("--dream-branches", type=int, default=4, help="number of imagined futures M per root for LOO baseline")
-    g.add_argument("--critique-weight", type=float, default=0.15, help="weight of learner-only action-level teacher critique distillation (H7 auto-annealed by V_obj)")
+    g.add_argument("--critique-weight", type=float, default=0.0, help="disabled by default per D090 (action-BC memorizes instead of generalizing)")
     g.add_argument("--critique-bs", type=int, default=12, help="batch size for critique_loss")
     return ap.parse_args(argv)
 

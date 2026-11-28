@@ -300,16 +300,18 @@ class EpistemicQEnsemble(nn.Module):
 class GumbelConfig:
     """Configuration for 2-ply Gumbel-Top-k / Sequential Halving world-model search."""
 
-    k_root: int = 12  # Root joint (stick, single-button) candidates (4 sticks + 8 single-button slots)
-    k_keep: int = 4  # Surviving root branches after Ply-1 halving
-    k_ply2: int = 8  # Ply-2 continuations per surviving branch -> 4 x 8 = 32 leaves
+    k_root: int = 18  # Root joint (stick, single-button) candidates (10 full-360° sticks + 8 single-button slots)
+    k_keep: int = 6  # Surviving root branches after stratified Ply-1 halving (4 sticks + 2 buttons)
+    k_keep_btn: int = 2  # Dedicated Ply-1 -> Ply-2 survival slots for single-button candidates (prevents rare-button starvation)
+    k_ply2: int = 8  # Ply-2 continuations per surviving branch -> 6 x 8 = 48 leaves
     h_ply1: int = 8  # Ply-1 rollout horizon (ticks; 0.8s at 10 Hz)
     h_ply2: int = 8  # Ply-2 rollout horizon (ticks; 0.8s; total 1.6s = 16 ticks)
-    k_stick_root: int = 4  # Pure stick candidates in root set (rest are clean single-button candidates)
+    k_stick_root: int = 10  # Pure stick candidates in root set (top-1 + 8 compass octants + still + runner-up)
     beta_ep: float = 1.0  # Dimensionless 1-sigma epistemic-std pessimism on value ensemble
     beta_dyn: float = 0.15  # Dimensionless dynamics-disagreement pessimism (via P5-P95 scale)
     c_scale: float = 1.5  # Gumbel-MuZero within-state epistemic-SNR Q-to-logit scale
-    max_logit_shift: float = 2.5  # Smooth tanh cap on policy-improvement logit shift
+    max_logit_shift: float = 4.0  # Smooth tanh cap on policy-improvement logit shift (overcomes collapsed bad modes when SNR is high)
+    prior_temper: float = 1.5  # Dimensionless SNR-gated stick prior relaxation: tau = 1 + prior_temper * tanh(0.5 * relu(snr - 0.5))
     gumbel_scale: float = 0.0  # >0 for stochastic Gumbel-Top-k root exploration; 0 for deterministic frozen RT
     backup_temp: float = 0.0  # 0 = hard max over Ply-2 leaves; >0 = soft-max Boltzmann backup
     gamma: float = 0.99
@@ -356,7 +358,15 @@ class GumbelPlanner(nn.Module):
 
         dev = next(net.parameters()).device
         self._th.to(dev)
-        self.register_buffer("_stick_lut", build_stick_lut(self.stick_n, self.still_cell).to(dev))
+        lut = build_stick_lut(self.stick_n, self.still_cell).to(dev)
+        self.register_buffer("_stick_lut", lut)
+        # Universal 8-octant (45-deg) compass partition of non-still stick cells derived purely from geometry (H6)
+        ang = torch.atan2(lut[:, 1], lut[:, 0])
+        oct_id = torch.floor(((ang + math.pi / 8.0) % (2.0 * math.pi)) / (math.pi / 4.0)).long().clamp(0, 7)
+        non_still = torch.arange(self.stick_n, device=dev) != self.still_cell
+        oct_mask = (oct_id[None, :] == torch.arange(8, device=dev)[:, None]) & non_still[None, :]
+        oct_mask = torch.where(~oct_mask.any(dim=-1, keepdim=True), non_still[None, :].expand(8, -1), oct_mask)
+        self.register_buffer("_octant_mask", oct_mask)
         if action_mask is not None:
             am = torch.as_tensor(action_mask, dtype=torch.bool, device=dev)
             if am.shape != (self.n_buttons,):
@@ -495,13 +505,38 @@ class GumbelPlanner(nn.Module):
         """
         N, dev = lg.shape[0], lg.device
         k1 = self.cfg.k_root
-        k_st = min(self.cfg.k_stick_root, k1, self.stick_n)
+        k_st_want = self.cfg.k_stick_root if (self.n_buttons == 0 or k1 > self.cfg.k_stick_root) else max(1, k1 // 2)
+        k_st = min(k_st_want, k1, self.stick_n)
         k_bt = k1 - k_st
 
         s_lg = lg[:, : self.stick_n].float()
         s_lp = F.log_softmax(s_lg, dim=-1)  # [N, stick_n]
         score_s = s_lp if gumbel_noise is None else (s_lp + gumbel_noise[:, : self.stick_n])
-        top_s = score_s.topk(k_st, dim=-1).indices  # [N, k_st]
+
+        def _select_compass_sticks(kc: int) -> torch.Tensor:
+            """Select `kc` strictly distinct pure-stick cells covering all 8 compass octants + still + top-1 (branchless)."""
+            if kc >= 10 and self.stick_n >= 10:
+                oct_m = self._octant_mask.to(dev)  # [8, stick_n]
+                # Tiny magnitude tie-breaker prefers outer-ring full-speed cell on flat priors
+                oct_tie = score_s + 1e-4 * self._stick_lut.to(dev)[:, 2][None, :]
+                oct_sc = oct_tie[:, None, :].masked_fill(~oct_m[None], -1e9)
+                oct_c = oct_sc.argmax(dim=-1)  # [N, 8], strictly distinct & != still_cell
+                top1 = score_s.argmax(dim=-1, keepdim=True)  # [N, 1]
+                still_t = torch.full((N, 1), self.still_cell, device=dev, dtype=torch.long)
+                # Replace the 1 octant cell colliding with top1 (if top1 != still_cell) with still_cell
+                # so slots 0..8 contain top1, all 8 compass octants, AND still_cell with zero duplicates!
+                dup_oct = oct_c == top1
+                oct_c = torch.where(dup_oct, still_t.expand_as(oct_c), oct_c)
+                used = torch.zeros(N, self.stick_n, device=dev, dtype=torch.bool)
+                used.scatter_(1, top1, True)
+                used.scatter_(1, oct_c, True)
+                used.scatter_(1, still_t, True)
+                extra_n = kc - 9
+                extra_s = score_s.masked_fill(used, -1e9).topk(extra_n, dim=-1).indices  # [N, extra_n]
+                return torch.cat([top1, oct_c, extra_s], dim=1)  # [N, kc], 100% distinct!
+            return score_s.topk(kc, dim=-1).indices
+
+        top_s = _select_compass_sticks(k_st)  # [N, k_st]
 
         def _inject_special_sticks(cand_s: torch.Tensor) -> torch.Tensor:
             kc = cand_s.shape[1]
@@ -568,11 +603,11 @@ class GumbelPlanner(nn.Module):
             act1 = torch.cat([self._eye_stick[stick_idx], btn_vec], dim=-1)  # [N, k1, na]
         else:
             k_all = min(k1, self.stick_n)
-            top_all = _inject_special_sticks(score_s.topk(k_all, dim=-1).indices)
+            top_all = _inject_special_sticks(_select_compass_sticks(k_all))
             stick_idx = top_all
             btn_vec = torch.zeros(N, stick_idx.shape[1], self.n_buttons, device=dev, dtype=dtype)
             log_pi = s_lp.gather(1, stick_idx)
-            act1 = self._eye_stick[stick_idx]
+            act1 = torch.cat([self._eye_stick[stick_idx], btn_vec], dim=-1) if self.n_buttons > 0 else self._eye_stick[stick_idx]
 
         return act1, stick_idx, btn_vec, log_pi
 
@@ -830,7 +865,11 @@ class GumbelPlanner(nn.Module):
         q1_exp = (q1_mean + gb1).view(N, k1)
         q1_std = q1_std.view(N, k1)
 
-        # Gumbel-MuZero Sequential Halving score with dimensionless within-state epistemic SNR scaling
+        # Gumbel-MuZero Stratified Sequential Halving (H6 universal):
+        # Pure-stick branches survive against pure-stick branches using SNR-tempered prior + Q advantage
+        # (so high-Q wall/cliff/flank octants survive even against a collapsed 94% mode), while dedicated
+        # single-button survival slots (`k_keep_btn`) compete purely on Ply-1 button Q-advantage vs base stick
+        # so rare decisive buttons (jump/grab/interact) are NEVER starved from Ply-2 (1.6s) lookahead by prior gap!
         v_scale = (
             self.q_ens.value_scale.to(dev)
             if self.q_ens is not None
@@ -840,69 +879,146 @@ class GumbelPlanner(nn.Module):
         cap = max(cfg.max_logit_shift, 1e-6)
         p_cand = F.softmax(log_pi1, dim=-1)
         u_scale_ts = 0.25 if head_idx is not None else 1.0
-        u_s1 = u_scale_ts * q1_std.median(dim=-1, keepdim=True).values + u_eps
-        snr1 = ((q1_pess.max(dim=-1, keepdim=True).values - q1_pess.median(dim=-1, keepdim=True).values) / u_s1).clamp(min=0.0)
-        gain1 = cfg.c_scale * torch.tanh(0.5 * snr1)
-        adv1 = q1_pess - q1_pess.mean(dim=-1, keepdim=True)
-        sigma1 = cap * torch.tanh((gain1 * adv1 / (q1_pess.std(dim=-1, keepdim=True, unbiased=False) + u_s1)) / cap)
-        halve_score = log_pi1 + sigma1
+        k_st_want = cfg.k_stick_root if (self.n_buttons == 0 or k1 > cfg.k_stick_root) else max(1, k1 // 2)
+        k_st = k1 if (self.n_buttons == 0 or k1 <= 1) else min(k_st_want, k1, self.stick_n)
+        k_bt_c = k1 - k_st
+        k_keep_b = min(cfg.k_keep_btn, k_bt_c, max(k_keep - 1, 0)) if (self.n_buttons > 0 and k_bt_c > 0 and k_keep > 4) else 0
+        k_keep_s = min(k_keep - k_keep_b, k_st)
+
+        # Pure-stick Ply-1 survival (signal catches BOTH a standout great octant AND a catastrophic current mode!)
+        q1_s = q1_pess[:, :k_st]
+        u_s1 = u_scale_ts * q1_std[:, :k_st].median(dim=-1, keepdim=True).values + u_eps
+        q1_s_max = q1_s.max(dim=-1, keepdim=True).values
+        use_temper = cfg.c_scale > 0.0 and cfg.prior_temper > 0.0 and k_st >= 10
+        sig1_s = torch.maximum(q1_s_max - q1_s.median(dim=-1, keepdim=True).values, q1_s_max - q1_s[:, :1])
+        snr1_s = (sig1_s / u_s1).clamp(min=0.0)
+        gain1_s = cfg.c_scale * torch.tanh(0.5 * snr1_s)
+        adv1_s = q1_s - q1_s.mean(dim=-1, keepdim=True)
+        sigma1_s = cap * torch.tanh((gain1_s * adv1_s / (q1_s.std(dim=-1, keepdim=True, unbiased=False) + u_s1)) / cap)
+        if use_temper:
+            reg1_s = F.relu((q1_s_max - q1_s[:, :1]) / u_s1)
+            tau1_s = 1.0 + cfg.prior_temper * torch.tanh(0.5 * reg1_s)
+            halve_s = (log_pi1[:, :k_st] / tau1_s) + sigma1_s
+        else:
+            halve_s = log_pi1[:, :k_st] + sigma1_s
         if gumbel_noise is not None and gumbel_noise.shape[-1] >= self.stick_n + k1:
-            halve_score = halve_score + gumbel_noise[:, self.stick_n : self.stick_n + k1]
-        keep_idx = halve_score.topk(k_keep, dim=-1).indices  # [N, k_keep]
+            halve_s = halve_s + gumbel_noise[:, self.stick_n : self.stick_n + k_st]
+        keep_s = halve_s.topk(k_keep_s, dim=-1).indices  # [N, k_keep_s]
 
-        # 3. Ply 2: Expand top k_keep surviving branches x k2 continuations -> k_keep * k2 leaves (32)!
+        if k_keep_b > 0:
+            q1_b_adv = q1_pess[:, k_st:] - q1_pess[:, :1]  # [N, k_bt_c]
+            u_b1 = u_scale_ts * q1_std[:, k_st:].median(dim=-1, keepdim=True).values + u_eps
+            halve_b = q1_b_adv / (q1_pess[:, k_st:].std(dim=-1, keepdim=True, unbiased=False) + u_b1)
+            if gumbel_noise is not None and gumbel_noise.shape[-1] >= self.stick_n + k1:
+                halve_b = halve_b + gumbel_noise[:, self.stick_n + k_st : self.stick_n + k1]
+            keep_b = halve_b.topk(k_keep_b, dim=-1).indices + k_st  # [N, k_keep_b]
+            keep_idx = torch.cat([keep_s, keep_b], dim=1)  # [N, k_keep]
+        else:
+            keep_idx = keep_s
+        k_keep_eff = keep_idx.shape[1]
+
+        # 3. Ply 2: Expand surviving branches x k2 continuations (48 leaves for 6 x 8)!
         s8_k = s8_flat.view(N, k1, self.r_dim).gather(1, keep_idx.unsqueeze(-1).expand(-1, -1, self.r_dim))
-        act1_k = act1.gather(1, keep_idx.unsqueeze(-1).expand(-1, -1, self.na))  # [N, k_keep, na]
-        # Candidate 0 = hold Ply-1 action; Candidates 1..k2-1 = diverse root stick/single-button switches
-        act2 = act1[:, :k2][:, None].expand(N, k_keep, k2, self.na).clone()
+        act1_k = act1.gather(1, keep_idx.unsqueeze(-1).expand(-1, -1, self.na))  # [N, k_keep_eff, na]
+        # Candidate 0 = hold Ply-1 action; Candidates 1..k2-2 = top diverse root sticks/pivots;
+        # Candidate k2-1 = for button branches, release buttons keeping Ply-1 stick (1-ply tap + follow-through!),
+        # and for pure-stick branches, keep diverse pivot act1[:, k2-1] (zero duplicate continuations!).
+        act2 = act1[:, :k2][:, None].expand(N, k_keep_eff, k2, self.na).clone()
         act2[:, :, 0] = act1_k
+        if k2 >= 2 and self.n_buttons > 0 and k_keep_b > 0:
+            has_btn = (act1_k[:, :, self.stick_n :] > 0.5).any(dim=-1, keepdim=True)  # [N, k_keep_eff, 1]
+            rel_k = act1_k.clone()
+            rel_k[:, :, self.stick_n :] = 0.0
+            act2[:, :, k2 - 1] = torch.where(has_btn, rel_k, act2[:, :, k2 - 1])
 
-        M2 = N * k_keep * k2
+        M2 = N * k_keep_eff * k2
         a2_flat = act2.reshape(M2, self.na)
-        s8_in_flat = s8_k[:, :, None].expand(N, k_keep, k2, self.r_dim).reshape(M2, self.r_dim).contiguous()
+        s8_in_flat = s8_k[:, :, None].expand(N, k_keep_eff, k2, self.r_dim).reshape(M2, self.r_dim).contiguous()
         s16 = self._roll_const_fast(a2_flat, s8_in_flat, cfg.h_ply2)  # [M2, ROLL]
-        s0_p2 = s0[:, None, None].expand(N, k_keep, k2, self.r_dim).reshape(M2, self.r_dim)
-        sc_p2 = None if sc is None else sc[:, None, None].expand(N, k_keep, k2, -1).reshape(M2, -1)
+        s0_p2 = s0[:, None, None].expand(N, k_keep_eff, k2, self.r_dim).reshape(M2, self.r_dim)
+        sc_p2 = None if sc is None else sc[:, None, None].expand(N, k_keep_eff, k2, -1).reshape(M2, -1)
 
         q2_pess, q2_mean, q2_std, g2_std, gb2 = self._score_latents_fast(
             s16, s0_p2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2),
-            n_bodies=N, n_leaves=k_keep * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
+            n_bodies=N, n_leaves=k_keep_eff * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
             head_idx=head_idx,
         )
-        q2_pess_grid = q2_pess.view(N, k_keep, k2)
-        q2_exp_grid = (q2_mean + gb2).view(N, k_keep, k2)
-        q2_std_grid = q2_std.view(N, k_keep, k2)
-        g2_std_grid = g2_std.view(N, k_keep, k2)
-        gb2_grid = gb2.view(N, k_keep, k2)
+        q2_pess_grid = q2_pess.view(N, k_keep_eff, k2)
+        q2_exp_grid = (q2_mean + gb2).view(N, k_keep_eff, k2)
+        q2_std_grid = q2_std.view(N, k_keep_eff, k2)
+        g2_std_grid = g2_std.view(N, k_keep_eff, k2)
+        gb2_grid = gb2.view(N, k_keep_eff, k2)
 
         # 4. 2-Ply Backup (max or soft-max Boltzmann backup over Ply-2 continuations)
+        # Anchor 25% on Ply-1 value & propagate conservative max epistemic std so a Ply-2 continuation
+        # can never erase an immediate Ply-1 disaster or OOD hallucination.
         if cfg.backup_temp > 0.0:
-            q_backed = cfg.backup_temp * torch.logsumexp(q2_pess_grid / cfg.backup_temp, dim=-1)
+            q2_b = cfg.backup_temp * torch.logsumexp(q2_pess_grid / cfg.backup_temp, dim=-1)
             best_j = q2_pess_grid.argmax(dim=-1)
         else:
-            q_backed, best_j = q2_pess_grid.max(dim=-1)  # [N, k_keep]
-        q_backed_exp = q2_exp_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
-        q_backed_std = q2_std_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep]
+            q2_b, best_j = q2_pess_grid.max(dim=-1)  # [N, k_keep_eff]
+        q2_b_exp = q2_exp_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep_eff]
+        q2_b_std = q2_std_grid.gather(2, best_j.unsqueeze(-1)).squeeze(-1)  # [N, k_keep_eff]
+        q1_k = q1_pess.gather(1, keep_idx)
+        q1_exp_k = q1_exp.gather(1, keep_idx)
+        q_backed = 0.25 * q1_k + 0.75 * q2_b
+        q_backed_exp = 0.25 * q1_exp_k + 0.75 * q2_b_exp
+        q_backed_std = torch.maximum(q1_std.gather(1, keep_idx), q2_b_std)
 
         # 5. Completed-Q Gumbel-MuZero Policy Improvement Operator with Dimensionless Epistemic-SNR Gating!
-        ply_offset = (q_backed - q1_pess.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
-        q_root_full = (q1_pess + ply_offset).scatter(1, keep_idx, q_backed)
-        ply_offset_exp = (q_backed_exp - q1_exp.gather(1, keep_idx)).mean(dim=-1, keepdim=True)
-        q_exp_full = (q1_exp + ply_offset_exp).scatter(1, keep_idx, q_backed_exp)
+        # Compute stick and button Ply-2 offsets separately so button backups never distort stick Ply-1 baselines.
+        if k_keep_b > 0:
+            ply_off_s = (q_backed[:, :k_keep_s] - q1_k[:, :k_keep_s]).mean(dim=-1, keepdim=True)
+            ply_off_b = (q_backed[:, k_keep_s:] - q1_k[:, k_keep_s:]).mean(dim=-1, keepdim=True)
+            q_base_full = torch.cat([q1_pess[:, :k_st] + ply_off_s, q1_pess[:, k_st:] + ply_off_b], dim=1)
+            ply_off_exp_s = (q_backed_exp[:, :k_keep_s] - q1_exp_k[:, :k_keep_s]).mean(dim=-1, keepdim=True)
+            ply_off_exp_b = (q_backed_exp[:, k_keep_s:] - q1_exp_k[:, k_keep_s:]).mean(dim=-1, keepdim=True)
+            q_exp_base = torch.cat([q1_exp[:, :k_st] + ply_off_exp_s, q1_exp[:, k_st:] + ply_off_exp_b], dim=1)
+        else:
+            ply_offset = (q_backed - q1_k).mean(dim=-1, keepdim=True)
+            q_base_full = q1_pess + ply_offset
+            ply_offset_exp = (q_backed_exp - q1_exp_k).mean(dim=-1, keepdim=True)
+            q_exp_base = q1_exp + ply_offset_exp
+        q_root_full = q_base_full.scatter(1, keep_idx, q_backed)
+        q_exp_full = q_exp_base.scatter(1, keep_idx, q_backed_exp)
         q_std_full = q1_std.clone().scatter(1, keep_idx, q_backed_std)
         v_mix = (p_cand * q_root_full).sum(dim=-1, keepdim=True)  # [N, 1]
 
         lg_plan = lg.float().clone()
-        k_st = k1 if (self.n_buttons == 0 or k1 <= cfg.k_stick_root) else min(cfg.k_stick_root, k1, self.stick_n)
         # Apples-to-apples stick policy improvement with dimensionless within-state epistemic-SNR gating
+        # + SNR-regret prior relaxation so a confident world model can override a collapsed 94% bad mode
+        # (including a lone catastrophic wall/cliff/death mode!) while remaining bit-exact Net.pi when SNR is 0!
         q_stick = q_root_full[:, :k_st]  # [N, k_st]
         q_stick_std = q_std_full[:, :k_st]
         u_s = u_scale_ts * q_stick_std.median(dim=-1, keepdim=True).values + u_eps
-        snr_s = ((q_stick.max(dim=-1, keepdim=True).values - q_stick.median(dim=-1, keepdim=True).values) / u_s).clamp(min=0.0)
-        gain_s = cfg.c_scale * torch.tanh(0.5 * snr_s)
+        q_s_max = q_stick.max(dim=-1, keepdim=True).values
+        sig_s = torch.maximum(q_s_max - q_stick.median(dim=-1, keepdim=True).values, q_s_max - q_stick[:, :1])
+        snr_s = (sig_s / u_s).clamp(min=0.0)
+        if use_temper:
+            reg_s = F.relu((q_s_max - q_stick[:, :1]) / u_s)
+            t_reg = torch.tanh(0.5 * F.relu(reg_s - 0.5))
+            gain_s = cfg.c_scale * (1.0 + t_reg) * torch.tanh(0.5 * snr_s)
+            lg_plan[:, : self.stick_n] = lg_plan[:, : self.stick_n] / (1.0 + cfg.prior_temper * t_reg)
+        else:
+            gain_s = cfg.c_scale * torch.tanh(0.5 * snr_s)
         adv_s = q_stick - q_stick.mean(dim=-1, keepdim=True)
         stick_adv = cap * torch.tanh((gain_s * adv_s / (q_stick.std(dim=-1, keepdim=True, unbiased=False) + u_s)) / cap)  # [N, k_st]
-        lg_plan[:, : self.stick_n].scatter_add_(1, stick1[:, :k_st], stick_adv)
+        if k_st >= 10 and self.stick_n >= 10:
+            # Propagate each compass octant's evaluated stick_adv to un-evaluated cells in the SAME octant
+            # (exact stick_adv on evaluated cells!) so penalizing a bad direction never leaks probability mass
+            # onto an un-evaluated adjacent stick cell 11 deg away pushing into the same wall/cliff (H6 pure).
+            oct_m = self._octant_mask.to(dev)  # [8, stick_n] bool
+            eval_s = stick1[:, :k_st]  # [N, k_st]
+            # For each octant o, average stick_adv over evaluated cells inside octant o (at least 1 guaranteed!)
+            in_oct = oct_m[:, eval_s].permute(1, 0, 2).float()  # [N, 8, k_st]
+            oct_adv = (in_oct * stick_adv[:, None, :]).sum(dim=-1) / in_oct.sum(dim=-1).clamp(min=1.0)  # [N, 8]
+            # Broadcast oct_adv to all stick cells via oct_m -> [N, stick_n]
+            full_adv = torch.matmul(oct_adv.float(), oct_m.float()).to(stick_adv.dtype)  # [N, stick_n]
+            # Overwrite evaluated cells (including still_cell & runner-up) with their exact individual stick_adv!
+            full_adv = full_adv.scatter(1, eval_s, stick_adv)
+            lg_plan[:, : self.stick_n] = lg_plan[:, : self.stick_n] + full_adv
+        else:
+            lg_plan[:, : self.stick_n].scatter_add_(1, stick1[:, :k_st], stick_adv)
 
         # Dimensionless epistemic-confidence held-action interrupt (H6 universal, branchless for CUDA Graph)
         if held_stick is not None:

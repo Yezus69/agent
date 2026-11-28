@@ -1573,15 +1573,17 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     pf_raw, _ = net.pref_score(h[:, P:])
     assert abs(float(pf_raw[0, 0]) + 1.15) < 0.05 and float(pf_raw[3, 8]) > 1.0 and abs(float(pf_raw[4, 5])) < 0.05
     q = parts(net, th, bt, h, P, dict(objective=0.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=1.0), paused=paused, prop=prop)
-    r_act = float(q["r_streams"]["pref"][0, 5])     # active at -1.15 (u < 0.5)
-    r_stk = float(q["r_streams"]["pref"][1, 5])     # transitioning active -> wall-stuck
-    r_pau = float(q["r_streams"]["pref"][2, 5])     # transitioning active -> paused
-    r_clm = float(q["r_streams"]["pref"][3, 8])     # active at +1.15 (u > 0.5)
-    r_neu = float(q["r_streams"]["pref"][4, 5])     # active at 0.0 (u == 0.5)
-    r_bnd = float(q["r_streams"]["pref"][0, 11])    # life boundary (~same_life)
-    assert -0.5 * RATE < r_act < 0.0
-    assert abs(r_neu) < 1e-4, f"Neutral u=0.5 must pay 0.0 (zero survival rent), got {r_neu}"
-    assert r_clm > 0.2 * RATE
+    r_act = float(q["r_streams"]["pref"][0, 5])     # constant active at -1.15 (zero camping rent -> 0.0!)
+    r_stk = float(q["r_streams"]["pref"][1, 5])     # transitioning active -> wall-stuck (-0.5 * RATE)
+    r_pau = float(q["r_streams"]["pref"][2, 5])     # transitioning active -> paused (-0.5 * RATE)
+    r_clm = float(q["r_streams"]["pref"][3, 5])     # rising u (-1.15 -> +1.15 at P+5->P+6, positive potential delta!)
+    r_clm_hold = float(q["r_streams"]["pref"][3, 8])  # staying at +1.15 (zero camping rent -> 0.0!)
+    r_neu = float(q["r_streams"]["pref"][4, 5])     # constant active at 0.0 (zero rent -> 0.0!)
+    r_bnd = float(q["r_streams"]["pref"][0, 11])    # life boundary (~same_life -> 0.0)
+    assert abs(r_act) < 1e-4, f"Constant active state must pay 0.0 camping rent, got {r_act}"
+    assert abs(r_clm_hold) < 1e-4, f"Constant high state must pay 0.0 camping rent, got {r_clm_hold}"
+    assert abs(r_neu) < 1e-4, f"Neutral constant state must pay 0.0, got {r_neu}"
+    assert r_clm > 0.2, f"Rising preference potential must pay positive delta_u, got {r_clm}"
     assert abs(r_stk + 0.5 * RATE) < 1e-6 and abs(r_pau + 0.5 * RATE) < 1e-6
     assert r_stk < r_act and r_pau < r_act and r_bnd == 0.0
     # Injected old bug falsifier: verify old pf_pot=where(mask, pf_raw, 0) WOULD falsely pay +0.5 for wall-stuck!
@@ -1610,12 +1612,14 @@ def test_falsifier_pref_pay_bounded_sigmoid_never_flips_sign_on_wall_stuck_or_pa
     pe_act = float(q_pe["r_streams"]["pref"][0, 5])
     pe_stk = float(q_pe["r_streams"]["pref"][1, 5])
     pe_pau = float(q_pe["r_streams"]["pref"][2, 5])
-    pe_clm = float(q_pe["r_streams"]["pref"][3, 8])
+    pe_clm = float(q_pe["r_streams"]["pref"][3, 5])
+    pe_clm_hold = float(q_pe["r_streams"]["pref"][3, 8])
     pe_neu = float(q_pe["r_streams"]["pref"][4, 5])
     pe_bnd = float(q_pe["r_streams"]["pref"][0, 11])
-    assert -0.5 * RATE < pe_act < 0.0
-    assert abs(pe_neu) < 1e-4, f"PrefEnsemble neutral u=0.5 must pay 0.0, got {pe_neu}"
-    assert pe_clm > 0.2 * RATE
+    assert abs(pe_act) < 1e-4, f"PrefEnsemble constant active state must pay 0.0 camping rent, got {pe_act}"
+    assert abs(pe_clm_hold) < 1e-4, f"PrefEnsemble constant high state must pay 0.0 camping rent, got {pe_clm_hold}"
+    assert abs(pe_neu) < 1e-4, f"PrefEnsemble neutral constant state must pay 0.0, got {pe_neu}"
+    assert pe_clm > 0.2, f"PrefEnsemble rising potential must pay positive delta_u, got {pe_clm}"
     assert abs(pe_stk + 0.5 * RATE) < 1e-6 and abs(pe_pau + 0.5 * RATE) < 1e-6
     assert pe_stk < pe_act and pe_pau < pe_act and pe_bnd == 0.0
 
