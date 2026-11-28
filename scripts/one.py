@@ -25,6 +25,7 @@ from couch.agent.one import (
     agc_clip_, agency_loss, cap_logits, dream_loss_v7, follow, forecast_loss, guessed, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pi_distill_loss, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v6, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, weights_hash, where_loss,
 )
+from couch.agent.search import compute_frontier_rung, update_frontier_gate
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
 
@@ -236,6 +237,8 @@ def _play(a):
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
     rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
+    seen_hist = np.asarray(s0["seen"], dtype=np.float64) if s0.get("seen") is not None else None
+    k_front = compute_frontier_rung(seen_hist)
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
@@ -288,6 +291,7 @@ def _play(a):
     prev_tok = None
     away = np.zeros(n, np.int64)
     ladder, hot = Progress(n), None
+    fr_grace = np.zeros(n, dtype=np.int32)
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
@@ -482,9 +486,11 @@ def _play(a):
             )
             paused_t = torch.as_tensor(paused_np, device=dev, dtype=torch.bool)
             agency_out = _run_agency(tok, pad_t, h_now, lit_t, first_t, paused_t)
+            has_dyn_now = np.zeros(n, dtype=bool)
             if agency_out is not None:
+                has_dyn_now = agency_out.has_dynamic_entity.detach().cpu().numpy().astype(bool)
                 acc["ag_obs"] += int((agency_out.obstacle_score >= 0.55).sum())
-                acc["ag_dyn"] += int(agency_out.has_dynamic_entity.sum())
+                acc["ag_dyn"] += int(has_dyn_now.sum())
             prev_h.copy_(h_now.detach())
             has_prev_h.copy_(lit_t & ~paused_t)
             goal_ext = has_ext = frontier_arrived = None
@@ -533,6 +539,10 @@ def _play(a):
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
             went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)
+            fr_grace, at_frontier = update_frontier_gate(
+                fr_grace, ladder.at, read[1], lit, paused_np, first_np, died, has_dyn_now, k_front, soft=read[0],
+            )
+            acc["at_fr"] += int(at_frontier.sum())
             away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
             stuck, away[lost] = stuck | lost, 0
@@ -614,6 +624,7 @@ def _play(a):
                 hp, fresh, mu_play, exp_info = explorer.step(
                     h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
                     agency_info=agency_out, frontier_arrived=frontier_arrived,
+                    at_frontier=at_frontier, frontier_gated=(k_front > 0),
                 )
                 acc["ep_bursts"] += int(exp_info["active"].sum())
                 acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
@@ -660,6 +671,9 @@ def _play(a):
                 t_load = now
                 if reader is not None and reader.scan():
                     ladder.reset()
+                    seen_hist = None
+                    k_front = compute_frontier_rung(seen_hist)
+                    fr_grace[:] = 0
                     jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
                 if hints is not None:
                     hints.scan(goal=reader.goal[0] if reader is not None and reader.goal else None)
@@ -686,11 +700,21 @@ def _play(a):
                             home_ref = float(got["home"])
                         if a.bold > 1 and got.get("seen") is not None:
                             hot = heat(got["seen"], a.bold)
+                        reset_by_ladder = False
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
+                                seen_hist = None
+                                k_front = compute_frontier_rung(seen_hist)
+                                fr_grace[:] = 0
+                                reset_by_ladder = True
                                 jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": got["ladder"][0], "places": len(got["ladder"][1])})
                             goal_seen = got["ladder"]
+                        got_ladder = got.get("ladder")
+                        stale_ladder = reader is not None and reader.goal is not None and got_ladder is not None and got_ladder != reader.goal
+                        if got.get("seen") is not None and not reset_by_ladder and not stale_ladder:
+                            seen_hist = np.asarray(got["seen"], dtype=np.float64)
+                            k_front = compute_frontier_rung(seen_hist)
                     except Exception as error:
                         print(json.dumps({"policy_load_failed": repr(error)}), flush=True)
             if a.lineage and now - t_save >= 900:
@@ -702,6 +726,7 @@ def _play(a):
                        "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
                        "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
+                       "fr_rung": int(k_front), "at_fr_ticks": int(acc["at_fr"]),
                        "fr_size": frontier_mem.size if frontier_mem is not None else 0, "fr_arrived": acc["fr_arrived"], "fr_explore": acc["fr_explore"], "fr_plateau": acc["fr_plateau"],
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
@@ -1235,7 +1260,7 @@ def args(argv=None):
     g.add_argument("--wd", type=float, default=1e-2)
     g.add_argument("--agc", type=float, default=0.1)
     g.add_argument("--redo-every", type=int, default=500)
-    g.add_argument("--redo-tau", type=float, default=0.08)
+    g.add_argument("--redo-tau", type=float, default=0.05)
     g.add_argument("--fresh-opt", type=int, default=0)
     g.add_argument("--clear-cursors", type=int, default=0)
     g.add_argument("--lam", type=float, default=0.95)

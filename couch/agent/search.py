@@ -1472,6 +1472,83 @@ def world_model_calibration_loss(
 # ---------------------------------------------------------------------------
 
 
+def compute_frontier_rung(
+    seen: np.ndarray | list[float] | tuple[float, ...] | torch.Tensor | None,
+    min_total: float = 10_000.0,
+    min_share: float = 1e-4,
+    min_count: float = 100.0,
+) -> int:
+    """Compute empirical visitation-frontier rung `k_front` from the learner's `seen` histogram (H1/H6 universal).
+
+    Returns `0` (frontier open everywhere) on cold-start or zero-LLM games without a populated
+    ladder histogram (`seen is None`, `len(seen) <= 1`, or `sum(seen[1:]) < min_total`).
+    Otherwise returns the highest place index `k >= 1` with `seen[k] >= max(min_count, min_share * sum(seen[1:]))`
+    (or `0` if none qualify).
+    """
+    if seen is None:
+        return 0
+    arr = seen.detach().cpu().numpy() if torch.is_tensor(seen) else np.asarray(seen, dtype=np.float64)
+    arr = np.asarray(arr, dtype=np.float64).reshape(-1)
+    if arr.size <= 1:
+        return 0
+    tail = np.where(np.isfinite(arr[1:]), np.maximum(arr[1:], 0.0), 0.0)
+    tot = float(tail.sum())
+    if tot < float(min_total):
+        return 0
+    thr = max(float(min_count), float(min_share) * tot)
+    hits = np.flatnonzero(tail >= thr)
+    if hits.size == 0:
+        return 0
+    return int(hits[-1]) + 1
+
+
+def update_frontier_gate(
+    fr_grace: np.ndarray,
+    ladder_at: np.ndarray,
+    off: np.ndarray,
+    lit: np.ndarray,
+    paused: np.ndarray,
+    first: np.ndarray,
+    died: np.ndarray,
+    has_dyn: np.ndarray,
+    k_front: int,
+    *,
+    soft: np.ndarray | None = None,
+    grace_ticks: int = 100,
+    off_thr: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Update per-body sticky frontier grace & `at_frontier` mask (100% H1 pixel-sensed, H6 universal).
+
+    - When `k_front <= 0` (cold-start or zero-LLM games without a populated ladder `seen` histogram),
+      the frontier is open everywhere (`at_frontier = True`).
+    - Otherwise activates on `(ladder_at >= k_front) & lit & ~paused`, refreshes `grace_ticks` (10s at 10 Hz)
+      sticky grace so close-up novel entity views where `Reader` briefly dips (`off >= 0.25`, `ladder_at >= k_front - 1`,
+      or `has_dyn`) stay open, resets on `first | died`, and clears immediately on confident return to lower
+      mastered ground (`ladder_at > 0 & ladder_at <= k_front - 2 & off < 0.25`, and when `soft` is given,
+      `soft <= k_front - 1.5` so `Progress` EMA lag while standing on `soft >= k_front` never clears grace).
+    """
+    n = int(fr_grace.shape[0])
+    if int(k_front) <= 0:
+        return np.zeros(n, dtype=np.int32), np.ones(n, dtype=bool)
+    first_b = np.asarray(first, dtype=bool)
+    died_b = np.asarray(died, dtype=bool)
+    lit_b = np.asarray(lit, dtype=bool)
+    paused_b = np.asarray(paused, dtype=bool)
+    lat = np.asarray(ladder_at, dtype=np.int64)
+    off_f = np.asarray(off, dtype=np.float32)
+    dyn_b = np.asarray(has_dyn, dtype=bool)
+    reset = first_b | died_b
+    grace = np.where(reset, np.int32(0), fr_grace.astype(np.int32, copy=False))
+    on_front = (lat >= int(k_front)) & lit_b & ~paused_b & ~reset
+    grace = np.where(on_front, np.int32(grace_ticks), np.maximum(grace - np.int32(1), np.int32(0))).astype(np.int32)
+    dropped = lit_b & ~paused_b & (lat > 0) & (lat <= int(k_front) - 2) & (off_f < float(off_thr))
+    if soft is not None:
+        dropped = dropped & (np.asarray(soft, dtype=np.float32) <= float(k_front) - 1.5)
+    grace = np.where(dropped, np.int32(0), grace).astype(np.int32)
+    at_front = on_front | ((grace > 0) & ((off_f >= float(off_thr)) | (lat >= int(k_front) - 1) | dyn_b))
+    return grace, at_front.astype(bool)
+
+
 @dataclass
 class ExplorerConfig:
     """Purely game-agnostic configuration for coherent single-action obstacle & interaction probes."""
@@ -1485,7 +1562,8 @@ class ExplorerConfig:
     trigger_z: float = 2.45  # High epistemic-uncertainty threshold (keeps smooth unobstructed play < 1.5%!)
     obstacle_z_thr: float = 1.45  # CausalAgency static-obstacle z-threshold for Mode 1 Detour Probe (calibrated ~1.1% overall)
     obstacle_min_streak: int = 5  # Consecutive obstructed ticks before firing Mode 1 Detour Probe
-    entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for Mode 2 Interaction Probe
+    entity_z_thr: float = 1.45  # CausalAgency dynamic-entity z-threshold for global / un-gated Mode 2 probes
+    frontier_entity_z_thr: float = 0.35  # Sensitive positive-salience threshold strictly inside selective empirical frontier (`frontier_gated=True & at_frontier=True`)
     detour_min: int = 4  # Minimum coherent Mode 1 detour duration (ticks, 0 buttons)
     detour_max: int = 8  # Maximum coherent Mode 1 detour duration (ticks, 0 buttons)
     burst_min: int = 3  # Minimum Mode 2 single-button probe duration (ticks)
@@ -1494,7 +1572,7 @@ class ExplorerConfig:
     entity_only: bool = False  # Portfolio exploit actor: ONLY fire Mode-2 has_entity=True probes (0 detours, 0 nav/surprise bursts)
     entity_burst_min: int = 1  # Crisp rising-edge minimum dynamic-entity single-action tap duration (ticks; 0.1s at 10 Hz)
     entity_burst_max: int = 2  # Crisp rising-edge maximum dynamic-entity single-action tap duration (ticks; 0.2s at 10 Hz)
-    entity_cooldown_ticks: int = 2  # Crisp cooldown after dynamic-entity probes (~3.5t cycle -> 2x faster rising-edge taps)
+    entity_cooldown_ticks: int = 1  # Crisp 1t cooldown after frontier dynamic-entity probes (1.5x denser clean rising-edge taps)
     p_btn_move: float = 0.70  # Legacy alias; single-button balance governed by p_nav_btn / p_entity_btn
     p_btn_chord: float = 0.0  # Deprecated & strictly enforced 0.0 (ZERO multi-button mashing!)
     p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
@@ -1946,6 +2024,8 @@ class EpistemicExplorer:
         update_stats: bool = True,
         agency_info: Any | None = None,
         frontier_arrived: np.ndarray | torch.Tensor | None = None,
+        at_frontier: np.ndarray | torch.Tensor | None = None,
+        frontier_gated: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
         """Update uncertainty + causal-agency trackers and override `(pad, sw, mu)` with coherent single-action probes.
 
@@ -1985,6 +2065,21 @@ class EpistemicExplorer:
         has_dyn_raw = self._extract_agency_field(agency_info, "has_dynamic_entity", np.zeros(self.n, dtype=bool)).astype(bool)
         ent_u = self._extract_agency_field(agency_info, "entity_u_bearing", np.zeros(self.n, dtype=np.float32)).astype(np.float32)
         has_dyn = (has_dyn_raw | (dyn_z >= self.cfg.entity_z_thr)) & ~cancel
+
+        if at_frontier is not None:
+            at_fr_np = np.asarray(at_frontier.cpu() if torch.is_tensor(at_frontier) else at_frontier, dtype=bool).reshape(self.n)
+        else:
+            at_fr_np = np.ones(self.n, dtype=bool)
+        if self.cfg.entity_only and at_frontier is not None:
+            if frontier_gated:
+                # Selective empirical frontier (`k_front > 0`): 0% on mastered corridors (`~at_fr_np`),
+                # and sensitive positive-salience threshold (`frontier_entity_z_thr`) strictly on the frontier!
+                has_dyn_fr = (has_dyn_raw | (dyn_z >= self.cfg.frontier_entity_z_thr)) & ~cancel
+                has_dyn_eff = has_dyn_fr & at_fr_np
+            else:
+                has_dyn_eff = has_dyn & at_fr_np
+        else:
+            has_dyn_eff = has_dyn
 
         if frontier_arrived is not None:
             fr_arr = np.asarray(frontier_arrived.cpu() if torch.is_tensor(frontier_arrived) else frontier_arrived, dtype=bool) & ~cancel
@@ -2029,8 +2124,9 @@ class EpistemicExplorer:
                 is_entity_probe = False
                 if self.cfg.entity_only:
                     # Entity-only mode (portfolio exploit actor): ZERO Mode-1 detours, ZERO fr_arr
-                    # nav bursts, ZERO nov_z surprise bursts! Fires ONLY snappy Mode-2 dynamic-entity probes.
-                    if has_dyn[i]:
+                    # nav bursts, ZERO nov_z surprise bursts! Fires ONLY snappy Mode-2 dynamic-entity probes
+                    # strictly gated by `at_frontier` so mastered corridors stay at 0.0% exploration.
+                    if has_dyn_eff[i]:
                         pol_st = int(out_pad[i, 0])
                         b_pad, b_mu = self._sample_interaction_probe(
                             i, entity_u=float(ent_u[i]), has_entity=True, policy_stick=pol_st
@@ -2113,6 +2209,7 @@ class EpistemicExplorer:
             "detour_active": active & (active_mode == 1),
             "entity_probe_active": active & (active_mode == 2),
             "dyn_entity_active": active & active_is_entity,
+            "at_frontier": at_fr_np,
         }
         return out_pad, out_sw, out_mu, info
 
