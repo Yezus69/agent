@@ -2117,21 +2117,33 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
                         prio, r_at, has_bad,
                         {
                             "run": run.name, "actor": actor, "tp": tp, "shots": shots, "b": int(b), "t": t_i,
-                            "step_f": int(step_f), "out_tag": f"[{'/'.join(out_tags)}]" if out_tags else "",
+                            "step_f": int(step_f), "r_top": r_top, "out_tag": f"[{'/'.join(out_tags)}]" if out_tags else "",
                             "fut_hurt": fut_hurt, "fut_cut": fut_cut, "fut_drop": fut_drop,
                         },
                     ))
     if not raw:
         return []
     min_pl = int(getattr(a, "frontier_min_place", 0))
+    max_pl = int(getattr(a, "max_place", 0))
+    if max_pl > 0:
+        raw = [x for x in raw if x[1] <= max_pl]
+    if not raw:
+        return []
     pl_vals = np.array([x[1] for x in raw if x[1] > 0], dtype=np.int64)
     high_thr = max(min_pl, int(np.quantile(pl_vals, 0.90)) if len(pl_vals) else 0)
     top_pl = int(np.quantile(pl_vals, 0.99)) if len(pl_vals) else 0
 
+    # Universal H6 empirical choke-point (mode stall place): the upper-half place where the most lives top out
+    # (e.g. a narrow bridge/turn where 95% of climbs drop before the summit).
+    stall_peaks = np.array([x[1] for x in raw if x[1] >= max(min_pl, high_thr - 1) and x[1] == x[3]["r_top"]], dtype=np.int64)
+    mode_pl = int(np.bincount(stall_peaks).argmax()) if len(stall_peaks) else high_thr
+
     b_front_bad = [x for x in raw if x[1] >= high_thr and x[2]]
+    b_stall_mode = [x for x in raw if mode_pl <= x[1] <= mode_pl + 1 and x[1] == x[3]["r_top"]]
     b_front_top = [x for x in raw if x[1] >= max(high_thr, top_pl - 2) and not x[2]]
     b_any_bad = [x for x in raw if x[1] < high_thr and x[2]]
     b_front_bad.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    b_stall_mode.sort(key=lambda x: (x[2], x[0]), reverse=True)
     b_front_top.sort(key=lambda x: (x[1], x[0]), reverse=True)
     rng.shuffle(b_any_bad)
     b_any_bad.sort(key=lambda x: x[0], reverse=True)
@@ -2145,13 +2157,15 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
         return [pair[1] for pair in scored]
 
     b_front_bad = _jitter_sort(b_front_bad)
+    rng.shuffle(b_stall_mode)
     b_front_top = _jitter_sort(b_front_top)
     b_any_bad = _jitter_sort(b_any_bad)
 
     target_n = int(a.n)
     quotas = [
-        (b_front_bad, int(round(target_n * 0.50))),
-        (b_front_top, int(round(target_n * 0.35))),
+        (b_stall_mode, int(round(target_n * 0.35))),
+        (b_front_bad, int(round(target_n * 0.35))),
+        (b_front_top, int(round(target_n * 0.20))),
         (b_any_bad, target_n),
     ]
     game = adapter.game(a.game)
@@ -2160,8 +2174,8 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
     embs = list(existing_embs)
     seen_pos = set()
 
-    def _collect(bucket, cap_total):
-        for prio, r_est, _, meta in bucket:
+    def _collect(bucket, cap_total, require_off_way=False):
+        for prio, r_est, has_bad_i, meta in bucket:
             if len(clips) >= cap_total or len(clips) >= target_n:
                 break
             actor, tp, b, t, step_f = meta["actor"], meta["tp"], meta["b"], meta["t"], meta["step_f"]
@@ -2172,6 +2186,8 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
             tk = tp.frames(rows, b)
             emb = Reader.see(torch.as_tensor(tk[-1:]).to(dev))
             r_read = r_est
+            out_tag = meta["out_tag"]
+            off_way_hit = False
             if reader is not None and len(reader) > 0:
                 if float(reader.pause_prob_emb(emb)[0]) > 0.5:
                     continue
@@ -2180,7 +2196,19 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
                     continue
                 if float(off_r[0]) < 0.5:
                     r_read = max(r_read, int(round(float(soft_r[0]))))
+                # Universal H1 cliff/pit fall detector: on-path at Decision Frame 3 (off<0.35) -> off-path (+2*dt, off>=0.70)!
+                if float(off_r[0]) < 0.35 and (t + 2 * step_f) < int(tp.t):
+                    tk_fut = tp.frames([(t + 2 * step_f) % tp.c], b)
+                    _, off_f, _, psd_f = reader.read(torch.as_tensor(tk_fut).to(dev), return_paused=True)
+                    if (not bool(psd_f[0])) and float(off_f[0]) >= 0.70:
+                        off_way_hit = True
+                        if not out_tag:
+                            out_tag = "[OFF_WAY]"
+            if require_off_way and not (has_bad_i or off_way_hit):
+                continue
             if min_pl > 0 and r_read < min_pl:
+                continue
+            if max_pl > 0 and r_read > max_pl:
                 continue
             emb_cpu = emb[0].cpu()
             if embs and float((torch.stack(embs) @ emb_cpu).max()) > 0.88:
@@ -2204,7 +2232,7 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
                 "body": int(b),
                 "t": int(t),
                 "step_f": int(step_f),
-                "out_tag": meta["out_tag"],
+                "out_tag": out_tag,
                 "fs": fs,
                 "tok": tk,
                 "pad": pad_c,
@@ -2215,11 +2243,11 @@ def _mine_critique_clips(run_dirs, reader, dev, step_req: int, a, rng, existing_
             })
 
     cum = 0
-    for bucket, q_n in quotas:
+    for bi_q, (bucket, q_n) in enumerate(quotas):
         cum = min(target_n, cum + q_n) if q_n < target_n else target_n
-        _collect(bucket, cum)
+        _collect(bucket, cum, require_off_way=(bi_q == 0 and reader is not None and len(reader) > 0))
     if len(clips) < target_n:
-        _collect(b_front_bad + b_front_top + b_any_bad, target_n)
+        _collect(b_front_bad + b_front_top + b_any_bad + b_stall_mode, target_n)
     return clips
 
 
@@ -2372,6 +2400,7 @@ if __name__ == "__main__":
     ap.add_argument("--critiques-dir", default=str(REPO / "runs/core/one/critiques"), help="critique: folder where learner-only action critique clips .npz are written")
     ap.add_argument("--runs", nargs="*", default=[], help="critique: one or more run directories to mine causal decision clips from")
     ap.add_argument("--stride", type=int, default=10, help="critique: desired tick spacing between frames (automatically aligned to archive stride)")
+    ap.add_argument("--max-place", type=int, default=0, help="critique: optional maximum pixel-sensed place to focus choke-point mining (0=unlimited)")
     ap.add_argument("--pref-ckpt", default="", help="prefs: optional saved PrefEnsemble checkpoint for active epistemic-disagreement selection")
     ap.add_argument("--active", type=int, default=1, help="prefs: 1 uses PrefEnsemble epistemic disagreement std(p_k) to actively rank clip pairs (H7)")
     ap.add_argument("--min-disagree", type=float, default=0.03, help="prefs: minimum ensemble epistemic disagreement std(p_k) required to query teacher (H7)")
