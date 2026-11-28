@@ -3604,16 +3604,24 @@ def test_e2e_one_v7_all_3_breakthroughs_sm64_and_doom(tmp_path, n_buttons):
     assert int(net.agency.stat_seen.item()) == 0, "eval() mode must NEVER mutate CausalAgency calibration stats!"
     net.train()
     l_ag, st_ag = agency_loss(net, h, bt, P, spatial=sp, calibrate=True)
-    assert int(net.agency.stat_seen.item()) > 0 and float(net.agency.has_patch_bias.item()) == 1.0 and float(net.agency.has_log_stats.item()) == 1.0
-    # Legacy checkpoint resume falsifier: when stat_seen > 0 but has_log_stats == 0.0, agency_loss MUST snap
-    # log_* buffers cleanly to the calibrated batch (NEVER lerping against stale default values!).
+    assert (
+        int(net.agency.stat_seen.item()) > 0
+        and float(net.agency.has_patch_bias.item()) == 1.0
+        and float(net.agency.has_log_stats.item()) == 1.0
+        and float(net.agency.has_loc_surp_stats.item()) == 1.0
+    )
+    # Legacy checkpoint resume falsifier: when stat_seen > 0 but has_log_stats == 0.0 or has_loc_surp_stats == 0.0,
+    # agency_loss MUST snap log_* & loc_surp_* buffers cleanly to the calibrated batch (NEVER lerping against stale defaults!).
     with torch.no_grad():
         net.agency.stat_seen.fill_(194755)
         net.agency.has_log_stats.fill_(0.0)
         net.agency.log_trans_mean.fill_(99.0)
+        net.agency.has_loc_surp_stats.fill_(0.0)
+        net.agency.loc_surp_mean.fill_(99.0)
         net.agency._cal_calls = 0
     agency_loss(net, h, bt, P, spatial=sp, calibrate=True, cal_every=1)
     assert float(net.agency.has_log_stats.item()) == 1.0 and abs(float(net.agency.log_trans_mean.item())) < 10.0
+    assert float(net.agency.has_loc_surp_stats.item()) == 1.0 and abs(float(net.agency.loc_surp_mean.item())) < 10.0
     g_ag_fwd, g_sp_enc = torch.autograd.grad(
         l_ag, [net.agency.slot_fwd[-1].weight, net.spatial_enc.patch_proj.weight], allow_unused=True, retain_graph=True,
     )
@@ -4048,7 +4056,7 @@ def test_falsifier_v7_button_viability_anti_extinction_and_excess_anti_spam():
     # Single 50% spam btn 6 (even though it is is_top1 and sum < 1.0!) gets POSITIVE loss grad (pushed DOWN!)
     assert float(g_bias[STICK + 6]) > 1e-4, f"50% spam btn 6 was spared by is_top1: {g_bias[STICK + 6]}"
 
-    # 2. Iterative revival & spam suppression check: dead -8.5 active btn revives to >= 1.5%, 50% spam drops, START untouched!
+    # 2. Iterative revival & spam suppression check: dead -8.5 active btn revives to >= 2.5% (p_min=0.03), 50% spam drops, START untouched!
     opt = torch.optim.SGD([net.pi[2].bias], lr=2.5)
     for _ in range(100):
         ema_cur = own_logits(net, bt, P)
@@ -4057,30 +4065,30 @@ def test_falsifier_v7_button_viability_anti_extinction_and_excess_anti_spam():
         opt.zero_grad(); l_it.backward(); opt.step()
     _, pb_after, _ = pure_policy(own_logits(net, bt, P), STICK)
     p_after = pb_after.mean((0, 1))
-    assert float(p_after[1]) >= 0.014, f"Dead btn 1 failed to revive from 0.0002 to p_min=0.015: {float(p_after[1])}"
+    assert float(p_after[1]) >= 0.025, f"Dead btn 1 failed to revive from 0.0002 toward p_min=0.03: {float(p_after[1])}"
     assert float(p_after[6]) < 0.30, f"50% spam btn 6 failed to drop: {float(p_after[6])}"
     assert abs(float(net.pi[2].bias[STICK + 7].detach()) - (-8.5)) < 1e-5, "Masked START button moved!"
     assert abs(float(net.pi[2].bias[STICK + 0].detach()) - (-2.94)) < 1e-4, "Healthy 5% button moved!"
-    # Healthy 2.0% active button (above p_min=0.015!) MUST have EXACT 0.0 viability loss & 0.0 grad!
+    # Once btn 1 >= p_min (0.03), viability loss & grad are EXACT 0.0!
     with torch.no_grad():
-        net.pi[2].bias[STICK + 1] = -3.89  # sigmoid(-3.89) ~= 0.0200 (>= p_min=0.015, previously pushed under 0.03!)
-    ema_2pct = own_logits(net, bt, P)
-    l_rev, st_rev = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_2pct, ref_lg=ema_2pct, action_mask=am)
+        net.pi[2].bias[STICK + 1] = -3.30  # sigmoid(-3.30) ~= 0.0356 (>= p_min=0.03)
+    ema_ok = own_logits(net, bt, P)
+    l_rev, st_rev = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_ok, ref_lg=ema_ok, action_mask=am)
     g_rev, = torch.autograd.grad(l_rev, net.pi[2].bias)
-    assert st_rev["btn_viab"] == 0.0, f"Viability loss must be exact 0.0 when all active btns >= p_min=0.015, got {st_rev['btn_viab']}"
-    assert float(g_rev[STICK + 1].abs()) < 1e-6, f"Healthy 2.0% active btn disturbed under p_min=0.015: {g_rev[STICK + 1]}"
-    # ref_lg healing check: healthy 2.0% ref button stays tethered (NOT released by heal_ext!), while extinct 0.5% ref button IS released up to <= 0.10!
+    assert st_rev["btn_viab"] == 0.0, f"Viability loss must be exact 0.0 when all active btns >= p_min=0.03, got {st_rev['btn_viab']}"
+    assert float(g_rev[STICK + 1].abs()) < 1e-6, f"Healthy 3.6% active btn disturbed under p_min=0.03: {g_rev[STICK + 1]}"
+    # ref_lg healing check: healthy 3.6% ref button stays tethered (NOT released by heal_ext!), while extinct 0.5% ref button IS released up to <= 0.10!
     with torch.no_grad():
         net.pi[2].bias[STICK + 1] = -2.75  # p ~= 0.060 (<= 0.10)
-        ref_healthy = ema_2pct.clone()     # ref btn 1 at 2.0% (>= p_min=0.015) -> tethered!
-        ref_extinct = ema_2pct.clone()
-        ref_extinct[..., STICK + 1] = -5.30  # ref btn 1 at 0.5% (< p_min=0.015) -> heal_ext releases KL!
+        ref_healthy = ema_ok.clone()       # ref btn 1 at 3.6% (>= p_min=0.03) -> tethered!
+        ref_extinct = ema_ok.clone()
+        ref_extinct[..., STICK + 1] = -5.30  # ref btn 1 at 0.5% (< p_min=0.03) -> heal_ext releases KL!
         ema_6pct = own_logits(net, bt, P)
     l_h, _ = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_6pct, ref_lg=ref_healthy, action_mask=am)
     g_h, = torch.autograd.grad(l_h, net.pi[2].bias)
     l_e, _ = rl_loss_v7(net, th, bt, h, P, nothing, ema_lg=ema_6pct, ref_lg=ref_extinct, action_mask=am)
     g_e, = torch.autograd.grad(l_e, net.pi[2].bias)
-    assert float(g_h[STICK + 1]) > 1e-4, f"Healthy 2.0% ref btn must remain KL-tethered against upward creep, got grad={g_h[STICK + 1]}"
+    assert float(g_h[STICK + 1]) > 1e-4, f"Healthy 3.6% ref btn must remain KL-tethered against upward creep, got grad={g_h[STICK + 1]}"
     assert float(g_e[STICK + 1].abs()) < 1e-6, f"Extinct 0.5% ref btn healing up to 6% (<=0.10) must be released from ref KL, got grad={g_e[STICK + 1]}"
 
     # 3. Net.plan() with zero shift (b_shift == 0) MUST preserve dead -8.5 logits bit-for-bit (NO double softcap!)
@@ -4099,19 +4107,16 @@ def test_falsifier_v7_button_viability_anti_extinction_and_excess_anti_spam():
     )
 
 
-def test_falsifier_v7_localized_calm_state_antispam_beats_batch_dilution():
-    """Falsifier (Option B / #253): Localized 15%-batch A<=0 button spam (`p_b=0.40` on 15% of states,
-    `p_b=0.02` on 85% -> batch mean `p_b_bar=0.077 < p_excess=0.15`, `btn_sum < 1.5`) MUST trigger
-    nonzero `kl_rest` and positive push-down logit gradient ONLY on the localized `A<=0` spam states,
-    while leaving `p_b <= 0.20` states AND `A > 0` decisive states at EXACT 0.0 gradient, and releasing
-    `ref_lg` KL via `heal_spam` when a localized spam state heals downward."""
+def test_falsifier_v7_localized_legitimate_button_not_crushed_by_antispam():
+    """Regression falsifier (Leg 11 revert of loc_excess): a single button used at ~30% in a small 15% zone
+    (e.g. jump-to-enter painting in castle, batch mean < p_excess=0.15, non-spam btn_sum < 1.5) MUST receive
+    EXACT 0.0 anti-spam penalty (`kl_rest == 0.0`), while batch-wide excess (>15%) or 3-button chords still get penalized."""
     from couch.agent.one import rl_loss_v7
 
     torch.manual_seed(109)
     net = lively(Net("S", ctx=32, init_seed=11))
     th = TwoHot()
-    P, T = EFF, 20
-    B = 2
+    P, T, B = EFF, 20, 2
     L = P + T + 1
     bt = random_window(B, L, seed=55)
     bt["ev"][:] = 0.0; bt["went"][:] = 0.0; bt["cut"][:] = False; bt["lit"][:] = True; bt["ok"][:] = True
@@ -4126,75 +4131,28 @@ def test_falsifier_v7_localized_calm_state_antispam_beats_batch_dilution():
         net.sw.weight.zero_(); net.sw.bias.zero_()
         net.dual.raw_beta_btn.fill_(2.0)
 
-    # Inject per-tick pad logit tensor directly via a hook on net.pi[2] (shape [B, T, NA]) so we control exact per-state p_b:
-    # 6 of 40 ticks (15% of batch): btn 1 at p ~= 0.40 (logit=-0.4055);
-    # 4 of 40 ticks (10% of batch): btn 1 at p ~= 0.19 (logit=-1.4500, strictly <= 0.20 boundary!);
-    # 30 of 40 ticks (75% of batch): btn 1 at p ~= 0.023 (logit=-3.8918, >= p_min=0.015 -> exact 0 viab!).
-    # Batch mean p_b_bar[btn 1] ~= 0.096 (< p_excess=0.15!), btn_sum < 0.65 (< 1.5)!
-    spam_mask = torch.zeros(B, T, dtype=torch.bool)
-    spam_mask[0, :6] = True       # 6/40 = 15% localized spam states (p ~= 0.40)
-    border_mask = torch.zeros(B, T, dtype=torch.bool)
-    border_mask[0, 6:10] = True   # 4/40 = 10% near-boundary healthy states (p ~= 0.19 <= 0.20)
-    quiet_mask = ~(spam_mask | border_mask)  # 30/40 = 75% quiet states (p ~= 0.023)
+    # 15% of batch uses btn 0 at p=0.35 (healthy localized jump/action), 85% at p=0.04 -> batch mean ~= 0.087 (< 0.15)
+    zone_mask = torch.zeros(B, T, dtype=torch.bool)
+    zone_mask[0, :6] = True
+    z_in = torch.full((B, T, NA), -3.17805)  # sigmoid ~= 0.04 (>= p_min=0.03)
+    z_in[..., :STICK] = 0.0
+    z_in[zone_mask, STICK + 0] = -0.61904    # sigmoid ~= 0.35
 
-    base_z = torch.full((B, T, NA), -3.8918)
-    base_z[..., :STICK] = 0.0
-    base_z[spam_mask, STICK + 1] = -0.4054651   # sigmoid ~= 0.40
-    base_z[border_mask, STICK + 1] = -1.450010  # sigmoid ~= 0.19 (<= 0.20)
+    def _hook(_mod, _inp, _out):
+        return z_in
 
-    def _run_with_logits(z_param, bt_in, prices_in, ref_pad=None):
-        def _hook(_mod, _inp, out):
-            return z_param
-        hd = net.pi[2].register_forward_hook(_hook)
-        try:
-            h_in = unroll(net, bt_in).detach()
-            ema_cur = own_logits(net, bt_in, P).detach()
-            if ref_pad is None:
-                ref_cur = ema_cur
-            else:
-                ref_cur = torch.cat([ref_pad.detach(), torch.zeros(B, T, 1)], dim=-1)
-            return rl_loss_v7(
-                net, th, bt_in, h_in, P, prices_in,
-                ema_lg=ema_cur, ref_lg=ref_cur,
-                action_mask=am, btn_rest_min=0.05,
-            )
-        finally:
-            hd.remove()
-
-    # 1. Calm (A <= 0): localized 15% spam gets kl_rest > 0 & positive grad ONLY on spam_mask;
-    #    border (p=0.19 <= 0.20) & quiet (p=0.023) get EXACT 0.0 grad!
-    z1 = base_z.clone().requires_grad_(True)
-    l1, st1 = _run_with_logits(z1, bt, nothing)
-    g1, = torch.autograd.grad(l1, z1)
-    g1_b1 = g1[..., STICK + 1]
+    z_in.requires_grad_(True)
+    hd = net.pi[2].register_forward_hook(_hook)
+    try:
+        h_in = unroll(net, bt).detach()
+        ema_cur = own_logits(net, bt, P).detach()
+        l1, st1 = rl_loss_v7(net, th, bt, h_in, P, nothing, ema_lg=ema_cur, ref_lg=ema_cur, action_mask=am, btn_rest_min=0.05)
+        g1, = torch.autograd.grad(l1, z_in)
+    finally:
+        hd.remove()
     assert st1["btn_viab"] == 0.0
-    assert st1["kl_rest"] > 1e-3, f"Localized 15% calm-state spam missed due to batch dilution: kl_rest={st1['kl_rest']}"
-    assert (g1_b1[spam_mask] > 1e-4).all(), f"Localized spam states did not get push-down grad: {g1_b1[spam_mask]}"
-    assert float(g1_b1[border_mask].abs().max()) < 1e-6, f"p=0.19 (<=0.20) state disturbed: {g1_b1[border_mask]}"
-    assert float(g1_b1[quiet_mask].abs().max()) < 1e-6, f"p=0.023 quiet state disturbed: {g1_b1[quiet_mask]}"
-
-    # 2. Productive (A > 0): EXACT SAME 15% p=0.40 states get EXACT 0.0 kl_rest & 0.0 anti-spam penalty!
-    with torch.no_grad():
-        net.ret_scale.seen[0] = True
-        net.ret_scale.lo[0].fill_(0.0); net.ret_scale.hi[0].fill_(10.0); net.ret_scale.r_scale[0].fill_(1.0)
-    bt_pos = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bt.items()}
-    bt_pos["ev"][:, P + 1:, 0] = 1.0  # A > 0 everywhere
-    z2 = base_z.clone().requires_grad_(True)
-    _, st2 = _run_with_logits(z2, bt_pos, dict(objective=10.0, progress=0.0, hurt=0.0, death=0.0, place=0.0, pref=0.0))
-    assert st2["kl_rest"] == 0.0, f"A > 0 states must get exact 0.0 kl_rest, got {st2['kl_rest']}"
-
-    # 3. heal_spam releases ref_lg KL on localized spam states moving downward (ref p=0.40 -> cur p=0.30)!
-    ref_z = base_z.clone()
-    cur_z = base_z.clone()
-    cur_z[spam_mask, STICK + 1] = -0.8472979  # sigmoid ~= 0.30 (< ref 0.40, still > 0.20 -> spam_w > 0 -> heal_spam=True!)
-    cur_z.requires_grad_(True)
-    with torch.no_grad():
-        net.dual.raw_alpha_ref.fill_(3.0)
-        net.dual.raw_beta_btn.fill_(-10.0)
-    l3, _ = _run_with_logits(cur_z, bt, nothing, ref_pad=ref_z)
-    g3, = torch.autograd.grad(l3, cur_z)
-    # Must NOT pull cur_z[spam_mask] back UP toward ref=0.40 (i.e. loss grad must NOT be negative!)
-    assert (g3[spam_mask, STICK + 1] >= -1e-6).all(), f"ref_lg dragged healing localized spam state back up: {g3[spam_mask, STICK + 1]}"
+    assert st1["kl_rest"] == 0.0, f"Localized healthy 35% action wrongly penalized by anti-spam: kl_rest={st1['kl_rest']}"
+    assert float(g1[zone_mask, STICK + 0].abs().max()) < 1e-6, f"Localized healthy action got non-zero anti-spam grad: {g1[zone_mask, STICK + 0]}"
 
 
 

@@ -1235,7 +1235,7 @@ def args(argv=None):
     g.add_argument("--wd", type=float, default=1e-2)
     g.add_argument("--agc", type=float, default=0.1)
     g.add_argument("--redo-every", type=int, default=500)
-    g.add_argument("--redo-tau", type=float, default=0.025)
+    g.add_argument("--redo-tau", type=float, default=0.08)
     g.add_argument("--fresh-opt", type=int, default=0)
     g.add_argument("--clear-cursors", type=int, default=0)
     g.add_argument("--lam", type=float, default=0.95)

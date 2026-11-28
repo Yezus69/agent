@@ -448,6 +448,126 @@ def test_log_flow_breaks_right_skew_pan_ceiling_and_legacy_strict_false_compat()
     assert torch.isfinite(ag.log_trans_mean) and torch.isfinite(ag.log_pan_mean) and torch.isfinite(ag.log_slot_flow_mean)
 
 
+def test_localized_foreground_no_wm_veto_and_uniform_indoor_rejection_falsifier():
+    """Bug-injection-ready falsifier (Leg 11 WM-veto & whole-scene shift fix, 100% H6 universal):
+    (a) A strong localized foreground slot anomaly MUST fire `has_dynamic_entity=True` even when `z_wm <= 0`
+        (familiar boss/enemy predicted well by the world model — proves old `0.70*z_wm + 0.30*z_slot` veto is gone!).
+    (b) A uniform whole-scene indoor darkness/lighting shift (ALL 16 slots shifted equally upward, `z_slot_s >> 2`,
+        with `z_wm <= 0`) MUST NOT false-trigger `has_dynamic_entity` (remains `False`, `dyn_z < 0.5`).
+    (c) High `z_wm` alone on calm familiar navigation (`z_slot_s <= 0, z_loc <= 0`) MUST NOT false-trigger.
+    (d) Simultaneous positive `z_wm > 0.25` AND high visual anomaly `z_slot_s > 0.25` (close-up autonomous encounter)
+        fires `has_dynamic_entity=True`.
+    (e) Legacy checkpoints missing `loc_surp_*`/`has_loc_surp_stats` load cleanly with `strict=False`, do NOT mutate
+        buffers in frozen mode, and snap `has_loc_surp_stats -> 1.0` on first online/unlabeled calibration."""
+    torch.manual_seed(37)
+    N, M, D, H, W, K = 4, 16, 128, 15, 20, 64
+    ag = CausalAgency(stick_n=41, n_buttons=9, still_cell=12, grid_hw=(H, W)).eval()
+
+    # Build clean non-overlapping slot attention maps over the (H, W) patch grid (each slot owns distinct patches)
+    n_p = H * W
+    attn_base = torch.zeros(1, M, n_p)
+    p_per = n_p // M
+    for mi in range(M):
+        attn_base[0, mi, mi * p_per : (mi + 1) * p_per] = 1.0 / p_per
+
+    # Calibrate on unlabeled calm outdoor-like frames (unit Gaussian patches + slots)
+    B_cal, T_cal = 6, 12
+    cal_tok = torch.randn(B_cal, T_cal, H, W, K)
+    cal_st = torch.randn(B_cal, T_cal, M, D)
+    cal_sc = torch.zeros(B_cal, T_cal, M, 2)
+    cal_sp = torch.full((B_cal, T_cal, M, 2), 0.15)
+    cal_att = attn_base.unsqueeze(0).expand(B_cal, T_cal, M, n_p).clone()
+    cal_pad = torch.zeros(B_cal, T_cal, 10, dtype=torch.uint8)
+    cal_pad[..., 0] = 12
+    cal_wm = torch.full((B_cal, T_cal), 0.20) + 0.05 * torch.randn(B_cal, T_cal)
+    ag.calibrate_from_unlabeled(
+        cal_tok, cal_pad, wm_surp_seq=cal_wm,
+        slot_tokens_seq=cal_st, slot_coords_seq=cal_sc, slot_spread_seq=cal_sp, slot_attn_seq=cal_att,
+    )
+    assert float(ag.has_loc_surp_stats.item()) == 1.0
+
+    # Prepare 4 adversarial bodies sharing the same calibrated agency module:
+    #   Body 0: Localized foreground entity (2 slots strongly anomalous) + familiar WM (`z_wm = -1.5 <= 0`) -> MUST FIRE!
+    #   Body 1: Uniform whole-scene indoor shift (ALL 16 slots shifted equally by +4.0) + static room (`z_wm = -1.0 <= 0`) -> MUST NOT FIRE!
+    #   Body 2: Familiar fast navigation (`z_wm = +3.0`, calm normal visual scene) -> MUST NOT FIRE!
+    #   Body 3: Close-up autonomous encounter (all slots visually novel + high `z_wm = +2.8`) -> MUST FIRE!
+    pad = torch.zeros(N, 10, dtype=torch.uint8)
+    pad[:, 0] = 12
+    coords = torch.zeros(N, M, 2)
+    spread = torch.full((N, M, 2), 0.15)
+    attn = attn_base.expand(N, M, n_p).clone()
+    st = AgencyState.zeros(N, M, D)
+
+    wm_m = float(ag.wm_surp_mean.item())
+    wm_sd = float(ag.wm_surp_var.clamp(min=1e-4).sqrt().item())
+    wm_vec = torch.tensor([
+        wm_m - 1.5 * wm_sd,  # Body 0: familiar WM (would have been VETOED by 0.70*z_wm!)
+        wm_m - 1.0 * wm_sd,  # Body 1: static indoor room
+        wm_m + 3.0 * wm_sd,  # Body 2: fast camera/terrain nav (high WM surprise alone)
+        wm_m + 2.8 * wm_sd,  # Body 3: close-up autonomous boss/demon
+    ])
+
+    out = None
+    for t in range(12):
+        tok_f = torch.randn(N, H, W, K) * 0.5
+        slot_f = torch.randn(N, M, D) * 0.5
+        # Body 0: localized 2-slot foreground entity (patches belonging to slots 0 & 1 sharply anomalous)
+        tok_f[0].reshape(n_p, K)[: 2 * p_per] += 5.0
+        slot_f[0, :2] += 5.0
+        # Body 1: uniform whole-scene shift across ALL patches & ALL 16 slots (zero foreground contrast!)
+        tok_f[1] += 4.5
+        slot_f[1] += 4.5
+        # Body 2: calm normal scene (already ~0.5 std around mean -> z_slot_s <= 0, z_loc <= 0)
+        # Body 3: close-up screen-filling novel boss/enemy
+        tok_f[3] += 4.5
+        slot_f[3] += 4.5
+
+        out, st = ag.step(
+            st, slot_f, coords, spread, pad,
+            tok=tok_f, attn=attn, wm_surp=wm_vec,
+            lit=torch.ones(N, dtype=torch.bool),
+            first=torch.full((N,), t == 0, dtype=torch.bool),
+            update_stats=False,
+        )
+
+    assert out is not None
+    assert bool(out.has_dynamic_entity[0]), (
+        f"Localized foreground entity with z_wm=-1.5 was VETOED! dyn_z={out.dynamic_entity_z[0]:.3f}"
+    )
+    assert not bool(out.has_dynamic_entity[1]) and float(out.dynamic_entity_z[1]) < 0.5, (
+        f"Uniform whole-scene indoor shift false-triggered! dyn_z={out.dynamic_entity_z[1]:.3f}"
+    )
+    assert not bool(out.has_dynamic_entity[2]), (
+        f"Familiar high-WM navigation false-triggered! dyn_z={out.dynamic_entity_z[2]:.3f}"
+    )
+    assert bool(out.has_dynamic_entity[3]), (
+        f"Close-up autonomous encounter (z_wm>0 & z_slot>0) missed! dyn_z={out.dynamic_entity_z[3]:.3f}"
+    )
+
+    # (e) Legacy checkpoint strict=False compatibility (missing loc_surp_* & has_loc_surp_stats)
+    ag_leg = CausalAgency(stick_n=41, n_buttons=9, still_cell=12, grid_hw=(H, W)).eval()
+    leg_sd = {k: v.clone() for k, v in ag.state_dict().items() if "loc_surp" not in k}
+    missing, unexpected = ag_leg.load_state_dict(leg_sd, strict=False)
+    assert "has_loc_surp_stats" in missing and len(unexpected) == 0
+    assert float(ag_leg.has_loc_surp_stats.item()) == 0.0
+    st_leg = AgencyState.zeros(N, M, D)
+    for t in range(3):
+        out_leg, st_leg = ag_leg.step(
+            st_leg, torch.randn(N, M, D), coords, spread, pad,
+            tok=torch.randn(N, H, W, K), attn=attn, wm_surp=wm_vec,
+            lit=torch.ones(N, dtype=torch.bool), first=torch.full((N,), t == 0, dtype=torch.bool),
+            update_stats=False,
+        )
+    assert float(ag_leg.has_loc_surp_stats.item()) == 0.0 and torch.isfinite(out_leg.dynamic_entity_z).all()
+    _, st_leg = ag_leg.step(
+        st_leg, torch.randn(N, M, D), coords, spread, pad,
+        tok=torch.randn(N, H, W, K), attn=attn, wm_surp=wm_vec,
+        lit=torch.ones(N, dtype=torch.bool), first=torch.zeros(N, dtype=torch.bool),
+        update_stats=True,
+    )
+    assert float(ag_leg.has_loc_surp_stats.item()) == 1.0 and torch.isfinite(ag_leg.loc_surp_mean) and torch.isfinite(ag_leg.loc_surp_var)
+
+
 # ---------------------------------------------------------------------------
 # 7. Real-Time CUDA Graph Zero-Diff Parity & < 1.0 ms Latency (cuda:0 & cuda:1)
 # ---------------------------------------------------------------------------

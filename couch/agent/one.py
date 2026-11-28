@@ -2413,13 +2413,16 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                     "log_pan_mean", "log_pan_var",
                     "log_slot_flow_mean", "log_slot_flow_var",
                 )
+                loc_buf_names = ("loc_surp_mean", "loc_surp_var")
                 saved_bufs = {bn: getattr(ag, bn).clone() for bn in buf_names}
                 saved_log_bufs = {bn: getattr(ag, bn).clone() for bn in log_buf_names}
+                saved_loc_bufs = {bn: getattr(ag, bn).clone() for bn in loc_buf_names}
                 saved_pan_w, saved_r2_pan = ag.pan_w.clone(), ag.r2_pan.clone()
                 prev_patch_seen = int(ag.patch_seen.item())
                 prev_has_pb = float(ag.has_patch_bias.item())
                 prev_has_ss = float(ag.has_slot_stats.item())
                 prev_has_log = float(ag.has_log_stats.item())
+                prev_has_loc = float(ag.has_loc_surp_stats.item())
 
                 cal_st = ag.calibrate_from_unlabeled(
                     bt["tok"][:, s0:s1],
@@ -2439,6 +2442,8 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                         getattr(ag, bn).copy_(old_v)
                     for bn, old_v in saved_log_bufs.items():
                         getattr(ag, bn).copy_(old_v)
+                    for bn, old_v in saved_loc_bufs.items():
+                        getattr(ag, bn).copy_(old_v)
                     ag.pan_w.copy_(saved_pan_w)
                     ag.r2_pan.copy_(saved_r2_pan)
                     ag.stat_seen.fill_(prev_seen)
@@ -2446,6 +2451,7 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                     ag.has_patch_bias.fill_(prev_has_pb)
                     ag.has_slot_stats.fill_(prev_has_ss)
                     ag.has_log_stats.fill_(prev_has_log)
+                    ag.has_loc_surp_stats.fill_(prev_has_loc)
                 elif prev_seen > 0:
                     alpha = max(0.03, min(0.25, float(m_new) / float(prev_seen + m_new)))
                     for bn, old_v in saved_bufs.items():
@@ -2455,12 +2461,18 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
                         for bn, old_v in saved_log_bufs.items():
                             cur_b = getattr(ag, bn)
                             cur_b.copy_(old_v.lerp(cur_b, alpha))
+                    if prev_has_loc >= 0.5:
+                        for bn, old_v in saved_loc_bufs.items():
+                            cur_b = getattr(ag, bn)
+                            cur_b.copy_(old_v.lerp(cur_b, alpha))
                     med = ag.patch_act.median().clamp(min=1e-4)
                     ag.hud_w_buf.copy_(torch.sigmoid((ag.patch_act - ag.cfg.hud_ratio * med) / (ag.cfg.hud_slope * med)))
                     ag.has_patch_bias.fill_(1.0 if (prev_has_pb > 0.5 or (prev_patch_seen + m_new) >= 16) else 0.0)
                     if toks is not None:
                         ag.has_slot_stats.fill_(1.0 if (prev_has_ss > 0.5 or (prev_seen + m_new) >= 16) else 0.0)
                     ag.has_log_stats.fill_(1.0)
+                    if prev_has_loc >= 0.5 or float(ag.has_loc_surp_stats.item()) >= 0.5:
+                        ag.has_loc_surp_stats.fill_(1.0)
                     ag.stat_seen.fill_(prev_seen + m_new)
                     ag.patch_seen.fill_(prev_patch_seen + m_new)
             st_ag["ag_r2_pan"] = float(ag.r2_pan.item())
@@ -3270,7 +3282,7 @@ def rl_loss_v6(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
 def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0.05, paused=None, prop=None,
                spatial=None, *, ema_lg, ref_lg=None, action_mask=None,
                spo_eps=0.2, btn_rest_min=0.005, btn_rest_max=0.95, p_rest=0.05,
-               p_excess=0.15, p_min=0.015, w_viab=0.15,
+               p_excess=0.15, p_min=0.03, w_viab=0.30,
                obj_boost=8.0, return_q=False):
     """One-v7 Monotonic Two-Sided Factored Off-Policy SPO + Decomposed Geometric-Timescale Critics
     + Per-State Advantage-Gated Natural Human-Hand Control (H1-H7 universal, zero game constants).
@@ -3497,13 +3509,10 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
         kl_b_e = p_excess * (lp_e1 - F.logsigmoid(z_b)) + (1.0 - p_excess) * (lp_e0 - F.logsigmoid(-z_b))
         kl_b_e = torch.where(p_b > p_excess, kl_b_e, torch.zeros_like(kl_b_e))
         excess_duty = ((p_b_bar.detach() - p_excess) / 0.10).clamp(0.0, 1.0)
-        # Non-spam button sum > 1.5 allows normal 2-button plays (e.g. jump+camera, strafe+fire) while killing 3+ button chords;
-        # per-state loc_excess (> 0.20) catches localized zone spam (e.g. water/menus/corners) diluted in batch-mean p_b_bar,
-        # while calm_m = (A <= 0) keeps productive A > 0 plays at ANY duty 100% untouched!
+        # Non-spam button sum > 1.5 allows normal 2-button plays (e.g. jump+camera, strafe+fire) while killing 3+ button chords!
         non_spam_sum = (p_b.detach() * (1.0 - excess_duty[None, None, :])).sum(-1)
         over_rest = ((non_spam_sum - 1.5) / 0.5).clamp(0.0, 1.0)
-        loc_excess = ((p_b.detach() - max(float(p_excess), 0.20)) / 0.15).clamp(0.0, 1.0)
-        spam_w = torch.maximum(torch.maximum(excess_duty[None, None, :], over_rest[..., None]), loc_excess)
+        spam_w = torch.maximum(excess_duty[None, None, :], over_rest[..., None])
         rest_state = (kl_b_e * spam_w).sum(-1)
         m_kl_rest = (s0 * rest_state * calm_m).sum() / n_s0
         w_btn_cap = max(float(btn_rest_min), float(btn_rest_max))
