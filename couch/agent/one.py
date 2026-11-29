@@ -2617,91 +2617,72 @@ def pref_loss(net, pb, boot_weights=None, tail_only=False):
         return loss, {"pref_loss": float(loss), "pref_acc": acc, "pref_std": float(torch.cat([ra, rb]).std())}
 
 
-def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None):
-    """Free H1 pixel-sensed own-outcome Bradley-Terry preference loss directly on the active replay batch `bt`.
-
-    Universal H6 rule: a window may ONLY be a self-generated winner when it achieved genuine positive
-    outcome/progress (`obj_sum > 0` OR `prog_sum > 0` OR `went_sum > 0`, AND not dead/wall-stuck/frozen).
-    Passive zero-progress windows (`obj==0 & prog<=0 & went<=0`) NEVER beat another window, and instead serve
-    as losers against genuine progress/objective windows.
-    """
-    if getattr(net, "pref_ens", None) is None or not hasattr(net.pref_ens, "score_clip_states"):
+def self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=None, objective_only=False):
+    if not hasattr(getattr(net, "pref_ens", None), "score_clip_states"):
         return h.sum() * 0.0, {}
     from couch.agent.pref import pref_ensemble_loss
-    dev = h.device
     B, L = bt["lit"].shape
     T = L - P - 1
-    if B < 2 or T < 8:
+    if B < 2 or T < 1 or "ok" not in bt or "lid" not in bt:
         return h.sum() * 0.0, {}
-    h_w = h[:, P:P + T].detach().float()
-    ev_w = bt["ev"][:, P + 1:P + T + 1].float()
-    cut_w = bt["cut"][:, P + 1:P + T + 1]
-    lit_w = bt["lit"][:, P:P + T]
-    mov_w = moving(bt["tok"][:, P:P + T + 1]).to(dev)[:, :-1]
-    stk_w = (prop[:, P:P + T, 5] > 0) if prop is not None else torch.zeros_like(lit_w)
-    act_w = lit_w & mov_w & ~stk_w
+    ev = bt["ev"][:, P + 1:].float()
+    obj = ev[..., 0]
+    lit = bt["lit"][:, P:-1]
+    cut = bt["cut"][:, P + 1:]
+    same_life = (bt["lid"][:, P:-1] >= 0) & (bt["lid"][:, P:-1] == bt["lid"][:, P + 1:]) & ~bt["first"][:, P + 1:]
+    active = lit & bt["ok"][:, P:-1] & ~bt["cut"][:, P:-1] & same_life
     if paused is not None:
-        act_w = act_w & ~paused[:, P:P + T]
-    if "went" in bt:
-        same_life_w = (
-            (bt["lid"][:, P + 1:P + T + 1] == bt["lid"][:, P:P + T])
-            & ~bt["first"][:, P + 1:P + T + 1]
-            & (bt["lid"][:, P:P + T] >= 0)
-        )
-        went_step = bt["went"][:, P + 1:P + T + 1].float() * same_life_w.float()
+        active = active & ~paused[:, P:-1]
+    observed = active & bt["lit"][:, P + 1:]
+    hit = (obj > 0) & obj.isfinite() & observed
+    has_receipt = bool(hit.any())
+    if has_receipt:
+        span = min(T, HORIZONS[-1])
+        clock = torch.arange(T, device=h.device)
+        receipt = torch.where(hit, clock, T).amin(1)
+        segment = (~observed).long().cumsum(1)
+        before = (clock <= receipt[:, None]) & (clock > receipt[:, None] - span)
+        winner = hit.any(1)
+        gain = observed & before & (segment == segment.gather(1, receipt.clamp(max=T - 1)[:, None])) & winner[:, None]
+        empty = F.pad(((obj == 0) & observed).unfold(1, span, 1).all(-1), (0, span - 1))
+        empty &= ~(obj > 0).any(1)[:, None]
+        mask = gain | empty
+        pairs = winner[:, None] & empty.any(1)[None, :]
+        strong = pairs
+    elif objective_only or T < 8:
+        return h.sum() * 0.0, {}
     else:
-        went_step = torch.zeros_like(cut_w, dtype=torch.float32)
-    # Pure H1 per-window universal outcome quality tier:
-    # genuine positive outcome/progress (clean) > passive zero-progress / hurt / stuck / frozen / death
-    with torch.no_grad():
-        obj_s = ev_w[..., 0].sum(1)
-        prg_s = ev_w[..., 1].sum(1)
-        hrt_s = ev_w[..., 2].sum(1)
-        ded_s = cut_w.float().sum(1)
-        went_s = went_step.sum(1)
-        went_tail = went_step[:, T // 2 :].sum(1)
-        stk_f = stk_w.float().mean(1)
-        act_f = act_w.float().mean(1)
-        act_tail = act_w[:, T // 2 :].float().mean(1)
-        obj_win = (obj_s > 0) & (ded_s == 0) & (stk_f < 0.15) & (act_f >= 0.25)
-        prog_win = (
-            (ded_s == 0) & (hrt_s == 0) & (stk_f < 0.10) & (act_f >= 0.50) & (act_tail >= 0.50)
-            & (((prg_s > 0) & (went_s >= 0)) | ((went_s >= 0.25) & (went_tail >= 0)))
-        )
-        good_mask = obj_win | prog_win
-        bad_mask = (obj_s == 0) & ~good_mask & (
-            (ded_s > 0) | (hrt_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)
-            | ((prg_s <= 0) & (went_s <= 0))
-        )
-        # Universal H6 depth & visual-context guard: transient progress (`went > 0`) in an earlier stage
-        # (e.g. safe early corridor/foyer) NEVER teaches the state-preference model that an earlier stage
-        # beats a deeper stage (`rung_end[w] >= rung_end[l]`, trivially True when no ladder exists / rung==0),
-        # and at equal depth only beats passive/hurt losers from a matched visual context (cos >= 0.45).
-        rung_end = bt["rung"][:, P + T].float() if "rung" in bt else torch.zeros(B, device=dev)
-        emb0 = Reader.see(bt["tok"][:, P]).float()
-        sim_mat = emb0 @ emb0.T
-        depth_ok = rung_end[:, None] >= rung_end[None, :]
-        degraded_j = (ded_s > 0) | (stk_f >= 0.25) | (act_f < 0.25)
-        ctx_or_deeper = (sim_mat >= 0.45) | (rung_end[:, None] > rung_end[None, :]) | degraded_j[None, :]
-        pair_ok = (obj_win[:, None] & bad_mask[None, :]) | (prog_win[:, None] & bad_mask[None, :] & depth_ok & ctx_or_deeper)
-        ia, ib = torch.nonzero(pair_ok, as_tuple=True)
-        if len(ia) == 0:
-            return h.sum() * 0.0, {}
-        if len(ia) > 16:
-            sel = torch.linspace(0, len(ia) - 1, 16, device=dev).long()
-            ia, ib = ia[sel], ib[sel]
-        n_p = len(ia)
-        # Stronger label when separating objective or death vs mild hurt/stuck/passive
-        strong = (obj_s[ia] > 0) | (ded_s[ib] > 0)
-        y = torch.where(strong, torch.full((n_p,), 2.0, device=dev), torch.full((n_p,), 1.0, device=dev))
-        flip = (torch.arange(n_p, device=dev) % 2) == 1
-        a_i = torch.where(flip, ib, ia)
-        b_i = torch.where(flip, ia, ib)
-        y = torch.where(flip, -y, y)
-    with torch.autocast(dev.type, enabled=False):
-        scores = net.pref_ens.score_clip_states(h_w, act_w)  # [B, K]
-        loss, st = pref_ensemble_loss(net.pref_ens, scores[a_i], scores[b_i], y, label_smooth=0.10, weak_smooth=0.20)
-    return loss, {"self_pref_loss": st["pref_loss"], "self_pref_acc": st["pref_acc"]}
+        moving_now = moving(bt["tok"][:, P:])[:, :-1]
+        stuck = prop[:, P:-1, 5] > 0 if prop is not None else torch.zeros_like(lit)
+        mask = active & moving_now & ~stuck
+        went = bt["went"][:, P + 1:].float() * same_life if "went" in bt else torch.zeros_like(obj)
+        progress, hurt = ev[..., 1:].masked_fill(~active[..., None], 0.0).sum(1).unbind(-1)
+        died, stuck_share, active_share = (cut & active).any(1), stuck.float().mean(1), mask.float().mean(1)
+        went = went.masked_fill(~active, 0.0)
+        total = went.sum(1)
+        winner = (~died & (hurt == 0) & (stuck_share < 0.10) & (active_share >= 0.50) & (mask[:, T // 2:].float().mean(1) >= 0.50)
+                  & (((progress > 0) & (total >= 0)) | ((total >= 0.25) & (went[:, T // 2:].sum(1) >= 0))))
+        degraded = died | (stuck_share >= 0.25) | (active_share < 0.25)
+        loser = (obj == 0).all(1) & ~winner & (degraded | (hurt > 0) | ((progress <= 0) & (total <= 0)))
+        depth = bt["rung"][:, -1] if "rung" in bt else torch.zeros(B, device=h.device)
+        emb = Reader.see(bt["tok"][:, P]).float()
+        matched = (emb @ emb.T >= 0.45) | (depth[:, None] > depth[None, :]) | degraded[None, :]
+        pairs = winner[:, None] & loser[None, :] & (depth[:, None] >= depth[None, :]) & matched
+        strong = pairs & died[None, :]
+    ia, ib = torch.where(pairs)
+    if not len(ia):
+        return h.sum() * 0.0, {}
+    if len(ia) > 16:
+        keep = torch.linspace(0, len(ia) - 1, 16, device=h.device).long()
+        ia, ib = ia[keep], ib[keep]
+    y = 1.0 + strong[ia, ib].float()
+    with torch.autocast(h.device.type, enabled=False):
+        scores = net.pref_ens.score_clip_states(h[:, P:-1].detach().float(), mask)
+        loss, st = pref_ensemble_loss(net.pref_ens, scores[ia], scores[ib], y, label_smooth=0.10, weak_smooth=0.20)
+    stats = {"self_pref_loss": st["pref_loss"], "self_pref_acc": st["pref_acc"]}
+    if has_receipt:
+        stats.update(self_objective_pairs=len(ia), self_objective_acc=st["pref_acc"])
+    return loss, stats
 
 
 class Tape:

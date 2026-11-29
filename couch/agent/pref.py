@@ -612,6 +612,8 @@ class SelfOutcomePairs:
                         w_c = wp[int(top_idx[int(rng.integers(top_k))])]
                 else:
                     w_c = wp[int(rng.integers(len(wp)))]
+                if match_context and name == "prog_vs_passive" and float(w_c["_emb0"] @ l_c["_emb0"]) < 0.45:
+                    continue
                 if w_c is l_c:
                     continue
                 flip = bool(rng.random() < 0.5)

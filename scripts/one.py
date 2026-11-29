@@ -1053,29 +1053,14 @@ def learn(a):
                         fronts[k] += 1
                         jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k, "file": f"{tp.key}-{int(b)}-{int(at)}.npz"})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
-        if net.pref_ens is not None:
-            avail_tapes = [tp for tp in list(tapes.values()) + list(replay) if tp is not None and tp.t - tp.oldest > 24]
+        if net.pref_ens is not None and len(prefs) < 32:
+            avail_tapes = [tp for tp in list(tapes.values()) + replay if tp is not None and tp.t - tp.oldest > 24]
             if avail_tapes:
                 from couch.agent.pref import SelfOutcomePairs
-                sp_span = min(60, max(16, T // 3))
-                sp_gen = SelfOutcomePairs(span=sp_span, stride=max(10, sp_span // 2), seed=a.seed + updates)
-                new_sp, _ = sp_gen.generate_pairs(avail_tapes, n_pairs=96, max_per_tape=160, reader=reader, rng=rng)
-                if new_sp:
-                    # Universal H6 visual-context guard for prog_vs_passive: prevent easy early-stage
-                    # went>0 clips (e.g. safe foyer/corridor) from beating unrelated deeper-stage passive clips.
-                    filtered_sp = []
-                    for sp_item in new_sp:
-                        if sp_item.get("source") == "self:prog_vs_passive":
-                            ea = Reader.see(torch.as_tensor(sp_item["tok_a"][:1]))
-                            eb = Reader.see(torch.as_tensor(sp_item["tok_b"][:1]))
-                            if float((ea * eb).sum()) < 0.45:
-                                continue
-                        filtered_sp.append(sp_item)
-                    # Avoid overfitting on a tiny filtered pool: require >=16 diverse pairs (always keep genuine objective wins)
-                    if len(filtered_sp) >= 16:
-                        self_prefs_pool[:] = filtered_sp
-                    else:
-                        self_prefs_pool[:] = [sp_item for sp_item in filtered_sp if sp_item.get("source") == "self:obj_vs_other"]
+                span = min(60, max(16, T // 3))
+                sampler = SelfOutcomePairs(span=span, stride=max(10, span // 2), seed=a.seed + updates)
+                pairs, _ = sampler.generate_pairs(avail_tapes, n_pairs=96, max_per_tape=160, reader=reader, rng=rng)
+                self_prefs_pool[:] = pairs if len(pairs) >= 16 else [p for p in pairs if p["source"] == "self:obj_vs_other"]
 
     def state():
         out_st = {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
@@ -1167,24 +1152,17 @@ def learn(a):
                             l_pf = l_pf + 0.5 * l_way_pf
                             st_pf |= st_way_pf
                         has_teacher_prefs = len(prefs) >= 32 or sb_f is not None
-                        if self_prefs_pool:
-                            pool_use = [p for p in self_prefs_pool if p.get("source") == "self:obj_vs_other"] if has_teacher_prefs else self_prefs_pool
-                            if pool_use:
-                                sp_idx = rng.integers(len(pool_use), size=min(4, len(pool_use)))
-                                sp_picks = [pool_use[int(ii)] for ii in sp_idx]
-                                L_sp = min(min(len(p["tok_a"]) for p in sp_picks), min(len(p["tok_b"]) for p in sp_picks))
-                                sp_b = {k: torch.as_tensor(np.stack([p[k][-L_sp:] for p in sp_picks])).to(dev, non_blocking=True)
-                                        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
-                                sp_b["y"] = torch.as_tensor(np.array([p["y"] for p in sp_picks], np.float32)).to(dev, non_blocking=True)
-                                sp_b["names"] = [p.get("name", f"sp-{ii}") for ii, p in enumerate(sp_picks)]
-                                l_sp_pf, st_sp_pf = pref_loss(net, sp_b)
-                                l_pf = l_pf + 0.25 * l_sp_pf
-                                st_pf["self_tape_pref_acc"] = st_sp_pf["pref_acc"]
-                        if not has_teacher_prefs:
-                            l_sb_pf, st_sb_pf = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused)
-                            if st_sb_pf:
-                                l_pf = l_pf + 0.25 * l_sb_pf
-                                st_pf |= st_sb_pf
+                        if self_prefs_pool and not has_teacher_prefs:
+                            picks = [self_prefs_pool[i] for i in rng.integers(len(self_prefs_pool), size=min(4, len(self_prefs_pool)))]
+                            batch = {k: torch.as_tensor(v, device=dev) for k, v in prefs.pack(picks).items()}
+                            batch["names"] = [p["name"] for p in picks]
+                            tape_loss, tape_stats = pref_loss(net, batch)
+                            l_pf = l_pf + 0.25 * tape_loss
+                            st_pf["self_tape_pref_acc"] = tape_stats["pref_acc"]
+                        own_loss, own_stats = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused, objective_only=has_teacher_prefs)
+                        if own_stats:
+                            l_pf = l_pf + 0.25 * own_loss
+                            st_pf |= own_stats
                     if pb is not None and updates % 20 == 0:
                         st_pf.update(prefs.validate(net, dev))
                 loss = l_f + l_rl + l_pf + l_qm + l_ag
