@@ -46,8 +46,9 @@ def test_a_move_never_tried_is_tried_and_one_known_to_lose_is_not():
     assert all(tr.pick(3) == -1 for _ in range(50))
     tr.table["gain"][3, 1] = 1.0
     assert all(tr.pick(3) == 1 for _ in range(50))
-    tr.table["n"][:] = 0
+    tr.table["n"][:], tr.table["gain"][:] = 0, 0.0
     assert {tr.pick(3) for _ in range(200)} >= {0, 1, 2}
+    assert all(Trials(MOVES, BTN, 1, 41, 0, 1.0, 8).pick(3) == -1 for _ in range(50))
 
 
 def test_ordinary_play_is_a_window_with_no_move_tried_in_it():

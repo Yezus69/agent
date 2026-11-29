@@ -34,7 +34,7 @@ class Trials:
         self.rng = np.random.default_rng(seed)
         self.move, self.k, self.keep = np.full(n, -1), np.zeros(n, np.int64), np.zeros(n, np.int64)
         M = len(self.moves)
-        self.table = {"n": np.zeros((places, M)), "gain": np.zeros((places, M)), "sd": np.ones(places)}
+        self.table = {"n": np.full((places, M), 1e9), "gain": np.full((places, M), -1.0), "sd": np.ones(places)}
         self.cost = np.array([len(m[3]) / HORIZON for m in self.moves])
         self.back = np.array([toward(-stick_dir(c)[0], -stick_dir(c)[1], cells) if stick_dir(c)[2] else c for c in range(cells)])
 
