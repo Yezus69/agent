@@ -9,7 +9,7 @@ there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold ev
 **Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
 0 King stars, 0 grabs of the King; no network was kept, the lineage's latest is still leg 24's (`runs/lab/One-v7/20261127/leg24/learn/net.pt`). What binds is
 the learner: it ruins the policy the exam plays within half an hour, through one module's training (the quasimetric) and, less, through three running numbers
-of the planner's value scale; both are located, one remedy held on a fixed pool (the module's group at the trunk's learning rate), and neither is fixed. Disk: 36 GB free and a leg writes 30-48 GB, so no leg can launch until the owner frees space.**
+of the planner's value scale; both are located, one remedy held on a fixed pool (the module's group at the trunk's learning rate), and neither is fixed. Disk: 30 GB free and a leg writes 30-48 GB, so no leg can launch until the owner frees space.**
 The night's owner brief (D093): unify and upgrade, reduce complexity, merge the useful learnings into core, Star 1, play a person could not tell from a person's.
 What stands, each line measured by the session that wrote it (telemetry for evaluation only):
 - **The tree is 22% smaller and plays the same.** `couch/agent` + `scripts/one.py` + `train.sh`: 15,588 -> 12,077 lines (tests 10,830 -> 9,391). Tier 1
