@@ -59,7 +59,18 @@ What stands, each line measured by the session that wrote it (telemetry for eval
     the wall against the start net's 27 and the unfrozen run's 8. During learning the raw head's KL from the start was 0.10 with the head frozen as with it
     learning, and 0.03 with that group frozen. So neither a worsening fleet nor an empty pool is needed; what moves is what the head reads and what the
     frozen stack plays through, and those modules learn at 3e-4, three times the head's rate and thirty times the trunk's.
-BISECT2_BLOCK
+  - **On a fixed pool it is the quasimetric module.** Second round, one module left as loaded at a time (branch `v9-freeze`, env `ONE_FREEZE`; about 1,750 updates;
+    frozen play of each end net, 3,600 ticks). What separates all six runs is the mountain: bodies on the slope after the wall / climbs above 2,000, beside the
+    start net's 27 / 13. Module untrained: 21 / 7 (`--v-lr 0`, which froze it with the rest of its group) and 15 / 5 (it and its subgoal proposer alone).
+    Module trained: 8 / 2 (nothing frozen), 9 / 3 (policy head frozen), 2 / 1 (the planner's Q ensemble frozen), 0 / 0 (the world model and agency frozen).
+    Course visits do not separate them (35, 54 against 32, 42, 18, 16; the start net 49). The raw head's KL from the start at minute 13 was 0.038 with the
+    module left alone and 0.136-0.140 with the ensemble or the world model left alone. That module (`couch/agent/quasimetric.py`, 3.7M numbers) learns at
+    3e-4 under its own loss of about 19, adds its attempt memory to the state the policy head reads, and tilts the head's logits toward a goal; in every net
+    read the head and it had drifted against each other and cancelled only together. Each run is one run on one pool.
+LEG9_BLOCK
+  - *Seen on the way, not tested:* the learner's dormant-unit recycling (`recycle_dormant`, every 500 updates) zeroes the output weights of hidden units whose
+    MEAN activation over the last 40 s of batches is low; a unit that fires only in a rare place qualifies. It reset 18 and 13 of the policy head's 512 units
+    in ruined legs 5 and 6, 4 and 3 in legs 21 and 22.
   - *Neon's own legs were never read this way.* Legs 21-22, the last he kept, ran both actors without `--bold` and the explorer; `--epistemic-exp 3 --bold 2.5`
     came with leg 23 (his regression leg, R1037) and leg 24 ran 16 minutes. Leg 21's end net frozen (leg 22's C0, another session) climbed above 2,000 1.4-1.9
     times a body-hour against its start's 2.3-2.5 with course visits level.
