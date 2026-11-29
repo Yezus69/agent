@@ -2618,8 +2618,9 @@ def way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=None, n=16):
     ok = bt["lit"][:, P:-1].to(dev).reshape(-1)
     if paused is not None:
         ok = ok & ~torch.as_tensor(paused, device=dev, dtype=torch.bool)[:, P:-1].reshape(-1)
-    on_i = torch.nonzero(ok & (of < 0.35) & (sr >= 1.0), as_tuple=True)[0]
-    off_i = torch.nonzero(ok & (of > 0.65), as_tuple=True)[0]
+    on_i = torch.nonzero(ok & (of < 0.35) & (sr >= 2.0), as_tuple=True)[0]
+    off_i = torch.nonzero(ok & (of > 0.65) & (sr < 2.0), as_tuple=True)[0]
+    prog_i = torch.nonzero(ok & (sr >= 1.0), as_tuple=True)[0]
     ha_l, hb_l, y_l = [], [], []
     if len(on_i) >= 2 and len(off_i) >= 2:
         k = min(n, len(on_i), len(off_i))
@@ -2629,10 +2630,10 @@ def way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=None, n=16):
         ha_l.append(torch.where(flip[:, None], hw[ib], hw[ia]))
         hb_l.append(torch.where(flip[:, None], hw[ia], hw[ib]))
         y_l.append(torch.where(flip, torch.full((k,), -2.0, device=dev), torch.full((k,), 2.0, device=dev)))
-    if len(on_i) >= 4:
+    if len(prog_i) >= 4:
         m = n * 4
-        ia = on_i[torch.randint(len(on_i), (m,), device=dev)]
-        ib = on_i[torch.randint(len(on_i), (m,), device=dev)]
+        ia = prog_i[torch.randint(len(prog_i), (m,), device=dev)]
+        ib = prog_i[torch.randint(len(prog_i), (m,), device=dev)]
         diff = sr[ia] - sr[ib]
         keep = torch.nonzero(diff.abs() >= 2.0, as_tuple=True)[0][:n]
         if len(keep) >= 2:

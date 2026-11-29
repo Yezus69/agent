@@ -35,7 +35,7 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/lineage.sav"
   lineage_args=(--lineage "$run/lineage.sav")
 fi
-v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 1 --dream-v7 0}})
+v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 0 --dream-v7 0}})
 portfolio=${PORTFOLIO:-0}
 actor_exploit_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3 --bold 2.5 --frontier 0 --goal-steer 0.35)
 actor_explore_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 2 --frontier 0 --goal-steer 0.35)
