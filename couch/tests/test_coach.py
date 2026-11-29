@@ -44,7 +44,7 @@ def pend(store, name, kind, phi, read):
 
 
 def args(store, **kw):
-    return SimpleNamespace(**({"store": str(store), "game": "sm64", "model": "m", "effort": "low", "know": "medium", "max_weekly": 96, "n": 48, "kinds": "", "least": 0.0} | kw))
+    return SimpleNamespace(**({"store": str(store), "game": "sm64", "model": "m", "effort": "low", "know": "medium", "max_weekly": 96, "n": 48, "kinds": "", "least": 0.0, "split": 0, "at": "", "each": 12, "leap": 0} | kw))
 
 
 def test_at_the_cap_the_loop_asks_nothing_and_keeps_only_the_top_of_the_play_and_it_never_rewrites_the_ladder(tmp_path, monkeypatch):

@@ -321,7 +321,7 @@ def test_coach_snap_and_prefs_work_without_net_where_and_dry_run_makes_zero_llm_
     monkeypatch.setattr(coach, "frames", lambda shots, body, ticks: [np.zeros((240, 320, 3), np.uint8)] * len(ticks))
 
     # 1. snap runs cleanly via kNN Reader without loading net.where
-    a_snap = SimpleNamespace(run=str(run), store=str(store), device="cpu", seed=0, net="", every=20, screen=0, after=20, closes=0, edge=0.9, front_for=60, windows=0, mass=2, n=6, far=1, unsure=1, frontier=0)
+    a_snap = SimpleNamespace(run=str(run), store=str(store), device="cpu", seed=0, net="", every=20, screen=0, after=20, closes=0, edge=0.9, front_for=60, windows=0, mass=2, n=6, far=1, unsure=1, frontier=0, at="", each=12, leap=0)
     top = coach.snap(a_snap)
     assert top >= 2 and len(list((store / "pending").glob("*.npz"))) > 0
 
