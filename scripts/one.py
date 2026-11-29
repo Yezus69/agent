@@ -19,6 +19,8 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
+from couch.agent.trials import HORIZON, SURE, Ledger, Trials, arm_z, trial_loss
+from couch.configs import load as game_config
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
@@ -27,6 +29,7 @@ from couch.agent.one import (
 )
 
 GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
+PRIOR = 8.0
 
 
 def jsonl(path, row):
@@ -258,6 +261,11 @@ def _play(a):
     if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
         thompson_k = int(getattr(net.search.q_ens, "k_heads", 6))
         thompson_head = torch.randint(0, thompson_k, (n,), generator=gen, device=dev, dtype=torch.long)
+    if a.calm != 1.0 and not a.frozen:
+        raise SystemExit("--calm is for frozen play: a learning actor draws its pad from the policy's own odds")
+    if a.trials > 0 and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--trials is for learning actors only (H7: the trained agent plays its policy, never a move tried on purpose)")
+    trials = Trials(game_config(a.game).get("moves", []), game.BUTTONS, n, stick_n, a.seed + 211, a.trials, PLACES) if a.trials > 0 else None
     explorer = None
     ep_mode = int(getattr(a, "epistemic_exp", 0))
     if ep_mode:
@@ -568,6 +576,8 @@ def _play(a):
                         acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
+            if a.calm != 1.0:
+                lg = tempered(lg, torch.full((n,), a.calm, device=dev, dtype=lg.dtype), stick_n=net.stick_n, stick_scale=1.0)
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
@@ -588,8 +598,12 @@ def _play(a):
                     acc["ep_detours"] += int(exp_info["detour_active"].sum())
                 if "entity_probe_active" in exp_info:
                     acc["ep_entity_probes"] += int(exp_info["entity_probe_active"].sum())
+            opt = np.zeros(n, np.int8)
+            if trials is not None and trials.moves:
+                hp, fresh, mu_play, opt = trials.step(lit & ~paused_np & ~first_np & ~stuck, ladder.at, prev_pad, hp, fresh, mu_play, net.na, DRAWN, HELD)
+                acc["trials"] += int((opt > 0).sum())
             s_mu_f = mu_play[:, net.na]
-            prev_forced = (np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)
+            prev_forced = ((np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)) & (opt == 0)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             if stuck.any():
                 env.restart(stuck)
@@ -613,7 +627,7 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), opt)
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -651,6 +665,8 @@ def _play(a):
                                 hot = heat(got["seen"], a.bold)
                             if ep_mode == 3:
                                 hot_rare = heat(got["seen"], 2.0)
+                        if trials is not None and got.get("trials") is not None:
+                            trials.table = got["trials"]
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -664,7 +680,7 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"],
-                       "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
+                       "wm_plan": acc["wm_plan"], "trials": acc["trials"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
                        "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
                        "plan_explore": int(thompson_head is not None),
@@ -705,8 +721,9 @@ def _play(a):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, prio_frac=0.25):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, prio_frac=0.25, paid=None):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
+        self.paid = paid
         self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
         self.prio_frac = float(prio_frac)
         from couch.agent.pref import ReplayPriorityScorer
@@ -754,10 +771,11 @@ class Loader:
         r = min(int(round(B * self.share)), B - k - f - 1) if self.replay else 0
         n_live = B - k - f - r
         prio_picks = self._pick_prioritized(max(1, int(round(n_live * getattr(self, "prio_frac", 0.0))))) if (live and getattr(self, "prio_frac", 0.0) > 0 and n_live > 1 and hasattr(self, "prio_bank")) else []
-        n_rem = n_live - len(prio_picks)
+        paid_picks = self.paid(max(1, n_live // 6), T, P) if (self.paid is not None and live and n_live > 2) else []
+        n_rem = n_live - len(prio_picks) - len(paid_picks)
         picks = (self.pick(live, n_rem) if n_rem > 0 else []) if live else None
         if picks is not None:
-            picks = list(picks) + prio_picks
+            picks = list(picks) + prio_picks + paid_picks
         old = self.pick(self.replay, r) if r > 0 else []
         if picks is None or old is None:
             return None
@@ -870,6 +888,20 @@ def learn(a):
     if len(seen) < PLACES:
         seen = np.pad(seen, (0, PLACES - len(seen)))
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in (s0.get("cursors") or {}).items()})
+    moves = [m["name"] for m in game_config(a.game).get("moves", [])]
+    ledger, tried, bank = Ledger(PLACES, len(moves), s0.get("ledger") if s0.get("moves") == moves else None), {}, collections.deque(maxlen=4096)
+    hint = np.zeros((PLACES, len(moves)))
+
+    def paid(k, T, P):
+        z, out = arm_z(ledger.table()), []
+        for _ in range(4 * k):
+            if len(out) >= k or not bank:
+                break
+            tp, b, at, p, m = bank[int(rng.integers(len(bank)))]
+            s = at - int(rng.integers(8, T - HORIZON - 16))
+            if z[p, m] > SURE and tp.live(s - P) and s + T + 1 <= int(tp.ready()[b]):
+                out.append((tp, b, s))
+        return out
     replay = [Tape(p) for p in a.replay]
     for tp in replay:
         if not tp.native or tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
@@ -930,6 +962,23 @@ def learn(a):
                         fronts[k] += 1
                         jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k, "file": f"{tp.key}-{int(b)}-{int(at)}.npz"})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
+            if moves:
+                seen_to = tried.setdefault(tp.key, np.full(tp.n, tp.oldest, np.int64))
+                for b in range(tp.n):
+                    seen_to[b], won = ledger.scan(tp, max(int(seen_to[b]), tp.oldest), int(hi[b]), b)
+                    bank.extend((tp, b, at, p, m) for at, p, m in won)
+        f_tries = pool / "places" / "tries.json"
+        if moves and f_tries.exists():
+            try:
+                asked = json.load(open(f_tries))
+                hint[:] = 0.0
+                if places.goal is not None and asked.get("goal") == places.goal[0] and tuple(asked.get("ladder", ())) == tuple(places.goal[1]):
+                    for row in asked["tries"]:
+                        for name in row["moves"]:
+                            if name in moves and 0 < int(row["place"]) < PLACES:
+                                hint[int(row["place"]), moves.index(name)] = 1.0
+            except (OSError, ValueError, KeyError):
+                pass
         if net.pref_ens is not None:
             avail_tapes = [tp for tp in list(tapes.values()) + list(replay) if tp is not None and tp.t - tp.oldest > 24]
             if avail_tapes:
@@ -956,14 +1005,21 @@ def learn(a):
 
     def state():
         out_st = {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
-                  "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal, "home": home}
+                  "budget": budget, "cursors": cursors, "learner_wall_seconds": s0.get("learner_wall_seconds", 0.0) + time.time() - t0, "stepped": stepped, "seen": seen, "ladder": places.goal, "home": home,
+                  "ledger": ledger.s, "moves": moves}
         if net.cfg.get("init_seed") is None:
             out_st["init_params"] = {k: opt.init_params[p].detach().cpu() for k, p in named.items() if p in opt.init_params}
         return out_st
 
+    def told():
+        t = ledger.table()
+        flagged = hint.any(1, keepdims=True)
+        before = np.where(hint > 0, t["sd"][:, None], np.where(flagged, -t["mean0"][:, None], -t["sd"][:, None]))
+        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * before) / (t["n"] + PRIOR), "sd": t["sd"]}
+
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
-                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)], "seen": seen.tolist(), "home": home}, pool / "policy.pt")
+                 "readable": [int(k) for k in np.flatnonzero(places.files >= NAMED)], "seen": seen.tolist(), "home": home, "trials": told() if moves else None}, pool / "policy.pt")
 
     t0 = t_pub = t_log = t_keep = time.time()
     if s0.get("ladder") is not None:
@@ -971,7 +1027,7 @@ def learn(a):
     pub()
     scan()
     t_scan = time.time()
-    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare)
+    loader = Loader(tapes, kept, front, rng, B, T, P, replay=replay, share=a.replay_share, seen=seen, rare=a.rare, paid=paid if moves else None)
     acc, acc_n, cnt = collections.Counter(), collections.Counter(), 0
     try:
         while not (run / "STOP").exists() and not (a.minutes and time.time() - t0 >= a.minutes * 60) and not (a.updates and updates >= a.updates):
@@ -1080,7 +1136,8 @@ def learn(a):
                             if v_cnt > 0:
                                 prefs.val_acc = v_accs / v_cnt
                                 st_pf["pref_val_acc"] = prefs.val_acc
-                loss = l_f + l_rl + l_pf + l_qm + l_ag
+                    l_tr, st_tr = trial_loss(q_out["lg"], bt, P, ledger.table(), net.stick_n, net.nb) if moves else (0.0, {})
+                loss = l_f + l_rl + l_pf + l_qm + l_ag + l_tr
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -1102,7 +1159,7 @@ def learn(a):
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
                     st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
                     # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_pf | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_pf | st_qm | st_ag | st_tr | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -1118,7 +1175,8 @@ def learn(a):
                 t_keep = now
             if now - t_log >= a.log_every:
                 row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
+                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist(),
+                       "tried": int(ledger.s["n"].sum()), "tried_paid": len(bank)} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, acc_n, cnt, t_log = collections.Counter(), collections.Counter(), 0, now
@@ -1167,6 +1225,8 @@ def args(argv=None):
     g.add_argument("--plan-explore", type=int, default=0, help="learning actors only: 1 uses pure Osband Bootstrapped Thompson Sampling inside GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
+    g.add_argument("--calm", type=float, default=1.0, help="frozen play only: the temperature the pad is drawn at; under 1 the trained agent plays what its policy is sure of and leaves out the presses it gives a few percent to")
+    g.add_argument("--trials", type=float, default=0.0, help="learning actors only: the chance a tick that a body starts one of the manual's moves on purpose (couch/configs/<game>.yaml moves), chosen by what the fleet's ledger says each move did at this place")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
     g = ap.add_argument_group("learner")

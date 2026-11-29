@@ -7,7 +7,7 @@
 # (PLACES=dir for another), every run's learner fits the place reading on; frontier clips the teacher confirmed live in runs/core/one/front (FRONT=dir), rehearsed
 # by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
 # frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
-# SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
+# SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); every learning actor tries the manual's moves on purpose (--trials TRIALS, couch/agent/trials.py); Actor 0 keeps the planner's own exploration as well and Actors 1+ play as the exam does, so trials are read on both; ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
 # Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
@@ -35,7 +35,8 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   lineage_args=(--lineage "$run/lineage.sav")
 fi
 v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1}})
-actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3 --bold 2.5 --goal-steer 0.35)
+actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --goal-steer 0.35 --trials ${TRIALS:-0.02})
+actor_plain_defaults=(--plan 1.0 --goal-steer 0.35 --trials ${TRIALS:-0.02})
 control_defaults=(--plan 1.0 --goal-steer 0.35)
 echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
@@ -47,7 +48,7 @@ envs=${ENVS:-64}; shards=${SHARDS:-16}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
-    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" $([ "$i" = 0 ] && echo "${actor_defaults[@]}" || echo "${actor_plain_defaults[@]}") ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8

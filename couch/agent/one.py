@@ -62,7 +62,7 @@ def fields_for(stick_n=STICK, n_buttons=NB, n_sc=NSC):
         "m": ((NMEM,), np.float16), "sc": ((n_sc,), np.float16), "ev": ((len(EVENTS),), np.float16),
         "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_),
         "fresh": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16),
-        "rung": ((), np.int8), "top": ((), np.int8),
+        "rung": ((), np.int8), "top": ((), np.int8), "opt": ((), np.int8),
     }
 
 
@@ -176,6 +176,8 @@ def eff_buttons(bt, nb):
     if mu is not None and mu.shape[-1] > nb:
         s = mu[..., -1].float()
         is_f = torch.isfinite(s) & forced(s)
+        if "opt" in bt:
+            is_f = is_f & (bt["opt"] == 0)
         btns = btns * (~is_f)[..., None].to(btns.dtype)
     return btns
 
@@ -2659,9 +2661,9 @@ class Tape:
             self.went[a % self.c, i] = np.float16(float(self.went[a % self.c, i]) - gain)
         return max(gain, 0.0)
 
-    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0):
+    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0, opt=0):
         k = t % self.c
-        self.went[k], self.rung[k], self.top[k] = went, rung, top
+        self.went[k], self.rung[k], self.top[k], self.opt[k] = went, rung, top, opt
         self.ok[k] &= received
         self.tok[k], self.pad[k], self.mu[k], self.m[k], self.sc[k], self.first[k], self.lit[k], self.fresh[k], self.lid[k], self.since[k] = tok, pad, mu, m, sc, first, lit, fresh, lid, since
         self.head[1:] = t + 1 if settled is None else settled
@@ -2677,7 +2679,7 @@ def left_pad(win, L, still_cell=STILL):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top"):
+        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top", "opt"):
             fill[:] = 0
         elif k == "cut":
             fill[:] = True
