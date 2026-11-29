@@ -63,7 +63,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
                             acc[dk].append(st[dk])
                 for k in OUTCOMES:
                     if f"o_{k}" in st:
-                        told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * st["o_pairs"], told[arm][k][1] + st[f"o_{k}_rate"] * st["o_pairs"], told[arm][k][2] + st["o_pairs"]]
+                        n_known = st[f"o_{k}_n"]
+                        told[arm][k] = [told[arm][k][0] + st[f"o_{k}"] * n_known, told[arm][k][1] + st[f"o_{k}_rate"] * n_known, told[arm][k][2] + n_known]
                 for k, x in st.items():
                     if k in f[arm]:
                         f[arm][k][0] += x * st["f_pairs"]

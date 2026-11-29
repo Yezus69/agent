@@ -438,6 +438,7 @@ class GumbelPlanner(nn.Module):
             self._fast_qm_reach = None
             self._fast_qm_alpha = None
             self._fast_qm_scale = None
+        self._step_hazards = bool(getattr(self.net, "step_hazards", False))
         death_idx = OUTCOMES.index("death")
         self._fast_out_w = self.net.out.weight[death_idx : death_idx + 1].detach().to(device=dev, dtype=dtype).contiguous()
         self._fast_out_b = self.net.out.bias[death_idx : death_idx + 1].detach().to(device=dev, dtype=dtype).contiguous()
@@ -469,35 +470,29 @@ class GumbelPlanner(nn.Module):
             y = y + self._fast_roll_go(F.silu(self._fast_roll_gs(s) * g_a))
         return self._fast_roll_n(y) if self._fast_roll_n is not None else y
 
-    def _roll_const_fast(self, a_const: torch.Tensor, s_init: torch.Tensor, steps: int) -> torch.Tensor:
+    def _roll_const_fast(self, a_const, s_init, steps):
         if self._fast_roll_cell is None:
-            a_seq = a_const.unsqueeze(0).repeat(steps, 1, 1)
+            a_seq = a_const.unsqueeze(0).expand(steps, -1, -1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
-                _, s_out = self._fast_gru(a_seq, s_init.unsqueeze(0).contiguous())
-            return s_out[0]
-        ga_a = self._fast_roll_ga(a_const) if self._fast_roll_go is not None else None
-        s = s_init
-        for _ in range(steps):
-            s = self._roll_step_fast(a_const, s, ga_a)
-        return s
-
-    def _roll_tap_fast(self, a_tap: torch.Tensor, a_rel: torch.Tensor, s_init: torch.Tensor, steps: int, tap_steps: int) -> torch.Tensor:
-        t_k = max(1, min(int(tap_steps), int(steps)))
-        if t_k >= steps:
-            return self._roll_const_fast(a_tap, s_init, steps)
-        if self._fast_roll_cell is None:
-            a_seq = torch.cat([a_tap.unsqueeze(0).repeat(t_k, 1, 1), a_rel.unsqueeze(0).repeat(steps - t_k, 1, 1)], dim=0)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                _, s_out = self._fast_gru(a_seq, s_init.unsqueeze(0).contiguous())
-            return s_out[0]
-        ga_t = self._fast_roll_ga(a_tap) if self._fast_roll_go is not None else None
-        ga_r = self._fast_roll_ga(a_rel) if self._fast_roll_go is not None else None
-        s = s_init
-        for k in range(steps):
-            s = self._roll_step_fast(a_tap if k < t_k else a_rel, s, ga_t if k < t_k else ga_r)
-        return s
+                path, final = self._fast_gru(a_seq, s_init.unsqueeze(0).contiguous())
+            s = final[0]
+        else:
+            ga_a = self._fast_roll_ga(a_const) if self._fast_roll_go is not None else None
+            s = s_init
+            states = []
+            for _ in range(steps):
+                s = self._roll_step_fast(a_const, s, ga_a)
+                states.append(s)
+            path = torch.stack(states) if self._step_hazards and self.cfg.use_continuation else None
+        if not self.cfg.use_continuation:
+            cont = s.new_ones(s.shape[0], dtype=torch.float32)
+        elif self._step_hazards:
+            logits = F.linear(path, self._fast_out_w, self._fast_out_b).float().squeeze(-1)
+            cont = F.logsigmoid(-logits).sum(0).exp()
+        else:
+            cont = 1.0 - F.linear(s, self._fast_out_w, self._fast_out_b).float().squeeze(-1).sigmoid()
+        return s, cont
 
     def _build_root_candidates(
         self,
@@ -720,6 +715,7 @@ class GumbelPlanner(nn.Module):
         s_k: torch.Tensor,
         s_0: torch.Tensor,
         *,
+        cont: torch.Tensor,
         sc: torch.Tensor | None = None,
         use_guess: bool = True,
         r_acc: torch.Tensor | None = None,
@@ -741,11 +737,6 @@ class GumbelPlanner(nn.Module):
         Returns `(q_score, q_mean, q_std, guess_std, goal_bonus)`, all fp32 `[M]`.
         """
         cfg = self.cfg
-        cont = (
-            (1.0 - torch.sigmoid(F.linear(s_k, self._fast_out_w, self._fast_out_b).float().squeeze(-1))).clamp(0.0, 1.0)
-            if cfg.use_continuation
-            else torch.ones(s_k.shape[0], device=s_k.device, dtype=torch.float32)
-        )
         g_std = (
             fused_guess_std(s_k, self._fast_gw)
             if (use_guess and self._fast_gw is not None)
@@ -845,7 +836,7 @@ class GumbelPlanner(nn.Module):
         M1 = N * k1
         a1_flat = act1.reshape(M1, self.na)
         s0_p1_flat = s0[:, None].expand(N, k1, self.r_dim).reshape(M1, self.r_dim).contiguous()
-        s8_flat = self._roll_const_fast(a1_flat, s0_p1_flat, cfg.h_ply1)
+        s8_flat, cont1 = self._roll_const_fast(a1_flat, s0_p1_flat, cfg.h_ply1)
         sc_p1 = None if sc is None else sc[:, None].expand(N, k1, -1).reshape(M1, -1)
 
         # Fuse root + Ply-1 quasimetric encode & distance into a single batched GPU pass (saves ~34 tiny kernels!)
@@ -863,7 +854,7 @@ class GumbelPlanner(nn.Module):
             prog1_pre = (d0_root[:, None] - d_cat[:, 1:]).reshape(M1)
 
         q1_pess, q1_mean, q1_std, g1_std, gb1 = self._score_latents_fast(
-            s8_flat, s0_p1_flat, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1,
+            s8_flat, s0_p1_flat, cont=cont1, sc=sc_p1, use_guess=True, disc=cfg.gamma ** cfg.h_ply1,
             n_bodies=N, n_leaves=k1, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
             prog_pre=prog1_pre, head_idx=head_idx,
         )
@@ -940,12 +931,15 @@ class GumbelPlanner(nn.Module):
         M2 = N * k_keep_eff * k2
         a2_flat = act2.reshape(M2, self.na)
         s8_in_flat = s8_k[:, :, None].expand(N, k_keep_eff, k2, self.r_dim).reshape(M2, self.r_dim).contiguous()
-        s16 = self._roll_const_fast(a2_flat, s8_in_flat, cfg.h_ply2)  # [M2, ROLL]
+        s16, cont2 = self._roll_const_fast(a2_flat, s8_in_flat, cfg.h_ply2)
+        if self._step_hazards:
+            survived_first = cont1.view(N, k1).gather(1, keep_idx)
+            cont2 = cont2 * survived_first[:, :, None].expand(-1, -1, k2).reshape(-1)
         s0_p2 = s0[:, None, None].expand(N, k_keep_eff, k2, self.r_dim).reshape(M2, self.r_dim)
         sc_p2 = None if sc is None else sc[:, None, None].expand(N, k_keep_eff, k2, -1).reshape(M2, -1)
 
         q2_pess, q2_mean, q2_std, g2_std, gb2 = self._score_latents_fast(
-            s16, s0_p2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2),
+            s16, s0_p2, cont=cont2, sc=sc_p2, use_guess=True, disc=cfg.gamma ** (cfg.h_ply1 + cfg.h_ply2),
             n_bodies=N, n_leaves=k_keep_eff * k2, u0_root=u0_root, d0_root=d0_root, g_root=g_root, gw_root=gw_root,
             head_idx=head_idx,
         )
@@ -1355,7 +1349,7 @@ def world_model_calibration_loss(
     v_adv_mid: torch.Tensor,
     r_cum_end: torch.Tensor,
     v_adv_end: torch.Tensor,
-    out_targets: torch.Tensor,
+    out_targets: torch.Tensor | None = None,
     *,
     roll_init: dict[str, torch.Tensor] | None = None,
     cql_weight: float = 0.05,
@@ -1452,8 +1446,9 @@ def world_model_calibration_loss(
     if roll_init is not None and anchor_weight > 0.0:
         l_anchor = sum((p - roll_init[n]).square().mean() for n, p in net.named_parameters() if n in roll_init)
 
-    n_out = out_targets.shape[-1]
-    l_out = F.binary_cross_entropy_with_logits(net.out(s_end.detach()).float()[:, :n_out], out_targets.float())
+    l_out = s_end.new_zeros(()) if out_targets is None else F.binary_cross_entropy_with_logits(
+        net.out(s_end.detach()).float()[:, :out_targets.shape[-1]], out_targets.float()
+    )
     delta_g = (h_end.float() - h_anc.float()) @ net.guess_view
     if net.training and float(net.guess_scale) <= 1e-6 and delta_g.numel() > 8:
         with torch.no_grad():
@@ -1464,22 +1459,9 @@ def world_model_calibration_loss(
     g_pred = guessed(net, s_end.detach().float())
     l_guess = ((g_pred - turned[:, None]).square().mean(-1) * bmask_g).sum() / bmask_g.sum().clamp(min=1.0)
 
-    with torch.no_grad():
-        s_2p = s0.detach()
-        p1_len = max(1, min(mid_step, H - 1))
-        a_p1 = encode_pad(pads[:, 0], stick_n, n_buttons).to(s_2p.dtype)
-        a_p2 = encode_pad(pads[:, p1_len], stick_n, n_buttons).to(s_2p.dtype)
-        for k in range(H):
-            s_2p = _roll_step(net, s_2p, a_p1 if k < p1_len else a_p2)
-            if k == p1_len - 1:
-                s_2p_mid = s_2p
-        s_2p_end = s_2p
-
     bmask_q = (torch.rand(M, q_ens.k_heads, device=dev, generator=gen) < bootstrap_p).float()
     p_mid = q_ens(s_mid.detach(), s0.detach())
     p_end = q_ens(s_end.detach(), s0.detach())
-    p_2p_mid = q_ens(s_2p_mid, s0.detach())
-    p_2p_end = q_ens(s_2p_end, s0.detach())
     rm_t = r_cum_mid[:, None].expand(-1, q_ens.k_heads)
     vm_t = v_adv_mid[:, None].expand(-1, q_ens.k_heads)
     re_t = r_cum_end[:, None].expand(-1, q_ens.k_heads)
@@ -1490,13 +1472,7 @@ def world_model_calibration_loss(
         + F.smooth_l1_loss(p_end[..., 0], re_t, reduction="none")
         + F.smooth_l1_loss(p_end[..., 1], ve_t, reduction="none")
     )
-    l_q_2ply = (
-        F.smooth_l1_loss(p_2p_mid[..., 0], rm_t, reduction="none")
-        + F.smooth_l1_loss(p_2p_mid[..., 1], vm_t, reduction="none")
-        + F.smooth_l1_loss(p_2p_end[..., 0], re_t, reduction="none")
-        + F.smooth_l1_loss(p_2p_end[..., 1], ve_t, reduction="none")
-    )
-    l_q = ((0.6 * l_q_full + 0.4 * l_q_2ply) * bmask_q).sum() / bmask_q.sum().clamp(min=1.0)
+    l_q = (l_q_full * bmask_q).sum() / bmask_q.sum().clamp(min=1.0)
 
     l_cql = torch.zeros((), device=dev)
     if s_ood is not None and cql_weight > 0.0:

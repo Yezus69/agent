@@ -20,7 +20,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
-    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_REDRAW_BIAS, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
@@ -194,7 +194,7 @@ class Archive:
         self.writer.close()
 
 
-def play(a):
+def check_actor(a):
     pool = Path(a.pool) if a.pool else None
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
@@ -206,6 +206,10 @@ def play(a):
         raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
     if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
         raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
+
+
+def play(a):
+    check_actor(a)
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -249,16 +253,7 @@ def _play(a):
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.follow and (not a.frozen or pool is not None or a.reader_from):
         raise SystemExit("--follow is for a frozen actor outside the pool: it plays the learning net as a control plays, and nothing it plays reaches the learner")
-    if a.hints and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
-    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
-    if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
-    if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
+    check_actor(a)
     thompson_head = None
     thompson_k = 0
     if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
@@ -308,6 +303,7 @@ def _play(a):
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_ev = np.zeros((n, len(EVENTS)), np.float32)
+    attempt = np.zeros(n, np.int32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
     prev_forced = np.zeros(n, bool)
     hist = np.zeros((n, EFF, nb), np.float32)
@@ -472,6 +468,7 @@ def _play(a):
                 if tape is not None and tape.end(row, t, i) and row < t:
                     acc["death_charge"] += tape.charge(row, start[i], i)
                 end(i, "death")
+            attempt = np.where(first_np, 0, attempt + died)
             ev_tick = np.zeros((n, len(EVENTS)), np.float32)
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)
@@ -516,66 +513,33 @@ def _play(a):
             if a.plan > 0:
                 plan_m = lit & ~paused_np & ~first_np
                 if plan_m.any():
-                    use_cg_all = bool(net.search is not None and a.rt and a.frozen and half)
-                    if use_cg_all:
-                        held_t = torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long)
-                        with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                            lg_p, p_info = net.plan(h_now, lg, th, blk_streak=cache.blk_streak, sc=None,
-                                                    spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan,
-                                                    enable_cg=True, held_stick=held_t,
-                                                    goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None,
-                                                    agency_info=agency_out)
-                        pm_t = torch.as_tensor(plan_m, device=dev, dtype=torch.bool)
-                        lg = lg.clone()
-                        lg[:, :net.na] = torch.where(pm_t[:, None], lg_p[:, :net.na].to(lg.dtype), lg[:, :net.na])
-                        if "need_sw" in p_info:
-                            need_sw = pm_t & p_info["need_sw"]
-                        else:
-                            since_t = torch.as_tensor(since, device=dev)
-                            haz = p_info.get("haz_pi")
-                            need_sw = pm_t & (((p_info["kl_shift"] > 0.45) & (since_t >= 6)) | ((haz > 0.12) if haz is not None else False))
-                        if need_sw.any():
-                            lg[need_sw, net.na] += 1.8
-                            plan_sw_m = need_sw.cpu().numpy()
-                        acc["wm_plan"] += int(need_sw.sum())
-                    else:
-                        idx_p = torch.as_tensor(np.flatnonzero(plan_m), device=dev, dtype=torch.long)
-                        held_p = torch.as_tensor(prev_pad[plan_m, 0], device=dev, dtype=torch.long)
-                        sc_p = None if net.search is not None else torch.as_tensor(sc[plan_m], device=dev)
-                        sp_p = None if cache.last_spatial is None else (
-                            cache.last_spatial[0][idx_p],
-                            None if cache.last_spatial[1] is None else cache.last_spatial[1][idx_p],
-                        )
-                        goal_p = None if active_goal is None else active_goal[idx_p]
-                        agency_p = None if agency_out is None else {
-                            "blocked_dir": agency_out.blocked_dir[idx_p],
-                            "obstacle_score": agency_out.obstacle_score[idx_p],
-                        }
-                        head_p = None if thompson_head is None else thompson_head[idx_p]
-                        g_scale = float(a.gumbel_scale) if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 else None
-                        with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                            lg_p, p_info = net.plan(h_now[idx_p], lg[idx_p], th, blk_streak=cache.blk_streak[idx_p],
-                                                    w_v=0.6 * a.plan, w_haz=8.0 * a.plan, sc=sc_p,
-                                                    spatial=sp_p, action_mask=action_mask, plan_scale=a.plan,
-                                                    held_stick=held_p, goal=goal_p,
-                                                    goal_weight=a.goal_steer if goal_p is not None else None,
-                                                    agency_info=agency_p,
-                                                    head_idx=head_p, gumbel_scale=g_scale,
-                                                    gen=gen if g_scale is not None else None)
-                        lg = lg.clone()
-                        lg[idx_p, :net.na] = lg_p[:, :net.na].to(lg.dtype)
-                        if "need_sw" in p_info:
-                            need_sw = p_info["need_sw"]
-                        else:
-                            since_p = torch.as_tensor(since[plan_m], device=dev)
-                            haz = p_info.get("haz_pi")
-                            need_sw = ((p_info["kl_shift"] > 0.45) & (since_p >= 6)) | ((haz > 0.12) if haz is not None else False)
-                        if need_sw.any():
-                            hit = idx_p[need_sw]
-                            lg[hit, net.na] += 1.8
-                            plan_sw_m = np.zeros(n, bool)
-                            plan_sw_m[hit.cpu().numpy()] = True
-                        acc["wm_plan"] += int(need_sw.sum())
+                    graph = bool(net.search is not None and a.rt and a.frozen and half)
+                    ids = slice(None) if graph else torch.as_tensor(np.flatnonzero(plan_m), device=dev)
+                    active = torch.as_tensor(plan_m, device=dev)[ids]
+                    prior = lg[ids]
+                    sp = None if cache.last_spatial is None else tuple(x[ids] if x is not None else None for x in cache.last_spatial)
+                    ag = None if agency_out is None else {k: getattr(agency_out, k)[ids] for k in ("blocked_dir", "obstacle_score")}
+                    goal = None if active_goal is None else active_goal[ids]
+                    noise = a.gumbel_scale if a.gumbel_scale > 0 else None
+                    with torch.autocast(dev.type, torch.bfloat16, enabled=half):
+                        planned, info = net.plan(
+                            h_now[ids], prior, th, blk_streak=cache.blk_streak[ids], sc=sc_t[ids] if net.search is None else None,
+                            w_v=0.6 * a.plan, w_haz=8.0 * a.plan, spatial=sp, action_mask=action_mask, plan_scale=a.plan,
+                            enable_cg=graph, held_stick=pad_t[ids, 0].long(), goal=goal, goal_weight=a.goal_steer if goal is not None else None,
+                            agency_info=ag, head_idx=None if thompson_head is None else thompson_head[ids],
+                            gumbel_scale=noise, gen=gen if noise is not None else None)
+                    need = info.get("need_sw")
+                    if need is None:
+                        need = (info["kl_shift"] > 0.45) & (torch.as_tensor(since, device=dev)[ids] >= 6)
+                        if info.get("haz_pi") is not None:
+                            need |= info["haz_pi"] > 0.12
+                    need = need & active
+                    lg = lg.clone()
+                    lg[ids, :net.na] = torch.where(active[:, None], planned[:, :net.na].to(lg.dtype), prior[:, :net.na])
+                    lg[ids, net.na] = prior[:, net.na] + PLAN_REDRAW_BIAS * need
+                    plan_sw_m = np.zeros(n, bool)
+                    plan_sw_m[slice(None) if graph else plan_m] = need.cpu().numpy()
+                    acc["wm_plan"] += int(plan_sw_m.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if hints is not None:
@@ -588,6 +552,7 @@ def _play(a):
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             mu_play = probs(lg, net.floor, net.stick_n).cpu().numpy()
+            switch_p = mu_play[:, net.na].copy()
             if plan_sw_m is not None:
                 mu_play[plan_sw_m, net.na] = PLAN_SW
             if explorer is not None:
@@ -603,6 +568,7 @@ def _play(a):
                 if "entity_probe_active" in exp_info:
                     acc["ep_entity_probes"] += int(exp_info["entity_probe_active"].sum())
             s_mu_f = mu_play[:, net.na]
+            switch_p = np.where(np.abs(s_mu_f - DRAWN) < 1e-3, 1.0, np.where(np.abs(s_mu_f - HELD) < 1e-3, 0.0, switch_p))
             prev_forced = (np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             if stuck.any():
@@ -614,7 +580,6 @@ def _play(a):
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
                 ev_tick[i, channel] += amount
-            prev_ev = ev_tick
             sent = env.submitted_sequences() if a.rt and tape is not None else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
@@ -627,7 +592,8 @@ def _play(a):
                 if sent is not None:
                     received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p)
+            prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -1013,10 +979,6 @@ def learn(a):
                         bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
                         acc["far_windows"] += float(far.sum())
                         acc_n["far_windows"] += 1
-                    if not bt["pg"].all():
-                        odds = bt["mu"][:, P:P + T].clone()
-                        odds[~bt["pg"]] = ref_odds[~bt["pg"]].to(odds.dtype)
-                        bt["mu"][:, P:P + T] = torch.where((bt["pg"] | bt["rp"])[:, None, None], bt["mu"][:, P:P + T], odds)
                     h, views, prop, sp = unroll(net, bt, P, views=True, return_prop=True, return_spatial=True)
                     taped = bt["went"][:, P + 1:].float()
                     bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused, sim=sim_r if reader is not None else None)
@@ -1108,6 +1070,7 @@ def learn(a):
                     norms = [agc_clip_(g, clip_factor=a.agc, eps=0.1, max_group_norm=10.0) for g in groups[:4]]
                     g_dual = float(torch.nn.utils.clip_grad_norm_(groups[4], 5.0)) if groups[4] else 0.0
                     opt.step()
+                    net.step_hazards.fill_(True)
                     net.dual.clamp_()
                     with torch.no_grad():
                         for pe, pn in zip(ema.parameters(), net.parameters(), strict=True):
@@ -1211,7 +1174,7 @@ def args(argv=None):
     g.add_argument("--updates", type=int, default=0)
     g.add_argument("--lr", type=float, default=1e-5)
     g.add_argument("--pi-lr", type=float, default=1e-4)
-    g.add_argument("--v-lr", type=float, default=3e-4)
+    g.add_argument("--v-lr", type=float, help="defaults to the trunk learning rate")
     g.add_argument("--dual-lr", type=float, default=1e-2)
     g.add_argument("--wd", type=float, default=1e-2)
     g.add_argument("--agc", type=float, default=0.1)
@@ -1225,7 +1188,10 @@ def args(argv=None):
     g.add_argument("--keep-min", type=float, default=30.0)
     g.add_argument("--spo-eps", type=float, default=0.2, help="SPO symmetric trust-region epsilon")
     g.add_argument("--btn-rest-min", type=float, default=0.005, help="minimum floor for per-state A<=0 resting-hand Bernoulli KL prior")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.v_lr is None:
+        a.v_lr = a.lr
+    return a
 
 
 if __name__ == "__main__":
