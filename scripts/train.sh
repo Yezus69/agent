@@ -1,6 +1,7 @@
 #!/bin/bash
 # Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
 set -eu
+train() {
 cd "$(dirname "$0")/.."
 run=$1; ck=$2; minutes=$3; actors=${4:-2}; shift $(( $# < 4 ? $# : 4 ))
 py=~/venvs/gpu/bin/python
@@ -112,3 +113,5 @@ elif '$game' == 'doom' and Path('$run/doom_eval.jsonl').exists():
         r = json.loads(line)
         print(json.dumps({k: r.get(k) for k in ('run', 'body_hours', 'lives', 'frags_per_bh', 'pos_frags_per_bh', 'suicides_per_bh', 'kills_per_bh', 'deaths_per_bh', 'frag_to_death', 'pos_frag_to_death', 'hits_per_bh', 'damage_dealt_per_bh', 'damage_taken_per_bh', 'pickups_per_bh', 'mean_speed_ups', 'attack_rate', 'stuck_frac')}))
 "
+}
+train "$@"; exit
