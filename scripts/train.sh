@@ -34,6 +34,12 @@ actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3
 control_defaults=(--plan 1.0 --goal-steer 0.35)
 echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
+control_models=()
+if [ -n "${CONTROL_CKPTS:-}" ]; then mapfile -t control_models <<< "$CONTROL_CKPTS"; fi
+controls=${CONTROL:-${#control_models[@]}}
+if [ "${#control_models[@]}" -gt 0 ] && [ "$controls" -ne "${#control_models[@]}" ]; then
+  echo "CONTROL must equal the number of checkpoints in CONTROL_CKPTS" >&2; exit 1
+fi
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" ${REPLAY:+--replay $REPLAY} "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
@@ -43,14 +49,14 @@ seed=${SEED:-$((RANDOM * 32768 + RANDOM))}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
-    --minutes "$minutes" --seed "$((seed + i))" "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
+    --minutes "$minutes" --seed "$((seed + i))" "${lineage_args[@]}" --restart-every ${RESTART:-0} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
-controls=${CONTROL:-0}
 for ((arm=0; arm<controls+${PROBE:-0}; arm++)); do
   i=$arm
+  control_ck=$ck
   role="control$i"
   name="C$i"
   extra=()
@@ -62,13 +68,15 @@ for ((arm=0; arm<controls+${PROBE:-0}; arm++)); do
     name=P0
     extra=(--follow "$run/pool/policy.pt")
     if [ "${#tape[@]}" -gt 0 ]; then tape+=(--tape-cap 6000); fi
+  elif [ "${#control_models[@]}" -gt 0 ]; then
+    control_ck=${control_models[$i]}
   fi
   if [ -f "$run/start.sav" ]; then
     cp "$run/start.sav" "$run/$role.sav"
     extra+=(--lineage "$run/$role.sav")
   fi
-  capped --max 24G --name "$role-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/$name" --ckpt "$ck" --frozen 1 --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
-    --minutes "$minutes" --seed "$((seed + 100 + i))" --restart-every ${RESTART:-15} "${extra[@]}" "${tape[@]}" "${control_defaults[@]}" ${CONTROL_ARGS:-} > "$run/$name.log" 2>&1 &
+  capped --max 24G --name "$role-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/$name" --ckpt "$control_ck" --frozen 1 --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$(((i + 1) % ${#devices[@]}))]}" \
+    --minutes "$minutes" --seed "$((seed + 100 + i))" --restart-every ${RESTART:-0} "${extra[@]}" "${tape[@]}" "${control_defaults[@]}" ${CONTROL_ARGS:-} > "$run/$name.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/$name.log" 2>/dev/null; do kill -0 $!; sleep 2; done
   sleep 8

@@ -162,6 +162,7 @@ class Archive:
     def __init__(self, run, stride=10, size=96):
         self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride)
         self.buf, self.t0 = [], 0
+        self.steps, self.step0 = [], 0
         self.writer = RecordingWriter()
         self.dir.mkdir(parents=True, exist_ok=True)
 
@@ -178,6 +179,23 @@ class Archive:
             buf, t0, self.buf = self.buf, self.t0, []
             self.writer.submit(self._write, buf, t0)
 
+    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first):
+        if not self.steps:
+            self.step0 = t
+        self.steps.append((pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy()))
+        if len(self.steps) == 600:
+            self.flush_decisions()
+
+    def flush_decisions(self):
+        if self.steps:
+            rows, self.steps = self.steps, []
+            self.writer.submit(self._write_decisions, rows, self.step0)
+
+    def _write_decisions(self, rows, t0):
+        names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first")
+        arrays = {k: np.stack(x) for k, x in zip(names, zip(*rows, strict=True), strict=True)}
+        np.savez(self.dir / f"d{t0:08d}.npz", **arrays)
+
     def counter(self, tick, frames, before, after):
         from PIL import Image
         for body in np.flatnonzero((after >= 0) & (after != before)):
@@ -191,6 +209,7 @@ class Archive:
 
     def close(self):
         self.flush()
+        self.flush_decisions()
         self.writer.close()
 
 
@@ -283,6 +302,9 @@ def _play(a):
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True, stick_n=stick_n, n_buttons=nb,
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "bold": float(a.bold)}) if tape_root is not None else None
+    earned = Kept(run / "earned", stick_n=stick_n, n_buttons=nb, n_sc=net.n_sc) if tape is not None else None
+    pending_awards = set()
+    award_writer = RecordingWriter() if earned is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
@@ -306,6 +328,8 @@ def _play(a):
     attempt = np.zeros(n, np.int32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
     prev_forced = np.zeros(n, bool)
+    press_edges = np.zeros((n, nb), np.int64)
+    stick_changes, pad_changes = np.zeros(n, np.int64), np.zeros(n, np.int64)
     hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
@@ -394,10 +418,17 @@ def _play(a):
         if row >= start[i]:
             life[i, channel] += amount
         if tape is not None:
-            tape.pay(row, i, channel, amount)
+            recorded = tape.pay(row, i, channel, amount)
+            if recorded and channel == EVENTS.index("objective") and amount > 0:
+                pending_awards.add((int(i), int(row)))
 
-    def end(i, why):
-        jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why} | {k: float(v) for k, v in zip(EVENTS, life[i], strict=True)})
+    def save_award(body, at):
+        saved = earned.offer(tape, body, at, a.burn + 4 * a.T)
+        jsonl(run / "events.jsonl", {"kind": "objective_clip", "body": body, "at": at, "saved": saved})
+
+    def end(i, why, cut_tick=None):
+        timing = {} if cut_tick is None else {"cut_tick": int(cut_tick)}
+        jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why} | timing | {k: float(v) for k, v in zip(EVENTS, life[i], strict=True)})
         lid[i] += 1
         start[i], life[i] = t, 0
 
@@ -467,7 +498,7 @@ def _play(a):
                 acc["deaths"] += 1
                 if tape is not None and tape.end(row, t, i) and row < t:
                     acc["death_charge"] += tape.charge(row, start[i], i)
-                end(i, "death")
+                end(i, "death", row)
             attempt = np.where(first_np, 0, attempt + died)
             ev_tick = np.zeros((n, len(EVENTS)), np.float32)
             for row, i, channel, amount in seen["events"]:
@@ -580,7 +611,7 @@ def _play(a):
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
                 ev_tick[i, channel] += amount
-            sent = env.submitted_sequences() if a.rt and tape is not None else None
+            sent = env.submitted_sequences() if a.rt and (tape is not None or archive is not None) else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
             received = ~env.dones() & ~stuck
@@ -588,15 +619,24 @@ def _play(a):
                 received &= env.live() & ~env.late_actions()
                 lat = env.latency_ms()
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
+            if sent is not None:
+                received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
+            if archive is not None:
+                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np)
             if tape is not None:
-                if sent is not None:
-                    received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
                           lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p)
+                for body, at in tuple(pending_awards):
+                    if at < tape.ready()[body]:
+                        award_writer.submit(save_award, body, at)
+                        pending_awards.discard((body, at))
             prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
+            press_edges += (applied[:, 1:] > prev_pad[:, 1:]) & ~first_np[:, None]
+            stick_changes += (applied[:, 0] != prev_pad[:, 0]) & ~first_np
+            pad_changes += (applied != prev_pad).any(1) & ~first_np
             prev_pad = applied
             acc["ticks"] += n
             acc["fresh"] += int(fresh.sum())
@@ -660,6 +700,8 @@ def _play(a):
                 acc, t_log = collections.Counter(), now
     finally:
         judge.flush()
+        if award_writer is not None:
+            award_writer.close()
         if archive is not None:
             archive.close()
         if a.lineage:
@@ -669,6 +711,9 @@ def _play(a):
                 print(json.dumps({"save_failed": repr(error)}), flush=True)
         out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "events": {k: total[:, j].tolist() for j, k in enumerate(EVENTS)},
                "weights": weights, "senses": senses.identity, "checkpoint": str(Path(a.ckpt).resolve()) if a.ckpt else None, "frozen": bool(a.frozen), "starting_saves": starts}
+        out["controller"] = {"buttons": list(game.BUTTONS), "press_edges": press_edges.tolist(), "stick_changes": stick_changes.tolist(), "pad_changes": pad_changes.tolist()}
+        if pending_awards:
+            out["pending_objective_clips"] = sorted(pending_awards)
         if senses.pending():
             out["unconfirmed_objectives"] = senses.pending()
         if tape is not None:
