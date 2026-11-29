@@ -5,9 +5,8 @@ Tests enforce:
 - H5: Real-time bf16 2-ply 32-leaf latency `< 1.0 ms` for `N=24` bodies on CUDA.
 - H6: Dynamic `(stick_n, n_buttons)` controller generalization (SM64 41x9, Doom 41x8, custom 17x4)
       and scale invariance under DreamerV3 running P5-P95 value scaling.
-- H7: `EpistemicExplorer` refuses `frozen=True` / `rt_exam=True`; off-policy `DRAWN`/`HELD` contract.
 - Adversarial falsifiers: injected OOD hallucination rejection, flat-Q zero-shift, detached-Q
-  dynamics isolation, dark-transition surprise reset, and shuffled-control regression nullity.
+  dynamics isolation, and shuffled-control regression nullity.
 """
 
 from __future__ import annotations
@@ -23,23 +22,18 @@ import torch
 import torch.nn as nn
 
 from couch.agent.one import (
-    DRAWN,
     GUESS,
-    HELD,
     NB,
     OUTCOMES,
     ROLL,
     STICK,
     STILL,
     Net,
-    forced,
     guessed,
     load_net,
 )
 from couch.agent.search import (
-    EpistemicExplorer,
     EpistemicQEnsemble,
-    ExplorerConfig,
     GumbelConfig,
     GumbelPlanner,
     controller_dims,
@@ -129,7 +123,7 @@ def test_h1_h6_static_audit_zero_telemetry_and_no_game_constants():
         (17, 4, 8, [True, True, False, True]),  # Arbitrary custom game controller
     ],
 )
-def test_h6_dynamic_controller_planner_and_explorer(stick_n, n_buttons, still, mask):
+def test_h6_dynamic_controller_planner(stick_n, n_buttons, still, mask):
     torch.manual_seed(0)
     net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
     assert controller_dims(net) == (stick_n, n_buttons, still)
@@ -156,20 +150,6 @@ def test_h6_dynamic_controller_planner_and_explorer(stick_n, n_buttons, still, m
     masked_cols = [i for i, m in enumerate(mask) if not m]
     for col in masked_cols:
         assert torch.allclose(lg_plan[:, stick_n + col], lg[:, stick_n + col], atol=1e-6)
-
-    # Explorer must work identically on any (stick_n, n_buttons) and never press masked buttons
-    exp = EpistemicExplorer(net, N, cfg=ExplorerConfig(lag_ticks=3, warmup_ticks=2, trigger_z=-10.0), action_mask=np.array(mask, dtype=bool))
-    pad = np.zeros((N, 1 + n_buttons), dtype=np.uint8)
-    pad[:, 0] = still
-    mu = np.full((N, na + 1), 0.1, dtype=np.float32)
-    for t in range(8):
-        out_p, out_sw, out_mu, einfo = exp.step(
-            torch.randn(N, 64), pad, pad, np.ones(N, bool), mu, np.full(N, t == 0), np.ones(N, bool)
-        )
-        assert out_p.shape == (N, 1 + n_buttons)
-        assert out_mu.shape == (N, na + 1)
-        for col in masked_cols:
-            assert (out_p[einfo["active"], 1 + col] == 0).all()
 
 
 # ---------------------------------------------------------------------------
@@ -598,80 +578,6 @@ def test_calibration_loss_detaches_q_from_roll_and_contrasts_actions():
 
 
 # ---------------------------------------------------------------------------
-# 7. EpistemicExplorer: H7 Guard, DRAWN/HELD Contract, Spike & Dark-Reset Falsifiers
-# ---------------------------------------------------------------------------
-
-
-def test_epistemic_explorer_h7_guard_forced_contract_and_uncertainty_spike():
-    torch.manual_seed(9)
-    net = _DynamicNet(stick_n=41, n_buttons=9, d=64, r_dim=96).eval()
-    action_mask = np.array([True, True, True, False, False, False, False, False, False])
-
-    # H7 Guard: MUST refuse frozen exams and RT exams!
-    with pytest.raises(ValueError, match="learning actors"):
-        EpistemicExplorer(net, 4, frozen=True)
-    with pytest.raises(ValueError, match="learning actors"):
-        EpistemicExplorer(net, 4, rt_exam=True)
-
-    # Setup 4 bodies: bodies 0,1 stay in predictable constant state; bodies 2,3 enter chaotic high-surprise regime!
-    N = 4
-    cfg = ExplorerConfig(lag_ticks=4, warmup_ticks=8, trigger_z=1.0, burst_min=3, burst_max=6, cooldown_ticks=2)
-    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=action_mask, seed=7)
-
-    # Make net.roll_h predict a non-constant h_calm accurately so calm bodies have near-zero realized surprise
-    h_calm = torch.randn(64)
-    with torch.no_grad():
-        net.roll_h.weight.zero_()
-        net.roll_h.bias.copy_(torch.nn.functional.layer_norm(h_calm, (64,)))
-
-    prev_pad = np.zeros((N, 10), dtype=np.uint8)
-    prev_pad[:, 0] = 22
-    pol_mu = np.full((N, 51), 0.02, dtype=np.float32)
-    pol_mu[:, 50] = 0.3
-
-    calm_bursts, novel_bursts, novel_btn_bursts = 0, 0, 0
-    saw_drawn, saw_held = False, False
-
-    for t in range(50):
-        h = h_calm[None].repeat(N, 1)
-        if t >= 15:
-            # Bodies 2 & 3 enter unfamiliar high-surprise interactive regime (orthogonal/opposite h_t!)
-            h[2] = -h_calm + 2.0 * torch.randn(64)
-            h[3] = -h_calm + 2.0 * torch.randn(64)
-        first = np.full(N, t == 0, dtype=bool)
-        lit = np.ones(N, dtype=bool)
-        # Inject a dark fade transition on body 0 at t=25 -> must NEVER false-trigger!
-        if t == 25:
-            lit[0] = False
-
-        out_p, out_sw, out_mu, info = exp.step(h, prev_pad, prev_pad, np.zeros(N, bool), pol_mu, first, lit)
-
-        # Verify exact DRAWN/HELD off-policy contract on EVERY active burst tick!
-        for i in np.flatnonzero(info["active"]):
-            sw_prob = torch.tensor(out_mu[i, 50])
-            assert bool(forced(sw_prob)), f"Burst tick mu[NA]={out_mu[i, 50]} failed forced() contract!"
-            if info["triggered"][i]:
-                assert abs(float(out_mu[i, 50]) - DRAWN) < 1e-4 and out_sw[i]
-                saw_drawn = True
-            else:
-                assert abs(float(out_mu[i, 50]) - HELD) < 1e-4 and not out_sw[i]
-                saw_held = True
-            # Zero masked/meta buttons (indices 3..8) ever pressed in bursts!
-            assert (out_p[i, 1 + 3 :] == 0).all()
-
-        if t >= 15:
-            calm_bursts += int(info["active"][:2].sum())
-            novel_bursts += int(info["active"][2:].sum())
-            novel_btn_bursts += int(info["btn_active"][2:].sum())
-        prev_pad = out_p
-
-    assert calm_bursts == 0, f"Calm bodies falsely burst {calm_bursts} times!"
-    assert novel_bursts >= 15, f"Novel high-surprise bodies failed to spike bursts ({novel_bursts})"
-    assert novel_btn_bursts >= 8, f"Novel bursts failed to cover action buttons ({novel_btn_bursts})"
-    assert saw_drawn and saw_held, "Must observe both DRAWN (tick 0) and HELD (ticks 1..L-1) forced burst markers"
-
-
-# ---------------------------------------------------------------------------
 # 9. Real One-v5/leg2 Checkpoint RT bf16 Latency Gate (< 1.0 ms) & OOD Separation
 # ---------------------------------------------------------------------------
 
@@ -723,7 +629,7 @@ def test_real_leg2_rt_latency_under_1ms_and_ood_epistemic_separation():
 
 
 # ---------------------------------------------------------------------------
-# 10. One-v7 Breakthrough C: Zero Multi-Button Mashing, Coherent Mode 1 & Mode 2 Probes,
+# 10. One-v7 Breakthrough C: Zero Multi-Button Mashing,
 #     Goal-Aware & Obstacle-Aware GumbelPlanner Falsifiers + Real One-v6 Multi-GPU Gate
 # ---------------------------------------------------------------------------
 
@@ -736,16 +642,15 @@ def test_real_leg2_rt_latency_under_1ms_and_ood_epistemic_separation():
         (17, 4, 8, [True, True, False, True]),                                     # Custom
     ],
 )
-def test_zero_multi_button_mashing_invariant_planner_and_explorer(stick_n, n_buttons, still, mask):
-    """Falsifier: BOTH `GumbelPlanner` root candidates AND `EpistemicExplorer` probes MUST enforce
+def test_zero_multi_button_mashing_invariant_planner(stick_n, n_buttons, still, mask):
+    """Falsifier: `GumbelPlanner` root candidates MUST enforce
     `<= 1` simultaneous action button (0.0% multi-button mashing!) and `0.0%` masked/meta buttons."""
     torch.manual_seed(101)
     net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
     am = np.array(mask, dtype=bool)
     masked_cols = [i for i, m in enumerate(mask) if not m]
-    active_cols = [i for i, m in enumerate(mask) if m]
 
-    # 1. Planner root candidates: strictly <= 1 button per candidate, 0 masked buttons!
+    # Planner root candidates: strictly <= 1 button per candidate, 0 masked buttons!
     planner = GumbelPlanner(net, cfg=GumbelConfig(k_root=8, k_stick_root=4), action_mask=am)
     planner.sync_fast_cache(dtype=torch.float32)
     lg = torch.randn(24, stick_n + n_buttons + 1)
@@ -753,248 +658,6 @@ def test_zero_multi_button_mashing_invariant_planner_and_explorer(stick_n, n_but
     assert (btn_vec.sum(dim=-1) <= 1.0 + 1e-6).all(), "Planner generated multi-button chord (>1 btn)!"
     for col in masked_cols:
         assert (btn_vec[..., col] == 0.0).all(), f"Planner generated masked/meta button col={col}!"
-
-    # 2. Explorer probes (Mode 1 + Mode 2): strictly <= 1 button, 0 masked buttons, full single-button cycling!
-    N = 4
-    exp = EpistemicExplorer(
-        net, N,
-        cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, trigger_z=-10.0, cooldown_ticks=0, burst_min=2, burst_max=3),
-        action_mask=am,
-        seed=17,
-    )
-    pad = np.zeros((N, 1 + n_buttons), dtype=np.uint8)
-    pad[:, 0] = still
-    mu = np.full((N, stick_n + n_buttons + 1), 0.05, dtype=np.float32)
-    seen_single = set()
-    active_ticks = 0
-    for t in range(40):
-        ag = {
-            "obstacle_z": np.array([2.5, 0.0, 0.0, 0.0], dtype=np.float32),
-            "blocked_dir": np.array([[0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32),
-            "has_dynamic_entity": np.array([False, True, False, False], dtype=bool),
-            "entity_u_bearing": np.array([0.0, 0.6, 0.0, 0.0], dtype=np.float32),
-        }
-        out_p, _, _, info = exp.step(
-            torch.randn(N, 64), pad, pad, np.zeros(N, bool), mu,
-            np.full(N, t == 0), np.ones(N, bool),
-            agency_info=ag, frontier_arrived=np.array([False, False, t % 5 == 0, False]),
-        )
-        for i in np.flatnonzero(info["active"]):
-            active_ticks += 1
-            bs = int(out_p[i, 1:].sum())
-            assert bs <= 1, f"Multi-button mash detected (sum={bs}) on tick {t} body {i}!"
-            for col in masked_cols:
-                assert out_p[i, 1 + col] == 0, f"Masked/meta button {col} pressed in probe!"
-            if bs == 1:
-                seen_single.add(int(np.flatnonzero(out_p[i, 1:])[0]))
-    assert active_ticks >= 40
-    assert seen_single == set(active_cols), f"Single-button cycling missed active buttons: seen={seen_single} vs {set(active_cols)}"
-
-
-def test_explorer_mode1_obstacle_detour_probe_falsifier():
-    """Falsifier: sustained `CausalAgency` static-obstacle flag triggers Mode 1 Detour Probe with:
-    - ZERO buttons pressed on 100% of detour ticks;
-    - coherent 4..8 tick orthogonal/away stick arc (`dot(detour, blocked_dir) <= 0.25`);
-    - alternating left/right detour arcs across consecutive obstacle encounters;
-    - exact `DRAWN`/`HELD` `forced()` off-policy contract."""
-    torch.manual_seed(31)
-    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
-    am = np.array([True, True, True, False, False, False, False, False, False])
-    cfg = ExplorerConfig(
-        lag_ticks=3, warmup_ticks=4, trigger_z=50.0,  # disable uncertainty trigger so ONLY Mode 1 can fire!
-        obstacle_z_thr=1.0, obstacle_min_streak=3, detour_min=4, detour_max=6, cooldown_ticks=1,
-    )
-    from couch.agent.agency import build_stick_lut
-    lut = build_stick_lut(41, 12).numpy()
-    push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
-
-    exp = EpistemicExplorer(net, 3, cfg=cfg, action_mask=am, seed=5)
-    # Body 0: pushing into wall; Body 1: pushing unobstructed; Body 2: deliberately STILL (must never detour!)
-    pad = np.zeros((3, 10), dtype=np.uint8)
-    pad[0, 0] = push_cell
-    pad[1, 0] = push_cell
-    pad[2, 0] = 12
-    mu = np.full((3, 51), 0.02, dtype=np.float32)
-    mu[:, 50] = 0.25
-
-    detour_ticks_b0 = 0
-    detour_ux_starts = []
-    detour_runs = []
-    cur_run = 0
-    for t in range(45):
-        ag = {
-            "obstacle_z": np.array([2.2, 0.0, 2.2], dtype=np.float32),
-            "blocked_dir": np.array([[0.0, 1.0], [0.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-            "has_dynamic_entity": np.array([False, False, False], dtype=bool),
-            "entity_u_bearing": np.array([0.0, 0.0, 0.0], dtype=np.float32),
-        }
-        out_p, out_sw, out_mu, info = exp.step(
-            torch.zeros(3, 64), pad, pad, np.zeros(3, bool), mu,
-            np.full(3, t == 0), np.ones(3, bool), agency_info=ag,
-        )
-        # Body 1 (unobstructed) and Body 2 (deliberately STILL) must NEVER fire!
-        assert not info["active"][1], f"Unobstructed body 1 falsely triggered at tick {t}!"
-        assert not info["active"][2], f"Deliberately STILL body 2 falsely triggered detour at tick {t}!"
-        if info["active"][0]:
-            assert info["probe_mode"][0] == 1
-            assert int(out_p[0, 1:].sum()) == 0, "Mode 1 obstacle detour MUST press ZERO buttons!"
-            assert bool(forced(torch.tensor(out_mu[0, 50])))
-            ux, uy, mag = lut[out_p[0, 0]]
-            assert mag > 0.0, "Mode 1 detour must pick non-still escape stick!"
-            assert uy <= 0.25 + 1e-4, f"Mode 1 detour pushed back into blocked dir (0,1): uy={uy:.3f}"
-            detour_ticks_b0 += 1
-            cur_run += 1
-            if info["triggered"][0]:
-                assert abs(float(out_mu[0, 50]) - DRAWN) < 1e-4 and out_sw[0]
-                detour_ux_starts.append(float(ux))
-            else:
-                assert abs(float(out_mu[0, 50]) - HELD) < 1e-4 and not out_sw[0]
-        else:
-            if cur_run > 0:
-                detour_runs.append(cur_run)
-                cur_run = 0
-
-    assert detour_ticks_b0 >= 12
-    assert all(4 <= r <= 6 for r in detour_runs), f"Detour durations outside [4,6]: {detour_runs}"
-    assert len(detour_ux_starts) >= 2
-    # Must alternate left/right detour arcs across consecutive blocks!
-    assert any(u > 0.2 for u in detour_ux_starts) and any(u < -0.2 for u in detour_ux_starts), (
-        f"Detour failed to alternate left/right arcs: {detour_ux_starts}"
-    )
-
-
-def test_explorer_mode2_dynamic_entity_bearing_and_frontier_probe_falsifier():
-    """Falsifier: dynamic entity bearing & frontier arrival trigger Mode 2 clean single-button probes
-    with steering biased toward `entity_u_bearing` (right vs left), 0% multi-button mashing, and calm=0%."""
-    torch.manual_seed(37)
-    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
-    am = np.array([True, True, True, False, False, False, False, False, False])
-    cfg = ExplorerConfig(
-        lag_ticks=3, warmup_ticks=4, trigger_z=50.0,  # isolate Mode 2 entity + frontier triggers!
-        burst_min=3, burst_max=4, cooldown_ticks=1,
-    )
-    N = 4  # 0: entity right (+0.85), 1: entity left (-0.85), 2: frontier arrival, 3: calm
-    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=am, seed=11)
-    pad = np.zeros((N, 10), dtype=np.uint8)
-    pad[:, 0] = 12
-    mu = np.full((N, 51), 0.02, dtype=np.float32)
-    mu[:, 50] = 0.25
-
-    from couch.agent.agency import build_stick_lut
-    lut = build_stick_lut(41, 12).numpy()
-
-    ux_right, ux_left = [], []
-    frontier_hits = 0
-    for t in range(50):
-        ag = {
-            "obstacle_z": np.zeros(N, dtype=np.float32),
-            "blocked_dir": np.zeros((N, 2), dtype=np.float32),
-            "has_dynamic_entity": np.array([True, True, False, False], dtype=bool),
-            "entity_u_bearing": np.array([+0.85, -0.85, 0.0, 0.0], dtype=np.float32),
-        }
-        fr = np.array([False, False, t in (10, 22, 34), False], dtype=bool)
-        out_p, _, _, info = exp.step(
-            torch.zeros(N, 64), pad, pad, np.zeros(N, bool), mu,
-            np.full(N, t == 0), np.ones(N, bool), agency_info=ag, frontier_arrived=fr,
-        )
-        assert not info["active"][3], f"Calm body 3 falsely fired at tick {t}!"
-        for i in np.flatnonzero(info["active"]):
-            assert info["probe_mode"][i] == 2
-            assert int(out_p[i, 1:].sum()) <= 1
-            assert (out_p[i, 1 + 3 :] == 0).all()
-        if info["triggered"][0] and out_p[0, 0] != 12:
-            ux_right.append(float(lut[out_p[0, 0], 0]))
-        if info["triggered"][1] and out_p[1, 0] != 12:
-            ux_left.append(float(lut[out_p[1, 0], 0]))
-        if info["triggered"][2]:
-            frontier_hits += 1
-
-    assert frontier_hits == 3, f"Frontier arrival failed to trigger cleanly: {frontier_hits}/3"
-    assert len(ux_right) >= 3 and len(ux_left) >= 3
-    assert np.mean(ux_right) > 0.20, f"Right-bearing entity probes did not steer right: {np.mean(ux_right):.3f}"
-    assert np.mean(ux_left) < -0.20, f"Left-bearing entity probes did not steer left: {np.mean(ux_left):.3f}"
-
-
-def test_explorer_leaky_obs_streak_and_detour_priority_over_has_dyn():
-    """Regression falsifiers for Bug 1 Part 3 (`EpistemicExplorer`):
-    (a) Leaky `obs_streak` survives a 1-tick hop dip (`obs_z < thr`) while pushing against walls/bars
-        (`1->2->3->2->3->4` fires Mode 1 detour), whereas deliberate STILL or `cancel` hard-resets to 0;
-    (b) Sustained blockage (`obs_streak >= obstacle_min_streak`) is NOT starved by `has_dyn=True`
-        when stuck pushing into a wall/alcove near an entity; once unblocked, `has_dyn` immediately
-        resumes Mode 2 probes;
-    (c) When stuck during `fr_arr=True`, Mode 2 fires on arrival and cleanly alternates Mode 1 detour
-        if the body remains physically blocked."""
-    torch.manual_seed(43)
-    net = _DynamicNet(stick_n=41, n_buttons=9, still=12, d=64, r_dim=96).eval()
-    am = np.array([True, True, True, False, False, False, False, False, False])
-    cfg = ExplorerConfig(
-        lag_ticks=2, warmup_ticks=3, trigger_z=50.0,
-        obstacle_z_thr=0.90, obstacle_min_streak=4, detour_min=4, detour_max=4,
-        burst_min=3, burst_max=3, cooldown_ticks=1,
-    )
-    from couch.agent.agency import build_stick_lut
-    lut = build_stick_lut(41, 12).numpy()
-    push_cell = int((lut[:, 1] * lut[:, 2]).argmax())
-
-    N = 4  # 0: leaky hop wall push; 1: wall push + has_dyn=True; 2: STILL hard-reset; 3: fr_arr + wall stuck
-    exp = EpistemicExplorer(net, N, cfg=cfg, action_mask=am, seed=19)
-    pad = np.zeros((N, 10), dtype=np.uint8)
-    pad[:, 0] = push_cell
-    mu = np.full((N, 51), 0.02, dtype=np.float32)
-    mu[:, 50] = 0.25
-
-    # Warmup 4 calm ticks so explorer is warm (`seen_ticks >= warmup_ticks`)
-    calm_ag = {
-        "obstacle_z": np.zeros(N, dtype=np.float32),
-        "blocked_dir": np.zeros((N, 2), dtype=np.float32),
-        "has_dynamic_entity": np.zeros(N, dtype=bool),
-        "entity_u_bearing": np.zeros(N, dtype=np.float32),
-    }
-    for t in range(4):
-        exp.step(torch.zeros(N, 64), pad, pad, np.zeros(N, bool), mu, np.full(N, t == 0), np.ones(N, bool), agency_info=calm_ag)
-
-    # (a) Body 0: 3 obstructed ticks, 1-tick hop dip (obs_z=0.1), then 2 obstructed ticks -> MUST trigger Mode 1 on step 5!
-    # (b) Body 1: continuously obstructed + has_dyn=True -> MUST trigger Mode 1 detour (NOT starved by has_dyn!)
-    # (c) Body 2: 3 obstructed ticks, then 1 STILL tick -> obs_streak MUST hard-reset to 0!
-    # (d) Body 3: fr_arr=True + continuously obstructed -> Mode 2 fires first, then alternates to Mode 1 detour!
-    hop_seq = [1.8, 1.8, 1.8, 0.1, 1.8, 1.8]
-    b0_detoured = False
-    b1_modes = []
-    b3_modes = []
-    for k in range(18):
-        p_cur = pad.copy()
-        if k == 3:
-            p_cur[2, 0] = 12  # deliberate STILL on body 2 at step 3
-        oz0 = hop_seq[k] if k < len(hop_seq) else 0.0
-        oz1 = 1.8 if k < 10 else 0.0  # body 1 escapes wall at k=10 while has_dyn stays True!
-        oz2 = 1.8 if k < 6 else 0.0
-        oz3 = 1.8
-        ag = {
-            "obstacle_z": np.array([oz0, oz1, oz2, oz3], dtype=np.float32),
-            "blocked_dir": np.tile(np.array([[0.0, 1.0]], dtype=np.float32), (N, 1)),
-            "has_dynamic_entity": np.array([False, True, False, False], dtype=bool),
-            "entity_u_bearing": np.array([0.0, 0.7, 0.0, 0.0], dtype=np.float32),
-        }
-        fr = np.array([False, False, False, True], dtype=bool)
-        out_p, _, _, info = exp.step(
-            torch.zeros(N, 64), p_cur, p_cur, np.zeros(N, bool), mu,
-            np.zeros(N, bool), np.ones(N, bool), agency_info=ag, frontier_arrived=fr,
-        )
-        if k == 3:
-            assert exp.obs_streak[0] == 2, f"Expected leaky obs_streak=2 after 1-tick hop, got {exp.obs_streak[0]}"
-            assert exp.obs_streak[2] == 0, f"Deliberate STILL must hard-reset obs_streak to 0, got {exp.obs_streak[2]}"
-        if info["triggered"][0] and info["probe_mode"][0] == 1:
-            b0_detoured = True
-            assert int(out_p[0, 1:].sum()) == 0
-        if info["triggered"][1]:
-            b1_modes.append((k, int(info["probe_mode"][1])))
-        if info["triggered"][3]:
-            b3_modes.append((k, int(info["probe_mode"][3])))
-
-    assert b0_detoured, "Leaky obs_streak failed to survive 1-tick hop and fire Mode 1 detour!"
-    assert any(m == 1 for k, m in b1_modes if k < 10), f"has_dyn starved Mode 1 detour while wall-stuck: {b1_modes}"
-    assert any(m == 2 for k, m in b1_modes if k >= 10), f"has_dyn failed to resume Mode 2 after unblocking: {b1_modes}"
-    assert b3_modes[0][1] == 2 and any(m == 1 for _, m in b3_modes[1:]), f"fr_arr+wall failed clean Mode2->Mode1 alternation: {b3_modes}"
 
 
 def test_gumbel_goal_aware_and_obstacle_aware_falsifiers():
@@ -1261,132 +924,6 @@ def test_gumbel_fast_path_preserved_with_quasimetric_goal_progress():
                 ts.append((time.perf_counter() - t0) * 1000.0)
             assert float(np.median(ts)) < 1.0, f"goal_progress regressed CG p50={np.median(ts):.3f}ms >= 1.0ms!"
             assert float(np.percentile(ts, 95)) < 1.0, f"goal_progress regressed CG p95={np.percentile(ts, 95):.3f}ms >= 1.0ms!"
-
-
-@pytest.mark.parametrize(
-    "stick_n,n_buttons,still,mask",
-    [
-        (41, 9, 12, [True, True, True, False, False, False, False, False, False]),  # SM64 (NB=9, 3 active)
-        (41, 8, 12, [True, True, True, True, True, False, False, False]),          # ViZDoom (NB=8, 5 active)
-    ],
-)
-def test_explorer_mode2_zero_button_directional_balance_and_calibrated_defaults(stick_n, n_buttons, still, mask):
-    """Regression tests for calibrated detour defaults & Mode-2 0-button directional probe balance:
-    (a) ExplorerConfig calibrated defaults (`obstacle_z_thr=1.45, obstacle_min_streak=5`);
-    (b) Mode 2 `has_entity=False` produces exact ~50% clean 0-button outer-ring directional arcs biased
-        away from `policy_stick` (`dot < 0.85`, never STILL) and ~50% clean single-button probes cycling
-        all active buttons with 0% multi-button mashing & 0% masked/meta buttons;
-    (c) Mode 2 `has_entity=True` produces exact ~75% clean single-button probes and ~25% clean 0-button
-        flank probes (never STILL on 0-button flank, 0% multi-button mashing, 0% masked/meta buttons);
-    (d) In `step()`, 0-button nav probes hold coherently for 4..8 ticks under exact DRAWN/HELD forced contract;
-    (e) H7 strict frozen=True & rt_exam=True refusals remain intact."""
-    cfg_def = ExplorerConfig()
-    assert cfg_def.obstacle_z_thr == 1.45 and cfg_def.obstacle_min_streak == 5
-    assert cfg_def.p_nav_btn == 0.50 and cfg_def.p_entity_btn == 0.75
-
-    torch.manual_seed(113)
-    net = _DynamicNet(stick_n=stick_n, n_buttons=n_buttons, still=still, d=64, r_dim=96).eval()
-    am = np.array(mask, dtype=bool)
-    active_cols = [i for i, m in enumerate(mask) if m]
-    masked_cols = [i for i, m in enumerate(mask) if not m]
-
-    # H7 strict refusals
-    with pytest.raises(ValueError, match="learning actors"):
-        EpistemicExplorer(net, 4, action_mask=am, frozen=True)
-    with pytest.raises(ValueError, match="learning actors"):
-        EpistemicExplorer(net, 4, action_mask=am, rt_exam=True)
-
-    from couch.agent.agency import build_stick_lut
-    lut = build_stick_lut(stick_n, still).numpy()
-    max_mag = float(lut[:, 2].max())
-    north_cell = int((lut[:, 1] * lut[:, 2]).argmax())
-    north_xy = lut[north_cell, :2]
-
-    exp = EpistemicExplorer(net, 4, action_mask=am, seed=29)
-
-    # (b) has_entity=False: 200 probes -> exact 50% 0-button outer-ring directional arcs, 50% 1-button
-    nav_zero_btn = 0
-    nav_one_btn = 0
-    nav_seen_btns = set()
-    nav_zero_dots = []
-    for k in range(200):
-        pad, mu = exp._sample_interaction_probe(k % 4, entity_u=None, has_entity=False, policy_stick=north_cell)
-        bsum = int(pad[1:].sum())
-        assert bsum <= 1, f"Multi-button mash in nav probe: sum={bsum}"
-        for col in masked_cols:
-            assert pad[1 + col] == 0, f"Masked/meta button {col} pressed in nav probe!"
-        if bsum == 0:
-            nav_zero_btn += 1
-            assert int(pad[0]) != still, "0-button directional nav probe must never pick STILL!"
-            assert float(lut[pad[0], 2]) >= max_mag - 1e-3, "0-button directional nav probe must pick outer-ring stick!"
-            nav_zero_dots.append(float(lut[pad[0], :2] @ north_xy))
-        else:
-            nav_one_btn += 1
-            nav_seen_btns.add(int(np.flatnonzero(pad[1:])[0]))
-
-    assert nav_zero_btn == 100 and nav_one_btn == 100, f"Expected exact 50/50 nav split, got {nav_zero_btn}/{nav_one_btn}"
-    assert nav_seen_btns == set(active_cols), f"Nav single-button cycling missed buttons: {nav_seen_btns} vs {set(active_cols)}"
-    # Directional probes biased away from the policy's repeated North direction (mean dot <= 0.15, never locked onto North)
-    assert np.mean(nav_zero_dots) < 0.20, f"0-button nav probes failed to bias away from policy stick: mean_dot={np.mean(nav_zero_dots):.3f}"
-    assert all(d < 0.95 for d in nav_zero_dots), "0-button nav probe repeated exact policy direction!"
-
-    # (c) has_entity=True: 200 probes -> exact 75% 1-button, 25% 0-button flank (never STILL on 0-btn!)
-    ent_zero_btn = 0
-    ent_one_btn = 0
-    ent_seen_btns = set()
-    for k in range(200):
-        pad, mu = exp._sample_interaction_probe(k % 4, entity_u=0.5, has_entity=True, policy_stick=north_cell)
-        bsum = int(pad[1:].sum())
-        assert bsum <= 1, f"Multi-button mash in entity probe: sum={bsum}"
-        for col in masked_cols:
-            assert pad[1 + col] == 0, f"Masked/meta button {col} pressed in entity probe!"
-        if bsum == 0:
-            ent_zero_btn += 1
-            assert int(pad[0]) != still, "0-button entity flank probe must never pick STILL!"
-        else:
-            ent_one_btn += 1
-            ent_seen_btns.add(int(np.flatnonzero(pad[1:])[0]))
-
-    assert ent_zero_btn == 50 and ent_one_btn == 150, f"Expected exact 75/25 entity split, got {ent_one_btn}/{ent_zero_btn}"
-    assert ent_seen_btns == set(active_cols)
-
-    # (d) Live step() coherence: 0-button nav probes hold 4..8 ticks under exact DRAWN/HELD forced contract
-    exp2 = EpistemicExplorer(
-        net, 2,
-        cfg=ExplorerConfig(lag_ticks=2, warmup_ticks=2, trigger_z=50.0, cooldown_ticks=2),
-        action_mask=am,
-        seed=31,
-    )
-    pol_pad = np.zeros((2, 1 + n_buttons), dtype=np.uint8)
-    pol_pad[:, 0] = north_cell
-    pol_mu = np.full((2, stick_n + n_buttons + 1), 0.02, dtype=np.float32)
-    pol_mu[:, -1] = 0.25
-    zero_run_lens = []
-    cur_len = [0, 0]
-    cur_zero = [False, False]
-    for t in range(80):
-        out_p, out_sw, out_mu, info = exp2.step(
-            torch.zeros(2, 64), pol_pad, pol_pad, np.zeros(2, bool), pol_mu,
-            np.full(2, t == 0), np.ones(2, bool),
-            frontier_arrived=np.array([True, True]),
-        )
-        for bi in range(2):
-            if info["active"][bi]:
-                assert bool(forced(torch.tensor(out_mu[bi, -1])))
-                if info["triggered"][bi]:
-                    if cur_len[bi] > 0 and cur_zero[bi]:
-                        zero_run_lens.append(cur_len[bi])
-                    cur_len[bi] = 1
-                    cur_zero[bi] = int(out_p[bi, 1:].sum()) == 0
-                else:
-                    cur_len[bi] += 1
-            else:
-                if cur_len[bi] > 0 and cur_zero[bi]:
-                    zero_run_lens.append(cur_len[bi])
-                cur_len[bi] = 0
-                cur_zero[bi] = False
-    assert len(zero_run_lens) >= 4
-    assert all(3 <= d <= 8 for d in zero_run_lens), f"0-button nav arc durations outside [3,8]: {zero_run_lens}"
 
 
 @pytest.mark.parametrize(

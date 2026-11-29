@@ -999,13 +999,8 @@ def test_a_death_pays_back_on_its_row_all_the_progress_its_life_was_paid(tmp_pat
     assert float(tp.went[220, 1]) == 0.0 and tp.charge(250, 230, 1) == 0.0  # a life that gained nothing is charged nothing
 
 
-def test_a_body_draws_its_pad_more_boldly_the_less_the_fleet_has_played_at_or_beyond_its_place_and_the_tape_keeps_the_odds_drawn_from():
-    from couch.agent.one import heat, policy, probs, tempered
-    seen = np.zeros(PLACES)
-    seen[:8] = [50, 900, 20, 4000, 3000, 300, 30, 2]      # place 2 is passed in a moment on the way to places played for long; 6 and 7 are the edge of the fleet's play
-    h = heat(seen, 2.0)
-    assert h[0] == h[1] == 1.0 and h[2] < 1.02 and (np.diff(h[1:9]) >= 0).all() and 1.3 < h[6] < h[7] < 2.0 and h[8] == h[-1] == 2.0
-    assert np.allclose(heat(seen, 1.0), 1.0)
+def test_a_pad_drawn_at_a_temperature_keeps_its_stick_and_switch_and_draws_its_buttons_nearer_even():
+    from couch.agent.one import policy, probs, tempered
     logits = torch.randn(5, NA + 1, generator=torch.Generator().manual_seed(0)) * 4
     temp = torch.tensor([1.0, 1.0, 2.0, 2.0, 3.0])
     hot = tempered(logits, temp)
@@ -2006,7 +2001,7 @@ def test_one_v6_all_four_breakthroughs_end_to_end_sm64_and_doom(tmp_path, nb):
     QuasimetricModule + H4 AttemptState carry, 5-head PrefEnsemble + SelfOutcomePairs + ReplayPriorityScorer,
     SearchModule EpistemicQEnsemble + GumbelPlanner) wired cleanly on BOTH SM64 (NB=9) and Doom (NB=8)."""
     from couch.agent.one import quasimetric_loss, self_outcome_batch_pref_loss
-    from scripts.one import GROUPS, args, learn, make_init_params, play
+    from scripts.one import GROUPS, args, learn, make_init_params
 
     torch.manual_seed(17)
     base = lively(Net("S", ctx=32, stick_n=STICK, n_buttons=nb, init_seed=7)).eval()
@@ -2117,15 +2112,6 @@ def test_one_v6_all_four_breakthroughs_end_to_end_sm64_and_doom(tmp_path, nb):
     ):
         assert p.grad is not None and p.grad.isfinite().all() and float(p.grad.abs().sum()) > 0, f"No grad on {mod_name}"
 
-    # 4. H7 Guard: scripts/one.py MUST refuse --epistemic-exp 1 under --frozen 1, --rt 1, or missing --pool!
-    for bad_argv in (
-        ["--run", str(tmp_path / "f1"), "--frozen", "1", "--epistemic-exp", "1"],
-        ["--run", str(tmp_path / "f2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "1"],
-        ["--run", str(tmp_path / "f3"), "--epistemic-exp", "1"],
-    ):
-        with pytest.raises(SystemExit, match="epistemic-exp"):
-            play(args(bad_argv))
-
     # 5. Checkpoint save/load roundtrip preserves all 4 modules with zero missing keys
     ck_v6 = tmp_path / f"v6_nb{nb}.pt"
     torch.save({"cfg": net.cfg, "net": net.state_dict(), "updates": 11}, ck_v6)
@@ -2160,8 +2146,7 @@ def test_falsifier_plan_need_sw_marker_is_apart_from_the_switch_odds_and_stamped
     """Falsifier (v6-fix4): transient planner `need_sw` switch interrupts MUST:
     (a) keep `fp16`-exact disjointness across `policy()` `[0.01, 0.99]`, `HELD`, `DRAWN`, and `PLAN_SW`;
     (b) keep `kl_probs` / `kl_pp` clean on `PLAN_SW` ticks;
-    (c) stamp `PLAN_SW` in `scripts/one.py:_play` when `need_sw` fires and let `EpistemicExplorer` bursts
-        overwrite with `DRAWN`/`HELD` cleanly."""
+    (c) stamp `PLAN_SW` in `scripts/one.py:_play` when `need_sw` fires."""
     from couch import adapter
     from couch.agent.one import DRAWN, HELD, PLAN_SW, STILL, forced, kl_pp, plan_sw
     from scripts.one import _play, args
@@ -2225,8 +2210,7 @@ def test_falsifier_plan_need_sw_marker_is_apart_from_the_switch_odds_and_stamped
     assert float(kl_probs(mu_plan, q["lg"].detach(), net.floor, net.stick_n).abs().max()) < 1e-5
     assert float(kl_pp(mu_plan, p_cur, net.stick_n).abs().max()) < 1e-5
 
-    # (c) Real scripts/one.py:_play actor loop stamps PLAN_SW on need_sw ticks and yields to EpistemicExplorer bursts!
-    from couch.agent.search import EpistemicExplorer
+    # (c) Real scripts/one.py:_play actor loop stamps PLAN_SW on need_sw ticks!
     actor_net = Net("S", ctx=16, init_seed=5).eval()
     ck = tmp_path / "actor.pt"
     torch.save({"cfg": actor_net.cfg, "net": actor_net.state_dict(), "updates": 1}, ck)
@@ -2322,32 +2306,13 @@ def test_falsifier_plan_need_sw_marker_is_apart_from_the_switch_odds_and_stamped
         Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
         fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_dir / "STOP"),
     )
-    orig_exp_step = EpistemicExplorer.step
-    call_cnt = {"n": 0}
-
-    def deterministic_exp_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=None, **kw):
-        t_cur = call_cnt["n"]
-        call_cnt["n"] += 1
-        # Force a 2-tick burst on body 0 at ticks 3 (DRAWN) and 4 (HELD) to verify explorer overwrites PLAN_SW!
-        if t_cur == 3:
-            self.seen_ticks = self.cfg.warmup_ticks
-            self.cooldown[:] = 0
-            self.rem[:] = 0
-            self._dur_vals = np.array([2])
-            self._dur_probs = np.array([1.0])
-            monkeypatch.setattr(self, "compute_uncertainty", lambda *ca, **ck: {"nov_z": np.array([10.0, -5.0]), "ep_u": np.zeros(2)})
-        else:
-            monkeypatch.setattr(self, "compute_uncertainty", lambda *ca, **ck: {"nov_z": np.array([-5.0, -5.0]), "ep_u": np.zeros(2)})
-        return orig_exp_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=paused, **kw)
-
     import scripts.one as one_script
     monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
     monkeypatch.setattr(one_script, "start_net", patched_start)
-    monkeypatch.setattr(EpistemicExplorer, "step", deterministic_exp_step)
 
     _play(args([
         "--run", str(run_dir), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
-        "--envs", "2", "--plan", "1.0", "--epistemic-exp", "1", "--archive", "0", "--lookup", "0",
+        "--envs", "2", "--plan", "1.0", "--archive", "0", "--lookup", "0",
         "--tape-cap", "32", "--log-every", "999",
     ]))
     tape_dirs = [p.parent for p in pool_dir.glob("*/meta.json")]
@@ -2357,15 +2322,10 @@ def test_falsifier_plan_need_sw_marker_is_apart_from_the_switch_odds_and_stamped
     mu_sw = torch.as_tensor(np.asarray(tp_out.mu[:6, :, NA], np.float32))
     # Tick 0 has first=True -> plan_m=False -> neither body stamped PLAN_SW
     assert not bool(plan_sw(mu_sw[0, 0])) and not bool(plan_sw(mu_sw[0, 1]))
-    # Ticks 1, 2: body 0 has need_sw=True -> PLAN_SW; body 1 has need_sw=False -> normal policy() prob!
-    for tk in (1, 2):
+    # Ticks 1 to 5: body 0 has need_sw=True -> PLAN_SW; body 1 has need_sw=False -> normal policy() prob!
+    for tk in (1, 2, 3, 4, 5):
         assert bool(plan_sw(mu_sw[tk, 0])) and not bool(forced(mu_sw[tk, 0]))
         assert not bool(plan_sw(mu_sw[tk, 1])) and not bool(forced(mu_sw[tk, 1])) and 0.01 <= float(mu_sw[tk, 1]) <= 0.991
-    # Tick 3 (DRAWN) & Tick 4 (HELD) on body 0: explorer burst takes precedence over PLAN_SW!
-    assert abs(float(mu_sw[3, 0]) - DRAWN) < 1e-3 and bool(forced(mu_sw[3, 0])) and not bool(plan_sw(mu_sw[3, 0]))
-    assert abs(float(mu_sw[4, 0]) - HELD) < 1e-3 and bool(forced(mu_sw[4, 0])) and not bool(plan_sw(mu_sw[4, 0]))
-    # Tick 5: burst ended, body 0 resumes PLAN_SW while body 1 stays normal!
-    assert bool(plan_sw(mu_sw[5, 0])) and not bool(plan_sw(mu_sw[5, 1]))
 
 
 @pytest.mark.parametrize("nb", [9, 8])
@@ -2677,106 +2637,6 @@ def test_falsifier_v7_eff_masks_forced_bursts_and_resting_hand_preserves_pos_adv
     assert st_pos["kl_rest"] == 0.0, f"A > 0 decisive presses must get 0 anti-spam penalty, got {st_pos['kl_rest']}"
 
 
-def test_falsifier_v7_actor_play_masks_forced_bursts_from_eff_history(tmp_path, monkeypatch):
-    """Falsifier (One-v7 #3b): real `scripts/one.py:_play` loop masks `EpistemicExplorer` forced bursts
-    (`DRAWN`/`HELD`) to 0.0 inside the `hist` (`eff`) input buffer, matching learner `eff_buttons()` bit-for-bit!"""
-    from couch import adapter
-    from couch.agent.one import DRAWN, HELD, STILL, eff_buttons
-    from couch.agent.search import EpistemicExplorer
-    from scripts.one import _play, args
-    import scripts.one as one_script
-
-    actor_net = lively(Net("S", ctx=16, init_seed=7)).eval()
-    ck = tmp_path / "actor_eff.pt"
-    torch.save({"cfg": actor_net.cfg, "net": actor_net.state_dict(), "updates": 1}, ck)
-    seen_ef = []
-    orig_start = one_script.start_net
-
-    def patched_start(a_in, dev_in, **kw):
-        n_m, s0_m, fr_m = orig_start(a_in, dev_in, **kw)
-        orig_act = n_m.act
-        def rec_act(h_a, ef_a, *args_a, **kw_a):
-            seen_ef.append(ef_a.detach().cpu().clone())
-            return orig_act(h_a, ef_a, *args_a, **kw_a)
-        n_m.act = rec_act
-        return n_m, s0_m, fr_m
-
-    class FakeEnv:
-        frame_hw = (16, 16)
-        def __init__(self, n_e, stop_f): self.n, self.t, self.stop_f = n_e, 0, stop_f
-        def initial_frames(self): return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
-        def dones(self): return np.full(self.n, self.t == 0, bool)
-        def send(self, _hp): pass
-        def recv(self):
-            self.t += 1
-            if self.t >= 7: self.stop_f.touch()
-            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
-        def telem(self): return [{} for _ in range(self.n)]
-        def close(self): pass
-
-    class FakeSenses:
-        identity = "stub"
-        def __init__(self, n_e, d_in): self.n, self.dev, self.objective = n_e, d_in, (np.zeros(n_e, np.int64), np.zeros(n_e, np.int64))
-        def look(self, t_in, *_a):
-            return {"tok": torch.full((self.n, *GRID, K), int(t_in * 5) % 40, device=self.dev, dtype=torch.int8),
-                    "lit": np.ones(self.n, bool), "sc": np.zeros((self.n, NSC), np.float32), "unreadable": np.zeros(self.n, bool),
-                    "deaths": [], "events": [], "levels": []}
-        def late(self, _t): return []
-        def settled(self, t_in, *_a): return np.full(self.n, t_in + 1, np.int64)
-        def pending(self): return []
-
-    class FakeSaves:
-        def __init__(self, *_a): pass
-        def start(self): return []
-    class FakeJudge:
-        def __init__(self, *_a): pass
-        def add(self, *_a): pass
-        def flush(self): pass
-
-    run_dir, pool_dir = tmp_path / "run_eff", tmp_path / "pool_eff"
-    fake_game = SimpleNamespace(
-        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL, ACTION_MASK=None,
-        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
-        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_dir / "STOP"),
-    )
-    tick_i = {"n": 0}
-    def forced_burst_step(self, h_e, prev_pad, hp, fr, mu_p, first_e, lit_e, paused=None, **kw):
-        t_c = tick_i["n"]
-        tick_i["n"] += 1
-        out_hp, out_fr, out_mu = hp.copy(), fr.copy(), mu_p.copy()
-        # Tick 2: body 0 gets FORCED DRAWN all-1 button burst; body 1 gets NORMAL intentional all-1 buttons!
-        if t_c == 2:
-            out_hp[0, 1:] = 1; out_fr[0] = True; out_mu[0, NA] = DRAWN
-            out_hp[1, 1:] = 1; out_fr[1] = True; out_mu[1, NA] = 0.4
-        elif t_c == 3:
-            out_hp[0, 1:] = 1; out_fr[0] = False; out_mu[0, NA] = HELD
-            out_hp[1, 1:] = 0; out_fr[1] = True; out_mu[1, NA] = 0.4
-        else:
-            out_hp[:, 1:] = 0
-        act_m = np.array([t_c in (2, 3), False])
-        return out_hp, out_fr, out_mu, {"active": act_m, "btn_active": act_m}
-
-    monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
-    monkeypatch.setattr(one_script, "start_net", patched_start)
-    monkeypatch.setattr(EpistemicExplorer, "step", forced_burst_step)
-    _play(args([
-        "--run", str(run_dir), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
-        "--envs", "2", "--plan", "0", "--epistemic-exp", "1", "--archive", "0", "--lookup", "0",
-        "--tape-cap", "32", "--log-every", "999",
-    ]))
-    # Body 0 had ONLY forced buttons (ticks 2 & 3) -> its ef input on ticks 3, 4, 5 MUST be ALL ZEROS!
-    for tk in (3, 4, 5):
-        assert float(seen_ef[tk][0].abs().sum()) == 0.0, f"Forced burst leaked into actor eff on tick {tk}: {seen_ef[tk][0]}"
-    # Body 1 had intentional buttons on tick 2 -> its ef input on tick 3 MUST contain all 1s in the newest slot!
-    assert float(seen_ef[3][1, -NB:].sum()) == float(NB)
-    # Exact bit-for-bit parity with learner eff_buttons() read back from the taped ring!
-    tp_out = Tape([p.parent for p in pool_dir.glob("*/meta.json")][0])
-    bt_t = {"pad": torch.as_tensor(np.array(tp_out.pad[:7]).transpose(1, 0, 2)),
-            "mu": torch.as_tensor(np.array(tp_out.mu[:7]).transpose(1, 0, 2))}
-    eb = eff_buttons(bt_t, NB)
-    assert float(eb[0].abs().sum()) == 0.0 and float(eb[1, 2].sum()) == float(NB)
-
-
 def test_falsifier_v7_phase2_hooks():
     """Falsifier (One-v7 #4): Phase-2 plug-in hooks (`agency`, `subgoal_proposer`, `plan(goal=..., agency_info=...)`)
     map cleanly into `GROUPS` and work seamlessly."""
@@ -3084,29 +2944,22 @@ def test_e2e_one_v7_all_3_breakthroughs_sm64_and_doom(tmp_path, n_buttons):
     assert all(torch.isfinite(p).all() for p in net.parameters())
 
 
-def test_e2e_one_v7_play_loop_agency_planner_and_h7_refusals(tmp_path, monkeypatch):
+def test_e2e_one_v7_play_loop_agency_planner(tmp_path, monkeypatch):
     """E2E `_play()` roundtrip & H7 falsifiers:
-    (a) Strict H7 refusal of `--epistemic-exp 1` on `--frozen 1`, `--rt 1`, or no `--pool`;
-    (b) Learning actor (`--epistemic-exp 1 --plan 1.0 --goal-steer 0.35`): runs CausalAgency
-        (updating stats), GoalPolicyHead, GumbelPlanner(goal + agency_info), and EpistemicExplorer(agency_info);
+    (a) Elevated PrefEnsemble default (`--pref-pay 1.0`);
+    (b) Learning actor (`--plan 1.0 --goal-steer 0.35`): runs CausalAgency
+        (updating stats), GoalPolicyHead, and GumbelPlanner(goal + agency_info);
     (c) Frozen control (`--frozen 1 --plan 1.0 --goal-steer 0.35`): CausalAgency frozen
         (`stat_seen` unchanged), internal `SubgoalProposer(frozen=True)` -> GoalPolicyHead + GumbelPlanner;
     (d) `scripts/one_surgery.py` reads the saved One-v7 checkpoint cleanly with `modules.agency == True`."""
     from couch import adapter
     from couch.agent.one import STILL
-    from couch.agent.search import EpistemicExplorer
-    from scripts.one import _play, args, play
+    from scripts.one import _play, args
     from scripts.one_surgery import read as surgery_read
     import scripts.one as one_script
 
-    # (a) Strict H7 refusals & elevated PrefEnsemble default (--pref-pay=1.0)
+    # (a) Elevated PrefEnsemble default (--pref-pay=1.0)
     assert args(["--run", str(tmp_path / "r0")]).pref_pay == 1.0
-    for bad_argv in (
-        ["--run", str(tmp_path / "r4"), "--frozen", "1", "--epistemic-exp", "1"],
-        ["--run", str(tmp_path / "r5"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "1"],
-    ):
-        with pytest.raises(SystemExit):
-            play(args(bad_argv))
 
     torch.manual_seed(73)
     net_base = lively(Net("S", ctx=16, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=True, init_seed=7)).eval()
@@ -3156,7 +3009,7 @@ def test_e2e_one_v7_play_loop_agency_planner_and_h7_refusals(tmp_path, monkeypat
         Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
         fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_learn / "STOP", max_t=10),
     )
-    rec = {"plan_goals": 0, "plan_agency": 0, "exp_agency": 0, "net_ref": None}
+    rec = {"plan_goals": 0, "plan_agency": 0, "net_ref": None}
     orig_start = one_script.start_net
 
     def spy_start(a_in, dev_in, **kw):
@@ -3172,22 +3025,14 @@ def test_e2e_one_v7_play_loop_agency_planner_and_h7_refusals(tmp_path, monkeypat
         n_m.plan = spy_plan
         return n_m, s0_m, fr_m
 
-    orig_exp_step = EpistemicExplorer.step
-    def spy_exp_step(self, *ea, **ekw):
-        if ekw.get("agency_info") is not None:
-            rec["exp_agency"] += 1
-        return orig_exp_step(self, *ea, **ekw)
-
     monkeypatch.setattr(adapter, "game", lambda _name: fake_game_learn)
     monkeypatch.setattr(one_script, "start_net", spy_start)
-    monkeypatch.setattr(EpistemicExplorer, "step", spy_exp_step)
     _play(args([
         "--run", str(run_learn), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
-        "--envs", "3", "--plan", "1.0", "--epistemic-exp", "1", "--goal-steer", "0.35",
+        "--envs", "3", "--plan", "1.0", "--goal-steer", "0.35",
         "--pub-every", "0", "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
     ]))
     assert rec["plan_goals"] >= 8 and rec["plan_agency"] >= 8
-    assert rec["exp_agency"] >= 9
     assert int(rec["net_ref"].agency.stat_seen.item()) > 0
 
     # (c) Frozen control E2E roundtrip: CausalAgency frozen (stat_seen==0), internal proposer active!
@@ -3312,99 +3157,6 @@ def test_one_v7_rt_vs_eager_act_goal_parity_and_identity_limit():
         diff_cg = float((lg_cg - lg_eg).abs().max())
         assert diff_cg < 0.05, f"CUDA FrozenGoalRTGraph bf16 vs eager parity exceeded tolerance: max_diff={diff_cg}"
         assert float((z_cg.float() - z_eg.float()).abs().max()) < 0.05
-
-
-def test_epistemic_exp_mode2_h7_refusal_and_entity_only_wiring(tmp_path, monkeypatch):
-    """Falsifiers for `--epistemic-exp 2` (entity-only portfolio exploit actor):
-    (a) Strict H7 refusal on `--frozen 1`, `--rt 1`, or missing `--pool`, plus rejection of invalid modes (`3`);
-    (b) Learning actor `--epistemic-exp 2 --plan 1.0 --goal-steer 0.35` wires
-        `EpistemicExplorer(cfg=ExplorerConfig(entity_only=True))` and
-        passes `agency_info` with `frontier_arrived=None`."""
-    from couch import adapter
-    from couch.agent.one import STILL
-    from couch.agent.search import EpistemicExplorer
-    from scripts.one import _play, args, play
-
-    for bad_argv in (
-        ["--run", str(tmp_path / "f1"), "--frozen", "1", "--epistemic-exp", "2"],
-        ["--run", str(tmp_path / "f2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "2"],
-        ["--run", str(tmp_path / "f3"), "--epistemic-exp", "2"],
-        ["--run", str(tmp_path / "f3b"), "--frozen", "1", "--epistemic-exp", "3"],
-        ["--run", str(tmp_path / "f4"), "--pool", str(tmp_path / "p"), "--epistemic-exp", "4"],
-    ):
-        with pytest.raises(SystemExit, match="epistemic-exp"):
-            play(args(bad_argv))
-
-    torch.manual_seed(89)
-    net_base = lively(Net("S", ctx=16, spatial=True, quasimetric=True, pref_ens=True, search=True, agency=True, init_seed=9)).eval()
-    ck = tmp_path / "v7_eo.pt"
-    torch.save({"cfg": net_base.cfg, "net": net_base.state_dict(), "updates": 5}, ck)
-    pool_dir = tmp_path / "pool_eo"
-    pool_dir.mkdir(parents=True, exist_ok=True)
-    run_eo = tmp_path / "run_eo"
-
-    class FakeEnv:
-        frame_hw = (16, 16)
-        def __init__(self, n_e, stop_f, max_t=6): self.n, self.t, self.stop_f, self.max_t = n_e, 0, stop_f, max_t
-        def initial_frames(self): return [np.zeros((16, 16, 3), np.uint8) for _ in range(self.n)]
-        def dones(self): return np.full(self.n, self.t == 0, bool)
-        def send(self, _hp): pass
-        def recv(self):
-            self.t += 1
-            if self.t >= self.max_t: self.stop_f.touch()
-            return [np.full((16, 16, 3), self.t, np.uint8) for _ in range(self.n)]
-        def telem(self): return [{} for _ in range(self.n)]
-        def close(self): pass
-
-    class FakeSenses:
-        identity = "stub"
-        def __init__(self, n_e, d_in): self.n, self.dev, self.objective = n_e, d_in, (np.zeros(n_e, np.int64), np.zeros(n_e, np.int64))
-        def look(self, t_in, *_a):
-            g = torch.Generator().manual_seed(2000 + int(t_in))
-            tok = torch.randint(-64, 64, (self.n, *GRID, K), generator=g, dtype=torch.int8).to(self.dev)
-            return {"tok": tok, "lit": np.ones(self.n, bool), "sc": np.zeros((self.n, NSC), np.float32),
-                    "unreadable": np.zeros(self.n, bool), "deaths": [], "events": [], "levels": []}
-        def late(self, _t): return []
-        def settled(self, t_in, *_a): return np.full(self.n, t_in + 1, np.int64)
-        def pending(self): return []
-
-    class FakeSaves:
-        def __init__(self, *_a): pass
-        def start(self): return []
-    class FakeJudge:
-        def __init__(self, *_a): pass
-        def add(self, *_a): pass
-        def flush(self): pass
-
-    fake_game = SimpleNamespace(
-        STICK=STICK, BUTTONS=tuple(f"B{i}" for i in range(NB)), STILL=STILL,
-        ACTION_MASK=np.array([True] * (NB - 1) + [False]),
-        Saves=FakeSaves, Judge=FakeJudge, Senses=FakeSenses,
-        fleet=lambda n_e, *_a, **_kw: FakeEnv(n_e, run_eo / "STOP", max_t=6),
-    )
-
-    seen = {"entity_only": [], "steps": 0, "fr_none": 0, "ag_ok": 0}
-    orig_step = EpistemicExplorer.step
-
-    def spy_step(self, *sa, **skw):
-        seen["entity_only"].append(bool(self.cfg.entity_only))
-        seen["steps"] += 1
-        if skw.get("frontier_arrived") is None:
-            seen["fr_none"] += 1
-        if skw.get("agency_info") is not None:
-            seen["ag_ok"] += 1
-        return orig_step(self, *sa, **skw)
-
-    monkeypatch.setattr(adapter, "game", lambda _name: fake_game)
-    monkeypatch.setattr(EpistemicExplorer, "step", spy_step)
-    _play(args([
-        "--run", str(run_eo), "--pool", str(pool_dir), "--ckpt", str(ck), "--device", "cpu",
-        "--envs", "2", "--plan", "1.0", "--epistemic-exp", "2", "--goal-steer", "0.35",
-        "--archive", "0", "--lookup", "0", "--tape-cap", "64", "--log-every", "999",
-    ]))
-    assert seen["steps"] >= 5
-    assert all(seen["entity_only"]), f"Expected entity_only=True on every step: {seen['entity_only']}"
-    assert seen["fr_none"] == seen["steps"] and seen["ag_ok"] == seen["steps"]
 
 
 def test_falsifier_v7_button_viability_anti_extinction_and_excess_anti_spam():
