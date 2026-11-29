@@ -269,6 +269,8 @@ def _play(a):
     if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
         thompson_k = int(getattr(net.search.q_ens, "k_heads", 6))
         thompson_head = torch.randint(0, thompson_k, (n,), generator=gen, device=dev, dtype=torch.long)
+    if a.calm != 1.0 and not a.frozen:
+        raise SystemExit("--calm is for frozen play: a learning actor draws its pad from the policy's own odds")
     if a.trials > 0 and (a.frozen or a.rt or pool is None):
         raise SystemExit("--trials is for learning actors only (H7: the trained agent plays its policy, never a move tried on purpose)")
     trials = Trials(game_config(a.game).get("moves", []), game.BUTTONS, n, stick_n, a.seed + 211, a.trials, PLACES) if a.trials > 0 else None
@@ -630,6 +632,8 @@ def _play(a):
                         acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
+            if a.calm != 1.0:
+                lg = tempered(lg, torch.full((n,), a.calm, device=dev, dtype=lg.dtype), stick_n=net.stick_n, stick_scale=1.0)
             if hints is not None:
                 h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
                 lg = lg + h_bias.to(lg.dtype)
@@ -1310,6 +1314,7 @@ def args(argv=None):
     g.add_argument("--plan-explore", type=int, default=0, help="learning actors only: 1 uses pure Osband Bootstrapped Thompson Sampling inside GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
+    g.add_argument("--calm", type=float, default=1.0, help="frozen play only: the temperature the pad is drawn at; under 1 the trained agent plays what its policy is sure of and leaves out the presses it gives a few percent to")
     g.add_argument("--trials", type=float, default=0.0, help="learning actors only: the chance a tick that a body starts one of the manual's moves on purpose (couch/configs/<game>.yaml moves), chosen by what the fleet's ledger says each move did at this place")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
