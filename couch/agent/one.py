@@ -1842,7 +1842,12 @@ def search_return_loss(net, bt, P, rows, start, rolled, r_streams, values, pause
     cfg = net.search.cfg
     horizons = (cfg.h_ply1, cfg.h_ply1 + cfg.h_ply2)
     b = torch.arange(rows.shape[0], device=rows.device)[:, None, None]
-    end, clean = forecast_pairs(bt, P, rows, horizons, lit_end=False)
+    at, observed = forecast_pairs(bt, P, rows, range(1, horizons[-1] + 1), lit_end=False)
+    terminal = torch.where(observed & bt["cut"][b, at], at - rows[..., None], horizons[-1] + 1).amin(-1, keepdim=True)
+    length = torch.minimum(terminal, torch.as_tensor(horizons, device=rows.device))
+    end = at.gather(2, length - 1)
+    clean = observed.gather(2, length - 1)
+    clean[..., 1:] &= length[..., 1:] > length[..., :-1]
     if paused is not None:
         clean &= ~paused.gather(1, rows)[..., None]
     r = torch.stack([r_streams[k] for k in STREAMS], -1).detach().float()
@@ -1859,26 +1864,28 @@ def search_return_loss(net, bt, P, rows, start, rolled, r_streams, values, pause
     ticks = torch.arange(horizons[-1], device=rows.device)
     rel = rows - P
     paid = r[b, (rel[..., None] + ticks).clamp(max=r.shape[1] - 1)]
-    hi = torch.as_tensor(horizons, device=rows.device)
-    cumulative = (paid * (cfg.gamma ** ticks.float())[None, None, :, None]).cumsum(2)[:, :, hi - 1]
+    cumulative = (paid * (cfg.gamma ** ticks.float())[None, None, :, None]).cumsum(2)
+    cumulative = cumulative.gather(2, (length - 1)[..., None].expand(-1, -1, -1, r.shape[-1]))
     next_v = v[b, end - P]
     can_read = bt["lit"][b, end] & (~paused[b, end] if paused is not None else True)
     next_v = torch.where(bt["cut"][b, end][..., None], 0.0, next_v.masked_fill(~can_read[..., None], torch.nan))
-    advantage = (cfg.gamma ** hi.float())[None, None, :, None] * next_v - v[b[:, :, 0], rel][:, :, None]
+    advantage = (cfg.gamma ** length.float())[..., None] * next_v - v[b[:, :, 0], rel][:, :, None]
     valid = clean[..., None] & cumulative.isfinite()
     target = torch.stack([cumulative, advantage], -1).masked_fill(~valid[..., None], torch.nan)
     used = valid.any(-1).flatten(0, 1)
-    leaves = rolled[:, hi - 1][used].detach().float()
+    leaf_rows = torch.arange(rolled.shape[0], device=rows.device)[:, None]
+    leaves = rolled[leaf_rows, length.flatten(0, 1) - 1][used].detach().float()
     roots = start[:, None].expand(-1, len(horizons), -1)[used].detach().float()
     labels = target.flatten(0, 1)[used]
     with torch.autocast(rows.device.type, enabled=False):
         loss = net.search.q_ens.target_loss(leaves, roots, labels, scale, gen)
     counts = valid.sum((0, 1, 2)).tolist()
-    stats = {"wm_q_loss": float(loss.detach())}
+    stats = {"wm_q_loss": float(loss.detach()), "wm_q_terminal_prefixes": int((valid.any(-1) & bt["cut"][b, end]).sum())}
     if len(counts) == len(STREAMS):
         stats.update({f"wm_q_{k}_n": int(n) for k, n in zip(STREAMS, counts)})
         stats["wm_q_objective_gains"] = int((labels[:, 0, 0] > 0).sum())
-    return loss, target[:, :, -1].sum((-2, -1)).flatten(), stats
+    end_return = target[:, :, -1].sum((-2, -1)).masked_fill(length[:, :, -1] != horizons[-1], torch.nan)
+    return loss, end_return.flatten(), stats
 
 
 def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None, paused=None, prop=None,
