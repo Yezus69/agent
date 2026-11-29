@@ -261,8 +261,8 @@ def _play(a):
     if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
         thompson_k = int(getattr(net.search.q_ens, "k_heads", 6))
         thompson_head = torch.randint(0, thompson_k, (n,), generator=gen, device=dev, dtype=torch.long)
-    if a.calm != 1.0 and not a.frozen:
-        raise SystemExit("--calm is for frozen play: a learning actor draws its pad from the policy's own odds")
+    if (a.calm != 1.0 or a.sure > 0) and not a.frozen:
+        raise SystemExit("--calm and --sure are for frozen play: a learning actor draws its pad from the policy's own odds")
     if a.trials > 0 and (a.frozen or a.rt or pool is None):
         raise SystemExit("--trials is for learning actors only (H7: the trained agent plays its policy, never a move tried on purpose)")
     trials = Trials(game_config(a.game).get("moves", []), game.BUTTONS, n, stick_n, a.seed + 211, a.trials, PLACES) if a.trials > 0 else None
@@ -578,6 +578,10 @@ def _play(a):
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if a.calm != 1.0:
                 lg = tempered(lg, torch.full((n,), a.calm, device=dev, dtype=lg.dtype), stick_n=net.stick_n, stick_scale=1.0)
+            if a.sure > 0:
+                odds = torch.sigmoid(lg[:, net.stick_n:net.na].float())
+                lg = lg.clone()
+                lg[:, net.stick_n:net.na] = torch.logit(((odds - a.sure) / (1.0 - a.sure)).clamp(1e-6, 1 - 1e-6)).to(lg.dtype)
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
@@ -771,7 +775,7 @@ class Loader:
         r = min(int(round(B * self.share)), B - k - f - 1) if self.replay else 0
         n_live = B - k - f - r
         prio_picks = self._pick_prioritized(max(1, int(round(n_live * getattr(self, "prio_frac", 0.0))))) if (live and getattr(self, "prio_frac", 0.0) > 0 and n_live > 1 and hasattr(self, "prio_bank")) else []
-        paid_picks = self.paid(max(1, n_live // 6), T, P) if (self.paid is not None and live and n_live > 2) else []
+        paid_picks = self.paid(max(1, n_live // 6), T, P) if (getattr(self, "paid", None) is not None and live and n_live > 2) else []
         n_rem = n_live - len(prio_picks) - len(paid_picks)
         picks = (self.pick(live, n_rem) if n_rem > 0 else []) if live else None
         if picks is not None:
@@ -1226,6 +1230,7 @@ def args(argv=None):
     g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
     g.add_argument("--calm", type=float, default=1.0, help="frozen play only: the temperature the pad is drawn at; under 1 the trained agent plays what its policy is sure of and leaves out the presses it gives a few percent to")
+    g.add_argument("--sure", type=float, default=0.0, help="frozen play only: a button's odds are counted from this floor up (odds - sure) / (1 - sure); the learner holds every button's mean odds at a few percent so that none dies out, and the trained agent need not play that share")
     g.add_argument("--trials", type=float, default=0.0, help="learning actors only: the chance a tick that a body starts one of the manual's moves on purpose (couch/configs/<game>.yaml moves), chosen by what the fleet's ledger says each move did at this place")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
