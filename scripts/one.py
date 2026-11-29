@@ -213,8 +213,10 @@ class Archive:
         self.writer.close()
 
 
-def check_actor(a):
+def check_actor(a, instrument=None):
     pool = Path(a.pool) if a.pool else None
+    if instrument is not None and (a.frozen or a.rt or pool is None or a.epistemic_exp):
+        raise SystemExit("A training instrument requires a pooled learning actor with exploration overrides disabled")
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
@@ -227,8 +229,8 @@ def check_actor(a):
         raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
 
 
-def play(a):
-    check_actor(a)
+def play(a, instrument=None):
+    check_actor(a, instrument)
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -237,10 +239,10 @@ def play(a):
         except BlockingIOError:
             print("Waiting for the active real-time exam or gameplay fleet to finish.", flush=True)
             fcntl.flock(lease, mode)
-        return _play(a)
+        return _play(a, instrument)
 
 
-def _play(a):
+def _play(a, instrument=None):
     dev = torch.device(a.device)
     if dev.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -272,7 +274,7 @@ def _play(a):
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.follow and (not a.frozen or pool is not None or a.reader_from):
         raise SystemExit("--follow is for a frozen actor outside the pool: it plays the learning net as a control plays, and nothing it plays reaches the learner")
-    check_actor(a)
+    check_actor(a, instrument)
     thompson_head = None
     thompson_k = 0
     if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
@@ -579,6 +581,8 @@ def _play(a):
                 acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
+            if instrument is not None:
+                lg = instrument.prepare(t, lg, net, tape, agency_out, prev_pad, lit & ~first_np & ~died & ~stuck & ~paused_np, lid, ladder.at, sc, pol_up)
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
@@ -630,6 +634,8 @@ def _play(a):
                     if at < tape.ready()[body]:
                         award_writer.submit(save_award, body, at)
                         pending_awards.discard((body, at))
+            if instrument is not None:
+                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p)
             prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
@@ -699,6 +705,8 @@ def _play(a):
                 print(json.dumps(row), flush=True)
                 acc, t_log = collections.Counter(), now
     finally:
+        if instrument is not None:
+            instrument.close(t)
         judge.flush()
         if award_writer is not None:
             award_writer.close()

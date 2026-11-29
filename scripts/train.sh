@@ -48,7 +48,7 @@ envs=${ENVS:-64}; shards=${SHARDS:-16}
 seed=${SEED:-$((RANDOM * 32768 + RANDOM))}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
-  capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
+  capped --max 24G --name "actor$i-$(basename "$run")" $py "${ACTOR_SCRIPT:-scripts/one.py}" --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
     --minutes "$minutes" --seed "$((seed + i))" "${lineage_args[@]}" --restart-every ${RESTART:-0} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
   until grep -q "Loading weights" "$run/A$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
