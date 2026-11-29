@@ -179,10 +179,10 @@ class Archive:
             buf, t0, self.buf = self.buf, self.t0, []
             self.writer.submit(self._write, buf, t0)
 
-    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first):
+    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first, motion_response):
         if not self.steps:
             self.step0 = t
-        self.steps.append((pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy()))
+        self.steps.append((pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy(), motion_response))
         if len(self.steps) == 600:
             self.flush_decisions()
 
@@ -192,7 +192,7 @@ class Archive:
             self.writer.submit(self._write_decisions, rows, self.step0)
 
     def _write_decisions(self, rows, t0):
-        names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first")
+        names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first", "motion_response")
         arrays = {k: np.stack(x) for k, x in zip(names, zip(*rows, strict=True), strict=True)}
         np.savez(self.dir / f"d{t0:08d}.npz", **arrays)
 
@@ -396,11 +396,11 @@ def _play(a, instrument=None):
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
             return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool), odds
 
-    def think_act(hf, ef, held, pad, sc_t):
+    def think_act(hf, ef, held, pad, sc_t, response=None):
         nonlocal active_goal
         with torch.no_grad():
             if goal_cg is not None:
-                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0, cap=False).float()
+                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0, cap=False, motion_response=response).float()
                 z_g, s_lg, b_lg, _, _ = goal_cg(hf, _sc_for_qm(sc_t), lg_base, u_next_zero)
                 active_goal = z_g
                 return cap_logits(torch.cat([s_lg.float(), b_lg.float(), lg_base[..., -1:]], -1), net.stick_n, net.logit_cap)
@@ -412,7 +412,7 @@ def _play(a, instrument=None):
                     goal_use = net.propose_goal(hf, sc=sc_t, deterministic=False, external_goal=None, frozen=False)
             active_goal = goal_use
             g_scale = a.goal_steer if a.goal_steer > 0.0 else (1.0 if goal_use is not None else 0.0)
-            return net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale).float()
+            return net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale, motion_response=response).float()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -520,16 +520,22 @@ def _play(a, instrument=None):
             )
             paused_t = torch.as_tensor(paused_np, device=dev, dtype=torch.bool)
             agency_out = _run_agency(tok, pad_t, h_now, lit_t, first_t, paused_t)
+            response = None
+            motion_response = np.full(n, np.nan, np.float16)
             has_dyn_now = np.zeros(n, dtype=bool)
             if agency_out is not None:
                 has_dyn_now = agency_out.has_dynamic_entity.detach().cpu().numpy().astype(bool)
+                observed = has_prev_h & lit_t & ~first_t & ~paused_t & (pad_t[:, 0] != still_cell)
+                response = torch.where(observed, 1.0 - agency_out.obstacle_score, torch.nan)
+                if tape is not None or archive is not None:
+                    motion_response = response.half().cpu().numpy()
                 acc["ag_obs"] += int((agency_out.obstacle_score >= 0.55).sum())
                 acc["ag_dyn"] += int(has_dyn_now.sum())
             prev_h.copy_(h_now.detach())
             has_prev_h.copy_(lit_t & ~paused_t)
             lg = think_act(
                 h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
-                torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t,
+                torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t, response,
             )
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
@@ -582,7 +588,8 @@ def _play(a, instrument=None):
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
             if instrument is not None:
-                lg = instrument.prepare(t, lg, net, tape, agency_out, prev_pad, lit & ~first_np & ~died & ~stuck & ~paused_np, lid, ladder.at, sc, pol_up)
+                context = (tok, h_now, hist, since, cache.last_prop, cache.last_spatial, active_goal)
+                lg = instrument.prepare(t, lg, net, tape, agency_out, prev_pad, lit & ~first_np & ~died & ~stuck & ~paused_np, lid, ladder.at, sc, pol_up, context=context)
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
@@ -626,10 +633,10 @@ def _play(a, instrument=None):
             if sent is not None:
                 received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
             if archive is not None:
-                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np)
+                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np, motion_response)
             if tape is not None:
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response)
                 for body, at in tuple(pending_awards):
                     if at < tape.ready()[body]:
                         award_writer.submit(save_award, body, at)

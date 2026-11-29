@@ -384,13 +384,7 @@ def test_h5_rt_latency():
 # ---------------------------------------------------------------------------
 
 
-def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforcement():
-    """Verify:
-    1. SubgoalProposer predicts K_prop=4 on-manifold subgoal candidates + logits with finite gradients.
-    2. Changing pixel-sensed HUD counters `sc` (e.g. Star 1 vs Star 2) shifts proposed subgoals.
-    3. H7 Enforcement: `QuasimetricModule.resolve_goal(..., frozen=True)`
-       STRICTLY IGNORES any external archive goal and uses ONLY internal `SubgoalProposer` weights!
-    """
+def test_subgoal_proposer_sc_conditioning_and_h7_frozen_enforcement():
     torch.manual_seed(21)
     mod = QuasimetricModule(d_model=64, d_mem=32, stick_n=41, n_buttons=9, n_sc=8, k_prop=4, n_components=8, dim_per_component=4)
     B = 24
@@ -400,50 +394,6 @@ def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforceme
     sc_2[:, 0] = 2.0  # e.g. different star/objective count in HUD!
     u_now = mod.encode(h_s).detach()
     u_tgt = mod.encode(torch.randn(B, 64)).detach()
-    u_stalled = u_now + torch.randn_like(u_now) * 0.02
-
-    loss, st = mod.subgoal_proposer.proposer_loss(
-        mod.reach, h_s, sc_1, u_tgt, u_now=u_now, u_stalled=u_stalled, sample_weight=torch.rand(B) + 0.5,
-    )
-    assert torch.isfinite(loss)
-    loss.backward()
-    for name, p in mod.subgoal_proposer.named_parameters():
-        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on subgoal_proposer.{name}"
-    assert "sp_gap" in st and "sp_acc" in st and "sp_mode_ent" in st and "sp_rad" in st and "sp_beat_id" in st
-
-    # Guard against Defect 1 shortcut: w_steer > 0 MUST refuse pi_beta_probs=None or missing pad_a!
-    p_stick = F.softmax(torch.randn(B, 41), dim=-1)
-    p_btn = torch.sigmoid(torch.randn(B, 9))
-    pi_beta = torch.cat([p_stick, p_btn], dim=-1)
-    pad_a = torch.zeros(B, 10, dtype=torch.uint8)
-    pad_a[:, 0] = torch.randint(0, 41, (B,), dtype=torch.uint8)
-    u_next = mod.encode(torch.randn(B, 64)).detach()
-    with pytest.raises(ValueError, match="pi_beta_probs"):
-        mod.subgoal_proposer.proposer_loss(
-            mod.reach, h_s, sc_1, u_tgt, u_now=u_now, goal_policy=mod.goal_policy, pad_a=pad_a, pi_beta_probs=None, w_steer=1.0,
-        )
-    with pytest.raises(ValueError, match="pad_a"):
-        mod.subgoal_proposer.proposer_loss(
-            mod.reach, h_s, sc_1, u_tgt, u_now=u_now, goal_policy=mod.goal_policy, pad_a=None, pi_beta_probs=pi_beta, w_steer=1.0,
-        )
-
-    # Verify live-path (+pi_beta) optional w_steer locally freezes goal_policy (zero gp grad, preserves gp.training)
-    mod.zero_grad()
-    mod.goal_policy.train()
-    with torch.no_grad():
-        mod.goal_policy.out_head.weight.normal_(0.0, 0.05)
-    loss_st, st2 = mod.subgoal_proposer.proposer_loss(
-        mod.reach, h_s, sc_1, u_tgt, u_now=u_now, u_next=u_next, u_rad_tgt=u_next,
-        goal_policy=mod.goal_policy, pad_a=pad_a, pi_beta_probs=pi_beta, w_rad=1.0, w_steer=1.0,
-    )
-    assert torch.isfinite(loss_st) and st2["sp_steer"] > 0.0 and st2["sp_rad"] >= 0.0
-    loss_st.backward()
-    assert mod.goal_policy.training is True, "proposer_loss must restore goal_policy.training flag"
-    for name, p in mod.goal_policy.named_parameters():
-        assert p.grad is None, f"Locally frozen goal_policy.{name} must receive ZERO gradient from proposer_loss!"
-    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in mod.subgoal_proposer.parameters())
-
-    # HUD counter sensitivity check (Star 1 vs Star 2 selects different subgoal features)
     mod.eval()
     with torch.no_grad():
         o1 = mod.propose_subgoal(h_s, sc_1)

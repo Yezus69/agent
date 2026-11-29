@@ -9,7 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import (
     HORIZONS, OUTCOMES, PARTS, STREAMS, Tape, TwoHot, effective_rank, entropy, forced, forecast_loss,
-    kl_probs, load_net, parts, pick_windows, policy, priced, probs, read_window, stack_windows, unroll,
+    kl_probs, load_net, parts, pick_windows, policy, priced, probs, read_window, stack_windows, unroll, window_action,
 )
 
 PRICES = dict(objective=50.0, progress=0.0, hurt=0.1, death=0.5, place=0.5, pref=0.0)
@@ -39,6 +39,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     acc = {k: [] for k in ("taped", "drift", "ent", "ent0", "sw", "sw0", "btn_m", "btn_max", "v", "ret", "act_acc", "rr_loss", "sp_loss", "sp_mi", "wm_q_loss")}
     v_by_s = {k: [] for k in STREAMS}
     h_chunks, pi_hids, v_hids = [], [], {k: [] for k in STREAMS}
+    response_delta = []
     n = 0
     for i in range(batches):
         picks = pick_windows(tapes, rng, B, T, P)
@@ -50,6 +51,16 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
             h, views, prop, sp = unroll(end, bt, P, views=True, return_prop=True, return_spatial=True)
             h_chunks.append(h[:, P:P + T:4].float().reshape(-1, end.d).cpu())
             q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop, spatial=sp, return_hids=True)
+            if "motion_response" in bt:
+                sensed = bt["motion_response"][:, P:P + T]
+                observed = sensed.isfinite() & q["valid"] & q["f"]
+                if observed.any():
+                    sp_now = None if sp is None else tuple(x[:, P:P + T] if x is not None else None for x in sp)
+                    blind = window_action(end, bt, P, h[:, P:P + T], prop[:, P:P + T], sp_now, feedback=False)
+                    previous = bt["pad"][:, P - 1:P + T - 1, :1].long()
+                    p = policy(q["lg"], end.floor, end.stick_n)[0].gather(-1, previous)
+                    p0 = policy(blind, end.floor, end.stick_n)[0].gather(-1, previous)
+                    response_delta.append(torch.stack([sensed[observed].float(), (p - p0).squeeze(-1)[observed]]).cpu())
             pi_hids.append(q["pi_hid"].abs().mean((0, 1)).cpu())
             for sk in STREAMS:
                 v_hids[sk].append(q["v_hids"][sk].abs().mean((0, 1)).cpu())
@@ -115,6 +126,11 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     out["policy"] = {"decisions": len(cat["taped"]), "kl_from_taped": round(float(cat["taped"].mean()), 5), "kl_from_taped_p95": round(float(cat["taped"].quantile(0.95)), 5),
                      "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4),
                      "btn_mean": round(float(cat["btn_m"].mean()), 4), "btn_max": round(float(cat["btn_max"].mean()), 4)}
+    if response_delta:
+        response, delta = torch.cat(response_delta, 1)
+        low = response <= response.median()
+        out["policy"]["movement_feedback"] = {"observations": len(response), "median_response": float(response.median()),
+            "repeat_probability_delta_low": float(delta[low].mean()), "repeat_probability_delta_high": float(delta[~low].mean()) if (~low).any() else None}
     if start is not None:
         out["policy"] |= {"kl_from_start": round(float(cat["drift"].mean()), 5), "kl_from_start_p95": round(float(cat["drift"].quantile(0.95)), 5),
                           "start_stick_entropy": round(float(cat["ent0"].mean()), 4), "start_switch": round(float(cat["sw0"].mean()), 4)}
