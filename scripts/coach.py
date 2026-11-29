@@ -713,8 +713,13 @@ def snap(a):
         asks[kind] = [base, share(need, order, base) if thin else base * bool(order)]
         take([i for i in order if worth[i] or not thin], asks[kind][1], kind)
 
+    leapt = np.zeros(len(cands), bool)
+    for i, (actor, tp, shots, b, t) in enumerate(cands[:n0] if a.leap else []):  # the body's own taped reading stood --leap places or more higher within 15 s: the moment before a jump ahead
+        rows, _, level = mark[actor.name]
+        j = t - rows[0]
+        leapt[i] = j + 150 < len(level) and level[j + 20:j + 150, b].max() - level[j, b] >= a.leap
     for k in [int(x) for x in a.at.split(",") if x]:  # moments the reader itself reads at a place just split: the teacher tells its finer places apart on them
-        some([i for i in rng.permutation(n0) if argmax[i] == k], a.each, f"at{k}", thin=False)
+        some([i for i in rng.permutation(n0) if argmax[i] == k and (leapt[i] or not a.leap)], a.each, f"at{k}", thin=False)
     if rest:
         some([n0 + i for i in rng.permutation(len(screens))], a.screen, "screen", thin=False)
     top = max([k for k in np.unique(high) if (high >= k).sum() >= a.mass] or [0])
@@ -1989,6 +1994,7 @@ if __name__ == "__main__":
     ap.add_argument("--split", type=int, default=0, help="debrief: 1 also asks the teacher to split any place whose own 'do' asks for two different things depending on where the player stands in it")
     ap.add_argument("--at", default="", help="snap: a comma list of places; --each moments are drawn where the reader's own reading is each of them (after a place was split: the teacher places them on its finer places)")
     ap.add_argument("--each", type=int, default=12)
+    ap.add_argument("--leap", type=int, default=0, help="snap --at: only moments after which the body's own taped reading stood this many places or more higher within 15 s")
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
