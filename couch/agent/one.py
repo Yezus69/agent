@@ -174,6 +174,9 @@ def eff_buttons(bt, nb):
     `EpistemicExplorer` bursts into a self-reinforcing `eff -> pi` button-mash feedback loop).
     """
     btns = (bt["pad"][..., 1:1 + nb] > 0).float()
+    if "lid" in bt:
+        observed = bt["lid"] >= 0
+        btns = btns * (observed | F.pad(observed[:, 1:], (0, 1)))[..., None]
     mu = bt.get("mu")
     if mu is not None and mu.shape[-1] > nb:
         s = mu[..., -1].float()
@@ -1113,9 +1116,10 @@ class Net(nn.Module):
             b = b[None].masked_fill(i[None, None, None, :] < born[:, None, :, None], float("-inf"))
         return b.to(dtype)
 
-    def forward(self, a, sc, f, e, prop=None, attempt_ctx=None):
+    def forward(self, a, sc, f, e, prop=None, attempt_ctx=None, reset=None):
         z = self.embed(a, sc, f, e, prop, attempt_ctx=attempt_ctx)
-        born = torch.where(f, torch.arange(f.shape[1], device=f.device), 0).cummax(1).values if f.any() else None
+        boundary = f if reset is None else reset
+        born = torch.where(boundary, torch.arange(f.shape[1], device=f.device), 0).cummax(1).values if boundary.any() else None
         bias = self.bias(z.shape[1], z.device, z.dtype, born)
         for blk in self.blocks:
             z = blk(z, bias)
@@ -1633,13 +1637,16 @@ def step(net, cache, x, a, sc, f, attempt_ctx=None, ev_prev=None, died=None, goa
 def unroll(net, bt, warm=0, views=False, return_prop=False, return_spatial=False, attempt_ctx=None):
     x = bt["tok"][:, 1:]
     first = bt["first"][:, 1:]
-    prop = prop_seq(x, bt["pad"][:, :-1], first, still_cell=net.still_cell)
+    reset = first
+    if "lid" in bt:
+        reset = first | ((bt["lid"][:, 1:] >= 0) & (bt["lid"][:, :-1] < 0))
+    prop = prop_seq(x, bt["pad"][:, :-1], reset, still_cell=net.still_cell)
     if warm > 1:
         with torch.no_grad():
-            before, sp0 = net.encode_with_spatial(x[:, :warm - 1], first=first[:, :warm - 1])
+            before, sp0 = net.encode_with_spatial(x[:, :warm - 1], first=reset[:, :warm - 1])
             spr0 = None if getattr(net, "_last_spread", None) is None else net._last_spread.detach()
             att0 = None if getattr(net, "_last_attn", None) is None else net._last_attn.detach()
-        after, sp1 = net.encode_with_spatial(x[:, warm - 1:], prev=x[:, warm - 2:-1], first=first[:, warm - 1:])
+        after, sp1 = net.encode_with_spatial(x[:, warm - 1:], prev=x[:, warm - 2:-1], first=reset[:, warm - 1:])
         spr1 = None if getattr(net, "_last_spread", None) is None else net._last_spread.detach()
         att1 = None if getattr(net, "_last_attn", None) is None else net._last_attn.detach()
         e = torch.cat([before, after], 1)
@@ -1650,7 +1657,7 @@ def unroll(net, bt, warm=0, views=False, return_prop=False, return_spatial=False
         else:
             sp, spr_cat, att_cat = None, None, None
     else:
-        e, sp = net.encode_with_spatial(x, first=first)
+        e, sp = net.encode_with_spatial(x, first=reset)
         spr_cat = None if getattr(net, "_last_spread", None) is None else net._last_spread.detach()
         att_cat = None if getattr(net, "_last_attn", None) is None else net._last_attn.detach()
     has_qm = net.quasimetric is not None and hasattr(net.quasimetric, "attempt_ctx") and hasattr(net.quasimetric, "attempt_mem")
@@ -1668,25 +1675,25 @@ def unroll(net, bt, warm=0, views=False, return_prop=False, return_spatial=False
         if attempt_ctx is None:
             d_eff = (died & ~first).long()
             c_d = d_eff.cumsum(1)
-            rst_base = torch.where(first, c_d, torch.zeros_like(c_d)).cummax(1).values
+            rst_base = torch.where(reset, c_d, torch.zeros_like(c_d)).cummax(1).values
             att_idx = c_d - rst_base
             if "attempt" in bt:
                 recorded = bt["attempt"][:, 1:]
                 att_idx = torch.where(recorded >= 0, recorded, att_idx)
             attempt_ctx = net.quasimetric.attempt_ctx(ev_prev, died, None, bt["pad"][:, :-1], attempt_idx=att_idx, first=first)
-    y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], first, e, prop, attempt_ctx=attempt_ctx)
+    y = net(bt["pad"][:, :-1], bt["sc"][:, 1:], first, e, prop, attempt_ctx=attempt_ctx, reset=reset)
     if has_qm:
         att_m0 = torch.zeros(y.shape[0], NMEM, device=y.device, dtype=torch.float32)
-        y, _, _ = net.quasimetric.attempt_mem.unroll(y, att_m0, first, died, ev_prev)
-    m0 = bt["m0"].float() * ~first[:, :1]
+        y, _, _ = net.quasimetric.attempt_mem.unroll(y, att_m0, reset, died, ev_prev)
+    m0 = bt["m0"].float() * ~reset[:, :1]
     with torch.autocast(y.device.type, enabled=False):
         out, _ = net.mem(y.float(), m0[None].contiguous())
-        again = torch.nonzero(first[:, 1:]).tolist()
+        again = torch.nonzero(reset[:, 1:]).tolist()
         if again:
             out = out.clone()
             for b, p in again:
                 out[b, p + 1:] = net.mem(y[b:b + 1, p + 1:].float())[0][0]
-    m = torch.cat([m0[:, None], out[:, :-1]], 1) * ~first[..., None]
+    m = torch.cat([m0[:, None], out[:, :-1]], 1) * ~reset[..., None]
     h = F.pad(y + net.mem_out(m.to(y.dtype)).to(y.dtype), (0, 0, 1, 0))
     prop_pad = F.pad(prop, (0, 0, 1, 0))
     sp_pad = (F.pad(sp[0], (0, 0, 0, 0, 1, 0)), None if sp[1] is None else F.pad(sp[1], (0, 0, 0, 0, 1, 0))) if sp is not None else None
@@ -2687,11 +2694,12 @@ class Tape:
         self.head[0] = t + 1
 
 
-def left_pad(win, L, still_cell=STILL):
+def left_pad(win, L, still_cell=STILL, incoming_pad=None, left=None):
     n = L - len(win["lit"])
     if n <= 0:
         return win
-    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"]), "bold": win.get("bold", np.float32(1.0))}
+    left = n if left is None else min(n, max(0, left))
+    out = {"pg": win["pg"], "m0": np.zeros_like(win["m0"]) if left else win["m0"], "bold": win.get("bold", np.float32(1.0))}
     for k, v in win.items():
         if k in out:
             continue
@@ -2702,10 +2710,14 @@ def left_pad(win, L, still_cell=STILL):
             fill[:] = True
         elif k in ("lid", "attempt"):
             fill[:] = -1
+        elif k in ("ev", "mu", "switch_p"):
+            fill[:] = np.nan
         elif k == "pad":
             fill[:] = 0
             fill[:, 0] = still_cell
-        out[k] = np.concatenate([fill, v])
+            if incoming_pad is not None and left:
+                fill[left - 1] = incoming_pad
+        out[k] = np.concatenate([fill[:left], v, fill[left:]])
     return out
 
 
@@ -2847,11 +2859,14 @@ class Kept:
             flds = fields_for(self.stick_n, nb, self.n_sc)
             clip = {k: z[k] if k in z.files else np.full((len(z["lit"]),) + flds[k][0], np.nan if k in ("mu", "switch_p") else -1 if k == "attempt" else 0, flds[k][1]) for k in flds}
             pg, bold = bool(z["pg"]), np.float32(z["bold"]) if "bold" in z.files else np.float32(1.0)
+            incoming_pad = z["initial_incoming_pad"] if "initial_incoming_pad" in z.files else None
+            burn = int(z["replay_burn"]) if "replay_burn" in z.files else None
         clip["mu"] = wide_mu(clip["mu"], self.stick_n, nb)
         n, L = len(clip["lit"]), P + T + 1
         end = n if n <= L or rng.random() < 0.5 else int(rng.integers(L, n + 1))
         lo = max(0, end - L)
-        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "bold": bold}, L)
+        return left_pad({k: v[lo:end] for k, v in clip.items() if k != "m"} | {"m0": clip["m"][min(lo + 1, n - 1)], "pg": pg, "bold": bold}, L,
+                        incoming_pad=incoming_pad, left=None if burn is None else P - burn)
 
 
 class Places:
