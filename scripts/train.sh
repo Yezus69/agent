@@ -8,6 +8,8 @@
 # by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
 # frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
 # PROBE=1 adds RUN/P0: the learning net played as a control plays (frozen code path, weights reloaded from the pool, control 0's seed) and kept out of the pool: the learner beside its own start.
+# REPLAY="TAPE ..." has the learner replay earlier play in every batch (a third of it: the start network's own frozen tape and the tapes of the leg that made it), with the
+# start-net tether on those windows; unset, a leg begins from an empty pool, as every leg since One-v6 has.
 # SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
@@ -41,7 +43,7 @@ actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3
 control_defaults=(--plan 1.0 --goal-steer 0.35)
 echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
-capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" "$@" > "$run/learn.log" 2>&1 &
+capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" ${REPLAY:+--replay $REPLAY} "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run"/P*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT

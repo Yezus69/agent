@@ -6,7 +6,139 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (2026-11-27): One-v6 (`neon-v4`, `1e71dcbf`) — 0/24 frozen King stars, but historic H6 cross-game ViZDoom proof (5 `p<0.05` frozen gains with zero hyperparameter diffs & zero LLM) and strongest frozen SM64 checkpoint yet (`leg3b/learn/net.pt` + `v6-fix3` epistemic `need_sw`, `exam_leg3b_snrsw_s2511`).**
+**Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, every leg's NOTE.txt has its bars and reads): 0 King stars, 0 grabs of the King.**
+The night's owner brief (D093): unify and upgrade, reduce complexity, merge the useful learnings into core, Star 1, play a person could not tell from a person's.
+What stands, each line measured by the session that wrote it (telemetry for evaluation only):
+- **The tree is 22% smaller and plays the same.** `couch/agent` + `scripts/one.py` + `train.sh`: 15,588 -> 12,077 lines (tests 10,830 -> 9,391). Tier 1
+  (13e4b0c9) deleted what the flags as run never reached: `frontier.py`, the V-MPO rule, distillation, the dream loss, hints, benches. Shown bit-exact on the
+  as-run path under deterministic kernels (unroll and own logits, the learner's calls and gradient, the planner as control and actor call it, `_play` on a
+  replayed tape as control, exam and actors, `learn()` for 6 updates): tools `runs/lab/One-v9/20261128/tools/parity_dump.py`, `parity_dump2.py`,
+  `parity_cmp.py`, dumps in `parity/`. (Hints were live in Neon's legs 22-24 through `ACTOR_ARGS`, not through `train.sh`; they are gone with tier 1.)
+- **The learner ruins the policy the exam plays, within half an hour, and its learning actors do not show it.** The instrument is new: `PROBE=1` adds `RUN/P0`,
+  the learning net played exactly as `RUN/C0` plays the start net (frozen code path, same flags, seed and device; weights reloaded from the pool; nothing it
+  plays reaches the learner). Frozen play repeats to the count from leg to leg (C0 in legs 5 and 6: 95 course entries, 51 climbs above 2,000, 28 passes of the
+  hollow's mouth in its first power-on cycle of 16 body-hours, 108 / 25 / 10 in its second, both times), so P0 beside C0 is a paired read.
+  - *Leg 6, the fleet as Neon left it* (from leg 24's net; both actors with `train.sh`'s flags; no trials): P0 against C0, a cycle: course entries 74 against 95,
+    then 67 against 108; climbs above 2,000 23 against 51, then 6 against 25; mouth passes 11 against 28, then 2 against 10; moat share 0.31 against 0.30,
+    then 0.51 against 0.38. The same weights truly frozen at minute 30 and played from power-on (`valid/NOTE.txt`): 18 course visits and no climb in 6.4
+    body-hours against the start net's 49 and 13: worse than the probe showed, so the probe is a floor on the damage and not its cause. Its learning actors
+    still looked like play: A0 passed the mouth 22 and 23 times in its first two cycles (minutes 0-24), then 7, 5 and 3.
+  - *Leg 5, with my actor changes* (A1 made the exam's stack and fed to the learner; trials on 0.2% of A0's ticks): the learning net frozen at minute 60 entered
+    the course 3 times against 49 (same seed, flags and device, 6.4 body-hours each). Its own redraw odds had fallen to 0.19 against the start's 0.31: it
+    holds the pad. Which of my changes did that was not separated; leg 3's ruined net (45.8% of its time in the moat) is the same story, and I had blamed
+    trial ticks for it.
+  - *What moved, as far as it was read.* The raw policy head moves as far in a kept leg as in a ruined one (leg 21, minute 60: KL from the start 0.147 on the
+    stick, 0.124 on the buttons; leg 5: 0.138, 0.150; `tools/policy_drift.py`). The odds the frozen stack plays, through its goal proposer and planner, move
+    about twice as far as the raw head (`tools/played_odds.py`), and nearly all of it sits in two modules that have drifted against each other and cancel
+    only together: the policy head, and the quasimetric module that tilts it toward a goal and adds its attempt memory to the state (leg 5's head alone in the
+    start net presses Z on 37% of draws, its quasimetric alone on 0.9%, together on 3.9%; the same in leg 21). The planner's own models carry a smaller part.
+    None of these numbers tells a kept leg from a ruined one; only play does.
+  - *The price that holds the policy near a leg's start* (`alpha_ref`, a sigmoid dual stepped by Adam) fell from 0.59 to 0.01 by minute 15 in every leg begun from
+    leg 24's net and came back at minutes 29-35 in leg 6, never in leg 5. In Neon's legs 21, 22, 24 it sat at 0.59-0.60; in legs 10-18 it fell for minutes
+    4-22 of nearly every leg. It saturates, then avalanches, by the optimiser's stale second moment and not by need.
+  - *Holding that price delays the loss and does not stop it* (leg 7, branch `v9-hold` at 7c8afc53: the price a constant 0.60, everything else as leg 6). Cycle 1:
+    P0 80 course entries, 32 climbs, 19 mouth passes against C0's 95, 51, 28 (leg 6: 74, 23, 11), pressing down 10% instead of 23%. Forty per cent into cycle 2:
+    3 climbs against 14, where leg 6 had 4. Stopped there.
+  - *No leg has replayed earlier play since One-v6.* The learner still has `--replay TAPE...` (built on 11-25, d0129d43, for this same finding: "every leg's first
+    ten minutes train on the castle walk alone (empty pool)"): a third of each batch is drawn from earlier tapes and the start-net tether sits on those windows.
+    `train.sh` does not pass it; every leg's `config.json` from leg 16 on has it empty. A leg begins from an empty pool, makes 1.3 updates a second on the first
+    minutes after power-on (an update reads 7,680 ticks, the pool fills at about 1,100 a second), and the tether only holds the policy on states that are in
+    the batch.
+  - *Replay of the start network's own play does not keep the climb either* (leg 8, branch `v9-hold`: the held price plus `--replay` of leg 5's control tape and
+    leg 24's two learning tapes; leg 7 is its control). Cycle 1: P0 72 course entries, 19 climbs, 14 mouth passes against C0's 95, 51, 28 (leg 7: 80, 32,
+    19); it warped more (5 upper arrivals against C0's 0). Its control and probe then died (I had started two other frozen plays with their seed beside
+    it), so its cycle 2 was never read.
+  - *The ruin is in the trained weights, not in the learner's running statistics* (`bufswap/NOTE.txt`; 3,600 ticks, 6.4 body-hours each, same seed): leg 6's
+    minute-30 weights with the start net's statistics: 13 course visits, 0 climbs; the start net's weights with the minute-30 statistics (value scales, the
+    agency module's 28 running estimates): 45 visits, 9 climbs, wall contacts 35 against 79; the start net: 49, 13, 79. The statistics move within a
+    minute of a leg's start and are the smaller thing.
+  - *The learner alone does it, and not through the policy head* (`bisect/NOTE.txt`: no fleet; the learner from leg 24's net on leg 24's own two tapes for about
+    1,750 updates, one learning rate set to 0 at a time, each end net then played frozen for 3,600 ticks beside the start net's 49 course visits and 13
+    climbs). Nothing frozen: 32 visits, 2 climbs. The policy head frozen (`--pi-lr 0`): 42, 3. Critics, world and depth frozen (`--v-lr 0`: the world model's
+    roll, the quasimetric module, the planner's Q ensemble, agency, the critics, the place and preference heads): 35, 7, with 21 bodies on the slope after
+    the wall against the start net's 27 and the unfrozen run's 8. During learning the raw head's KL from the start was 0.10 with the head frozen as with it
+    learning, and 0.03 with that group frozen. So neither a worsening fleet nor an empty pool is needed; what moves is what the head reads and what the
+    frozen stack plays through, and those modules learn at 3e-4, three times the head's rate and thirty times the trunk's.
+BISECT2_BLOCK
+  - *Neon's own legs were never read this way.* Legs 21-22, the last he kept, ran both actors without `--bold` and the explorer; `--epistemic-exp 3 --bold 2.5`
+    came with leg 23 (his regression leg, R1037) and leg 24 ran 16 minutes. Leg 21's end net frozen (leg 22's C0, another session) climbed above 2,000 1.4-1.9
+    times a body-hour against its start's 2.3-2.5 with course visits level.
+- **Why the fleet learns slowly (legs 16-24, 1,336-1,603 body-hours).**
+  - *Its variety is inconsequential.* Held out by leg, the frame 1.6 s ahead tells 0.010 nats about the pad pressed beyond the odds it was drawn from
+    (0.051 at 0.4 s, 0.001 at 6.4 s; base 0.86 nats a tick; `bench/goal1.json`). A learner that credits consequences has almost none to credit; a hindsight
+    goal level has nothing to relabel (the sixth measurement of this here; R203-R218, R717-R730, R769, R773-R792 are the others).
+  - *The frontier gets seconds.* 66 summit arrivals, 12.5 minutes on the summit grass in 1,603 body-hours (about 1 s a body-hour), median stay 7 s, 42 King
+    dialogues, 19 grabs BY the King, 0 of him; elsewhere in the course the fleet picked something up 606 times and threw it 146 times.
+  - *What feeds the summit is the hollow's warp* (56 of 66 arrivals; 217 of 247 arrivals above 3,300), and it is entered by where the body runs, not by a
+    move: the stick in the second before 149 entries was up-right in 102 and up in 26; in 1,350 passes without entering, up-right in 785 and up in 441.
+    Once inside, ordinary play warps (73 of 271 four-second windows); 30% of arrivals above warp straight back down. The gap at 2,890: 1,969 arrivals,
+    55 long jumps, 16 crossings.
+  - *The body's own place reading is right by zone* (taped rung against telemetry: summit grass 27, upper 24, far road 21, brink 20, road 16). In the castle
+    moat it holds the last place read inside (lobby, painting room) and pays nothing: the moat costs a body nothing (`eval/moat_read.py`).
+  - *The policy leans on its dither, and the fleet's reach is its mashing.* The learner holds each of A, B, Z at mean odds of 3% or more (`p_min` in
+    `rl_loss_v7`): frozen, the leg24 net presses A 12, B 8, Z 7.5, START 1.5 and R 2 times a minute. Played with the floor counted out (`--sure 0.03` on
+    branch `v9`, 32 bh beside its twin): presses A 6.4, B 4.9, Z 4.3; course entries 236 against 203; moat share 0.20/0.15 against 0.30/0.38; climbs above
+    2,000 46 against 76. A sharper draw (`--calm 0.5`, 14 bh, one cycle): B 1.9 a minute against 9.2, climbs 0.72 a body-hour against 1.83. `--bold 2.5`
+    (on the learning actors since leg 23) divides the button logits by up to 2.5 at places the fleet rarely reaches (3% becomes 20%).
+  - *Throughput.* The learner makes 1.3 updates a second (three unrolls of 640 ticks x 12 windows each); an actor of 64 bodies plays 6-13 ticks a second
+    a body, GPU-bound (the CPUs sit 89% idle).
+- **Trials: built, measured, not in core (branch `v9` at 168a836f: `couch/agent/trials.py`, `--trials`, `moves:` in the game's config).** A learning body
+  started one of the manual's moves on purpose; a ledger kept what each move did at each place (the change of the body's own place reading 10 s on, beside
+  ordinary play there); the teacher's per-place moves (`tries.json`) were a prior; trials of a move the ledger was sure of were imitated. The 24 moves were
+  pad programs written by the session from the manual's text, and the mechanism added seven constants.
+  - Legs 2-4 are the record of getting it wrong: blind trials everywhere cost the climb (leg 2: course entries 4.6 and 4.8 a body-hour against the
+    control's 7.6); a baseline that held other trials kept useless moves alive (leg 3); camera moves read as gains and thin baselines gave z of +7 and
+    -27 (leg 4). Leg 5 (trials only where the fleet rarely plays, 0.2% of ticks): no move the ledger was sure of in 1,645 trials, and the hollow's mouth
+    12, 6, 2 times a cycle while the learner lost the policy under it (above). It never had a leg with a sound learner.
+  - A read-only review of the code found: the ledger's trial-free baseline is selected on the outcome (a window stays trial-free mostly when the body has
+    fallen to a place where moves are shut: in a null simulation 52 of 137 arms reached z > 3 with moves that do nothing, 0 of 39 with half the bodies
+    never trying); the odds taped on a tried move do not cut the learner's trace for button moves (ratio 0.54-1.0; they do for stick moves), so ab31d385
+    did not do what its message says; the ledger is not remapped when the ladder is renumbered; scan positions are not saved.
+  - Tier 2 on that branch deleted `--bold` and the explorer as "what trials replaced"; `train.sh` has passed both since leg 23. That is why core is not
+    that branch. The teacher's hints (`--hints`, `coach.py advise`) do the same job with a logit lean keyed on the view and were Neon's own last
+    configuration (R1036: hinted bodies 9 summit visits against 2): tier 1 had deleted them and they are back (5adc9c25).
+- **The teacher (gpt-6.2-astra, training only; about 1.13 million tokens, weekly meter 11% -> 12%).** One call wrote the per-place moves
+  (`runs/core/one/places/tries.json`); films of lives of legs 18-22 placed 76 frames (352k tokens); three debriefs of legs 21-22 (118k) staged finer ladders (a
+  summit of three places; a split of the hollows, 42 places in all:
+  `runs/lab/One-v9/20261128/teach/staged_*.json`). The 42-place ladder is landed only in a copy of the store (`runs/core/one/places_v9`, 372 new
+  placements) and is **not fit to pay**: its reader reads the lower mouth's road as the road outside the upper hollow on 16-26% of ticks, eleven places
+  too far (`eval/reader_grade.py`). `runs/core/one/places/staged.json` holds that staging: do not `coach.py land` it as it is.
+EXAM_BLOCK
+
+## What One is now (2026-11-29, branch `v9-core`; read `couch/agent/one.py` and `scripts/one.py` whole before relying on this)
+
+One network, resumed and never re-initialised (the lineage's latest: `runs/lab/One-v7/20261127/leg24/learn/net.pt`, 729,210 updates). Actors of 64 lock-step
+bodies play, a learner trains every part from their tapes and publishes the network every 30 s.
+- *Eyes and brain.* Frozen DINOv3 turns a frame into 15 x 20 tokens of 64 numbers; a small encoder and a 16-slot spatial tokenizer (`spatial.py`) turn them into
+  the tick's 384 numbers; six transformer layers look back 256 ticks; a GRU memory and the quasimetric module's attempt memory are added to the state `h`.
+- *The pad.* A stick of 41 cells, nine buttons and a hold-or-redraw switch, drawn every tick from the policy's odds (button floor 0.002). Before the draw the
+  planner (`search.py`, `--plan 1.0`: a look ahead over the world model's 16-tick roll, scored by a Q ensemble) moves the odds and can force a redraw, and a
+  proposed subgoal tilts them (`quasimetric.py`, `--goal-steer 0.35`). Learning actors also play the planner's own exploration (a Thompson head held
+  between resets, Gumbel noise at the root) and, since leg 23 of 11-28, a hotter draw and the explorer's bursts at places the fleet rarely reaches
+  (`--bold 2.5 --epistemic-exp 3`; legs 21-22, the last sound ones before, ran without either). A learning actor draws its subgoals and reads places with the store's nearest frames; a frozen one proposes the likeliest subgoal
+  and reads places with the network's own head. So a learning actor is not the exam's stack on the learning net.
+- *What is good.* The objective counter read from the screen (50), hurt (0.1) and death (0.5) by the agent's own senses, a step of the body's place reading on
+  the teacher's ladder (0.5 a place; 31 places from the castle lawn to the summit star, read by nearest placed frames, `Reader`), and the change of a
+  five-head preference ensemble's utility fitted on the teacher's pairwise preferences (`pref.py`, 1.0). Three critics (objective, survival, preference),
+  each at six time scales from 0.4 to 410 s.
+- *The rule* (`rl_loss_v7`): a factored policy step on the sampled advantage (stick, each button, the switch), held near an average of the policy and near the
+  leg's start network by learned KL prices, with a learned entropy price, a price on buttons at rest and a floor that keeps A, B and Z at mean odds of 3%
+  or more; V-trace targets for the critics; the world model's forecast, quasimetric, agency and preference losses beside it.
+- *The probe* (`PROBE=1` in `train.sh`, `--follow` in `scripts/one.py`): `RUN/P0` plays the learning net by the control's code path, flags and seed, outside
+  the pool. Beside `RUN/C0` (the start net frozen) it is the learner against its own start as the exam would play it.
+- *The teacher* (`scripts/coach.py`, training only): the ladder, placed frames, films, debriefs, preferences, confirmed frontier clips; its stores are
+  under `runs/core/one/`.
+
+## Next
+
+NEXT_BLOCK
+
+## Before 11-29
+
+The sections this file held on the v2 plan (11-25), where One stood on 11-24, practice in imagination, legs 10-13 and the 11-24 description of One are at
+commit 565132f3 (`git show 565132f3:docs/STATE.md`, lines 93-313); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
+
+**Before that (2026-11-27, written by Neon): One-v6 (`neon-v4`, `1e71dcbf`) — 0/24 frozen King stars, but historic H6 cross-game ViZDoom proof (5 `p<0.05` frozen gains with zero hyperparameter diffs & zero LLM) and strongest frozen SM64 checkpoint yet (`leg3b/learn/net.pt` + `v6-fix3` epistemic `need_sw`, `exam_leg3b_snrsw_s2511`).**
 - **Architecture & 4 Breakthroughs (`R1027`, `3e420573..1e71dcbf`, `153/153` tests):** Scale-invariant `PrimalDual` V-MPO + `L2InitAdamW` (`theta_0` anchor) + `hind` grad-bomb fix (`3.73/42.9 -> 0.12-0.48`) + `v_hid` dormancy `55% -> 0%` + Embodied Respawn Continuity + 6-timescale decomposed critics (`obj/surv/pref`, `P5-P95`, lexicographic `V_obj`) + dynamic `(stick_n, n_buttons, n_sc)` + `symlog(sc)`; (1) `SpatialTokenizer M=16` (`0.95M` vs `5.56M`, `king_dist MAE 59.1u vs 125.5u`, `king_near_lr_sin_r2 0.7065`, `0.37ms`); (2) `QuasimetricModule` (`AUROC 0.988/0.984`, cliff asymmetry `t=+35.7`, goal lift `+0.264 nats / 73%`, `0.30ms` CG); (3) 5-head `PrefEnsemble` (`64 -> 207` Astra pairs at `5%` meter, overfit `14.9x -> 1.95x`, H7 disagreement `-33%`); (4) CUDA-graphed `GumbelPlanner` (`0.67-0.74ms` CG, 1.5-sigma dimensionless `need_sw` interrupt, `95-98%` OOD rejection) + `EpistemicExplorer` (total `N=24` bf16 RT net `<4.5ms`).
 - **SM64 (`R1028`, `leg1`–`leg6` + 3 verified sealed 10 Hz RT exams on `seed=2511`, `8.0 bh` each, `0/24` King stars):** Four online RL leaks caught and fixed across legs (`leg1` moat rent -> `v6-fix`; `leg2` forced-burst V-MPO cloning -> `v6-fix2`; `leg4` `L2Init` zero-shrink + `castle` self-pref cliff -> `v6-fix3`; `leg5` `need_sw` `+1.8` `sw`-cloning leak -> `v6-fix4` `PLAN_SW=0.998`). Persistent frozen progression `prewarm_v4 -> leg3b` beat `prewarm_v4` across every climbing metric (`bob +5.7pp`, `moat -48%`, `past_wall +4.9pp`, `abv2k/bh +22%`) and live `leg3b` reached King Bob-omb boss fights (`nearest_king=118.2`, behind-King flanking, 65 `B` presses). **Strongest sealed frozen SM64 checkpoint: `runs/lab/One-v6/20261126/leg3b/learn/net.pt` (`1b45a1d76c8f`) + `1e71dcbf` (`exam_leg3b_snrsw_s2511`)** — controlled A/B on identical weights/seed beat pre-fix `exam_leg3b_s2511` across every climbing/reliability metric: `entered 23/24` (best), `BoB_share 0.884` (ATH vs `0.875` `One-v3`/`R1026`), `moat_share 0.051` (`-64%`), `gate_passes 118/435 (27.1%, +46%, beats R1026 25.3%)`, `slope_after_pass 95 (+53%)`, `abv2k 22 (2.75/bh, +120%)`, `bodies>3k 7/24` (ties `R1026`), `V_pocket 5.7%` (`-70%` vs `R1026`), `stuck 19.1% / spd3 42.6` (ATH), `frame_to_pad_ms 53.9/60.2/62.9ms`, `late 24/288k (0.0083%)`. `leg6` hit ATH internals (`critic_corr=+0.8573`, `act_acc=74.1%`, `h_erank=41.45`, `pi_dorm=1.17%`, `sw` fixed `0.458->0.443`, Astra spend down `2x` to `0.071 calls/learn-bh`), **but regressed sharply in sealed RT `exam_leg6_s2511`** (`entered 18/24`, `BoB 0.619`, `moat 0.279`, `gate 11.1%`) due to localized `cg_land`/`castle_in` button-chord explosion (`Z 13.9x, B 5.6x` vaulting Mario over the castle bridge parapet into the moat under `beta_btn=0.00037` + `82.6k` `ep_btn_bursts` `eff` history feedback).
 - **ViZDoom H6 Cross-Game Proof (`R1029`, `e868a571`, `0` hyperparameter diffs vs SM64, `0` LLM):** Pixel-only `couch/adapter/doom_senses.py` (`99.5%` exact frag sensing `187/188`, `10 Hz RT p50=15.6ms, 0/4800 late`). Pooled 2-seed (`9101+9201`, `10.67 bh / 96 matches / N=32` bodies/arm) sealed frozen learning curve `init_v2 -> leg2 -> leg3` achieved **5 statistically significant (`p<0.05`) gains**: `hits/bh 56.34->63.93->71.81 (+27.5%, p=0.0011)`, `net frags/bh -3.94->-0.28->-0.37 (+3.56/bh, p=0.0125)`, `telem_pickups/bh 150.5->161.3->170.0 (+13.0%, p=0.0212)`, `dmg_dealt/bh 719.4->1161.5->1049.9 (+45.9%, p=0.0375)`, `suicides/bh 8.72->7.31->6.19 (-29.0%, p=0.0403)` (nulls: `pos_frags p=0.427, deaths p=0.216, dmg_taken p=0.445`).
@@ -24,227 +156,6 @@ act near its floor - the anchor's is ~60x weaker a tick than cross-entropy; --si
 windows (in-pool 0.58% -> 21%) and moves nothing held out. The gate's learning-minus-control sd is ~0.34 places: a rule equal to its control fails ~38%. **Next:** one 1,800-update j1 on the bench; a live attended A/B of j1 vs hour 6's end (report: warps per
 crossing of the point; promote on own senses: share holding >= 20 for 30 ticks); a position probe of the brain's state; the King fight (no grabs yet). Write-up:
 `runs/lab/One-v2/20261125/REPORT.md`. Log: `runs/lab/One-v2/20261125/RULE.txt`.
-
-## The v2 plan (11-25 10:30; the owner: 12 hours, full authority, "reduce complexity, unify and upgrade", Star 1, play no human could tell from a person's)
-
-**Why One does not get further (measured 11-25, card `runs/lab/One-practice/20261125/RULE.txt`).**
-1. *Learning loses what the network could do.* In leg 19 (from leg 10's end) the learning fleet was below its own frozen start at every step from about minute
-   5: north field -> mountain's foot 0.29 vs 0.45, foot -> lower spiral 0.22 vs 0.35, lower spiral -> standing on the path above 2,000 0.25 vs 0.50 (the
-   frozen policy's rates replicate across sessions); standing above 2,000: 6 in 157 body-hours vs 12 in 52. The policy moved ~0.5 nats a decision everywhere
-   within 30 minutes; the credit head's lean explains 13% of the stick change and the entropy bonus 5%; swapping parts between the start and end networks
-   shows the brain carried it. Every leg began with an empty replay (its first ten minutes train on the castle walk alone), the pays changed under the learner
-   (the depth scale and the curiosity mask flip as game sessions age; teacher rounds), and nothing held the network to what it did where it no longer played.
-2. *Even the frozen network is weak up the mountain* (0.45 x 0.35 x 0.50 from the north field to standing above 2,000) and nothing pays above the high turn:
-   places 17 and 19-25 have 0-2 placed frames, and Astra's weekly meter sits at the client's 96% cap until 11-26 07:17.
-3. *The play is not a person's:* START on 13-18% of redraws on the mountain, C-down on 50-60%, R on 20-37%, a new stick draw on 50-70% of ticks.
-4. *Too many fragile parts:* depth (scene counts since power-on, which forces a power-cycle every 25 minutes), bursts, a look-ahead head that is off, imagination's
-   lean (0.03-0.07 logits, no measured effect), one-hour legs that each start cold.
-
-**v2, landed in stages in one chained run (each hour starts from the last hour's end, replays its play, and is measured against its own frozen start):**
-- **Stage 1, keep what is learned (built, d0129d43; leg 20 tests it):** every batch replays earlier play (a third), where the policy is held to the hour's start
-  network's odds with no lean; the critic and world model learn from it. The chain makes the reference advance an hour at a time. Replay the frozen control's
-  tape too (the start network's own play: three times leg 19's mountain time).
-- **Stage 2, fewer and steadier pays:** remove the depth pay and its module; curiosity is paid in a band at the body's frontier on the goal's ladder (place >= its
-  furthest - 3); no scheduled power-cycles (only stuck recovery): a body walks from power-on once an hour instead of 2.4 times. Pays left: the star, the
-  ladder's two-signed steps, curiosity.
-- **Stage 3, practise the frontier and play steadily:** windows drawn by the rarity of their ladder place (the mountain gets many times its share); exploration
-  as a population of temperatures (some bodies near the policy's mode, some broad) instead of bursts, after a within-actor A/B on the frozen control.
-- **Stage 4, a teacher for the top:** Claude Haiku (allowed) graded offline against Astra's mountain placements; if it agrees within one place on most of them,
-  it places the frontier moments above the high turn until Astra's meter resets.
-- **Scoreboard every hour:** the funnel (north field -> foot -> lower spiral -> above 2,000 -> high turn -> summit), path climbs a body-hour, learning vs its
-  frozen start; pause share and START odds; kl_ref. Every claim stays the frozen real-time exam.
-
-**What 11-25 10:15-11:00 found, and what was built (commits d0129d43..aa4499bd, branch practice):**
-- *Nothing paid climbing.* On mountain frames the one-place-at-a-time tracker's steps had no relation to height (corr 0.00 with height gained over 3 s; at the
-  foot 13 steps on and 12 back a body-minute between look-alike places; hysteresis removed the flicker but not the noise), while the place reader's eased
-  soft reading followed height (+0.34; +0.44 on big changes). **Progress** (`Progress` in one.py) now pays the change of that soft reading, eased and
-  rate-limited, over readable places only; the tracker and its rules are gone.
-- *The policy step compounded.* The anchor's target was the odds just played, re-leaned each update, so each step stacked on the last. **The target is now a
-  reference network's odds leaned by the credit head within a KL budget** (`--step 0.1`, `--ref`; since 11-26 the one rule: `--lean-cap 3 --fill 0` - the lean scaled down to the budget only, in proportion to the worth -
-  with `--reach 2 --repay 2` - credit uncut inside the trust region, the pay read at learn time and a sustained step paid at once - and no curiosity pay), on every window.
-- *Retention:* `--replay` (a third of each batch from the last hour's tapes, its control's included), `--rare 0.5` (windows drawn by the rarity of their
-  ladder place). In leg 20 (replay only) the policy's distance from its start on replayed play held at ~0.07 nats a decision for 26 minutes.
-- *Removed:* the depth pay, its scene counts and power-cycles, the look-ahead head (~600 lines). Curiosity is paid in a band of 3 places at each body's
-  frontier. Optional, off: `--effort` and `--still-cost` (a person's effort and time on a paused screen).
-- *Measured on a frozen pair* (leg 10's end vs leg 19's end, two seeds): learning had doubled how often bodies reach the north field but weakened foot ->
-  spiral (0.34 -> 0.21); path climbs frozen alike (7 vs 6 in 54 body-hours).
-- *The run:* `runs/lab/One-v2/20261125/chain2.sh` - hour after hour from the last hour's end; the frozen control plays the reference; at each hour's end a
-  gate on the agent's own senses (`tools/gate.py`: the furthest place each body reached, learning vs control) makes the hour's end the next reference or keeps
-  the old one; the telemetry funnel (`tools/routes3.py`, `tools/funnel.py`) is logged as evaluation only. Log: `runs/lab/One-v2/20261125/RULE.txt`.
-
-**11:00-12:05:** the investigation's synthesis found two more defects, fixed before the chain ran: progress averaged "off the way" (0, 1,251 of the store's 2,988
-frames) into the expected place (a real plank crossing paid +0.20 net, 40% of crossings negative): it now reads places on the way only and holds where 0 is
-the main reading; and 152 of 188 rehearsal clips, played by networks 5-7 nats away, drew half of the anchor's pull: windows further than 1 nat (`--far-kl`)
-from the reference are neither leaned nor credited. Imagination and bursts were removed (no measured effect; `couch/agent/one.py` 1,443 -> 992 lines today).
-Leg 20 (replay only) closed most of the funnel gap (steps 0.86-0.89x the control, leg 19 0.50-0.64x). **Hour 1 of the chain** (from leg 20's end, 11:42; its
-first launch at 11:31 failed on my missing `env` prefix): at minute 20 the learning fleet stood on the mountain path above 2,000 14 times (0.26 a body-hour)
-against its frozen start's 4 (0.23): level or ahead, the first time today; with no power-cycles bodies reach the north field twice as often. Not a person's
-play yet: learning bodies press START 87 times a body-minute (frozen start 50); curiosity pays paused play nearly as much as running. Hour 2 (`chain3.sh`,
-from ~12:42) adds `--press-cost 0.004`, `--effort 0.0005`, `--still-cost 0.007`, a button floor of 0.002, the teacher harness of the owner's other session
-(films, debrief, check), and reads per-hour overrides from `runs/lab/One-v2/20261125/next.env`. Claude Haiku placed 50% of Astra's mountain frames within one
-place: not used as a teacher. Above the high turn (place 18, ~2,670) nothing is labelled yet: only curiosity pays there until the teacher places frames.
-
-## Where it stands (11-24, card One-unify, `runs/lab/One-unify/20261124/RULE.txt`)
-
-**0 King stars. Nobody has stood on the summit.** The leg numbers below are lock-step training reads (192 learning bodies, 64 frozen control bodies
-playing the leg's start network, the same session), counted by telemetry after the fact, in game body-hours; the claim is the frozen real-time exam.
-
-| leg (minutes) | what changed | real plank crossings (directional), learning / frozen control, a body-hour | climbs above height 2,000 (learning), best height |
-|---|---|---|---|
-| 1 (60) | the 11-23 recipe (depth + wonder) from L3's w1 | 0.026 (4) / 0.041 (2) | (not counted); 1,820 from the King |
-| 2 (60) | the unified code: place pay 0.5 | 0.064 (10) / 0.020 (1) | 6; 2,712 |
-| 3 (60) | 41-cell stick, self-imitation (unconfirmed) | 0.070 (11) / 0.075 (4) | 52, all by the bars' wall glitch; 2,947 |
-| 4 (90) | teacher-confirmed self-imitation | 0.179 (42) / 0.113 (9) | 75 (69 bars, 1 plank); 3,075 |
-| 5 (90) | the teacher beside the run (`TEACH=1`) | 0.179 (42) / 0.177 (14) | 128 by 82 bodies (103 bars); 3,132 |
-| 6 (90) | continuation | 0.857 (200, by 128 of 192 bodies) / 0.339 (27) | 59 (40 bars, 9 plank); 3,000 |
-| 7 (85) | continuation | 1.247 (275, by 147 of 192) / 1.419 (107, by 55 of 64) | 76 (51 bars, 8 plank); 2,917 |
-| 8 (61) | the star-select screen as a choice stage | 1.469 (230, by 135 of 192) / 1.199 (64) | 46; 2,631 (control 2,867) |
-
-**The claim (R1014): the frozen network of leg 7, in real time from power-on with no LLM (24 bodies x 20 minutes, seed 241124), beside last night's exam of
-w1 (same seed):** 0 of 24 King stars (w1 0), no summit, no grab. It crosses the plank, which w1 never did (59 visits, 6 real crossings by 6 bodies, against
-8 and 0), gets nearer the King (2,173 units against 4,008) and higher (top 2,508 against 1,800); 1 body above 2,000 (bar: 3, failed); parked share 0.15 and
-0.21 by session (w1 0.15, 0.18); deaths 5.0 and 4.0 a body-hour against 1.8 and 2.5; frame-to-pad p95 57 ms, no late decision. Teacher tokens all session:
-2.11M Astra (gpt-6.2-astra; weekly meter 93% -> 95%); Haiku about 2.6M in tests only.
-
-- **The plank was the gate and it opened.** In the morning about one attempt in twenty reached its far end (R1007; "crossings" counted before 11-24 were
-  upper bounds): bodies ran on at full speed holding one stick cell 17 to 35 degrees off the plank's axis. By leg 7 one visit in six crosses, and 148 of 192
-  learning bodies crossed at least once. The frozen controls (each the end of the leg before) cross at 0.041 (w1: 2 crossings in 49 body-hours), 0.020,
-  0.075, 0.113, 0.177, 0.339 and 1.419 a body-hour (leg 6's end: 107 in 75), in lock-step; frozen and in real time the end network crossed 6 times in 8
-  body-hours where w1 crossed 0. The rise came over legs 4-6 (rehearsal of confirmed clips, the teacher beside the run, more training: not separated);
-  within leg 7 learning no longer beat its frozen start. Crossings are counted with direction (near half of the plank, then its far end).
-- **The mountain is climbed mostly by the bars' wall glitch** (51 of 76 climbs above 2,000 in leg 7; 8 by the plank, from none in the morning). On the path
-  bodies dodge or meet the rolling balls, reach the hollow in the mountainside (the warp to the summit) at about 2,600, walk past it, and go over the edge
-  between 2,800 and 3,132. Nobody has stood on the summit.
-- **Bodies that cross the plank hover at its far end and fall back** within half a minute; two of 22 went on toward the fence opening.
-- The ladder pays the castle chain and the plank where they are, a real crossing only sometimes (the reader reads the far bank's first seconds "off the
-  way"), and since leg 5 the first mountain places (leg 7: 1,231 steps on to the mountain's foot, 1,012 on to the lower spiral).
-- **The act was never wrong (corrected 11-24 night, R1020).** SM64 loads the selected act only if it is not above the first star not yet held
-  (`extern/sm64-port/src/menu/star_select.c:432-435`); with only star 6 in the save, star 1 and star 6 both load act 1 with King Bob-omb on the summit.
-  The "act 6" read earlier (R1015, R1016) was the selected star's name on the screen. Every course entry of every leg played act 1. Leg 8 learned to
-  keep the cursor on star 1 (frozen, same seed: 0.41 -> 1.00 of entries, R1019): a real change of behaviour that changes nothing in the game for this star.
-- **Leg 8's end climbs about twice as often as leg 7's, frozen from power-on with the same seed** (lock-step, 64 bodies x 19 minutes, ~34 body-hours
-  each; R1021, climbs.py): leg 7's end 15 and 13 climbs above 2,000 by 9 bodies in two runs (tops 2,887 and 2,734), leg 8's end 30 by 16 bodies (top
-  3,150; 4 by the plank against 1 and 1). No summit (the King stands near 4,240). The real-time exam of leg 8's end is owed. During leg 8 itself the
-  learning bodies climbed less than their frozen control (0.29 against 0.54 a body-hour), the reverse of leg 7: not explained.
-
-## Practice in imagination (11-25, cards One-dream and One-practice)
-
-**Why the first build could not work (R1022-R1024).** On 92,068 decisions of a frozen run, the world model's imagined alternatives did not predict which
-decision really did better: the roll, taught only along the policy's own pads, barely responds to a changed pad, because the fleet's play has almost no variety
-(about half of all ticks redraw, nine draws in ten land on one stick cell) and the brain's state already predicts the pads. No planner can improve a policy on a
-model that cannot tell actions apart.
-
-**The build (card `runs/lab/One-practice/20261125`):**
-- *Varied play* (`--explore`, learning actors only): temporally extended epsilon-greedy (Dabney et al. 2021). A body sometimes holds a uniformly drawn stick
-  cell, with the buttons its policy drew, for 1 to 32 ticks (zeta(2)). The tape marks the first tick as a forced draw (its true odds, for the off-policy
-  correction) and the rest as forced holds; the anchor and the credit score read the policy's own odds there. It feeds the world model what a pad does and
-  makes a body at the frontier try what its policy never would. `--explore-half 1`: even bodies only.
-- *A world model that must use the pads*: the action contrast in the learner (`--act`), and per-tick pay and survival heads (`im.rew`, `im.cont`) taught
-  along the real pads and into the roll.
-- *Dreamer's actor in the roll* (`--dream`): from real decisions the learner imagines 8 futures of 16 ticks each, the policy acting through the bridge plus
-  imagination's correction `im.delta`, priced by the roll's heads and the wonder-free critic. Delta learns by REINFORCE against the other futures of the same
-  moment (a roll blind to the pads gives every future the same return and delta nothing) and a KL to the policy; it leans the real policy's anchor (capped at
-  2 logits). Nothing gates it: it stays near zero until the model tells actions apart, and real play corrects what it gets wrong.
-- Dry run on leg 8's tapes (no bursts in them): the learner starts from leg 8 with its optimizer (4 groups carried, stamp cdfd3de77c70), 5.4 updates/s;
-  futures from one moment differ by 1-2% of how moments differ, so delta stays at ~0.001 logits; the action contrast picks the real pads 72% of the time after
-  two minutes (chance 12.5%).
-- **Leg 9 (32 minutes, stopped by hand; `runs/lab/One-practice/20261125/leg9`).** A five-reviewer adversarial review, still running at launch, found
-  imagination inert by construction: raw-unit advantages held by a full KL (at most ~0.1 logit against the credit head's ~1.2), and delta trained on the roll's
-  latent but read on another space. Fixed for leg 10 (below). Still measured: the action contrast picked the real pads 87%; futures from one moment came to
-  differ 5% of moments' spread (2.5% at minute 4); delta's credit agreed with what really happened at corr 0.031-0.034, as the real credit head does (0.033),
-  while leaning ~0.002 logits. **Learning bodies climbed above 2,000 2.8 times as often as the frozen control beside them** (51 climbs by 38 bodies in 81
-  body-hours, top 3,069, 11 by the plank, against 6 in 26.6, top 2,680, none by the plank; lock-step, by telemetry after the fact); bursting and non-bursting
-  bodies climbed alike (0.64 and 0.62 a body-hour), so varied play costs no progress. No summit. Training the roll with imagination's heads made the frame
-  forecast 15% worse and reshuffled where wonder fires; leg 10 lets only the action contrast teach the roll (`--model-roll 0`).
-- **Fixes for leg 10 (commits 87075c20..7eb8c2c8):** delta reads the brain's state everywhere; imagination stays near the policy and is converted to the
-  credit head's units where it leans real play (tilt x delta / sigma) times its trust (delta's running agreement with real outcomes over the credit head's),
-  capped at 2 logits; bursts no longer force the switch logits (holds are priced at the policy's own hold odds); the ladder steps over a place the reader cannot
-  read yet (the hollow had 2 placed files; the teacher's round in leg 9 brought it to 4); the wonder pay is withheld where the picture does not move (paused
-  frames change 0.9 token units a tick against 12.7 running; leg 8 paused 24% of its course ticks).
-
-## Legs 10-13 and what stops the climb (11-25, card One-practice)
-
-- **Leg 10** (12 min): imagination leaned for the first time (0.03-0.04 logits at trust 0.40-0.45); the wonder gate cut the course's paused ticks from 21% to 16%;
-  but with only the action contrast teaching the shared roll the frame forecast got worse every minute. **Leg 11** (60 min): with imagination's heads teaching
-  the shared roll again the forecast recovered, and learning bodies climbed above 2,000 less than the frozen control beside them (0.26 against 0.42 a body-hour),
-  as in leg 8. Imagination now has a roll of its own (copied from the world model's at load); the world model's roll is taught only by the forecast again.
-- **What stops the climb** (a five-agent investigation of legs 7-10, 655 body-hours, telemetry grading only; scratchpad `summit/final/`): nobody has stood above
-  2,930 or entered the hollow. 69 of 93 climbs above 2,400 ended with the body walking, sliding or jumping off the path's outer edge unhit - the policy runs
-  screen-forward and overshoots the left turns, the end of the south stretch and the gaps. The binding constraint is the ladder up there: place 12 ("lower
-  spiral") covers the whole spiral from the ramp to the hollow and place 14 everything from the hollow to the summit; 18 of 2,033 placed frames were shot above
-  2,400; so nothing pays going on and a fall costs about the same anywhere (the same habit was trained out on the plank once the ladder paid crossing it). The
-  two-signed ladder also re-paid the castle chain after every death or exit. The pause screen takes ~43% of mountain game time. The hollow's warp fires only
-  when Mario stands still or crouches, which the policy never does (centre stick odds 0.002-0.006).
-- **Fixes:** the ladder pays only new ground since power-on; the teacher is shown what lies past the furthest place the reader knows; **the teacher refines the
-  place where the fleet stalls** (`coach refine --top K`; `loop --refine R`) into stretches of about ten seconds of running, the store's frames there go back
-  to it and a learner keeps its place reading; pause screens are placed where the player stands; bursts release every button; game sessions of 25 minutes
-  (`RESTART=25`); `--death-cost 0.5`. Leg 13 (06:18-07:19) runs with all of it; the refine of places 12-17 ran during it.
-
-## What One is now (since 11-24)
-
-One network (`couch/agent/one.py`), resumed and never re-initialised; actors play, a learner trains every part from their tapes and publishes the
-network every 30 s (`scripts/one.py`, `scripts/train.sh`). Frozen DINOv3 eyes turn each frame into tokens; the network's own eyes, a brain over 256
-ticks, a memory, the policy (a stick of 41 cells: centre, 8 walking and 32 running directions 11 to 13 degrees apart; nine buttons; hold or
-redraw), the critic, the credit head and the world model sit on top. Every tick teaches three things:
-
-- **What to represent:** the world model forecasts the frame tokens 1 to 16 ticks on under the pads played, what the pads lead to (hurt, counter
-  rises, death), the pay, and hindsight names the pad that led to a frame. Six small heads on the rolled latent forecast how the state will change
-  1.6 s on; their disagreement is what the model does not know.
-- **What is good: four general pays, each a read of the agent's own experience.**
-  - *objective*: a rise of the objective counter read from the screen (`--objective-pay`, 50);
-  - *depth*: getting nearer the deepest scene reached since power-on, by scene changes (`--depth-pay`; silent inside a scene);
-  - *place*: a step along the goal's ladder (`--place-pay`). The teacher writes the ladder from what it knows of the game (17 stages from the castle
-    lawn to the summit star, `runs/core/one/places/goal.json`); the network reads from each frame where on it the body is (`net.where`, fitted in
-    the learner on the frames the teacher has placed); the actor tracks each body one stage at a time (`Ladder`): a step on to the next stage needs
-    the present one read within the last 5 s of play, so a place that only looks like the next one is never paid; a step back costs what the step
-    on paid. **Choices are stages** (since 11-24 evening): the teacher also names the screens on the way where the game asks for a choice (here the
-    star-select screen, after the painting room); a frame of such a screen is at the stage only while an option that leads to the goal, given what
-    the player holds, is highlighted, otherwise at the place before, so a choice that leads there is paid two steps and one that does not nothing
-    (measured on SM64's star select only; for star 1 under this save every option leads there, see below). **Goals advance** (`coach.py progress`, built, run only in mocked unit tests so far): when the
-    star counter rises the teacher names the star taken and the next goal and writes its ladder; the learner clears its place reading and every
-    actor starts its ladder over;
-  - *wonder* (gone 11-26): the model's disagreement, paid each tick near the furthest place reached - a rent for camping at the frontier; `--wonder-pay` accepts only 0.
-- **What to do:** the critic learns the pays; the credit head says which drawn pads did better than the odds they were played with and leans the
-  anchor that moves the policy. `--front F` keeps the 2 minutes before every step on to a place the fleet has rarely stepped on and rehearses them
-  (an eighth of a batch), as the lineage's star clips are rehearsed (`runs/core/one/kept`): a first success changes the next try.
-
-The teacher (`scripts/coach.py`, gpt-6.2-astra, training only): `snap` picks moments of a run's play without telemetry (with `--screen N --closes 20`,
-screens shown between two fades: menus and choice screens), `ask` has the teacher place them on its ladder (twelve 6-second stretches a call, about
-1.1k tokens each), `fit` fits the reader, `stages` has it name the choice screens on the way and renumbers the store, `shift` carries a network's
-reader over to the new numbers, `progress` moves the goal on when a star is taken. Its cost falls as the reader agrees: it is asked
-about new ground only. The trained agent plays with no LLM: the ladder lives in the network's reader and the actor's tracker.
-
-What is known about the teacher (R1003, R1004): it places the plank, the Chomp's bend and the trench right; it calls the field the pit's lift leads to
-"the far bank" (only the ladder's order keeps that from being paid); Claude Haiku misplaces the trench and the far bank and is not a teacher.
-
-## Next
-
-- **The star-select stage matters from the second star on.** For star 1 every option loads act 1 (above). Going for star 2 with stars 1 and 6 held,
-  picking star 1 replays act 1. The store's star-select frames came from screens between two fades (`snap --screen 12 --closes 20`); 37 frames with
-  star 6 highlighted sit at 4 under the old rule; the teacher should relabel them under the new one (it reads "leads to the goal, given what the
-  player holds"). Grade act choice with `runs/lab/One-unify/20261124/acts.py LEG` (the name under the stars is the selection, not the act loaded).
-- **Practice in imagination: the next build for winning hard games.** The critic and the policy learn only from what was really pressed. A boss in
-  a game like Bloodborne is met a few times an hour; a player who wins rehearses it in their head between tries. The world model already rolls a
-  latent 16 ticks on under chosen pads and forecasts pay, hurt and death (`forecast`, the `gain` head, `plan()`). Give that latent a small policy
-  and critic of its own, trained on imagined rollouts started from real states (pads from the dream policy, pays and deaths from the roll's heads,
-  lambda-returns over 16-32 imagined ticks), anchor the dream policy to the real one, and let the real policy lean on the dream critic's advantage
-  the way `--plan` leans on the gain head now. Measure it the only way that counts: the frozen exam at equal real experience.
-- **Make the world model know what actions cause, then let imagination earn its trust.** Train with the action contrast live
-  (`act_loss`, and bridge and pay losses into the roll) on play with short bursts of exploratory actions (on-policy pads alone confound action and state), read
-  the choice test again (`dream_fit.py`), and run the twin (`runs/lab/One-dream/20261125/twin.sh`) only when it passes; or pre-register a head-only trust test.
-- **Goals advance** has never fired (no star yet) and has run only in mocked unit tests. When the first King star is taken the coach loop will name the next
-  goal; watch its first round. Then re-stage the current goal under the new choice rule (`coach stages` again; the live stage 5 still carries the old text).
-- **Keep it running.** The recipe of leg 8 (`TEACH=1`, place 0.5, `--front 20`, `TEACH_ARGS` below) resumes from
-  `runs/lab/One-unify/20261124/leg8/learn/net.pt` (on the current 17-stage ladder, stamped); the teacher's cost is about 80-100k Astra tokens a 30-minute
-  round (the weekly meter stood at 95% at the end of 11-24, its cap 96%; it resets Thursday 2026-11-26).
-- **From the far bank to the mountain by the game's way.** The plank is crossed now; bodies then hover at its far end, fall back, or wander the upper
-  field. The fence opening and the mountain's foot (10 to 11 on the new ladder) are the next steps to learn by the plank route.
-- **The hollow.** Bodies on the mountain path pass the hollow in the mountainside (the warp to the summit, stage 13) without entering it; the store holds almost no
-  label of the hollow or the upper spiral (13, 14) yet. Mountain frames are rare in play; the loop finds them as bodies spend longer up there.
-- **The fight** has never been reached. The ladder holds its stages (15 to 17) and the star pays 50.
-- **Architecture still missing next to Dreamer and MuZero:** the critic and the policy learn only from what was really pressed, never from imagined
-  rollouts of the latent roll; and the place reader reads one frame (look-alikes are kept apart only by the ladder's order; a reader on the network's
-  state, which holds the last 25 s, is the next step if the order is not enough).
 
 ## The teacher's harness (11-25, branch `teach`, commits 9b55921b and 27040700; after Apple's "On Agentic Manipulation Policies", arXiv 2611.09892)
 
@@ -358,21 +269,40 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
 - Grade a pay against telemetry before paying it (`ladder_read.py`: every step the tracker would pay, by walk distance). Telemetry grades and never
   picks what the teacher sees. The tracker's constants (6 s stuck jump, 5 s recency) and the teacher's "within one place" were chosen that way on 11-24.
 - A claim is the frozen real-time exam (`scripts/exam.sh`), beside its start network, same seed.
+- Every leg carries the probe (`PROBE=1`). Read P0 beside C0 in whole power-on cycles before believing what a learning actor shows: a learning actor
+  explores, draws its goals and reads places differently, and in leg 5 of 11-29 the learning net lost the plain policy while its numbers looked like play.
+- Before a flag the fleet runs with is replaced, run the fleet as it was beside the change in the same session (leg 6 of 11-29 is that control, run late).
 - Unit tests: `~/venvs/gpu/bin/python -m pytest couch/tests --ignore=couch/tests/test_one_sm64.py` (90 seconds); the real game:
   `COUCH_LIVE=1 ... couch/tests/test_one_sm64.py`.
 
 ## Run it
 
+Since 11-29 (branch `v9-core`; from a worktree, link `binaries`, `runs/core` and `runs/lab/One-act` to the main checkout first, and never edit the tree a run is using):
+
 ```bash
-TEACH=1 TEACH_ARGS="--n 48 --far 12 --screen 12 --closes 20 --round 30 --windows 120" CONTROL=1 CONTROL_TAPE=0 GPUS=1,2 \
-  scripts/train.sh RUN CKPT 60 3 --depth-pay 0.5 --wonder-pay 0.01 --place-pay 0.5 --front 20 --ratio 8    # as leg 8 (runs/lab/One-unify/20261124/leg.sh); HISTORICAL - refused since 11-26 (no wonder pay; the learner's defaults are the one rule)
+CONTROL=1 PROBE=1 SEED=n LEARNER=cuda:0 GPUS=1,2 scripts/train.sh RUN CKPT MINUTES 2   # A0, A1: learning actors; C0: CKPT frozen; P0: the learning net played as C0 plays, outside the pool (the probe)
+touch RUN/A*/STOP RUN/C*/STOP RUN/P*/STOP RUN/learn/STOP                              # stops the run
+scripts/exam.sh RUN CKPT SEED                                                         # the King exam: frozen, real time, 24 bodies x 20 minutes, no LLM; writes RUN/row.json
+E=runs/lab/One-v9/20261128/eval; T=runs/lab/One-v9/20261128/tools                      # readers of a run (telemetry: evaluation only)
+~/venvs/gpu/bin/python scripts/summit.py --window 9000 RUN/P0 RUN/C0                   # the learner beside its start, a power-on cycle (9,000 of an actor's own ticks) a row: course visits, moat share, climbs
+~/venvs/gpu/bin/python $E/walls.py RUN/A0 RUN/P0 RUN/C0 --from 9000 --to 18000         # every wall by arm in one window: course entries, climbs, the hollow, warps, the gap, summit seconds, presses a minute
+~/venvs/gpu/bin/python $T/policy_drift.py CODE cuda:1 "RUN/C0/tapes/*" CKPT RUN/learn/net_u*.pt   # how far each saved net moved the policy from the start, head by head, on the control's states
+~/venvs/gpu/bin/python $E/moat_read.py RUN/A1                                          # what the body's own place reading and place pay are in the castle moat
+~/venvs/gpu/bin/python $T/parity_dump2.py CODE OUT.npz abcde 1 cuda:2                  # what the as-run path computes; parity_cmp.py A.npz B.npz compares two trees bit for bit
+```
+
+The teacher's tools (training only; each call's tokens and the weekly meter are in `runs/core/one/places/rounds.jsonl`):
+
+```bash
 ~/venvs/gpu/bin/python scripts/coach.py snap --run RUN --n 192     # moments to place, picked without telemetry
+~/venvs/gpu/bin/python scripts/coach.py snap --run RUN --at 19,29 --each 40 --leap 6   # moments where the body's reading is one of the given places (--leap N: only those after which it stood N places higher within 15 s)
 ~/venvs/gpu/bin/python scripts/coach.py ask --n 192                # the teacher places them (tokens and the weekly meter in runs/core/one/places/rounds.jsonl)
 ~/venvs/gpu/bin/python scripts/coach.py confirm --run RUN          # the teacher confirms the frontier clips the learner kept (TEACH=1 does it every round)
 ~/venvs/gpu/bin/python scripts/coach.py fit --ckpt CKPT --out OUT  # fit the place reading on the store (the learner also fits it live)
 ~/venvs/gpu/bin/python scripts/coach.py films --run LEG --lives 12 --know medium   # the teacher watches a finished run's frontier lives as films and places them row by row (~14k tokens a life)
 ~/venvs/gpu/bin/python scripts/coach.py films --run LEG --past 1 --max-weekly 97      # at the cap: one cheap call on where 48 lives of every actor end, then in full only those past the places the reader reads (30-60k tokens)
 ~/venvs/gpu/bin/python scripts/coach.py debrief --run LEG          # it reviews those films: notes, the stall, a rewritten list there (new places are staged, not landed)
+~/venvs/gpu/bin/python scripts/coach.py debrief --run LEG --split 1   # the same, and a place whose 'do' asks for two things depending on where the player stands is split
 ~/venvs/gpu/bin/python scripts/coach.py land                       # between legs, by hand: apply a staged ladder, then shift every network that plays on
 ~/venvs/gpu/bin/python scripts/coach.py check --ckpt CKPT          # before a launch: would a learner keep this checkpoint's place reading? (exit 1: cleared)
 ~/venvs/gpu/bin/python scripts/coach.py stages                     # the teacher names the choice screens on the way; the store is renumbered (old goal kept)
@@ -382,6 +312,6 @@ runs/lab/One-unify/20261124/frozen_acts.sh OUT START_NET END_NET   # two network
 scripts/exam.sh RUN CKPT SEED                                      # the King exam; writes RUN/row.json
 ```
 
-`train.sh` links the lineage's placed frames (`runs/core/one/places`) and confirmed frontier clips (`runs/core/one/front`, 152 at the end of 11-24) into every
-run's pool. A run writes about 75 GB (three actors' tapes at 18,000 ticks and frames at 320 px); say the free disk before a launch. Stop a run with
+`train.sh` links the lineage's placed frames (`runs/core/one/places`) and confirmed frontier clips (`runs/core/one/front`) into every run's pool. A run
+writes about 50 GB whatever its length (the tapes' rings are preallocated: 13,500 ticks x 64 bodies an actor); say the free disk before a launch. Stop a run with
 `touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP`. A network from before 11-24 is widened to the 41-cell stick and gets a place reader when loaded.

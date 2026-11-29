@@ -184,12 +184,14 @@ the 4090s learn. The thinker is the Codex CLI at `~/.local/bin/codex` (app-serve
   - Added on branch `neon-v4` from 11-26 (One-v6, One-v7), each behind a flag that `scripts/train.sh` passes:
     `couch/agent/search.py` (`--search`, `--plan`: a look-ahead over the world model's roll), `couch/agent/pref.py`
     (`--pref-ens`: an ensemble that scores states from the teacher's pairwise preferences), `couch/agent/quasimetric.py`
-    (`--quasimetric`), `couch/agent/agency.py` (`--agency`), `couch/agent/frontier.py` (`--frontier`),
-    `couch/agent/spatial.py` (`--spatial`).
-  - `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it) and the King exam, as
-    run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
+    (`--quasimetric`), `couch/agent/agency.py` (`--agency`), `couch/agent/spatial.py` (`--spatial`). What the flags as
+    run never reached was deleted on 11-29 (13e4b0c9, `couch/agent/frontier.py` among it; shown bit-exact on the as-run path).
+  - `scripts/train.sh` and `scripts/exam.sh`: a training run and the King exam, as run. `CONTROL=n` adds frozen actors of the
+    start net; `PROBE=1` adds `RUN/P0`, the learning net played as a control plays and kept out of the pool: read P0 beside
+    C0 before believing a learning actor. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
   - `scripts/coach.py`: the teacher, gpt-6.2-astra through `couch/agent/s2.py`: the goal's ladder of places, placed frames,
-    confirmed frontier clips and pairwise preferences. Its stores are under `runs/core/one/`.
+    confirmed frontier clips, pairwise preferences and visual hints (`advise`; learning actors lean on them with `--hints 1`,
+    passed through `ACTOR_ARGS`). Its stores are under `runs/core/one/`.
   - Reads (telemetry, evaluation only): `scripts/summit.py`, `scripts/state_read.py`, `scripts/frozen_read.py`,
     `scripts/post_read.py`, `scripts/climb_read.py`, `scripts/ladder.py`, `scripts/landings.py`; `scripts/film.py` makes
     contact sheets.
