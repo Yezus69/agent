@@ -33,6 +33,7 @@ import torch.nn.functional as F
 
 from couch.agent.agency import build_stick_lut
 from couch.agent.one import (
+    pad32,
     DRAWN,
     GUESS,
     HELD,
@@ -82,13 +83,7 @@ def _roll_step(net: nn.Module, s: torch.Tensor, a_onehot: torch.Tensor) -> torch
 
 
 def encode_pad(pad: torch.Tensor, stick_n: int, n_buttons: int) -> torch.Tensor:
-    """General one-hot stick + binary button pad encoding for any `(stick_n, n_buttons)`."""
-    p = torch.as_tensor(pad)
-    s_oh = F.one_hot(p[..., 0].long().clamp(0, stick_n - 1), stick_n).float()
-    if n_buttons == 0:
-        return s_oh
-    b = (p[..., 1 : 1 + n_buttons] > 0).float()
-    return torch.cat([s_oh, b], dim=-1)
+    return pad32(torch.as_tensor(pad)[..., :1 + n_buttons], stick_n)
 
 
 def sync_gru_from_cell(roll_cell: nn.GRUCell, device: torch.device, dtype: torch.dtype) -> nn.GRU:

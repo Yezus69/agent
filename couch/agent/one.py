@@ -1312,57 +1312,33 @@ class Net(nn.Module):
     def plan(self, h, lg, th, blk_streak=None, w_v=0.6, w_haz=8.0, w_ep=0.5, btn_plan=True, sc=None,
              spatial=None, action_mask=None, plan_scale=1.0, enable_cg=False, held_stick=None,
              goal=None, goal_weight=None, agency_info=None, head_idx=None, gumbel_scale=None, gen=None):
-        h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if (spatial is not None and self.spatial_roll is not None and spatial[0] is not None) else h
-        if self.search is not None:
-            if hasattr(self.search, "get_planner"):
-                extra = {}
-                if (goal is not None or goal_weight is not None or agency_info is not None
-                        or head_idx is not None or gumbel_scale is not None or gen is not None):
-                    if self._search_kw is None or self._search_kw[0] != id(self.search):
-                        import inspect
-                        sig = inspect.signature(self.search.forward)
-                        has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                        self._search_kw = (id(self.search), set(sig.parameters.keys()), has_var)
-                    _, pnames, has_var = self._search_kw
-                    if goal is not None:
-                        if "goal" in pnames:
-                            extra["goal"] = goal
-                        elif "goal_emb" in pnames or has_var:
-                            extra["goal_emb"] = goal
-                    if goal_weight is not None and (has_var or "goal_weight" in pnames):
-                        extra["goal_weight"] = goal_weight
-                    if head_idx is not None and (has_var or "head_idx" in pnames):
-                        extra["head_idx"] = head_idx
-                    if gumbel_scale is not None and (has_var or "gumbel_scale" in pnames):
-                        extra["gumbel_scale"] = gumbel_scale
-                    if gen is not None and (has_var or "gen" in pnames):
-                        extra["gen"] = gen
-                    if agency_info is not None:
-                        if "agency_info" in pnames:
-                            extra["agency_info"] = agency_info
-                        else:
-                            extracted = False
-                            for k_a in ("blocked_dir", "obstacle_score"):
-                                if has_var or k_a in pnames:
-                                    val = agency_info.get(k_a) if isinstance(agency_info, dict) else getattr(agency_info, k_a, None)
-                                    if val is not None:
-                                        extra[k_a] = val
-                                        extracted = True
-                            if "goal_weight" not in extra and (has_var or "goal_weight" in pnames):
-                                gw = agency_info.get("goal_weight") if isinstance(agency_info, dict) else getattr(agency_info, "goal_weight", None)
-                                if gw is not None:
-                                    extra["goal_weight"] = gw
-                            if has_var and not extracted:
-                                extra["agency_info"] = agency_info
-                lg_p, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc,
-                                         action_mask=action_mask, plan_scale=plan_scale, enable_cg=enable_cg,
-                                         held_stick=held_stick, **extra)
-                if self.logit_cap and self.logit_cap > 0:
-                    zs = (lg_p[..., :self.stick_n] - lg_p[..., :self.stick_n].mean(-1, keepdim=True)).clamp(-self.logit_cap, self.logit_cap)
-                    rest = lg_p[..., self.stick_n:].clamp(-self.logit_cap, self.logit_cap)
-                    lg_p = torch.cat([zs, rest], -1)
-                return lg_p, info
+        if self.search is None:
+            return lg, {"kl_shift": lg.new_zeros(lg.shape[:-1]), "need_sw": torch.zeros_like(lg[..., 0], dtype=torch.bool)}
+        h_r = h + self.spatial_roll(h, spatial[0], spatial[1]).to(h.dtype) if spatial is not None and self.spatial_roll is not None and spatial[0] is not None else h
+        if not hasattr(self.search, "get_planner"):
             return self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc)
+        if self._search_kw is None or self._search_kw[0] != id(self.search):
+            import inspect
+            params = inspect.signature(self.search.forward).parameters
+            self._search_kw = (id(self.search), set(params), any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+        _, names, variadic = self._search_kw
+        extra = {"goal" if "goal" in names else "goal_emb": goal, "goal_weight": goal_weight,
+                 "head_idx": head_idx, "gumbel_scale": gumbel_scale, "gen": gen}
+        if agency_info is not None:
+            if "agency_info" in names:
+                extra["agency_info"] = agency_info
+            else:
+                for key in ("blocked_dir", "obstacle_score"):
+                    extra[key] = agency_info.get(key) if isinstance(agency_info, dict) else getattr(agency_info, key, None)
+                if variadic and all(extra[key] is None for key in ("blocked_dir", "obstacle_score")):
+                    extra["agency_info"] = agency_info
+        extra = {k: v for k, v in extra.items() if v is not None and (variadic or k in names)}
+        planned, info = self.search(self, h_r, lg, th, blk_streak=blk_streak, sc=sc, action_mask=action_mask,
+                                    plan_scale=plan_scale, enable_cg=enable_cg, held_stick=held_stick, **extra)
+        if self.logit_cap and self.logit_cap > 0:
+            stick = planned[..., :self.stick_n]
+            planned = torch.cat([stick - stick.mean(-1, keepdim=True), planned[..., self.stick_n:]], -1).clamp(-self.logit_cap, self.logit_cap)
+        return planned, info
 
     @torch.no_grad()
     def recycle_dormant(self, opt=None, tau=0.025, min_steps=20):

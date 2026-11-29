@@ -77,12 +77,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.adapter.base import CELLS
+from couch.agent.one import pad32, symlog
 
 DEFAULT_GAMMAS: tuple[float, ...] = (0.90, 0.965, 0.992)
-
-
-def symlog(x: torch.Tensor) -> torch.Tensor:
-    return torch.sign(x) * torch.log1p(x.abs())
 
 
 def sc_features(sc: torch.Tensor) -> torch.Tensor:
@@ -92,16 +89,9 @@ def sc_features(sc: torch.Tensor) -> torch.Tensor:
 
 
 def encode_pad(pad: torch.Tensor, stick_n: int = CELLS, n_buttons: int = 9) -> torch.Tensor:
-    """Convert raw uint8/int pad `[..., 1 + n_buttons]` or already one-hot `[..., stick_n + n_buttons]`
-    into float feature vector `[..., stick_n + n_buttons]` for any `(stick_n, n_buttons)` (H6)."""
     if pad.shape[-1] == stick_n + n_buttons and pad.is_floating_point():
         return pad
-    if pad.shape[-1] != 1 + n_buttons:
-        raise ValueError(f"Expected pad last dim {1 + n_buttons} (raw) or {stick_n + n_buttons} (float), got {pad.shape[-1]}")
-    stick = pad[..., 0].long().clamp(0, stick_n - 1)
-    s_oh = F.one_hot(stick, stick_n).float()
-    btns = (pad[..., 1:1 + n_buttons] > 0).float()
-    return torch.cat([s_oh, btns], dim=-1)
+    return pad32(pad, stick_n, n_buttons)
 
 
 class RMSNorm(nn.Module):
