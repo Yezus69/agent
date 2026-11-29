@@ -3197,6 +3197,8 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
             a_hat_sw = torch.zeros_like(adv_eff)
 
     forced_bt = (~free_sw) & sw & (a_hat_pad.abs() > 1.5)
+    if "opt" in bt:
+        forced_bt = forced_bt & (bt["opt"][:, P:P + T] == 0)
     elig_pad = elig_pad_norm | (elig_base & forced_bt)
     elig_any = elig_sw | elig_pad
 

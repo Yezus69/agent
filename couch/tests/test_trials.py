@@ -26,7 +26,9 @@ def test_a_move_plays_its_program_and_marks_every_tick():
         pad, fresh, mu = prev.copy(), np.zeros(2, bool), np.full((2, 51), 0.5, np.float32)
         pad, fresh, mu, opt = tr.step(np.array([True, False]), np.array([3, 3]), prev, pad, fresh, mu, 50, 0.995, 0.005)
         seen.append((int(opt[0]), int(pad[0, 0]), int(pad[0, 1]), int(pad[0, 3]), bool(fresh[0]), round(float(mu[0, 50]), 3)))
-        assert opt[1] == 0 and mu[1, 50] == 0.5
+        assert opt[1] == 0 and mu[1, 50] == 0.5 and mu[1, 0] == 0.5
+        if opt[0]:
+            assert mu[0, pad[0, 0]] > 0.99 and abs(mu[0, :41].sum() - 1) < 1e-5 and (mu[0, 41:50] > 0.5).tolist() == (pad[0, 1:] > 0).tolist()
         prev = pad
     assert [s[0] for s in seen] == [2, -2, -2, -2, 2]
     assert [s[1] for s in seen[:4]] == [22] * 4

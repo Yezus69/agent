@@ -63,7 +63,8 @@ class Trials:
             pad[i, 0] = self.keep[i] if mode == KEEP else self.back[self.keep[i]] if mode == REVERSE else cell
             pad[i, 1:] = press[self.k[i]]
             fresh[i] = opt[i] > 0 or bool((pad[i] != prev_pad[i]).any())
-            mu[i, na] = drawn if fresh[i] else held
+            mu[i, :self.cells], mu[i, self.cells:na], mu[i, na] = 1e-3 / self.cells, np.where(pad[i, 1:] > 0, 1 - 1e-3, 1e-3), drawn if fresh[i] else held
+            mu[i, pad[i, 0]] += 1 - 1e-3
             self.k[i] += 1
             if self.k[i] >= len(press):
                 self.move[i] = -1

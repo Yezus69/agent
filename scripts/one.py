@@ -1022,7 +1022,7 @@ def learn(a):
         t = ledger.table()
         before = np.where(hint > 0, t["sd"][:, None], -t["mean0"][:, None])
         out = {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * before) / (t["n"] + PRIOR), "sd": t["sd"]}
-        shut = (ledger.reach() > a.trial_reach)[:, None] | view[None, :] | (t["n0"] < 1)[:, None]
+        shut = (ledger.reach() > a.trial_reach)[:, None] | view[None, :] | (t["n0"] < 1)[:, None] | (pool / "NO_TRIALS").exists()
         out["n"], out["gain"] = np.where(shut, 1e9, out["n"]), np.where(shut, -1.0, out["gain"])
         return out
 

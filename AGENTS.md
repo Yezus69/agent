@@ -181,11 +181,14 @@ the 4090s learn. The thinker is the Codex CLI at `~/.local/bin/codex` (app-serve
   - `couch/agent/one.py`: One, the network and every loss that trains it. `scripts/one.py`: actors (`--pool`), frozen exams
     (`--frozen 1`, `--rt 1`) and the learner (`--learn 1`). `couch/tests/test_one_sm64.py`: the whole loop on the real game
     (`COUCH_LIVE=1`).
-  - Added on branch `neon-v4` from 11-26 (One-v6, One-v7), each behind a flag that `scripts/train.sh` passes:
+  - Added on branch `neon-v4` from 11-26 (One-v6 to One-v8), each behind a flag that `scripts/train.sh` passes:
     `couch/agent/search.py` (`--search`, `--plan`: a look-ahead over the world model's roll), `couch/agent/pref.py`
     (`--pref-ens`: an ensemble that scores states from the teacher's pairwise preferences), `couch/agent/quasimetric.py`
-    (`--quasimetric`), `couch/agent/agency.py` (`--agency`), `couch/agent/frontier.py` (`--frontier`),
-    `couch/agent/spatial.py` (`--spatial`).
+    (`--quasimetric`, `--goal-steer`), `couch/agent/agency.py` (`--agency`), `couch/agent/spatial.py` (`--spatial`).
+  - Added 11-28/29 (One-v9): `couch/agent/trials.py` and `moves:` in `couch/configs/<game>.yaml` (`--trials`: a learning
+    body tries one of the manual's moves on purpose; a ledger of what each move did at each place; the trials that paid are
+    imitated). The exam plays the policy alone. What code the flags as run never reach was deleted on 11-28 (commit
+    13e4b0c9 lists it; the as-run path was shown bit-exact before and after, `runs/lab/One-v9/20261128/parity`).
   - `scripts/train.sh` and `scripts/exam.sh`: a training run (with `CONTROL=n` frozen actors beside it) and the King exam, as
     run. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
   - `scripts/coach.py`: the teacher, gpt-6.2-astra through `couch/agent/s2.py`: the goal's ladder of places, placed frames,
