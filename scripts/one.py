@@ -1079,7 +1079,9 @@ def learn(a):
 
     def told():
         t = ledger.table()
-        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * (2.0 * hint - 1.0) * t["sd"][:, None]) / (t["n"] + PRIOR), "sd": t["sd"]}
+        flagged = hint.any(1, keepdims=True)
+        before = np.where(hint > 0, t["sd"][:, None], np.where(flagged, -t["mean0"][:, None], -t["sd"][:, None]))
+        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * before) / (t["n"] + PRIOR), "sd": t["sd"]}
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,

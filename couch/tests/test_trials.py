@@ -50,6 +50,24 @@ def test_a_move_never_tried_is_tried_and_one_known_to_lose_is_not():
     assert {tr.pick(3) for _ in range(200)} >= {0, 1, 2}
 
 
+def test_ordinary_play_is_a_window_with_no_move_tried_in_it():
+    n = 600
+    rung, opt = np.full(n, 5, np.int8), np.zeros(n, np.int8)
+    opt[300], opt[301:304] = 1, -1
+    led = Ledger(16, 3)
+    led.scan(FakeTape(rung, opt), 0, n, 0)
+    clean = [t for t in range(0, n - HORIZON - 1, 8) if not (opt[t:t + HORIZON + 1] != 0).any()]
+    assert led.s["n0"][5] == len(clean) < len(range(0, n - HORIZON - 1, 8))
+
+
+def test_a_move_that_only_ties_ordinary_play_is_not_worth_its_time():
+    tr = Trials(MOVES, BTN, 1, 41, 0, 1.0, 8)
+    tr.table = {"n": np.full((8, 3), 1e6), "gain": np.zeros((8, 3)), "sd": np.ones(8)}
+    assert all(tr.pick(3) == -1 for _ in range(200))
+    tr.table["gain"][3, 0] = 0.05
+    assert all(tr.pick(3) == 0 for _ in range(50))
+
+
 def test_the_ledger_counts_a_trial_once_against_ordinary_play_at_its_place():
     n = 400
     rung, opt = np.full(n, 5, np.int8), np.zeros(n, np.int8)

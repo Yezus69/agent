@@ -35,11 +35,12 @@ class Trials:
         self.move, self.k, self.keep = np.full(n, -1), np.zeros(n, np.int64), np.zeros(n, np.int64)
         M = len(self.moves)
         self.table = {"n": np.zeros((places, M)), "gain": np.zeros((places, M)), "sd": np.ones(places)}
+        self.cost = np.array([len(m[3]) / HORIZON for m in self.moves])
         self.back = np.array([toward(-stick_dir(c)[0], -stick_dir(c)[1], cells) if stick_dir(c)[2] else c for c in range(cells)])
 
     def pick(self, place):
         t = self.table
-        score = t["gain"][place] + t["sd"][place] / np.sqrt(t["n"][place] + 1.0) * self.rng.standard_normal(len(self.moves))
+        score = t["gain"][place] + t["sd"][place] * (self.rng.standard_normal(len(self.moves)) / np.sqrt(t["n"][place] + 1.0) - self.cost)
         m = int(score.argmax())
         return m if score[m] > 0 else -1
 
@@ -77,6 +78,8 @@ class Ledger:
     def __init__(self, places, moves, state=None):
         z = lambda *s: np.zeros(s)
         self.s = state if state is not None and np.asarray(state["n"]).shape == (places, moves) else {"n": z(places, moves), "sum": z(places, moves), "won": z(places, moves), "n0": z(places), "sum0": z(places), "sq0": z(places)}
+        if not self.s.get("clean"):
+            self.s |= {"n0": z(places), "sum0": z(places), "sq0": z(places), "clean": True}
 
     def scan(self, tp, lo, hi, body):
         n = hi - HORIZON - 1 - lo
@@ -88,7 +91,8 @@ class Ledger:
         same = (cut[HORIZON:HORIZON + n] == cut[:n]) & lit[:n]
         gain = (rung[HORIZON:HORIZON + n] - rung[:n]).astype(np.float64)
         at = np.clip(rung[:n], 0, len(self.s["n0"]) - 1)
-        plain = same & (opt[:n] == 0) & ((lo + np.arange(n)) % 8 == 0)
+        busy = np.cumsum(opt != 0)
+        plain = same & (busy[HORIZON:HORIZON + n] == busy[:n]) & (opt[:n] == 0) & ((lo + np.arange(n)) % 8 == 0)
         np.add.at(self.s["n0"], at[plain], 1.0)
         np.add.at(self.s["sum0"], at[plain], gain[plain])
         np.add.at(self.s["sq0"], at[plain], gain[plain] ** 2)
