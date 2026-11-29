@@ -19,7 +19,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
-from couch.agent.trials import HORIZON, Ledger, Trials, arm_z, trial_loss
+from couch.agent.trials import HORIZON, SURE, Ledger, Trials, arm_z, trial_loss
 from couch.configs import load as game_config
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
@@ -961,7 +961,7 @@ def learn(a):
                 break
             tp, b, at, p, m = bank[int(rng.integers(len(bank)))]
             s = at - int(rng.integers(8, T - HORIZON - 16))
-            if z[p, m] > 2.0 and tp.live(s - P) and s + T + 1 <= int(tp.ready()[b]):
+            if z[p, m] > SURE and tp.live(s - P) and s + T + 1 <= int(tp.ready()[b]):
                 out.append((tp, b, s))
         return out
     replay = [Tape(p) for p in a.replay]
@@ -1075,7 +1075,7 @@ def learn(a):
 
     def told():
         t = ledger.table()
-        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * hint * t["sd"][:, None]) / (t["n"] + PRIOR), "sd": t["sd"]}
+        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * (2.0 * hint - 1.0) * t["sd"][:, None]) / (t["n"] + PRIOR), "sd": t["sd"]}
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,

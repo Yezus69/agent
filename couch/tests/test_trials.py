@@ -80,7 +80,9 @@ def test_only_trials_of_a_move_known_to_pay_that_paid_themselves_are_imitated():
     lg = torch.zeros(B, T, 51, requires_grad=True)
     loss, st = trial_loss(lg, bt, P, table, 41, 9)
     assert float(loss) == 0.0 and st["trial_paid"] == 0 and st["trial_ticks"] == 8
-    table["n"][5, 1], table["gain"][5, 1] = 25.0, 1.0
+    table["n"][5, 1], table["gain"][5, 1] = 4.0, 1.0
+    assert trial_loss(lg, bt, P, table, 41, 9)[1]["trial_paid"] == 0
+    table["n"][5, 1] = 25.0
     loss, st = trial_loss(lg, bt, P, table, 41, 9)
     loss.backward()
     assert st["trial_paid"] == 4 and st["trial_w"] == 4.0

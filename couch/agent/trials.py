@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from couch.adapter.base import stick_cell, stick_dir
 
 HORIZON = 100
+SURE = 3.0
 KEEP, FIXED, REVERSE = 0, 1, 2
 
 
@@ -128,7 +129,7 @@ def trial_loss(lg, bt, P, table, stick_n, nb):
     z = torch.as_tensor(arm_z(table), device=dev, dtype=torch.float32)
     mean0 = torch.as_tensor(table["mean0"], device=dev, dtype=torch.float32)
     gain = (rung.gather(1, P + e) - rung.gather(1, P + s)).float()
-    w = z[place, move].clamp(0.0, 4.0) * (mine & (gain > mean0[place])).float()
+    w = z[place, move].clamp(0.0, 4.0) * (mine & (gain > mean0[place]) & (z[place, move] > SURE)).float()
     pad, fresh = bt["pad"][:, P:P + T], bt["fresh"][:, P:P + T].float()
     nll = F.binary_cross_entropy_with_logits(lg[..., na].float(), fresh, reduction="none")
     nll = nll + fresh * (F.cross_entropy(lg[..., :stick_n].float().flatten(0, 1), pad[..., 0].long().clamp(0, stick_n - 1).flatten(), reduction="none").view(B, T)
