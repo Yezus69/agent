@@ -1438,6 +1438,8 @@ def advise(a):
     want_places = {int(x) for x in a.target_places.split(",") if x.strip()} if a.target_places else set()
     cands = []
     for actor, tape_path in players(run):
+        if not actor.name.startswith("A"):
+            continue
         tp, shots = Tape(tape_path), archive(actor)
         if not shots:
             continue
