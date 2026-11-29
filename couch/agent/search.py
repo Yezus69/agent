@@ -42,6 +42,7 @@ from couch.agent.one import (
     STREAMS,
     STICK as DEFAULT_STICK,
     STILL as DEFAULT_STILL,
+    action_contrast,
     guessed,
 )
 
@@ -1414,7 +1415,8 @@ def world_model_calibration_loss(
     n_ac = min(64, M)
     l_act = torch.zeros((), device=dev)
     s_ood = None
-    ac_acc = 0.25
+    ac_acc = ac_chance = 0.0
+    ac_n = 0
     if n_ac >= 4:
         h_ac = h_anc[:n_ac].float()
         t_ac = F.normalize((e_end if use_e else h_end)[:n_ac].float(), dim=-1)
@@ -1456,16 +1458,10 @@ def world_model_calibration_loss(
         raw_c = (net.roll_e(s_c) if use_e else net.roll_h(s_c)).float()
         hp_c = (raw_c * torch.rsqrt(raw_c.square().sum(-1, keepdim=True) + 1e-4)).view(4 * n_ac, 4, -1)
         lg_c = (hp_c * t_ac.repeat(4, 1)[:, None]).sum(dim=-1) * 12.0
-        m_st = torch.ones(n_ac, dtype=torch.bool, device=dev)
-        m_bt = (p_bt[:, 1:] != p_bt[:, :1]).any((1, 2, 3))
-        m_tm = (p_ac[:, :half_h] != p_ac[:, half_h:]).any((1, 2))
-        m_mn = (p_min[:, 1:] != p_min[:, :1]).any((1, 2, 3))
-        m_all = torch.cat([m_st, m_bt, m_tm, m_mn])
-        if m_all.any():
-            l_act = F.cross_entropy(lg_c[m_all], torch.zeros(int(m_all.sum()), dtype=torch.long, device=dev))
-            ac_acc = float((lg_c[m_all].detach().argmax(1) == 0).float().mean())
-        s_ood = (s_c.detach().view(4 * n_ac, 4, -1)[:, 1:].reshape(-1, s_c.shape[-1]),
-                 s0_c.detach().view(4 * n_ac, 4, -1)[:, 1:].reshape(-1, s0_c.shape[-1]))
+        alternatives = p_comb.view(4 * n_ac, 4, H, 1 + n_buttons)
+        l_act, ac_acc, ac_chance, different = action_contrast(lg_c, alternatives)
+        ac_n = int(different.any(1).sum())
+        s_ood = (s_c.detach(), s0_c.detach(), different)
 
     l_anchor = torch.zeros((), device=dev)
     if roll_init is not None and anchor_weight > 0.0:
@@ -1492,11 +1488,10 @@ def world_model_calibration_loss(
 
     l_cql = torch.zeros((), device=dev)
     if s_ood is not None and cql_weight > 0.0:
-        q_ood = q_ens(s_ood[0], s_ood[1]).sum(dim=-1)  # [M_ood, K]
-        # Scale-invariant CQL conservatism (H6): bound OOD mean relative to in-distribution batch Q mean,
-        # normalized by DreamerV3 running P5-P95 value_scale (zero hardcoded reward thresholds!).
-        q_ref = q_ens(s_end.detach(), s0.detach()).detach().sum(dim=-1).mean()
-        l_cql = F.relu((q_ood.mean(dim=-1) - q_ref) / q_ens.value_scale).square().mean()
+        alternatives, roots, different = s_ood
+        scores = q_ens.streams(alternatives, roots).sum(-1).mean(1).reshape(-1, 4, len(STREAMS))
+        excess = F.relu((scores[:, 1:] - scores[:, :1]) / q_ens.value_scale)
+        l_cql = (excess.square() * different[..., None]).sum() / different.sum().clamp(min=1)
 
     if q_ens.training and end_return is not None:
         q_ens.update_stats(end_return, g_pred.detach().std(dim=-2).mean(dim=-1))
@@ -1507,6 +1502,8 @@ def world_model_calibration_loss(
         "l_rh": float(l_rh.detach()),
         "l_act": float(l_act.detach()),
         "act_acc": ac_acc,
+        "act_chance": ac_chance,
+        "act_n": ac_n,
         "l_out": float(l_out.detach()),
         "l_guess": float(l_guess.detach()),
         "l_q": float(l_q.detach()),

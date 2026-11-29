@@ -1765,6 +1765,21 @@ def guessed(net, s):
     return torch.stack([g(s) for g in net.guess], -2)
 
 
+def action_contrast(logits, choices):
+    equal = (choices[:, :, None] == choices[:, None, :]).flatten(3).all(-1)
+    keep = ~equal.tril(diagonal=-1).any(-1)
+    eligible = keep[:, 1:].any(-1)
+    scores = logits.masked_fill(~keep, -torch.inf)[eligible]
+    if not len(scores):
+        return logits.sum() * 0.0, 0.0, 0.0, keep[:, 1:]
+    loss = F.cross_entropy(scores, torch.zeros(len(scores), device=scores.device, dtype=torch.long))
+    with torch.no_grad():
+        ties = scores == scores.amax(1, keepdim=True)
+        accuracy = (ties[:, 0].float() / ties.sum(1)).mean()
+        chance = keep[eligible].sum(1).float().reciprocal().mean()
+    return loss, float(accuracy), float(chance), keep[:, 1:]
+
+
 def search_return_loss(net, bt, P, rows, start, rolled, r_streams, values, paused, gen):
     cfg = net.search.cfg
     horizons = (cfg.h_ply1, cfg.h_ply1 + cfg.h_ply2)
@@ -1865,7 +1880,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         l_re = 0.5 * (net.roll_e(states).float() - e_tgt).square().mean() / e_var
         loss = loss + l_re
         re_loss = float(l_re.detach())
-    rh_loss, rr_loss, act_loss, act_acc = 0.0, 0.0, 0.0, 0.0
+    rh_loss = rr_loss = act_loss = act_acc = act_chance = 0.0
+    act_n = 0
     v16 = valid[..., -1].flatten()
     idx16 = torch.nonzero(v16, as_tuple=True)[0]
     if (net.training and torch.is_grad_enabled()) or bool(net.step_hazards):
@@ -1921,6 +1937,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             )
         loss = loss + l_cal
         rh_loss, act_loss, act_acc = st_cal["l_rh"], st_cal["l_act"], st_cal["act_acc"]
+        act_chance, act_n = st_cal["act_chance"], st_cal["act_n"]
     else:
         if len(err):
             with torch.no_grad():
@@ -1949,9 +1966,9 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             raw_c = net.roll_h(r_c[:, -1]).float()
             hp_c = (raw_c * torch.rsqrt(raw_c.square().sum(-1, keepdim=True) + 1e-4)).view(N, 4, -1)
             lg_c = (hp_c * t_sub[:, None]).sum(-1) * 10.0
-            l_act = F.cross_entropy(lg_c, torch.zeros(N, dtype=torch.long, device=dev))
+            l_act, act_acc, act_chance, different = action_contrast(lg_c, p_all.view(N, 4, H, 1 + net.nb))
             loss = loss + l_act
-            act_loss, act_acc = float(l_act.detach()), float((lg_c.detach().argmax(1) == 0).float().mean())
+            act_loss, act_n = float(l_act.detach()), int(different.any(1).sum())
 
     # Symlog 3-stream reward forecast (detached from roll, pure Gaussian NLL nats at unit weight 1.0)
     if r_streams is not None and valid.any():
@@ -2025,7 +2042,7 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
         st = {
             "f_loss": float(err.mean()) if len(err) else 0.0, "f_pairs": len(err),
             "f_var": float((target - target.mean(0)).square().mean()) if len(err) > 1 else 0.0,
-            "rh_loss": rh_loss, "re_loss": re_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc,
+            "rh_loss": rh_loss, "re_loss": re_loss, "rr_loss": rr_loss, "act_loss": act_loss, "act_acc": act_acc, "act_chance": act_chance, "act_n": act_n,
         } | st_sp | q_stats
         if st_cal:
             st["wm_cql"] = st_cal["l_cql"]
