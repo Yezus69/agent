@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -26,11 +25,9 @@ from couch.agent.pref import (
     PrefStore,
     ReplayPriorityScorer,
     SelfOutcomePairs,
-    eval_pref_metrics,
     fit_pref_ensemble,
     load_pref_ensemble,
     pref_ensemble_loss,
-    pref_utility_delta,
     save_pref_ensemble,
 )
 
@@ -70,44 +67,6 @@ def test_pref_ensemble_shapes_goal_conditioning_and_bounded_utility():
     assert float((s_tail - s_last).abs().mean()) < float((s_unif - s_last).abs().mean())
 
 
-def test_falsifier_masking_sign_flip_never_rewards_wall_stuck():
-    """Falsifier for the old `pref_pay` sign-flip bug (`couch/agent/one.py:1656-1661`):
-    When raw preference scores have negative mean (e.g. -1.15), old `where(mask, raw, 0.0)`
-    paid `+0.5` for transitioning from valid play into a wall-stuck/paused state!
-    Prove that:
-      (a) the injected buggy formula DOES produce a positive reward for getting wall-stuck, AND
-      (b) `bounded_utility` + `pref_utility_delta` NEVER rewards getting wall-stuck or wall-bouncing!"""
-    raw_scores = torch.full((2, 10), -1.8, dtype=torch.float32)  # negative raw scores like leg2 (-1.15)
-    valid = torch.ones((2, 10), dtype=torch.bool)
-    valid[:, 4:7] = False  # ticks 4, 5, 6 are wall-stuck / paused
-    same_life = torch.ones((2, 9), dtype=torch.bool)
-
-    # (a) Inject the exact old bug and confirm the test catches it!
-    buggy_pot = torch.where(valid, raw_scores.clamp(-3.0, 3.0), torch.zeros_like(raw_scores))
-    buggy_delta = (buggy_pot[:, 1:] - buggy_pot[:, :-1]).clamp(-0.5, 0.5)
-    assert float(buggy_delta[:, 3].mean()) == pytest.approx(0.5), "Injected sign-flip bug must pay +0.5 on wall entry"
-
-    # (b) Fixed bounded non-negative utility + endpoint-masked delta
-    u = torch.sigmoid(raw_scores)  # strictly positive in (0, 1)
-    assert (u > 0.0).all()
-    # Level utility: wall-stuck (0.0) is strictly WORSE than valid play (> 0.0)
-    u_level = torch.where(valid, u, torch.zeros_like(u))
-    assert (u_level[:, 4] < u_level[:, 3]).all()
-    # Transition delta: BOTH entering wall-stuck (t=3->4) AND leaving wall-stuck (t=6->7) yield 0.0 (never positive!)
-    fixed_delta = pref_utility_delta(u, valid, same_life)
-    assert (fixed_delta[:, 3] == 0.0).all(), "Entering wall-stuck must NEVER yield positive reward"
-    assert (fixed_delta[:, 6] == 0.0).all(), "Wall-bouncing back to valid must NEVER be farmable"
-    assert (fixed_delta[:, 4] == 0.0).all() and (fixed_delta[:, 5] == 0.0).all()
-
-    # Genuine utility improvement on consecutive valid ticks DOES pay positive delta
-    u_rise = u.clone()
-    u_rise[:, 2] = 0.85
-    u_rise[:, 1] = 0.25
-    d_rise = pref_utility_delta(u_rise, valid, same_life)
-    assert float(d_rise[:, 1].mean()) == pytest.approx(0.5)  # clipped at 0.5
-    assert float(d_rise[:, 2].mean()) < 0.0  # drop back from 0.85 to sigmoid(-1.8) pays negative
-
-
 def test_falsifier_label_flip_drops_held_out_accuracy_on_real_or_structured_features():
     """Adversarial falsifier: fitting `PrefEnsemble` on separable clip pairs achieves high held-out accuracy;
     flipping training labels MUST drop held-out accuracy sharply below 0.5 (proving no label leakage or trivial constant)."""
@@ -137,7 +96,7 @@ def test_falsifier_label_flip_drops_held_out_accuracy_on_real_or_structured_feat
     with torch.no_grad():
         ra_va = ens_ok.score_clip_states(torch.stack(ha[va]), torch.stack(act[va]))
         rb_va = ens_ok.score_clip_states(torch.stack(hb[va]), torch.stack(act[va]))
-    m_ok = eval_pref_metrics(ra_va, rb_va, ys[va], temp=float(ens_ok.temperature.detach()))
+        acc_ok = float(((ens_ok.pair_probs(ra_va, rb_va)[0] >= 0.5) == (torch.tensor(ys[va]) > 0)).float().mean())
 
     # Injected bug: flip all training labels
     ys_flip = [-v for v in ys[tr]]
@@ -145,11 +104,11 @@ def test_falsifier_label_flip_drops_held_out_accuracy_on_real_or_structured_feat
     with torch.no_grad():
         ra_vf = ens_flip.score_clip_states(torch.stack(ha[va]), torch.stack(act[va]))
         rb_vf = ens_flip.score_clip_states(torch.stack(hb[va]), torch.stack(act[va]))
-    m_flip = eval_pref_metrics(ra_vf, rb_vf, ys[va], temp=float(ens_flip.temperature.detach()))
+        acc_flip = float(((ens_flip.pair_probs(ra_vf, rb_vf)[0] >= 0.5) == (torch.tensor(ys[va]) > 0)).float().mean())
 
-    assert m_ok["acc"] >= 0.85, f"Expected strong held-out separation, got {m_ok}"
-    assert m_flip["acc"] <= 0.25, f"Flipped training labels must invert held-out predictions, got {m_flip}"
-    assert m_ok["acc"] - m_flip["acc"] >= 0.65
+    assert acc_ok >= 0.85, f"Expected strong held-out separation, got {acc_ok}"
+    assert acc_flip <= 0.25, f"Flipped training labels must invert held-out predictions, got {acc_flip}"
+    assert acc_ok - acc_flip >= 0.65
 
 
 def test_active_query_selector_ranks_disagreement_and_stops_when_confident():

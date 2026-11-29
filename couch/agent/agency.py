@@ -907,65 +907,6 @@ class CausalAgency(nn.Module):
         ego_pan_out = torch.where(v_m, ego_pan, z0)
         return obs_z, dyn_z, ent_u, slot_surp_out, slot_flow_out, ego_pan_out
 
-    def forward(
-        self,
-        prev_tokens: torch.Tensor,
-        prev_coords: torch.Tensor,
-        prev_spread: torch.Tensor,
-        cur_tokens: torch.Tensor,
-        cur_coords: torch.Tensor,
-        cur_spread: torch.Tensor,
-        pad: torch.Tensor,
-        *,
-        prev_tok: torch.Tensor | None = None,
-        cur_tok: torch.Tensor | None = None,
-        cur_attn: torch.Tensor | None = None,
-        wm_surp: torch.Tensor | None = None,
-        lit: torch.Tensor | None = None,
-        first: torch.Tensor | None = None,
-        paused: torch.Tensor | None = None,
-        update_stats: bool = False,
-    ) -> AgencyOutput:
-        """Stateless single-step transition analysis `[N, ...]` -> `AgencyOutput`."""
-        N = cur_tokens.shape[0]
-        dev = cur_tokens.device
-        s_idx = pad[:, 0].long().clamp(0, self.stick_n - 1)
-        sd = self.stick_lut[s_idx]  # [N, 3]: (ux, uy, mag)
-        pushing = sd[:, 2] > 0.0
-
-        valid = torch.ones(N, device=dev, dtype=torch.bool)
-        if lit is not None:
-            valid = valid & lit.to(dev).bool()
-        if first is not None:
-            valid = valid & ~first.to(dev).bool()
-        if paused is not None:
-            valid = valid & ~paused.to(dev).bool()
-
-        obs_z, dyn_z, ent_u, slot_surp_out, slot_flow_out, ego_pan_out = self._compute_raw(
-            prev_tokens, prev_coords, prev_spread, cur_tokens, cur_coords, cur_spread, pad,
-            prev_tok=prev_tok, cur_tok=cur_tok, cur_attn=cur_attn, wm_surp=wm_surp,
-            valid=valid, sd=sd, pushing=pushing, update_stats=update_stats,
-        )
-        active_push = valid & pushing
-        z0 = obs_z.new_zeros(())
-        obs_score = torch.where(active_push, torch.sigmoid(1.25 * (obs_z - 0.70)), z0)
-        blocked_dir = torch.where((active_push & (obs_z >= self.cfg.obstacle_z_thr))[:, None], sd[:, :2], z0)
-        dyn_score = torch.where(valid, torch.sigmoid(dyn_z - 0.5), z0)
-        has_dyn = valid & (dyn_z >= self.cfg.entity_z_thr)
-
-        return AgencyOutput(
-            obstacle_score=obs_score,
-            obstacle_z=obs_z,
-            blocked_dir=blocked_dir,
-            dynamic_entity_score=dyn_score,
-            dynamic_entity_z=dyn_z,
-            has_dynamic_entity=has_dyn,
-            entity_u_bearing=ent_u,
-            slot_interaction_surprise=slot_surp_out,
-            slot_flow=slot_flow_out,
-            ego_pan=ego_pan_out,
-        )
-
     @torch.no_grad()
     def step(
         self,
@@ -1064,49 +1005,6 @@ class CausalAgency(nn.Module):
             prev_stick_dir=torch.where((pushing & ~discont)[:, None], s_dir[:, :2], z0),
         )
         return out, next_state
-
-    @torch.no_grad()
-    def forward_sequence(
-        self,
-        tokens_seq: torch.Tensor,
-        coords_seq: torch.Tensor,
-        spread_seq: torch.Tensor,
-        pad_seq: torch.Tensor,
-        *,
-        tok_seq: torch.Tensor | None = None,
-        attn_seq: torch.Tensor | None = None,
-        wm_surp_seq: torch.Tensor | None = None,
-        lit_seq: torch.Tensor | None = None,
-        first_seq: torch.Tensor | None = None,
-        paused_seq: torch.Tensor | None = None,
-        update_stats: bool = False,
-    ) -> AgencyOutput:
-        """Run streaming `CausalAgency.step()` over a sequence `[B, T, ...]` (t=0..T-1).
-
-        Alignment convention: `pad_seq[:, t]` is the action executed BEFORE observing frame `t`
-        (or transition `t-1 -> t`). Returns stacked `AgencyOutput` tensors with leading `[B, T, ...]`.
-        """
-        B, T = tokens_seq.shape[:2]
-        dev = tokens_seq.device
-        state = AgencyState.zeros(B, self.num_slots, self.d_tok, device=dev)
-        outs: list[AgencyOutput] = []
-        for t in range(T):
-            out_t, state = self.step(
-                state,
-                tokens_seq[:, t],
-                coords_seq[:, t],
-                spread_seq[:, t],
-                pad_seq[:, t],
-                tok=None if tok_seq is None else tok_seq[:, t],
-                attn=None if attn_seq is None else attn_seq[:, t],
-                wm_surp=None if wm_surp_seq is None else wm_surp_seq[:, t],
-                lit=None if lit_seq is None else lit_seq[:, t],
-                first=None if first_seq is None else first_seq[:, t],
-                paused=None if paused_seq is None else paused_seq[:, t],
-                update_stats=update_stats,
-            )
-            outs.append(out_t)
-        return AgencyOutput(*[torch.stack([o[k] for o in outs], dim=1) for k in range(len(AgencyOutput._fields))])
 
 
 class CausalAgencyRTGraph:

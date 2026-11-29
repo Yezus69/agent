@@ -5,7 +5,7 @@ Strictly compliant with Charter H1-H7:
 - H1: Purely pixel-sensed inputs (frame tokens, pads, pixel-sensed HUD/events, own replay).
   Zero telemetry imports, zero telemetry labels/thresholds/weights.
 - H2/H6: Zero human gameplay data and zero game-specific constants. Dynamic action space
-  `(stick_n, n_buttons)`, resolution-agnostic `(H, W)` frame encoder, and `symlog` gauges.
+  `(stick_n, n_buttons)` and `symlog` gauges.
 - H4: Zero savestate restores or placement. Cross-attempt memory persists across natural
   deaths (`died=True, first=False`) and hard-resets ONLY on `first` (match/session start).
 - H5: Real-time bf16 inference (< 0.4 ms for N=24 bodies on RTX 4090, zero CUDA syncs).
@@ -58,8 +58,7 @@ Mathematical foundations
 Phase 2 plug-in contract into `One-v6` (`couch/agent/one.py::Net`)
 ------------------------------------------------------------------
 `Net` attaches `self.quasimetric = QuasimetricModule(d_model=d, d_mem=NMEM, stick_n=stick_n, n_buttons=n_buttons)`:
-- Frame / state reachability: `u = net.quasimetric.encode(e)` (or `encode_tok(tok)`),
-  `dist = net.quasimetric.distance(u_s, u_g)`.
+- State reachability: `u = net.quasimetric.encode(e)`, `dist = net.quasimetric.reach.distance(u_s, u_g)`.
 - Goal-conditioned policy tilt: `out = net.quasimetric.goal_logits(h, u_s, u_g, base_logits=lg)`
   (where `h` is the egocentric/orientation-aware brain state and `u_g` is the yaw-invariant
   3D destination embedding).
@@ -71,9 +70,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Sequence
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -152,153 +150,6 @@ def _interval_union_measure(u_sorted: torch.Tensor, b_sorted: torch.Tensor) -> t
     return total
 
 
-class IQEMetric(nn.Module):
-    """Interval Quasimetric Embedding (Wang & Isola 2022; Myers et al. 2024 CMD).
-
-    Maps latent embeddings `u, v in R^{n_components * dim_per_component}` to a provably valid
-    asymmetric quasimetric `d(u, v) >= 0` satisfying:
-      1. `d(u, u) == 0` identically,
-      2. `d(u, v) >= 0` everywhere,
-      3. Triangle inequality `d(u, w) <= d(u, v) + d(v, w)` identically,
-      4. Universal asymmetry: `d(u, v) != d(v, u)` in general.
-    """
-
-    def __init__(self, n_components: int = 64, dim_per_component: int = 4, init_scale: float = 1.0):
-        super().__init__()
-        if n_components < 1 or dim_per_component < 1:
-            raise ValueError("n_components and dim_per_component must be >= 1")
-        self.n_components = n_components
-        self.dim_per_component = dim_per_component
-        self.dim = n_components * dim_per_component
-        self.alpha_logit = nn.Parameter(torch.tensor(0.0))
-        inv_sp = math.log(math.expm1(max(init_scale, 1e-4)))
-        self.log_scale = nn.Parameter(torch.tensor(inv_sp))
-
-    def _reduce_components(self, comp_d: torch.Tensor) -> torch.Tensor:
-        alpha = torch.sigmoid(self.alpha_logit.float())
-        scale = F.softplus(self.log_scale.float()) + 1e-4
-        d = alpha * comp_d.mean(dim=-1) + (1.0 - alpha) * comp_d.max(dim=-1).values
-        return scale * d
-
-    def forward(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """Paired quasimetric distance `d(u, v)` for broadcastable shapes `[..., D]` -> `[...]`."""
-        uf, vf = torch.broadcast_tensors(u.float(), v.float())
-        lead = uf.shape[:-1]
-        uk = uf.view(*lead, self.n_components, self.dim_per_component)
-        vk = vf.view(*lead, self.n_components, self.dim_per_component)
-        u_s, order = torch.sort(uk, dim=-1)
-        v_s = torch.gather(vk, dim=-1, index=order)
-        b_s = torch.maximum(u_s, v_s)
-        return self._reduce_components(_interval_union_measure(u_s, b_s))
-
-    def pairwise(self, u: torch.Tensor, v: torch.Tensor, chunk_size: int = 256) -> torch.Tensor:
-        """All-pairs quasimetric distance matrix `[B1, D], [B2, D] -> [B1, B2]`."""
-        uf = u.float().view(-1, self.n_components, self.dim_per_component)
-        vf = v.float().view(-1, self.n_components, self.dim_per_component)
-        b1, b2 = uf.shape[0], vf.shape[0]
-        u_s, order = torch.sort(uf, dim=-1)
-        if b1 <= chunk_size:
-            v_exp = vf.unsqueeze(0).expand(b1, b2, self.n_components, self.dim_per_component)
-            v_s = torch.gather(v_exp, dim=-1, index=order.unsqueeze(1).expand(b1, b2, self.n_components, self.dim_per_component))
-            b_s = torch.maximum(u_s.unsqueeze(1), v_s)
-            return self._reduce_components(_interval_union_measure(u_s.unsqueeze(1), b_s))
-        rows = []
-        for i in range(0, b1, chunk_size):
-            u_c = u_s[i:i + chunk_size]
-            ord_c = order[i:i + chunk_size]
-            c = u_c.shape[0]
-            v_exp = vf.unsqueeze(0).expand(c, b2, self.n_components, self.dim_per_component)
-            v_s = torch.gather(v_exp, dim=-1, index=ord_c.unsqueeze(1).expand(c, b2, self.n_components, self.dim_per_component))
-            b_s = torch.maximum(u_c.unsqueeze(1), v_s)
-            rows.append(self._reduce_components(_interval_union_measure(u_c.unsqueeze(1), b_s)))
-        return torch.cat(rows, dim=0)
-
-
-class SymmetricL2Metric(nn.Module):
-    """Symmetric Euclidean metric baseline `scale * ||u - v||_2` (falsifier control proving
-    symmetric metrics fail directional asymmetry while IQE succeeds)."""
-
-    def __init__(self, dim: int = 256, init_scale: float = 1.0):
-        super().__init__()
-        self.dim = dim
-        inv_sp = math.log(math.expm1(max(init_scale, 1e-4)))
-        self.log_scale = nn.Parameter(torch.tensor(inv_sp))
-
-    def forward(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        scale = F.softplus(self.log_scale.float()) + 1e-4
-        diff = (u.float() - v.float()).square().sum(dim=-1)
-        return scale * (torch.sqrt(diff + 1e-12) - 1e-6).clamp(min=0.0)
-
-    def pairwise(self, u: torch.Tensor, v: torch.Tensor, chunk_size: int = 256) -> torch.Tensor:
-        del chunk_size
-        scale = F.softplus(self.log_scale.float()) + 1e-4
-        return scale * torch.cdist(u.float(), v.float(), p=2.0)
-
-
-class PatchFrameEncoder(nn.Module):
-    """Lightweight resolution-agnostic spatial patch encoder `[..., H, W, K] -> [..., d_out]`.
-
-    Works for any `(H, W)` DINOv3 patch grid (e.g., `(15, 20)` in SM64/Doom or `(12, 16)`)
-    via `AdaptiveAvgPool2d((4, 5))`. During training, optional general random spatial block +
-    patch dropout (`patch_drop`) prevents static-HUD identity shortcuts in any video game (H6).
-    """
-
-    def __init__(
-        self,
-        k_in: int = 64,
-        d_out: int = 384,
-        pool_hw: tuple[int, int] = (4, 5),
-        patch_drop: float = 0.0,
-    ):
-        super().__init__()
-        self.k_in = k_in
-        self.d_out = d_out
-        self.pool_hw = pool_hw
-        self.patch_drop = float(patch_drop)
-        self.conv = nn.Sequential(
-            nn.Conv2d(k_in, 96, kernel_size=3, stride=2, padding=1),
-            nn.GELU(),
-            nn.Conv2d(96, 128, kernel_size=3, stride=2, padding=1),
-            nn.GELU(),
-            nn.AdaptiveAvgPool2d(pool_hw),
-        )
-        self.proj = nn.Linear(128 * pool_hw[0] * pool_hw[1], d_out)
-        self.norm = RMSNorm(d_out)
-
-    @staticmethod
-    def decode_tok(x: torch.Tensor) -> torch.Tensor:
-        if x.dtype == torch.int8:
-            return (x.float() / 32.0).clamp(-4.0, 4.0)
-        return x
-
-    def _apply_spatial_mask(self, z: torch.Tensor) -> torch.Tensor:
-        """Game-agnostic random spatial block + patch dropout (training only, zero game coords)."""
-        if not self.training or self.patch_drop <= 0.0:
-            return z
-        B, _, H, W = z.shape
-        dev = z.device
-        keep = (torch.rand(B, 1, H, W, device=dev) > self.patch_drop).to(z.dtype)
-        bh = max(1, H // 3)
-        bw = max(1, W // 3)
-        r0 = torch.randint(0, max(1, H - bh + 1), (B, 1, 1), device=dev)
-        c0 = torch.randint(0, max(1, W - bw + 1), (B, 1, 1), device=dev)
-        rr = torch.arange(H, device=dev).view(1, H, 1)
-        cc = torch.arange(W, device=dev).view(1, 1, W)
-        in_blk = (rr >= r0) & (rr < r0 + bh) & (cc >= c0) & (cc < c0 + bw)
-        keep = keep * (~in_blk).unsqueeze(1).to(z.dtype)
-        return z * keep
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        lead = x.shape[:-3]
-        h, w, k = x.shape[-3:]
-        xf = self.decode_tok(x.reshape(-1, h, w, k))
-        z = xf.permute(0, 3, 1, 2).contiguous()
-        if self.training and self.patch_drop > 0.0:
-            z = self._apply_spatial_mask(z)
-        y = self.conv(z).flatten(1)
-        return self.norm(self.proj(y)).view(*lead, self.d_out)
-
-
 class _ResMLP(nn.Module):
     def __init__(self, d_in: int, d_hid: int):
         super().__init__()
@@ -314,8 +165,7 @@ class _ResMLP(nn.Module):
 class QuasimetricReachability(nn.Module):
     """Vectorized Multi-Scale Asymmetric Quasimetric Reachability Encoder (CMD + IQE).
 
-    Maps state representations `x` (`[..., d_in]` latent vectors OR raw patch grids
-    `[..., H, W, K]` via optional `frame_enc`) into multi-scale quasimetric embeddings
+    Maps state representations `x` (`[..., d_in]` latent vectors) into multi-scale quasimetric embeddings
     `u: [..., n_scales, D_q]` in a SINGLE fused batched forward pass (zero Python scale
     loops at inference).
     """
@@ -327,9 +177,6 @@ class QuasimetricReachability(nn.Module):
         n_components: int = 64,
         dim_per_component: int = 4,
         gammas: Sequence[float] = DEFAULT_GAMMAS,
-        use_frame_enc: bool = False,
-        k_tok: int = 64,
-        patch_drop: float = 0.0,
         symmetric: bool = False,
     ):
         super().__init__()
@@ -342,7 +189,6 @@ class QuasimetricReachability(nn.Module):
         self.n_scales = len(self.gammas)
         self.symmetric = symmetric
 
-        self.frame_enc = PatchFrameEncoder(k_tok, d_in, patch_drop=patch_drop) if use_frame_enc else None
         self.trunk = _ResMLP(d_in, d_hid)
         self.out_norm = RMSNorm(d_hid)
         self.scale_proj = nn.Linear(d_hid, self.n_scales * self.d_q)
@@ -377,12 +223,6 @@ class QuasimetricReachability(nn.Module):
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         """Encode latent state `x [..., d_in]` -> quasimetric embedding `u [..., S, D_q]`."""
         return self.encode_features(x)[1]
-
-    def encode_tok(self, tok: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode raw DINOv3 patch grid `tok [..., H, W, K]` -> `(h_q [..., d_hid], u [..., S, D_q])`."""
-        if self.frame_enc is None:
-            raise RuntimeError("QuasimetricReachability was initialized with use_frame_enc=False")
-        return self.encode_features(self.frame_enc(tok))
 
     def _batched_scale_distance(self, u_s: torch.Tensor, u_g: torch.Tensor) -> torch.Tensor:
         """Vectorized distance across all `S` scales simultaneously: `[..., S, D_q] -> [..., S]`."""
@@ -500,14 +340,13 @@ class QuasimetricReachability(nn.Module):
         s_in: torch.Tensor,
         g_in_per_scale: Sequence[torch.Tensor],
         *,
-        from_tok: bool = False,
         false_neg_mask: Sequence[torch.Tensor | None] | None = None,
         bias_reg: float = 1e-4,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Pure-nat bidirectional CMD InfoNCE loss across all geometric horizon scales."""
         if len(g_in_per_scale) != self.n_scales:
             raise ValueError(f"Expected {self.n_scales} goal tensors, got {len(g_in_per_scale)}")
-        enc_fn = (lambda t: self.encode_tok(t)[1]) if from_tok else self.encode
+        enc_fn = self.encode
         u_s = enc_fn(s_in)
         B = u_s.shape[0]
         labels = torch.arange(B, device=u_s.device)
@@ -1552,133 +1391,6 @@ class CrossAttemptMemory(nn.Module):
         return torch.cat(hs, dim=1), torch.cat(ms, dim=1), torch.cat(idxs, dim=1)
 
 
-def stitch_attempts(
-    attempts: Sequence[Mapping[str, np.ndarray]],
-    total_len: int,
-    rng: np.random.Generator | None = None,
-    *,
-    tail_len: int | None = 64,
-    max_attempts: int = 4,
-    still_cell: int = 12,
-) -> dict[str, np.ndarray]:
-    """Stitch `2..max_attempts` recorded own-replay attempts into one multi-attempt meta-RL sequence
-    of length `total_len` for RL^2 / AMAGO training (strictly own replay, zero savestates, H3/H4)."""
-    if not attempts:
-        raise ValueError("attempts must be non-empty")
-    if total_len < 2:
-        raise ValueError("total_len must be >= 2")
-    rng = np.random.default_rng(0) if rng is None else rng
-
-    n_pick = min(len(attempts), max(1, max_attempts))
-    if len(attempts) <= n_pick:
-        chosen = list(attempts)
-    else:
-        start = int(rng.integers(0, len(attempts) - n_pick + 1))
-        chosen = list(attempts[start:start + n_pick])
-
-    segments = []
-    budget_per = max(8, total_len // len(chosen))
-    cap_len = budget_per if tail_len is None else min(tail_len, budget_per)
-    used_len = 0
-    for idx, att in enumerate(chosen):
-        L = len(att["lit"])
-        if L == 0:
-            continue
-        if idx < len(chosen) - 1:
-            sl = slice(L - cap_len, L) if L > cap_len else slice(0, L)
-        else:
-            rem_budget = max(8, total_len - used_len)
-            sl = slice(0, min(L, rem_budget))
-        seg = {k: np.asarray(v[sl]) for k, v in att.items()}
-        used_len += len(seg["lit"])
-        segments.append(seg)
-
-    if not segments:
-        raise ValueError("all provided attempts were empty")
-
-    keys = list(segments[0].keys())
-    stitched: dict[str, np.ndarray] = {}
-    for k in keys:
-        stitched[k] = np.concatenate([s[k] for s in segments], axis=0)
-
-    L_raw = len(stitched["lit"])
-    died = np.zeros(L_raw, dtype=np.bool_)
-    attempt_idx = np.zeros(L_raw, dtype=np.int32)
-    pos = 0
-    for a_i, seg in enumerate(segments):
-        seg_len = len(seg["lit"])
-        attempt_idx[pos:pos + seg_len] = a_i
-        if a_i > 0:
-            died[pos] = True
-        pos += seg_len
-
-    first = np.zeros(L_raw, dtype=np.bool_)
-    first[0] = True
-    stitched["first"] = first
-    stitched["died"] = died
-    stitched["attempt_idx"] = attempt_idx
-
-    if L_raw > total_len:
-        stitched = {k: v[-total_len:].copy() for k, v in stitched.items()}
-        stitched["first"][0] = True
-        stitched["died"][0] = False
-        stitched["attempt_idx"] = stitched["attempt_idx"] - stitched["attempt_idx"][0]
-    elif L_raw < total_len:
-        pad_n = total_len - L_raw
-        padded = {}
-        for k, v in stitched.items():
-            fill = np.zeros((pad_n,) + v.shape[1:], dtype=v.dtype)
-            if k == "pad" and fill.ndim >= 2:
-                fill[..., 0] = still_cell
-            elif k == "lid":
-                fill[:] = -1
-            elif k == "cut":
-                fill[:] = True
-            padded[k] = np.concatenate([fill, v], axis=0)
-        padded["first"][:] = False
-        padded["first"][pad_n] = True
-        padded["died"][:pad_n + 1] = False
-        stitched = padded
-    return stitched
-
-
-def extract_attempts_from_tape(
-    tape,
-    body: int,
-    *,
-    fields: Sequence[str] = ("tok", "pad", "mu", "sc", "ev", "lit", "ok", "fresh", "first", "cut", "lid"),
-    min_len: int = 16,
-    margin: int = 64,
-) -> list[dict[str, np.ndarray]]:
-    """Extract natural attempt trajectories for one body from a `Tape` (100% H1 pixel-sensed,
-    splits purely on tape `lid` / `first` / `cut`, zero telemetry)."""
-    lo = tape.oldest + margin
-    hi = int(tape.ready()[body])
-    if hi - lo < min_len:
-        return []
-    ts = np.arange(lo, hi)
-    rows = ts % tape.c
-    lid = np.asarray(tape.read("lid", rows, body))
-    first = np.asarray(tape.read("first", rows, body))
-    boundary = np.r_[True, (lid[1:] != lid[:-1]) | first[1:]]
-    starts = np.flatnonzero(boundary)
-    ends = np.r_[starts[1:], len(ts)]
-
-    out = []
-    for s, e in zip(starts, ends):
-        if e - s < min_len:
-            continue
-        r_seg = rows[s:e]
-        seg = {}
-        for k in fields:
-            if k == "tok":
-                seg[k] = tape.frames(r_seg, body)
-            else:
-                seg[k] = np.asarray(tape.read(k, r_seg, body))
-        out.append(seg)
-    return out
-
-
 class QuasimetricModule(nn.Module):
     """Unified drop-in module for `One-v6` / `One-v7` (`Net.quasimetric`).
 
@@ -1702,9 +1414,6 @@ class QuasimetricModule(nn.Module):
         n_components: int = 64,
         dim_per_component: int = 4,
         gammas: Sequence[float] = DEFAULT_GAMMAS,
-        use_frame_enc: bool = False,
-        k_tok: int = 64,
-        patch_drop: float = 0.0,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1721,9 +1430,6 @@ class QuasimetricModule(nn.Module):
             n_components=n_components,
             dim_per_component=dim_per_component,
             gammas=gammas,
-            use_frame_enc=use_frame_enc,
-            k_tok=k_tok,
-            patch_drop=patch_drop,
         )
         d_goal = self.reach.flat_dim
         self.goal_policy = GoalPolicyHead(
@@ -1758,34 +1464,6 @@ class QuasimetricModule(nn.Module):
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         return self.reach.encode(x)
 
-    def encode_tok(self, tok: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.reach.encode_tok(tok)
-
-    def distance(self, u_s: torch.Tensor, u_g: torch.Tensor, return_scales: bool = False):
-        return self.reach.distance(u_s, u_g, return_scales=return_scales)
-
-    def goal_progress(
-        self,
-        u_now: torch.Tensor,
-        u_next: torch.Tensor,
-        u_g: torch.Tensor,
-        *,
-        normalize: bool = False,
-    ) -> torch.Tensor:
-        """Pure-nat quasimetric progress `d(u_now, u_g) - d(u_next, u_g)` for `GumbelPlanner` (< 0.1 ms)."""
-        return self.reach.goal_progress(u_now, u_next, u_g, normalize=normalize)
-
-    def goal_progress_from_h(
-        self,
-        h_now: torch.Tensor,
-        h_next: torch.Tensor,
-        u_g: torch.Tensor,
-        *,
-        normalize: bool = False,
-    ) -> torch.Tensor:
-        """Convenience wrapper for `GumbelPlanner` scoring rolled latent states `(h_0, h_k)` toward `u_g`."""
-        return self.reach.goal_progress(self.reach.encode(h_now), self.reach.encode(h_next), u_g, normalize=normalize)
-
     def propose_subgoal(
         self,
         h: torch.Tensor,
@@ -1817,8 +1495,8 @@ class QuasimetricModule(nn.Module):
 
         - When `frozen=True`: STRICTLY ignores any `external_goal` (zero external archive allowed
           at frozen exam time!) and returns `z_g` purely from internal `SubgoalProposer(h, sc)`.
-        - When `frozen=False` and `external_goal is not None`: uses `external_goal` (e.g. from
-          `FrontierMemory`) on bodies where `has_external` is True, falling back seamlessly to
+        - When `frozen=False` and `external_goal is not None`: uses `external_goal` on bodies
+          where `has_external` is True, falling back seamlessly to
           `SubgoalProposer` on bodies without an external goal.
         """
         if frozen:
@@ -1877,173 +1555,6 @@ class QuasimetricModule(nn.Module):
         else:
             prog = self.reach.distance(u_now, z_g)
         return z_g, gp["stick_logits"], gp["btn_logits"], gp["psi_stick"], prog
-
-    def step_rt(
-        self,
-        h: torch.Tensor,
-        g_emb: torch.Tensor | None,
-        base_logits: torch.Tensor,
-        ev_prev: torch.Tensor,
-        died_prev: torch.Tensor,
-        u_prev: torch.Tensor,
-        pad_prev: torch.Tensor,
-        m: torch.Tensor,
-        first: torch.Tensor,
-        attempt_state: AttemptState | None = None,
-        *,
-        sc: torch.Tensor | None = None,
-        frozen: bool = False,
-        tilt_scale: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, AttemptState]:
-        """Unified single-tick real-time forward pass for `N` bodies (CUDA-Graph safe).
-
-        Threads `attempt_state` (`attempt_idx`, `attempt_ev`) cleanly into both `attempt_ctx`
-        and `attempt_mem.step`, preserving cross-attempt memory & event summaries across natural
-        deaths (`died=True, first=False`) and hard-resetting only on `first=True` (H4).
-        When `frozen=True` or `g_emb is None`, resolves `z_g` purely from internal `SubgoalProposer` (H7).
-        """
-        if attempt_state is None:
-            attempt_state = AttemptState.zeros(h.shape[0], self.n_events, device=h.device)
-        u_now = self.reach.encode(h)
-        if frozen or g_emb is None:
-            g_use, _, _ = self.subgoal_proposer.propose_rt(h, sc, u_now=u_now)
-        else:
-            g_use = g_emb
-        f = self.attempt_mem.reset_mask(first, died_prev)
-        d = died_prev.bool() & ~f
-        att_idx_now = torch.where(f, torch.zeros_like(attempt_state.attempt_idx), attempt_state.attempt_idx + d.long())
-        dist = self.reach.distance(u_now, g_use)
-        gp = self.goal_policy(h, u_now, g_use, base_logits=base_logits, tilt_scale=tilt_scale)
-        ctx = self.attempt_ctx(ev_prev, died_prev, u_prev, pad_prev, g_use, attempt_idx=att_idx_now, first=first)
-        h_out, m_next, next_state = self.attempt_mem.step(h + ctx, m, first, died_prev, ev_prev, state=attempt_state)
-        return dist, gp["stick_logits"], gp["btn_logits"], h_out, m_next, next_state
-
-
-class QuasimetricRTGraph:
-    """Zero-diff CUDA Graph runner for `QuasimetricModule.step_rt` at fixed RT batch size `N`.
-
-    Safe on BOTH `cuda:0` AND non-zero GPUs (`cuda:1`, `cuda:2`, ...) via explicit
-    `torch.cuda.device(self.device)` scoping during warmup, capture, and replay.
-    Maintains static CUDA-Graph-safe `AttemptState` buffers (`attempt_idx`, `attempt_ev`) that
-    accumulate across natural deaths and reset on `first=True`, matching stateful `step_rt` and
-    `attempt_mem.unroll` to `< 1e-5` while running all submodules combined in `< 0.4 ms` bf16.
-    """
-
-    def __init__(
-        self,
-        module: QuasimetricModule,
-        n_bodies: int,
-        device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        tilt_scale: float = 1.0,
-        frozen: bool = False,
-    ):
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            raise ValueError("QuasimetricRTGraph requires a CUDA device")
-        self.module = module.eval()
-        self.n_bodies = n_bodies
-        self.device = dev
-        self.dtype = dtype
-        self.tilt_scale = tilt_scale
-        self.frozen = bool(frozen)
-
-        with torch.cuda.device(dev):
-            # Static input buffers copied into before replay
-            self.h = torch.zeros(n_bodies, module.d_model, device=dev, dtype=torch.float32)
-            self.sc = torch.zeros(n_bodies, module.n_sc, device=dev, dtype=torch.float32)
-            self.g_emb = torch.zeros(n_bodies, module.reach.n_scales, module.reach.d_q, device=dev, dtype=torch.float32)
-            self.base_logits = torch.zeros(n_bodies, module.stick_n + module.n_buttons + 1, device=dev, dtype=torch.float32)
-            self.ev_prev = torch.zeros(n_bodies, module.n_events, device=dev, dtype=torch.float32)
-            self.died_prev = torch.zeros(n_bodies, device=dev, dtype=torch.bool)
-            self.u_prev = torch.zeros(n_bodies, device=dev, dtype=torch.float32)
-            self.pad_prev = torch.zeros(n_bodies, 1 + module.n_buttons, device=dev, dtype=torch.uint8)
-            self.m = torch.zeros(n_bodies, module.d_mem, device=dev, dtype=torch.float32)
-            self.first = torch.zeros(n_bodies, device=dev, dtype=torch.bool)
-            self.attempt_idx = torch.zeros(n_bodies, device=dev, dtype=torch.long)
-            self.attempt_ev = torch.zeros(n_bodies, module.n_events, device=dev, dtype=torch.float32)
-            self._in_state = AttemptState(attempt_idx=self.attempt_idx, attempt_ev=self.attempt_ev)
-
-            use_amp = dtype in (torch.bfloat16, torch.float16)
-            s = torch.cuda.Stream(device=dev)
-            s.wait_stream(torch.cuda.current_stream(dev))
-            with torch.cuda.stream(s), torch.no_grad(), torch.autocast("cuda", dtype, enabled=use_amp):
-                for _ in range(3):
-                    self.module.step_rt(
-                        self.h, None if self.frozen else self.g_emb, self.base_logits, self.ev_prev, self.died_prev,
-                        self.u_prev, self.pad_prev, self.m, self.first, attempt_state=self._in_state,
-                        sc=self.sc if self.frozen else None, frozen=self.frozen, tilt_scale=tilt_scale,
-                    )
-            torch.cuda.current_stream(dev).wait_stream(s)
-            torch.cuda.synchronize(dev)
-
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=s), torch.no_grad(), torch.autocast("cuda", dtype, enabled=use_amp):
-                self._outs = self.module.step_rt(
-                    self.h, None if self.frozen else self.g_emb, self.base_logits, self.ev_prev, self.died_prev,
-                    self.u_prev, self.pad_prev, self.m, self.first, attempt_state=self._in_state,
-                    sc=self.sc if self.frozen else None, frozen=self.frozen, tilt_scale=tilt_scale,
-                )
-                # Persist updated AttemptState inside the graph so consecutive RT calls carry state seamlessly
-                self.attempt_idx.copy_(self._outs[5].attempt_idx)
-                self.attempt_ev.copy_(self._outs[5].attempt_ev)
-            torch.cuda.synchronize(dev)
-            # Ensure initial buffers start cleanly at zero after capture
-            self.reset_state()
-
-    @torch.no_grad()
-    def reset_state(self) -> None:
-        self.attempt_idx.zero_()
-        self.attempt_ev.zero_()
-
-    @torch.no_grad()
-    def __call__(
-        self,
-        h: torch.Tensor,
-        g_emb: torch.Tensor | None,
-        base_logits: torch.Tensor,
-        ev_prev: torch.Tensor,
-        died_prev: torch.Tensor,
-        u_prev: torch.Tensor,
-        pad_prev: torch.Tensor,
-        m: torch.Tensor,
-        first: torch.Tensor,
-        attempt_state: AttemptState | None = None,
-        *,
-        sc: torch.Tensor | None = None,
-        clone: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, AttemptState]:
-        with torch.cuda.device(self.device):
-            self.h.copy_(h)
-            if not self.frozen and g_emb is not None:
-                self.g_emb.copy_(g_emb)
-            if sc is not None:
-                self.sc.copy_(sc)
-            self.base_logits.copy_(base_logits)
-            self.ev_prev.copy_(ev_prev)
-            self.died_prev.copy_(died_prev)
-            self.u_prev.copy_(u_prev)
-            self.pad_prev.copy_(pad_prev)
-            self.m.copy_(m)
-            self.first.copy_(first)
-            if attempt_state is not None:
-                self.attempt_idx.copy_(attempt_state.attempt_idx)
-                self.attempt_ev.copy_(attempt_state.attempt_ev)
-            self.graph.replay()
-            if not clone:
-                return self._outs
-            o = self._outs
-            return (
-                o[0].clone(),
-                o[1].clone(),
-                o[2].clone(),
-                o[3].clone(),
-                o[4].clone(),
-                AttemptState(
-                    attempt_idx=o[5].attempt_idx.clone(),
-                    attempt_ev=o[5].attempt_ev.clone(),
-                ),
-            )
 
 
 class FrozenGoalRTGraph:

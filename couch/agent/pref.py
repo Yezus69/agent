@@ -6,8 +6,6 @@ Drop-in Phase-2 integration contract for `Net.pref_ens` (`couch/agent/one.py`):
 - Per-tick forward: `mean_score, std_unc = ens(h, g=None)` where `h: [..., d]` (detached spacetime state).
 - Bounded non-negative utility: `u, u_std = ens.bounded_utility(h, valid_mask=pf_mask, g=None)` in `[0, 1]`
   (zero on masked ticks, strictly non-negative so wall-stuck/paused ticks are NEVER rewarded).
-- Endpoint-masked utility delta: `delta = pref_utility_delta(u, valid_mask, same_life, moving_mask)`
-  (masks BOTH `t` and `t+1`, eliminating the `pref_pay` sign-flip bug and wall-bounce farming).
 - Pairwise clip scoring: `ra_k = ens.score_clip_states(h_a, active_a, g_a)` -> `[B, K]`,
   `mean_p, std_p = ens.pair_probs(ra_k, rb_k)` where `std_p = std_k(p_k)` drives active Astra querying (H7).
 - Ladder-free replay prioritization: `ReplayPriorityScorer.score_windows(td_err, pref_var, wm_var)`
@@ -247,26 +245,6 @@ class PrefEnsemble(nn.Module):
         return best_t
 
 
-def pref_utility_delta(u, valid_mask, same_life, moving_mask=None, clip_delta=0.5):
-    """Compute sign-flip-free preference utility transitions from bounded non-negative utility `u: [B, T+1]`.
-
-    Fixes the `pref_pay` sign-flip bug (`couch/agent/one.py:1656-1661`), where masking negative raw
-    potentials to `0.0` paid `+0.5` for transitioning into wall-stuck/paused states.
-    Here:
-    1. `u` is bounded non-negative (`u = sigmoid(mean_score / T)` in `[0, 1]`).
-    2. BOTH endpoints `t` and `t+1` must be valid (`valid_mask[:, :-1] & valid_mask[:, 1:]`),
-       so entering a wall-stuck/paused state yields `0.0` (NEVER positive) and bouncing off a wall
-       back to valid play also yields `0.0` (cannot be farmed).
-    """
-    u = u.float().clamp(min=0.0)
-    v = valid_mask.to(device=u.device, dtype=torch.bool)
-    both_valid = v[:, :-1] & v[:, 1:] & same_life.to(device=u.device, dtype=torch.bool)
-    if moving_mask is not None:
-        both_valid = both_valid & moving_mask.to(device=u.device, dtype=torch.bool)
-    delta = (u[:, 1:] - u[:, :-1]).clamp(-clip_delta, clip_delta)
-    return torch.where(both_valid, delta, torch.zeros_like(delta))
-
-
 def bootstrap_head_weights(keys, n_heads=5, alpha=1.0, bag_frac=0.72, device="cpu"):
     """Deterministic per-pair, per-head bagged bootstrap weights so ensemble heads see genuinely distinct
     subsamples of training pairs (driving calibrated epistemic disagreement on sparse/OOD states)."""
@@ -353,82 +331,6 @@ def pref_ensemble_loss(
             "pref_temp": float(temp),
         }
     return loss, st
-
-
-@torch.no_grad()
-def eval_pref_metrics(ra_heads, rb_heads, y, temp=1.0, n_bins=10):
-    """Compute held-out accuracy, unsmoothed Bradley-Terry NLL, Expected Calibration Error (ECE),
-    Brier score, and correlation between ensemble disagreement `std(p_k)` and prediction error."""
-    ra = torch.as_tensor(ra_heads, dtype=torch.float32)
-    rb = torch.as_tensor(rb_heads, dtype=torch.float32)
-    if ra.ndim == 1:
-        ra = ra[:, None]
-        rb = rb[:, None]
-    yf = torch.as_tensor(y, dtype=torch.float32, device=ra.device)
-    y_bin = (yf > 0).float()
-    diff = (ra - rb) / max(float(temp), 1e-4)
-    p_k = torch.sigmoid(diff)  # [N, K]
-    mean_p = p_k.mean(dim=-1).clamp(1e-6, 1.0 - 1e-6)
-    std_p = p_k.std(dim=-1, unbiased=(p_k.shape[-1] > 1)) if p_k.shape[-1] > 1 else torch.zeros_like(mean_p)
-    std_diff = diff.std(dim=-1, unbiased=(diff.shape[-1] > 1)) if diff.shape[-1] > 1 else torch.zeros_like(mean_p)
-
-    pred = (mean_p >= 0.5).float()
-    acc = float((pred == y_bin).float().mean())
-    nll = float(-(y_bin * mean_p.log() + (1.0 - y_bin) * (1.0 - mean_p).log()).mean())
-    brier = float((mean_p - y_bin).square().mean())
-
-    # Standard ECE over confidence = max(p, 1-p) in [0.5, 1.0] (or full [0, 1] bins)
-    conf = torch.maximum(mean_p, 1.0 - mean_p).cpu().numpy()
-    correct = (pred == y_bin).float().cpu().numpy()
-    edges = np.linspace(0.5, 1.0, n_bins + 1)
-    ece = 0.0
-    n = len(conf)
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        m = (conf >= lo) & (conf <= hi if hi == 1.0 else conf < hi)
-        if m.any():
-            ece += (m.sum() / max(n, 1)) * abs(float(correct[m].mean()) - float(conf[m].mean()))
-
-    # Uncertainty vs error correlation (both continuous |y - p| and binary wrongness)
-    abs_err = (y_bin - mean_p).abs().cpu().numpy()
-    wrong = (pred != y_bin).float().cpu().numpy()
-    sp = std_p.cpu().numpy()
-    sd = std_diff.cpu().numpy()
-
-    def _pearson(a, b):
-        if len(a) < 3 or np.std(a) < 1e-9 or np.std(b) < 1e-9:
-            return 0.0
-        return float(np.corrcoef(a, b)[0, 1])
-
-    def _spearman(a, b):
-        if len(a) < 3 or np.std(a) < 1e-9 or np.std(b) < 1e-9:
-            return 0.0
-        ra_r = np.argsort(np.argsort(a)).astype(np.float64)
-        rb_r = np.argsort(np.argsort(b)).astype(np.float64)
-        return _pearson(ra_r, rb_r)
-
-    def _auroc(scores, labels):
-        pos = scores[labels > 0.5]
-        neg = scores[labels <= 0.5]
-        if len(pos) == 0 or len(neg) == 0:
-            return float("nan")
-        wins = (pos[:, None] > neg[None, :]).sum() + 0.5 * (pos[:, None] == neg[None, :]).sum()
-        return float(wins / (len(pos) * len(neg)))
-
-    return {
-        "n": int(n),
-        "acc": acc,
-        "nll": nll,
-        "brier": brier,
-        "ece": float(ece),
-        "std_p_mean": float(sp.mean()),
-        "std_diff_mean": float(sd.mean()),
-        "corr_std_p_abs_err": _pearson(sp, abs_err),
-        "spearman_std_p_abs_err": _spearman(sp, abs_err),
-        "corr_std_p_wrong": _pearson(sp, wrong),
-        "corr_std_diff_abs_err": _pearson(sd, abs_err),
-        "auroc_std_p_wrong": _auroc(sp, wrong),
-        "auroc_std_diff_wrong": _auroc(sd, wrong),
-    }
 
 
 @torch.no_grad()

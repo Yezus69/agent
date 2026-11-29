@@ -1,7 +1,7 @@
 """Unit, contract, and adversarial falsifier tests for Breakthrough #4 (`couch/agent/search.py`).
 
 Tests enforce:
-- H1: Static AST + runtime zero-telemetry guarantees outside evaluation-only `R1023Benchmark`.
+- H1: Static AST + runtime zero-telemetry guarantees.
 - H5: Real-time bf16 2-ply 32-leaf latency `< 1.0 ms` for `N=24` bodies on CUDA.
 - H6: Dynamic `(stick_n, n_buttons)` controller generalization (SM64 41x9, Doom 41x8, custom 17x4)
       and scale invariance under DreamerV3 running P5-P95 value scaling.
@@ -42,13 +42,10 @@ from couch.agent.search import (
     ExplorerConfig,
     GumbelConfig,
     GumbelPlanner,
-    R1023Benchmark,
-    body_clustered_regression,
     controller_dims,
     encode_pad,
     fused_guess_std,
     pack_guess_weights,
-    score_calibration_ece,
     sync_gru_from_cell,
     world_model_calibration_loss,
 )
@@ -107,12 +104,9 @@ def test_h1_h6_static_audit_zero_telemetry_and_no_game_constants():
         "roll_m",
     }
     forbidden_button_literals = {"C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"}
-    eval_only_nodes = {"R1023Benchmark", "CounterfactualDataset"}
 
     for node in tree.body:
         name = getattr(node, "name", None)
-        if name in eval_only_nodes:
-            continue
         for child in ast.walk(node):
             if isinstance(child, ast.Name) and child.id in forbidden_non_eval_names:
                 pytest.fail(f"Forbidden telemetry/heuristic symbol `{child.id}` in non-eval `{name}`")
@@ -483,10 +477,9 @@ def test_gumbel_held_action_interrupt_need_sw_falsifier():
 
 
 def test_epistemic_pessimism_rejects_injected_ood_hallucination():
-    """Non-tautological falsifier testing BOTH `planner.score_branches()` (via `EpistemicQEnsemble.score`)
-    AND `planner.plan()` (via `_score_latents_fast`). Wires an actual rogue hallucinating OOD feature into
-    `q_ens.ens.w1/w2`: raw `beta_ep=0` gets fooled (prefers OOD over safe), while `beta_ep=0.75` rejects OOD!
-    Deleting `- beta_ep * q_std` from EITHER `EpistemicQEnsemble.score` OR `_score_latents_fast` breaks this test."""
+    """Non-tautological falsifier testing `planner.plan()` (via `_score_latents_fast`). Wires an actual rogue
+    hallucinating OOD feature into `q_ens.ens.w1/w2`: raw `beta_ep=0` gets fooled (prefers OOD over safe), while
+    `beta_ep=0.75` rejects OOD! Deleting `- beta_ep * q_std` from `_score_latents_fast` breaks this test."""
     torch.manual_seed(11)
     net = _DynamicNet(stick_n=17, n_buttons=4, still=8, d=32, r_dim=32).eval()
     # Deterministic roll: stick 2 -> safe dim 0 (modest value, zero variance); stick 5 -> OOD dim 1 (high mean + high std!)
@@ -531,20 +524,7 @@ def test_epistemic_pessimism_rejects_injected_ood_hallucination():
 
     N = 6
     h = torch.zeros(N, 32)
-    # 1. Test ACTUAL `planner.score_branches()` (calls `EpistemicQEnsemble.score`)
-    safe_pa = torch.zeros(N, 8, 5, dtype=torch.uint8)
-    safe_pa[..., 0] = 2
-    ood_pa = torch.zeros(N, 8, 5, dtype=torch.uint8)
-    ood_pa[..., 0] = 5
-    pair_pa = torch.stack([safe_pa, ood_pa], dim=1)
-
-    q_raw, _, _ = planner_raw.score_branches(h, pair_pa)
-    q_pess, _, q_std = planner_pess.score_branches(h, pair_pa)
-    assert (q_raw[:, 1] > q_raw[:, 0]).all(), "Raw planner (beta_ep=0) must be fooled by high-mean rogue OOD head!"
-    assert (q_pess[:, 0] > q_pess[:, 1]).all(), "Pessimistic planner (beta_ep=0.75) must reject rogue OOD head!"
-    assert (q_std[:, 1] > q_std[:, 0] + 1.0).all()
-
-    # 2. Test ACTUAL `planner.plan()` (calls `GumbelPlanner._score_latents_fast` with packed bf16/fp32 weights!)
+    # Test ACTUAL `planner.plan()` (calls `GumbelPlanner._score_latents_fast` with packed bf16/fp32 weights!)
     lg = torch.zeros(N, 17 + 4 + 1)
     # Equal prior on safe stick 2 and OOD stick 5 (both guaranteed inside top-4 root stick candidates)
     lg[:, 2] = 1.0
@@ -553,14 +533,6 @@ def test_epistemic_pessimism_rejects_injected_ood_hallucination():
     lg_pess, _ = planner_pess.plan(h, lg, dtype=torch.float32)
     assert (lg_raw[:, 5] > lg_raw[:, 2] + 0.1).all(), "Raw plan() must get fooled into boosting OOD stick 5 > safe stick 2!"
     assert (lg_pess[:, 2] > lg_pess[:, 5] + 0.1).all(), "Pessimistic plan() must reject OOD stick 5 and prefer safe stick 2!"
-
-    # 3. Also verify `R1023Benchmark.ood_hallucination_falsifier` runs non-tautologically through `score_branches()`
-    res_pess = R1023Benchmark.ood_hallucination_falsifier(planner_pess, h, safe_pa, ood_pa, hallucination_bias=2.0, hallucination_noise_sd=4.5)
-    res_raw = R1023Benchmark.ood_hallucination_falsifier(planner_raw, h, safe_pa, ood_pa, hallucination_bias=2.0, hallucination_noise_sd=4.5)
-    assert res_pess["raw_reject_rate"] == 0.0
-    assert res_pess["pess_reject_rate"] == 1.0
-    assert res_pess["pess_good_advantage"] > 0.5
-    assert res_raw["pess_reject_rate"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -697,29 +669,6 @@ def test_epistemic_explorer_h7_guard_forced_contract_and_uncertainty_spike():
     assert novel_bursts >= 15, f"Novel high-surprise bodies failed to spike bursts ({novel_bursts})"
     assert novel_btn_bursts >= 8, f"Novel bursts failed to cover action buttons ({novel_btn_bursts})"
     assert saw_drawn and saw_held, "Must observe both DRAWN (tick 0) and HELD (ticks 1..L-1) forced burst markers"
-
-
-# ---------------------------------------------------------------------------
-# 8. R1023 Statistical Helpers & Shuffled-Control Falsifiers
-# ---------------------------------------------------------------------------
-
-
-def test_r1023_regression_and_calibration_stats_falsifiers():
-    rng = np.random.default_rng(123)
-    bodies = np.repeat(np.arange(32), 25)
-    x = rng.normal(0.0, 1.0, size=len(bodies))
-    y = 0.4 * x + rng.normal(0.0, 0.5, size=len(bodies))
-
-    real = body_clustered_regression(x, y, bodies)
-    shuf = body_clustered_regression(rng.permutation(x), y, bodies)
-
-    assert real["lower"] > 0.2 and real["t_stat"] > 5.0 and real["top20_agree"] > 0.70
-    assert shuf["lower"] <= 0.0 <= shuf["upper"] and abs(shuf["t_stat"]) < 2.5
-
-    # Calibration ECE & win-rate check
-    good_diffs = np.abs(rng.normal(0.8, 0.3, size=400))
-    cal = score_calibration_ece(good_diffs)
-    assert cal["win_rate"] == 1.0 and cal["z_score"] > 15.0 and cal["d_prime"] > 1.5
 
 
 # ---------------------------------------------------------------------------
@@ -1606,8 +1555,6 @@ def test_falsifier_scripts_one_thompson_h7_refusals_and_defaults():
     assert abs(float(parsed.redo_tau) - 0.05) < 1e-9, f"Expected --redo-tau default 0.05, got {parsed.redo_tau}"
     assert int(parsed.plan_explore) == 0
     assert abs(float(parsed.gumbel_scale)) < 1e-9
-    assert abs(float(parsed.pi_distill)) < 1e-9
-    assert abs(float(parsed.dream_v7)) < 1e-9
 
     # Strict H7 refusals: frozen, rt, or missing pool MUST refuse --plan-explore and --gumbel-scale > 0!
     for bad_argv in (

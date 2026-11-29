@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import inspect
 import time
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -24,56 +23,19 @@ import torch.nn.functional as F
 from couch.agent import quasimetric as qm
 from couch.agent.quasimetric import (
     AttemptContextEmbed,
-    AttemptState,
     CrossAttemptMemory,
     FrozenGoalRTGraph,
     GoalPolicyHead,
-    IQEMetric,
-    PatchFrameEncoder,
     QuasimetricModule,
-    QuasimetricRTGraph,
     QuasimetricReachability,
     SubgoalProposer,
-    SymmetricL2Metric,
     encode_pad,
-    extract_attempts_from_tape,
-    stitch_attempts,
 )
 
 
 # ---------------------------------------------------------------------------
 # 1. Exact Quasimetric Axiom Tests & Injected-Bug Asymmetry Falsifier
 # ---------------------------------------------------------------------------
-
-
-def test_iqe_exact_quasimetric_axioms():
-    """Verify d(u, u) == 0, d(u, v) >= 0, exact triangle inequality d(u, w) <= d(u, v) + d(v, w),
-    and exact agreement between paired forward() and pairwise() (including chunked)."""
-    torch.manual_seed(0)
-    metric = IQEMetric(n_components=32, dim_per_component=8)
-    u = torch.randn(1024, 256)
-    v = torch.randn(1024, 256)
-    w = torch.randn(1024, 256)
-
-    d_uu = metric(u, u)
-    assert torch.all(d_uu == 0.0), f"d(u, u) must be identically 0, max={d_uu.abs().max()}"
-
-    d_uv = metric(u, v)
-    d_vw = metric(v, w)
-    d_uw = metric(u, w)
-    assert torch.all(d_uv >= 0.0)
-    assert torch.all(d_uw <= d_uv + d_vw + 1e-5), (
-        f"Triangle inequality violated: max excess={(d_uw - (d_uv + d_vw)).max().item()}"
-    )
-
-    # Check pairwise matches forward (both unchunked and chunked)
-    a, b = u[:40], v[:35]
-    mat_full = metric.pairwise(a, b, chunk_size=128)
-    mat_chunk = metric.pairwise(a, b, chunk_size=13)
-    assert torch.allclose(mat_full, mat_chunk, atol=1e-5)
-    for i in (0, 7, 39):
-        ref = metric(a[i].unsqueeze(0).expand_as(b), b)
-        assert torch.allclose(mat_full[i], ref, atol=1e-5)
 
 
 def test_multiscale_quasimetric_axioms_and_gradients():
@@ -250,7 +212,7 @@ def test_goal_policy_loss_gradients_and_stats():
 
 
 # ---------------------------------------------------------------------------
-# 3. Cross-Attempt RL^2 (AttemptContextEmbed, CrossAttemptMemory, stitch_attempts)
+# 3. Cross-Attempt RL^2 (AttemptContextEmbed, CrossAttemptMemory)
 # ---------------------------------------------------------------------------
 
 
@@ -310,33 +272,6 @@ def test_cross_attempt_memory_persists_across_deaths_and_resets_only_on_first():
     )
 
 
-def test_stitch_attempts_multi_attempt_boundaries():
-    """Verify stitch_attempts constructs valid H4 multi-attempt meta-RL sequences even when
-    individual natural lives are much longer than `total_len` (e.g. 2,500-tick SM64 lives)."""
-    rng = np.random.default_rng(7)
-    for life_len in (80, 2500):
-        attempts = []
-        for k in range(4):
-            attempts.append({
-                "tok": np.zeros((life_len, 15, 20, 64), dtype=np.int8) + k,
-                "pad": np.zeros((life_len, 10), dtype=np.uint8),
-                "ev": np.zeros((life_len, 3), dtype=np.float16),
-                "lit": np.ones(life_len, dtype=np.bool_),
-                "ok": np.ones(life_len, dtype=np.bool_),
-                "first": np.r_[True, np.zeros(life_len - 1, dtype=np.bool_)],
-                "cut": np.r_[np.zeros(life_len - 1, dtype=np.bool_), True],
-                "lid": np.full(life_len, k, dtype=np.int32),
-            })
-        stitched = stitch_attempts(attempts, total_len=192, rng=rng, tail_len=48, max_attempts=4)
-        assert len(stitched["lit"]) == 192
-        assert bool(stitched["first"][0]) is True
-        assert not stitched["first"][1:].any(), "Internal attempt boundaries must NOT set first=True"
-        seams = np.flatnonzero(stitched["died"])
-        assert len(seams) == 3, f"Expected 3 internal death seams for 4 attempts (L={life_len}), got {len(seams)}"
-        assert stitched["attempt_idx"][-1] == 3
-        assert np.all(np.diff(stitched["attempt_idx"]) >= 0)
-
-
 # ---------------------------------------------------------------------------
 # 4. H1 Zero-Telemetry Audit, H6 Dynamic Action/Grid, H5 Real-Time Latency
 # ---------------------------------------------------------------------------
@@ -375,26 +310,25 @@ def test_h1_zero_telemetry_static_audit():
 
 
 @pytest.mark.parametrize(
-    "stick_n,n_buttons,n_events,d_model,grid_hw",
+    "stick_n,n_buttons,n_events,d_model",
     [
-        (41, 9, 3, 384, (15, 20)),   # SM64
-        (41, 8, 3, 384, (15, 20)),   # ViZDoom (NB=8)
-        (17, 4, 5, 192, (12, 16)),   # Arbitrary game & patch grid (H6)
+        (41, 9, 3, 384),   # SM64
+        (41, 8, 3, 384),   # ViZDoom (NB=8)
+        (17, 4, 5, 192),   # Arbitrary game (H6)
     ],
 )
-def test_h6_dynamic_action_spec_and_grid_invariance(stick_n, n_buttons, n_events, d_model, grid_hw):
-    """H6 compliance: zero hardcoded SM64 NB=9 / STICK=41 / (15, 20) grid assumptions."""
+def test_h6_dynamic_action_spec(stick_n, n_buttons, n_events, d_model):
+    """H6 compliance: zero hardcoded SM64 NB=9 / STICK=41 assumptions."""
     torch.manual_seed(8)
     mod = QuasimetricModule(
         d_model=d_model, d_mem=128, stick_n=stick_n, n_buttons=n_buttons, n_events=n_events,
-        n_components=16, dim_per_component=4, use_frame_enc=True, k_tok=64,
+        n_components=16, dim_per_component=4,
     )
     B = 8
-    tok = torch.randint(-64, 64, (B, grid_hw[0], grid_hw[1], 64), dtype=torch.int8)
-    h_q, u = mod.encode_tok(tok)
-    assert h_q.shape == (B, d_model)
+    h_q = torch.randn(B, d_model)
+    u = mod.encode(h_q)
     assert u.shape == (B, 3, 64)
-    d = mod.distance(u, u.roll(1, dims=0))
+    d = mod.reach.distance(u, u.roll(1, dims=0))
     assert d.shape == (B,) and torch.all(d >= 0.0)
 
     base_lg = torch.randn(B, stick_n + n_buttons + 1)
@@ -414,38 +348,26 @@ def test_h6_dynamic_action_spec_and_grid_invariance(stick_n, n_buttons, n_events
     assert att_state.attempt_ev.shape == (B, n_events)
 
 
-def test_h5_rt_latency_and_numerical_safety():
-    """H5 Gate 4: N=24 RT bodies in bf16 must run with zero NaN/inf and < 0.4 ms on GPU
-    (both individual eager submodules and full 4-module CUDA Graph with 0.00 diff vs eager)."""
+def test_h5_rt_latency():
+    """H5 Gate 4: N=24 RT bodies in bf16 must run the individual eager submodules in < 0.4 ms on GPU."""
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     N = 24
-    mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9, use_frame_enc=False).to(dev).eval()
+    mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9).to(dev).eval()
     x = torch.randn(N, 384, device=dev)
     g = torch.randn(N, 3, 256, device=dev)
     base_lg = torch.randn(N, 51, device=dev)
-    ev_prev = torch.zeros(N, 3, device=dev)
-    died_prev = torch.zeros(N, dtype=torch.bool, device=dev)
-    first = torch.zeros(N, dtype=torch.bool, device=dev)
-    u_prev = torch.zeros(N, device=dev)
-    pad_prev = torch.zeros(N, 10, dtype=torch.uint8, device=dev)
-    m = torch.zeros(N, 256, device=dev)
 
     with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-        outs = mod.step_rt(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
-        for t in outs[:5]:
-            assert torch.isfinite(t).all()
-        assert torch.isfinite(outs[5].attempt_ev).all()
-
         if dev.type == "cuda":
             # 1. Verify individual eager submodule latency < 0.4 ms
             for _ in range(30):
-                mod.distance(mod.encode(x), g)
+                mod.reach.distance(mod.encode(x), g)
                 mod.goal_logits(x, g, g, base_logits=base_lg)
             torch.cuda.synchronize(dev)
             reach_t, gp_t = [], []
             for _ in range(150):
                 t0 = time.perf_counter()
-                mod.distance(mod.encode(x), g)
+                mod.reach.distance(mod.encode(x), g)
                 torch.cuda.synchronize(dev)
                 reach_t.append((time.perf_counter() - t0) * 1000.0)
 
@@ -455,180 +377,6 @@ def test_h5_rt_latency_and_numerical_safety():
                 gp_t.append((time.perf_counter() - t0) * 1000.0)
             assert float(np.percentile(reach_t, 50)) < 0.4, f"Eager reach p50={np.percentile(reach_t, 50):.4f}ms >= 0.4ms"
             assert float(np.percentile(gp_t, 50)) < 0.4, f"Eager goal_policy p50={np.percentile(gp_t, 50):.4f}ms >= 0.4ms"
-
-            # 2. Verify full 4-module QuasimetricRTGraph (CUDA Graph) parity + < 0.4 ms latency!
-            rt_graph = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16)
-            cg_outs = rt_graph(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
-            torch.cuda.synchronize(dev)
-            for a, b in zip(outs[:5], cg_outs[:5]):
-                assert torch.allclose(a, b, atol=1e-5), f"CUDA Graph parity mismatch: max={(a - b).abs().max()}"
-            assert torch.equal(outs[5].attempt_idx, cg_outs[5].attempt_idx)
-            assert torch.allclose(outs[5].attempt_ev, cg_outs[5].attempt_ev, atol=1e-5)
-            for _ in range(30):
-                rt_graph(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
-            torch.cuda.synchronize(dev)
-            cg_t = []
-            for _ in range(150):
-                t0 = time.perf_counter()
-                rt_graph(x, g, base_lg, ev_prev, died_prev, u_prev, pad_prev, m, first)
-                torch.cuda.synchronize(dev)
-                cg_t.append((time.perf_counter() - t0) * 1000.0)
-            p50_cg = float(np.percentile(cg_t, 50))
-            assert p50_cg < 0.4, f"H5 CUDA-Graph all-4 latency failed: p50={p50_cg:.4f}ms >= 0.4ms"
-
-
-def test_step_rt_and_cudagraph_multi_tick_attempt_state_parity():
-    """Verify multi-tick parity (< 1e-5) between stateful `attempt_ctx + attempt_mem.unroll`,
-    `QuasimetricModule.step_rt`, and `QuasimetricRTGraph` across event accumulation, natural
-    death boundaries (`died=True, first=False`), and session hard resets (`first=True`)."""
-    torch.manual_seed(17)
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    prev_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) if dev.type == "cuda" else None
-    if dev.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-    try:
-        _run_step_rt_and_cudagraph_parity(dev)
-    finally:
-        if prev_tf32 is not None:
-            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev_tf32
-
-
-def _run_step_rt_and_cudagraph_parity(dev):
-    N, T = 8, 7
-    mod = QuasimetricModule(d_model=384, d_mem=256, stick_n=41, n_buttons=9, n_events=3, use_frame_enc=False).to(dev).eval()
-    # Non-zero frozen weights on context/memory projections so any AttemptState drop causes large divergence
-    with torch.no_grad():
-        mod.attempt_ctx.out.weight.normal_(0.0, 0.25)
-        mod.attempt_mem.mem_out.weight.normal_(0.0, 0.25)
-        mod.attempt_mem.death_proj.bias[:256].fill_(0.5)
-
-    h_seq = torch.randn(N, T, 384, device=dev)
-    g_seq = torch.randn(N, T, 3, 256, device=dev)
-    base_lg_seq = torch.randn(N, T, 51, device=dev)
-    ev_seq = torch.zeros(N, T, 3, device=dev)
-    ev_seq[:, 1, 1] = 2.5   # progress in attempt 0
-    ev_seq[:, 2, 2] = 4.0   # hurt in attempt 0 (accumulates before death at t=3)
-    ev_seq[:, 3, 2] = 1.5   # hurt on death tick
-    ev_seq[:, 4, 0] = 3.0   # objective on attempt 1
-    u_seq = torch.randn(N, T, device=dev) * 0.5
-    pad_seq = torch.zeros(N, T, 10, dtype=torch.uint8, device=dev)
-    pad_seq[:, :, 0] = 20
-    first_seq = torch.zeros(N, T, dtype=torch.bool, device=dev)
-    first_seq[:, 0] = True
-    first_seq[0::2, 5] = True  # half the bodies hit a session hard-reset at t=5
-    died_seq = torch.zeros(N, T, dtype=torch.bool, device=dev)
-    died_seq[:, 3] = True      # all bodies die naturally at t=3 (attempt 0 -> 1)
-    died_seq[1::2, 5] = True   # remaining bodies die naturally again at t=5 (attempt 1 -> 2)
-
-    # 1. Reference: compute exact attempt_idx sequence, feed into attempt_ctx, then unroll attempt_mem
-    att_idx_ref = torch.zeros(N, T, dtype=torch.long, device=dev)
-    cur_idx = torch.zeros(N, dtype=torch.long, device=dev)
-    for t in range(T):
-        f_t = first_seq[:, t]
-        d_t = died_seq[:, t] & ~f_t
-        cur_idx = torch.where(f_t, torch.zeros_like(cur_idx), cur_idx + d_t.long())
-        att_idx_ref[:, t] = cur_idx
-
-    with torch.no_grad():
-        z_ctx_ref = mod.attempt_ctx(ev_seq, died_seq, u_seq, pad_seq, g_seq, attempt_idx=att_idx_ref, first=first_seq)
-        h_ref, m_ref, idx_unroll = mod.attempt_mem.unroll(h_seq + z_ctx_ref, torch.zeros(N, 256, device=dev), first_seq, died_seq, ev_seq)
-        assert torch.equal(idx_unroll, att_idx_ref)
-
-        # 2. Eager `step_rt` loop threading `AttemptState`
-        m_rt = torch.zeros(N, 256, device=dev)
-        st_rt = AttemptState.zeros(N, 3, device=dev)
-        h_rt_list, m_rt_list, idx_rt_list = [], [], []
-        for t in range(T):
-            _, _, _, h_t, m_rt, st_rt = mod.step_rt(
-                h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
-                ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
-                m_rt, first_seq[:, t], attempt_state=st_rt,
-            )
-            h_rt_list.append(h_t)
-            m_rt_list.append(m_rt)
-            idx_rt_list.append(st_rt.attempt_idx.clone())
-        h_rt = torch.stack(h_rt_list, dim=1)
-        m_rt_all = torch.stack(m_rt_list, dim=1)
-        idx_rt = torch.stack(idx_rt_list, dim=1)
-
-        assert torch.equal(idx_rt, att_idx_ref), "step_rt attempt_idx mismatch"
-        assert torch.allclose(h_rt, h_ref, atol=1e-5), f"step_rt h mismatch: {(h_rt - h_ref).abs().max()}"
-        assert torch.allclose(m_rt_all, m_ref, atol=1e-5), f"step_rt m mismatch: {(m_rt_all - m_ref).abs().max()}"
-
-        # Verify expected attempt_idx transitions: 0 -> 1 at t=3; even resets to 0 at t=5, odd increments to 2 at t=5
-        assert (idx_rt[:, 3] == 1).all()
-        assert (idx_rt[0::2, 5] == 0).all()
-        assert (idx_rt[1::2, 5] == 2).all()
-
-        # 3. CUDA Graph `QuasimetricRTGraph` implicit stateful carry parity (fp32 exact + bf16 tight)
-        if dev.type == "cuda":
-            rt_graph = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.float32)
-            m_cg = torch.zeros(N, 256, device=dev)
-            h_cg_list, m_cg_list, idx_cg_list = [], [], []
-            for t in range(T):
-                _, _, _, h_t, m_next, st_cg = rt_graph(
-                    h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
-                    ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
-                    m_cg, first_seq[:, t],
-                )
-                h_cg_list.append(h_t.clone())
-                m_cg = m_next.clone()
-                m_cg_list.append(m_cg)
-                idx_cg_list.append(st_cg.attempt_idx.clone())
-            h_cg = torch.stack(h_cg_list, dim=1)
-            m_cg_all = torch.stack(m_cg_list, dim=1)
-            idx_cg = torch.stack(idx_cg_list, dim=1)
-            assert torch.equal(idx_cg, att_idx_ref), "QuasimetricRTGraph attempt_idx mismatch"
-            assert torch.allclose(h_cg, h_ref, atol=1e-5), f"QuasimetricRTGraph h mismatch: {(h_cg - h_ref).abs().max()}"
-            assert torch.allclose(m_cg_all, m_ref, atol=1e-5), f"QuasimetricRTGraph m mismatch: {(m_cg_all - m_ref).abs().max()}"
-
-            # Also check bf16 CUDA Graph matches bf16 eager step_rt to < 1e-5 across all 7 ticks!
-            rt_graph_bf = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16)
-            m_eb, m_cb = torch.zeros(N, 256, device=dev), torch.zeros(N, 256, device=dev)
-            st_eb = AttemptState.zeros(N, 3, device=dev)
-            with torch.autocast("cuda", torch.bfloat16):
-                for t in range(T):
-                    oe = mod.step_rt(
-                        h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
-                        ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
-                        m_eb, first_seq[:, t], attempt_state=st_eb,
-                    )
-                    oc = rt_graph_bf(
-                        h_seq[:, t], g_seq[:, t], base_lg_seq[:, t],
-                        ev_seq[:, t], died_seq[:, t], u_seq[:, t], pad_seq[:, t],
-                        m_cb, first_seq[:, t],
-                    )
-                    torch.cuda.synchronize(dev)
-                    for a, b in zip(oe[:5], oc[:5]):
-                        assert torch.allclose(a, b, atol=1e-5), f"bf16 CG parity mismatch at t={t}: {(a - b).abs().max()}"
-                    assert torch.equal(oe[5].attempt_idx, oc[5].attempt_idx)
-                    assert torch.allclose(oe[5].attempt_ev, oc[5].attempt_ev, atol=1e-5)
-                    m_eb, st_eb = oe[4], oe[5]
-                    m_cb = oc[4].clone()
-
-
-def test_real_tape_attempt_extraction_plumbing():
-    """Plumbing check on real One-v5/leg2 tape if present on disk (strictly H1 pixel-sensed)."""
-    tape_dir = Path("/home/yezus/agent/runs/lab/One-v5/20261126/leg2/pool/A1-dd70a923")
-    if not tape_dir.exists():
-        pytest.skip("Real tape not present on this host")
-    from couch.agent.one import Tape
-
-    tp = Tape(str(tape_dir))
-    multi = None
-    for b in range(min(tp.n, 32)):
-        atts = extract_attempts_from_tape(tp, body=b, fields=("pad", "ev", "lit", "ok", "first", "cut", "lid"), min_len=16)
-        if len(atts) >= 3:
-            multi = atts
-            break
-    assert multi is not None, "Expected at least one body with >=3 natural attempts on real leg2 tape"
-    stitched = stitch_attempts(multi, total_len=192, rng=np.random.default_rng(0), tail_len=48, max_attempts=3)
-    assert len(stitched["lit"]) == 192
-    assert bool(stitched["first"][0]) is True
-    assert not stitched["first"][1:].any()
-    assert int(stitched["died"].sum()) == 2, f"Expected 2 internal death seams for 3 stitched attempts, got {int(stitched['died'].sum())}"
-    assert int(stitched["attempt_idx"].max()) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -640,8 +388,8 @@ def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforceme
     """Verify:
     1. SubgoalProposer predicts K_prop=4 on-manifold subgoal candidates + logits with finite gradients.
     2. Changing pixel-sensed HUD counters `sc` (e.g. Star 1 vs Star 2) shifts proposed subgoals.
-    3. H7 Enforcement: `QuasimetricModule.resolve_goal(..., frozen=True)` and `step_rt(..., frozen=True)`
-       STRICTLY IGNORE any external archive goal and use ONLY internal `SubgoalProposer` weights!
+    3. H7 Enforcement: `QuasimetricModule.resolve_goal(..., frozen=True)`
+       STRICTLY IGNORES any external archive goal and uses ONLY internal `SubgoalProposer` weights!
     """
     torch.manual_seed(21)
     mod = QuasimetricModule(d_model=64, d_mem=32, stick_n=41, n_buttons=9, n_sc=8, k_prop=4, n_components=8, dim_per_component=4)
@@ -717,19 +465,6 @@ def test_subgoal_proposer_loss_gradients_sc_conditioning_and_h7_frozen_enforceme
         assert torch.allclose(z_hyb[has_ext], poison_ext[has_ext])
         assert torch.allclose(z_hyb[~has_ext], o1["z_g"][~has_ext])
 
-        # step_rt(..., frozen=True) must also completely ignore poison_ext
-        base_lg = torch.randn(B, 51)
-        ev = torch.zeros(B, 3)
-        died = torch.zeros(B, dtype=torch.bool)
-        u_prev = torch.zeros(B)
-        pad_prev = torch.zeros(B, 10, dtype=torch.uint8)
-        m = torch.zeros(B, 32)
-        first = torch.zeros(B, dtype=torch.bool)
-        out_f1 = mod.step_rt(h_s, poison_ext, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc_1, frozen=True)
-        out_f2 = mod.step_rt(h_s, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc_1, frozen=True)
-        for a, b in zip(out_f1[:5], out_f2[:5]):
-            assert torch.allclose(a, b, atol=1e-6), "step_rt(frozen=True) must ignore external g_emb!"
-
 
 def test_goal_progress_axioms_broadcast_and_planner_latency():
     """Verify exact `goal_progress(u_now, u_next, u_g) = d(u_now, u_g) - d(u_next, u_g)` for both
@@ -744,19 +479,19 @@ def test_goal_progress_axioms_broadcast_and_planner_latency():
 
     with torch.no_grad():
         # Exact identity checks
-        p_zero = mod.goal_progress(u_now, u_now, u_g)
+        p_zero = mod.reach.goal_progress(u_now, u_now, u_g)
         assert torch.allclose(p_zero, torch.zeros_like(p_zero), atol=1e-6)
-        p_arrived = mod.goal_progress(u_now, u_g, u_g)
-        assert torch.allclose(p_arrived, mod.distance(u_now, u_g), atol=1e-5)
+        p_arrived = mod.reach.goal_progress(u_now, u_g, u_g)
+        assert torch.allclose(p_arrived, mod.reach.distance(u_now, u_g), atol=1e-5)
 
         # Exact match against manual d(u_now, u_g) - d(u_next, u_g) across K_cand branches
-        prog = mod.goal_progress(u_now, u_next, u_g)
+        prog = mod.reach.goal_progress(u_now, u_next, u_g)
         assert prog.shape == (N, K_cand)
-        ref = mod.distance(u_now, u_g).unsqueeze(-1) - mod.distance(u_next, u_g.unsqueeze(1).expand_as(u_next))
+        ref = mod.reach.distance(u_now, u_g).unsqueeze(-1) - mod.reach.distance(u_next, u_g.unsqueeze(1).expand_as(u_next))
         assert torch.allclose(prog, ref, atol=1e-5)
 
         # Flat embedding compatibility
-        prog_flat = mod.goal_progress(u_now.reshape(N, -1), u_next.reshape(N, K_cand, -1), u_g.reshape(N, -1))
+        prog_flat = mod.reach.goal_progress(u_now.reshape(N, -1), u_next.reshape(N, K_cand, -1), u_g.reshape(N, -1))
         assert torch.allclose(prog, prog_flat, atol=1e-5)
 
         if dev.type == "cuda":
@@ -769,11 +504,11 @@ def test_goal_progress_axioms_broadcast_and_planner_latency():
                 s.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(s), torch.autocast("cuda", torch.bfloat16):
                     for _ in range(3):
-                        mod.goal_progress(u_n_buf, u_x_buf, u_g_buf)
+                        mod.reach.goal_progress(u_n_buf, u_x_buf, u_g_buf)
                 torch.cuda.current_stream(dev).wait_stream(s)
                 g_prog = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g_prog), torch.autocast("cuda", torch.bfloat16):
-                    prog_cg = mod.goal_progress(u_n_buf, u_x_buf, u_g_buf)
+                    prog_cg = mod.reach.goal_progress(u_n_buf, u_x_buf, u_g_buf)
                 for _ in range(30):
                     g_prog.replay()
                 torch.cuda.synchronize(dev)
@@ -929,21 +664,3 @@ def test_h5_frozen_subgoal_goal_policy_progress_under_0p5ms_and_cudagraph():
                 cg_t.append((time.perf_counter() - t0) * 1000.0)
             p50_cg = float(np.percentile(cg_t, 50))
             assert p50_cg < 0.5, f"FrozenGoalRTGraph p50={p50_cg:.4f}ms >= 0.5ms on {dev}"
-
-            # Also check frozen QuasimetricRTGraph on dev (with internal SubgoalProposer + non-aliasing!)
-            ev = torch.zeros(N, 3, device=dev)
-            died = torch.zeros(N, dtype=torch.bool, device=dev)
-            u_prev = torch.zeros(N, device=dev)
-            pad_prev = torch.zeros(N, 10, dtype=torch.uint8, device=dev)
-            m = torch.zeros(N, 256, device=dev)
-            first = torch.zeros(N, dtype=torch.bool, device=dev)
-            ref_rt = mod.step_rt(h, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc, frozen=True)
-            rt_g = QuasimetricRTGraph(mod, n_bodies=N, device=dev, dtype=torch.bfloat16, frozen=True)
-            cg_rt = rt_g(h, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc)
-            torch.cuda.synchronize(dev)
-            for a, b in zip(ref_rt[:5], cg_rt[:5]):
-                assert torch.allclose(a, b, atol=1e-5), f"Frozen QuasimetricRTGraph mismatch on {dev}: {(a - b).abs().max()}"
-            rt_snap = cg_rt[3].clone()
-            _ = rt_g(h2, None, base_lg, ev, died, u_prev, pad_prev, m, first, sc=sc)
-            torch.cuda.synchronize(dev)
-            assert torch.equal(rt_snap, cg_rt[3]), "QuasimetricRTGraph default call aliased previous output buffers!"

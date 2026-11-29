@@ -7,7 +7,7 @@
 # (PLACES=dir for another), every run's learner fits the place reading on; frontier clips the teacher confirmed live in runs/core/one/front (FRONT=dir), rehearsed
 # by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
 # frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
-# SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); PORTFOLIO=1 (default) gives Actor 0 deep-horizon exploit+entity probes (--epistemic-exp 2 --frontier 0) and Actors 1+ broad frontier exploration (--epistemic-exp 1 --frontier 1) when ACTORS>=2; ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
+# SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
 # Usage: [CONTROL=2] [TEACH=1] scripts/train.sh RUN CKPT MINUTES [ACTORS=2] [extra learner arguments]
@@ -22,12 +22,11 @@ core_dir="runs/core/one"
 if [ "$game" != "sm64" ]; then
   core_dir="runs/core/one/$game"
 fi
-kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; hints=${HINTS:-$core_dir/hints}; prefs=${PREFS:-$core_dir/prefs}
-mkdir -p "$run/pool" "$kept" "$places" "$front" "$hints" "$prefs"
+kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; prefs=${PREFS:-$core_dir/prefs}
+mkdir -p "$run/pool" "$kept" "$places" "$front" "$prefs"
 [ -e "$run/pool/kept" ] || ln -s "$(realpath "$kept")" "$run/pool/kept"
 [ -e "$run/pool/places" ] || ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
-[ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
 [ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
 film=(--archive 20 --archive-size 320)
 lineage_args=()
@@ -35,12 +34,10 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/lineage.sav"
   lineage_args=(--lineage "$run/lineage.sav")
 fi
-v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1 --pi-distill 0 --dream-v7 0}})
-portfolio=${PORTFOLIO:-0}
-actor_exploit_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3 --bold 2.5 --frontier 0 --goal-steer 0.35)
-actor_explore_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 2 --frontier 0 --goal-steer 0.35)
+v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search 1 --agency 1}})
+actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3 --bold 2.5 --goal-steer 0.35)
 control_defaults=(--plan 1.0 --goal-steer 0.35)
-echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors portfolio=$portfolio v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" "$@" > "$run/learn.log" 2>&1 &
 learner=$!
@@ -49,11 +46,6 @@ trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>
 envs=${ENVS:-64}; shards=${SHARDS:-16}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
-  if [ "$portfolio" = 1 ] && [ "$actors" -ge 2 ] && [ "$i" -ge 1 ]; then
-    actor_defaults=("${actor_explore_defaults[@]}")
-  else
-    actor_defaults=("${actor_exploit_defaults[@]}")
-  fi
   capped --max 24G --name "actor$i-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/A$i" --ckpt "$run/pool/policy.pt" --pool "$run/pool" --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[$((i % ${#devices[@]}))]}" \
     --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + i)) || echo $((RANDOM * 32768 + RANDOM + i))) "${lineage_args[@]}" --restart-every ${RESTART:-15} "${film[@]}" "${actor_defaults[@]}" ${ACTOR_ARGS:-} > "$run/A$i.log" 2>&1 &
   pids+=($!)
