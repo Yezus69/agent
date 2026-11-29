@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.trials import HORIZON, Ledger, Trials, arm_z, compile_moves, trial_loss
+from couch.agent.trials import ENOUGH, HORIZON, Ledger, Trials, arm_z, compile_moves, trial_loss
 
 BTN = ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START", "R"]
 MOVES = [{"name": "stop", "stick": "center", "ticks": 4}, {"name": "long jump", "press": [["Z", 0, 2], ["A", 1, 2]], "ticks": 4}, {"name": "side", "stick": "reverse", "press": [["A", 1, 1]], "ticks": 3}]
@@ -82,7 +82,21 @@ def test_the_ledger_counts_a_trial_once_against_ordinary_play_at_its_place():
     assert lo == 400 - HORIZON - 1 and won == []
     t = led.table()
     assert t["n"][5, 1] == 1 and t["n"].sum() == 1
-    assert t["gain"][5, 1] > 0 and arm_z(t)[5, 1] > 0 and arm_z(t)[9, 0] == 0
+    assert t["gain"][5, 1] > 0 and arm_z(t)[5, 1] == 0 and arm_z(t)[9, 0] == 0
+    t["n"][5, 1], t["n0"][5] = 40.0, 400.0
+    assert arm_z(t)[5, 1] > 3.0
+
+
+def test_a_place_seen_a_few_times_cannot_make_a_move_sure():
+    led = Ledger(16, 3)
+    led.s["na"][5], led.s["suma"][5], led.s["sqa"][5] = 2000.0, 0.0, 2000.0 * 4.0
+    led.s["na"][9], led.s["suma"][9], led.s["sqa"][9] = 3.0, -30.0, 300.0
+    led.s["n"][9, 1], led.s["sum"][9, 1] = 1.0, 0.0
+    t = led.table()
+    assert t["sd"][9] >= 2.0 and t["gain"][9, 1] == 10.0 and arm_z(t)[9, 1] == 0.0
+    led.s["n0"][5], led.s["sum0"][5], led.s["sq0"][5] = float(ENOUGH), float(ENOUGH), float(ENOUGH) * 2.0
+    assert led.baseline()[0][5] == 1.0
+    assert abs(led.reach()[5] - 1.0) < 1e-9 and abs(led.reach()[9] - 3.0 / 2003.0) < 1e-9
 
 
 def test_only_trials_of_a_move_known_to_pay_that_paid_themselves_are_imitated():
@@ -95,13 +109,13 @@ def test_only_trials_of_a_move_known_to_pay_that_paid_themselves_are_imitated():
         bt["opt"][b, P + 10], bt["opt"][b, P + 11:P + 14] = 2, -2
         bt["pad"][b, P + 10:P + 14, 1], bt["fresh"][b, P + 10] = 1, True
     bt["rung"][0, P + 30:] = 9
-    table = {"n": np.zeros((16, 3)), "gain": np.zeros((16, 3)), "sd": np.ones(16), "mean0": np.zeros(16)}
+    table = {"n": np.zeros((16, 3)), "gain": np.zeros((16, 3)), "sd": np.ones(16), "mean0": np.zeros(16), "n0": np.full(16, 1e6)}
     lg = torch.zeros(B, T, 51, requires_grad=True)
     loss, st = trial_loss(lg, bt, P, table, 41, 9)
     assert float(loss) == 0.0 and st["trial_paid"] == 0 and st["trial_ticks"] == 8
-    table["n"][5, 1], table["gain"][5, 1] = 4.0, 1.0
+    table["n"][5, 1], table["gain"][5, 1] = 4.0, 3.0
     assert trial_loss(lg, bt, P, table, 41, 9)[1]["trial_paid"] == 0
-    table["n"][5, 1] = 25.0
+    table["n"][5, 1], table["gain"][5, 1] = 25.0, 1.0
     loss, st = trial_loss(lg, bt, P, table, 41, 9)
     loss.backward()
     assert st["trial_paid"] == 4 and st["trial_w"] == 4.0

@@ -8,6 +8,7 @@ from couch.adapter.base import stick_cell, stick_dir
 
 HORIZON = 100
 SURE = 3.0
+ENOUGH, FEW = 50, 10
 KEEP, FIXED, REVERSE = 0, 1, 2
 
 
@@ -70,16 +71,15 @@ class Trials:
 
 
 def arm_z(table):
-    n = np.asarray(table["n"], np.float64)
-    return np.where(n > 0, np.asarray(table["gain"]) * np.sqrt(np.maximum(n, 1.0)) / np.asarray(table["sd"])[:, None], 0.0)
+    n, n0 = np.asarray(table["n"], np.float64), np.asarray(table["n0"], np.float64)[:, None]
+    return np.where((n >= FEW) & (n0 >= ENOUGH), np.asarray(table["gain"]) / (np.asarray(table["sd"])[:, None] * np.sqrt(1.0 / np.maximum(n, 1.0) + 1.0 / np.maximum(n0, 1.0))), 0.0)
 
 
 class Ledger:
     def __init__(self, places, moves, state=None):
         z = lambda *s: np.zeros(s)
-        self.s = state if state is not None and np.asarray(state["n"]).shape == (places, moves) else {"n": z(places, moves), "sum": z(places, moves), "won": z(places, moves), "n0": z(places), "sum0": z(places), "sq0": z(places)}
-        if not self.s.get("clean"):
-            self.s |= {"n0": z(places), "sum0": z(places), "sq0": z(places), "clean": True}
+        fresh = {"n": z(places, moves), "sum": z(places, moves), "won": z(places, moves), "n0": z(places), "sum0": z(places), "sq0": z(places), "na": z(places), "suma": z(places), "sqa": z(places)}
+        self.s = state if state is not None and "na" in state and np.asarray(state["n"]).shape == (places, moves) else fresh
 
     def scan(self, tp, lo, hi, body):
         n = hi - HORIZON - 1 - lo
@@ -92,10 +92,11 @@ class Ledger:
         gain = (rung[HORIZON:HORIZON + n] - rung[:n]).astype(np.float64)
         at = np.clip(rung[:n], 0, len(self.s["n0"]) - 1)
         busy = np.cumsum(opt != 0)
-        plain = same & (busy[HORIZON:HORIZON + n] == busy[:n]) & (opt[:n] == 0) & ((lo + np.arange(n)) % 8 == 0)
-        np.add.at(self.s["n0"], at[plain], 1.0)
-        np.add.at(self.s["sum0"], at[plain], gain[plain])
-        np.add.at(self.s["sq0"], at[plain], gain[plain] ** 2)
+        some = same & (opt[:n] == 0) & ((lo + np.arange(n)) % 8 == 0)
+        for k, mask in (("0", some & (busy[HORIZON:HORIZON + n] == busy[:n])), ("a", some)):
+            np.add.at(self.s["n" + k], at[mask], 1.0)
+            np.add.at(self.s["sum" + k], at[mask], gain[mask])
+            np.add.at(self.s["sq" + k], at[mask], gain[mask] ** 2)
         mean0 = self.baseline()[0]
         won = []
         for j in np.flatnonzero(same & (opt[:n] > 0)):
@@ -108,14 +109,27 @@ class Ledger:
         return lo + n, won
 
     def baseline(self):
-        n0 = np.maximum(self.s["n0"], 1.0)
-        mean0 = self.s["sum0"] / n0
-        return mean0, np.sqrt(np.maximum(self.s["sq0"] / n0 - mean0 ** 2, 0.0)).clip(min=0.25)
+        """Ordinary play's place gain at each place: from windows with no move tried in them once there are ENOUGH of those, else from every tick no move started on.
+        Its spread is never taken below the spread over all places: a place seen a few times has not shown how far its outcomes range."""
+        s = self.s
+        clean = s["n0"] >= ENOUGH
+        n = np.where(clean, s["n0"], s["na"])
+        mean = np.where(clean, s["sum0"], s["suma"]) / np.maximum(n, 1.0)
+        var = np.where(clean, s["sq0"], s["sqa"]) / np.maximum(n, 1.0) - mean ** 2
+        na = max(float(s["na"].sum()), 1.0)
+        pooled = max(float(s["sqa"].sum() / na - (s["suma"].sum() / na) ** 2), 0.0625) ** 0.5
+        return mean, np.where(n >= ENOUGH, np.sqrt(np.maximum(var, 0.0)), 0.0).clip(min=pooled), n
+
+    def reach(self):
+        """The share of the fleet's play at or beyond each place."""
+        na = self.s["na"].copy()
+        na[0] = 0.0
+        return na[::-1].cumsum()[::-1] / max(float(na.sum()), 1.0)
 
     def table(self):
-        mean0, sd0 = self.baseline()
+        mean0, sd0, n0 = self.baseline()
         n = self.s["n"]
-        return {"n": n.copy(), "gain": np.where(n > 0, self.s["sum"] / np.maximum(n, 1.0) - mean0[:, None], 0.0), "sd": sd0, "mean0": mean0, "won": self.s["won"].copy()}
+        return {"n": n.copy(), "gain": np.where(n > 0, self.s["sum"] / np.maximum(n, 1.0) - mean0[:, None], 0.0), "sd": sd0, "mean0": mean0, "n0": n0, "won": self.s["won"].copy()}
 
 
 def trial_loss(lg, bt, P, table, stick_n, nb):

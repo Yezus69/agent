@@ -892,9 +892,12 @@ def learn(a):
     if len(seen) < PLACES:
         seen = np.pad(seen, (0, PLACES - len(seen)))
     tapes, cursors = {}, ({} if a.clear_cursors else {k: np.asarray(v) for k, v in (s0.get("cursors") or {}).items()})
-    moves = [m["name"] for m in game_config(a.game).get("moves", [])]
+    cfg_game = game_config(a.game)
+    moves = [m["name"] for m in cfg_game.get("moves", [])]
     ledger, tried, bank = Ledger(PLACES, len(moves), s0.get("ledger") if s0.get("moves") == moves else None), {}, collections.deque(maxlen=4096)
     hint = np.zeros((PLACES, len(moves)))
+    acts = set(cfg_game.get("action_buttons", game.BUTTONS))
+    view = np.array([m.get("stick", "keep") == "keep" and not any(b in acts for b, _, _ in m.get("press", [])) for m in cfg_game.get("moves", [])], bool)
 
     def paid(k, T, P):
         z, out = arm_z(ledger.table()), []
@@ -1017,9 +1020,11 @@ def learn(a):
 
     def told():
         t = ledger.table()
-        flagged = hint.any(1, keepdims=True)
-        before = np.where(hint > 0, t["sd"][:, None], np.where(flagged, -t["mean0"][:, None], -t["sd"][:, None]))
-        return {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * before) / (t["n"] + PRIOR), "sd": t["sd"]}
+        before = np.where(hint > 0, t["sd"][:, None], -t["mean0"][:, None])
+        out = {"n": t["n"] + PRIOR, "gain": (t["n"] * t["gain"] + PRIOR * before) / (t["n"] + PRIOR), "sd": t["sd"]}
+        shut = (ledger.reach() > a.trial_reach)[:, None] | view[None, :] | (t["n0"] < 1)[:, None]
+        out["n"], out["gain"] = np.where(shut, 1e9, out["n"]), np.where(shut, -1.0, out["gain"])
+        return out
 
     def pub():
         publish({"net": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "updates": base + updates, "cfg": net.cfg, "ladder": places.goal,
@@ -1244,6 +1249,7 @@ def args(argv=None):
     g.add_argument("--hurt-cost", type=float, default=0.1)
     g.add_argument("--place-pay", type=float, default=0.5)
     g.add_argument("--pref-pay", type=float, default=1.0)
+    g.add_argument("--trial-reach", type=float, default=0.05, help="moves are tried on purpose only at places where the fleet spends at most this share of its play, there or beyond: the frontier, not the way to it")
     g.add_argument("--front", type=float, default=20.0)
     g.add_argument("--replay", nargs="*", default=[])
     g.add_argument("--replay-share", type=float, default=0.33)
