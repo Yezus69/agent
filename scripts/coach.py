@@ -201,7 +201,7 @@ def brief(context, goal):
             "will stand before every later question about the player's play. Answer with JSON {\"places\": [{\"name\": ..., \"looks\": ..., \"do\": ...}, ...], \"not_the_way\": [...], \"last_step\": ...}.")
 
 
-def review_question(context, goal, seen, table, shown):
+def review_question(context, goal, seen, table, shown, split=0):
     told = " ".join(f"Life {i + 1}{' (the life before it, continued)' if d.get('after') else ''} (sheets {d['name']}-0.jpg to {d['name']}-{d['sheets'] - 1}.jpg): places by row " + ", ".join(f"{e['at']}" + ("" if e.get("sure", True) else "?") for e in d["rows"]) + f". Ended: {d['ended']} Why: {d['why']}" +
                     (f" Left out of the list: {d['missing']}" if d.get("missing") else "") for i, d in enumerate(seen))
     return (setting(context, goal) + coach(goal["know"]) + f" You have watched {len(seen)} lives of this player's own play as films, each a minute and a half around the furthest ground the life "
@@ -217,7 +217,11 @@ def review_question(context, goal, seen, table, shown):
             "in a single frame of the player's own play (looks), with what to do there to get to the next one and what throws the player back (do), and the place of the list it is part of "
             "(part: its number; cover every place from the first you rewrite to the last, in order, each at least once). Keep a choice screen as one place. The player's place is read from one frame at a time: where places "
             "of the list look the same in a single frame and differ only by a count or by what happened before (the rounds of a fight, a thing done a second time), rewrite them as states "
-            "one frame tells apart, in the order a successful try passes through them. If the list is fine as it is, answer places: []. Answer with JSON {\"notes\": [...], \"stall\": ..., \"places\": [{\"name\": ..., \"looks\": ..., \"do\": ..., "
+            "one frame tells apart, in the order a successful try passes through them. " +
+            ("Also rewrite any place, wherever it is on the list, whose own 'do' asks for two different things depending on where exactly the player stands in it (outside an opening "
+             "against inside it, before a step against after it): a place is one situation with one thing to do, and getting from the first to the second is itself progress the list "
+             "should show; when you do, cover every place from the first you rewrite to the last, in order, including those between that you leave as they are. " if split else "") +
+            "If the list is fine as it is, answer places: []. Answer with JSON {\"notes\": [...], \"stall\": ..., \"places\": [{\"name\": ..., \"looks\": ..., \"do\": ..., "
             "\"part\": ...}, ...]}.")
 
 
@@ -709,6 +713,8 @@ def snap(a):
         asks[kind] = [base, share(need, order, base) if thin else base * bool(order)]
         take([i for i in order if worth[i] or not thin], asks[kind][1], kind)
 
+    for k in [int(x) for x in a.at.split(",") if x]:  # moments the reader itself reads at a place just split: the teacher tells its finer places apart on them
+        some([i for i in rng.permutation(n0) if argmax[i] == k], a.each, f"at{k}", thin=False)
     if rest:
         some([n0 + i for i in rng.permutation(len(screens))], a.screen, "screen", thin=False)
     top = max([k for k in np.unique(high) if (high >= k).sum() >= a.mass] or [0])
@@ -1080,7 +1086,7 @@ def debrief(a):
     s2 = S2(model=a.model, effort=a.review, base=BASE, instructions=LOOK, log=str(store / "s2.jsonl"), timeout=1800, workers=1, max_weekly=a.max_weekly)
     try:
         tid = s2.thread(instructions=LOOK, cwd=folder.resolve())
-        ans = s2.ask(review_question(cfg["context"], goal, seen, table, len(last[:12])), last[:12], thread=tid, schema=REVIEW, key="debrief", effort=a.review, scale=1, timeout=1800).result()
+        ans = s2.ask(review_question(cfg["context"], goal, seen, table, len(last[:12]), a.split), last[:12], thread=tid, schema=REVIEW, key="debrief", effort=a.review, scale=1, timeout=1800).result()
         row = {"time": time.strftime("%F %T"), "debrief": run.name, "lives": len(seen), "answer": ans, "tokens": int(s2.tokens), "weekly_meter_percent": s2.meter(), "folder": str(folder)}
     finally:
         s2.close()
@@ -1980,6 +1986,9 @@ if __name__ == "__main__":
     ap.add_argument("--hint-thresh", type=float, default=0.78, help="advise: cosine similarity threshold for hint activation")
     ap.add_argument("--refine", type=int, default=0, help="loop: accepted and ignored (the ladder is rewritten between legs, coach.py debrief, never under a running learner)")
     ap.add_argument("--front-for", type=int, default=60, help="snap: the front is a body's moments 2 to this many seconds after a paid step at the edge")
+    ap.add_argument("--split", type=int, default=0, help="debrief: 1 also asks the teacher to split any place whose own 'do' asks for two different things depending on where the player stands in it")
+    ap.add_argument("--at", default="", help="snap: a comma list of places; --each moments are drawn where the reader's own reading is each of them (after a place was split: the teacher places them on its finer places)")
+    ap.add_argument("--each", type=int, default=12)
     ap.add_argument("--run", default="")
     ap.add_argument("--net", default="", help="snap: the network whose place reading picks moments (default: the run's published one)")
     ap.add_argument("--ckpt", default="", help="fit: the network whose place reading is fitted on the store")
