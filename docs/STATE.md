@@ -6,7 +6,10 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, every leg's NOTE.txt has its bars and reads): 0 King stars, 0 grabs of the King.**
+**Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
+0 King stars, 0 grabs of the King; no network was kept, the lineage's latest is still leg 24's (`runs/lab/One-v7/20261127/leg24/learn/net.pt`). What binds is
+the learner: it ruins the policy the exam plays within half an hour, through one module (the quasimetric) and, less, through its running statistics; both
+are located and neither is fixed.**
 The night's owner brief (D093): unify and upgrade, reduce complexity, merge the useful learnings into core, Star 1, play a person could not tell from a person's.
 What stands, each line measured by the session that wrote it (telemetry for evaluation only):
 - **The tree is 22% smaller and plays the same.** `couch/agent` + `scripts/one.py` + `train.sh`: 15,588 -> 12,077 lines (tests 10,830 -> 9,391). Tier 1
@@ -67,7 +70,17 @@ What stands, each line measured by the session that wrote it (telemetry for eval
     module left alone and 0.136-0.140 with the ensemble or the world model left alone. That module (`couch/agent/quasimetric.py`, 3.7M numbers) learns at
     3e-4 under its own loss of about 19, adds its attempt memory to the state the policy head reads, and tilts the head's logits toward a goal; in every net
     read the head and it had drifted against each other and cancelled only together. Each run is one run on one pool.
-LEG9_BLOCK
+  - **Live, with that module left untrained, the fleet does not ruin the policy** (leg 9, branch `v9-freeze`, a diagnosis and not a learner: `ONE_FREEZE=
+    "quasimetric.,subgoal_proposer."`, everything else as leg 6). Cycle 2, the one in which legs 6 and 7 fell: P0 99 course entries, 19 climbs, 9 mouth
+    passes, 31 on the slope, 2 summit visits, moat share 0.36, against C0's 108, 25, 10, 32, 0, 0.38 (leg 6: 67, 6, 2, moat 0.51). The bar written before any
+    read (13 climbs or more, moat within +0.10) held. Cycle 1: 80, 28, 17, 54 on the slope against 95, 51, 28, 62, the pressing intact (legs 6-8 had lost
+    10-23% of B and Z) and the raw head's KL from the start at minute 30 at 0.059 (leg 6: 0.167), with the start-net price collapsed all the same. It does not
+    beat its start, and no net was kept from it.
+  - *Weights and statistics, closed by play* (`close/NOTE.txt`; each a learner's trained weights with the start net's statistics, 3,600 frozen ticks; course
+    visits / on the slope / climbs, the start net 49 / 27 / 13): leg 9's minute-60 weights (module untrained, an hour of the fleet's learning): 55 / 31 / 11.
+    The fixed-pool run with the module untrained: 54 / 25 / 11 (with the learner's own statistics it had 54 / 15 / 5). Leg 6's minute-30 weights (module
+    trained): 13 / 1 / 0. Two faults, then: training the quasimetric module ruins the weights; the learner's fast running statistics take about half of the
+    mountain from the first minute of a leg, weights untouched.
   - *Seen on the way, not tested:* the learner's dormant-unit recycling (`recycle_dormant`, every 500 updates) zeroes the output weights of hidden units whose
     MEAN activation over the last 40 s of batches is low; a unit that fires only in a rare place qualifies. It reset 18 and 13 of the policy head's 512 units
     in ruined legs 5 and 6, 4 and 3 in legs 21 and 22.
@@ -114,7 +127,12 @@ LEG9_BLOCK
   `runs/lab/One-v9/20261128/teach/staged_*.json`). The 42-place ladder is landed only in a copy of the store (`runs/core/one/places_v9`, 372 new
   placements) and is **not fit to pay**: its reader reads the lower mouth's road as the road outside the upper hollow on 16-26% of ticks, eleven places
   too far (`eval/reader_grade.py`). `runs/core/one/places/staged.json` holds that staging: do not `coach.py land` it as it is.
-EXAM_BLOCK
+- **The exam of the kept net (R1052; `runs/lab/One-v9/20261128/exam_leg24_s2511`; leg 24's net, core's code at b7fa82cc, frozen, real time at 10 Hz, 24 bodies x 20
+  minutes from power-on, seed 2511, no LLM): 0 of 24 King stars.** 12 of 24 bodies entered the course; 32 course visits; past the wall 32 of 56 contacts; 21 on
+  the slope after; 14 climbs above 2,000 and none above 3,000 (highest 2,890, the gap); no summit visit, no grab, nearest the King 1,820 units; course share 0.42,
+  moat 0.39. Frame to pad 56.5 ms at the median, 63.7 at p95; 24 late decisions in 288,000. It is the baseline of the net the lineage holds, not a claim: no net
+  was kept this night. By Neon's record (R1028, below) the 11-26 checkpoint examined on its own code (leg3b) had 23 of 24 in the course and 95 on the slope: the
+  legs since had not been examined, and by this one the frozen policy has not gained from them.
 
 ## What One is now (2026-11-29, branch `v9-core`; read `couch/agent/one.py` and `scripts/one.py` whole before relying on this)
 
@@ -142,7 +160,35 @@ bodies play, a learner trains every part from their tapes and publishes the netw
 
 ## Next
 
-NEXT_BLOCK
+What binds, in the order it binds (11-29 morning). Nothing below is built. Two faults of the learner are located and neither is fixed.
+- **The learner must stop ruining the policy before any leg is worth running.** No net of the night was kept; the lineage's latest is leg 24's.
+  - *First, the quasimetric module* (the bisect on a fixed pool, and leg 9 live). It cannot simply stay frozen: its goal knowledge would go stale. Candidates, each a 25-minute test by the fixed-pool
+    bisect (`tools/bisect_learn.sh`, `tools/bisect_freeze.sh`; the learner alone, then the end net frozen for 3,600 ticks) before a leg is spent on it: the
+    policy head reads a slow copy of what the module writes (its attempt memory and its tilt) while the fast copy trains; or the module learns at the trunk's
+    rate (1e-5, not 3e-4); or what it writes into the state is held to the leg's start network on every batch, as the head's own output is. And ask what it
+    earns: a start net played with the module's memory and tilt taken out says whether 1,627 lines and the goal steer pay for themselves at play.
+  - *Second, the learner's running statistics* (the agency module's 28 estimates, the planner's value scale, updated at 0.02 a batch): re-fitted within a minute
+    of a leg's start, they take about half of the mountain from weights that are otherwise sound (the same weights: 15 on the slope and 5 climbs with a
+    learner's statistics, 25 and 11 with the start net's; `close/NOTE.txt`). The exam's stack should play with the statistics its weights were trained with,
+    or with slow ones; the bisect's frozen play tests a change in 25 minutes.
+  - *Third, dormant-unit recycling*: `--redo-every 0` under the same bisect says whether zeroing units with a low mean activation erases what the body does in
+    rare places.
+  - *The start-net price* is not the cause (leg 7) but is not a tether either: an Adam-stepped sigmoid that saturates and avalanches. A constant is on
+    branch `v9-hold`; a learner started from nothing would need it off.
+- **Every leg carries the probe, and a net is kept only if P0 is not below C0 over its counted cycles** (counts quoted, the mountain funnel beside the course
+  entries). The 11-25 chain gated every hour this way and its path climbs rose 0.13 -> 4.6 a body-hour; the legs since were judged by their learning actors.
+  Never start another fleet beside a running leg.
+- **Then the frontier, with hints and not pad programs.** Hints are back in core (`--hints 1 --hint-half 1` through `ACTOR_ARGS`, `coach.py advise`): a lean
+  keyed on the view, the even bodies hinted and the odd ones their control. What the frontier needs said: turning into the hollow's mouth (it is entered by
+  where the body runs: stick up-right in 102 of 149 entries and in 785 of 1,350 passes), and going round the King to his back and pressing B (0 of 54 hints
+  had B, R1036).
+- **Seconds at the frontier need places to pay.** The ladder pays the hollow as one place. The teacher's 42-place split is staged, landed only in a copy of
+  the store (`runs/core/one/places_v9`) and not fit to pay: grade a staged ladder's reader on a copy first (`eval/reader_grade.py`), with more placed frames
+  at the mouth and the upper road (`coach.py snap --at K,.. --each N --leap N`, `debrief --split 1`). The three places nearest the King hold 4, 3 and 0 frames.
+- **The dither.** Frozen, the kept net presses A 12, B 8 and Z 7.5 times a minute and loses 40% of its climbs when the 3% floor is counted out of the draw.
+  A person does not press like that. The floor is the learner's; what it is for (a move staying learnable) is what hints can carry at the places that matter.
+- **Not touched:** throughput (actors GPU-bound at 6-13 ticks a second a body, the learner 1.3 updates a second); `--replay` under a sound learner (one cycle
+  under the held price did not keep the climb, leg 8); the actor flags of legs 21-22.
 
 ## Before 11-29
 
@@ -283,6 +329,10 @@ What changed and what was measured the same day (teacher: 450k Astra tokens, the
 - Every leg carries the probe (`PROBE=1`). Read P0 beside C0 in whole power-on cycles before believing what a learning actor shows: a learning actor
   explores, draws its goals and reads places differently, and in leg 5 of 11-29 the learning net lost the plain policy while its numbers looked like play.
 - Before a flag the fleet runs with is replaced, run the fleet as it was beside the change in the same session (leg 6 of 11-29 is that control, run late).
+- A change to the learner is read first without a fleet: the learner alone on a fixed pool for about 1,750 updates, then its end net played frozen for 3,600
+  ticks beside the start net (`tools/bisect_learn.sh`, `tools/bisect_freeze.sh`, `tools/swap_play.sh` under `runs/lab/One-v9/20261128/`; 25 minutes, no tapes
+  written). Read the mountain funnel (on the slope after the wall, climbs above 2,000), not course visits. Only then a leg.
+- Never start another fleet beside a running leg (leg 8 of 11-29 lost its control and probe that way); extra plays go after it, one a GPU, 20 s apart.
 - Unit tests: `~/venvs/gpu/bin/python -m pytest couch/tests --ignore=couch/tests/test_one_sm64.py` (90 seconds); the real game:
   `COUCH_LIVE=1 ... couch/tests/test_one_sm64.py`.
 
@@ -299,6 +349,9 @@ E=runs/lab/One-v9/20261128/eval; T=runs/lab/One-v9/20261128/tools               
 ~/venvs/gpu/bin/python $E/walls.py RUN/A0 RUN/P0 RUN/C0 --from 9000 --to 18000         # every wall by arm in one window: course entries, climbs, the hollow, warps, the gap, summit seconds, presses a minute
 ~/venvs/gpu/bin/python $T/policy_drift.py CODE cuda:1 "RUN/C0/tapes/*" CKPT RUN/learn/net_u*.pt   # how far each saved net moved the policy from the start, head by head, on the control's states
 ~/venvs/gpu/bin/python $E/moat_read.py RUN/A1                                          # what the body's own place reading and place pay are in the castle moat
+$T/bisect_learn.sh NAME cuda:0 0 --minutes 21 [--pi-lr 0 | --v-lr 0 | ...]                # the learner alone from leg 24's net on leg 24's tapes (make runs/lab/One-v9/20261128/bisect/NAME/pool first, as its siblings)
+SWAP_DIR=runs/lab/One-v9/20261128/bisect $T/swap_play.sh P_NAME .../bisect/NAME/learn/net.pt cuda:0 7   # its end net frozen as the control plays; then scripts/summit.py --window 3600 on it
+~/venvs/gpu/bin/python $T/buf_build.py CODE START.pt END.pt OUT                         # B_wts.pt = END's trained weights with START's running statistics, B_bufs.pt the reverse
 ~/venvs/gpu/bin/python $T/parity_dump2.py CODE OUT.npz abcde 1 cuda:2                  # what the as-run path computes; parity_cmp.py A.npz B.npz compares two trees bit for bit
 ```
 
