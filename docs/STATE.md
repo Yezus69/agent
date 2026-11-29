@@ -34,11 +34,22 @@ extents, with the original play and learned weights retained.
   55 ticks before the opponent grabbed Mario: 35 redraws, 25 stick changes, no new interaction press. Across
   eight opponent grabs none reduced game health in the next five seconds. See `wall/`, `boss/`, and
   `interaction/oracle-grading/` in the study. Telemetry provided independent grading only.
-- `live2/launch.sh` is the planned randomized recovery round. It continues the actual live learner, while
-  its actors ask whether an alternative to a repeatedly ineffective control works. The experiment is confined
-  to training; its sampled action probabilities, assignments, outcomes and context are filed separately.
-  The shared motor can learn from the measured response to the preceding input, unavailable on old tapes.
-  The response embedding is initially zero and preserves old checkpoint behavior.
+- In live2, 7,582 completed randomized movement attempts on two seeds established an action consequence.
+  Trying an alternative after repeated failed movement improved independent physical travel by 9.74 percentage
+  points [7.60,12.05]. Later task progress was inconclusive. Films include a purposeful contact with a painting
+  that the intervention interrupted. The uninterrupted learner reached update 738592; no new star. The motor
+  can now retain its own intention for 16 ticks while continuing to sample a reactive pad. R1060–R1062 record
+  the controls, held estimates and limitations. The weight-only real-time comparison is under `wall-rt/`.
+- A newly collected learning tape records the agent's chosen internal goal, its propensity and the actual
+  deterministic search adjustment before any experimental edit. On 35 genuine historical encounters with 448
+  ticks of context, replaying the served policy cut probability error against the original actor from .00610 to
+  .00052. The reinforcement objective updates the selected goal, its chooser, goal-conditioned action scores
+  and the motor. Older tapes keep their original known observations. Search adjustments are held at their
+  collection-time value during replay. The continuous join `live3-input/net.pt` retains every original network
+  tensor and all 368 optimizer states from live2. Its `lineage.sav` belongs to the next training round.
+- The reported live actor/coach LLM call rate is zero for live1/live2. Their interaction study also used
+  engineering-session visual annotations of the agent's own images. These annotations and their source sets are
+  recorded under `interaction/`; their model-call cost is not included in the measured live rate.
 
 **Previous session (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
 0 King stars, 0 grabs of the King; no network was kept, the lineage's latest is still leg 24's (`runs/lab/One-v7/20261127/leg24/learn/net.pt`). What binds is

@@ -20,7 +20,7 @@ def load(run, fields=("level", "pos", "action", "stars")):
             break
         with np.load(f) as z:
             zs.append({c: z[c] for c in fields})
-        nxt = k + len(zs[-1]["level"])
+        nxt = k + len(zs[-1][fields[0]])
     return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]} if zs else None
 
 

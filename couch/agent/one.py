@@ -47,7 +47,7 @@ SIZES = {"S": dict(d=384, layers=6, heads=6), "M": dict(d=768, layers=12, heads=
 EYES = ("enc.", "enc_n.", "spatial_enc.")
 BRAIN = ("inp_a", "inp_s", "inp_f", "inp_p", "blocks.", "norm.", "mem.", "mem_out.", "spatial_h.")
 WORLD = ("roll", "dec.", "hind", "out.", "guess", "spatial_dec.", "spatial_roll.", "quasimetric.", "search.", "agency.", "subgoal_proposer.")
-POLICY = ("pi", "eff.", "prev_s.", "failed_stick", "prop_pi.", "sc_pi.", "fast_", "sw.", "hold_b", "spatial_pi.")
+POLICY = ("pi", "eff.", "prev_s.", "failed_stick", "intent_", "prop_pi.", "sc_pi.", "fast_", "sw.", "hold_b", "spatial_pi.")
 CRITIC = ("v_obj.", "v_surv.", "v_pref.", "spatial_v.")
 DEPTH = ("where.", "pref.", "pref_n.", "pref_ens.")
 DUAL = ("dual.",)
@@ -62,6 +62,8 @@ def fields_for(stick_n=STICK, n_buttons=NB, n_sc=NSC):
         "tok": ((*GRID, K), np.int8), "pad": ((1 + n_buttons,), np.uint8), "mu": ((na + 1,), np.float16),
         "m": ((NMEM,), np.float16), "sc": ((n_sc,), np.float16), "ev": ((len(EVENTS),), np.float16),
         "feedback": ((len(EVENTS),), np.float32), "attempt": ((), np.int32), "switch_p": ((), np.float16), "motion_response": ((), np.float16),
+        "intent": ((2,), np.int16), "intent_p": ((), np.float32), "intent_base": ((stick_n,), np.float16), "intent_x": ((1 + HORIZONS[-1] + stick_n,), np.float16),
+        "goal_choice": ((), np.int16), "goal_p": ((), np.float32), "goal_gain": ((), np.float32), "plan_shift": ((na + 1,), np.float16),
         "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_),
         "fresh": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16),
         "rung": ((), np.int8), "top": ((), np.int8),
@@ -926,10 +928,48 @@ def follow(net, stepped, before, after, aim, *more):
     return was is not None
 
 
+class MotorIntent:
+    def __init__(self, net, bodies, device, seed):
+        self.net = net
+        horizon = HORIZONS[-1]
+        self.pads = torch.full((bodies, horizon), net.still_cell, device=device, dtype=torch.long)
+        self.failures = torch.zeros(bodies, horizon + 1, device=device)
+        self.remaining = torch.zeros(bodies, dtype=torch.long, device=device)
+        self.pair = torch.zeros(bodies, 2, dtype=torch.long, device=device)
+        self.gen = torch.Generator(device=device).manual_seed(seed)
+
+    @torch.no_grad()
+    def step(self, logits, motor, previous, response, valid, first, option_hook=None):
+        net = self.net
+        self.pads = torch.cat([self.pads[:, 1:], previous[:, None].long()], dim=1).masked_fill(first[:, None], net.still_cell)
+        fail = torch.where(previous == net.still_cell, 0.0, (1.0 - response).nan_to_num(0.0))
+        self.failures = torch.cat([self.failures[:, 1:], fail[:, None]], dim=1).masked_fill(first[:, None], 0)
+        counts = F.one_hot(self.pads, net.stick_n).sum(dim=1)
+        recent = self.pads.flip([1])
+        old = recent.gather(1, counts.gather(1, recent).argmax(1, keepdim=True)).squeeze(1)
+        x = torch.cat([self.failures, counts / self.pads.shape[1]], dim=1)
+        base = probs(logits, net.floor, net.stick_n)[:, :net.stick_n]
+        p = net.intent_logp(motor[1], x, base).exp()
+        free = valid & (self.remaining == 0)
+        lock = torch.zeros_like(free)
+        if option_hook is not None:
+            p, lock = option_hook(p, old, free)
+        selected = torch.multinomial(p, 1, generator=self.gen).squeeze(1)
+        begin = free & (selected > 0)
+        self.pair = torch.where(begin[:, None], torch.stack([old + 1, selected], dim=1), self.pair)
+        self.pair = torch.where((free & ~begin)[:, None], 0, self.pair)
+        self.remaining = torch.where(begin | (free & lock), self.pads.shape[1], self.remaining)
+        active = valid & (self.remaining > 0)
+        self.pair = torch.where(active[:, None], self.pair, 0)
+        self.remaining = torch.where(active, self.remaining - 1, 0)
+        picked = torch.where(free, p.gather(1, selected[:, None]).squeeze(1), 0)
+        return net.apply_intent(logits, motor, self.pair), (self.pair, picked, x, base)
+
+
 class Net(nn.Module):
     def __init__(self, size="S", ctx=256, floor=0.01, stick_n=STICK, n_buttons=NB, n_sc=NSC,
                  with_where=True, qk_norm=True, legacy_norm=False, logit_cap=LOGIT_CAP, init_seed=None,
-                 spatial=False, quasimetric=False, pref_ens=False, search=False, agency=False):
+                 spatial=False, quasimetric=False, pref_ens=False, search=False, agency=False, motor_intent=False):
         super().__init__()
         rng_state = torch.random.get_rng_state() if init_seed is not None else None
         if init_seed is not None:
@@ -1066,6 +1106,14 @@ class Net(nn.Module):
                       self.roll_gate_out, self.roll_r, self.hind[2], self.out, self.pref[2]):
                 nn.init.zeros_(m.weight)
                 nn.init.zeros_(m.bias)
+            self.intent_gain = None
+            if motor_intent:
+                self.cfg["motor_intent"] = int(motor_intent)
+                signals = HORIZONS[-1] + 1 + self.stick_n
+                self.intent_gain = nn.Parameter(torch.zeros(self.pi[0].out_features))
+                self.intent_gate = nn.Linear(signals, 1)
+                self.intent_direction = nn.Linear(self.pi[0].out_features + signals, self.stick_n)
+                self.intent_sense = nn.Linear(1, 1) if motor_intent >= 2 else None
         finally:
             if rng_state is not None:
                 torch.random.set_rng_state(rng_state)
@@ -1161,7 +1209,7 @@ class Net(nn.Module):
                 self.redo_hind_n.add_(1)
         return softcap(self.hind[2](y).float(), self.logit_cap)
 
-    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False, goal_scale=1.0, cap=True, motion_response=None):
+    def act(self, h, e, since=None, prev_stick=None, prop=None, sc=None, goal=None, spatial=None, return_hid=False, goal_scale=1.0, cap=True, motion_response=None, intention=None, return_motor=False):
         h_raw = h
         if spatial is not None and self.spatial_pi is not None and spatial[0] is not None:
             h = h + self.spatial_pi(h, spatial[0], spatial[1]).to(h.dtype)
@@ -1190,7 +1238,33 @@ class Net(nn.Module):
                 lg = torch.cat([gp["stick_logits"], gp["btn_logits"], lg[..., -1:]], -1)
         if cap:
             lg = cap_logits(lg, self.stick_n, self.logit_cap)
+        motor = (pre, y, pad[..., :self.stick_n])
+        if intention is not None and self.intent_gain is not None:
+            lg = self.apply_intent(lg, motor, intention)
+        if return_motor:
+            return lg, motor
         return (lg, y) if return_hid else lg
+
+    def intent_logp(self, y, x, base):
+        gate_x = x
+        if self.intent_sense is not None:
+            failure, history = x.split([HORIZONS[-1] + 1, self.stick_n], dim=-1)
+            calibrated = self.intent_sense(failure[..., None]).squeeze(-1).sigmoid()
+            gate_x = torch.cat([calibrated, history], dim=-1)
+        gate = self.intent_gate(gate_x)
+        direction = self.intent_direction(torch.cat([y, x], dim=-1)) + base.clamp_min(1e-12).log()
+        return torch.cat([F.logsigmoid(-gate), F.logsigmoid(gate) + direction.log_softmax(-1)], dim=-1)
+
+    def apply_intent(self, lg, motor, intention):
+        pre, y, raw = motor
+        old, alt = (intention.long() - 1).clamp(min=0).unbind(-1)
+        cols = self.pi[2].weight[:self.stick_n]
+        gap = (raw.gather(-1, old[..., None]) - raw.gather(-1, alt[..., None])).clamp_min(0)
+        correction = gap * (cols[alt] - cols[old]) * self.intent_gain
+        shifted = self.pi[1](self.pi_n(pre + correction))
+        new = cap_logits(raw + F.linear(shifted - y, cols), self.stick_n, self.logit_cap)
+        delta = new - cap_logits(raw, self.stick_n, self.logit_cap)
+        return torch.cat([lg[..., :self.stick_n] + delta, lg[..., self.stick_n:]], dim=-1)
 
     def roll_init(self, h, spatial=None):
         if spatial is not None and self.spatial_roll is not None and spatial[0] is not None:
@@ -1451,6 +1525,7 @@ def load_net(path, dev, force_v6=False, spatial=None, quasimetric=None, pref_ens
         pref_ens=use_pref_ens,
         search=use_search,
         agency=use_agency,
+        motor_intent=cfg.get("motor_intent", False),
     )
     target_sd = net.state_dict()
     skip_hind = "hind_hn.weight" not in state
@@ -1474,7 +1549,7 @@ def load_net(path, dev, force_v6=False, spatial=None, quasimetric=None, pref_ens
         + ["spatial motion channels zero-padded in enc.0"] * enc_wide
         + [f"place reader widened to {PLACES} places"] * where_wide
     )
-    must_have = ("enc.", "inp_a.", "inp_s.", "blocks.", "norm.", "mem.", "pi.")
+    must_have = ("enc.", "inp_a.", "inp_s.", "blocks.", "norm.", "mem.", "pi.", "intent_")
     opt_new = ("prev_s.", "inp_p.", "prop_pi.", "sc_pi.", "pi_n.", "enc_n.", "qn.", "kn.", "redo_")
     if any(k.startswith(must_have) and not any(k.startswith(o) or f".{o}" in k for o in opt_new) for k in fresh):
         raise SystemExit(f"{path} does not hold the eyes, brain and policy of One: missing {fresh}")
@@ -2037,7 +2112,8 @@ def forecast_loss(net, h, bt, P, anchors=48, gen=None, shuffle=False, views=None
             pr_r = None if prop is None else prop[who_h, row]
             sp_h = None if spatial is None or spatial[0] is None else (spatial[0][who_h, row].detach(), None if spatial[1] is None else spatial[1][who_h, row].detach())
             expected = net.act(h[who_h, row].float(), ef, bt["since"][who_h, row], bt["pad"][who_h, row - 1, 0], pr_r, bt["sc"][who_h, row], spatial=sp_h,
-                               motion_response=bt["motion_response"][who_h, row] if "motion_response" in bt else None)
+                               motion_response=bt["motion_response"][who_h, row] if "motion_response" in bt else None,
+                               intention=bt["intent"][who_h, row] if "intent" in bt else None)
             prior = pad_logp(*policy(expected, net.floor, net.stick_n)[:2], pad)
         hint = F.pad(net.hindsight(h[who_h, row], views[other, later].detach()), (0, 1))
         back = pad_logp(*policy(expected + hint, net.floor, net.stick_n)[:2], pad)
@@ -2664,7 +2740,7 @@ class Tape:
                 self.ev = None
                 self.old = [np.load(os.path.join(self.path, name), mmap_mode="r") if os.path.exists(os.path.join(self.path, name)) else None for name in ("won.npy", "screen.npy")]
             else:
-                value = np.nan if k in ("mu", "switch_p", "motion_response") else -1 if k == "attempt" else 0
+                value = np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k == "attempt" else 0
                 setattr(self, k, np.broadcast_to(np.array(value, dtype=dt), (self.c, self.n) + shape))
         self.head = np.lib.format.open_memmap(os.path.join(self.path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
         if self.meta.get("closed") and not os.path.isfile(os.path.join(self.path, "attempt.npy")):
@@ -2752,9 +2828,14 @@ class Tape:
             self.went[a % self.c, i] = np.float16(float(self.went[a % self.c, i]) - gain)
         return max(gain, 0.0)
 
-    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0, feedback=0.0, attempt=-1, switch_p=np.nan, motion_response=np.nan):
+    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0, feedback=0.0, attempt=-1, switch_p=np.nan, motion_response=np.nan, intent_record=None, policy_record=None):
         k = t % self.c
         self.feedback[k], self.attempt[k], self.switch_p[k], self.motion_response[k] = feedback, attempt, switch_p, motion_response
+        if intent_record is not None:
+            self.intent[k], self.intent_p[k], self.intent_x[k], self.intent_base[k] = intent_record
+        else:
+            self.intent[k], self.intent_p[k] = 0, 0
+        self.goal_choice[k], self.goal_p[k], self.goal_gain[k], self.plan_shift[k] = policy_record if policy_record is not None else (0, 0, 0, np.nan)
         self.went[k], self.rung[k], self.top[k] = went, rung, top
         self.ok[k] &= received
         self.tok[k], self.pad[k], self.mu[k], self.m[k], self.sc[k], self.first[k], self.lit[k], self.fresh[k], self.lid[k], self.since[k] = tok, pad, mu, m, sc, first, lit, fresh, lid, since
@@ -2772,13 +2853,13 @@ def left_pad(win, L, still_cell=STILL, incoming_pad=None, left=None):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top", "feedback"):
+        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top", "feedback", "intent", "intent_p", "intent_base", "intent_x", "goal_choice", "goal_p", "goal_gain"):
             fill[:] = 0
         elif k == "cut":
             fill[:] = True
         elif k in ("lid", "attempt"):
             fill[:] = -1
-        elif k in ("ev", "mu", "switch_p"):
+        elif k in ("ev", "mu", "switch_p", "motion_response", "plan_shift"):
             fill[:] = np.nan
         elif k == "pad":
             fill[:] = 0
@@ -2925,7 +3006,7 @@ class Kept:
         with np.load(files[rng.integers(len(files)) if odds is None else rng.choice(len(files), p=odds)]) as z:
             nb = int(z["pad"].shape[-1]) - 1 if "pad" in z.files else self.nb
             flds = fields_for(self.stick_n, nb, self.n_sc)
-            clip = {k: z[k] if k in z.files else np.full((len(z["lit"]),) + flds[k][0], np.nan if k in ("mu", "switch_p", "motion_response") else -1 if k == "attempt" else 0, flds[k][1]) for k in flds}
+            clip = {k: z[k] if k in z.files else np.full((len(z["lit"]),) + flds[k][0], np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k == "attempt" else 0, flds[k][1]) for k in flds}
             pg, bold = bool(z["pg"]), np.float32(z["bold"]) if "bold" in z.files else np.float32(1.0)
             incoming_pad = z["initial_incoming_pad"] if "initial_incoming_pad" in z.files else None
             burn = int(z["replay_burn"]) if "replay_burn" in z.files else None
@@ -2996,15 +3077,39 @@ def lexicographic_advantage(a_obj, a_surv, a_pref):
     return a_obj + w_surv * a_surv + w_pref * a_pref
 
 
-def window_action(net, bt, P, h, prop, spatial, return_hid=False, feedback=True):
+def window_action(net, bt, P, h, prop, spatial, return_hid=False, feedback=True, with_choice=False):
     T = h.shape[1]
     now = slice(P, P + T)
     history = eff_buttons(bt, net.nb).unfold(1, EFF, 1)[:, P - EFF:P - EFF + T].transpose(-1, -2).flatten(-2)
     previous = bt["pad"][:, P - 1:P + T - 1, 0]
     response = bt["motion_response"][:, now] if feedback and "motion_response" in bt else None
     with torch.autocast(h.device.type, enabled=False):
-        return net.act(h.float(), history, bt["since"][:, now], previous, prop, bt["sc"][:, now],
-                       spatial=spatial, return_hid=return_hid, motion_response=response)
+        h, sc = h.float(), bt["sc"][:, now]
+        raw, motor = net.act(h, history, bt["since"][:, now], previous, prop, sc, spatial=spatial,
+                             motion_response=response, cap=False, return_motor=True)
+        mode_logp = None
+        if net.quasimetric is not None and "goal_choice" in bt:
+            choice = bt["goal_choice"][:, now].long() - 1
+            known = (choice >= 0) & (choice < net.quasimetric.subgoal_proposer.k_prop)
+            if known.any():
+                hc, selected = h[known], choice[known]
+                u = net.quasimetric.encode(hc)
+                zs, scores = net.quasimetric.subgoal_proposer.forward_candidates(hc, sc[known], u_now=u, policy=True)
+                goal = zs[torch.arange(len(selected), device=h.device), selected]
+                stick, buttons, _ = net.quasimetric.goal_policy.raw_advantage(hc, u, goal)
+                tilt = F.pad(torch.cat([stick, buttons], dim=-1), (0, 1))
+                raw = raw.clone()
+                raw[known] = raw[known] + bt["goal_gain"][:, now][known][:, None] * tilt
+                mode_logp = torch.zeros_like(choice, dtype=raw.dtype)
+                mode_logp[known] = scores.log_softmax(-1).gather(1, selected[:, None]).squeeze(1)
+        lg = cap_logits(raw, net.stick_n, net.logit_cap)
+        if "plan_shift" in bt:
+            lg = lg + bt["plan_shift"][:, now].float().nan_to_num(0.)
+        if net.intent_gain is not None and "intent" in bt:
+            lg = net.apply_intent(lg, motor, bt["intent"][:, now])
+        if with_choice:
+            return lg, motor[1], mode_logp
+        return (lg, motor[1]) if return_hid else lg
 
 
 def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_pi_scale=0.0, prop=None, spatial=None, return_hids=False):
@@ -3030,7 +3135,7 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
         h_v = h_v_scale * h + (1.0 - h_v_scale) * still if h_v_scale > 0 else still
         h_pi = h_pi_scale * h + (1.0 - h_pi_scale) * still if h_pi_scale > 0 else still
         vlg, v_hids = net.value_all(h_v[:, P:], sc_v, return_hid=True, spatial=sp_v)
-        lg, pi_hid = window_action(net, bt, P, h_pi[:, now], pr_now, sp_now, return_hid=True)
+        lg, pi_hid, mode_logp = window_action(net, bt, P, h_pi[:, now], pr_now, sp_now, with_choice=True)
     # Embodied Respawn Continuity (H4): NEVER cut discount on natural deaths/respawns; cut ONLY on first/match-end or left-padding!
     real_now = lid[:, now] >= 0
     real_nxt = lid[:, nxt] >= 0
@@ -3097,7 +3202,7 @@ def parts(net, th, bt, h, P, prices, gamma=None, paused=None, h_v_scale=0.0, h_p
     hw_v = torch.tensor(HORIZON_W, device=h.device, dtype=torch.float32)
     v_scalar = sum((v_means[k].mean(-1) if k == "surv" else (v_means[k] * hw_v).sum(-1)) for k in STREAMS)
     out = dict(
-        lg=lg, vlg=vlg, v=v_means, v_scalar=v_scalar, a=pad[:, now], sw=sw,
+        lg=lg, goal_logp=mode_logp, vlg=vlg, v=v_means, v_scalar=v_scalar, a=pad[:, now], sw=sw,
         lp=logp(lg, pad[:, now], sw, net.floor, net.stick_n), f=bt["lit"][:, now],
         valid=valid, fade=fade, v_valid=v_valid, same_session=same_session,
         r=r, r_streams=r_streams, disc=disc_scalar, disc_streams=disc_streams,
@@ -3122,22 +3227,6 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
                spo_eps=0.2, btn_rest_min=0.005, btn_rest_max=0.95, p_rest=0.05,
                p_excess=0.15, p_min=0.03, w_viab=0.30,
                obj_boost=8.0, return_q=False):
-    """One-v7 Monotonic Two-Sided Factored Off-Policy SPO + Decomposed Geometric-Timescale Critics
-    + Per-State Advantage-Gated Natural Human-Hand Control (H1-H7 universal, zero game constants).
-
-    Fixes all 4 One-v6 multi-leg regression modes:
-      1. Signed, zero-centered advantages with Simple Policy Optimization (SPO, Xie et al. 2024)
-         actively push bad actions DOWN (`A < 0`) as well as reinforcing good actions (`A > 0`),
-         eliminating the 32x positive-only rare-button cloning bias of top-50% V-MPO.
-      2. Exact per-factor importance sampling (`rho_s`, per-button `rho_b`, `rho_sw`) and
-         NB-invariant factored V-trace `rho_vt` eliminate 11-way product collapse.
-      3. Forced exploration bursts (`DRAWN`/`HELD`) are masked out of `eff` button history and
-         blocked from routine cloning (updating only on `|A| > 1.5` breakthroughs/disasters with
-         `w_is <= 1.0`); `PLAN_SW` interrupts keep exact 0.0 gradient on the `sw` head.
-      4. Per-state advantage-gated resting-hand Bernoulli KL prior (`A <= 0` and `sum(p_b) > 1.0`,
-         with non-sleeping floor `btn_rest_min`) kills localized multi-button explosions while
-         leaving `A > 0` decisive action presses 100% unpenalized.
-    """
     q = parts(net, th, bt, h, P, prices, paused=paused, h_v_scale=h_v_scale, h_pi_scale=h_pi_scale, prop=prop, spatial=spatial, return_hids=True)
     if net.training:
         with torch.no_grad():
@@ -3161,7 +3250,8 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
     reported = bt["switch_p"][:, P:P + T] if "switch_p" in bt else torch.full_like(sw, torch.nan, dtype=torch.float32)
     measured = is_plan_sw & (reported > 0) & (reported < 1)
     free_sw_loss = free_sw & (~is_plan_sw | measured)
-    shift = F.pad((PLAN_REDRAW_BIAS * measured.float())[..., None], (net.na, 0))
+    legacy_redraw = measured & ~bt["plan_shift"][:, P:P + T, -1].isfinite() if "plan_shift" in bt else measured
+    shift = F.pad((PLAN_REDRAW_BIAS * legacy_redraw.float())[..., None], (net.na, 0))
     lg = lg + shift
     ema_lg = ema_lg + shift
     if ref_lg is not None:
@@ -3337,6 +3427,25 @@ def rl_loss_v7(net, th, bt, h, P, prices, lam=0.95, h_v_scale=0.05, h_pi_scale=0
         l_pi_sw = -(w_sw * spo_objective(r_sw, a_hat_sw, spo_eps) * w_sw_m).sum() / n_sw
 
         l_pi = l_pi_s + l_pi_b + l_pi_sw
+    if net.intent_gain is not None and "intent_p" in bt and has_signal:
+        now = slice(P, P + T)
+        logged_intent = bt["intent_p"][:, now]
+        gate_mask = elig_base & ~is_clip & (free_sw | is_plan_sw) & (logged_intent > 0)
+        if gate_mask.any():
+            x = bt["intent_x"][:, now][gate_mask].float()
+            base = bt["intent_base"][:, now][gate_mask].float()
+            chosen = bt["intent"][:, now, 1][gate_mask].long()
+            with torch.autocast(x.device.type, enabled=False):
+                logp_intent = net.intent_logp(q["pi_hid"][gate_mask].detach().float(), x, base)
+                selected = logp_intent.gather(-1, chosen[:, None]).squeeze(-1)
+                ratio = (selected - logged_intent[gate_mask].log()).clamp(-2.5, 2.5).exp()
+                l_pi = l_pi - spo_objective(ratio, _norm_adv(gate_mask)[gate_mask].detach(), spo_eps).mean()
+    if q["goal_logp"] is not None and has_signal:
+        lp = bt["goal_p"][:, P:P + T]
+        observed = elig_base & ~is_clip & (free_sw | is_plan_sw) & (lp > 0)
+        if observed.any():
+            ratio = (q["goal_logp"][observed] - lp[observed].log()).clamp(-2.5, 2.5).exp()
+            l_pi = l_pi - spo_objective(ratio, _norm_adv(observed)[observed].detach(), spo_eps).mean()
     q["a_hat"] = a_hat
 
     # Decoupled primal-dual KL trust regions (SPO already provides proximal trust region; duals tighten on excess)

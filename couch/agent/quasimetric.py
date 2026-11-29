@@ -783,18 +783,6 @@ class GoalPolicyHead(nn.Module):
 
 
 class SubgoalProposer(nn.Module):
-    """Internal Frozen Subgoal Proposer `p_goal(z_g | h, sc)` (100% H7-Clean inside network weights!).
-
-    Given brain state `h: [..., d_state]` and pixel-sensed HUD gauges `sc: [..., n_sc]`
-    (encoded with scale-invariant `symlog` + multi-frequency Fourier features so different
-    objective/star counts or loadouts naturally propose distinct subgoals), predicts a
-    mixture of `K_prop` (`= 4`) on-manifold candidate forward subgoal embeddings
-    `z_cands: [..., K_prop, S, D_q]` plus selection logits `[..., K_prop]`.
-
-    Trained strictly from own replay via pure-nat Winner-Take-All Quasimetric+Cosine InfoNCE
-    against advancing / high-return future states `z_{t+Delta}` (zero telemetry, zero LLM,
-    zero external archive at frozen exam time).
-    """
 
     def __init__(
         self,
@@ -856,6 +844,7 @@ class SubgoalProposer(nn.Module):
         sc: torch.Tensor | None = None,
         *,
         u_now: torch.Tensor | None = None,
+        policy: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(z_cands [..., K_prop, S, D_q], logits [..., K_prop])` in a single fused pass.
 
@@ -870,7 +859,9 @@ class SubgoalProposer(nn.Module):
         if sc is not None:
             pre = pre + self.sc_proj(self._encode_sc(sc, lead, hf.device, dt))
         y = F.gelu(pre)
-        y = self.drop(self.out_norm(y + F.gelu(self.fc2(self.mid_norm(y)))))
+        y = self.out_norm(y + F.gelu(self.fc2(self.mid_norm(y))))
+        if not policy:
+            y = self.drop(y)
         raw = self.cand_proj(y).view(*lead, self.k_prop, self.n_scales, self.d_q)
         scale = self.out_scale if self.out_scale.dtype == raw.dtype else self.out_scale.to(raw.dtype)
         if u_now is not None:

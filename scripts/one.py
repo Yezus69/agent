@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, HORIZONS, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_REDRAW_BIAS, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
-    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    Cache, HintGuide, Kept, L2InitAdamW, MotorIntent, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
 )
@@ -106,6 +106,7 @@ def make_init_params(net, saved=None):
             pref_ens=net.cfg.get("pref_ens", False),
             search=net.cfg.get("search", False),
             agency=net.cfg.get("agency", False),
+            motor_intent=net.cfg.get("motor_intent", False),
         )
         ref_sd = dict(ref.named_parameters())
         return {
@@ -213,10 +214,13 @@ class Archive:
             buf, ids, self.focus_buf, self.focus_ids = self.focus_buf, self.focus_ids, [], []
             self.writer.submit(self._write, buf, self.focus_start, ids)
 
-    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first, motion_response):
+    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first, motion_response, intent_record=None):
         if not self.steps:
             self.step0 = t
-        self.steps.append((pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy(), motion_response))
+        row = (pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy(), motion_response)
+        if intent_record is not None:
+            row += (intent_record[0].astype(np.int16), intent_record[1].astype(np.float32))
+        self.steps.append(row)
         if len(self.steps) == 600:
             self.flush_decisions()
 
@@ -227,6 +231,8 @@ class Archive:
 
     def _write_decisions(self, rows, t0):
         names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first", "motion_response")
+        if len(rows[0]) > len(names):
+            names += ("intent", "intent_p")
         arrays = {k: np.stack(x) for k, x in zip(names, zip(*rows, strict=True), strict=True)}
         save_arrays(self.dir / f"d{t0:08d}.npz", **arrays)
 
@@ -377,6 +383,14 @@ def _play(a, instrument=None):
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
     active_goal = None
+    goal_choice = None
+    goal_p = None
+    motor_state = MotorIntent(net, n, dev, a.seed + 1) if net.intent_gain is not None else None
+    option_hook = getattr(instrument, "options", None)
+    if option_hook is not None and motor_state is None:
+        raise ValueError("The option experiment requires a trained motor intention")
+    motor_context = None
+    previous_received = np.zeros(n, bool)
 
     def _sc_for_qm(sc_t):
         if net.quasimetric is None or sc_t is None:
@@ -438,22 +452,26 @@ def _play(a, instrument=None):
             return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool), odds
 
     def think_act(hf, ef, held, pad, sc_t, response=None):
-        nonlocal active_goal
+        nonlocal active_goal, motor_context, goal_choice, goal_p
         with torch.no_grad():
+            use_goal = a.goal_steer > 0 and goal_cg is None
+            if use_goal and tape is not None and not (a.frozen or a.rt) and net.quasimetric is not None:
+                choice = net.quasimetric.propose_subgoal(hf, sc_t, sample=True)
+                active_goal = choice["z_g"]
+                index = choice["selected_idx"]
+                goal_choice = index + 1
+                goal_p = choice["probs"].gather(1, index[:, None]).squeeze(1)
+            else:
+                active_goal = net.propose_goal(hf, sc=sc_t, deterministic=bool(a.frozen or a.rt),
+                                              frozen=bool(a.frozen or a.rt)) if use_goal else None
+            out = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=active_goal, spatial=cache.last_spatial,
+                          goal_scale=a.goal_steer, cap=goal_cg is None, motion_response=response, return_motor=motor_state is not None)
+            if motor_state is not None:
+                out, motor_context = out
             if goal_cg is not None:
-                lg_base = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=None, spatial=cache.last_spatial, goal_scale=0.0, cap=False, motion_response=response).float()
-                z_g, s_lg, b_lg, _, _ = goal_cg(hf, _sc_for_qm(sc_t), lg_base, u_next_zero)
-                active_goal = z_g
-                return cap_logits(torch.cat([s_lg.float(), b_lg.float(), lg_base[..., -1:]], -1), net.stick_n, net.logit_cap)
-            goal_use = None
-            if a.goal_steer > 0.0:
-                if a.frozen or a.rt:
-                    goal_use = net.propose_goal(hf, sc=sc_t, deterministic=True, external_goal=None, frozen=True)
-                else:
-                    goal_use = net.propose_goal(hf, sc=sc_t, deterministic=False, external_goal=None, frozen=False)
-            active_goal = goal_use
-            g_scale = a.goal_steer if a.goal_steer > 0.0 else (1.0 if goal_use is not None else 0.0)
-            return net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=goal_use, spatial=cache.last_spatial, goal_scale=g_scale, motion_response=response).float()
+                active_goal, sticks, buttons, _, _ = goal_cg(hf, _sc_for_qm(sc_t), out.float(), u_next_zero)
+                return cap_logits(torch.cat([sticks.float(), buttons.float(), out[..., -1:]], -1), net.stick_n, net.logit_cap)
+            return out.float()
 
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
@@ -578,6 +596,8 @@ def _play(a, instrument=None):
                 h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
                 torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t, response,
             )
+            record_plan = tape is not None and not a.frozen and not a.plan_explore and not a.gumbel_scale and (active_goal is None or goal_choice is not None)
+            before_plan = lg if record_plan else None
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
@@ -620,6 +640,11 @@ def _play(a, instrument=None):
                     plan_sw_m = np.zeros(n, bool)
                     plan_sw_m[slice(None) if graph else plan_m] = need.cpu().numpy()
                     acc["wm_plan"] += int(plan_sw_m.sum())
+            policy_record = None
+            if tape is not None and not a.frozen and (goal_choice is not None or record_plan):
+                correction = (lg - before_plan).half().cpu().numpy() if record_plan else np.nan
+                policy_record = (goal_choice.cpu().numpy() if goal_choice is not None else 0,
+                                 goal_p.cpu().numpy() if goal_p is not None else 0, a.goal_steer, correction)
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if hints is not None:
@@ -628,6 +653,15 @@ def _play(a, instrument=None):
                 acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
+            intent_record = None
+            if motor_state is not None:
+                valid = torch.as_tensor(previous_received & lit & ~paused_np & ~first_np & ~died & ~stuck, device=dev)
+                feedback = response if response is not None else torch.zeros_like(sc_t[:, 0]).fill_(torch.nan)
+                if option_hook is not None:
+                    instrument.observe(t, frames, tok, first_t, ladder.at, lid)
+                lg, intent_tensors = motor_state.step(lg, motor_context, pad_t[:, 0], feedback, valid, first_t, option_hook)
+                if tape is not None or archive is not None:
+                    intent_record = tuple(value.cpu().numpy() for value in intent_tensors)
             if instrument is not None:
                 context = (tok, h_now, hist, since, cache.last_prop, cache.last_spatial, active_goal)
                 lg = instrument.prepare(t, lg, net, tape, agency_out, prev_pad, lit & ~first_np & ~died & ~stuck & ~paused_np, lid, ladder.at, sc, pol_up, context=context)
@@ -664,7 +698,7 @@ def _play(a, instrument=None):
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
                 ev_tick[i, channel] += amount
-            sent = env.submitted_sequences() if a.rt and (tape is not None or archive is not None) else None
+            sent = env.submitted_sequences() if a.rt and (tape is not None or archive is not None or motor_state is not None) else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
             received = ~env.dones() & ~stuck
@@ -674,18 +708,20 @@ def _play(a, instrument=None):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if sent is not None:
                 received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
+            previous_received = received
             if archive is not None:
-                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np, motion_response)
+                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np, motion_response, intent_record)
                 archive.add_detail(t, detail, applied, first_np)
             if tape is not None:
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response, intent_record=intent_record, policy_record=policy_record)
                 for body, at in tuple(pending_awards):
                     if at < tape.ready()[body]:
                         award_writer.submit(save_award, body, at)
                         pending_awards.discard((body, at))
             if instrument is not None:
-                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p, events=ev_tick, died=died, reset=first_np)
+                extra = {"intent_record": intent_record} if option_hook is not None else {}
+                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p, events=ev_tick, died=died, reset=first_np, **extra)
             prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
