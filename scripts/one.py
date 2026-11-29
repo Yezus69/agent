@@ -245,6 +245,8 @@ def _play(a):
         raise SystemExit("--bold needs the fleet's count of play at each place (learning actors only)")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
+    if a.follow and (not a.frozen or pool is not None or a.reader_from):
+        raise SystemExit("--follow is for a frozen actor outside the pool: it plays the learning net as a control plays, and nothing it plays reaches the learner")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
     if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
@@ -622,7 +624,7 @@ def _play(a):
             acc["fresh"] += int(fresh.sum())
             t += 1
             now = time.time()
-            source = pool if pool is not None else Path(a.reader_from) if a.reader_from else None
+            source = pool if pool is not None else Path(a.reader_from) if a.reader_from else Path(a.follow).parent if a.follow else None
             if source is not None and now - t_load >= a.pub_every:
                 t_load = now
                 if reader is not None and reader.scan():
@@ -633,7 +635,7 @@ def _play(a):
                     try:
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
-                        if pool is not None:
+                        if pool is not None or a.follow:
                             net.load_state_dict(got["net"], strict=False)
                             if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
                                 net.search.invalidate()
@@ -641,7 +643,7 @@ def _play(a):
                         else:
                             net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
                         pol_mt = modified
-                        if got.get("readable"):
+                        if got.get("readable") and not a.follow:
                             readable[:] = False
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
                         if got.get("home") is not None:
@@ -1152,6 +1154,7 @@ def args(argv=None):
     g.add_argument("--shards", type=int, default=8)
     g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0)
     g.add_argument("--frozen", type=int, default=0)
+    g.add_argument("--follow", default="", help="a frozen actor only: reload the weights from this file (a run's pool/policy.pt) whenever it changes; the probe of a learning net beside its frozen start")
     g.add_argument("--rt", type=int, default=0)
     g.add_argument("--record-tape", action="store_true")
     g.add_argument("--reader-from", default="")

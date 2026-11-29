@@ -7,6 +7,7 @@
 # (PLACES=dir for another), every run's learner fits the place reading on; frontier clips the teacher confirmed live in runs/core/one/front (FRONT=dir), rehearsed
 # by every run with --front. TEACH=1 runs the teacher beside it (scripts/coach.py loop: every 20 minutes it confirms the
 # frontier clips the learner kept and has the teacher place a round of moments; TEACH_ARGS="--n 96 --far 32 --round 20" sets the round).
+# PROBE=1 adds RUN/P0: the learning net played as a control plays (frozen code path, weights reloaded from the pool, control 0's seed) and kept out of the pool: the learner beside its own start.
 # SEED=n gives actor i the seed n+i and control i n+100+i (seed-matched twins); CONTROL_TAPE=0 runs the control actors without a tape (telemetry and frames only); ACTOR_ARGS adds arguments to the learning actors, CONTROL_ARGS to the control actors.
 # LEARNER=cuda:n, DEVICES="cuda:a cuda:b ..." and GPUS=i,j place the learner, the actors' networks and the games' rendering, so that two runs can share the box as the two arms of one session.
 # Stop early with: touch RUN/A*/STOP RUN/C*/STOP RUN/learn/STOP RUN/teach/STOP
@@ -42,7 +43,7 @@ export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" "$@" > "$run/learn.log" 2>&1 &
 learner=$!
 until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
-trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
+trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run"/P*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
 envs=${ENVS:-64}; shards=${SHARDS:-16}
 pids=()
 for i in $(seq 0 $((actors - 1))); do
@@ -64,6 +65,18 @@ for i in $(seq 0 $((${CONTROL:-0} - 1))); do
   until grep -q "Loading weights" "$run/C$i.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
   sleep 8
 done
+if [ "${PROBE:-0}" = 1 ]; then
+  probe_lin=()
+  if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
+    cp runs/core/saves/one-star.sav "$run/probe.sav"
+    probe_lin=(--lineage "$run/probe.sav")
+  fi
+  capped --max 24G --name "probe-$(basename "$run")" $py scripts/one.py --game "$game" --run "$run/P0" --ckpt "$ck" --follow "$run/pool/policy.pt" --frozen 1 --envs "$envs" --shards "$shards" --gpus "${GPUS:-1,2}" --device "${devices[1]}" \
+    --minutes "$minutes" --seed $([ -n "${SEED:-}" ] && echo $((SEED + 100)) || echo $((RANDOM * 32768 + RANDOM + 100))) "${probe_lin[@]}" --restart-every ${RESTART:-15} $([ "${CONTROL_TAPE:-1}" = 1 ] && echo --record-tape --tape-cap 6000) "${control_defaults[@]}" ${CONTROL_ARGS:-} > "$run/P0.log" 2>&1 &
+  pids+=($!)
+  until grep -q "Loading weights" "$run/P0.log" 2>/dev/null; do kill -0 $! ; sleep 2; done
+  sleep 8
+fi
 if [ "${TEACH:-0}" = 1 ]; then
   capped --max 16G --name "teach-$(basename "$run")" $py scripts/coach.py loop --run "$run" --minutes "$minutes" --device "${TEACH_DEVICE:-cuda:0}" ${TEACH_ARGS:-} > "$run/teach.log" 2>&1 &
   teacher=$!
@@ -76,7 +89,7 @@ wait $learner || status=1
 [ $status = 0 ]
 $py scripts/one_surgery.py --start "$ck" --end "$run/learn/net.pt" --tapes "$run"/pool/A*-* --device "${LEARNER:-cuda:0}" --out "$run/surgery.json" > /dev/null
 if [ "$game" = "sm64" ]; then
-  for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/summit.py "$a"; fi; done > "$run/ladder.jsonl"
+  for a in "$run"/A[0-9] "$run"/C[0-9] "$run"/P[0-9]; do if [ -d "$a" ]; then $py scripts/summit.py "$a"; fi; done > "$run/ladder.jsonl"
 elif [ "$game" = "doom" ]; then
   for a in "$run"/A[0-9] "$run"/C[0-9]; do if [ -d "$a" ]; then $py scripts/doom_eval.py "$a"; fi; done > "$run/doom_eval.jsonl"
 fi
