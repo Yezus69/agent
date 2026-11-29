@@ -37,7 +37,6 @@ class AgencyOutput(NamedTuple):
     dynamic_entity_score: torch.Tensor        # [N] in [0, 1]
     dynamic_entity_z: torch.Tensor            # [N] dimensionless autonomous-entity z-score
     has_dynamic_entity: torch.Tensor          # [N] bool
-    entity_u_bearing: torch.Tensor            # [N] horizontal screen bearing in [-1, 1]
     slot_interaction_surprise: torch.Tensor   # [N, M] per-slot autonomous/interaction residual
     slot_flow: torch.Tensor                   # [N, M] per-slot physical motion magnitude
     ego_pan: torch.Tensor                     # [N, 2] estimated global camera pan (pan_u, pan_v)
@@ -63,7 +62,6 @@ class AgencyConfig:
     flow_log_eps: float = 0.05      # Positive shift for log-flow transform `log(flow + eps)` (fixes right-skew ceiling)
     obstacle_z_thr: float = 0.85    # Dimensionless z-score threshold for flagging a blocked obstacle
     entity_z_thr: float = 1.45      # Dimensionless z-score threshold for `has_dynamic_entity`
-    bearing_temp: float = 3.0       # Softmax sharpness over standardized per-slot anomaly for `entity_u_bearing`
     wm_surp_weight: float = 0.70    # Blend weight on world-model autonomous surprise when provided
 
 
@@ -150,12 +148,10 @@ class CausalAgency(nn.Module):
            on `(tokens, coords, spread, action)` so slot-only callers (without raw `tok` grids)
            still get full static-obstacle vs free-motion separation!
       2. **Dynamic Interactive-Entity Detector (`dynamic_entity_score`, `has_dynamic_entity`,
-         `entity_u_bearing`, `slot_interaction_surprise`)**:
+         `slot_interaction_surprise`)**:
          - Combines per-slot decoupled motion/appearance surprise (excess over frame median across
            the M=16 `SpatialTokenizer` slots) and action-conditioned world-model surprise `wm_surp`
            (autonomous dynamics unexplained by the player's pad).
-         - Computes `entity_u_bearing in [-1, 1]` by attention-weighting slot coordinates `coords[..., 0]`
-           by each slot's decoupled autonomous surprise.
     """
 
     def __init__(
@@ -740,8 +736,8 @@ class CausalAgency(nn.Module):
         sd: torch.Tensor,
         pushing: torch.Tensor,
         update_stats: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Core per-transition computation returning `(obs_z, dyn_z, ent_u, slot_surp_out, slot_flow_out, ego_pan_out)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Core per-transition computation returning `(obs_z, dyn_z, slot_surp_out, slot_flow_out, ego_pan_out)`."""
         N = cur_tokens.shape[0]
         dev = cur_tokens.device
 
@@ -876,7 +872,7 @@ class CausalAgency(nn.Module):
         z0 = obs_z_raw.new_zeros(())
         obs_z = torch.where(active_push, obs_z_raw.clamp(-6.0, 6.0), z0)
 
-        # 4. Dimensionless dynamic interactive-entity z-score & horizontal screen bearing in [-1, 1]
+        # 4. Dimensionless dynamic interactive-entity z-score
         # Uses self-calibrated localized foreground slot-contrast `z_loc_s` (branchless fallback to
         # `z_slot_s` on legacy checkpoints where `has_loc_surp_stats == 0`), fused non-vetoingly with
         # the positive conjunction of autonomous WM surprise & visual anomaly (H6 universal, CUDA-Graph safe).
@@ -894,18 +890,12 @@ class CausalAgency(nn.Module):
 
         dyn_z = torch.where(valid, dyn_z_raw.clamp(-6.0, 6.0), z0)
 
-        # Entity bearing: scale-free softmax over per-slot autonomous anomaly weighted onto horizontal coords [-1, 1]
-        s_rel = (slot_surp_raw - slot_surp_raw.mean(dim=-1, keepdim=True)) / slot_surp_raw.std(dim=-1, keepdim=True).clamp(min=0.05)
-        w_b = F.softmax(s_rel * self.cfg.bearing_temp, dim=-1)  # [N, M]
-        ent_u = (w_b * cur_coords.float()[..., 0]).sum(dim=-1).clamp(-1.0, 1.0)
-        ent_u = torch.where(valid, ent_u, z0)
-
         # Mask transition-derived diagnostics cleanly on invalid/discontinuous ticks (first/unlit/paused)
         v_m = valid[:, None]
         slot_surp_out = torch.where(v_m, slot_surp_raw, z0)
         slot_flow_out = torch.where(v_m, slot_flow, z0)
         ego_pan_out = torch.where(v_m, ego_pan, z0)
-        return obs_z, dyn_z, ent_u, slot_surp_out, slot_flow_out, ego_pan_out
+        return obs_z, dyn_z, slot_surp_out, slot_flow_out, ego_pan_out
 
     @torch.no_grad()
     def step(
@@ -939,7 +929,7 @@ class CausalAgency(nn.Module):
         s_dir = self.stick_lut[pad[:, 0].long().clamp(0, self.stick_n - 1)]
         pushing = s_dir[:, 2] > 0.0
 
-        raw_obs_z, raw_dyn_z, ent_u, slot_surp_out, slot_flow_out, ego_pan_out = self._compute_raw(
+        raw_obs_z, raw_dyn_z, slot_surp_out, slot_flow_out, ego_pan_out = self._compute_raw(
             state.prev_tokens,
             state.prev_coords,
             state.prev_spread,
@@ -985,7 +975,6 @@ class CausalAgency(nn.Module):
             dynamic_entity_score=dyn_score,
             dynamic_entity_z=torch.where(valid, dyn_ema, z0),
             has_dynamic_entity=has_dyn,
-            entity_u_bearing=ent_u,
             slot_interaction_surprise=slot_surp_out,
             slot_flow=slot_flow_out,
             ego_pan=ego_pan_out,

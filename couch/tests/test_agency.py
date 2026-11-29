@@ -8,7 +8,7 @@ Tests enforce:
       and arbitrary `(H, W)` DINOv3 patch grid resolutions; zero hardcoded HUD coords or button names.
 - Adversarial falsifiers: exact 2D-FFT pan recovery & translational derotation separation,
   self-calibrated static-HUD downweighting, static-obstacle vs open-motion & deliberate-STILL/dark-reset
-  separation, localized dynamic-entity bearing & slot-surprise falsifiers, and self-supervised gradient flow.
+  separation, localized dynamic-entity & slot-surprise falsifiers, and self-supervised gradient flow.
 """
 
 from __future__ import annotations
@@ -124,7 +124,6 @@ def test_h6_dynamic_controller_and_resolution_invariance(stick_n, n_buttons, sti
             assert out.obstacle_score.shape == (N,) and torch.isfinite(out.obstacle_score).all()
             assert ((out.obstacle_score >= 0.0) & (out.obstacle_score <= 1.0)).all()
             assert out.dynamic_entity_score.shape == (N,) and ((out.dynamic_entity_score >= 0.0) & (out.dynamic_entity_score <= 1.0)).all()
-            assert out.entity_u_bearing.shape == (N,) and ((out.entity_u_bearing >= -1.0) & (out.entity_u_bearing <= 1.0)).all()
             assert out.blocked_dir.shape == (N, 2) and (out.blocked_dir.norm(dim=-1) <= 1.0 + 1e-5).all()
             assert out.slot_interaction_surprise.shape == (N, M)
             assert out.slot_flow.shape == (N, M)
@@ -255,14 +254,13 @@ def test_static_obstacle_vs_open_motion_still_and_discontinuity_falsifiers():
 
 
 # ---------------------------------------------------------------------------
-# 5. Dynamic Interactive-Entity & Screen-Bearing Falsifier
+# 5. Dynamic Interactive-Entity Falsifier
 # ---------------------------------------------------------------------------
 
 
-def test_dynamic_entity_bearing_and_slot_surprise_falsifier():
+def test_dynamic_entity_and_slot_surprise_falsifier():
     """Perturbing a single localized slot at u=+0.75 (right) vs u=-0.75 (left) MUST:
     - spike `dynamic_entity_score` and `has_dynamic_entity` above calm background;
-    - point `entity_u_bearing` strictly right (> +0.5) vs strictly left (< -0.5);
     - peak `slot_interaction_surprise` on the exact perturbed slot."""
     torch.manual_seed(11)
     N, M, D = 3, 16, 128
@@ -306,8 +304,6 @@ def test_dynamic_entity_bearing_and_slot_surprise_falsifier():
     assert float(out.dynamic_entity_score[0]) > float(out.dynamic_entity_score[2]) + 0.35
     assert float(out.dynamic_entity_score[1]) > float(out.dynamic_entity_score[2]) + 0.35
     assert bool(out.has_dynamic_entity[0]) and bool(out.has_dynamic_entity[1]) and not bool(out.has_dynamic_entity[2])
-    assert float(out.entity_u_bearing[0]) > 0.5, f"Expected right bearing > 0.5, got {out.entity_u_bearing[0]:.3f}"
-    assert float(out.entity_u_bearing[1]) < -0.5, f"Expected left bearing < -0.5, got {out.entity_u_bearing[1]:.3f}"
     assert int(out.slot_interaction_surprise[0].argmax().item()) == right_slot
     assert int(out.slot_interaction_surprise[1].argmax().item()) == left_slot
 

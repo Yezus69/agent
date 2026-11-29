@@ -24,7 +24,7 @@ from couch.configs import load as game_config
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
+    agc_clip_, agency_loss, cap_logits, follow, forecast_loss, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
 )
 
@@ -199,10 +199,6 @@ class Archive:
 
 def play(a):
     pool = Path(a.pool) if a.pool else None
-    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
     if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
     if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
@@ -239,19 +235,12 @@ def _play(a):
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
     rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
-    seen_init = s0.get("seen")
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
     action_mask = getattr(game, "ACTION_MASK", None)
-    if a.bold > 1 and (a.frozen or a.rt or (pool is None and not a.reader_from)):
-        raise SystemExit("--bold needs the fleet's count of play at each place (learning actors only)")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
-    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
     if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
     if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
@@ -266,12 +255,6 @@ def _play(a):
     if a.trials > 0 and (a.frozen or a.rt or pool is None):
         raise SystemExit("--trials is for learning actors only (H7: the trained agent plays its policy, never a move tried on purpose)")
     trials = Trials(game_config(a.game).get("moves", []), game.BUTTONS, n, stick_n, a.seed + 211, a.trials, PLACES) if a.trials > 0 else None
-    explorer = None
-    ep_mode = int(getattr(a, "epistemic_exp", 0))
-    if ep_mode:
-        from couch.agent.search import EpistemicExplorer, ExplorerConfig
-        exp_cfg = ExplorerConfig(entity_only=(ep_mode == 2), frontier_only=(ep_mode == 3))
-        explorer = EpistemicExplorer(net, n, cfg=exp_cfg, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
     agency_state = None
     agency_cg = None
     if getattr(net, "agency", None) is not None:
@@ -289,25 +272,21 @@ def _play(a):
     senses = game.Senses(n, dev)
     tape_root = pool if pool is not None else run / "tapes" if a.record_tape else None
     tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True, stick_n=stick_n, n_buttons=nb,
-                meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "bold": float(a.bold)}) if tape_root is not None else None
+                meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "bold": 1.0}) if tape_root is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
-    lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
+    lid, start, since = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     prev_tok = None
-    away = np.zeros(n, np.int64)
     ladder = Progress(n)
-    hot = heat(seen_init, a.bold) if a.bold > 1 and seen_init is not None else None
-    hot_rare = heat(seen_init, 2.0) if ep_mode == 3 and seen_init is not None else None
-    reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
+    reader = Reader(Path(a.pool) / "places", dev) if a.lookup and a.pool else None
     if reader is not None:
         reader.scan()
     th = TwoHot().to(dev) if a.plan > 0 else None
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
-    readable[1:rungs + 1] = not (a.pool or a.reader_from)
+    readable[1:rungs + 1] = not a.pool
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
     prev_ev = np.zeros((n, len(EVENTS)), np.float32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
-    prev_forced = np.zeros(n, bool)
     hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
@@ -456,11 +435,8 @@ def _play(a):
             tok, lit, sc = seen["tok"], seen["lit"], seen["sc"]
             if tape is not None:
                 tape.open(t)
-            btn_hist = np.where(prev_forced[:, None], 0.0, (prev_pad[:, 1:1 + nb] > 0).astype(np.float32))
+            btn_hist = (prev_pad[:, 1:1 + nb] > 0).astype(np.float32)
             hist = np.concatenate([hist[:, 1:], btn_hist[:, None, :]], 1)
-            blind = np.where(seen["unreadable"], blind + 1, 0)
-            stuck = (a.stuck > 0) & (blind >= a.stuck) & ~first_np
-            blind[stuck] = 0
             died = np.zeros(n, bool)
             for row, i in seen["deaths"]:
                 if row < start[i]:
@@ -507,9 +483,6 @@ def _play(a):
                 rst_h = torch.as_tensor(first_np | died, device=dev, dtype=torch.bool)
                 if rst_h.any():
                     thompson_head[rst_h] = torch.randint(0, thompson_k, (int(rst_h.sum()),), generator=gen, device=dev, dtype=torch.long)
-            away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
-            lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
-            stuck, away[lost] = stuck | lost, 0
             plan_sw_m = None
             if a.plan > 0:
                 plan_m = lit & ~paused_np & ~first_np
@@ -574,8 +547,6 @@ def _play(a):
                             plan_sw_m = np.zeros(n, bool)
                             plan_sw_m[hit.cpu().numpy()] = True
                         acc["wm_plan"] += int(need_sw.sum())
-            if hot is not None:
-                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if a.calm != 1.0:
                 lg = tempered(lg, torch.full((n,), a.calm, device=dev, dtype=lg.dtype), stick_n=net.stick_n, stick_scale=1.0)
             if a.sure > 0:
@@ -590,29 +561,11 @@ def _play(a):
             mu_play = probs(lg, net.floor, net.stick_n).cpu().numpy()
             if plan_sw_m is not None:
                 mu_play[plan_sw_m, net.na] = PLAN_SW
-            if explorer is not None:
-                fr_mask = (hot_rare[ladder.at] >= 1.70) if hot_rare is not None else None
-                hp, fresh, mu_play, exp_info = explorer.step(
-                    h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
-                    agency_info=agency_out, frontier_mask=fr_mask,
-                )
-                acc["ep_bursts"] += int(exp_info["active"].sum())
-                acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
-                if "detour_active" in exp_info:
-                    acc["ep_detours"] += int(exp_info["detour_active"].sum())
-                if "entity_probe_active" in exp_info:
-                    acc["ep_entity_probes"] += int(exp_info["entity_probe_active"].sum())
             opt = np.zeros(n, np.int8)
             if trials is not None and trials.moves:
-                hp, fresh, mu_play, opt = trials.step(lit & ~paused_np & ~first_np & ~stuck, ladder.at, prev_pad, hp, fresh, mu_play, net.na, DRAWN, HELD)
+                hp, fresh, mu_play, opt = trials.step(lit & ~paused_np & ~first_np, ladder.at, prev_pad, hp, fresh, mu_play, net.na, DRAWN, HELD)
                 acc["trials"] += int((opt > 0).sum())
-            s_mu_f = mu_play[:, net.na]
-            prev_forced = ((np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)) & (opt == 0)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
-            if stuck.any():
-                env.restart(stuck)
-                for i in np.flatnonzero(stuck):
-                    jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "off the way" if lost[i] else "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
             env.send(hp)
             for row, i, channel, amount in senses.late(t):
@@ -622,7 +575,7 @@ def _play(a):
             sent = env.submitted_sequences() if a.rt and tape is not None else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
-            received = ~env.dones() & ~stuck
+            received = ~env.dones()
             if a.rt:
                 received &= env.live() & ~env.late_actions()
                 lat = env.latency_ms()
@@ -640,35 +593,26 @@ def _play(a):
             acc["fresh"] += int(fresh.sum())
             t += 1
             now = time.time()
-            source = pool if pool is not None else Path(a.reader_from) if a.reader_from else None
-            if source is not None and now - t_load >= a.pub_every:
+            if pool is not None and now - t_load >= a.pub_every:
                 t_load = now
                 if reader is not None and reader.scan():
                     ladder.reset()
                     jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
-                f = source / "policy.pt"
+                f = pool / "policy.pt"
                 if f.exists() and f.stat().st_mtime_ns != pol_mt:
                     try:
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
-                        if pool is not None:
-                            net.load_state_dict(got["net"], strict=False)
-                            if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
-                                net.search.invalidate()
-                            pol_up = got["updates"]
-                        else:
-                            net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
+                        net.load_state_dict(got["net"], strict=False)
+                        if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
+                            net.search.invalidate()
+                        pol_up = got["updates"]
                         pol_mt = modified
                         if got.get("readable"):
                             readable[:] = False
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
                         if got.get("home") is not None:
                             home_ref = float(got["home"])
-                        if got.get("seen") is not None:
-                            if a.bold > 1:
-                                hot = heat(got["seen"], a.bold)
-                            if ep_mode == 3:
-                                hot_rare = heat(got["seen"], 2.0)
                         if trials is not None and got.get("trials") is not None:
                             trials.table = got["trials"]
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
@@ -684,8 +628,7 @@ def _play(a):
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
                        "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"],
-                       "wm_plan": acc["wm_plan"], "trials": acc["trials"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
-                       "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
+                       "wm_plan": acc["wm_plan"], "trials": acc["trials"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
                        "plan_explore": int(thompson_head is not None),
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
@@ -1221,15 +1164,10 @@ def args(argv=None):
     g.add_argument("--frozen", type=int, default=0)
     g.add_argument("--rt", type=int, default=0)
     g.add_argument("--record-tape", action="store_true")
-    g.add_argument("--reader-from", default="")
-    g.add_argument("--bold", type=float, default=1.0)
     g.add_argument("--lookup", type=int, default=1)
-    g.add_argument("--stuck", type=int, default=0)
-    g.add_argument("--lost", type=int, default=0)
     g.add_argument("--restart-every", type=float, default=0.0)
     g.add_argument("--lineage", default="")
     g.add_argument("--tape-cap", type=int, default=13500)
-    g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: 0=off, 1=full Mode1+Mode2 probes, 2=entity-only Mode2 probes (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
     g.add_argument("--plan-explore", type=int, default=0, help="learning actors only: 1 uses pure Osband Bootstrapped Thompson Sampling inside GumbelPlanner (H7 refused on frozen/rt)")
     g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")

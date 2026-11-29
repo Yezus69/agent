@@ -532,13 +532,6 @@ def effective_rank(mat, power=2):
     return float(torch.exp(-(p * p.clamp(min=1e-12).log()).sum()))
 
 
-def heat(seen, most):
-    on = np.asarray(seen, np.float64)[1:]
-    reach = np.r_[1.0, on[::-1].cumsum()[::-1] / max(on.sum(), 1.0)]
-    w = (reach + 0.002) ** -0.5
-    return 1.0 + (most - 1.0) * (w - w.min()) / max(w.max() - w.min(), 1e-9)
-
-
 def tempered(logits, temp, mask=None, stick_n=STICK, stick_scale=0.0):
     na = logits.shape[-1] - 1
     s = logits[..., :stick_n]
