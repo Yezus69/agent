@@ -172,8 +172,8 @@ What binds, in the order it binds (11-29 morning). Nothing below is built. Two f
 - **The learner must stop ruining the policy before any leg is worth running.** No net of the night was kept; the lineage's latest is leg 24's.
   - *First, the quasimetric module* (the fixed-pool rounds, and leg 9 live). One remedy is already read on a fixed pool and needs its leg: the critic, world
     and depth group at the trunk's rate (`--v-lr 1e-5`, an existing flag) kept the mountain for 1,700 updates (21 on the slope, 13 climbs). Run it live with
-    the probe, and read beside the probe whether the critics, the world model and the module still learn at that rate (the leg's own losses; `scripts/
-    one_surgery.py`). If they do not, the finer cuts, each read by the same 25-minute test (`tools/learner_alone.sh`, then `tools/frozen_play.sh`, both with
+    the probe. On the fixed pool those parts still improved their losses at that rate, about half as fast (critic loss 1.008 -> 0.985 against 1.004 -> 0.955 at
+    3e-4; the module's 20.3 -> 19.7 against 19.6 -> 19.2); a leg has to say whether that is enough (its own losses; `scripts/one_surgery.py`). If they do not, the finer cuts, each read by the same 25-minute test (`tools/learner_alone.sh`, then `tools/frozen_play.sh`, both with
     `CODE=` the tree under test) before a leg is spent: the module alone at the slow rate; the policy head reading a slow copy of what the module writes (its
     attempt memory and its tilt); what it writes into the state held to the leg's start network on every batch. It cannot simply stay frozen (leg 9): its goal
     knowledge would go stale. And ask what it earns: a start net played with the module's memory and tilt taken out says whether 1,627 lines pay for themselves.
