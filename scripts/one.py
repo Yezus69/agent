@@ -642,7 +642,7 @@ def _play(a, instrument=None):
                         award_writer.submit(save_award, body, at)
                         pending_awards.discard((body, at))
             if instrument is not None:
-                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p)
+                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p, events=ev_tick, died=died, reset=first_np)
             prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
