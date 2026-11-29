@@ -20,7 +20,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
-    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_REDRAW_BIAS, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, HORIZONS, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_REDRAW_BIAS, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
     Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
@@ -158,11 +158,19 @@ class RecordingWriter:
             job.result()
 
 
+def save_arrays(path, **arrays):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as stream:
+        np.savez(stream, **arrays)
+    tmp.replace(path)
+
+
 class Archive:
     def __init__(self, run, stride=10, size=96):
         self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride)
         self.buf, self.t0 = [], 0
         self.steps, self.step0 = [], 0
+        self.focus_buf, self.focus_ids, self.focus_body = [], [], 0
         self.writer = RecordingWriter()
         self.dir.mkdir(parents=True, exist_ok=True)
 
@@ -179,6 +187,32 @@ class Archive:
             buf, t0, self.buf = self.buf, self.t0, []
             self.writer.submit(self._write, buf, t0)
 
+    def detail(self, t, frames, stage, visible):
+        if self.stride == 1:
+            return None
+        horizon = HORIZONS[-1]
+        if t % horizon == 0:
+            order = (np.arange(len(frames)) + t // horizon) % len(frames)
+            score = np.where(visible, stage, -1)
+            self.focus_body = int(order[np.argmax(score[order])])
+        return frames[self.focus_body].copy()
+
+    def add_detail(self, t, frame, act, first):
+        if frame is None:
+            return
+        if not self.focus_buf:
+            self.focus_start = t
+        b = self.focus_body
+        self.focus_buf.append(([frame], act[b:b + 1].copy(), first[b:b + 1].copy()))
+        self.focus_ids.append(b)
+        if len(self.focus_buf) >= 600:
+            self.flush_detail()
+
+    def flush_detail(self):
+        if self.focus_buf:
+            buf, ids, self.focus_buf, self.focus_ids = self.focus_buf, self.focus_ids, [], []
+            self.writer.submit(self._write, buf, self.focus_start, ids)
+
     def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first, motion_response):
         if not self.steps:
             self.step0 = t
@@ -194,26 +228,33 @@ class Archive:
     def _write_decisions(self, rows, t0):
         names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first", "motion_response")
         arrays = {k: np.stack(x) for k, x in zip(names, zip(*rows, strict=True), strict=True)}
-        np.savez(self.dir / f"d{t0:08d}.npz", **arrays)
+        save_arrays(self.dir / f"d{t0:08d}.npz", **arrays)
 
     def counter(self, tick, frames, before, after):
         from PIL import Image
         for body in np.flatnonzero((after >= 0) & (after != before)):
             self.writer.submit(Image.fromarray(frames[body].copy()).save, self.dir / f"counter_b{body}_t{tick}_{before[body]}_to_{after[body]}.png")
 
-    def _write(self, buf, t0):
+    def _write(self, buf, t0, bodies=None):
         import cv2
         jp = [cv2.imencode(".jpg", f[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for row in buf for f in row[0]]
-        np.savez(self.dir / f"a{t0:08d}.npz", jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), act=np.stack([r[1] for r in buf]),
-                 first=np.stack([r[2] for r in buf]), n=len(buf[0][0]), stride=self.stride)
+        name = f"a{t0:08d}.npz" if bodies is None else f"f{t0:08d}.npz"
+        metadata = {"stride": self.stride} if bodies is None else {"stride": 1, "body": np.asarray(bodies, np.int32)}
+        save_arrays(self.dir / name, jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), act=np.stack([r[1] for r in buf]),
+                 first=np.stack([r[2] for r in buf]), n=len(buf[0][0]), **metadata)
 
     def close(self):
         self.flush()
         self.flush_decisions()
+        self.flush_detail()
         self.writer.close()
 
 
 def check_actor(a, instrument=None):
+    if (a.frozen or a.rt) and a.reader_from:
+        raise SystemExit("The external scene reader is for training only")
+    if a.rt and a.follow:
+        raise SystemExit("A real-time exam needs one fixed checkpoint")
     pool = Path(a.pool) if a.pool else None
     if instrument is not None and (a.frozen or a.rt or pool is None or a.epistemic_exp):
         raise SystemExit("A training instrument requires a pooled learning actor with exploration overrides disabled")
@@ -262,8 +303,8 @@ def _play(a, instrument=None):
         raise SystemExit(f"network controller ({net.stick_n}, {net.nb}) does not match game {a.game} ({stick_n}, {nb})")
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
-    rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
-    seen_init = s0.get("seen")
+    rungs = len(s0["ladder"][1]) if not a.frozen and s0.get("ladder") else PLACES
+    seen_init = None if a.frozen else s0.get("seen")
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
@@ -618,6 +659,7 @@ def _play(a, instrument=None):
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "off the way" if lost[i] else "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
+            detail = archive.detail(t, frames, ladder.at, lit & ~paused_np) if archive is not None else None
             env.send(hp)
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
@@ -634,6 +676,7 @@ def _play(a, instrument=None):
                 received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
             if archive is not None:
                 archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np, motion_response)
+                archive.add_detail(t, detail, applied, first_np)
             if tape is not None:
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
                           lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response)
@@ -668,6 +711,8 @@ def _play(a, instrument=None):
                     try:
                         modified = f.stat().st_mtime_ns
                         got = torch.load(f, map_location=dev, weights_only=False)
+                        if a.frozen:
+                            got = {"net": got["net"], "updates": got["updates"]}
                         if pool is not None or a.follow:
                             net.load_state_dict(got["net"], strict=False)
                             if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):

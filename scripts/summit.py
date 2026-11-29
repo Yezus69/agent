@@ -50,7 +50,7 @@ def exam_result(run, D, initial):
     run = Path(run)
     cfg = json.loads((run / "config.json").read_text())
     meta = json.loads((run / "meta.json").read_text())
-    if not (cfg["frozen"] and cfg["rt"]) or cfg.get("legacy_boot") or cfg.get("pool"):
+    if not (cfg["frozen"] and cfg["rt"]) or any(cfg.get(k) for k in ("legacy_boot", "pool", "follow", "reader_from", "hints", "training_instrument")):
         raise ValueError("the star exam requires frozen real-time play from power-on")
     ticks, bodies = D["level"].shape
     if (ticks, bodies) != (meta["ticks"], cfg["envs"]) or not (run / "telem/t00000000.npz").is_file():

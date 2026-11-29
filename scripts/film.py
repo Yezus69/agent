@@ -1,5 +1,4 @@
 import argparse
-import glob
 import io
 import json
 from pathlib import Path
@@ -12,31 +11,52 @@ def decode(jpg, off, i):
     return np.asarray(Image.open(io.BytesIO(jpg[off[i]:off[i + 1]].tobytes())).convert("RGB"))
 
 
-def frames(run, body, lo, hi):
-    out = []
-    for f in sorted(glob.glob(str(Path(run) / "archive" / "a*.npz"))):
-        t0 = int(Path(f).stem[1:])
+def frames(run, body, lo, hi, limit=None):
+    sources = {}
+    folder = Path(run) / "archive"
+    for f in sorted(folder.glob("a*.npz")) + sorted(folder.glob("f*.npz")):
+        t0 = int(f.stem[1:])
+        if t0 > hi:
+            continue
         with np.load(f) as z:
-            n, stride = int(z["n"]), int(z["stride"])
-            rows = len(z["act"])
-            if t0 + rows * stride < lo or t0 > hi:
+            n, stride, rows = int(z["n"]), int(z["stride"]), len(z["act"])
+            if t0 + (rows - 1) * stride < lo:
                 continue
-            jpg, off = z["jpg"], z["off"]
-            for r in range(rows):
-                t = t0 + r * stride
+            if "body" in z:
+                indices = np.flatnonzero(z["body"] == body)
+                slots = indices
+            elif 0 <= body < n:
+                indices = np.arange(rows)
+                slots = indices * n + body
+            else:
+                continue
+            for row, slot in zip(indices, slots, strict=True):
+                t = t0 + row * stride
                 if lo <= t <= hi:
-                    out.append((t, decode(jpg, off, r * n + body)))
-    return out
+                    sources[t] = (f, slot)
+    times = sorted(sources)
+    if limit and len(times) > limit:
+        times = [times[i] for i in np.linspace(0, len(times) - 1, limit).astype(int)]
+    groups = {}
+    for t in times:
+        f, slot = sources[t]
+        groups.setdefault(f, []).append((t, slot))
+    out = []
+    for f, rows in groups.items():
+        with np.load(f) as z:
+            jpg, off = z["jpg"], z["off"]
+            out.extend((t, decode(jpg, off, slot)) for t, slot in rows)
+    return sorted(out, key=lambda item: item[0])
 
 
 def sheet(shots, path, cols=8):
-    h, w = shots[0][1].shape[:2]
+    h, w = max((f.shape[:2] for _, f in shots), key=lambda size: size[1])
     img = Image.new("RGB", (cols * w, ((len(shots) + cols - 1) // cols) * (h + 14)))
     draw = ImageDraw.Draw(img)
     for i, (t, f) in enumerate(shots):
         x, y = (i % cols) * w, (i // cols) * (h + 14)
-        draw.text((x + 2, y + 1), f"{t / 10:.0f}s", fill=(255, 255, 0))
-        img.paste(Image.fromarray(f), (x, y + 14))
+        draw.text((x + 2, y + 1), f"{t / 10:.1f}s", fill=(255, 255, 0))
+        img.paste(Image.fromarray(f).resize((w, h)), (x, y + 14))
     img.save(path)
 
 
@@ -50,14 +70,14 @@ if __name__ == "__main__":
     p.add_argument("--scale", type=int, default=2)
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    shots = frames(a.run, a.body, a.lo, a.hi)
+    shots = frames(a.run, a.body, a.lo, a.hi, limit=None if a.out.endswith(".gif") else a.frames)
     if not shots:
         p.error("no archived frames in the requested interval")
     if a.out.endswith(".gif"):
-        ims = [Image.fromarray(f).resize((f.shape[1] * a.scale, f.shape[0] * a.scale), Image.NEAREST) for _, f in shots]
+        h, w = max((f.shape[:2] for _, f in shots), key=lambda size: size[1])
+        ims = [Image.fromarray(f).resize((w * a.scale, h * a.scale), Image.NEAREST) for _, f in shots]
         durations = [100 * (right[0] - left[0]) for left, right in zip(shots, shots[1:])]
         ims[0].save(a.out, save_all=True, append_images=ims[1:], duration=durations + [durations[-1] if durations else 100], loop=0)
     else:
-        idx = np.linspace(0, len(shots) - 1, min(a.frames, len(shots))).astype(int)
-        sheet([shots[i] for i in idx], a.out)
+        sheet(shots, a.out)
     print(json.dumps({"run": a.run, "body": a.body, "frames": len(shots), "out": a.out}))
