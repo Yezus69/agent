@@ -1104,21 +1104,8 @@ def learn(a):
                             if st_sb_pf:
                                 l_pf = l_pf + 0.25 * l_sb_pf
                                 st_pf |= st_sb_pf
-                    if pb is not None and updates % 20 == 0 and prefs.val_items:
-                        with torch.no_grad():
-                            v_accs, v_cnt = 0.0, 0
-                            for vi in range(0, len(prefs.val_items), 16):
-                                chunk = prefs.val_items[vi:vi + 16]
-                                L_v = min(min(len(it["tok_a"]) for it in chunk), min(len(it["tok_b"]) for it in chunk))
-                                vb_t = {k: torch.as_tensor(np.stack([it[k][-L_v:] for it in chunk])).to(dev, non_blocking=True)
-                                        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
-                                vb_t["y"] = torch.as_tensor(np.array([it["y"] for it in chunk], np.float32)).to(dev, non_blocking=True)
-                                vb_t["names"] = [it["name"] for it in chunk]
-                                v_accs += float(pref_loss(net, vb_t)[1]["pref_acc"]) * len(chunk)
-                                v_cnt += len(chunk)
-                            if v_cnt > 0:
-                                prefs.val_acc = v_accs / v_cnt
-                                st_pf["pref_val_acc"] = prefs.val_acc
+                    if pb is not None and updates % 20 == 0:
+                        st_pf.update(prefs.validate(net, dev))
                 loss = l_f + l_rl + l_pf + l_qm + l_ag
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)

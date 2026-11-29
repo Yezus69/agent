@@ -2352,17 +2352,21 @@ def agency_loss(net, h, bt, P, paused=None, spatial=None, calibrate=True, cal_ev
 
 class Prefs:
     def __init__(self, path):
-        self.dir, self.known, self.goal, self.train_items, self.val_items = Path(path), set(), None, [], []
-        self.val_acc = 0.0
+        self.dir = Path(path)
+        self.known, self.train_frames = set(), set()
+        self.train_items, self.held, self.val_items = [], [], []
+        self.goal, self.val_acc = None, 0.0
 
     def __len__(self):
         return len(self.train_items) + len(self.val_items)
 
     def scan(self, goal=None):
         if goal is not None and goal != self.goal:
-            self.goal, self.known, self.train_items, self.val_items, self.val_acc = goal, set(), [], [], 0.0
+            self.__init__(self.dir)
+            self.goal = goal
         if not self.dir.exists():
             return 0
+        added = False
         for f in sorted(self.dir.glob("*.npz")):
             if f.name in self.known or f.name.endswith(".tmp.npz"):
                 continue
@@ -2372,37 +2376,78 @@ class Prefs:
                         self.known.add(f.name)
                         continue
                     y = float(z["y"])
-                    if y == 0.0:
+                    if not y:
                         self.known.add(f.name)
                         continue
                     pa = int(z["place_a"]) if "place_a" in z.files else 0
                     pb = int(z["place_b"]) if "place_b" in z.files else 0
-                    if pa > 0 and pb > 0 and abs(pa - pb) > 3 and (pa - pb) * y < 0.0:
-                        self.known.add(f.name)
-                        continue
+                    source = str(z["source_run"]) if "source_run" in z.files else f.name
+                    held = int(hashlib.md5(source.encode()).hexdigest()[:8], 16) % 5 == 0
                     item = {k: np.asarray(z[k]) for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
-                    item["y"] = np.float32(y)
-                    item["name"] = f.name
+                    item.update(y=np.float32(y), name=f.name, group="unknown" if min(pa, pb) <= 0 else "within" if pa == pb else "cross")
             except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
                 continue
+            frames = {hashlib.blake2b(np.ascontiguousarray(frame), digest_size=12).digest() for k in ("tok_a", "tok_b") for frame in item[k]}
+            if held:
+                self.held.append((item, frames))
+            else:
+                self.train_frames.update(frames)
+                self.train_items.append(item)
             self.known.add(f.name)
-            h_val = int(hashlib.md5(f.name.encode()).hexdigest()[:8], 16) % 5 == 0
-            (self.val_items if h_val else self.train_items).append(item)
+            added = True
+        if added:
+            self.held = [(p, f) for p, f in self.held if f.isdisjoint(self.train_frames)]
+            old = [p["name"] for p in self.val_items]
+            self.val_items = []
+            seen = set()
+            for p, frames in sorted(self.held, key=lambda pair: pair[0]["name"]):
+                if frames.isdisjoint(seen):
+                    self.val_items.append(p)
+                    seen.update(frames)
+            if old != [p["name"] for p in self.val_items]:
+                self.val_acc = 0.0
         return len(self)
+
+    @staticmethod
+    def pack(picks):
+        L = min(min(len(p["tok_a"]), len(p["tok_b"])) for p in picks)
+        out = {k: np.stack([p[k][-L:] for p in picks]) for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b")}
+        out["y"] = np.array([p["y"] for p in picks], np.float32)
+        out["pair_id"] = np.array([int(hashlib.md5(p["name"].encode()).hexdigest()[:8], 16) for p in picks], np.int64)
+        return out
 
     def batch(self, rng, n=8, val=False):
         pool = self.val_items if val else self.train_items
         if not pool:
             return None
         idx = rng.integers(len(pool), size=min(n, len(pool))) if not val else np.arange(min(n, len(pool)))
-        picks = [pool[int(i)] for i in idx]
-        L = min(min(len(p["tok_a"]) for p in picks), min(len(p["tok_b"]) for p in picks))
-        out = {}
-        for k in ("tok_a", "pad_a", "sc_a", "first_a", "tok_b", "pad_b", "sc_b", "first_b"):
-            out[k] = np.stack([p[k][-L:] for p in picks])
-        out["y"] = np.array([p["y"] for p in picks], np.float32)
-        out["pair_id"] = np.array([int(hashlib.md5(str(p.get("name", f"pair-{i}")).encode()).hexdigest()[:8], 16) for i, p in enumerate(picks)], np.int64)
-        return out
+        return self.pack([pool[int(i)] for i in idx])
+
+    @torch.no_grad()
+    def validate(self, net, dev):
+        if not self.val_items:
+            return {"pref_val_n": 0}
+        head = net.pref_ens if net.pref_ens is not None else net.pref
+        training = head.training
+        head.eval()
+        correct = 0.0
+        stats = {"pref_val_n": len(self.val_items)}
+        try:
+            for key in ("within", "cross", "unknown"):
+                items = [p for p in self.val_items if p["group"] == key]
+                subtotal = 0.0
+                for i in range(0, len(items), 16):
+                    chunk = items[i:i + 16]
+                    batch = {k: torch.as_tensor(v, device=dev) for k, v in self.pack(chunk).items()}
+                    subtotal += pref_loss(net, batch)[1]["pref_acc"] * len(chunk)
+                stats[f"pref_val_{key}_n"] = len(items)
+                if items:
+                    stats[f"pref_val_{key}_acc"] = subtotal / len(items)
+                correct += subtotal
+        finally:
+            head.train(training)
+        self.val_acc = correct / len(self.val_items)
+        return stats | {"pref_val_acc": self.val_acc}
 
 
 def way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=None, n=16):

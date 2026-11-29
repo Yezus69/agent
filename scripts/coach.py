@@ -1963,6 +1963,7 @@ def prefs(a):
                 save(out / fname, tok_a=ca["tok"], pad_a=ca["pad"], sc_a=ca["sc"], first_a=ca["first"],
                      tok_b=cb["tok"], pad_b=cb["pad"], sc_b=cb["sc"], first_b=cb["first"],
                      y=np.float32(y), goal=goal["star"], why=e["why"], source=str(active_info["mode"]),
+                     source_run=str(run.resolve()), tick_a=np.int64(ca["t"]), tick_b=np.int64(cb["t"]),
                      std_p=np.float32(info["std_p"]), place_a=np.int16(ca["place"]), place_b=np.int16(cb["place"]))
                 saved += 1
         meta["saved"] = saved
