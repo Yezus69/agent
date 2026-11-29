@@ -15,6 +15,7 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
 fi
 exam_args=(${EXAM_ARGS:---plan 1.0 --goal-steer 0.35})
 echo "$(date +%F_%T) exam.sh game=$game ckpt=$ck seed=$seed args=${exam_args[*]} commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+git diff --binary HEAD -- couch scripts > "$run/changes_at_launch.patch"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 ~/venvs/gpu/bin/python - "$ck" "$run/weights.pt" <<'PYTHON'
 import sys

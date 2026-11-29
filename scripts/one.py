@@ -714,7 +714,8 @@ def _play(a, instrument=None):
                 archive.add_detail(t, detail, applied, first_np)
             if tape is not None:
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response, intent_record=intent_record, policy_record=policy_record)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response, intent_record=intent_record, policy_record=policy_record,
+                          intent_held=motor_state.forced_stay.cpu().numpy() if motor_state is not None else False, policy_epoch=pol_up)
                 for body, at in tuple(pending_awards):
                     if at < tape.ready()[body]:
                         award_writer.submit(save_award, body, at)

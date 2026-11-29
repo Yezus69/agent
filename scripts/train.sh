@@ -34,6 +34,7 @@ v7_args=(${V7_ARGS:-${V6_ARGS:---spatial 1 --quasimetric 1 --pref-ens 1 --search
 actor_defaults=(--plan 1.0 --plan-explore 1 --gumbel-scale 0.5 --epistemic-exp 3 --bold 2.5 --goal-steer 0.35)
 control_defaults=(--plan 1.0 --goal-steer 0.35)
 echo "$(date +%F_%T) train.sh game=$game ckpt=$ck minutes=$minutes actors=$actors v7=${v7_args[*]} learner: $* commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
+git diff --binary HEAD -- couch scripts > "$run/changes_at_launch.patch"
 export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
 control_models=()
 if [ -n "${CONTROL_CKPTS:-}" ]; then mapfile -t control_models <<< "$CONTROL_CKPTS"; fi
@@ -43,8 +44,10 @@ if [ "${#control_models[@]}" -gt 0 ] && [ "$controls" -ne "${#control_models[@]}
 fi
 capped --max 30G --name "learn-$(basename "$run")" $py scripts/one.py --learn 1 --game "$game" --run "$run/learn" --ckpt "$ck" --pool "$run/pool" --device "${LEARNER:-cuda:0}" --keep-min 15 "${v7_args[@]}" ${REPLAY:+--replay $REPLAY} "$@" > "$run/learn.log" 2>&1 &
 learner=$!
-until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 trap 'touch "$run"/A*/STOP "$run"/C*/STOP "$run"/P*/STOP "$run/learn/STOP" "$run/teach/STOP" 2>/dev/null || true' EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
+until [ -f "$run/pool/policy.pt" ]; do kill -0 $learner; sleep 2; done
 envs=${ENVS:-64}; shards=${SHARDS:-16}
 seed=${SEED:-$((RANDOM * 32768 + RANDOM))}
 pids=()

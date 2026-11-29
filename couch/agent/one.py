@@ -62,7 +62,8 @@ def fields_for(stick_n=STICK, n_buttons=NB, n_sc=NSC):
         "tok": ((*GRID, K), np.int8), "pad": ((1 + n_buttons,), np.uint8), "mu": ((na + 1,), np.float16),
         "m": ((NMEM,), np.float16), "sc": ((n_sc,), np.float16), "ev": ((len(EVENTS),), np.float16),
         "feedback": ((len(EVENTS),), np.float32), "attempt": ((), np.int32), "switch_p": ((), np.float16), "motion_response": ((), np.float16),
-        "intent": ((2,), np.int16), "intent_p": ((), np.float32), "intent_base": ((stick_n,), np.float16), "intent_x": ((1 + HORIZONS[-1] + stick_n,), np.float16),
+        "intent": ((2,), np.int16), "intent_p": ((), np.float32), "intent_base": ((stick_n,), np.float16), "intent_x": ((1 + HORIZONS[-1] + stick_n,), np.float16), "intent_held": ((), np.bool_),
+        "policy_epoch": ((), np.int64),
         "goal_choice": ((), np.int16), "goal_p": ((), np.float32), "goal_gain": ((), np.float32), "plan_shift": ((na + 1,), np.float16),
         "since": ((), np.uint8), "lid": ((), np.int32), "first": ((), np.bool_), "lit": ((), np.bool_),
         "fresh": ((), np.bool_), "cut": ((), np.bool_), "ok": ((), np.bool_), "went": ((), np.float16),
@@ -951,6 +952,7 @@ class MotorIntent:
         base = probs(logits, net.floor, net.stick_n)[:, :net.stick_n]
         p = net.intent_logp(motor[1], x, base).exp()
         free = valid & (self.remaining == 0)
+        self.forced_stay = valid & (self.remaining > 0) & (self.pair[:, 1] == 0)
         lock = torch.zeros_like(free)
         if option_hook is not None:
             p, lock = option_hook(p, old, free)
@@ -2721,7 +2723,7 @@ class Tape:
                 self.ev = None
                 self.old = [np.load(os.path.join(self.path, name), mmap_mode="r") if os.path.exists(os.path.join(self.path, name)) else None for name in ("won.npy", "screen.npy")]
             else:
-                value = np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k == "attempt" else 0
+                value = np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k in ("attempt", "policy_epoch") else 0
                 setattr(self, k, np.broadcast_to(np.array(value, dtype=dt), (self.c, self.n) + shape))
         self.head = np.lib.format.open_memmap(os.path.join(self.path, "head.npy"), mode="w+" if create else "r", dtype=np.int64, shape=(1 + n,) if create else None)
         if self.meta.get("closed") and not os.path.isfile(os.path.join(self.path, "attempt.npy")):
@@ -2809,7 +2811,7 @@ class Tape:
             self.went[a % self.c, i] = np.float16(float(self.went[a % self.c, i]) - gain)
         return max(gain, 0.0)
 
-    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0, feedback=0.0, attempt=-1, switch_p=np.nan, motion_response=np.nan, intent_record=None, policy_record=None):
+    def fill(self, t, tok, pad, mu, m, sc, first, lit, fresh, lid, since, received, settled=None, went=0.0, rung=0, top=0, feedback=0.0, attempt=-1, switch_p=np.nan, motion_response=np.nan, intent_record=None, policy_record=None, intent_held=False, policy_epoch=-1):
         k = t % self.c
         self.feedback[k], self.attempt[k], self.switch_p[k], self.motion_response[k] = feedback, attempt, switch_p, motion_response
         if intent_record is not None:
@@ -2817,6 +2819,7 @@ class Tape:
         else:
             self.intent[k], self.intent_p[k] = 0, 0
         self.goal_choice[k], self.goal_p[k], self.goal_gain[k], self.plan_shift[k] = policy_record if policy_record is not None else (0, 0, 0, np.nan)
+        self.intent_held[k], self.policy_epoch[k] = intent_held, policy_epoch
         self.went[k], self.rung[k], self.top[k] = went, rung, top
         self.ok[k] &= received
         self.tok[k], self.pad[k], self.mu[k], self.m[k], self.sc[k], self.first[k], self.lit[k], self.fresh[k], self.lid[k], self.since[k] = tok, pad, mu, m, sc, first, lit, fresh, lid, since
@@ -2834,11 +2837,11 @@ def left_pad(win, L, still_cell=STILL, incoming_pad=None, left=None):
         if k in out:
             continue
         fill = np.repeat(v[:1], n, 0)
-        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top", "feedback", "intent", "intent_p", "intent_base", "intent_x", "goal_choice", "goal_p", "goal_gain"):
+        if k in ("lit", "ok", "fresh", "first", "went", "rung", "top", "feedback", "intent", "intent_p", "intent_base", "intent_x", "intent_held", "goal_choice", "goal_p", "goal_gain"):
             fill[:] = 0
         elif k == "cut":
             fill[:] = True
-        elif k in ("lid", "attempt"):
+        elif k in ("lid", "attempt", "policy_epoch"):
             fill[:] = -1
         elif k in ("ev", "mu", "switch_p", "motion_response", "plan_shift"):
             fill[:] = np.nan
@@ -2987,7 +2990,7 @@ class Kept:
         with np.load(files[rng.integers(len(files)) if odds is None else rng.choice(len(files), p=odds)]) as z:
             nb = int(z["pad"].shape[-1]) - 1 if "pad" in z.files else self.nb
             flds = fields_for(self.stick_n, nb, self.n_sc)
-            clip = {k: z[k] if k in z.files else np.full((len(z["lit"]),) + flds[k][0], np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k == "attempt" else 0, flds[k][1]) for k in flds}
+            clip = {k: z[k] if k in z.files else np.full((len(z["lit"]),) + flds[k][0], np.nan if k in ("mu", "switch_p", "motion_response", "plan_shift") else -1 if k in ("attempt", "policy_epoch") else 0, flds[k][1]) for k in flds}
             pg, bold = bool(z["pg"]), np.float32(z["bold"]) if "bold" in z.files else np.float32(1.0)
             incoming_pad = z["initial_incoming_pad"] if "initial_incoming_pad" in z.files else None
             burn = int(z["replay_burn"]) if "replay_burn" in z.files else None

@@ -40,6 +40,8 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     v_by_s = {k: [] for k in STREAMS}
     h_chunks, pi_hids, v_hids = [], [], {k: [] for k in STREAMS}
     response_delta = []
+    intent_delta = []
+    choice_count = supported_adjustments = 0
     n = 0
     for i in range(batches):
         picks = pick_windows(tapes, rng, B, T, P)
@@ -51,11 +53,25 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
             h, views, prop, sp = unroll(end, bt, P, views=True, return_prop=True, return_spatial=True)
             h_chunks.append(h[:, P:P + T:4].float().reshape(-1, end.d).cpu())
             q = parts(end, th, bt, h.float(), P, prices, gamma, prop=prop, spatial=sp, return_hids=True)
+            now = slice(P, P + T)
+            valid = q["valid"] & q["f"]
+            sp_now = None if sp is None else tuple(x[:, now] if x is not None else None for x in sp)
+            if "plan_shift" in bt:
+                supported_adjustments += int((valid & bt["plan_shift"][:, now, -1].isfinite()).sum())
+            if end.intent_gain is not None and "intent" in bt:
+                choice_count += int((valid & (bt["intent_p"][:, now] > 0)).sum())
+                selected = bt["intent"][:, now, 1].long()
+                active = valid & (selected > 0)
+                if active.any():
+                    stay = window_action(end, {k: v for k, v in bt.items() if k != "intent"}, P, h[:, now], prop[:, now], sp_now)
+                    commands = (selected[active] - 1)[:, None]
+                    picked = policy(q["lg"][active], end.floor, end.stick_n)[0].gather(1, commands)
+                    prior = policy(stay[active], end.floor, end.stick_n)[0].gather(1, commands)
+                    intent_delta.append((picked - prior).cpu())
             if "motion_response" in bt:
                 sensed = bt["motion_response"][:, P:P + T]
                 observed = sensed.isfinite() & q["valid"] & q["f"]
                 if observed.any():
-                    sp_now = None if sp is None else tuple(x[:, P:P + T] if x is not None else None for x in sp)
                     blind = window_action(end, bt, P, h[:, P:P + T], prop[:, P:P + T], sp_now, feedback=False)
                     previous = bt["pad"][:, P - 1:P + T - 1, :1].long()
                     p = policy(q["lg"], end.floor, end.stick_n)[0].gather(-1, previous)
@@ -126,6 +142,11 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
     out["policy"] = {"decisions": len(cat["taped"]), "kl_from_taped": round(float(cat["taped"].mean()), 5), "kl_from_taped_p95": round(float(cat["taped"].quantile(0.95)), 5),
                      "stick_entropy": round(float(cat["ent"].mean()), 4), "switch": round(float(cat["sw"].mean()), 4),
                      "btn_mean": round(float(cat["btn_m"].mean()), 4), "btn_max": round(float(cat["btn_max"].mean()), 4)}
+    out["policy"]["recorded_search_adjustments"] = supported_adjustments
+    if end.intent_gain is not None:
+        delta = torch.cat(intent_delta) if intent_delta else torch.empty(0)
+        out["policy"]["intention"] = {"observed_choices": choice_count, "active_ticks": delta.numel(),
+                                     "alternative_probability_delta": float(delta.mean()) if delta.numel() else None}
     if response_delta:
         response, delta = torch.cat(response_delta, 1)
         low = response <= response.median()
