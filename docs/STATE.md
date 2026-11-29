@@ -8,8 +8,8 @@ there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold ev
 
 **Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
 0 King stars, 0 grabs of the King; no network was kept, the lineage's latest is still leg 24's (`runs/lab/One-v7/20261127/leg24/learn/net.pt`). What binds is
-the learner: it ruins the policy the exam plays within half an hour, through one module (the quasimetric) and, less, through its running statistics; both
-are located and neither is fixed. Disk: 36 GB free and a leg writes 30-48 GB, so no leg can launch until the owner frees space.**
+the learner: it ruins the policy the exam plays within half an hour, through one module's training (the quasimetric) and, less, through three running numbers
+of the planner's value scale; both are located, one remedy held on a fixed pool (the module's group at the trunk's learning rate), and neither is fixed. Disk: 36 GB free and a leg writes 30-48 GB, so no leg can launch until the owner frees space.**
 The night's owner brief (D093): unify and upgrade, reduce complexity, merge the useful learnings into core, Star 1, play a person could not tell from a person's.
 What stands, each line measured by the session that wrote it (telemetry for evaluation only):
 - **The tree is 22% smaller and plays the same.** `couch/agent` + `scripts/one.py` + `train.sh`: 15,588 -> 12,077 lines (tests 10,830 -> 9,391). Tier 1
@@ -82,15 +82,19 @@ What stands, each line measured by the session that wrote it (telemetry for eval
   - *Weights and statistics, closed by play* (`close/NOTE.txt`; each a learner's trained weights with the start net's statistics, 3,600 frozen ticks; course
     visits / on the slope / climbs, the start net 49 / 27 / 13): leg 9's minute-60 weights (module untrained, an hour of the fleet's learning): 55 / 31 / 11.
     The fixed-pool run with the module untrained: 54 / 25 / 11 (with the learner's own statistics it had 54 / 15 / 5). Leg 6's minute-30 weights (module
-    trained): 13 / 1 / 0. Two faults, then: training the quasimetric module ruins the weights; the learner's running statistics, as a set (57 of the net's 67 buffers differ after
-    half an hour: the planner's value scale, the agency module's estimates, return scales; which of them does it was not separated), take about half of the
+    trained): 13 / 1 / 0. Two faults, then: training the quasimetric module ruins the weights; the learner's running statistics (of the 57 buffers that differ after half an hour,
+    the planner's value scale: next line) take about half of the
     mountain from the first minute of a leg, weights untouched.
-  - *Seen on the way, not tested:* the learner's dormant-unit recycling (`recycle_dormant`, every 500 updates) zeroes the output weights of hidden units whose
-    MEAN activation over the last 40 s of batches is low; a unit that fires only in a rare place qualifies. It reset 18 and 13 of the policy head's 512 units
-    in ruined legs 5 and 6, 4 and 3 in legs 21 and 22.
-  - *Neon's own legs were never read this way.* Legs 21-22, the last he kept, ran both actors without `--bold` and the explorer; `--epistemic-exp 3 --bold 2.5`
-    came with leg 23 (his regression leg, R1037) and leg 24 ran 16 minutes. Leg 21's end net frozen (leg 22's C0, another session) climbed above 2,000 1.4-1.9
-    times a body-hour against its start's 2.3-2.5 with course visits level.
+  - *A third round on existing flags* (same method): the critic, world and depth group at the trunk's learning rate (`--v-lr 1e-5` instead of 3e-4): 21 on the
+    slope and 13 climbs, the start net's own 13. The dormant-unit recycling off (`--redo-every 0`): 9 on the slope, 5 climbs: it is not what loses the
+    mountain (it had reset 18 and 13 of the policy head's 512 units in ruined legs 5 and 6, 4 and 3 in legs 21 and 22). Nothing frozen again, another seed:
+    1 on the slope, 1 climb: the two unfrozen runs (8 and 1 on the slope) are the noise of one run. All nine by the slope: module untrained or slow 21, 15,
+    21; module trained at 3e-4: 8, 1, 9, 9, 2, 0; the start net 27.
+  - *Which statistics* (`bufsplit/NOTE.txt`; the start net's weights with one group of leg 6's minute-30 buffers; visits / on the slope / climbs, the start net 49
+    / 27 / 13, all of the buffers 45 / 16 / 9): the planner's value scale alone (`search.q_ens.q_p5`, `q_p95`, `g_ref`: three numbers, a running P5-P95 of the
+    batch's Q targets at 0.02 an update, in which the planner's pessimism is measured): 42 / 16 / 8. The agency module's 28 estimates alone: 53 / 25 / 14
+    (they change how often bodies touch the wall, not the climb). The rest (return scales, plasticity counters): the start net to the count. A frozen play
+    repeats exactly, so these differences are the swapped numbers' doing.
 - **Why the fleet learns slowly (legs 16-24, 1,336-1,603 body-hours).**
   - *Its variety is inconsequential.* Held out by leg, the frame 1.6 s ahead tells 0.010 nats about the pad pressed beyond the odds it was drawn from
     (0.051 at 0.4 s, 0.001 at 6.4 s; base 0.86 nats a tick; `bench/goal1.json`). A learner that credits consequences has almost none to credit; a hindsight
@@ -166,17 +170,19 @@ bodies play, a learner trains every part from their tapes and publishes the netw
 
 What binds, in the order it binds (11-29 morning). Nothing below is built. Two faults of the learner are located and neither is fixed.
 - **The learner must stop ruining the policy before any leg is worth running.** No net of the night was kept; the lineage's latest is leg 24's.
-  - *First, the quasimetric module* (the bisect on a fixed pool, and leg 9 live). It cannot simply stay frozen: its goal knowledge would go stale. Candidates, each a 25-minute test by the fixed-pool
-    test (`tools/learner_alone.sh`, then `tools/frozen_play.sh`, both with `CODE=` the tree under test; 3,600 frozen ticks) before a leg is spent on it: the
-    policy head reads a slow copy of what the module writes (its attempt memory and its tilt) while the fast copy trains; or the module learns at the trunk's
-    rate (1e-5, not 3e-4); or what it writes into the state is held to the leg's start network on every batch, as the head's own output is. And ask what it
-    earns: a start net played with the module's memory and tilt taken out says whether 1,627 lines and the goal steer pay for themselves at play.
-  - *Second, the learner's running statistics.* As a set they take about half of the mountain from weights that are otherwise sound (the same weights: 15 on the
-    slope and 5 climbs with a learner's buffers, 25 and 11 with the start net's; `close/NOTE.txt`), from the first minute of a leg. Which buffers do it is the
-    first thing to separate (`tools/buf_build.py` by group: the planner's value scale, the agency module's 28 estimates, the return scales). The exam's stack
-    should play with the statistics its weights were trained with, or with slow ones.
-  - *Third, dormant-unit recycling*: `--redo-every 0` under the same bisect says whether zeroing units with a low mean activation erases what the body does in
-    rare places.
+  - *First, the quasimetric module* (the fixed-pool rounds, and leg 9 live). One remedy is already read on a fixed pool and needs its leg: the critic, world
+    and depth group at the trunk's rate (`--v-lr 1e-5`, an existing flag) kept the mountain for 1,700 updates (21 on the slope, 13 climbs). Run it live with
+    the probe, and read beside the probe whether the critics, the world model and the module still learn at that rate (the leg's own losses; `scripts/
+    one_surgery.py`). If they do not, the finer cuts, each read by the same 25-minute test (`tools/learner_alone.sh`, then `tools/frozen_play.sh`, both with
+    `CODE=` the tree under test) before a leg is spent: the module alone at the slow rate; the policy head reading a slow copy of what the module writes (its
+    attempt memory and its tilt); what it writes into the state held to the leg's start network on every batch. It cannot simply stay frozen (leg 9): its goal
+    knowledge would go stale. And ask what it earns: a start net played with the module's memory and tilt taken out says whether 1,627 lines pay for themselves.
+  - *Second, the planner's value scale.* Three running numbers (`search.q_ens.q_p5`, `q_p95`, `g_ref`), re-fitted to the batch at 0.02 an update, take about
+    half of the mountain from sound weights from the first minute of a leg (the same weights: 16 on the slope and 8 climbs with a learner's three numbers, 27
+    and 13 with the start net's; `bufsplit/NOTE.txt`). The exam's planner should measure its pessimism in a scale that does not follow the last 40 seconds of
+    batches: a slow average, or the scale saved with the weights the policy was trained with. Read a change by `tools/frozen_play.sh` alone: six minutes.
+  - *Not it:* dormant-unit recycling (`--redo-every 0` lost the mountain all the same), the policy head's own updates, the planner's Q ensemble's weights, the
+    world model, the agency module's estimates, an empty pool, the actor flags.
   - *The start-net price* is not the cause (leg 7) but is not a tether either: an Adam-stepped sigmoid that saturates and avalanches. A constant is on
     branch `v9-hold`; a learner started from nothing would need it off.
 - **Every leg carries the probe, and a net is kept only if P0 is not below C0 over its counted cycles** (counts quoted, the mountain funnel beside the course
