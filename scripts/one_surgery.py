@@ -56,7 +56,7 @@ def read(end, tapes, dev, start=None, batches=16, B=8, T=192, P=448, prices=PRIC
             for arm in f:
                 st = forecast_loss(end, h, bt, P, gen=torch.Generator(device=dev).manual_seed(seed * 1000 + i),
                                    shuffle=arm == "shuffled", views=views, prop=prop, r_streams=q["r_streams"],
-                                   v_scalar=q["v_scalar"], spatial=sp)[1]
+                                   v_streams=q["v"], spatial=sp)[1]
                 if arm == "true":
                     for dk in ("act_acc", "rr_loss", "sp_loss", "sp_mi", "wm_q_loss"):
                         if dk in st:

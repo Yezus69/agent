@@ -360,15 +360,15 @@ def _play(a):
         with torch.no_grad():
             hf = h.float()
             if reader is not None:
-                soft, off, sim, paused = reader.read(tok, return_paused=True)
-                return hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy()
+                soft, off, sim, paused, belief = reader.read(tok, return_paused=True, distribution=True)
+                return hf, m, was, torch.stack([soft, off, sim]).cpu().numpy(), paused.cpu().numpy(), belief
             if getattr(net, "where", None) is None:
                 z = np.zeros(n, np.float32)
-                return hf, m, was, np.stack([z, np.ones_like(z), z]), np.zeros(n, bool)
+                return hf, m, was, np.stack([z, np.ones_like(z), z]), np.zeros(n, bool), None
             odds = net.where(tok).float().masked_fill(~(readable | (torch.arange(PLACES, device=dev) == 0)), -float("inf")).softmax(-1)
             way = odds * readable
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
-            return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool)
+            return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool), odds
 
     def think_act(hf, ef, held, pad, sc_t):
         nonlocal active_goal
@@ -481,7 +481,7 @@ def _play(a):
             sc_t = torch.as_tensor(sc, device=dev)
             first_t = torch.as_tensor(first, device=dev, dtype=torch.bool)
             lit_t = torch.as_tensor(lit, device=dev, dtype=torch.bool)
-            h_now, mem, m_in, read, paused_np = think_trunk(
+            h_now, mem, m_in, read, paused_np, belief = think_trunk(
                 tok, pad_t, sc_t, first_t,
                 ev_prev=torch.as_tensor(prev_ev, device=dev), died=torch.as_tensor(died, device=dev),
             )
@@ -543,7 +543,7 @@ def _play(a):
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if hints is not None:
-                h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
+                h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np, belief)
                 lg = lg + h_bias.to(lg.dtype)
                 acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
@@ -1004,8 +1004,9 @@ def learn(a):
                         action_mask=action_mask, spo_eps=a.spo_eps, btn_rest_min=a.btn_rest_min, return_q=True,
                     )
                     l_f, st, wm_std_win = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop,
-                                                        r_streams=q_out["r_streams"], v_scalar=q_out["v_scalar"], spatial=sp, return_wm_std=True)
-                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, lg=q_out["lg"], adv=q_out.get("adv_eff")) if net.quasimetric is not None else (0.0, {})
+                                                        r_streams=q_out["r_streams"], v_streams=q_out["v"], spatial=sp, return_wm_std=True)
+                    realized = q_out["r_streams"]["obj"] + q_out["r_streams"]["surv"] + eff_prices["place"] * q_out["went"]
+                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, rewards=realized) if net.quasimetric is not None else (0.0, {})
                     l_ag, st_ag = agency_loss(net, h, bt, P, paused=paused, spatial=sp) if getattr(net, "agency", None) is not None else (0.0, {})
                     pb = prefs.batch(rng, 6)
                     if pb is not None:

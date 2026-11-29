@@ -39,6 +39,7 @@ from couch.agent.one import (
     NB as DEFAULT_NB,
     OUTCOMES,
     ROLL as DEFAULT_ROLL,
+    STREAMS,
     STICK as DEFAULT_STICK,
     STILL as DEFAULT_STILL,
     guessed,
@@ -178,11 +179,12 @@ class FusedMLP(nn.Module):
             self.w2.normal_(0.0, s2)
             self.b2.zero_()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [M, in_dim] -> [M, K, out_dim]
+    def hidden(self, x: torch.Tensor) -> torch.Tensor:
         xk = x.unsqueeze(0).expand(self.k, -1, -1)
-        h = F.silu(torch.bmm(xk, self.w1) + self.b1)
-        return (torch.bmm(h, self.w2) + self.b2).transpose(0, 1)
+        return F.silu(torch.bmm(xk, self.w1) + self.b1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (torch.bmm(self.hidden(x), self.w2) + self.b2).transpose(0, 1)
 
 
 class EpistemicQEnsemble(nn.Module):
@@ -217,11 +219,19 @@ class EpistemicQEnsemble(nn.Module):
         in_d = 2 * self.r_dim
         self.ens = FusedMLP(in_d, hidden, 2, k_heads=self.k_heads)
         self.pri = FusedMLP(in_d, prior_hidden, 2, k_heads=self.k_heads)
+        self.stream_w = nn.Parameter(torch.zeros(self.k_heads, hidden, 2 * (len(STREAMS) - 1)))
+        self.stream_b = nn.Parameter(torch.zeros(self.k_heads, 1, 2 * (len(STREAMS) - 1)))
         for p in self.pri.parameters():
             p.requires_grad_(False)
         self.register_buffer("q_p5", torch.tensor(-0.5))
         self.register_buffer("q_p95", torch.tensor(0.5))
         self.register_buffer("g_ref", torch.tensor(0.15))
+
+    def _load_from_state_dict(self, state, prefix, *args):
+        if prefix + "ens.w2" in state and prefix + "stream_w" not in state and prefix + "stream_b" not in state:
+            state[prefix + "stream_w"] = torch.zeros_like(self.stream_w)
+            state[prefix + "stream_b"] = torch.zeros_like(self.stream_b)
+        super()._load_from_state_dict(state, prefix, *args)
 
     @property
     def value_scale(self) -> torch.Tensor:
@@ -231,10 +241,22 @@ class EpistemicQEnsemble(nn.Module):
     def features(self, s_k: torch.Tensor, s_0: torch.Tensor) -> torch.Tensor:
         return torch.cat([self.n_s(s_k.float()), self.n_d((s_k - s_0).float())], dim=-1)
 
-    def forward(self, s_k: torch.Tensor, s_0: torch.Tensor) -> torch.Tensor:
-        """Returns `[M, K, 2]` predicting `(r_cum, v_adv)` per head."""
+    def streams(self, s_k: torch.Tensor, s_0: torch.Tensor) -> torch.Tensor:
         x = self.features(s_k, s_0)
-        return self.ens(x) + self.prior_scale * self.pri(x)
+        hidden = self.ens.hidden(x)
+        extra = (torch.bmm(hidden, self.stream_w) + self.stream_b).transpose(0, 1)
+        base = (torch.bmm(hidden, self.ens.w2) + self.ens.b2).transpose(0, 1) + self.prior_scale * self.pri(x)
+        return torch.cat([extra, base], -1).unflatten(-1, (len(STREAMS), 2))
+
+    def forward(self, s_k: torch.Tensor, s_0: torch.Tensor) -> torch.Tensor:
+        return self.streams(s_k, s_0).sum(-2)
+
+    def target_loss(self, s_k, s_0, target, scale, gen=None, bootstrap_p=0.75):
+        pred = self.streams(s_k.detach(), s_0.detach()) if target.shape[-2] == len(STREAMS) else self(s_k.detach(), s_0.detach()).unsqueeze(-2)
+        known = target.isfinite()
+        mask = (torch.rand(pred.shape[:2], device=pred.device, generator=gen) < bootstrap_p)[:, :, None, None] & known[:, None]
+        error = (pred.float() - target.masked_fill(~known, 0)[:, None]).square() / (2 * scale)
+        return ((error * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)).sum()
 
     def update_stats(self, q_targets: torch.Tensor, guess_std: torch.Tensor | None = None, ema: float = 0.02) -> None:
         with torch.no_grad():
@@ -251,10 +273,12 @@ class EpistemicQEnsemble(nn.Module):
         """Fuse `ens` and `prior_scale * pri` into ONE single batched MLP `(w1, b1, w2, b2)` for RT bf16."""
         w1 = torch.cat([self.ens.w1, self.pri.w1], dim=-1).to(device=device, dtype=dtype).contiguous()
         b1 = torch.cat([self.ens.b1, self.pri.b1], dim=-1).to(device=device, dtype=dtype).contiguous()
-        w2 = torch.cat([self.ens.w2, self.prior_scale * self.pri.w2], dim=1).to(
+        ew = self.ens.w2 + self.stream_w.unflatten(-1, (len(STREAMS) - 1, 2)).sum(-2)
+        eb = self.ens.b2 + self.stream_b.unflatten(-1, (len(STREAMS) - 1, 2)).sum(-2)
+        w2 = torch.cat([ew, self.prior_scale * self.pri.w2], dim=1).to(
             device=device, dtype=dtype
         ).contiguous()
-        b2 = (self.ens.b2 + self.prior_scale * self.pri.b2).to(device=device, dtype=dtype).contiguous()
+        b2 = (eb + self.prior_scale * self.pri.b2).to(device=device, dtype=dtype).contiguous()
         return w1, b1, w2, b2
 
     def score(
@@ -1345,10 +1369,10 @@ def world_model_calibration_loss(
     h_mid: torch.Tensor,
     h_end: torch.Tensor,
     pads: torch.Tensor,
-    r_cum_mid: torch.Tensor,
-    v_adv_mid: torch.Tensor,
-    r_cum_end: torch.Tensor,
-    v_adv_end: torch.Tensor,
+    r_cum_mid: torch.Tensor | None = None,
+    v_adv_mid: torch.Tensor | None = None,
+    r_cum_end: torch.Tensor | None = None,
+    v_adv_end: torch.Tensor | None = None,
     out_targets: torch.Tensor | None = None,
     *,
     roll_init: dict[str, torch.Tensor] | None = None,
@@ -1360,6 +1384,7 @@ def world_model_calibration_loss(
     e_mid: torch.Tensor | None = None,
     e_end: torch.Tensor | None = None,
     mid_h: int | None = None,
+    end_return: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     dev = h_anc.device
     M, H = pads.shape[:2]
@@ -1459,31 +1484,22 @@ def world_model_calibration_loss(
     g_pred = guessed(net, s_end.detach().float())
     l_guess = ((g_pred - turned[:, None]).square().mean(-1) * bmask_g).sum() / bmask_g.sum().clamp(min=1.0)
 
-    bmask_q = (torch.rand(M, q_ens.k_heads, device=dev, generator=gen) < bootstrap_p).float()
-    p_mid = q_ens(s_mid.detach(), s0.detach())
-    p_end = q_ens(s_end.detach(), s0.detach())
-    rm_t = r_cum_mid[:, None].expand(-1, q_ens.k_heads)
-    vm_t = v_adv_mid[:, None].expand(-1, q_ens.k_heads)
-    re_t = r_cum_end[:, None].expand(-1, q_ens.k_heads)
-    ve_t = v_adv_end[:, None].expand(-1, q_ens.k_heads)
-    l_q_full = (
-        F.smooth_l1_loss(p_mid[..., 0], rm_t, reduction="none")
-        + F.smooth_l1_loss(p_mid[..., 1], vm_t, reduction="none")
-        + F.smooth_l1_loss(p_end[..., 0], re_t, reduction="none")
-        + F.smooth_l1_loss(p_end[..., 1], ve_t, reduction="none")
-    )
-    l_q = (l_q_full * bmask_q).sum() / bmask_q.sum().clamp(min=1.0)
+    l_q = s_end.new_zeros(())
+    if r_cum_mid is not None:
+        labels = torch.stack([torch.cat([r_cum_mid, r_cum_end]), torch.cat([v_adv_mid, v_adv_end])], -1)[:, None]
+        l_q = q_ens.target_loss(torch.cat([s_mid, s_end]), s0.repeat(2, 1), labels, 1.0, gen, bootstrap_p)
+        end_return = r_cum_end + v_adv_end
 
     l_cql = torch.zeros((), device=dev)
     if s_ood is not None and cql_weight > 0.0:
         q_ood = q_ens(s_ood[0], s_ood[1]).sum(dim=-1)  # [M_ood, K]
         # Scale-invariant CQL conservatism (H6): bound OOD mean relative to in-distribution batch Q mean,
         # normalized by DreamerV3 running P5-P95 value_scale (zero hardcoded reward thresholds!).
-        q_ref = p_end.detach().sum(dim=-1).mean()
+        q_ref = q_ens(s_end.detach(), s0.detach()).detach().sum(dim=-1).mean()
         l_cql = F.relu((q_ood.mean(dim=-1) - q_ref) / q_ens.value_scale).square().mean()
 
-    if q_ens.training:
-        q_ens.update_stats(r_cum_end + v_adv_end, g_pred.detach().std(dim=-2).mean(dim=-1))
+    if q_ens.training and end_return is not None:
+        q_ens.update_stats(end_return, g_pred.detach().std(dim=-2).mean(dim=-1))
 
     loss = l_rh + act_weight * l_act + anchor_weight * l_anchor + l_out + 0.5 * l_guess + l_q + cql_weight * l_cql
     stats = {
