@@ -87,6 +87,31 @@ brief: |
   - Bullets, fireballs, flames, rolling and falling objects, strong wind and electricity also hurt.
   - Big enemies and bosses take more than one hit, and some cannot be jumped on; how to beat each one is for the player to find out.
   - Friendly characters never hurt Mario: pink Bob-ombs, the Toads in the castle, and Lakitu, who films Mario as the camera.
+moves:
+  - {name: stop, stick: center, ticks: 12}
+  - {name: run up, stick: up, ticks: 12}
+  - {name: run up-right, stick: up_right, ticks: 12}
+  - {name: run right, stick: right, ticks: 12}
+  - {name: run down-right, stick: down_right, ticks: 12}
+  - {name: run down, stick: down, ticks: 12}
+  - {name: run down-left, stick: down_left, ticks: 12}
+  - {name: run left, stick: left, ticks: 12}
+  - {name: run up-left, stick: up_left, ticks: 12}
+  - {name: jump, press: [[A, 0, 3]], ticks: 6}
+  - {name: high jump, press: [[A, 0, 8]], ticks: 10}
+  - {name: long jump, press: [[Z, 0, 3], [A, 2, 4]], ticks: 8}
+  - {name: backward somersault, stick: center, press: [[Z, 0, 6], [A, 3, 3]], ticks: 10}
+  - {name: side somersault, stick: reverse, press: [[A, 1, 3]], ticks: 6}
+  - {name: ground pound, press: [[A, 0, 3], [Z, 5, 2]], ticks: 10}
+  - {name: punch, stick: center, press: [[B, 1, 2]], ticks: 5}
+  - {name: dive, press: [[B, 0, 2]], ticks: 6}
+  - {name: slide kick, press: [[Z, 0, 3], [B, 2, 2]], ticks: 8}
+  - {name: sweep kick, stick: center, press: [[Z, 0, 6], [B, 3, 2]], ticks: 8}
+  - {name: crouch, stick: center, press: [[Z, 0, 10]], ticks: 10}
+  - {name: camera left, press: [[C_LEFT, 0, 2]], ticks: 3}
+  - {name: camera right, press: [[C_RIGHT, 0, 2]], ticks: 3}
+  - {name: camera back, press: [[C_DOWN, 0, 2]], ticks: 3}
+  - {name: camera mode, press: [[R, 0, 2]], ticks: 3}
 counters:
   stars: objective
   coins: progress
