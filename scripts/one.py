@@ -200,8 +200,8 @@ def play(a):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
+    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
+        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
@@ -240,20 +240,21 @@ def _play(a):
     pol_up = int(s0.get("updates", s0.get("rl_updates", 0)))
     weights = weights_hash({k: v for k, v in net.state_dict().items() if k not in held_fresh})[:12]
     rungs = len(s0["ladder"][1]) if s0.get("ladder") else PLACES
+    seen_init = s0.get("seen")
     del s0
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
     action_mask = getattr(game, "ACTION_MASK", None)
-    if a.bold > 1 and (a.rt or (pool is None and not a.reader_from)):
-        raise SystemExit("--bold needs the fleet's count of play at each place")
+    if a.bold > 1 and (a.frozen or a.rt or (pool is None and not a.reader_from)):
+        raise SystemExit("--bold needs the fleet's count of play at each place (learning actors only)")
     if a.frozen and pool is not None:
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.hints and (a.frozen or a.rt or pool is None):
         raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), or 2 (entity-only), got {a.epistemic_exp}")
+    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
+        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
     if getattr(a, "frontier", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--frontier is for learning actors only (H7: frozen exams and controls must not use FrontierMemory)")
     if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
@@ -269,7 +270,7 @@ def _play(a):
     ep_mode = int(getattr(a, "epistemic_exp", 0))
     if ep_mode:
         from couch.agent.search import EpistemicExplorer, ExplorerConfig
-        exp_cfg = ExplorerConfig(entity_only=(ep_mode == 2))
+        exp_cfg = ExplorerConfig(entity_only=(ep_mode == 2), frontier_only=(ep_mode == 3))
         explorer = EpistemicExplorer(net, n, cfg=exp_cfg, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
     frontier_mem = frontier_state = frontier_rng = None
     if getattr(a, "frontier", 0) and net.quasimetric is not None:
@@ -300,7 +301,9 @@ def _play(a):
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     prev_tok = None
     away = np.zeros(n, np.int64)
-    ladder, hot = Progress(n), None
+    ladder = Progress(n)
+    hot = heat(seen_init, a.bold) if a.bold > 1 and seen_init is not None else None
+    hot_rare = heat(seen_init, 2.0) if ep_mode == 3 and seen_init is not None else None
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
@@ -620,7 +623,7 @@ def _play(a):
                             plan_sw_m[hit.cpu().numpy()] = True
                         acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
-                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n)
+                lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if hints is not None:
                 h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
                 lg = lg + h_bias.to(lg.dtype)
@@ -634,9 +637,10 @@ def _play(a):
             if plan_sw_m is not None:
                 mu_play[plan_sw_m, net.na] = PLAN_SW
             if explorer is not None:
+                fr_mask = (hot_rare[ladder.at] >= 1.70) if hot_rare is not None else None
                 hp, fresh, mu_play, exp_info = explorer.step(
                     h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
-                    agency_info=agency_out, frontier_arrived=frontier_arrived,
+                    agency_info=agency_out, frontier_arrived=frontier_arrived, frontier_mask=fr_mask,
                 )
                 acc["ep_bursts"] += int(exp_info["active"].sum())
                 acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
@@ -707,8 +711,11 @@ def _play(a):
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
                         if got.get("home") is not None:
                             home_ref = float(got["home"])
-                        if a.bold > 1 and got.get("seen") is not None:
-                            hot = heat(got["seen"], a.bold)
+                        if got.get("seen") is not None:
+                            if a.bold > 1:
+                                hot = heat(got["seen"], a.bold)
+                            if ep_mode == 3:
+                                hot_rare = heat(got["seen"], 2.0)
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()

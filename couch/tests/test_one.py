@@ -3921,7 +3921,8 @@ def test_epistemic_exp_mode2_h7_refusal_and_entity_only_wiring(tmp_path, monkeyp
         ["--run", str(tmp_path / "f1"), "--frozen", "1", "--epistemic-exp", "2"],
         ["--run", str(tmp_path / "f2"), "--rt", "1", "--pool", str(tmp_path / "p"), "--epistemic-exp", "2"],
         ["--run", str(tmp_path / "f3"), "--epistemic-exp", "2"],
-        ["--run", str(tmp_path / "f4"), "--pool", str(tmp_path / "p"), "--epistemic-exp", "3"],
+        ["--run", str(tmp_path / "f3b"), "--frozen", "1", "--epistemic-exp", "3"],
+        ["--run", str(tmp_path / "f4"), "--pool", str(tmp_path / "p"), "--epistemic-exp", "4"],
     ):
         with pytest.raises(SystemExit, match="epistemic-exp"):
             play(args(bad_argv))

@@ -1666,6 +1666,7 @@ class ExplorerConfig:
     burst_max: int = 8  # Maximum Mode 2 single-button probe duration (ticks, Zeta(2)-distributed)
     cooldown_ticks: int = 10  # Cooldown between probes so policy exploits discoveries & routine play stays clean
     entity_only: bool = False  # If True, fire only Mode-2 dynamic-entity probes
+    frontier_only: bool = False  # If True, fire detour & coherent single-action probes strictly on rare frontier states
     p_btn_move: float = 0.70  # Legacy alias
     p_btn_chord: float = 0.0  # Strictly enforced 0.0 (ZERO multi-button mashing!)
     p_still_btn: float = 0.15  # Probability of centered/still stick when firing single-button nav probe
@@ -2086,6 +2087,7 @@ class EpistemicExplorer:
         update_stats: bool = True,
         agency_info: Any | None = None,
         frontier_arrived: np.ndarray | torch.Tensor | None = None,
+        frontier_mask: np.ndarray | torch.Tensor | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
         """Update uncertainty + causal-agency trackers and override `(pad, sw, mu)` with coherent single-action probes."""
         unc = self.compute_uncertainty(h, prev_pad, first, lit, paused, update_stats=update_stats)
@@ -2117,6 +2119,10 @@ class EpistemicExplorer:
             fr_arr = np.asarray(frontier_arrived.cpu() if torch.is_tensor(frontier_arrived) else frontier_arrived, dtype=bool) & ~cancel
         else:
             fr_arr = np.zeros(self.n, dtype=bool)
+        if frontier_mask is not None:
+            fr_m = np.asarray(frontier_mask.cpu() if torch.is_tensor(frontier_mask) else frontier_mask, dtype=bool) & ~cancel
+        else:
+            fr_m = np.ones(self.n, dtype=bool) & ~cancel
 
         pushing = (prev_pad_np[:, 0] != self.still_cell) & ~cancel
         is_obstructed = pushing & (obs_z >= self.cfg.obstacle_z_thr)
@@ -2151,7 +2157,25 @@ class EpistemicExplorer:
             elif warm and lit_np[i] and not paused_np[i]:
                 is_stuck = self.obs_streak[i] >= self.cfg.obstacle_min_streak
                 is_entity_probe = False
-                if self.cfg.entity_only:
+                if self.cfg.frontier_only:
+                    if not fr_m[i]:
+                        mode_id = 0
+                    elif is_stuck and self._last_mode[i] != 1:
+                        dur = int(self.rng.integers(self.cfg.detour_min, max(self.cfg.detour_max, self.cfg.detour_min) + 1))
+                        b_xy = blk_dir[i] if float(np.linalg.norm(blk_dir[i])) > 0.1 else self._stick_lut[int(prev_pad_np[i, 0]) % self.stick_n, :2]
+                        b_pad, b_mu = self._sample_detour_probe(i, b_xy)
+                        self.obs_streak[i] = 0
+                        mode_id = 1
+                    else:
+                        pol_st = int(out_pad[i, 0])
+                        ent_now = bool(has_dyn[i])
+                        b_pad, b_mu = self._sample_interaction_probe(
+                            i, entity_u=float(ent_u[i]) if ent_now else None, has_entity=ent_now, policy_stick=pol_st
+                        )
+                        dur = int(self.rng.choice(self._dur_vals, p=self._dur_probs))
+                        is_entity_probe = ent_now
+                        mode_id = 2
+                elif self.cfg.entity_only:
                     if has_dyn[i]:
                         pol_st = int(out_pad[i, 0])
                         b_pad, b_mu = self._sample_interaction_probe(

@@ -576,16 +576,19 @@ def heat(seen, most):
     return 1.0 + (most - 1.0) * (w - w.min()) / max(w.max() - w.min(), 1e-9)
 
 
-def tempered(logits, temp, mask=None, stick_n=STICK):
+def tempered(logits, temp, mask=None, stick_n=STICK, stick_scale=0.0):
     na = logits.shape[-1] - 1
+    s = logits[..., :stick_n]
     b = logits[..., stick_n:na]
     t = temp[..., None]
+    if stick_scale > 0.0:
+        s = s / (1.0 + float(stick_scale) * (t - 1.0))
     if mask is not None:
         m = torch.as_tensor(mask, device=b.device, dtype=torch.bool)
         b_hot = torch.where(m, b / t, b)
     else:
         b_hot = b / t
-    return torch.cat([logits[..., :stick_n], b_hot, logits[..., na:]], -1)
+    return torch.cat([s, b_hot, logits[..., na:]], -1)
 
 
 def cooled(odds, temp, floor=0.01, mask=None, stick_n=STICK):
@@ -1658,10 +1661,15 @@ def prop_seq(x, a, first, still_cell=STILL):
         else:
             c = torch.zeros(B, T, device=dev)
         cd.append(torch.where(age >= k, c, torch.zeros_like(c)))
+    if T > 15:
+        p15 = F.pad((xf[:, 15:] - xf[:, :-15]).abs().mean(-1).flatten(2).topk(8, dim=-1).values.mean(-1) / 32.0, (15, 0))
+    else:
+        p15 = torch.zeros(B, T, device=dev)
+    p15 = torch.where(age >= 15, p15, torch.zeros_like(p15))
     pushing = (~rst) & (a[..., 0].long() != still_cell)
     last_stop = torch.where(~pushing, idx, torch.full_like(idx, -1)).cummax(1).values
     push_run = (idx - last_stop).clamp(min=0)
-    blk_now = (age >= 15) & (push_run >= 15) & (cd[1] < 0.07) & (cd[0] < 0.06)
+    blk_now = (age >= 15) & (push_run >= 15) & (cd[1] < 0.07) & (cd[0] < 0.06) & (p15 < 0.62)
     last_ok = torch.where(~blk_now, idx, torch.full_like(idx, -1)).cummax(1).values
     blk_streak = (idx - last_ok).clamp(min=0)
     return torch.stack([d[0], d[1], d[2], cd[0], cd[1], (blk_streak.float() / 20.0).clamp(0.0, 2.0)], -1)
@@ -1721,12 +1729,14 @@ def step(net, cache, x, a, sc, f, attempt_ctx=None, ev_prev=None, died=None, goa
     xf = x.float()
     d1 = torch.where(age >= 1, (xf - prev_tok.float()).abs().mean((1, 2, 3)) / 16.0, 0.0)
     d5 = torch.where(age >= 5, (xf - cache.tok_ring[(rslot - 5) % 16].float()).abs().mean((1, 2, 3)) / 16.0, 0.0)
-    d15 = torch.where(age >= 15, (xf - cache.tok_ring[(rslot - 15) % 16].float()).abs().mean((1, 2, 3)) / 16.0, 0.0)
+    d15_diff = (xf - cache.tok_ring[(rslot - 15) % 16].float()).abs()
+    d15 = torch.where(age >= 15, d15_diff.mean((1, 2, 3)) / 16.0, 0.0)
+    p15 = torch.where(age >= 15, d15_diff.mean(-1).flatten(1).topk(8, dim=-1).values.mean(-1) / 32.0, 0.0)
     cd5 = torch.where(age >= 5, (1.0 - (emb * cache.emb_ring[(rslot - 5) % 16]).sum(-1)).clamp(0.0, 2.0), 0.0)
     cd15 = torch.where(age >= 15, (1.0 - (emb * cache.emb_ring[(rslot - 15) % 16]).sum(-1)).clamp(0.0, 2.0), 0.0)
     pushing = (~rst) & (a[:, 0].long() != cache.still_cell)
     push_run = torch.where(pushing, cache.push_run + 1, torch.zeros_like(cache.push_run))
-    blk_now = (age >= 15) & (push_run >= 15) & (cd15 < 0.07) & (cd5 < 0.06)
+    blk_now = (age >= 15) & (push_run >= 15) & (cd15 < 0.07) & (cd5 < 0.06) & (p15 < 0.62)
     blk_streak = torch.where(blk_now, cache.blk_streak + 1, torch.zeros_like(cache.blk_streak))
     prop = torch.stack([d1, d5, d15, cd5, cd15, (blk_streak.float() / 20.0).clamp(0.0, 2.0)], -1)
     e, sp = net.encode_with_spatial(x[:, None], prev=prev_tok[:, None], first=rst[:, None])
