@@ -3681,5 +3681,22 @@ def test_falsifier_action_gated_roll_expectile_and_stage_pref(tmp_path, nb):
     assert l_way.isfinite() and "way_pref_acc" in st_way
 
 
-
-
+def test_hint_guide_matches_visual_anchors_retires_on_goal_change_and_refuses_frozen(tmp_path):
+    from couch.agent.one import HintGuide
+    from scripts.one import args, play
+    rng = np.random.default_rng(4)
+    anchor = rng.integers(-90, 90, (*GRID, K), dtype=np.int8)
+    other = rng.integers(-90, 90, (*GRID, K), dtype=np.int8)
+    bias = np.zeros(NA + 1, np.float32)
+    bias[STICK + 1] = 4.5  # boost B
+    np.savez(tmp_path / "h1.npz", tok=anchor[None], bias=bias, thresh=np.float32(0.8), goal="Star 1")
+    hg = HintGuide(tmp_path, goal="Star 1")
+    assert hg.scan() == 1
+    out, hit = hg.guide(torch.as_tensor(np.stack([anchor, other])))
+    assert bool(hit[0]) and not bool(hit[1]) and float(out[0, STICK + 1]) > 4.0 and float(out[1].abs().sum()) == 0.0
+    assert hg.scan(goal="Star 2") == 0  # automatically retired on goal advance
+    # Hard H7 refusal on frozen/rt actors for teacher hints
+    for bad in (["--run", str(tmp_path / "r1"), "--frozen", "1", "--hints", "1"],
+                ["--run", str(tmp_path / "r2"), "--rt", "1", "--hints", "1"]):
+        with pytest.raises(SystemExit):
+            play(args(bad))

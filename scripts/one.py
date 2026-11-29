@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
     BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
-    Cache, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
     agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
     read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
 )
@@ -196,6 +196,8 @@ class Archive:
 
 def play(a):
     pool = Path(a.pool) if a.pool else None
+    if a.hints and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
     if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
@@ -247,6 +249,8 @@ def _play(a):
         raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
     if a.follow and (not a.frozen or pool is not None or a.reader_from):
         raise SystemExit("--follow is for a frozen actor outside the pool: it plays the learning net as a control plays, and nothing it plays reaches the learner")
+    if a.hints and (a.frozen or a.rt or pool is None):
+        raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
     if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
         raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
     if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
@@ -295,6 +299,10 @@ def _play(a):
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
+    hints = HintGuide(pool / "hints", dev, goal=reader.goal[0] if reader is not None and reader.goal else None, stick_n=stick_n, n_buttons=nb) if a.hints and pool is not None else None
+    if hints is not None:
+        hints.scan()
+    hint_mask = (np.arange(n) % 2 == 0) if a.hint_half else np.ones(n, bool)
     th = TwoHot().to(dev) if a.plan > 0 else None
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
@@ -570,6 +578,10 @@ def _play(a):
                         acc["wm_plan"] += int(need_sw.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
+            if hints is not None:
+                h_bias, h_hit = hints.guide(tok, hint_mask & lit & ~paused_np)
+                lg = lg + h_bias.to(lg.dtype)
+                acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
@@ -630,6 +642,8 @@ def _play(a):
                 if reader is not None and reader.scan():
                     ladder.reset()
                     jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
+                if hints is not None:
+                    hints.scan(goal=reader.goal[0] if reader is not None and reader.goal else None)
                 f = source / "policy.pt"
                 if f.exists() and f.stat().st_mtime_ns != pol_mt:
                     try:
@@ -665,7 +679,7 @@ def _play(a):
                 print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
-                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"],
+                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
                        "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
                        "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
                        "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
@@ -1159,6 +1173,8 @@ def args(argv=None):
     g.add_argument("--record-tape", action="store_true")
     g.add_argument("--reader-from", default="")
     g.add_argument("--bold", type=float, default=1.0)
+    g.add_argument("--hints", type=int, default=0, help="learning actors only: lean the draw toward the teacher's visual hints (runs/core/one/hints, written by coach.py advise) where the view matches")
+    g.add_argument("--hint-half", type=int, default=0, help="1: only even bodies are hinted, the odd ones are their control")
     g.add_argument("--lookup", type=int, default=1)
     g.add_argument("--stuck", type=int, default=0)
     g.add_argument("--lost", type=int, default=0)

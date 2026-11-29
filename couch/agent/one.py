@@ -749,6 +749,71 @@ class Reader:
         return (soft, off, vals[:, 0], paused) if return_paused else (soft, off, vals[:, 0])
 
 
+class HintGuide:
+    def __init__(self, path, dev="cpu", goal=None, stick_n=STICK, n_buttons=NB):
+        self.dir, self.dev, self.goal = Path(path), torch.device(dev), goal
+        self.na = stick_n + n_buttons
+        self.known, self.mem, self.biases, self.thresh = set(), None, None, None
+
+    def __len__(self):
+        return 0 if self.mem is None else len(self.mem)
+
+    def scan(self, goal=None):
+        if goal is not None and goal != self.goal:
+            self.goal, self.known, self.mem, self.biases, self.thresh = goal, set(), None, None, None
+        if not self.dir.exists():
+            return 0
+        toks, biases, thrs = [], [], []
+        for f in sorted(self.dir.glob("*.npz")):
+            if f.name in self.known or f.name.endswith(".tmp.npz"):
+                continue
+            try:
+                with np.load(f) as z:
+                    if self.goal is not None and "goal" in z.files and str(z["goal"]) != self.goal:
+                        self.known.add(f.name)
+                        continue
+                    tk = np.asarray(z["tok"])
+                    if tk.ndim == 3:
+                        tk = tk[None]
+                    b = np.asarray(z["bias"], np.float32)
+                    if b.shape != (self.na + 1,):
+                        continue
+                    thr = float(z["thresh"]) if "thresh" in z.files else 0.78
+                    toks.append(tk)
+                    biases.append(np.repeat(b[None], len(tk), 0))
+                    thrs.append(np.full(len(tk), thr, np.float32))
+            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                continue
+            self.known.add(f.name)
+        if toks:
+            x = torch.as_tensor(np.concatenate(toks))
+            with torch.no_grad():
+                mem = Reader.see(x.to(self.dev)).float()
+            b_t = torch.as_tensor(np.concatenate(biases), device=self.dev, dtype=torch.float32)
+            t_t = torch.as_tensor(np.concatenate(thrs), device=self.dev, dtype=torch.float32)
+            if self.mem is None:
+                self.mem, self.biases, self.thresh = mem, b_t, t_t
+            else:
+                self.mem = torch.cat([self.mem, mem])
+                self.biases = torch.cat([self.biases, b_t])
+                self.thresh = torch.cat([self.thresh, t_t])
+        return len(self)
+
+    @torch.no_grad()
+    def guide(self, x, mask=None):
+        n = x.shape[0]
+        zero = torch.zeros(n, self.na + 1, device=self.dev, dtype=torch.float32)
+        if self.mem is None or len(self.mem) == 0:
+            return zero, torch.zeros(n, device=self.dev, dtype=torch.bool)
+        q = Reader.see(x.to(self.dev)).float()
+        margin = q @ self.mem.T - self.thresh[None]
+        best_m, best_i = margin.max(1)
+        gate = (best_m / 0.12).clamp(0.0, 1.0)
+        if mask is not None:
+            gate = gate * torch.as_tensor(mask, device=self.dev, dtype=torch.float32)
+        return gate[:, None] * self.biases[best_i], gate > 0.05
+
+
 @torch.no_grad()
 def reads(net, bt, readable, reader=None, return_paused=False, return_sim=False):
     dev = bt["tok"].device

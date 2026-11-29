@@ -23,11 +23,12 @@ core_dir="runs/core/one"
 if [ "$game" != "sm64" ]; then
   core_dir="runs/core/one/$game"
 fi
-kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; prefs=${PREFS:-$core_dir/prefs}
-mkdir -p "$run/pool" "$kept" "$places" "$front" "$prefs"
+kept=${KEPT:-$core_dir/kept}; places=${PLACES:-$core_dir/places}; front=${FRONT:-$core_dir/front}; hints=${HINTS:-$core_dir/hints}; prefs=${PREFS:-$core_dir/prefs}
+mkdir -p "$run/pool" "$kept" "$places" "$front" "$hints" "$prefs"
 [ -e "$run/pool/kept" ] || ln -s "$(realpath "$kept")" "$run/pool/kept"
 [ -e "$run/pool/places" ] || ln -s "$(realpath "$places")" "$run/pool/places"
 [ -e "$run/pool/front" ] || ln -s "$(realpath "$front")" "$run/pool/front"
+[ -e "$run/pool/hints" ] || ln -s "$(realpath "$hints")" "$run/pool/hints"
 [ -e "$run/pool/prefs" ] || ln -s "$(realpath "$prefs")" "$run/pool/prefs"
 film=(--archive 20 --archive-size 320)
 lineage_args=()
