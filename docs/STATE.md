@@ -6,7 +6,41 @@
 The save holds Behind Chain Chomp's Gate, 1/120. 0 King stars so far. The history of this file up to 11-24 morning is at commit 3190b3cb (`docs/STATE.md`
 there, 590 lines); the ledger (`lab/results.jsonl`) and `docs/FAILED.md` hold every result and failed idea.
 
-**Latest (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
+**11-29 daytime, core.** The Summit objective is open. The last retained network before this session is
+`runs/lab/One-v7/20261127/leg24/learn/net.pt`, update **729290**. The snapshot at 729210 preceded it.
+The live study, source manifests, footage and commands are in `runs/lab/One-core/20261129/`. R1055–R1059
+record the replay repairs, historical objectives and starting diagnosis. The owner authorized historical
+bulk cleanup. The storage manifest records 70.73 GiB reclaimed from derived caches, duplicate files and zero
+extents, with the original play and learned weights retained.
+
+- `live1/launch.sh` runs the online learner with three fixed motor controls. The standard trainer inherits the
+  parent run’s earned save (an explicit LINEAGE path overrides it), and leaves periodic game restarts off by
+  default. On 707 historical resets during course play, 337 bodies were still outside the course three minutes
+  later. Each recorded role now retains small full-rate action/odds archives and saves its own confirmed
+  objective clip before its token ring wraps. The actor uses no teacher on any frozen read.
+- The prior goal fitting rule selected mostly for the magnitude of latent movement. The same four learned
+  goals now represent reachable outcomes, with their values learned from what followed the executed inputs.
+  On 38,907 held pairs it ranked distinguishable continuations correctly 57.7% of the time, vs 49.7% at the
+  parent and 51.4% with trial outcomes shuffled. On the first new-seed lockstep check (10.67 body-hours per arm)
+  it reached the slope 32 times, parent 22 and shuffle 17; climbs above 2,000 were 10/9/8 and above 3,000 were
+  0/2/3. No arm earned the star. This check does not establish a Summit gain.
+- Replay separates what was visible at a decision from pay recognized later. Each reward stream can train
+  the action-conditioned return model when another stream is unobserved. Five genuine earlier objective
+  trajectories are in `runs/core/one/kept/recovered`. Unknown action odds and hurt measurements remain
+  unknown. Additional native C10 holds are outside the training set. See `receipts/README.md` under the study.
+- Two failures near the boss have distinct evidence. Under the summit, the obstacle estimator flagged 249 of
+  290 ticks on a body that kept pushing into the recess. Forcing both warnings to their maximum on the saved
+  frames left forward stick probability at 83.7%. In three frozen fights, after the text cleared there were
+  55 ticks before the opponent grabbed Mario: 35 redraws, 25 stick changes, no new interaction press. Across
+  eight opponent grabs none reduced game health in the next five seconds. See `wall/`, `boss/`, and
+  `interaction/oracle-grading/` in the study. Telemetry provided independent grading only.
+- `live2/launch.sh` is the planned randomized recovery round. It continues the actual live learner, while
+  its actors ask whether an alternative to a repeatedly ineffective control works. The experiment is confined
+  to training; its sampled action probabilities, assignments, outcomes and context are filed separately.
+  The shared motor can learn from the measured response to the preceding input, unavailable on old tapes.
+  The response embedding is initially zero and preserves old checkpoint behavior.
+
+**Previous session (2026-11-29, One-v9, branch `v9-core`; card `runs/lab/One-v9/20261128`, its REPORT.md, and every leg's NOTE.txt with bars written before each read):
 0 King stars, 0 grabs of the King; no network was kept, the lineage's latest is still leg 24's (`runs/lab/One-v7/20261127/leg24/learn/net.pt`). What binds is
 the learner: it ruins the policy the exam plays within half an hour, through one module's training (the quasimetric) and, less, through three running numbers
 of the planner's value scale; both are located, one remedy held on a fixed pool (the module's group at the trunk's learning rate), and neither is fixed. Disk: 30 GB free and a leg writes 30-48 GB, so no leg can launch until the owner frees space.**
