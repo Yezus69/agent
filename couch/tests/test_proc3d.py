@@ -169,7 +169,7 @@ def test_grab_then_throw_on_an_arc_and_a_hit_disables_an_entity():
     env.ent_pos[1, 0] = torch.tensor([0.0, 0.0, 3.5], device="cuda")
     env.ent_home_lo[1, 0] = torch.tensor([-0.1, 3.4], device="cuda")
     env.ent_home_hi[1, 0] = torch.tensor([0.1, 3.6], device="cuda")
-    env.ent_sight[1, 0] = 0.0
+    env.ent_sight[1, 0], env.ent_r[1, 0] = 0.0, 0.5
     tr = run(env, 1, "center", [P.INTERACT]) + run(env, 2)
     assert (tr[-1]["held"] == 0).all() and tr[0]["events"]["grab"].all()
     tr = run(env, 1, "center", [P.INTERACT]) + run(env, 14)
@@ -325,7 +325,14 @@ def test_generated_worlds_are_solvable_by_construction_and_varied():
     high = band == W.HIGH
     assert (h > jh)[high].all() and w["wed_on"][:, 0::2][high].all() and (ramp_tan[:, 0::2] < trac.tan())[high].all()
     assert (ramp_tan[:, 1::2] > trac.tan())[w["wed_on"][:, 1::2]].all()
-    assert (w["box_lo"][:, W.SWITCH, 0] < w["box_lo"][:, W.GATE, 0]).all()
+    assert (w["box_hi"][:, W.SWITCH, 0] < w["box_lo"][:, W.GATE, 0]).all()
+    d1 = w["gate_door"] == 1
+    bend = torch.where(band[:, 0] >= W.STEP, hi[:, W.PLAT, 0], torch.where(band[:, 0] == W.FLAT, w["room_x0"][:, 1], w["pit_hi"][:, 0, 0]))
+    assert (lo[:, W.SWITCH, 0] > bend)[d1].all()
+    el, eh, er = w["ent_home_lo"], w["ent_home_hi"], w["ent_r"]
+    assert ((el[..., 1] >= er + 2 * P.BODY_R - 1e-4) & (eh[..., 1] <= w["depth"][:, None] - er - 2 * P.BODY_R + 1e-4)
+            & (eh[..., 0] <= w["room_x1"][:, 1:] - er - 2 * P.BODY_R + 1e-4))[w["ent_on"]].all()
+    assert w["cam_pitch"].min() < -0.35
     crate_h = hi[:, W.CRATE, 1] - lo[:, W.CRATE, 1]
     assert (crate_h <= 0.75 * w["jump_h"] + 1e-4).all() and (lo[:, [6, 9], 1] - crate_h[:, None] >= P.BODY_H + 0.3).all()
     for k in range(6):
@@ -355,3 +362,185 @@ def test_random_play_keeps_bodies_out_of_walls_and_above_the_void():
         ro = env._camera()[0]
         cam_in = env.box_on & (env.cam_kind > 0)[:, None] & ((ro[:, None] > lo + 0.01) & (ro[:, None] < hi - 0.01)).all(-1)
         assert not cam_in.any()
+
+
+def gate(env, z0=2.0, th=0.24, h=2.5):
+    box(env, W.GATE, (-60, 0, z0), (60, h, z0 + th), mat=W.GATEM)
+    env.gate_full[:] = h
+
+
+def test_entity_cannot_shove_the_body_through_a_closed_gate():
+    env = blank(n=4)
+    gate(env)
+    place(env, (0.0, 0.0, 1.65))
+    entity(env, slice(None), 0.5, 0.0)
+    env.ent_home_lo[:, 0] = torch.tensor([-5.0, -5.0], device="cuda")
+    env.ent_home_hi[:, 0] = torch.tensor([5.0, 1.99], device="cuda")
+    env.ent_range[2:, 0], env.ent_v[2:, 0] = 0.0, 2.5
+    zs = []
+    for _ in range(60):
+        env.health[:] = 1.0
+        env.step(pad(env, "forward"))
+        zs.append(env.pos[:, 2].clone())
+    assert (torch.stack(zs) < 2.0 - P.BODY_R + 0.01).all(), torch.stack(zs).amax(0)
+
+
+def test_thrown_and_carried_balls_stay_behind_a_closed_gate():
+    env = blank(n=4, move_v=6.0, dash_mul=1.8, throw_v=9.0, throw_up=2.0)
+    gate(env)
+    env.ball_on[:, 0], env.ball_r[:, 0] = True, 0.22
+    env.ball_pos[:, 0] = torch.tensor([0.0, 0.22, -2.3], device="cuda")
+    place(env, (0.0, 0.0, -3.0))
+    run(env, 1, "center", [P.INTERACT])
+    assert (env.held == 0).all()
+    at = torch.tensor([0.5, 0.9, 1.3, 9.0], device="cuda")
+    zs = []
+    for _ in range(30):
+        throw = (env.pos[:, 2] > at) & (env.held == 0)
+        p = pad(env, "forward", [P.DASH])
+        p[throw, 1 + env.btn_fn[throw, P.INTERACT]] = 1
+        env.step(p)
+        zs.append(env.ball_pos[:, 0, 2].clone())
+    assert (torch.stack(zs) < 2.0).all(), torch.stack(zs).amax(0)
+
+
+def test_hopping_does_not_climb_a_slope_steeper_than_traction():
+    env = blank(traction=math.radians(26), jump_h=1.2, step_h=0.3)
+    h = 1.9
+    x1 = h / math.tan(math.radians(49))
+    env.wed_lo[:, 0] = torch.tensor([0.0, 0.0, -2.0], device="cuda")
+    env.wed_hi[:, 0] = torch.tensor([x1, h, 2.0], device="cuda")
+    env.wed_on[:, 0] = True
+    box(env, W.PLAT, (x1, 0, -2), (8, h, 2))
+    place(env, (-1.0, 0.0, 0.0), yaw=math.pi / 2)
+    ys = []
+    for k in range(60):
+        env.step(pad(env, "forward", [P.JUMP] if k % 2 == 0 else []))
+        ys.append(env.pos[:, 1].clone())
+    assert (torch.stack(ys) < h - 0.05).all(), torch.stack(ys).amax(0)
+
+
+def test_walking_into_a_gap_always_falls_even_at_dash_speed():
+    w = torch.tensor([0.6, 0.9, 1.3, 1.8, 2.1, 2.9], device="cuda").repeat(2)
+    env = blank(n=12, move_v=6.0, dash_mul=1.8)
+    env.pit_on[:, 0], env.pit_d[:, 0] = True, 3.0
+    env.pit_lo[:, 0] = torch.stack([torch.full_like(w, -10.0), torch.full_like(w, 2.0)], -1)
+    env.pit_hi[:, 0] = torch.stack([torch.full_like(w, 10.0), 2.0 + w], -1)
+    dash = torch.arange(12, device="cuda") >= 6
+    fell = torch.zeros(12, dtype=torch.bool, device="cuda")
+    for _ in range(20):
+        p = pad(env, "forward")
+        p[dash, 1 + env.btn_fn[dash, P.DASH]] = 1
+        env.step(p)
+        fell |= env.telem()["events"]["fall"]
+    assert fell.all(), fell
+
+
+def test_a_ledge_above_jump_height_is_not_reached_by_a_running_jump():
+    env = blank(jump_h=1.2, step_h=0.4)
+    box(env, W.PLAT, (-5, 0, 2.0), (5, 1.35, 30), i=0)
+    box(env, W.PLAT, (-5, 0, 2.0), (5, 1.05, 30), i=1)
+    ys = []
+    for _ in range(25):
+        go = env.pos[:, 2] > 0.9
+        p = pad(env, "forward")
+        p[go, 1 + env.btn_fn[go, P.JUMP]] = 1
+        env.step(p)
+        ys.append(env.pos[:, 1].clone())
+    ys = torch.stack(ys)
+    assert ys[:, 0].max() < 1.34 and (ys[-5:, 1] - 1.05).abs().max() < 1e-3, ys.amax(0)
+
+
+def test_third_person_avatar_stays_in_view_when_the_boom_is_blocked():
+    env = blank(cam=1, hw=(64, 64))
+    box(env, 0, (-5, 0, -1.0), (5, 3.0, -0.6))
+    env.cam_dist[:], env.cam_h[:] = 4.0, 1.0
+    a = env.step(pad(env))[0]
+    env.av_col[:] = 1 - env.av_col
+    b = env.step(pad(env))[0]
+    changed = ((a.int() - b.int()).abs().amax(-1) > 30).sum((1, 2))
+    assert (changed > 15).all(), changed
+    assert ((env._camera()[0] - env.pos - torch.tensor([0, 1.2, 0], device="cuda")).norm(dim=-1) > 0.5).all()
+
+
+def test_a_pressed_switch_plate_lights_up():
+    env = blank(n=1, cam=0, hw=(64, 64))
+    box(env, W.SWITCH, (-0.5, 0, 0.9), (0.5, 0.12, 1.9), mat=W.SWITCHM)
+    env.cam_pitch[:] = -0.6
+    off = env._frames()
+    env.box_on[:, W.SWITCH] = False
+    plate = (off.int() - env._frames().int()).abs().amax(-1) > 8
+    env.box_on[:, W.SWITCH], env.sw_on[:] = True, True
+    on = env._frames()
+    d = (on.int() - off.int()).abs().float().mean(-1)[plate].mean()
+    assert plate.sum() > 30 and d > 40, (plate.sum(), d)
+
+
+def test_point_blank_walls_carry_fine_texture():
+    env = P.Proc3DEnv(n_envs=24, hw=(112, 112), device="cuda", seed=21)
+    env.reset()
+    env.cam_kind[:], env.cam_pitch[:] = 0, 0.0
+    env.ent_on[:], env.ball_on[:], env.col_left[:] = False, False, False
+    env.pos[:, 0], env.pos[:, 1], env.pos[:, 2] = 0.31, 0.0, env.depth / 2
+    env.box_on[:, 4:] = False
+    env.yaw[:], env.cam_yaw[:] = -math.pi / 2, -math.pi / 2
+    lum = env._frames().float().mean(-1)[:, 24:88, 24:88] / 255
+    g = ((lum[:, 1:] - lum[:, :-1]).abs().mean((1, 2)) + (lum[:, :, 1:] - lum[:, :, :-1]).abs().mean((1, 2))) / 2
+    assert (g > 0.006).all() and (g / lum.mean((1, 2)) > 0.035).all(), g
+
+
+def test_paused_frames_do_not_animate():
+    env = P.Proc3DEnv(n_envs=16, hw=(48, 48), device="cuda", seed=4, episode_len=10_000)
+    env.reset()
+    env.step(pad(env, fns=[P.PAUSE]))
+    a = env.step(pad(env))[0]
+    b = env.step(pad(env, "forward"))[0]
+    assert env.paused.all() and torch.equal(a, b)
+
+
+def test_events_clear_on_reset_and_episode_counts_accumulate():
+    env = blank()
+    for k in range(18):
+        env.step(pad(env, fns=[P.JUMP] if k in (0, 9) else []))
+    t = env.telem()
+    assert (t["counts"]["jump"] == 2).all()
+    env.ep_len[:] = env.ep_t + 1
+    env.step(pad(env, fns=[P.JUMP]))
+    t = env.telem()
+    assert not any(v.any() for v in t["events"].values()) and all((v == 0).all() for v in t["counts"].values())
+    assert (t["prev_counts"]["jump"] == 3).all()
+
+
+def test_dropped_ball_keeps_no_velocity_and_a_disabled_ball_does_not_press_the_switch():
+    env = blank()
+    env.pit_on[:, 0], env.pit_d[:, 0] = True, 3.0
+    env.pit_lo[:, 0] = torch.tensor([-10.0, 2.0], device="cuda")
+    env.pit_hi[:, 0] = torch.tensor([10.0, 4.0], device="cuda")
+    env.ball_on[:, 0], env.ball_pos[:, 0] = True, torch.tensor([0.0, 0.25, 0.8], device="cuda")
+    run(env, 1, "center", [P.INTERACT])
+    assert (env.held == 0).all()
+    for _ in range(12):
+        env.step(pad(env, "forward"))
+        if (env.held < 0).all():
+            break
+    assert (env.ball_vel[:, 0, [0, 2]].norm(dim=-1) < 1e-6).all()
+    env = blank(n=1)
+    box(env, W.SWITCH, (2.5, 0, 2.5), (3.5, 0.12, 3.5), mat=W.SWITCHM)
+    env.ball_on[:, 0], env.ball_pos[:, 0] = False, torch.tensor([3.0, 0.3, 3.0], device="cuda")
+    run(env, 3)
+    assert not env.sw_on.any()
+
+
+def test_a_ball_carried_by_a_jumping_body_against_a_wall_stays_out_of_it():
+    env = blank(n=2)
+    box(env, 4, (0.6, 0, -5), (1.3, 4.0, 5))
+    env.ball_on[:, 0], env.ball_r[:, 0] = True, 0.32
+    env.ball_pos[:, 0] = torch.tensor([0.0, 0.32, 0.8], device="cuda")
+    run(env, 1, "center", [P.INTERACT])
+    assert (env.held == 0).all()
+    env.yaw[:] = 1.0
+    xs = []
+    for k in range(12):
+        env.step(pad(env, "right", [P.JUMP] if k == 4 else []))
+        xs.append(env.ball_pos[:, 0, 0].clone())
+    assert (torch.stack(xs) < 0.6).all(), torch.stack(xs).amax(0)

@@ -33,6 +33,14 @@ def vnoise(u, v):
     return a + (b - a) * su + (c - a) * sv + (a - b - c + d) * su * sv
 
 
+def slab(o, d, lo, hi):
+    # segment o + t*d against boxes [lo, hi] (last dim = axes): entry t, exit t, entry axis
+    inv = 1 / torch.where(d.abs() < 1e-9, torch.full_like(d, 1e-9), d)
+    t0, t1 = (lo - o) * inv, (hi - o) * inv
+    tn, ax = torch.minimum(t0, t1).max(-1)
+    return tn, torch.maximum(t0, t1).amin(-1), ax
+
+
 class Proc3DEnv:
     def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=(600, 1200), seed=0, chunk=64):
         assert n_buttons >= len(FUNCS)
@@ -63,8 +71,10 @@ class Proc3DEnv:
         self.ent_pos, self.ent_yaw, self.ent_wp, self.ent_dir = z(N_ENT, 3), z(N_ENT), z(N_ENT, 2), z(N_ENT, 2)
         self.ent_state, self.ent_t = z(N_ENT, dt=torch.long), z(N_ENT, dt=torch.long)
         self.ep_t, self.ep_len = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
-        self.frame_no = 0
+        self.anim = z()
         self.ev = {k: z(dt=torch.bool) for k in EVENTS}
+        self.counts = {k: z(dt=torch.long) for k in EVENTS}
+        self.prev_counts = {k: z(dt=torch.long) for k in EVENTS}
         self.ego = z(4)
         self.blocked = z(dt=torch.bool)
         self.spec_keys = []
@@ -99,6 +109,8 @@ class Proc3DEnv:
                  safe_pos=self.safe_pos)
         t = {k: v.clone() for k, v in t.items()}
         t["events"] = {k: v.clone() for k, v in self.ev.items()}
+        t["counts"] = {k: v.clone() for k, v in self.counts.items()}
+        t["prev_counts"] = {k: v.clone() for k, v in self.prev_counts.items()}
         t["world"] = {k: getattr(self, k).clone() for k in self.spec_keys}
         t["ep_t"], t["ep_len"] = self.ep_t.clone(), self.ep_len.clone()
         return t
@@ -126,8 +138,11 @@ class Proc3DEnv:
         self.ent_wp[ii] = self.ent_pos0[ii][..., ::2]
         for t in (self.vel, self.slope, self.crate_vy, self.paused, self.sw_on, self.sup, self.invuln, self.hurt_t,
                   self.fade_t, self.fade_kind, self.stun, self.collected, self.prev_btn, self.ball_vel, self.ent_state,
-                  self.ent_t, self.ent_dir):
+                  self.ent_t, self.ent_dir, *self.ev.values()):
             t[ii] = 0
+        for k in EVENTS:
+            self.prev_counts[k][ii] = self.counts[k][ii]
+            self.counts[k][ii] = 0
         self.ep_t[idx] = 0
         self.ep_len[idx] = torch.randint(self.ep_lo, self.ep_hi + 1, (len(idx),), generator=self.cgen)
 
@@ -140,10 +155,11 @@ class Proc3DEnv:
         h = lo[..., 1] + tan * (xe - lo[..., 0])  # every wedge rises toward +x
         return h, inside, tan.expand_as(h)
 
-    def _ground(self, x, z, yref, prev_sup=None, skip=-1):
+    def _ground(self, x, z, yref, prev_sup=None, skip=-1, step=None):
+        # highest support under (x, z) whose top is at most step above yref
         lo, hi = self.box_lo[:, None], self.box_hi[:, None]
         xe, ze, ye = x[..., None], z[..., None], yref[..., None]
-        step = self.step_h.view(-1, *([1] * x.dim()))
+        step = self.step_h.view(-1, *([1] * x.dim())) if step is None else step[..., None]
         k = torch.arange(N_BOX, device=self.dev)
         inb = self.box_on[:, None] & (xe >= lo[..., 0]) & (xe <= hi[..., 0]) & (ze >= lo[..., 2]) & (ze <= hi[..., 2]) & (k != skip)
         hb = torch.where(inb & (hi[..., 1] <= ye + step), hi[..., 1], -INF)
@@ -172,12 +188,11 @@ class Proc3DEnv:
         return (torch.minimum(torch.maximum(x, a[..., 0] + r), a[..., 2] - r),
                 torch.minimum(torch.maximum(z, a[..., 1] + r), a[..., 3] - r))
 
-    def _push(self, x, z, yb, r, skip=-1):
+    def _push(self, x, z, yb, r, step, head):
+        # resolves overlap that motion did not cause (respawn, a moved crate, falling past an edge); motion itself is swept
         lo, hi = self.box_lo[:, None], self.box_hi[:, None]
         xe, ze = x[..., None], z[..., None]
-        step = self.step_h.view(-1, *([1] * x.dim()))
-        k = torch.arange(N_BOX, device=self.dev)
-        blk = self.box_on[:, None] & (hi[..., 1] > yb[..., None] + step) & (lo[..., 1] < yb[..., None] + BODY_H) & (k != skip)
+        blk = self.box_on[:, None] & (hi[..., 1] > (yb + step)[..., None]) & (lo[..., 1] < head[..., None])
         qx = torch.maximum(torch.minimum(xe, hi[..., 0]), lo[..., 0])
         qz = torch.maximum(torch.minimum(ze, hi[..., 2]), lo[..., 2])
         dx, dz = xe - qx, ze - qz
@@ -188,7 +203,31 @@ class Proc3DEnv:
         nx = torch.where(inside, torch.where(fi == 0, -1.0, torch.where(fi == 1, 1.0, 0.0)), dx / d.clamp(min=1e-6))
         nz = torch.where(inside, torch.where(fi == 2, -1.0, torch.where(fi == 3, 1.0, 0.0)), dz / d.clamp(min=1e-6))
         pen = torch.where(inside, fmin + r[..., None], (r[..., None] - d).clamp(min=0)) * blk
-        return x + (nx * pen).sum(-1), z + (nz * pen).sum(-1), (pen > 0).any(-1)
+        pen = torch.where(pen > 0, pen + 2e-3, pen)
+        return x + (nx * pen).sum(-1), z + (nz * pen).sum(-1)
+
+    def _sweep(self, x, z, dx, dz, yb, r, step, head, it=2):
+        # a circle at foot height yb moves by (dx, dz): boxes taller than step and lower than head stop it at the first face it
+        # would cross, then it slides; a box overhead is the vertical motion's business (it bonks the head)
+        lo = self.box_lo[:, None, :, ::2] - r[..., None, None]
+        hi = self.box_hi[:, None, :, ::2] + r[..., None, None]
+        blk = self.box_on[:, None] & (self.box_hi[:, None, :, 1] > (yb + step)[..., None]) & (self.box_lo[:, None, :, 1] < head[..., None])
+        hit, nx, nz = torch.zeros_like(x, dtype=torch.bool), torch.zeros_like(x), torch.zeros_like(x)
+        for _ in range(it):
+            dl = torch.hypot(dx, dz)
+            tn, tf, ax = slab(torch.stack([x, z], -1)[..., None, :], torch.stack([dx, dz], -1)[..., None, :], lo, hi)
+            ok = blk & (tn <= tf) & (tf >= 0) & (tn < 1) & (tn * dl[..., None] > -1e-4) & (dl[..., None] > 1e-6)
+            th, k = torch.where(ok, tn, 2.0).min(-1)
+            h = th < 1.5
+            a = ax.gather(-1, k[..., None]).squeeze(-1)
+            tt = torch.where(h, (th - 1e-3 / dl.clamp(min=1e-6)).clamp(min=0), 1.0)
+            x, z = x + dx * tt, z + dz * tt
+            nx = torch.where(h, torch.where(a == 0, -dx.sign(), 0.0), nx)
+            nz = torch.where(h, torch.where(a == 1, -dz.sign(), 0.0), nz)
+            dx = torch.where(h & (a == 0), 0.0, dx * (1 - tt))
+            dz = torch.where(h & (a == 1), 0.0, dz * (1 - tt))
+            hit = hit | h
+        return x, z, hit, nx, nz
 
     # ---------------------------------------------------------------- physics, one 0.1 s tick
     def _tick(self, pad):
@@ -224,43 +263,46 @@ class Proc3DEnv:
         self.yaw = wrap(torch.where(~tank & ~fp & moving, self.yaw + torch.maximum(torch.minimum(dyaw, lim), -lim), self.yaw))
 
         vx, vy, vz = self.vel.unbind(-1)
+        g0 = self.grounded
         speed = self.move_v * (1 + (self.dash_mul - 1) * held[:, DASH] * cf)
-        steep = self.grounded & (self.slope > self.traction)
-        tau = torch.where(self.grounded, torch.where(moving, self.tau_acc, self.tau_stop), self.tau_acc * 3)
+        steep = g0 & (self.slope > self.traction)
+        tau = torch.where(g0, torch.where(moving, self.tau_acc, self.tau_stop), self.tau_acc * 3)
         tau = torch.where(steep | stun, torch.full_like(tau, 0.6), tau)
         ctrl_k = torch.where(steep, 0.15, 1.0)
         blend = 1 - torch.exp(-dta / tau)
         vx = vx + (mx * speed * ctrl_k - vx) * blend - torch.where(steep, g * self.slope.sin() * dta, 0.0)
         vz = vz + (mz * speed * ctrl_k - vz) * blend
         vmag = torch.hypot(vx, vz)
-        vx, vz = vx * (11.0 / vmag.clamp(min=11.0)), vz * (11.0 / vmag.clamp(min=11.0))  # 3 substeps stay under the thinnest wall
-        jump = press[:, JUMP] & self.grounded & ctl & ~stun
+        vx, vz = vx * (11.0 / vmag.clamp(min=11.0)), vz * (11.0 / vmag.clamp(min=11.0))
+        jump = press[:, JUMP] & g0 & ~steep & ctl & ~stun  # no push-off from a slope past the traction limit
         ev["jump"] = jump
         vy = torch.where(jump, self.jump_v, vy)
-        air = ~self.grounded | jump
+        air = ~g0 | jump
         vy_end = torch.where(air, vy - g * dta, torch.zeros_like(vy))
         x0, y0, z0 = self.pos.unbind(-1)
         y1 = y0 + 0.5 * (vy + vy_end) * dta  # exact for constant gravity, so the apex is jump_h
-        vy = vy_end
         yb = torch.maximum(y0, y1)
+        step = torch.where(g0 & ~jump, self.step_h, 0.0) + 1e-3  # only a body standing on ground steps up
 
-        # crate: pushed along the dominant contact axis, stops at anything taller than a step
+        # crate: pushed along the dominant contact axis; swept, so it stops at anything taller than a step
         cl, ch = self.box_lo[:, CRATE], self.box_hi[:, CRATE]
         ex, ez = x0 + vx * dta, z0 + vz * dta
         qx = torch.maximum(torch.minimum(ex, ch[:, 0]), cl[:, 0])
         qz = torch.maximum(torch.minimum(ez, ch[:, 2]), cl[:, 2])
-        touch = (torch.hypot(ex - qx, ez - qz) < BODY_R + 0.02) & (ch[:, 1] > yb + self.step_h) & (cl[:, 1] < yb + BODY_H)
+        touch = (torch.hypot(ex - qx, ez - qz) < BODY_R + 0.02) & (ch[:, 1] > yb + step) & (cl[:, 1] < yb + BODY_H)
         rcx = (x0 - (cl[:, 0] + ch[:, 0]) / 2) / (ch[:, 0] - cl[:, 0])
         rcz = (z0 - (cl[:, 2] + ch[:, 2]) / 2) / (ch[:, 2] - cl[:, 2])
         alx = rcx.abs() >= rcz.abs()
         pdx = torch.where(alx & (vx * rcx < 0), vx * dta * self.push_k, 0.0)
         pdz = torch.where(~alx & (vz * rcz < 0), vz * dta * self.push_k, 0.0)
         d3 = torch.stack([pdx, torch.zeros_like(pdx), pdz], -1) * touch[:, None]
-        nl, nh = cl + d3, ch + d3
         lo, hi = self.box_lo, self.box_hi
+        half = (ch - cl)[:, None, ::2] / 2
+        tn, tf, _a = slab(((cl + ch) / 2)[:, None, ::2], d3[:, None, ::2], lo[..., ::2] - half, hi[..., ::2] + half)
         others = torch.arange(N_BOX, device=dev) != CRATE
-        hit = self.box_on & others &(nl[:, None, 0] < hi[..., 0]) & (nh[:, None, 0] > lo[..., 0]) & (nl[:, None, 2] < hi[..., 2]) \
-            & (nh[:, None, 2] > lo[..., 2]) & (hi[..., 1] > nl[:, None, 1] + self.step_h[:, None]) & (lo[..., 1] < nh[:, None, 1])
+        hit = self.box_on & others & (hi[..., 1] > cl[:, None, 1] + self.step_h[:, None]) & (lo[..., 1] < ch[:, None, 1]) \
+            & (tn <= tf) & (tf >= 0) & (tn < 1) & (tn * d3.norm(dim=-1)[:, None] > -1e-4)
+        nl, nh = cl + d3, ch + d3
         whit = self.wed_on & (nl[:, None, 0] < self.wed_hi[..., 0]) & (nh[:, None, 0] > self.wed_lo[..., 0]) \
             & (nl[:, None, 2] < self.wed_hi[..., 2]) & (nh[:, None, 2] > self.wed_lo[..., 2])
         moved = touch & ~hit.any(1) & ~whit.any(1) & ((pdx.abs() + pdz.abs()) > 0)
@@ -276,38 +318,42 @@ class Proc3DEnv:
         sh = torch.where(lost[:, None], self.crate_spawn - cl, torch.stack([torch.zeros_like(dy), dy, torch.zeros_like(dy)], -1))
         self.box_lo[:, CRATE], self.box_hi[:, CRATE] = cl + sh, ch + sh
 
-        # avatar: horizontal in 3 substeps (boxes push out, entities are solid, wedges cannot be entered from a tall side)
-        x, z = x0, z0
+        # avatar: 3 swept substeps. An entity shoves it (capped, and swept like any motion); pit walls hold a body that is
+        # below the rim or has left the ground over a pit; wedges cannot be entered from a tall side
+        rb = torch.full_like(x0, BODY_R)
+        head = (y0 + BODY_H)[:, None]
+        px, pz = self._push(x0[:, None], z0[:, None], yb[:, None], rb[:, None], step[:, None], head)
+        x, z = (t[:, 0] for t in self._sweep(x0[:, None], z0[:, None], px - x0[:, None], pz - z0[:, None], yb[:, None], rb[:, None], step[:, None], head, it=1)[:2])
+        x, z = self._inside(x, z, BODY_R)
         on_w = self.sup[:, None] == 1 + N_BOX + torch.arange(N_WED, device=dev)
         ent_solid = self.ent_on & (self.ent_state != DISABLED) & (yb[:, None] < 2 * self.ent_r)
-        qlo, qhi, deep = (t[:, 0] for t in self._pit_walls(x0[:, None], z0[:, None], (y0 < -self.step_h)[:, None], BODY_R))
+        left = torch.zeros_like(g0)
         for _ in range(3):
-            nx, nz = x + vx * dta / 3, z + vz * dta / 3
-            ddx, ddz = nx[:, None] - self.ent_pos[..., 0], nz[:, None] - self.ent_pos[..., 2]
-            dd = torch.hypot(ddx, ddz).clamp(min=1e-4)
-            pen = (BODY_R + self.ent_r - dd).clamp(min=0) * ent_solid
-            nx, nz = nx + (ddx / dd * pen).sum(1), nz + (ddz / dd * pen).sum(1)
-            nx, nz, _b = self._push(nx[:, None], nz[:, None], yb[:, None], torch.full_like(nx[:, None], BODY_R))
-            nx, nz = nx[:, 0], nz[:, 0]
+            ex_, ez_ = x[:, None] - self.ent_pos[..., 0], z[:, None] - self.ent_pos[..., 2]
+            dd = torch.hypot(ex_, ez_).clamp(min=1e-4)
+            pen = ((BODY_R + self.ent_r - dd).clamp(min=0) * ent_solid).clamp(max=0.15)
+            ddx, ddz = vx * dta / 3 + (ex_ / dd * pen).sum(1), vz * dta / 3 + (ez_ / dd * pen).sum(1)
+            qlo, qhi, deep = (t[:, 0] for t in self._pit_walls(x[:, None], z[:, None], ((y0 < -step) | left)[:, None], BODY_R))
+            nx, nz = (t[:, 0] for t in self._sweep(x[:, None], z[:, None], ddx[:, None], ddz[:, None], yb[:, None], rb[:, None], step[:, None], head)[:2])
             nx = torch.where(deep, torch.minimum(torch.maximum(nx, qlo[..., 0]), qhi[..., 0]), nx)
             nz = torch.where(deep, torch.minimum(torch.maximum(nz, qlo[..., 1]), qhi[..., 1]), nz)
+            gs = self._ground(nx[:, None], nz[:, None], y0[:, None], step=step[:, None])[0][:, 0]
+            left = left | (g0 & ~jump & (gs < y0 - self.step_h - 1e-3))
             hw, inw, _t = self._wedge_h(nx[:, None], nz[:, None])
-            bad = (inw[:, 0] & ~on_w & (hw[:, 0] > yb[:, None] + self.step_h[:, None])).any(1)
-            blk = self.box_on & (hi[..., 1] > (yb + self.step_h)[:, None]) & (lo[..., 1] < (yb + BODY_H)[:, None])
-            bad |= (blk & (nx[:, None] > lo[..., 0] + 0.02) & (nx[:, None] < hi[..., 0] - 0.02)
-                    & (nz[:, None] > lo[..., 2] + 0.02) & (nz[:, None] < hi[..., 2] - 0.02)).any(1)  # squeezed between boxes: stay put
-            x, z = torch.where(bad, x, nx), torch.where(bad, z, nz)
-            x, z = self._inside(x, z, BODY_R)
+            bad = (inw[:, 0] & ~on_w & (hw[:, 0] > (yb + step)[:, None])).any(1)
+            x, z = self._inside(torch.where(bad, x, nx), torch.where(bad, z, nz), BODY_R)
         vx = torch.where(ctl, (x - x0) / DT, vx)
         vz = torch.where(ctl, (z - z0) / DT, vz)
 
-        gh, sup, slope = self._ground(x[:, None], z[:, None], yb[:, None], self.sup[:, None])
-        gh, sup, slope = gh[:, 0], sup[:, 0], slope[:, 0]
-        land = (vy <= 0) & (y1 <= gh)
-        keep = self.grounded & ~jump & (((gh - y0).abs() <= self.step_h) | ((sup == self.sup) & (sup > N_BOX)))
+        gh, sup, slope = (t[:, 0] for t in self._ground(x[:, None], z[:, None], yb[:, None], self.sup[:, None], step=step[:, None]))
+        keep = g0 & ~jump & ((gh >= y0 - self.step_h) | ((sup == self.sup) & (sup > N_BOX)))
+        drop = g0 & ~jump & ~keep  # the support vanished during this tick, so gravity already acts on it
+        vy_end = torch.where(drop, -g * dta, vy_end)
+        y1 = torch.where(drop, y0 - 0.5 * g * dta * dta, y1)
+        land = ~keep & (vy_end <= 0) & (y1 <= gh)  # an airborne body lands only on supports at or below its foot
         grounded = land | keep
         y = torch.where(grounded | (y1 < gh), gh, y1)
-        vy = torch.where(grounded, torch.zeros_like(vy), vy)
+        vy = torch.where(grounded, torch.zeros_like(vy_end), vy_end)
         inb = self.box_on & (x[:, None] >= lo[..., 0]) & (x[:, None] <= hi[..., 0]) & (z[:, None] >= lo[..., 2]) & (z[:, None] <= hi[..., 2])
         roof = torch.where(inb & (lo[..., 1] >= y0[:, None] + BODY_H - 0.05), lo[..., 1], INF).amin(1)
         roof = torch.minimum(roof, self.ceil_h)
@@ -338,7 +384,7 @@ class Proc3DEnv:
         fx, fz = self.yaw.sin(), self.yaw.cos()
         ia = press[:, INTERACT] & ctl & ~stun
         holding = self.held >= 0
-        bp = self.ball_pos
+        bp = b_prev = self.ball_pos
         rbx, rbz = bp[..., 0] - x[:, None], bp[..., 2] - z[:, None]
         bd = torch.hypot(rbx, rbz)
         bidx = torch.arange(N_BALL, device=dev)
@@ -357,33 +403,35 @@ class Proc3DEnv:
         bv = self.ball_vel.clone()
         bv[..., 1] = bv[..., 1] - g[:, None] * dtw[:, None]
         bp = bp.clone()
-        blo, bhi, bdeep = self._pit_walls(bp[..., 0], bp[..., 2], bp[..., 1] - self.ball_r < -0.05, self.ball_r)
-        for _ in range(2):
-            nbx, nbz = bp[..., 0] + bv[..., 0] * dtw[:, None] / 2, bp[..., 2] + bv[..., 2] * dtw[:, None] / 2
-            px_, pz_, hitw = self._push(nbx, nbz, bp[..., 1] - self.ball_r, self.ball_r)
-            nrm = torch.stack([px_ - nbx, pz_ - nbz], -1)
-            nrm = nrm / nrm.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            vn = (bv[..., 0] * nrm[..., 0] + bv[..., 2] * nrm[..., 1]).clamp(max=0) * hitw
-            bv[..., 0], bv[..., 2] = bv[..., 0] - 1.5 * vn * nrm[..., 0], bv[..., 2] - 1.5 * vn * nrm[..., 1]
-            px_, pz_ = self._inside(px_, pz_, self.ball_r)
-            bp[..., 0] = torch.where(bdeep, torch.minimum(torch.maximum(px_, blo[..., 0]), bhi[..., 0]), px_)
-            bp[..., 2] = torch.where(bdeep, torch.minimum(torch.maximum(pz_, blo[..., 1]), bhi[..., 1]), pz_)
+        br, bb = self.ball_r, bp[..., 1] - self.ball_r
+        eps = torch.full_like(br, 1e-3)
+        blo, bhi, bdeep = self._pit_walls(bp[..., 0], bp[..., 2], bb < -0.05, br)
+        bt = bb + 2 * br
+        px_, pz_ = self._push(bp[..., 0], bp[..., 2], bb, br, eps, bt)
+        px_, pz_, hitw, nrx, nrz = self._sweep(px_, pz_, bv[..., 0] * dtw[:, None], bv[..., 2] * dtw[:, None], bb, br, eps, bt, it=1)
+        vn = (bv[..., 0] * nrx + bv[..., 2] * nrz).clamp(max=0) * hitw
+        bv[..., 0], bv[..., 2] = bv[..., 0] - 1.5 * vn * nrx, bv[..., 2] - 1.5 * vn * nrz
+        px_, pz_ = self._inside(px_, pz_, br)
+        bp[..., 0] = torch.where(bdeep, torch.minimum(torch.maximum(px_, blo[..., 0]), bhi[..., 0]), px_)
+        bp[..., 2] = torch.where(bdeep, torch.minimum(torch.maximum(pz_, blo[..., 1]), bhi[..., 1]), pz_)
         by = bp[..., 1] + 0.5 * (self.ball_vel[..., 1] + bv[..., 1]) * dtw[:, None]
-        bgh = self._ground(bp[..., 0], bp[..., 2], bp[..., 1] - self.ball_r)[0]
-        land_b = by - self.ball_r <= bgh
+        bgh = self._ground(bp[..., 0], bp[..., 2], torch.maximum(bb, by - br), step=eps)[0]
+        land_b = by - br <= bgh
         bounce = land_b & (bv[..., 1] < -2.0)
         bv[..., 1] = torch.where(land_b, torch.where(bounce, -0.45 * bv[..., 1], torch.zeros_like(by)), bv[..., 1])
-        bp[..., 1] = torch.where(land_b, bgh + self.ball_r, by)
+        bp[..., 1] = torch.where(land_b, bgh + br, by)
         fr = torch.where(land_b & ~bounce, torch.exp(-dtw / 0.6)[:, None], torch.ones_like(by))
         bv[..., 0], bv[..., 2] = bv[..., 0] * fr, bv[..., 2] * fr
         lostb = land_b & (bgh < -0.5)
         bp = torch.where(lostb[..., None], self.ball_spawn, bp)
         bv = torch.where(lostb[..., None], torch.zeros_like(bv), bv)
-        carry = torch.stack([x + fx * (BODY_R + 0.15), y + 0.95, z + fz * (BODY_R + 0.15)], -1)[:, None] \
-            + torch.stack([fx, torch.zeros_like(fx), fz], -1)[:, None] * self.ball_r[..., None]
-        cx_, cz_, _h = self._push(carry[..., 0], carry[..., 2], carry[..., 1] - self.ball_r, self.ball_r)
-        cx_, cz_ = self._inside(cx_, cz_, self.ball_r)
-        carry = torch.stack([cx_, carry[..., 1], cz_], -1)
+        # the carried ball is cast from the body centre toward the hand, so it never ends past a face
+        hy = (y + 0.95)[:, None].expand_as(br)
+        reach = BODY_R + 0.15 + br
+        rc = br.clamp(max=BODY_R - 0.02)  # the body centre is always outside this radius of every box, so the cast cannot start inside one
+        cx_, cz_ = self._sweep(x[:, None].expand_as(br), z[:, None].expand_as(br), fx[:, None] * reach, fz[:, None] * reach, hy - br, rc, eps, hy + br, it=1)[:2]
+        cx_, cz_ = self._inside(cx_, cz_, br)
+        carry = torch.stack([cx_, hy, cz_], -1)
         self.ball_pos = torch.where(hold[..., None], carry, torch.where(free[..., None], bp, self.ball_pos))
         self.ball_vel = torch.where(hold[..., None], self.vel[:, None], torch.where(free[..., None], bv, self.ball_vel))
 
@@ -425,7 +473,10 @@ class Proc3DEnv:
         facing = -(tx * fx[:, None] + tz * fz[:, None]) > 0.5 * dist
         dis = (ia & ~grab & ~holding)[:, None] & act & (dist < self.ent_r + BODY_R + 0.7) & behind & facing & (y[:, None].abs() < 1.2)
         bfree = (self.ball_on & ~hold)[..., None] & (self.ball_vel.norm(dim=-1) > 3.0)[..., None]
-        bdist = (self.ball_pos[:, :, None] - (ep + torch.stack([torch.zeros_like(efx), self.ent_r, torch.zeros_like(efx)], -1))[:, None]).norm(dim=-1)
+        ec = (ep + torch.stack([torch.zeros_like(efx), self.ent_r, torch.zeros_like(efx)], -1))[:, None]
+        seg = (self.ball_pos - b_prev)[:, :, None]
+        tq = (((ec - b_prev[:, :, None]) * seg).sum(-1) / (seg * seg).sum(-1).clamp(min=1e-9)).clamp(0, 1)
+        bdist = (b_prev[:, :, None] + seg * tq[..., None] - ec).norm(dim=-1)
         bhit = bfree & act[:, None] & (bdist < self.ball_r[..., None] + self.ent_r[:, None])
         self.ball_vel = torch.where(bhit.any(2)[..., None], -0.3 * self.ball_vel, self.ball_vel)
         dis = dis | bhit.any(1)
@@ -442,8 +493,8 @@ class Proc3DEnv:
 
         cl, ch = self.box_lo[:, CRATE], self.box_hi[:, CRATE]
         pressed = (on_plate(x[:, None], z[:, None], y[:, None])[:, 0] & self.grounded) \
-            | on_plate(((cl[:, 0] + ch[:, 0]) / 2)[:, None], ((cl[:, 2] + ch[:, 2]) / 2)[:, None], cl[:, 1:2])[:, 0] \
-            | on_plate(self.ball_pos[..., 0], self.ball_pos[..., 2], self.ball_pos[..., 1] - self.ball_r).any(1)
+            | (on_plate(((cl[:, 0] + ch[:, 0]) / 2)[:, None], ((cl[:, 2] + ch[:, 2]) / 2)[:, None], cl[:, 1:2])[:, 0] & self.box_on[:, CRATE]) \
+            | (on_plate(self.ball_pos[..., 0], self.ball_pos[..., 2], self.ball_pos[..., 1] - self.ball_r) & self.ball_on).any(1)
         pressed = pressed & live
         ev["switch"] = pressed & ~self.sw_on
         self.sw_on = self.sw_on | pressed
@@ -476,6 +527,8 @@ class Proc3DEnv:
         start_fade = fall | dead
         self.fade_t = torch.where(start_fade, 2 * FADE, self.fade_t)
         self.fade_kind = torch.where(start_fade, torch.where(dead, 2, 1), self.fade_kind)
+        dropped = start_fade[:, None] & (torch.arange(N_BALL, device=dev) == self.held[:, None])
+        self.ball_vel = torch.where(dropped[..., None], torch.zeros_like(self.ball_vel), self.ball_vel)
         self.held = torch.where(start_fade, -1, self.held)
         ev.update(hurt=hurt | fall, fall=fall, death=dead)
         self.fade_t = (self.fade_t - (live & ~start_fade).long()).clamp(min=0)
@@ -493,6 +546,9 @@ class Proc3DEnv:
         dec = live.long()
         self.invuln, self.hurt_t, self.stun = ((t - dec).clamp(min=0) for t in (self.invuln, self.hurt_t, self.stun))
         self.ev = ev
+        for k in EVENTS:
+            self.counts[k] += ev[k]
+        self.anim = self.anim + live.float()
 
         dp = self.pos - torch.stack([x0, y0, z0], -1)
         cfx, cfz = cy_.sin(), cy_.cos()
@@ -505,63 +561,67 @@ class Proc3DEnv:
         fp = self.cam_kind == 0
         cfx, cfz = self.cam_yaw.sin(), self.cam_yaw.cos()
         pivot = torch.stack([x, y.clamp(min=0) + 1.2, z], -1)
-        seg = torch.stack([-cfx * self.cam_dist, torch.minimum(self.cam_h, self.ceil_h - 0.25 - pivot[:, 1]), -cfz * self.cam_dist], -1)
-        inv = 1 / torch.where(seg.abs() < 1e-6, torch.full_like(seg, 1e-6), seg)[:, None]
-
-        def slab(lo, hi):
-            t0, t1 = (lo - pivot[:, None]) * inv, (hi - pivot[:, None]) * inv
-            return torch.minimum(t0, t1).amax(-1), torch.maximum(t0, t1).amin(-1)
-
-        tn, tf = slab(self.box_lo, self.box_hi)
-        tb = torch.where(self.box_on & (tn < tf) & (tf > 0) & (tn < 1), tn.clamp(min=0), 1.0).amin(1)
-        wl, wh = self.wed_lo, self.wed_hi
-        tn, tf = slab(wl, wh)
+        # the nominal boom and two craned-up ones: a blocked camera rises over the avatar instead of collapsing into it
+        L = torch.hypot(self.cam_dist, self.cam_h)
+        el = torch.stack([torch.atan2(self.cam_h, self.cam_dist), torch.full_like(x, 1.0), torch.full_like(x, 1.4)], 1)
+        up = torch.minimum(L[:, None] * el.sin(), (self.ceil_h - 0.25 - pivot[:, 1])[:, None])
+        seg = torch.stack([-cfx[:, None] * L[:, None] * el.cos(), up, -cfz[:, None] * L[:, None] * el.cos()], -1)
+        o, sg = pivot[:, None, None], seg[:, :, None]
+        tn, tf, _a = slab(o, sg, self.box_lo[:, None], self.box_hi[:, None])
+        tb = torch.where(self.box_on[:, None] & (tn < tf) & (tf > 0) & (tn < 1), tn.clamp(min=0), 1.0).amin(-1)
+        wl, wh = self.wed_lo[:, None], self.wed_hi[:, None]
+        tn, tf, _a = slab(o, sg, wl, wh)
         tan = (wh[..., 1] - wl[..., 1]) / (wh[..., 0] - wl[..., 0]).clamp(min=1e-3)
-        den = seg[:, 1:2] - tan * seg[:, 0:1]
-        num = wl[..., 1] - tan * wl[..., 0] - (pivot[:, 1:2] - tan * pivot[:, 0:1])
+        den = seg[..., 1:2] - tan * seg[..., 0:1]
+        num = wl[..., 1] - tan * wl[..., 0] - (pivot[:, None, 1:2] - tan * pivot[:, None, 0:1])
         tpl = sdiv(num, den)
         tn = torch.where(den < 0, torch.maximum(tn, tpl), tn)
         tf = torch.where(den > 0, torch.minimum(tf, tpl), tf)
-        okw = self.wed_on & (tn < tf) & (tf > 0) & (tn < 1) & ~((den.abs() < 1e-6) & (num < 0))
-        tw = torch.where(okw, tn.clamp(min=0), 1.0).amin(1)
+        okw = self.wed_on[:, None] & (tn < tf) & (tf > 0) & (tn < 1) & ~((den.abs() < 1e-6) & (num < 0))
+        tw = torch.where(okw, tn.clamp(min=0), 1.0).amin(-1)
         length = seg.norm(dim=-1)
         tc = (torch.minimum(tb, tw) - 0.3 / length).clamp(min=0.0)
-        cam3 = pivot + seg * tc[:, None]
+        clear = tc * length
+        pick = torch.where(clear[:, 0] >= torch.minimum(length[:, 0], torch.full_like(x, 1.5)) - 1e-3, 0, clear.argmax(1))
+        cam3 = pivot + (seg * tc[..., None]).gather(1, pick[:, None, None].expand(-1, 1, 3)).squeeze(1)
         cam3 = torch.cat([cam3[:, :1], torch.minimum(cam3[:, 1:2], self.ceil_h[:, None] - 0.25), cam3[:, 2:]], 1)
         cp = self.cam_pitch
         ro = torch.where(fp[:, None], torch.stack([x, y + self.eye_h, z], -1), cam3)
         ahead = torch.stack([cfx, torch.full_like(x, -0.3), cfz], -1)
-        to_av = torch.where(((pivot - cam3).norm(dim=-1) < 0.05)[:, None], ahead, pivot - cam3)
+        near = (pivot - cam3).norm(dim=-1)
+        to_av = torch.where((near < 0.05)[:, None], ahead, pivot - cam3)
         look = torch.where(fp[:, None], torch.stack([cfx * cp.cos(), cp.sin(), cfz * cp.cos()], -1), to_av)
         f = look / look.norm(dim=-1, keepdim=True)
         r = torch.stack([f[:, 2], torch.zeros_like(x), -f[:, 0]], -1)
         r = r / r.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-        return ro, f, r, torch.cross(f, r, dim=-1), ~fp & (tc * length > 1.0)
+        return ro, f, r, torch.cross(f, r, dim=-1), ~fp & (near > 0.35)
 
     def _spheres(self, show):
-        n, dev, k = self.n, self.dev, self.frame_no
+        n, dev, k = self.n, self.dev, self.anim
         x, y, z = self.pos.unbind(-1)
         fwd = torch.stack([self.yaw.sin(), torch.zeros_like(x), self.yaw.cos()], -1)
         up = torch.tensor([0.0, 1.0, 0.0], device=dev)
-        bob = 0.12 * (k * 0.6 + torch.arange(N_COL, device=dev) * 1.7).sin()
+        bob = 0.12 * (k[:, None] * 0.6 + torch.arange(N_COL, device=dev) * 1.7).sin()
         st = self.ent_state
         wind, dis = st == WIND, st == DISABLED
         charge = torch.where(wind, (1 - self.ent_t.float() / self.ent_tw.float()).clamp(0, 1), 0.0)
         esy = torch.where(dis, 0.4, 1.0 - 0.35 * charge)
         efw = torch.stack([self.ent_yaw.sin(), torch.zeros_like(self.ent_yaw), self.ent_yaw.cos()], -1)
         ecen = self.ent_pos + up * (self.ent_r * esy)[..., None]
-        hot = torch.where((wind & (k % 2 == 0))[..., None], torch.tensor([1.0, 0.85, 0.8], device=dev), torch.tensor([1.0, 0.1, 0.05], device=dev))
-        ecol = self.ent_col + (hot - self.ent_col) * torch.where(wind, 0.45 + 0.55 * charge, 0.0)[..., None]
+        hot = torch.where((wind & (self.ent_t % 2 == 0))[..., None], torch.tensor([1.0, 0.85, 0.8], device=dev), torch.tensor([1.0, 0.1, 0.05], device=dev))
+        heat = torch.where(wind, 0.45 + 0.55 * charge, 0.0)[..., None]
+        ecol = self.ent_col + (hot - self.ent_col) * heat
+        eface = self.ent_face + (hot - self.ent_face) * heat * 0.8
         ecol = torch.where(dis[..., None], torch.full_like(self.ent_col, 0.35), ecol)
-        av = (show & ~((self.invuln > 0) & (k % 2 == 1)))[:, None]
+        av = (show & ~((self.invuln > 0) & (self.invuln % 2 == 1)))[:, None]
         head = self.pos + up * 1.18
-        cen = torch.cat([self.col_pos + up * bob[:, None], self.ball_pos, self.lamp_pos[:, None], ecen,
+        cen = torch.cat([self.col_pos + up * bob[..., None], self.ball_pos, self.lamp_pos[:, None], ecen,
                          ecen + efw * (self.ent_r * 0.92)[..., None] + up * 0.05,
                          (self.pos + up * 0.55)[:, None], head[:, None], (head + fwd * 0.24)[:, None]], 1)
         one = torch.ones(n, 1, device=dev)
         rad = torch.cat([0.22 * one.expand(n, N_COL), self.ball_r, 0.2 * one, self.ent_r, 0.32 * self.ent_r, 0.3 * one, 0.25 * one, 0.07 * one], 1)
         sy = torch.cat([one.expand(n, N_COL + N_BALL + 1), esy, one.expand(n, N_ENT), 1.35 * one, one, one], 1)
-        lamp = torch.where(self.sw_on[:, None], (self.mat_c1[:, SWITCHM] * 1.3).clamp(max=1), torch.full_like(self.mat_c1[:, 0], 0.12))
+        lamp = torch.where(self.sw_on[:, None], self.sw_col, torch.full_like(self.sw_col, 0.12))
         col = torch.cat([self.col_col[:, None].expand(n, N_COL, 3), self.ball_col, lamp[:, None], ecol,
                          torch.where(wind[..., None], torch.tensor([1.0, 0.9, 0.3], device=dev), self.ent_col * 0.4), self.av_col], 1)
         eon = self.ent_on
@@ -570,12 +630,17 @@ class Proc3DEnv:
                           torch.zeros(n, 2 * N_ENT + 3, device=dev)], 1) > 0
         zero3 = torch.zeros(n, 1, 3, device=dev)
         front = torch.cat([zero3.expand(n, N_COL + N_BALL + 1, 3), efw * (~dis)[..., None], zero3.expand(n, N_ENT, 3), zero3, fwd[:, None], zero3], 1)
-        face = torch.cat([zero3.expand(n, N_COL + N_BALL + 1, 3), self.ent_face, zero3.expand(n, N_ENT, 3), zero3, self.av_col[:, 2:3], zero3], 1)
+        face = torch.cat([zero3.expand(n, N_COL + N_BALL + 1, 3), eface, zero3.expand(n, N_ENT, 3), zero3, self.av_col[:, 2:3], zero3], 1)
         crate_c = (self.box_lo[:, CRATE] + self.box_hi[:, CRATE]) / 2
-        casters = torch.stack([torch.stack([x, z, torch.full_like(x, 0.38), y + BODY_H], -1)] +
-                              [torch.stack([self.ent_pos[:, i, 0], self.ent_pos[:, i, 2], self.ent_r[:, i] * eon[:, i], self.ent_r[:, i] * 2], -1) for i in range(N_ENT)] +
-                              [torch.stack([crate_c[:, 0], crate_c[:, 2], (self.box_hi[:, CRATE, 0] - self.box_lo[:, CRATE, 0]) * 0.6, self.box_hi[:, CRATE, 1]], -1)] +
-                              [torch.stack([self.ball_pos[:, i, 0], self.ball_pos[:, i, 2], self.ball_r[:, i] * self.ball_on[:, i], self.ball_pos[:, i, 1]], -1) for i in range(N_BALL)], 1)
+        # shadow casters (x, z, radius, top, bottom): the body's is drawn whenever the body is (and always in first person)
+        bsh = (show | (self.cam_kind == 0)).float()
+        cy0 = self.box_lo[:, CRATE, 1]
+        casters = torch.stack([torch.stack([x, z, 0.38 * bsh, y + BODY_H, y], -1)] +
+                              [torch.stack([self.ent_pos[:, i, 0], self.ent_pos[:, i, 2], self.ent_r[:, i] * eon[:, i], self.ent_pos[:, i, 1] + 2 * self.ent_r[:, i],
+                                            self.ent_pos[:, i, 1]], -1) for i in range(N_ENT)] +
+                              [torch.stack([crate_c[:, 0], crate_c[:, 2], (self.box_hi[:, CRATE, 0] - self.box_lo[:, CRATE, 0]) * 0.6, self.box_hi[:, CRATE, 1], cy0], -1)] +
+                              [torch.stack([self.ball_pos[:, i, 0], self.ball_pos[:, i, 2], self.ball_r[:, i] * self.ball_on[:, i], self.ball_pos[:, i, 1] + self.ball_r[:, i],
+                                            self.ball_pos[:, i, 1] - self.ball_r[:, i]], -1) for i in range(N_BALL)], 1)
         return cen, rad, sy, col, on, emis, front, face, casters
 
     def _frames(self):
@@ -586,7 +651,6 @@ class Proc3DEnv:
             sl = slice(s, s + self.chunk)
             out[sl] = self._render(sl, ro[sl], f[sl], r[sl], u[sl], [t[sl] for t in sph])
         img = self._hud(out.view(self.n, self.H, self.W, 3))
-        self.frame_no += 1
         return (img.clamp(0, 1) * 255).to(torch.uint8)
 
     def _slab(self, lo, hi, ro, inv):
@@ -700,14 +764,21 @@ class Proc3DEnv:
         sc = self.mat_sc[sl].gather(1, mat)
         uu = torch.where(nrm[..., 0].abs() > 0.5, pz, px) * sc
         vv = torch.where(nrm[..., 1].abs() > 0.5, pz, py) * sc
-        tex = self._tex(uu, vv, self.mat_fam[sl].gather(1, mat))
+        tex = self._tex(uu, vv, self.mat_fam[sl].gather(1, mat), self.anim[sl, None])
         c1, c2 = g3(self.mat_c1[sl], mat), g3(self.mat_c2[sl], mat)
-        col = torch.where((kind == 4)[..., None], spc, c2 + (c1 - c2) * tex[..., None])
+        col = c2 + (c1 - c2) * tex[..., None]
+        # fine detail for close surfaces, each octave faded out once a pixel covers half its period
+        fpix = 2 * t / (foc[:, None] * self.H)
+        det = sum(a * (1 - fpix * sc * fq).clamp(0, 1) * (vnoise(uu * fq + o, vv * fq - o) - 0.5) for a, fq, o in ((0.8, 4.0, 0.0), (0.8, 13.0, 3.1), (0.8, 37.0, 7.7)))
+        col = col * (1 + det)[..., None] + 0.12 * det[..., None]
+        lit = (kind == 2) & (mat == SWITCHM) & self.sw_on[sl, None]
+        col = torch.where(lit[..., None], self.sw_col[sl, None] * (0.8 + 0.2 * tex[..., None]), col)
+        col = torch.where((kind == 4)[..., None], spc, col)
 
         sun = self.sun[sl][:, None]
         light = self.amb[sl, None] + self.sun_k[sl, None] * (nrm * sun).sum(-1).clamp(min=0)
         light = light * torch.where(kind == 1, torch.exp(py.clamp(max=0) * 0.45), 1.0)
-        emis = ((kind == 4) & sem.gather(1, ks)) | ((kind == 1) & pit_floor)
+        emis = ((kind == 4) & sem.gather(1, ks)) | ((kind == 1) & pit_floor) | lit
         col = col * torch.where(emis, 1.0, light)[..., None]
         glow = torch.where((kind == 1) & ~pit_floor, 0.8 * torch.exp(-(py + dq).clamp(min=0) * 1.3), 0.0)
         col = col + self.mat_c1[sl, HAZARD][:, None] * glow[..., None]
@@ -717,27 +788,28 @@ class Proc3DEnv:
         edge = (((kind == 2) | isw) & (edge_b < ew)) | lip | ((kind == 1) & ~pit_floor & (-py < ew))
         col = col * torch.where(edge, 0.5, 1.0)[..., None]
         cs = casters
-        insh = ((px[..., None] - cs[:, None, :, 0]) ** 2 + (pz[..., None] - cs[:, None, :, 1]) ** 2 < cs[:, None, :, 2] ** 2) \
-            & (py[..., None] < cs[:, None, :, 3] - 0.05)
-        col = col * torch.where(insh.any(-1) & (nrm[..., 1] > 0.5) & (kind != 4), 0.55, 1.0)[..., None]
+        hgt = (cs[:, None, :, 4] - py[..., None]).clamp(min=0)  # soft blob shadows: wider and fainter the higher the caster
+        rr = cs[:, None, :, 2] * (1 + 0.35 * hgt.clamp(max=3))
+        d2 = ((px[..., None] - cs[:, None, :, 0]) ** 2 + (pz[..., None] - cs[:, None, :, 1]) ** 2) / (rr * rr).clamp(min=1e-6)
+        shd = ((1 - d2).clamp(0, 1).sqrt() * 0.55 / (1 + 0.6 * hgt) * (py[..., None] < cs[:, None, :, 3] - 0.05)).amax(-1)
+        col = col * (1 - shd * ((nrm[..., 1] > 0.5) & (kind != 4)))[..., None]
 
         st_, sh_ = self.sky_top[sl][:, None], self.sky_hor[sl][:, None]
         skyc = sh_ + (st_ - sh_) * dy.clamp(min=0)[..., None] ** 0.6
-        cl_ = vnoise(sdiv(dx, dy.clamp(min=0.05)) * 2 + self.frame_no * 0.01, sdiv(dz, dy.clamp(min=0.05)) * 2)
+        cl_ = vnoise(sdiv(dx, dy.clamp(min=0.05)) * 2 + self.anim[sl, None] * 0.01, sdiv(dz, dy.clamp(min=0.05)) * 2)
         skyc = skyc + (1 - skyc) * ((cl_ - 0.55).clamp(min=0) * 2.2 * self.clouds[sl, None] * (dy > 0.02))[..., None]
         skyc = torch.where(((d * sun).sum(-1) > 0.996)[..., None], torch.full_like(skyc, 1.0), skyc)
         fog = (1 - torch.exp(-t.clamp(max=200) * self.fog_k[sl, None]))[..., None]
         col = col * (1 - fog) + self.fog_col[sl][:, None] * fog
         return torch.where((t >= INF)[..., None], skyc, col)
 
-    def _tex(self, u, v, fam):
+    def _tex(self, u, v, fam, k):
         fu, fv = u.floor(), v.floor()
         cell = hsh(fu, fv)
         row = (v * 2).floor()
         bu = u + 0.5 * (row % 2)
         pu = (u * 2).floor()
         plank = torch.where(u * 2 - pu < 0.08, 0.05, (0.55 + 0.35 * hsh(pu, pu * 0.37)) * (0.85 + 0.15 * (v * 7 + pu * 3).sin()))
-        k = self.frame_no
         return torch.stack([
             ((fu + fv) % 2) * 0.75 + 0.25 * cell,
             torch.where((bu - bu.floor() < 0.07) | (v * 2 - row < 0.12), 0.0, 0.65 + 0.35 * hsh(bu.floor(), row)),

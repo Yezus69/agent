@@ -41,7 +41,7 @@ def generate(m, nb, gen, dev):
     w.update(cam_kind=cam, ctrl_mode=torch.where(third, P(0.25), P(0.6)).long(), stick_rot=U(-math.pi, math.pi),
              mirror=torch.where(P(0.5), -1.0, 1.0), btn_fn=torch.rand(m, nb, generator=gen, device=dev).argsort(1)[:, :len(FUNCS)],
              focal=U(0.75, 1.4), eye_h=U(1.2, 1.6), cam_dist=U(2.8, 5.0), cam_h=U(0.6, 2.0),
-             cam_pitch=U(-0.15, 0.05), follow=U(0.06, 0.25))
+             cam_pitch=U(-0.45, 0.05), follow=U(0.06, 0.25))
 
     # rooms 0 | 1 | 2 along +x; rooms 1 and 2 each carry one must-cross band sized from this episode's physics
     weights = torch.tensor([0.1, 0.25, 0.2, 0.1, 0.15, 0.2], device=dev)
@@ -151,7 +151,9 @@ def generate(m, nb, gen, dev):
     ccx, ccz = qcx[:, 3] - 0.5, qcz[:, 3] - 0.5
     box(CRATE, ccx - chs, ccx + chs, 0.0, crate_h, ccz - chs, ccz + chs, CRATEM)
     toward = torch.where(perm[:, 0] // 2 == 0, 1.2, -1.2)
-    sx = torch.where(gi == 0, qcx[:, 0], rs[:, 0] + m_in[:, 0] / 2)
+    # a door-1 switch lies past band 1, so no one-way obstacle can strand the body between the switch and its gate
+    bend = rs[:, 0] + m_in[:, 0] + core[:, 0]
+    sx = torch.where(gi == 0, qcx[:, 0], bend + 0.6 + U(0, 1) * (wx0[:, 1] - bend - 1.7).clamp(min=0))
     sz = torch.where(gi == 0, qcz[:, 0] + toward, 1.0 + U(0, 1) * (D - 2.0))
     box(SWITCH, sx - 0.5, sx + 0.5, 0.0, 0.12, sz - 0.5, sz + 0.5, SWITCHM)
     w.update(box_lo=lo, box_hi=hi, box_on=on, box_mat=mat, crate_spawn=lo[:, CRATE].clone(),
@@ -160,19 +162,20 @@ def generate(m, nb, gen, dev):
              arena=torch.stack([torch.zeros_like(L), torch.zeros_like(L), L, D], -1),
              ceil_h=torch.where(indoor, wall_h, torch.full_like(wall_h, 1e3)))
 
-    ex0 = px0 + core + 0.6
-    ex1 = rx1[:, 1:] - 0.5
+    er = U(0.45, 0.75, 2)
+    ex0 = px0 + core + er + 2 * BODY_R  # entity home zones keep a body width clear of every wall
+    ex1 = rx1[:, 1:] - er - 2 * BODY_R
     br = U(0.22, 0.32, 2)
     bx1 = ex0[:, 0] + U(0, 1) * (ex1[:, 0] - ex0[:, 0])
     w.update(ball_r=br, ball_on=torch.stack([torch.ones_like(D, dtype=torch.bool), P(0.7)], 1),
              ball_spawn=torch.stack([torch.stack([qcx[:, 3] + 0.8, br[:, 0], qcz[:, 3] + 0.7], -1),
                                      torch.stack([bx1, br[:, 1], 1.0 + U(0, 1) * (D - 2.0)], -1)], 1))
-    elo = torch.stack([ex0, torch.full_like(ex0, 0.5)], -1)
-    ehi = torch.stack([ex1, (D - 0.5)[:, None].expand(m, 2)], -1)
+    elo = torch.stack([ex0, er + 2 * BODY_R], -1)
+    ehi = torch.stack([ex1, D[:, None] - er - 2 * BODY_R], -1)
     epos = elo + U(0, 1, 2, 2) * (ehi - elo)
     w.update(ent_on=P(0.8, 2) & (ex1 - ex0 > 1.0), ent_home_lo=elo, ent_home_hi=ehi,
              ent_pos0=torch.stack([epos[..., 0], torch.zeros_like(ex0), epos[..., 1]], -1), ent_yaw0=U(-math.pi, math.pi, 2),
-             ent_r=U(0.45, 0.75, 2), ent_v=U(1.0, 2.5, 2), ent_lv=U(6.0, 10.0, 2), ent_tw=U(5, 10.99, 2).floor().long(),
+             ent_r=er, ent_v=U(1.0, 2.5, 2), ent_lv=U(6.0, 10.0, 2), ent_tw=U(5, 10.99, 2).floor().long(),
              ent_tl=U(3, 6.99, 2).floor().long(), ent_tr=U(8, 20.99, 2).floor().long(), ent_sight=U(4.0, 9.0, 2), ent_range=U(2.0, 4.0, 2))
 
     def spot(j, zz):
@@ -200,9 +203,9 @@ def generate(m, nb, gen, dev):
     sw_col = col(U(0, 1), 0.75, 0.95, 0.8, 1.0)
     c1 = torch.stack([col(hb + U(-0.1, 0.1), 0.2, 0.7, 0.35, 0.75), col(hb + 0.5 + U(-0.15, 0.15), 0.1, 0.6, 0.4, 0.8),
                       col(hb + U(0.2, 0.35), 0.2, 0.7, 0.45, 0.85), col(U(0.05, 0.12), 0.4, 0.7, 0.45, 0.7), sw_col,
-                      col(U(0.05, 0.14), 0.4, 0.75, 0.5, 0.8), sw_col, col(hb + 0.5, 0.1, 0.5, 0.25, 0.45),
+                      col(U(0.05, 0.14), 0.4, 0.75, 0.5, 0.8), sw_col * 0.4, col(hb + 0.5, 0.1, 0.5, 0.25, 0.45),
                       col(U(0, 1), 0.8, 1.0, 0.9, 1.0), col(U(0, 1), 0.0, 0.3, 0.45, 0.8), col(hb + U(0.2, 0.35), 0.2, 0.7, 0.45, 0.85)], 1)
-    c2 = c1 * U(0.45, 0.8, N_MAT)[..., None]
+    c2 = c1 * U(0.55, 0.85, N_MAT)[..., None]
     c2[:, HAZARD] = c1[:, HAZARD] * U(0.3, 0.6)[:, None]
 
     def fam(choices):
@@ -210,13 +213,13 @@ def generate(m, nb, gen, dev):
         return t[torch.randint(0, len(choices), (m,), generator=gen, device=dev)]
 
     pf = fam([0, 1, 2, 3, 4])
-    w.update(mat_c1=c1, mat_c2=c2, mat_sc=U(0.6, 1.8, N_MAT),
+    w.update(sw_col=sw_col, mat_c1=c1, mat_c2=c2, mat_sc=U(0.6, 1.8, N_MAT),
              mat_fam=torch.stack([fam([0, 2, 3, 4, 5]), fam([1, 3, 4, 5, 2]), pf, f(2).long(), f(6).long(), f(7).long(),
                                   f(8).long(), fam([1, 3, 4, 5]), f(9).long(), fam([0, 3, 4]), pf], 1))
     sky = torch.where(P(0.8)[:, None], col(U(0.52, 0.66), 0.25, 0.75, 0.65, 1.0), col(U(0, 1), 0.2, 0.6, 0.5, 0.95))
     sun = torch.stack([U(-1, 1), U(0.35, 1.0), U(-1, 1)], -1)
     w.update(sky_top=sky, sky_hor=sky * 0.5 + 0.5, sun=sun / sun.norm(dim=-1, keepdim=True), sun_k=U(0.45, 0.85),
-             amb=U(0.3, 0.55), fog_k=U(0.004, 0.05),
+             amb=U(0.4, 0.65), fog_k=U(0.004, 0.05),
              fog_col=torch.where(indoor[:, None], c1[:, CEIL] * 0.35, sky * 0.4 + 0.6), clouds=U(0.0, 0.8),
              col_col=col(U(0, 1), 0.6, 0.9, 0.95, 1.0), ball_col=col(U(0, 1, 2), 0.6, 0.95, 0.7, 1.0, 2),
              av_col=torch.stack([col(U(0, 1), 0.4, 0.9, 0.5, 0.95), col(U(0, 1), 0.6, 0.95, 0.6, 1.0),

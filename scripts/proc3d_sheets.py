@@ -170,7 +170,7 @@ def mechanics(out, dev):
     st = sc[[0, 2]] - dv * 1.6
     put(i, st[0].item(), st[1].item(), math.atan2(dv[0].item(), dv[1].item()))
     demos["step on switch -> distant gate opens"] = (i, [("go", (sc[0].item(), sc[2].item()), 6), ("idle", None, 16)])
-    wide = (w["ent_home_hi"][:, :, 0] - w["ent_home_lo"][:, :, 0]) > 3.0
+    wide = (w["ent_home_hi"][:, :, 0] - w["ent_home_lo"][:, :, 0]) > 1.5
     i = choose(w["ent_on"][:, 0] & wide[:, 0], side_view=True)
     elo, ehi = w["ent_home_lo"][i, 0], w["ent_home_hi"][i, 0]
     ex, ez = ((elo[0] + ehi[0]) / 2).item(), ((elo[1] + ehi[1]) / 2).item()
@@ -380,18 +380,20 @@ def bench(dev):
     for B in (64, 256, 512):
         env = P.Proc3DEnv(n_envs=B, hw=(112, 112), device=dev, seed=9)
         env.reset()
+        env.ep_t = (torch.rand(B, generator=torch.Generator().manual_seed(B)) * env.ep_len).long()  # staggered clocks: resets at the steady-state rate
         g = torch.Generator(device=dev).manual_seed(0)
         pads = [torch.cat([torch.randint(0, 41, (B, 1), generator=g, device=dev), (torch.rand(B, env.nb, generator=g, device=dev) < 0.2).long()], 1) for _ in range(8)]
         for k in range(20):
             env.step(pads[k % 8])
         torch.cuda.synchronize()
         n = 100
+        resets = int((env.ep_t + n >= env.ep_len).sum())
         t0 = time.time()
         for k in range(n):
             fr, first = env.step(pads[k % 8])
         torch.cuda.synchronize()
         dt = time.time() - t0
-        res[f"B{B}"] = dict(steps_per_s=round(n * B / dt), ms_per_batch_step=round(1000 * dt / n, 2))
+        res[f"B{B}"] = dict(steps_per_s=round(n * B / dt), ms_per_batch_step=round(1000 * dt / n, 2), episodes_reset_while_timed=int(resets))
         del env
         torch.cuda.empty_cache()
     return res
