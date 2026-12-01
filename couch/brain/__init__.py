@@ -1,11 +1,4 @@
-from couch.brain.backbone import VJEPA2Backbone, FrozenProjector
-from couch.brain.world_model import ActionWorldModel, ContrastiveGoalBrain, encode_pad, wm_empowerment
+from couch.brain.core import Brain
+from couch.brain.perception import Eye, Tokenizer
 
-__all__ = [
-    "VJEPA2Backbone",
-    "FrozenProjector",
-    "ActionWorldModel",
-    "ContrastiveGoalBrain",
-    "encode_pad",
-    "wm_empowerment",
-]
+__all__ = ["Brain", "Eye", "Tokenizer"]

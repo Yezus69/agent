@@ -1,5 +1,25 @@
 # Current State & Next-Session Handoff (2026-12-01)
 
+## Correction, 2026-12-01 midday (R1071): read this before using anything below
+
+The "Completed Falsifiers" section below was written by the session that ran R1066-R1070 and overstates them. An audit against the saved files
+(`lab/results.jsonl` R1071; `runs/lab/A0-audit/20261201/`) found that of 59 claims 17 hold, 26 are overstated, 9 thin, 5 contradicted, 2 unverifiable.
+
+- **Rely on:** V-JEPA 2 streaming latency (8.99 ms, B=1, T=8, encoder only); its motion probes; the in-game world model beating copy and blind at h8;
+  Proc3D v1 speed; the zero-shot Doom blockage probe.
+- **Do not rely on:** any "PASSED" line for R1068-R1070. `held_random` covered more cells than Age8Core on both games (SM64 55.2 vs 36.1, Doom 27.4 vs
+  21.9); "2.6x faster escape" is a metric that uniform-random beats; 4 of 5 "zero-forgetting" consolidations made play worse; the episodic memory made
+  try 2 more like the failed direction than no memory did; R1070's rewards had per-game branches and its exams were not free-running real time.
+- **Age8Core is a control arm, not day 1 of the brain:** it and its control-ID, blockage and ego heads were trained on privileged sim state (a scripted
+  oracle that reads positions and the secret bindings).
+- **Baselines for any new gate:** beat `held_random` first; 16 bodies x 26 s on one seed is not enough.
+- **Throughput:** V-JEPA 2 in the loop gives about 120-145 body-steps/s per GPU; plan experience budgets from that.
+
+**Direction since 2026-12-01 midday (owner):** give the agent the priors an 8-year-old brings to the controller by growing them, from day 1, through its
+own self-driven play in worlds that widen with it (no human gameplay, no teacher grading, one never-reset brain), and judge by milestone tests per age
+and by how fast a new game is then learned. Work in progress is recorded at the end of the session; until then see `runs/lab/{D0-design,D1-program,
+T0-transfer,G0-gate,S1-proc3d-v2,B1-age01}/20261201/`.
+
 ## Handoff Summary
 
 **Goal (see [AGENTS.md](../AGENTS.md)):** Grow a general Day-1 embodied brain to Age-8 visual-motor competence **without human expert gameplay data (`H2`)** and **without savestates/restores (`H4`)**, so the same neural system learns any 3D video game (SM64, ViZDoom, Elden Ring, GTA 6, Bloodborne-style bosses) quickly from raw pixels + controller + manual brief, runs at `>= 10 Hz` with **zero LLM at test time (`H5`, `H7`)**, and surpasses humans via RL + compute.
