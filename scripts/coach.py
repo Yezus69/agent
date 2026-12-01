@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.adapter.base import stick_dir
 from couch.agent.one import HORIZONS, NA, NAMED, NB, PLACES, STICK, STILL, Net, Places, Reader, Tape, guessed, load_net, pad32, publish, read_window, renumber, stack_windows, unroll, widen
-from couch.agent.pref import ActiveQuerySelector, PrefEnsemble, PrefStore, encode_clips_with_net, fit_pref_ensemble, load_pref_ensemble, save_pref_ensemble
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1841,60 +1840,10 @@ def prefs(a):
     if len(clips) < 2:
         raise SystemExit("no clean unpaused clip pairs assembled for prefs")
 
-    active_info = {"mode": "heuristic_mix"}
+    active_info = {"mode": "pair_mix"}
     pairs = []
-    use_active = bool(getattr(a, "active", 1)) and net is not None
-    if use_active:
-        ens = None
-        pref_ckpt = getattr(a, "pref_ckpt", "")
-        if pref_ckpt and Path(pref_ckpt).exists():
-            ens, _ = load_pref_ensemble(pref_ckpt, device=dev)
-            active_info["ens_source"] = str(pref_ckpt)
-        elif getattr(net, "pref_ens", None) is not None:
-            ens = net.pref_ens.to(dev).eval()
-            active_info["ens_source"] = "net.pref_ens"
-        else:
-            pstore = PrefStore(out)
-            pstore.scan(goal=goal["star"])
-            if len(pstore) >= 12:
-                clips_a = [{"tok": it["tok_a"], "pad": it["pad_a"], "sc": it["sc_a"], "first": it["first_a"]} for it in pstore.items]
-                clips_b = [{"tok": it["tok_b"], "pad": it["pad_b"], "sc": it["sc_b"], "first": it["first_b"]} for it in pstore.items]
-                ha, acta = encode_clips_with_net(net, clips_a, dev, reader=reader)
-                hb, actb = encode_clips_with_net(net, clips_b, dev, reader=reader)
-                ys = np.array([it["y"] for it in pstore.items], dtype=np.float32)
-                keys = [it["name"] for it in pstore.items]
-                ens, fit_st = fit_pref_ensemble(ha, acta, hb, actb, ys, keys=keys, d=net.d, device=dev, seed=a.seed)
-                active_info["ens_source"] = f"fitted_on_{len(pstore)}_pairs"
-                active_info["ens_train_acc"] = round(float(fit_st.get("pref_acc", 0.0)), 3)
-            else:
-                # Cold start: untrained randomized-prior ensemble still provides diversity/epistemic ranking
-                ens = PrefEnsemble(d=net.d, seed=a.seed).to(dev).eval()
-                active_info["ens_source"] = "cold_start_prior"
-
-        h_cands, act_cands = encode_clips_with_net(net, clips, dev, reader=reader)
-        with torch.no_grad():
-            L = min(len(h) for h in h_cands)
-            hs = torch.stack([h[-L:] for h in h_cands]).to(dev)
-            ms = torch.stack([m[-L:] for m in act_cands]).to(dev)
-            clip_scores = ens.score_clip_states(hs, ms)  # [M, K]
-        clip_embs = torch.stack([c["emb"] for c in clips])
-        clip_prios = np.array([c["prio"] for c in clips], dtype=np.float32)
-        b_adv = np.array([c.get("is_adv", False) for c in clips], dtype=bool)
-        b_stall = np.array([c.get("is_stall", False) for c in clips], dtype=bool)
-        min_dis = float(getattr(a, "min_disagree", 0.03))
-        sel = ActiveQuerySelector(ens, min_disagree=min_dis, max_uses_per_clip=1)
-        clip_places = np.array([c["place"] for c in clips], dtype=np.int64)
-        ranked, sel_sum = sel.rank_pairs(
-            clip_scores, clip_embs=clip_embs, clip_prios=clip_prios, n_select=a.n, rng=rng,
-            frontier_frac=0.80, within_frontier_frac=0.50,
-            boundary_adv=b_adv, boundary_stall=b_stall, boundary_frac=0.55,
-            clip_places=clip_places, max_place_gap=3,
-        )
-        active_info |= {"mode": "active_epistemic"} | sel_sum
-        pairs = [(clips[i], clips[j], info) for i, j, info in ranked]
-    else:
-        for i in range(0, min(len(clips) - 1, 2 * a.n), 2):
-            pairs.append((clips[i], clips[i + 1], {"std_p": 0.0, "mean_p": 0.5, "bald_mi": 0.0, "prio": max(clips[i]["prio"], clips[i + 1]["prio"])}))
+    for i in range(0, min(len(clips) - 1, 2 * a.n), 2):
+        pairs.append((clips[i], clips[i + 1], {"std_p": 0.0, "mean_p": 0.5, "bald_mi": 0.0, "prio": max(clips[i]["prio"], clips[i + 1]["prio"])}))
 
     per_call = 6  # 6 pairs = 12 rows per call
     max_calls = int(getattr(a, "max_calls", 12))

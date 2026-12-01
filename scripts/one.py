@@ -15,18 +15,17 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch import adapter
 from couch.agent.one import (
-    BRAIN, CRITIC, DEPTH, DRAWN, DUAL, EFF, EVENTS, EYES, GRID, HELD, HORIZONS, K, NAMED, NB, NMEM, NSC, OFF_SIM, PLACES, PLAN_REDRAW_BIAS, PLAN_SW, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
-    Cache, HintGuide, Kept, L2InitAdamW, MotorIntent, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
-    agc_clip_, agency_loss, cap_logits, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pad32, pick_windows, pref_loss, probs, publish, quasimetric_loss,
-    read_window, reads, repaid, rl_loss_v7, sample, self_outcome_batch_pref_loss, stack_windows, step, tempered, unroll, way_anchor_pref_loss, weights_hash,
+    BRAIN, CRITIC, DEPTH, EFF, EVENTS, EYES, GRID, HORIZONS, K, NAMED, NB, NMEM, OFF_SIM, PLACES, POLICY, STICK, STILL, STILL_PICTURE, WORLD,
+    Cache, HintGuide, Kept, L2InitAdamW, Net, Places, Prefs, Progress, Reader, Tape, TwoHot,
+    agc_clip_, follow, forecast_loss, heat, kl_pp, load_net, mem_tick, own_logits, pick_windows, pref_loss, probs, publish,
+    read_window, reads, repaid, rl_loss, sample, stack_windows, step, tempered, unroll, weights_hash,
 )
 
-GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH, DUAL)
+GROUPS = (EYES + BRAIN, POLICY, CRITIC + WORLD, DEPTH)
 
 
 def jsonl(path, row):
@@ -71,8 +70,7 @@ def carry_opt(saved, opt, net=None, old_keys=None):
             if i_old not in saved["state"]:
                 continue
             st_old = saved["state"][i_old]
-            mapped = {}
-            ok = True
+            mapped, ok = {}, True
             for k, v in st_old.items():
                 if torch.is_tensor(v) and v.ndim > 0:
                     mv = _pad_moment(v, p.shape)
@@ -101,43 +99,19 @@ def make_init_params(net, saved=None):
             legacy_norm=net.cfg.get("legacy_norm", False),
             logit_cap=net.cfg.get("logit_cap", 12.0),
             init_seed=seed,
-            spatial=net.cfg.get("spatial", False),
-            quasimetric=net.cfg.get("quasimetric", False),
-            pref_ens=net.cfg.get("pref_ens", False),
-            search=net.cfg.get("search", False),
-            agency=net.cfg.get("agency", False),
-            motor_intent=net.cfg.get("motor_intent", False),
         )
         ref_sd = dict(ref.named_parameters())
-        return {
-            p: (ref_sd[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in ref_sd and ref_sd[k].shape == p.shape else p.detach().clone())
-            for k, p in net.named_parameters() if p.ndim >= 2
-        }
-    # Resumed/warm-started checkpoint with init_seed=None: restore persisted theta_0 anchor when available,
-    # otherwise snapshot the loaded initial parameters so L2InitAdamW NEVER shrinks pretrained weights toward 0.0!
+        return {p: (ref_sd[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in ref_sd and ref_sd[k].shape == p.shape else p.detach().clone())
+                for k, p in net.named_parameters() if p.ndim >= 2}
     saved_init = (saved or {}).get("init_params") or {}
-    return {
-        p: (saved_init[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in saved_init and tuple(saved_init[k].shape) == tuple(p.shape) else p.detach().clone())
-        for k, p in net.named_parameters() if p.ndim >= 2
-    }
-
-
-def _opt_bool(v):
-    return None if v is None or int(v) < 0 else bool(int(v))
+    return {p: (saved_init[k].detach().to(device=p.device, dtype=p.dtype).clone() if k in saved_init and tuple(saved_init[k].shape) == tuple(p.shape) else p.detach().clone())
+            for k, p in net.named_parameters() if p.ndim >= 2}
 
 
 def start_net(a, dev, stick_n=STICK, n_buttons=NB):
-    sp = _opt_bool(getattr(a, "spatial", -1))
-    qm = _opt_bool(getattr(a, "quasimetric", -1))
-    pe = _opt_bool(getattr(a, "pref_ens", -1))
-    sr = _opt_bool(getattr(a, "search", -1))
-    ag = _opt_bool(getattr(a, "agency", -1))
     if a.ckpt:
-        return load_net(a.ckpt, dev, spatial=sp, quasimetric=qm, pref_ens=pe, search=sr, agency=ag)
-    return Net(
-        a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed,
-        spatial=bool(sp), quasimetric=bool(qm), pref_ens=bool(pe), search=bool(sr), agency=bool(ag),
-    ).to(dev).eval(), {}, []
+        return load_net(a.ckpt, dev)
+    return Net(a.size, stick_n=stick_n, n_buttons=n_buttons, init_seed=a.seed).to(dev).eval(), {}, []
 
 
 def prices_of(a):
@@ -170,8 +144,6 @@ class Archive:
     def __init__(self, run, stride=10, size=96):
         self.dir, self.size, self.stride, self.every = Path(run) / "archive", size, stride, max(1, 600 // stride)
         self.buf, self.t0 = [], 0
-        self.steps, self.step0 = [], 0
-        self.focus_buf, self.focus_ids, self.focus_body = [], [], 0
         self.writer = RecordingWriter()
         self.dir.mkdir(parents=True, exist_ok=True)
 
@@ -188,96 +160,40 @@ class Archive:
             buf, t0, self.buf = self.buf, self.t0, []
             self.writer.submit(self._write, buf, t0)
 
-    def detail(self, t, frames, stage, visible):
-        if self.stride == 1:
-            return None
-        horizon = HORIZONS[-1]
-        if t % horizon == 0:
-            order = (np.arange(len(frames)) + t // horizon) % len(frames)
-            score = np.where(visible, stage, -1)
-            self.focus_body = int(order[np.argmax(score[order])])
-        return frames[self.focus_body].copy()
-
-    def add_detail(self, t, frame, act, first):
-        if frame is None:
-            return
-        if not self.focus_buf:
-            self.focus_start = t
-        b = self.focus_body
-        self.focus_buf.append(([frame], act[b:b + 1].copy(), first[b:b + 1].copy()))
-        self.focus_ids.append(b)
-        if len(self.focus_buf) >= 600:
-            self.flush_detail()
-
-    def flush_detail(self):
-        if self.focus_buf:
-            buf, ids, self.focus_buf, self.focus_ids = self.focus_buf, self.focus_ids, [], []
-            self.writer.submit(self._write, buf, self.focus_start, ids)
-
-    def decision(self, t, pad, mu, switch_p, fresh, ok, lit, first, motion_response, intent_record=None):
-        if not self.steps:
-            self.step0 = t
-        row = (pad.copy(), mu.astype(np.float16), switch_p.astype(np.float16), fresh & ok, ok.copy(), lit.copy(), first.copy(), motion_response)
-        if intent_record is not None:
-            row += (intent_record[0].astype(np.int16), intent_record[1].astype(np.float32))
-        self.steps.append(row)
-        if len(self.steps) == 600:
-            self.flush_decisions()
-
-    def flush_decisions(self):
-        if self.steps:
-            rows, self.steps = self.steps, []
-            self.writer.submit(self._write_decisions, rows, self.step0)
-
-    def _write_decisions(self, rows, t0):
-        names = ("pad", "mu", "switch_p", "fresh", "ok", "lit", "first", "motion_response")
-        if len(rows[0]) > len(names):
-            names += ("intent", "intent_p")
-        arrays = {k: np.stack(x) for k, x in zip(names, zip(*rows, strict=True), strict=True)}
-        save_arrays(self.dir / f"d{t0:08d}.npz", **arrays)
-
     def counter(self, tick, frames, before, after):
         from PIL import Image
         for body in np.flatnonzero((after >= 0) & (after != before)):
             self.writer.submit(Image.fromarray(frames[body].copy()).save, self.dir / f"counter_b{body}_t{tick}_{before[body]}_to_{after[body]}.png")
 
-    def _write(self, buf, t0, bodies=None):
+    def _write(self, buf, t0):
         import cv2
         jp = [cv2.imencode(".jpg", f[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for row in buf for f in row[0]]
-        name = f"a{t0:08d}.npz" if bodies is None else f"f{t0:08d}.npz"
-        metadata = {"stride": self.stride} if bodies is None else {"stride": 1, "body": np.asarray(bodies, np.int32)}
-        save_arrays(self.dir / name, jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), act=np.stack([r[1] for r in buf]),
-                 first=np.stack([r[2] for r in buf]), n=len(buf[0][0]), **metadata)
+        save_arrays(self.dir / f"a{t0:08d}.npz", jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]),
+                    act=np.stack([r[1] for r in buf]), first=np.stack([r[2] for r in buf]), n=len(buf[0][0]), stride=self.stride)
 
     def close(self):
         self.flush()
-        self.flush_decisions()
-        self.flush_detail()
         self.writer.close()
 
 
-def check_actor(a, instrument=None):
+def check_actor(a):
     if (a.frozen or a.rt) and a.reader_from:
         raise SystemExit("The external scene reader is for training only")
     if a.rt and a.follow:
         raise SystemExit("A real-time exam needs one fixed checkpoint")
     pool = Path(a.pool) if a.pool else None
-    if instrument is not None and (a.frozen or a.rt or pool is None or a.epistemic_exp):
-        raise SystemExit("A training instrument requires a pooled learning actor with exploration overrides disabled")
     if a.hints and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--hints is for learning actors only (H7: frozen exams and controls play without teacher hints)")
-    if getattr(a, "epistemic_exp", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--epistemic-exp is for learning actors only (H7: frozen exams and controls must not use exploration bursts)")
-    if int(getattr(a, "epistemic_exp", 0)) not in (0, 1, 2, 3):
-        raise SystemExit(f"--epistemic-exp must be 0 (off), 1 (full), 2 (entity-only), or 3 (frontier-only), got {a.epistemic_exp}")
-    if getattr(a, "plan_explore", 0) and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--plan-explore is for learning actors only (H7: frozen exams and controls must not use Thompson search exploration)")
-    if float(getattr(a, "gumbel_scale", 0.0)) > 0.0 and (a.frozen or a.rt or pool is None):
-        raise SystemExit("--gumbel-scale > 0 is for learning actors only (H7: frozen exams and controls must not use Gumbel search noise)")
+        raise SystemExit("--hints is for learning actors only (H7)")
+    if a.bold > 1 and (a.frozen or a.rt or (pool is None and not a.reader_from)):
+        raise SystemExit("--bold is for learning actors only")
+    if a.frozen and pool is not None:
+        raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
+    if a.follow and (not a.frozen or pool is not None or a.reader_from):
+        raise SystemExit("--follow is for a frozen probe outside the pool")
 
 
-def play(a, instrument=None):
-    check_actor(a, instrument)
+def play(a):
+    check_actor(a)
     path = Path(tempfile.gettempdir()) / f"one-actors-{os.getuid()}.lock"
     mode = fcntl.LOCK_EX if a.rt else fcntl.LOCK_SH
     with path.open("a") as lease:
@@ -286,20 +202,17 @@ def play(a, instrument=None):
         except BlockingIOError:
             print("Waiting for the active real-time exam or gameplay fleet to finish.", flush=True)
             fcntl.flock(lease, mode)
-        return _play(a, instrument)
+        return _play(a)
 
 
-def _play(a, instrument=None):
+def _play(a):
     dev = torch.device(a.device)
     if dev.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
         torch.cuda.set_device(dev)
     game = adapter.game(a.game)
-    stick_n = int(getattr(game, "STICK", STICK))
-    nb = len(game.BUTTONS)
-    still_cell = int(getattr(game, "STILL", STILL))
-    run, n = Path(a.run), a.envs
-    half = dev.type == "cuda"
+    stick_n, nb, still_cell = int(getattr(game, "STICK", STICK)), len(game.BUTTONS), int(getattr(game, "STILL", STILL))
+    run, n, half = Path(a.run), a.envs, dev.type == "cuda"
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
@@ -315,33 +228,6 @@ def _play(a, instrument=None):
     net.to(dev)
     pool = Path(a.pool) if a.pool else None
     action_mask = getattr(game, "ACTION_MASK", None)
-    if a.bold > 1 and (a.frozen or a.rt or (pool is None and not a.reader_from)):
-        raise SystemExit("--bold needs the fleet's count of play at each place (learning actors only)")
-    if a.frozen and pool is not None:
-        raise SystemExit("a frozen exam cannot subscribe to policy updates; use --record-tape to keep its play")
-    if a.follow and (not a.frozen or pool is not None or a.reader_from):
-        raise SystemExit("--follow is for a frozen actor outside the pool: it plays the learning net as a control plays, and nothing it plays reaches the learner")
-    check_actor(a, instrument)
-    thompson_head = None
-    thompson_k = 0
-    if getattr(a, "plan_explore", 0) and net.search is not None and getattr(net.search, "q_ens", None) is not None:
-        thompson_k = int(getattr(net.search.q_ens, "k_heads", 6))
-        thompson_head = torch.randint(0, thompson_k, (n,), generator=gen, device=dev, dtype=torch.long)
-    explorer = None
-    ep_mode = int(getattr(a, "epistemic_exp", 0))
-    if ep_mode:
-        from couch.agent.search import EpistemicExplorer, ExplorerConfig
-        exp_cfg = ExplorerConfig(entity_only=(ep_mode == 2), frontier_only=(ep_mode == 3))
-        explorer = EpistemicExplorer(net, n, cfg=exp_cfg, action_mask=action_mask, frozen=bool(a.frozen), rt_exam=bool(a.rt), seed=a.seed + 77)
-    agency_state = None
-    agency_cg = None
-    if getattr(net, "agency", None) is not None:
-        from couch.agent.agency import AgencyState
-        agency_state = AgencyState.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev)
-    goal_cg = None
-    u_next_zero = None
-    prev_h = torch.zeros(n, net.d, device=dev, dtype=torch.float32)
-    has_prev_h = torch.zeros(n, device=dev, dtype=torch.bool)
     sims = run / "sims"
     saves = game.Saves(sims, n, a.lineage)
     starts = saves.start()
@@ -352,16 +238,12 @@ def _play(a, instrument=None):
     tape = Tape(tape_root / f"{run.name}-{os.urandom(4).hex()}", n, a.tape_cap, create=True, stick_n=stick_n, n_buttons=nb,
                 meta={"game": a.game, "buttons": list(game.BUTTONS), "senses": senses.identity, "fixed_weights": pool is None, "bold": float(a.bold)}) if tape_root is not None else None
     earned = Kept(run / "earned", stick_n=stick_n, n_buttons=nb, n_sc=net.n_sc) if tape is not None else None
-    pending_awards = set()
-    award_writer = RecordingWriter() if earned is not None else None
+    pending_awards, award_writer = set(), RecordingWriter() if earned is not None else None
     judge, archive = game.Judge(run), Archive(run, a.archive, a.archive_size) if a.archive else None
     cache, mem = Cache(net, n, dev, torch.bfloat16 if half else torch.float32), torch.zeros(n, NMEM, device=dev)
     lid, start, since, blind = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
-    prev_tok = None
-    away = np.zeros(n, np.int64)
-    ladder = Progress(n)
+    prev_tok, away, ladder = None, np.zeros(n, np.int64), Progress(n)
     hot = heat(seen_init, a.bold) if a.bold > 1 and seen_init is not None else None
-    hot_rare = heat(seen_init, 2.0) if ep_mode == 3 and seen_init is not None else None
     reader = Reader(Path(a.pool or a.reader_from) / "places", dev) if a.lookup and (a.pool or a.reader_from) else None
     if reader is not None:
         reader.scan()
@@ -373,71 +255,15 @@ def _play(a, instrument=None):
     readable = torch.zeros(PLACES, dtype=torch.bool, device=dev)
     readable[1:rungs + 1] = not (a.pool or a.reader_from)
     life, total = np.zeros((n, len(EVENTS))), np.zeros((n, len(EVENTS)))
-    prev_ev = np.zeros((n, len(EVENTS)), np.float32)
-    attempt = np.zeros(n, np.int32)
     prev_pad = np.tile(np.array([still_cell] + [0] * nb, np.uint8), (n, 1))
-    prev_forced = np.zeros(n, bool)
-    press_edges = np.zeros((n, nb), np.int64)
-    stick_changes, pad_changes = np.zeros(n, np.int64), np.zeros(n, np.int64)
+    press_edges, stick_changes, pad_changes = np.zeros((n, nb), np.int64), np.zeros(n, np.int64), np.zeros(n, np.int64)
     hist = np.zeros((n, EFF, nb), np.float32)
     acc, delays = collections.Counter(), collections.Counter()
     stop = lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60) or (run / "STOP").exists()
-    active_goal = None
-    goal_choice = None
-    goal_p = None
-    motor_state = MotorIntent(net, n, dev, a.seed + 1) if net.intent_gain is not None else None
-    option_hook = getattr(instrument, "options", None)
-    if option_hook is not None and motor_state is None:
-        raise ValueError("The option experiment requires a trained motor intention")
-    motor_context = None
-    previous_received = np.zeros(n, bool)
 
-    def _sc_for_qm(sc_t):
-        if net.quasimetric is None or sc_t is None:
-            return sc_t
-        n_sc_q = int(getattr(net.quasimetric, "n_sc", sc_t.shape[-1]))
-        if sc_t.shape[-1] < n_sc_q:
-            return F.pad(sc_t.float(), (0, n_sc_q - sc_t.shape[-1]))
-        return sc_t[..., :n_sc_q].float()
-
-    def _wm_surp_1t(h_cur, pad_t, valid_t):
+    def think_trunk(tok, pad, sc, first):
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
-            s0 = net.roll_init(prev_h.to(torch.bfloat16 if half else torch.float32))
-            a_oh = pad32(pad_t, net.stick_n, net.nb).to(s0.dtype)
-            rh = net.roll_h(net.roll_step(s0, a_oh)).float()
-            surp = (1.0 - F.cosine_similarity(rh, h_cur.float(), dim=-1)).clamp(0.0, 2.0)
-            return torch.where(valid_t, surp, torch.zeros_like(surp))
-
-    def _run_agency(tok_in, pad_t, h_cur, lit_t, first_t, paused_t):
-        nonlocal agency_state
-        if getattr(net, "agency", None) is None:
-            return None
-        wm_s = _wm_surp_1t(h_cur, pad_t, has_prev_h & lit_t & ~first_t & ~paused_t)
-        spf = cache.last_spatial_full
-        if spf is not None and spf[0] is not None and spf[1] is not None and spf[2] is not None:
-            sp_toks, sp_crds, sp_spr, sp_att = spf[0], spf[1], spf[2], spf[3]
-        else:
-            sp_toks = torch.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev, dtype=torch.float32)
-            sp_crds = torch.zeros(n, net.agency.num_slots, 2, device=dev, dtype=torch.float32)
-            sp_spr = torch.full((n, net.agency.num_slots, 2), 0.15, device=dev, dtype=torch.float32)
-            sp_att = None
-        if agency_cg is not None:
-            return agency_cg(
-                sp_toks, sp_crds, sp_spr, pad_t,
-                tok=tok_in, attn=sp_att, wm_surp=wm_s,
-                lit=lit_t, first=first_t, paused=paused_t,
-            )
-        ag_o, agency_state = net.agency.step(
-            agency_state, sp_toks, sp_crds, sp_spr, pad_t,
-            tok=tok_in, attn=sp_att, wm_surp=wm_s,
-            lit=lit_t, first=first_t, paused=paused_t,
-            update_stats=not bool(a.frozen),
-        )
-        return ag_o
-
-    def think_trunk(tok, pad, sc, first, ev_prev=None, died=None, goal=None):
-        with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=half):
-            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first, ev_prev=ev_prev, died=died, goal=goal), mem, first)
+            h, m, was = mem_tick(net, step(net, cache, tok, pad, sc, first), mem, first)
         with torch.no_grad():
             hf = h.float()
             if reader is not None:
@@ -451,86 +277,23 @@ def _play(a, instrument=None):
             soft = (way @ torch.arange(PLACES, device=dev, dtype=torch.float32)) / way.sum(-1).clamp(min=1e-9)
             return hf, m, was, torch.stack([soft, odds[:, 0], torch.ones_like(soft)]).cpu().numpy(), np.zeros(n, bool), odds
 
-    def think_act(hf, ef, held, pad, sc_t, response=None):
-        nonlocal active_goal, motor_context, goal_choice, goal_p
-        with torch.no_grad():
-            use_goal = a.goal_steer > 0 and goal_cg is None
-            if use_goal and tape is not None and not (a.frozen or a.rt) and net.quasimetric is not None:
-                choice = net.quasimetric.propose_subgoal(hf, sc_t, sample=True)
-                active_goal = choice["z_g"]
-                index = choice["selected_idx"]
-                goal_choice = index + 1
-                goal_p = choice["probs"].gather(1, index[:, None]).squeeze(1)
-            else:
-                active_goal = net.propose_goal(hf, sc=sc_t, deterministic=bool(a.frozen or a.rt),
-                                              frozen=bool(a.frozen or a.rt)) if use_goal else None
-            out = net.act(hf, ef, held, pad[:, 0], cache.last_prop, sc_t, goal=active_goal, spatial=cache.last_spatial,
-                          goal_scale=a.goal_steer, cap=goal_cg is None, motion_response=response, return_motor=motor_state is not None)
-            if motor_state is not None:
-                out, motor_context = out
-            if goal_cg is not None:
-                active_goal, sticks, buttons, _, _ = goal_cg(hf, _sc_for_qm(sc_t), out.float(), u_next_zero)
-                return cap_logits(torch.cat([sticks.float(), buttons.float(), out[..., -1:]], -1), net.stick_n, net.logit_cap)
-            return out.float()
-
     def pay(row, i, channel, amount):
         acc[EVENTS[channel]] += amount
         total[i, channel] += amount
         if row >= start[i]:
             life[i, channel] += amount
-        if tape is not None:
-            recorded = tape.pay(row, i, channel, amount)
-            if recorded and channel == EVENTS.index("objective") and amount > 0:
-                pending_awards.add((int(i), int(row)))
+        if tape is not None and tape.pay(row, i, channel, amount) and channel == EVENTS.index("objective") and amount > 0:
+            pending_awards.add((int(i), int(row)))
 
     def save_award(body, at):
-        saved = earned.offer(tape, body, at, a.burn + 4 * a.T)
-        jsonl(run / "events.jsonl", {"kind": "objective_clip", "body": body, "at": at, "saved": saved})
+        jsonl(run / "events.jsonl", {"kind": "objective_clip", "body": body, "at": at, "saved": earned.offer(tape, body, at, a.burn + 4 * a.T)})
 
     def end(i, why, cut_tick=None):
-        timing = {} if cut_tick is None else {"cut_tick": int(cut_tick)}
-        jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": int(t), "why": why} | timing | {k: float(v) for k, v in zip(EVENTS, life[i], strict=True)})
-        lid[i] += 1
-        start[i], life[i] = t, 0
+        at = t if cut_tick is None else int(cut_tick)
+        if at > start[i]:
+            jsonl(run / "lives.jsonl", {"body": int(i), "life": int(lid[i]), "start": int(start[i]), "end": at, "why": why, "top": int(ladder.top[i])} | {k: round(float(life[i, j]), 3) for j, k in enumerate(EVENTS)})
+        lid[i], start[i], life[i] = lid[i] + 1, t, 0
 
-    if a.rt and a.frozen:
-        tok = senses.warm(env.frame_hw)
-        pad_w = torch.as_tensor(prev_pad, device=dev)
-        sc_w = torch.zeros(n, NSC, device=dev)
-        fst_w = torch.ones(n, device=dev, dtype=torch.bool)
-        lit_w = torch.ones(n, device=dev, dtype=torch.bool)
-        psd_w = torch.zeros(n, device=dev, dtype=torch.bool)
-        ef_w = torch.zeros(n, EFF * nb, device=dev)
-        held_w = torch.zeros(n, device=dev, dtype=torch.long)
-        h_w = think_trunk(tok, pad_w, sc_w, fst_w)[0]
-        if half and getattr(net, "agency", None) is not None:
-            from couch.agent.agency import CausalAgencyRTGraph
-            has_att_w = cache.last_spatial_full is not None and cache.last_spatial_full[3] is not None
-            agency_cg = CausalAgencyRTGraph(net.agency, n, grid_hw=GRID, device=dev, with_tok=True, with_attn=has_att_w, with_wm_surp=True)
-        if half and net.quasimetric is not None and a.goal_steer > 0.0 and hasattr(net.quasimetric, "step_goal_rt"):
-            from couch.agent.quasimetric import FrozenGoalRTGraph
-            goal_cg = FrozenGoalRTGraph(net.quasimetric, n, n_candidates=1, device=dev, dtype=torch.bfloat16, beta_g=a.goal_steer)
-            u_next_zero = torch.zeros(n, net.quasimetric.reach.n_scales, net.quasimetric.reach.d_q, device=dev, dtype=torch.float32)
-        ag_w = _run_agency(tok, pad_w, h_w, lit_w, fst_w, psd_w)
-        lg_w = think_act(h_w, ef_w, held_w, pad_w, sc_w)
-        if a.plan > 0:
-            with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                net.plan(h_w, lg_w, th, blk_streak=cache.blk_streak, sc=None if net.search is not None else sc_w,
-                         spatial=cache.last_spatial, action_mask=action_mask, plan_scale=a.plan, enable_cg=bool(net.search is not None),
-                         held_stick=torch.as_tensor(prev_pad[:, 0], device=dev, dtype=torch.long),
-                         goal=active_goal, goal_weight=a.goal_steer if active_goal is not None else None,
-                         agency_info=ag_w)
-        sample(lg_w, gen, net.floor, net.stick_n)
-        cache = Cache(net, n, dev, torch.bfloat16 if half else torch.float32)
-        if agency_cg is not None:
-            agency_cg.reset_state()
-        elif agency_state is not None:
-            from couch.agent.agency import AgencyState
-            agency_state = AgencyState.zeros(n, net.agency.num_slots, net.agency.d_tok, device=dev)
-        prev_h.zero_()
-        has_prev_h.zero_()
-        if half:
-            torch.cuda.synchronize(dev)
     t, t_wall = 0, time.time()
     t_log = t_load = t_save = t_wall
     pol_mt, goal_seen, home_ref = 0, None, 4.0
@@ -539,15 +302,13 @@ def _play(a, instrument=None):
         while not stop(t, time.time() - t_wall):
             first = env.dones()
             first_np = np.asarray(first, bool)
-            prev_ev[first_np] = 0.0
             for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
             seen = senses.look(t, frames, first, start)
             tok, lit, sc = seen["tok"], seen["lit"], seen["sc"]
             if tape is not None:
                 tape.open(t)
-            btn_hist = np.where(prev_forced[:, None], 0.0, (prev_pad[:, 1:1 + nb] > 0).astype(np.float32))
-            hist = np.concatenate([hist[:, 1:], btn_hist[:, None, :]], 1)
+            hist = np.concatenate([hist[:, 1:], (prev_pad[:, 1:1 + nb] > 0).astype(np.float32)[:, None, :]], 1)
             blind = np.where(seen["unreadable"], blind + 1, 0)
             stuck = (a.stuck > 0) & (blind >= a.stuck) & ~first_np
             blind[stuck] = 0
@@ -560,11 +321,8 @@ def _play(a, instrument=None):
                 if tape is not None and tape.end(row, t, i) and row < t:
                     acc["death_charge"] += tape.charge(row, start[i], i)
                 end(i, "death", row)
-            attempt = np.where(first_np, 0, attempt + died)
-            ev_tick = np.zeros((n, len(EVENTS)), np.float32)
             for row, i, channel, amount in seen["events"]:
                 pay(row, i, channel, amount)
-                ev_tick[i, channel] += amount
             for row, i, level in seen["levels"]:
                 jsonl(run / "events.jsonl", {"kind": "objective", "tick": int(t), "body": i, "at": row, "held": level, "life": int(lid[i])})
             if archive is not None:
@@ -572,79 +330,26 @@ def _play(a, instrument=None):
             pad_t = torch.as_tensor(prev_pad, device=dev)
             sc_t = torch.as_tensor(sc, device=dev)
             first_t = torch.as_tensor(first, device=dev, dtype=torch.bool)
-            lit_t = torch.as_tensor(lit, device=dev, dtype=torch.bool)
-            h_now, mem, m_in, read, paused_np, belief = think_trunk(
-                tok, pad_t, sc_t, first_t,
-                ev_prev=torch.as_tensor(prev_ev, device=dev), died=torch.as_tensor(died, device=dev),
-            )
-            paused_t = torch.as_tensor(paused_np, device=dev, dtype=torch.bool)
-            agency_out = _run_agency(tok, pad_t, h_now, lit_t, first_t, paused_t)
-            response = None
-            motion_response = np.full(n, np.nan, np.float16)
-            has_dyn_now = np.zeros(n, dtype=bool)
-            if agency_out is not None:
-                has_dyn_now = agency_out.has_dynamic_entity.detach().cpu().numpy().astype(bool)
-                observed = has_prev_h & lit_t & ~first_t & ~paused_t & (pad_t[:, 0] != still_cell)
-                response = torch.where(observed, 1.0 - agency_out.obstacle_score, torch.nan)
-                if tape is not None or archive is not None:
-                    motion_response = response.half().cpu().numpy()
-                acc["ag_obs"] += int((agency_out.obstacle_score >= 0.55).sum())
-                acc["ag_dyn"] += int(has_dyn_now.sum())
-            prev_h.copy_(h_now.detach())
-            has_prev_h.copy_(lit_t & ~paused_t)
-            lg = think_act(
-                h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
-                torch.as_tensor(np.minimum(since, 255), device=dev), pad_t, sc_t, response,
-            )
-            record_plan = tape is not None and not a.frozen and not a.plan_explore and not a.gumbel_scale and (active_goal is None or goal_choice is not None)
-            before_plan = lg if record_plan else None
+            h_now, mem, m_in, read, paused_np, belief = think_trunk(tok, pad_t, sc_t, first_t)
+            with torch.no_grad():
+                lg = net.act(h_now, torch.as_tensor(hist.reshape(n, -1), device=dev),
+                             torch.as_tensor(np.minimum(since, 255), device=dev), pad_t[:, 0], cache.last_prop, sc_t).float()
             moved = np.ones(n, bool) if prev_tok is None else ((tok.float() - prev_tok.float()).abs().mean((1, 2, 3)) >= STILL_PICTURE).cpu().numpy()
             prev_tok = tok
             off_known = lit & ~paused_np & (read[1] >= 0.5) & (read[2] >= OFF_SIM) if reader is not None else None
             went = ladder.step(read[0], lit & (read[1] < 0.5) & moved & ~paused_np, first, died, off_known=off_known, home=home_ref if reader is not None else None)
-            if thompson_head is not None:
-                rst_h = torch.as_tensor(first_np | died, device=dev, dtype=torch.bool)
-                if rst_h.any():
-                    thompson_head[rst_h] = torch.randint(0, thompson_k, (int(rst_h.sum()),), generator=gen, device=dev, dtype=torch.long)
             away = np.where(first_np, 0, np.where(lit & (read[1] < 0.5) & ~paused_np, np.maximum(away - 10, 0), away + 1))
             lost = (a.lost > 0) & (away >= a.lost) & ~first_np & ~stuck
             stuck, away[lost] = stuck | lost, 0
-            plan_sw_m = None
             if a.plan > 0:
                 plan_m = lit & ~paused_np & ~first_np
                 if plan_m.any():
-                    graph = bool(net.search is not None and a.rt and a.frozen and half)
-                    ids = slice(None) if graph else torch.as_tensor(np.flatnonzero(plan_m), device=dev)
-                    active = torch.as_tensor(plan_m, device=dev)[ids]
-                    prior = lg[ids]
-                    sp = None if cache.last_spatial is None else tuple(x[ids] if x is not None else None for x in cache.last_spatial)
-                    ag = None if agency_out is None else {k: getattr(agency_out, k)[ids] for k in ("blocked_dir", "obstacle_score")}
-                    goal = None if active_goal is None else active_goal[ids]
-                    noise = a.gumbel_scale if a.gumbel_scale > 0 else None
+                    ids = torch.as_tensor(np.flatnonzero(plan_m), device=dev)
                     with torch.autocast(dev.type, torch.bfloat16, enabled=half):
-                        planned, info = net.plan(
-                            h_now[ids], prior, th, blk_streak=cache.blk_streak[ids], sc=sc_t[ids] if net.search is None else None,
-                            w_v=0.6 * a.plan, w_haz=8.0 * a.plan, spatial=sp, action_mask=action_mask, plan_scale=a.plan,
-                            enable_cg=graph, held_stick=pad_t[ids, 0].long(), goal=goal, goal_weight=a.goal_steer if goal is not None else None,
-                            agency_info=ag, head_idx=None if thompson_head is None else thompson_head[ids],
-                            gumbel_scale=noise, gen=gen if noise is not None else None)
-                    need = info.get("need_sw")
-                    if need is None:
-                        need = (info["kl_shift"] > 0.45) & (torch.as_tensor(since, device=dev)[ids] >= 6)
-                        if info.get("haz_pi") is not None:
-                            need |= info["haz_pi"] > 0.12
-                    need = need & active
+                        planned, _ = net.plan(h_now[ids], lg[ids], th, sc=sc_t[ids], plan_scale=a.plan)
                     lg = lg.clone()
-                    lg[ids, :net.na] = torch.where(active[:, None], planned[:, :net.na].to(lg.dtype), prior[:, :net.na])
-                    lg[ids, net.na] = prior[:, net.na] + PLAN_REDRAW_BIAS * need
-                    plan_sw_m = np.zeros(n, bool)
-                    plan_sw_m[slice(None) if graph else plan_m] = need.cpu().numpy()
-                    acc["wm_plan"] += int(plan_sw_m.sum())
-            policy_record = None
-            if tape is not None and not a.frozen and (goal_choice is not None or record_plan):
-                correction = (lg - before_plan).half().cpu().numpy() if record_plan else np.nan
-                policy_record = (goal_choice.cpu().numpy() if goal_choice is not None else 0,
-                                 goal_p.cpu().numpy() if goal_p is not None else 0, a.goal_steer, correction)
+                    lg[ids, :net.na] = planned[:, :net.na].to(lg.dtype)
+                    acc["wm_plan"] += int(plan_m.sum())
             if hot is not None:
                 lg = tempered(lg, torch.as_tensor(hot[ladder.at], device=dev, dtype=lg.dtype), mask=action_mask, stick_n=net.stick_n, stick_scale=0.5)
             if hints is not None:
@@ -653,52 +358,20 @@ def _play(a, instrument=None):
                 acc["hint_hits"] += int(h_hit.sum())
             acc["went"] += float(went.sum())
             acc["paused"] += int(paused_np.sum())
-            intent_record = None
-            if motor_state is not None:
-                valid = torch.as_tensor(previous_received & lit & ~paused_np & ~first_np & ~died & ~stuck, device=dev)
-                feedback = response if response is not None else torch.zeros_like(sc_t[:, 0]).fill_(torch.nan)
-                if option_hook is not None:
-                    instrument.observe(t, frames, tok, first_t, ladder.at, lid)
-                lg, intent_tensors = motor_state.step(lg, motor_context, pad_t[:, 0], feedback, valid, first_t, option_hook)
-                if tape is not None or archive is not None:
-                    intent_record = tuple(value.cpu().numpy() for value in intent_tensors)
-            if instrument is not None:
-                context = (tok, h_now, hist, since, cache.last_prop, cache.last_spatial, active_goal)
-                lg = instrument.prepare(t, lg, net, tape, agency_out, prev_pad, lit & ~first_np & ~died & ~stuck & ~paused_np, lid, ladder.at, sc, pol_up, context=context)
             pa, sw = sample(lg, gen, net.floor, net.stick_n)
             fresh, pa = sw.cpu().numpy(), pa.cpu().numpy()
             hp = np.where(fresh[:, None], pa, prev_pad).astype(np.uint8)
             mu_play = probs(lg, net.floor, net.stick_n).cpu().numpy()
-            switch_p = mu_play[:, net.na].copy()
-            if plan_sw_m is not None:
-                mu_play[plan_sw_m, net.na] = PLAN_SW
-            if explorer is not None:
-                fr_mask = (hot_rare[ladder.at] >= 1.70) if hot_rare is not None else None
-                hp, fresh, mu_play, exp_info = explorer.step(
-                    h_now, prev_pad, hp, fresh, mu_play, first_np, lit, paused=paused_np,
-                    agency_info=agency_out, frontier_mask=fr_mask,
-                )
-                acc["ep_bursts"] += int(exp_info["active"].sum())
-                acc["ep_btn_bursts"] += int(exp_info["btn_active"].sum())
-                if "detour_active" in exp_info:
-                    acc["ep_detours"] += int(exp_info["detour_active"].sum())
-                if "entity_probe_active" in exp_info:
-                    acc["ep_entity_probes"] += int(exp_info["entity_probe_active"].sum())
-            s_mu_f = mu_play[:, net.na]
-            switch_p = np.where(np.abs(s_mu_f - DRAWN) < 1e-3, 1.0, np.where(np.abs(s_mu_f - HELD) < 1e-3, 0.0, switch_p))
-            prev_forced = (np.abs(s_mu_f - DRAWN) < 1e-3) | (np.abs(s_mu_f - HELD) < 1e-3)
             held, since = np.minimum(since, 255).astype(np.uint8), np.where(fresh, 1, since + 1)
             if stuck.any():
                 env.restart(stuck)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "body": int(i), "tick": int(t), "why": "off the way" if lost[i] else "lives unreadable"})
             shown = frames.copy() if archive is not None and t % archive.stride == 0 else None
-            detail = archive.detail(t, frames, ladder.at, lit & ~paused_np) if archive is not None else None
             env.send(hp)
             for row, i, channel, amount in senses.late(t):
                 pay(row, i, channel, amount)
-                ev_tick[i, channel] += amount
-            sent = env.submitted_sequences() if a.rt and (tape is not None or archive is not None or motor_state is not None) else None
+            sent = env.submitted_sequences() if a.rt and (tape is not None or archive is not None) else None
             frames = env.recv()
             applied = env.executed_actions().astype(np.uint8) if a.rt else hp
             received = ~env.dones() & ~stuck
@@ -708,22 +381,13 @@ def _play(a, instrument=None):
                 delays.update(np.rint(lat[np.isfinite(lat)] * 10).astype(np.int64))
             if sent is not None:
                 received &= (sent >= 0) & (env.applied_sequences() == sent) & (applied == hp).all(1)
-            previous_received = received
-            if archive is not None:
-                archive.decision(t, applied, mu_play, switch_p, fresh, received, lit, first_np, motion_response, intent_record)
-                archive.add_detail(t, detail, applied, first_np)
             if tape is not None:
                 tape.fill(t, tok.cpu().numpy(), applied, mu_play.astype(np.float16), m_in.half().cpu().numpy(), sc, first_np, lit, fresh & received,
-                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8), feedback=prev_ev, attempt=attempt, switch_p=switch_p, motion_response=motion_response, intent_record=intent_record, policy_record=policy_record,
-                          intent_held=motor_state.forced_stay.cpu().numpy() if motor_state is not None else False, policy_epoch=pol_up)
+                          lid.astype(np.int32), held, received, senses.settled(t, tape.oldest, start), went, ladder.at.astype(np.int8), ladder.top.astype(np.int8))
                 for body, at in tuple(pending_awards):
                     if at < tape.ready()[body]:
                         award_writer.submit(save_award, body, at)
                         pending_awards.discard((body, at))
-            if instrument is not None:
-                extra = {"intent_record": intent_record} if option_hook is not None else {}
-                instrument.record(t, hp, applied, fresh, received, mu_play, switch_p, events=ev_tick, died=died, reset=first_np, **extra)
-            prev_ev = ev_tick
             if shown is not None:
                 archive.add(t, shown, applied, first)
             judge.add(t, env.telem())
@@ -740,7 +404,7 @@ def _play(a, instrument=None):
                 t_load = now
                 if reader is not None and reader.scan():
                     ladder.reset()
-                    jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0, "by": "the store"})
+                    jsonl(run / "events.jsonl", {"kind": "ladder", "tick": int(t), "goal": reader.goal[0] if reader.goal else None, "places": len(reader.goal[1]) if reader.goal else 0})
                 if hints is not None:
                     hints.scan(goal=reader.goal[0] if reader is not None and reader.goal else None)
                 f = source / "policy.pt"
@@ -752,8 +416,6 @@ def _play(a, instrument=None):
                             got = {"net": got["net"], "updates": got["updates"]}
                         if pool is not None or a.follow:
                             net.load_state_dict(got["net"], strict=False)
-                            if getattr(net, "search", None) is not None and hasattr(net.search, "invalidate"):
-                                net.search.invalidate()
                             pol_up = got["updates"]
                         else:
                             net.load_state_dict({k: v for k, v in got["net"].items() if k.startswith("where.")}, strict=False)
@@ -763,11 +425,8 @@ def _play(a, instrument=None):
                             readable[[k for k in got["readable"] if 0 < k < PLACES]] = True
                         if got.get("home") is not None:
                             home_ref = float(got["home"])
-                        if got.get("seen") is not None:
-                            if a.bold > 1:
-                                hot = heat(got["seen"], a.bold)
-                            if ep_mode == 3:
-                                hot_rare = heat(got["seen"], 2.0)
+                        if got.get("seen") is not None and a.bold > 1:
+                            hot = heat(got["seen"], a.bold)
                         if got.get("ladder") is not None and got["ladder"] != goal_seen:
                             if goal_seen is not None:
                                 ladder.reset()
@@ -780,11 +439,7 @@ def _play(a, instrument=None):
                 print(json.dumps({"t": t, "lineage_objectives": saves.merge()}), flush=True)
             if now - t_log >= a.log_every:
                 row = {"tick": t, "minutes": round((now - t_wall) / 60, 2), "body_hours": round(t * n / 36000, 3), "steps_per_s": round(acc["ticks"] / (now - t_log), 1), "updates": pol_up,
-                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"],
-                       "wm_plan": acc["wm_plan"], "ep_bursts": acc["ep_bursts"], "ep_btn_bursts": acc["ep_btn_bursts"],
-                       "ep_detours": acc["ep_detours"], "ep_entity_probes": acc["ep_entity_probes"],
-                       "ag_obs": acc["ag_obs"], "ag_dyn": acc["ag_dyn"],
-                       "plan_explore": int(thompson_head is not None),
+                       "deaths": acc["deaths"], "decisions": acc["fresh"], "went": acc["went"], "paused": acc["paused"], "hint_hits": acc["hint_hits"], "wm_plan": acc["wm_plan"],
                        "furthest": np.bincount(ladder.top, minlength=1).tolist()} | {k: round(acc[k], 2) for k in EVENTS}
                 if a.rt and delays:
                     ms = np.array(sorted(delays), np.int64)
@@ -794,8 +449,6 @@ def _play(a, instrument=None):
                 print(json.dumps(row), flush=True)
                 acc, t_log = collections.Counter(), now
     finally:
-        if instrument is not None:
-            instrument.close(t)
         judge.flush()
         if award_writer is not None:
             award_writer.close()
@@ -807,19 +460,14 @@ def _play(a, instrument=None):
             except Exception as error:
                 print(json.dumps({"save_failed": repr(error)}), flush=True)
         out = {"ticks": t, "body_hours": round(t * n / 36000, 4), "wall_seconds": round(time.time() - t_wall, 2), "events": {k: total[:, j].tolist() for j, k in enumerate(EVENTS)},
-               "weights": weights, "senses": senses.identity, "checkpoint": str(Path(a.ckpt).resolve()) if a.ckpt else None, "frozen": bool(a.frozen), "starting_saves": starts}
-        out["controller"] = {"buttons": list(game.BUTTONS), "press_edges": press_edges.tolist(), "stick_changes": stick_changes.tolist(), "pad_changes": pad_changes.tolist()}
-        if pending_awards:
-            out["pending_objective_clips"] = sorted(pending_awards)
-        if senses.pending():
-            out["unconfirmed_objectives"] = senses.pending()
+               "weights": weights, "senses": senses.identity, "checkpoint": str(Path(a.ckpt).resolve()) if a.ckpt else None, "frozen": bool(a.frozen), "starting_saves": starts,
+               "controller": {"buttons": list(game.BUTTONS), "press_edges": press_edges.tolist(), "stick_changes": stick_changes.tolist(), "pad_changes": pad_changes.tolist()}}
         if tape is not None:
             out["tape"] = tape.path
             tape.meta["closed"] = True
             tape.write_meta()
         if a.rt:
-            out["latency_samples"] = sum(delays.values())
-            out["rt"] = env.deadline_stats()
+            out["latency_samples"], out["rt"] = sum(delays.values()), env.deadline_stats()
         if delays:
             ms = np.array(sorted(delays), np.int64)
             cum = np.cumsum([delays[k] for k in ms])
@@ -829,59 +477,19 @@ def _play(a, instrument=None):
 
 
 class Loader:
-    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16, prio_frac=0.25):
+    def __init__(self, tapes, kept, front, rng, B, T, P, workers=16, replay=(), share=0.0, seen=None, rare=0.0, choices=16):
         self.tapes, self.kept, self.front, self.rng, self.size, self.stop = tapes, kept, front, rng, (B, T, P), False
         self.replay, self.share, self.seen, self.rare, self.choices = list(replay), share, seen, rare, choices
-        self.prio_frac = float(prio_frac)
-        from couch.agent.pref import ReplayPriorityScorer
-        self.prio_scorer = ReplayPriorityScorer()
-        self.prio_bank = collections.deque(maxlen=2048)
-        self._prio_lock = threading.Lock()
-        self._last_picks = []
         self.pool, self.q = ThreadPoolExecutor(workers), queue.Queue(2)
         threading.Thread(target=self.run, daemon=True).start()
-
-    def record_priorities(self, picks, td_err, pref_std=None, wm_std=None):
-        if not picks:
-            return
-        td = np.asarray(td_err, dtype=np.float32)
-        ps = None if pref_std is None else np.asarray(pref_std, dtype=np.float32)
-        ws = None if wm_std is None else np.asarray(wm_std, dtype=np.float32)
-        with self._prio_lock:
-            for i, meta in enumerate(picks):
-                if meta is None or i >= len(td):
-                    continue
-                tp, b, s = meta
-                self.prio_bank.append((tp, b, s, float(td[i]), 0.0 if ps is None else float(ps[i]), 0.0 if ws is None else float(ws[i])))
-
-    def _pick_prioritized(self, n):
-        B, T, P = self.size
-        with self._prio_lock:
-            if len(self.prio_bank) < 32:
-                return []
-            items = list(self.prio_bank)
-        valid = [it for it in items if it[0].live(it[2] - P) and it[2] + T + 1 <= int(it[0].ready()[it[1]])]
-        if len(valid) < max(n, 8):
-            return []
-        td = np.array([it[3] for it in valid], dtype=np.float64)
-        ps = np.array([it[4] for it in valid], dtype=np.float64)
-        ws = np.array([it[5] for it in valid], dtype=np.float64)
-        p_win, _, _ = self.prio_scorer.score_windows(td, pref_std=ps if ps.max() > 0 else None, wm_std=ws if ws.max() > 0 else None)
-        idx = self.rng.choice(len(valid), size=min(n, len(valid)), replace=False, p=p_win)
-        return [(valid[int(i)][0], valid[int(i)][1], valid[int(i)][2]) for i in idx]
 
     def batch(self):
         B, T, P = self.size
         live = [tp for tp in list(self.tapes.values()) if tp is not None]
         fronts = self.front.ready()
-        k, f = min(len(self.kept), B // 8), min(len(fronts), B // 8)
-        r = min(int(round(B * self.share)), B - k - f - 1) if self.replay else 0
-        n_live = B - k - f - r
-        prio_picks = self._pick_prioritized(max(1, int(round(n_live * getattr(self, "prio_frac", 0.0))))) if (live and getattr(self, "prio_frac", 0.0) > 0 and n_live > 1 and hasattr(self, "prio_bank")) else []
-        n_rem = n_live - len(prio_picks)
-        picks = (self.pick(live, n_rem) if n_rem > 0 else []) if live else None
-        if picks is not None:
-            picks = list(picks) + prio_picks
+        k, f = min(len(self.kept), B // 8), min(len(fronts), max(1, B // 4)) if fronts else 0
+        r = min(int(round(B * self.share)), max(0, B - k - f - 1)) if self.replay else 0
+        picks = self.pick(live, B - k - f - r) if live else None
         old = self.pick(self.replay, r) if r > 0 else []
         if picks is None or old is None:
             return None
@@ -893,7 +501,6 @@ class Loader:
             odds = w / w.sum()
         wins = list(self.pool.map(lambda p: read_window(*p, T, P), picks)) + [self.kept.window(self.rng, T, P) for _ in range(k)] + [self.front.window(self.rng, T, P, fronts, odds) for _ in range(f)]
         olds = list(self.pool.map(lambda p: read_window(*p, T, P), old))
-        self._last_picks = list(picks) + [None] * (k + f) + list(old)
         return stack_windows([w | {"rp": np.bool_(False), "clip": np.bool_(i >= len(picks))} for i, w in enumerate(wins)] +
                              [w | {"rp": np.bool_(True), "clip": np.bool_(False)} for w in olds])
 
@@ -912,7 +519,6 @@ class Loader:
         while not self.stop:
             try:
                 batch = self.batch()
-                meta = list(self._last_picks) if batch is not None else None
             except Exception as error:
                 if self.stop:
                     return
@@ -923,17 +529,16 @@ class Loader:
                 time.sleep(0.5)
             while batch is not None and not self.stop:
                 try:
-                    self.q.put((batch, meta), timeout=0.5)
+                    self.q.put(batch, timeout=0.5)
                     batch = None
                 except queue.Full:
                     pass
 
-    def get(self, with_meta=False):
+    def get(self):
         try:
-            item = self.q.get(timeout=2.0)
-            return item if with_meta else item[0]
+            return self.q.get(timeout=2.0)
         except queue.Empty:
-            return (None, None) if with_meta else None
+            return None
 
     def close(self):
         self.stop = True
@@ -953,29 +558,25 @@ def learn(a):
     (run / "STOP").unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (run / "STOP").touch())
     game = adapter.game(a.game)
-    stick_n = int(getattr(game, "STICK", STICK))
-    nb = len(game.BUTTONS)
-    action_mask = getattr(game, "ACTION_MASK", None)
+    stick_n, nb = int(getattr(game, "STICK", STICK)), len(game.BUTTONS)
     net, s0, fresh = start_net(a, dev, stick_n=stick_n, n_buttons=nb)
     prices = prices_of(a)
     net.train()
     named = dict(net.named_parameters())
     groups = [[p for name, p in named.items() if name.startswith(pre)] for pre in GROUPS]
     if sum(map(len, groups)) != len(named):
-        missing = [k for k in named if not any(k.startswith(pre) for pre in GROUPS)]
-        raise SystemExit(f"weights belong to no learning group: {missing}")
+        raise SystemExit(f"weights belong to no learning group: {[k for k in named if not any(k.startswith(pre) for pre in GROUPS)]}")
     mu_scale = 384.0 / net.d
-    rates = (a.lr * mu_scale, a.pi_lr * mu_scale, a.v_lr * mu_scale, a.v_lr * mu_scale, a.dual_lr)
-    wds = (a.wd, a.wd, a.wd, a.wd, 0.0)
+    rates = (a.lr * mu_scale, a.pi_lr * mu_scale, a.v_lr * mu_scale, a.pi_lr * mu_scale)
     init_params = make_init_params(net, saved=s0)
-    opt = L2InitAdamW([{"params": g, "lr": lr, "l2_wd": wd} for g, lr, wd in zip(groups, rates, wds, strict=True)], eps=1e-6, weight_decay=a.wd, init_params=init_params)
+    opt = L2InitAdamW([{"params": g, "lr": lr, "l2_wd": a.wd} for g, lr in zip(groups, rates, strict=True)], eps=1e-6, weight_decay=a.wd, init_params=init_params)
     resumed = 0
     if "opt" in s0 and not a.fresh_opt:
         try:
             resumed = carry_opt(s0["opt"], opt, net=net if fresh else None, old_keys=set(s0["net"]) if fresh else None)
         except ValueError as why:
             if not fresh:
-                raise SystemExit(f"{why}: the optimizer would start cold (say --fresh-opt 1 to allow it)") from why
+                raise SystemExit(f"{why}: use --fresh-opt 1 to start optimizer cold") from why
     th, rng = TwoHot().to(dev), np.random.default_rng([a.seed, 29])
     P, T, B = a.burn, a.T, a.bs
     loaded = (load_net(a.ref, dev)[0] if a.ref else copy.deepcopy(net)).eval()
@@ -986,7 +587,6 @@ def learn(a):
     places = Places(pool / "places")
     front = Kept(pool / "front", sure=True, stick_n=net.stick_n, n_buttons=net.nb, n_sc=net.n_sc)
     prefs = Prefs(pool / "prefs")
-    self_prefs_pool = []
     reader = Reader(pool / "places", dev) if a.lookup else None
     stepped = np.asarray(np.zeros(256) if s0.get("stepped") is None else s0["stepped"], np.int64).copy()
     fronts = np.zeros(256, np.int64)
@@ -997,7 +597,7 @@ def learn(a):
     replay = [Tape(p) for p in a.replay]
     for tp in replay:
         if not tp.native or tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
-            raise SystemExit(f"{tp.path}: not a tape of this network's play that a window fits in")
+            raise SystemExit(f"{tp.path}: not a compatible tape")
     rows, budget, updates, base = int(s0.get("rows") or 0), float(s0.get("budget") or 0.0), 0, int(s0.get("updates", s0.get("rl_updates", 0)) or 0)
     home = s0.get("home")
     json.dump(vars(a) | {"prices": prices, "resumed_optimizer": resumed, "newly_initialised": fresh, "weights": weights_hash({k: v for k, v in net.state_dict().items() if k not in fresh})[:12]}, open(run / "config.json", "w"), indent=1)
@@ -1022,7 +622,7 @@ def learn(a):
                 try:
                     tp = Tape(m.parent)
                     if tp.tok.shape[2:] != (*GRID, K) or tp.pad.shape[2:] != (1 + net.nb,) or tp.c < P + T + 130:
-                        raise ValueError(f"{m.parent}: other frame tokens or pad, or a ring too short for a window")
+                        raise ValueError(f"{m.parent}: incompatible tape")
                     tapes[name] = tp
                     cursors.setdefault(tp.key, np.full(tp.n, tp.oldest, np.int64))
                 except (ValueError, OSError, KeyError) as error:
@@ -1054,14 +654,6 @@ def learn(a):
                         fronts[k] += 1
                         jsonl(run / "learn.jsonl", {"kept_front": name, "body": int(b), "at": int(at), "place": k, "file": f"{tp.key}-{int(b)}-{int(at)}.npz"})
             cursors[tp.key] = np.maximum(hi, cursors[tp.key])
-        if net.pref_ens is not None and len(prefs) < 32:
-            avail_tapes = [tp for tp in list(tapes.values()) + replay if tp is not None and tp.t - tp.oldest > 24]
-            if avail_tapes:
-                from couch.agent.pref import SelfOutcomePairs
-                span = min(60, max(16, T // 3))
-                sampler = SelfOutcomePairs(span=span, stride=max(10, span // 2), seed=a.seed + updates)
-                pairs, _ = sampler.generate_pairs(avail_tapes, n_pairs=96, max_per_tape=160, reader=reader, rng=rng)
-                self_prefs_pool[:] = pairs if len(pairs) >= 16 else [p for p in pairs if p["source"] == "self:obj_vs_other"]
 
     def state():
         out_st = {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": base + updates, "opt": opt.state_dict(), "prices": prices, "rows": rows,
@@ -1088,7 +680,7 @@ def learn(a):
                 scan()
                 t_scan = time.time()
             live = [tp for tp in tapes.values() if tp is not None]
-            bt, bt_meta = loader.get(with_meta=True) if budget >= B * T else (None, None)
+            bt = loader.get() if budget >= B * T else None
             if bt is not None:
                 bt = {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in bt.items()}
                 with torch.autocast(dev.type, enabled=False):
@@ -1100,73 +692,26 @@ def learn(a):
                     with torch.no_grad():
                         m = bt["mu"][:, P:P + T].float()
                         tick = torch.isfinite(m).all(-1) & (m[..., :net.stick_n].sum(-1) > 0) & bt["fresh"][:, P:P + T]
-                        kl_w_win = (kl_pp(m.nan_to_num(0.5), ref_odds.float(), net.stick_n) * tick).sum(1) / tick.sum(1).clamp(min=1)
-                        cap_win = torch.where(bt["rp"], torch.full_like(kl_w_win, a.far_kl), torch.full_like(kl_w_win, max(a.far_kl, 4.0)))
-                        far = (kl_w_win > cap_win) & ~bt["clip"]
+                        kl_w = (kl_pp(m.nan_to_num(0.5), ref_odds.float(), net.stick_n) * tick).sum(1) / tick.sum(1).clamp(min=1)
+                        far = (kl_w > torch.where(bt["rp"], a.far_kl, max(a.far_kl, 8.0))) & ~bt["clip"]
                         bt["pg"], bt["rp"] = bt["pg"] & ~far, bt["rp"] | far
-                        acc["far_windows"] += float(far.sum())
-                        acc_n["far_windows"] += 1
-                    h, views, prop, sp = unroll(net, bt, P, views=True, return_prop=True, return_spatial=True)
-                    taped = bt["went"][:, P + 1:].float()
+                    h, views, prop = unroll(net, bt, P, views=True, return_prop=True)
                     bt["went"], born = repaid(bt, soft_r, off_r, home, paused=paused, sim=sim_r if reader is not None else None)
                     home = float(np.mean(born)) if born and home is None else home if not born else home + 0.02 * len(born) * (float(np.mean(born)) - home)
-                    acc["went_taped"] += float(taped.mean()) * 600
-                    acc_n["went_taped"] += 1
-                    rep_w = bt["went"][:, P + 1:].float()
-                    # Fix #6a: filter outliers on BOTH taped and repaid before correlation!
-                    steps = ~bt["cut"][:, P + 1:] & (taped.abs() <= 0.0501) & (rep_w.abs() <= 0.0501)
-                    if int(steps.sum()) > 2:
-                        corr = torch.corrcoef(torch.stack([taped[steps], rep_w[steps]]))[0, 1].nan_to_num(0.0)
-                        acc["went_same"] += float(corr)
-                        acc_n["went_same"] += 1
-                    acc["home"] += home or 0.0
-                    acc_n["home"] += 1
                     eff_prices = dict(prices)
-                    pref_gate = 0.65 if net.pref_ens is not None else 0.75
-                    if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < pref_gate):
+                    if eff_prices.get("pref", 0.0) > 0 and (len(prefs) < 16 or prefs.val_acc < 0.70):
                         eff_prices["pref"] = 0.0
-                    l_rl, st_rl, q_out = rl_loss_v7(
-                        net, th, bt, h, P, eff_prices, a.lam, a.h_v, a.h_pi,
-                        paused=paused, prop=prop, spatial=sp, ema_lg=ema_lg, ref_lg=ref_lg,
-                        action_mask=action_mask, spo_eps=a.spo_eps, btn_rest_min=a.btn_rest_min, return_q=True,
-                    )
-                    l_f, st, wm_std_win = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop,
-                                                        r_streams=q_out["r_streams"], v_streams=q_out["v"], spatial=sp, return_wm_std=True)
-                    realized = q_out["r_streams"]["obj"] + q_out["r_streams"]["surv"] + eff_prices["place"] * q_out["went"]
-                    l_qm, st_qm = quasimetric_loss(net, h, bt, P, rewards=realized) if net.quasimetric is not None else (0.0, {})
-                    l_ag, st_ag = agency_loss(net, h, bt, P, paused=paused, spatial=sp) if getattr(net, "agency", None) is not None else (0.0, {})
+                    l_rl, st_rl, q_out = rl_loss(net, th, bt, h, P, eff_prices, a.lam, paused=paused, prop=prop, ema_lg=ema_lg,
+                                                 ref_lg=ref_lg if a.ckpt else None, kl_ema=a.kl_ema, kl_ref=a.kl_ref if a.ckpt else 0.0, return_q=True)
+                    l_f, st = forecast_loss(net, h, bt, P, views=views, paused=paused, prop=prop, r_streams=q_out["r_streams"])
                     pb = prefs.batch(rng, 6)
                     if pb is not None:
-                        pb_t = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in pb.items()}
-                        l_pf, st_pf = pref_loss(net, pb_t)
+                        l_pf, st_pf = pref_loss(net, {k: torch.as_tensor(v).to(dev, non_blocking=True) for k, v in pb.items()})
+                        if updates % 20 == 0:
+                            st_pf.update(prefs.validate(net, dev))
                     else:
                         l_pf, st_pf = 0.0, {}
-                    if net.pref_ens is not None:
-                        sb_f = front.stage_pair_batch(rng, n=6)
-                        if sb_f is not None:
-                            sb_ft = {k: (v if k == "names" else torch.as_tensor(v).to(dev, non_blocking=True)) for k, v in sb_f.items()}
-                            l_st_pf, st_st_pf = pref_loss(net, sb_ft, tail_only=True)
-                            l_pf = l_pf + l_st_pf
-                            st_pf["stage_pref_acc"] = st_st_pf["pref_acc"]
-                        l_way_pf, st_way_pf = way_anchor_pref_loss(net, h, bt, P, soft_r, off_r, paused=paused)
-                        if st_way_pf:
-                            l_pf = l_pf + 0.5 * l_way_pf
-                            st_pf |= st_way_pf
-                        has_teacher_prefs = len(prefs) >= 32 or sb_f is not None
-                        if self_prefs_pool and not has_teacher_prefs:
-                            picks = [self_prefs_pool[i] for i in rng.integers(len(self_prefs_pool), size=min(4, len(self_prefs_pool)))]
-                            batch = {k: torch.as_tensor(v, device=dev) for k, v in prefs.pack(picks).items()}
-                            batch["names"] = [p["name"] for p in picks]
-                            tape_loss, tape_stats = pref_loss(net, batch)
-                            l_pf = l_pf + 0.25 * tape_loss
-                            st_pf["self_tape_pref_acc"] = tape_stats["pref_acc"]
-                        own_loss, own_stats = self_outcome_batch_pref_loss(net, h, bt, prop, P, paused=paused, objective_only=has_teacher_prefs)
-                        if own_stats:
-                            l_pf = l_pf + 0.25 * own_loss
-                            st_pf |= own_stats
-                    if pb is not None and updates % 20 == 0:
-                        st_pf.update(prefs.validate(net, dev))
-                loss = l_f + l_rl + l_pf + l_qm + l_ag
+                loss = l_f + l_rl + l_pf
                 for group, lr in zip(opt.param_groups, rates, strict=True):
                     group["lr"] = lr * min(1.0, (updates + 1) / 200)
                 opt.zero_grad(set_to_none=True)
@@ -1175,21 +720,13 @@ def learn(a):
                     acc_n["skipped"] += 1
                 else:
                     loss.backward()
-                    norms = [agc_clip_(g, clip_factor=a.agc, eps=0.1, max_group_norm=10.0) for g in groups[:4]]
-                    g_dual = float(torch.nn.utils.clip_grad_norm_(groups[4], 5.0)) if groups[4] else 0.0
+                    norms = [agc_clip_(g, clip_factor=0.1, eps=0.1, max_group_norm=10.0) for g in groups]
                     opt.step()
-                    net.step_hazards.fill_(True)
-                    net.dual.clamp_()
                     with torch.no_grad():
                         for pe, pn in zip(ema.parameters(), net.parameters(), strict=True):
                             pe.lerp_(pn, a.ema_tau)
-                    if bt_meta is not None and "td_err_win" in q_out:
-                        pf_std_w = q_out["pref_std"].detach().mean(1).cpu().numpy() if "pref_std" in q_out else None
-                        loader.record_priorities(bt_meta, q_out["td_err_win"].detach().cpu().numpy(), pf_std_w, wm_std_win.detach().cpu().numpy())
                     updates, cnt, budget = updates + 1, cnt + 1, budget - B * T
-                    st_redo = net.recycle_dormant(opt=opt, tau=a.redo_tau) if (a.redo_every > 0 and updates % a.redo_every == 0) else {}
-                    # Fix #6b: track per-key counts so periodic metrics (pref_val_acc, redo, etc.) average cleanly!
-                    for k, v in (st | st_rl | st_pf | st_qm | st_ag | st_redo | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "g_dual": g_dual}).items():
+                    for k, v in (st | st_rl | st_pf | {"g_body": norms[0], "g_pi": norms[1], "g_v": norms[2], "g_d": norms[3], "far_windows": float(far.sum())}).items():
                         acc[k] += v
                         acc_n[k] += 1
             elif live and all(tp.meta.get("closed") for tp in live) and budget < B * T:
@@ -1204,8 +741,8 @@ def learn(a):
                 publish(state(), run / f"net_u{base + updates}.pt")
                 t_keep = now
             if now - t_log >= a.log_every:
-                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2), "tapes": len(live), "rows": rows,
-                       "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places), "stepped": stepped[:20].tolist()} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
+                row = {"minutes": round((now - t0) / 60, 2), "updates": base + updates, "updates_per_s": round(cnt / max(now - t_log, 1e-6), 2),
+                       "tapes": len(live), "rows": rows, "budget": round(budget), "kept": len(kept), "front": len(front), "places": len(places)} | {k: round(v / max(acc_n[k], 1), 5) for k, v in acc.items()}
                 jsonl(run / "learn.jsonl", row)
                 print(json.dumps(row), flush=True)
                 acc, acc_n, cnt, t_log = collections.Counter(), collections.Counter(), 0, now
@@ -1216,16 +753,11 @@ def learn(a):
 
 
 def args(argv=None):
-    ap = argparse.ArgumentParser(description="One-v7: unified general video-game learner")
+    ap = argparse.ArgumentParser(description="One: general video-game learner")
     ap.add_argument("--run", required=True)
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--size", default="S", choices=("S", "M", "L"))
     ap.add_argument("--game", default="sm64")
-    ap.add_argument("--spatial", type=int, default=-1, help="1 attaches SpatialTokenizer(M=16)+zero-init readouts; -1 inherits ckpt cfg")
-    ap.add_argument("--quasimetric", type=int, default=-1, help="1 attaches QuasimetricModule(IQE+GoalPolicy+SubgoalProposer+RL2); -1 inherits ckpt cfg")
-    ap.add_argument("--pref-ens", type=int, default=-1, help="1 attaches 5-head PrefEnsemble; -1 inherits ckpt cfg")
-    ap.add_argument("--search", type=int, default=-1, help="1 attaches EpistemicQEnsemble+GumbelPlanner; -1 inherits ckpt cfg")
-    ap.add_argument("--agency", type=int, default=-1, help="1 attaches CausalAgency(static obstacle + dynamic entity); -1 inherits ckpt cfg")
     ap.add_argument("--learn", type=int, default=0)
     ap.add_argument("--pool", default="")
     ap.add_argument("--device", default="cuda:0")
@@ -1239,39 +771,33 @@ def args(argv=None):
     g.add_argument("--shards", type=int, default=8)
     g.add_argument("--body-hours", "--hours", dest="hours", type=float, default=0.0)
     g.add_argument("--frozen", type=int, default=0)
-    g.add_argument("--follow", default="", help="a frozen actor only: reload the weights from this file (a run's pool/policy.pt) whenever it changes; the probe of a learning net beside its frozen start")
+    g.add_argument("--follow", default="")
     g.add_argument("--rt", type=int, default=0)
     g.add_argument("--record-tape", action="store_true")
     g.add_argument("--reader-from", default="")
     g.add_argument("--bold", type=float, default=1.0)
-    g.add_argument("--hints", type=int, default=0, help="learning actors only: lean the draw toward the teacher's visual hints (runs/core/one/hints, written by coach.py advise) where the view matches")
-    g.add_argument("--hint-half", type=int, default=0, help="1: only even bodies are hinted, the odd ones are their control")
+    g.add_argument("--hints", type=int, default=0)
+    g.add_argument("--hint-half", type=int, default=0)
     g.add_argument("--lookup", type=int, default=1)
     g.add_argument("--stuck", type=int, default=0)
     g.add_argument("--lost", type=int, default=0)
     g.add_argument("--restart-every", type=float, default=0.0)
     g.add_argument("--lineage", default="")
     g.add_argument("--tape-cap", type=int, default=13500)
-    g.add_argument("--epistemic-exp", type=int, default=0, help="learning actors only: 0=off, 1=full Mode1+Mode2 probes, 2=entity-only Mode2 probes (H7 refused on frozen/rt)")
     g.add_argument("--plan", type=float, default=0.0)
-    g.add_argument("--plan-explore", type=int, default=0, help="learning actors only: 1 uses pure Osband Bootstrapped Thompson Sampling inside GumbelPlanner (H7 refused on frozen/rt)")
-    g.add_argument("--gumbel-scale", type=float, default=0.0, help="learning actors only: Gumbel root noise scale in GumbelPlanner (H7 refused on frozen/rt)")
-    g.add_argument("--goal-steer", type=float, default=0.0, help=">0 enables SubgoalProposer goal-conditioned steering in act/plan (0.0 preserves One-v6 warm-starts bit-exact)")
     g.add_argument("--archive", type=int, default=10)
     g.add_argument("--archive-size", type=int, default=96)
     g = ap.add_argument_group("learner")
     g.add_argument("--ema-tau", type=float, default=0.005)
-    g.add_argument("--h-v", type=float, default=0.05)
-    g.add_argument("--h-pi", type=float, default=0.05)
     g.add_argument("--objective-pay", type=float, default=50.0)
     g.add_argument("--progress-pay", type=float, default=0.0)
     g.add_argument("--death-cost", type=float, default=0.5)
     g.add_argument("--hurt-cost", type=float, default=0.1)
     g.add_argument("--place-pay", type=float, default=0.5)
-    g.add_argument("--pref-pay", type=float, default=1.0)
+    g.add_argument("--pref-pay", type=float, default=0.5)
     g.add_argument("--front", type=float, default=20.0)
     g.add_argument("--replay", nargs="*", default=[])
-    g.add_argument("--replay-share", type=float, default=0.33)
+    g.add_argument("--replay-share", type=float, default=0.25)
     g.add_argument("--rare", type=float, default=0.5)
     g.add_argument("--front-wait", type=float, default=15.0)
     g.add_argument("--front-cap", type=int, default=20)
@@ -1282,20 +808,16 @@ def args(argv=None):
     g.add_argument("--updates", type=int, default=0)
     g.add_argument("--lr", type=float, default=1e-5)
     g.add_argument("--pi-lr", type=float, default=1e-4)
-    g.add_argument("--v-lr", type=float, help="defaults to the trunk learning rate")
-    g.add_argument("--dual-lr", type=float, default=1e-2)
+    g.add_argument("--v-lr", type=float, default=None)
     g.add_argument("--wd", type=float, default=1e-2)
-    g.add_argument("--agc", type=float, default=0.1)
-    g.add_argument("--redo-every", type=int, default=500)
-    g.add_argument("--redo-tau", type=float, default=0.05)
     g.add_argument("--fresh-opt", type=int, default=0)
     g.add_argument("--clear-cursors", type=int, default=0)
     g.add_argument("--lam", type=float, default=0.95)
+    g.add_argument("--kl-ema", type=float, default=0.2)
+    g.add_argument("--kl-ref", type=float, default=0.4)
     g.add_argument("--far-kl", type=float, default=1.0)
     g.add_argument("--ref", default="")
     g.add_argument("--keep-min", type=float, default=30.0)
-    g.add_argument("--spo-eps", type=float, default=0.2, help="SPO symmetric trust-region epsilon")
-    g.add_argument("--btn-rest-min", type=float, default=0.005, help="minimum floor for per-state A<=0 resting-hand Bernoulli KL prior")
     a = ap.parse_args(argv)
     if a.v_lr is None:
         a.v_lr = a.lr

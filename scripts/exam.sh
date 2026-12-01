@@ -1,6 +1,4 @@
 #!/bin/bash
-# The King exam: frozen weights, 24 bodies, 20 minutes each from power-on with the one-star save, real time at 10 Hz, no learner.
-# One exam at a time on this host. EXAM_ARGS adds arguments to the actor. Usage: scripts/exam.sh RUN CKPT SEED [DEVICE=cuda:1] [GAME_GPU=2]
 set -eu
 exam() {
 cd "$(dirname "$0")/.."
@@ -13,13 +11,12 @@ if [ "$game" = "sm64" ] && [ -f runs/core/saves/one-star.sav ]; then
   cp runs/core/saves/one-star.sav "$run/start.sav"
   lineage_args=(--lineage "$run/start.sav")
 fi
-exam_args=(${EXAM_ARGS:---plan 1.0 --goal-steer 0.35})
+exam_args=(${EXAM_ARGS:---plan 1.0})
 echo "$(date +%F_%T) exam.sh game=$game ckpt=$ck seed=$seed args=${exam_args[*]} commit=$(git rev-parse --short HEAD)" >> "$run/NOTE.txt"
 git diff --binary HEAD -- couch scripts > "$run/changes_at_launch.patch"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 ~/venvs/gpu/bin/python - "$ck" "$run/weights.pt" <<'PYTHON'
-import sys
-import torch
+import sys, torch
 s = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 torch.save({k: s[k] for k in ("kind", "cfg", "net", "updates", "rl_updates") if k in s}, sys.argv[2])
 PYTHON
@@ -28,7 +25,7 @@ capped --max 24G --name "exam-$(basename "$run")" ~/venvs/gpu/bin/python scripts
 if [ "$game" = "sm64" ]; then
   ~/venvs/gpu/bin/python scripts/summit.py --exam --initial-save runs/core/saves/one-star.sav "$run/play" > "$run/result.json"
   ~/venvs/gpu/bin/python -c "
-import json, sys
+import json
 r = json.load(open('$run/result.json')); e = r['frozen_exam']
 print(json.dumps({'king_stars': f\"{len(e['king_star_saved_bodies'])}/{e['power_ons']}\", 'wilson95': e['king_star_saved_wilson95'], 'entered_the_course': f\"{e['bodies_playing_bob']}/{e['power_ons']}\",
                   'gate_passes_over_contacts': f\"{r['past_wall']}/{r['wall_visits']}\", 'slope_after_a_pass': r['slope_after_pass'], 'summit_visits': r['summit_visits'], 'king_grabs': r['grabs'],
