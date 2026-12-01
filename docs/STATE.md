@@ -30,7 +30,7 @@ everything. put the repo in a state for next session". Nothing is running: no wo
   (`couch/sim/fixtures.py`): branch `worktree-wf_a08c3d05-b5a-1`, tag `proc3d-v2-nursery-2026-12-01` (`95428e75`), its 59 tests pass, **not
   reviewed**. Its builder's uncommitted last edit is saved as `runs/lab/S1-proc3d-v2/20261201/nursery/wip_uncommitted_at_stop.patch`.
 
-## What was measured (ledger R1071-R1076; every number there was re-derived by an independent checker unless it says otherwise)
+## What was measured (ledger R1071-R1076; R1072-R1075 were re-derived by independent checkers, R1071 was spot-checked against the files, R1076 is the run's own grader and was not checked)
 
 - **R1071** Audit of yesterday's R1066-R1070: of 59 claims 17 hold, 26 overstated, 9 thin, 5 contradicted. `held_random` out-explores Age8Core
   on both games; Age8Core was cloned from a scripted pilot reading sim state: a control arm only.
