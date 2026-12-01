@@ -1,4 +1,52 @@
-# One on SM64
+# Current State & Next-Session Handoff (2026-12-01)
+
+## Handoff Summary
+
+**Goal (see [AGENTS.md](../AGENTS.md)):** Grow a general Day-1 embodied brain to Age-8 visual-motor competence **without human expert gameplay data (`H2`)** and **without savestates/restores (`H4`)**, so the same neural system learns any 3D video game (SM64, ViZDoom, Elden Ring, GTA 6, Bloodborne-style bosses) quickly from raw pixels + controller + manual brief, runs at `>= 10 Hz` with **zero LLM at test time (`H5`, `H7`)**, and surpasses humans via RL + compute.
+
+### Repo & Environment State
+- **Branch:** `clean-brain` (clean working tree; only untracked `extern/sm64-port/build_diag/` left untouched).
+- **Cleanup completed (`7c4cbf02`, `e19f0780`):**
+  - Deleted `-16,869` net lines (`-60%` of repo): removed the 5 brittle bolted-on modules (`search.py`, `quasimetric.py`, `agency.py`, `pref.py`, `spatial.py` + their tests), 8 legacy Chain Chomp telemetry scripts, and Nov-30 untracked dead-end architectures (`couch/{brain,world,hybrid,mind}`). Pre-cleanup state is tagged `pre-cleanup-2026-12-01`.
+  - Cleaned `AGENTS.md` (`202 -> 35` lines): keeps the exact core goal, hard constraints `H1–H7`, honesty/measurement standards, and workstation hygiene.
+  - All `runs/` evidence, checkpoints, saves, `lab/{results,decisions}.jsonl`, `scripts/one_surgery.py`, `scripts/exam.sh`, `scripts/summit.py`, `scripts/doom_eval.py`, `scripts/film.py`, and adapters (`couch/adapter/{sm64,doom}*`) are intact.
+  - Fast unit test suite passes: `86 passed, 1 skipped` in `16.9s` (`~/venvs/gpu/bin/python -m pytest -q couch/tests/ --ignore=couch/tests/test_one_sm64.py`).
+- **Hardware:** All 3 GPUs idle (`0`: RTX 4090 24 GB, `1`: RTX 4090 24 GB, `2`: RTX PRO 5000 72 GB Blackwell), `1.5 TB` disk free. Owner also noted Google Colab GPU compute is available when needed for pretraining.
+
+### Empirically Falsified Dead Ends (DO NOT REPEAT)
+1. **Hyperparameter tuning `One`:** Even the strongest `One` checkpoint (`runs/lab/One-v7/20261127/leg3/learn/net_u676624.pt`, 676k updates, `76.5%` BoB, `5.6%` moat, `8.4 climbs>2k/bh`) still pushes face-first into a 3-sided alcove wall for 14 s directly below King Bob-omb (`falsifier_base` body 2 & body 25) and has `0` King grabs across 500+ hours. `One` lacks 3D spatiotemporal world understanding, fast episodic/in-context adaptation, and goal-conditioned developmental motor skill.
+2. **Classical CV / brittle heuristic crutches:** Optical flow, hand-coded obstacle detectors (`agency.py`), patch-variance heuristics, `SAM2VisualServo`, and bolted-on dual-multiplier/button-floor stacks are brittle and forbidden. Leave perception and control to neural networks, universal physical/information-theoretic objectives, and optimizers.
+3. **Local 27B–32B VLMs as 3D pilots/graders:** Benchmarked on real SM64 frames (2026-12-01): `Qwen3-VL-30B-A3B-FP8` (`203–341 ms`) and `Qwen3.8-27B-FP8` (`802–1035 ms`) both failed basic 3D spatial grounding (misidentified King Bob-omb, confused left/right, called underwater moat a blue platform, walked into walls/locked doors). `Qwen3-VL-32B` and lock-step Claude tick-driving (`couch/mind`) also failed (`0` BoB in sealed RT frozen exams).
+
+---
+
+## Next Session Mission: Solve & Falsify the Real Scientific & Engineering Hazards FIRST
+
+Do **not** build a giant half-baked 4-stage pipeline before solving and falsifying these **5 core hazards in strict order**:
+
+1. **Hazard 1 — Real-Time Physical Video Backbone (`H2` + `H5`):**
+   - *Question:* Can a self-supervised real-world video-physics foundation model (e.g., **V-JEPA 2**, trained on general real-world video with zero human gameplay data) run streaming at `>= 10 Hz` (`< 50 ms` frame-to-pad on 1 GPU), and do its spatiotemporal latents capture 3D occlusion, solid blockage, ego-motion, and moving-entity trajectories better than still-image `DINOv3` on real recorded SM64 + ViZDoom clips?
+   - *Falsifier gate:* Benchmark streaming latency + linear/probe dynamics fidelity on real SM64 and ViZDoom recordings before designing any controller around it.
+
+2. **Hazard 2 — Non-Collapsing Action-Conditioned World Model + Hindsight Goal-Conditioned Control (`H1` + `H3` + `H6`):**
+   - *Question:* Can a single action-conditioned latent world model $(s_t, a_t) \to s_{t+k}$ + intrinsic empowerment ($I(A_{t:t+k}; S_{t+k} \mid S_t)$) + hindsight goal-conditioned policy $\pi(a_t \mid \text{ctx}, s_t, g)$ learn accurate multi-step action-conditioned dynamics without collapse and reliably reach arbitrary visible/remembered latent goals in 3D space (including via world-model imagination rollouts, `H3`-legal)?
+   - *Falsifier gate:* Verify action-contrastive multi-step latent prediction accuracy (`>> chance`, sharp sensitivity to stick + button choices) and closed-loop goal-reaching success without game rewards.
+
+3. **Hazard 3 — Sim-to-Game Visual & Control Transfer Gap (Day-1 -> Age-8 Developmental Pretraining):**
+   - *Question:* If we pretrain the visual-motor core in fast GPU-vectorized procedural 3D physics worlds (Stage 1: randomized 1st/3rd-person cameras, physics/gravity, terrains, alcoves/corners, slopes, moving objects, and **randomized controller bindings per episode** on local 3 GPUs + Colab), does **in-context control identification** (mapping controller -> 3D motion in 2–5 seconds with zero gradient steps) and **3D spatial navigation** (escaping walls/alcoves, approaching/orbiting moving objects) transfer **zero-shot** to real SM64 and ViZDoom?
+   - *Falsifier gate:* Build the smallest clean GPU-vectorized Stage 1 environment + test **zero-shot transfer** onto real SM64 (escaping alcoves/corners, reaching visible visual targets) and ViZDoom BEFORE scaling up to multi-game Age 4–7. If zero-shot transfer fails, diagnose and solve the exact representation/domain gap first.
+
+4. **Hazard 4 — Two-Timescale Learning (Fast Episodic / In-Context Adaptation + Slow Consolidation, `H4` + `H5`):**
+   - *Question:* Under strict `H4` (no savestates/restores), how does the agent stop repeating the same lethal mistake 500 times (alcove wall-pushing, getting grabbed by a boss, Elden Ring boss attacks)? Must build **neural episodic memory retrieval / in-context adaptation** so a single observed failure changes behavior on Try #2 (zero SGD steps), and prove clean consolidation into frozen real-time weights (`H7`) without forgetting earlier skills.
+   - *Falsifier gate:* Demonstrate measurable Try #1 -> Try #2 adaptation in frozen weights (no weight updates between attempts) on real SM64/ViZDoom hazards.
+
+5. **Hazard 5 — Semantic Goal Grounding -> Superhuman RL (`H6` + `H7`):**
+   - *Question:* How does a frontier VLM (training-only, `gpt-6.2-astra` / Claude, calls falling to 0) specify high-level visual/latent subgoals from the game manual + agent's own play to the Age-8 goal-conditioned brain, distill goal selection into onboard weights, and hand off cleanly to pure RL + latent world-model planning that surpasses humans in sealed 10 Hz frozen real-time exams (`scripts/exam.sh`)?
+   - *Falsifier gate:* Sealed 10 Hz real-time frozen play (`0` LLM, new seed, frame-to-pad latency reported) showing rising competence on SM64 (Star 1 -> Star 2 -> ...) and ViZDoom with the exact same code.
+
+---
+
+# Historical Log (Pre-2026-12-01: One on SM64)
 
 ## The objective
 
