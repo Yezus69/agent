@@ -102,8 +102,8 @@ def allowed_buttons(game, buttons, mask, deny):
     return np.array([b in keep - set(deny) for b in buttons], bool)
 
 
-def schedule(ticks, ks, t_max):
-    trials, t, j = [], 0, 0
+def schedule(ticks, ks, t_max, lead=0):
+    trials, t, j = [], lead, 0
     while t + ks[j % len(ks)] + t_max <= ticks:
         k = ks[j % len(ks)]
         trials.append((t, k, t + k, t + k + t_max))
@@ -126,7 +126,10 @@ def run(a):
     keep_driver = allowed_buttons(game, buttons, a.mask, deny.get("held_random", "").split(","))
     arm, src = load_arm(a.arm, a.ckpt, buttons, keep, a.device, a.arm_seed)
     arm.reset(n)
-    trials = schedule(T, [int(k) for k in a.homing.split(":")[0].split(",")], int(a.homing.split(":")[1])) if a.homing else []
+    hooks = [h for h in ("set_goal", "observe", "warm") if hasattr(arm, h)]
+    watch = "observe" in hooks
+    open_first = {"always": True, "never": False}.get(a.opening_first, "set_goal" not in hooks)
+    trials = schedule(T, [int(k) for k in a.homing.split(":")[0].split(",")], int(a.homing.split(":")[1]), a.lead_in) if a.homing else []
     phase, trial = np.full(T, -1, np.int8), np.full(T, -1, np.int16)
     for j, (t0, k, tb, te) in enumerate(trials):
         phase[t0:tb], phase[tb:te], trial[t0:te] = 0, 1, j
@@ -151,6 +154,8 @@ def run(a):
                 walk[:, 0] = np.where(j < k, rng.integers(0, 25, n), STILL)
                 frames = env.step(walk).copy()
         for _ in range(EVAL[game]["warmup"]):
+            if "warm" in hooks:
+                arm.warm(frames)
             frames = env.step(still).copy()
         boot_s = time.perf_counter() - t_boot
         tel = np.zeros((T, n), env.telem().dtype)
@@ -171,7 +176,7 @@ def run(a):
                 opening = phase[t] == 1 and t == trials[trial[t]][2]
                 if opening and hasattr(arm, "set_goal"):
                     arm.set_goal(np.roll(goal, a.goal_shift, 0), np.ones(n, bool))
-                pad = arm.act(frames, first | opening) * np.r_[True, keep]
+                pad = arm.act(frames, first | (opening & open_first)) * np.r_[True, keep]
             pad = pad.astype(np.uint8)
             env.send(pad)
             wall[t] = time.perf_counter()
@@ -180,6 +185,10 @@ def run(a):
             # both real-time fleets drop a late decision and resend the previous pad: the tape keeps what was executed
             sent = np.where(late[t][:, None], sent, pad)
             pads[t], intended[t], firsts[t] = sent, pad, first
+            if watch:
+                if phase[t] == 0:
+                    arm.act(frames, first)
+                arm.observe(sent.copy())
             for b in show:
                 buf = io.BytesIO()
                 Image.fromarray(frames[b]).save(buf, "JPEG", quality=85)
@@ -201,6 +210,7 @@ def run(a):
                 ckpt_sha256=sha(a.ckpt) if a.ckpt else None, buttons=buttons, allowed=[b for b, k in zip(buttons, keep) if k],
                 driver_allowed=[b for b, k in zip(buttons, keep_driver) if k] if trials else None, arm_class=f"{type(arm).__module__}.{type(arm).__name__}",
                 warmup=EVAL[game]["warmup"], frame_bodies_list=show.tolist(), trials=trials, boot_s=round(boot_s, 1), loop_s=round(loop_s, 1),
+                hooks=hooks, first_at_openings=bool(open_first) if trials else None,
                 restarts=int(firsts[1:].sum()), couch_modules=sorted(m for m, v in sys.modules.items() if m.startswith("couch") and v is not None),
                 rt=stats, frame_to_pad_ms={q: round(float(np.percentile(ms, p)), 2) for q, p in (("p50", 50), ("p95", 95), ("p99", 99))} if len(ms) else None)
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
@@ -458,6 +468,90 @@ def homing(meta, tape, radii=(0.5, 1.0, 2.0), ts=(30, 60, 100), away=1.0):
     return rows
 
 
+HEAD_STRATA = (("lt45", 0, 45), ("45to90", 45, 90), ("ge90", 90, 181))
+DISP_STRATA = (("1to2cells", 1, 2), ("2to4cells", 2, 4), ("ge4cells", 4, 1e9))
+
+
+def view_yaw(game, tel):
+    # SM64 real-time tapes carry no camera position: there the stick's reference yaw (c->yaw) + 180 stands in for the rendered view
+    if game == "sm64":
+        if "cam" not in tel.dtype.names:
+            return tel["cam_yaw"].astype(np.float64) * 360 / 65536 + 180.0, "c->yaw + 180 (no camera position in this tape)"
+        v = tel["focus"].astype(np.float64) - tel["cam"].astype(np.float64)
+        return np.degrees(np.arctan2(v[..., 0], v[..., 2])), "rendered camera (focus - position)"
+    return tel["angle"].astype(np.float64), "player angle"
+
+
+def homing_trials(meta, tape, r=0.5, tt=100, away=2.0):
+    # per trial and body (evaluation only): the K40-style success at radius r cells within tt ticks of the opening, displaced beyond away*r;
+    # dpsi = net change of the VIEW heading from the marked moment to the opening (SM64 rendered camera, Doom angle); goal_offset_cells =
+    # distance from the body's own start to the start of the body whose goal frame it was given (0 for the true goal)
+    game = meta["game"]
+    st = state(game, tape["tel"])
+    pos, n, cell = st["pos"].astype(np.float64), st["pos"].shape[1], EVAL[game]["cell"]
+    yaw, src = view_yaw(game, tape["tel"])
+    out = []
+    for j, (t0, k, tb, te) in enumerate(meta["trials"]):
+        ok = st["valid"][t0:te].all(0) & st["same"][t0 + 1:te].all(0) & ~st["parts"]["dead"][t0:te].any(0)
+        d = np.linalg.norm(pos[tb:te] - pos[t0], axis=-1)
+        disp = ok & (d[0] > away * r * cell)
+        out.append(dict(trial=np.full(n, j), body=np.arange(n), displaced=disp, success=disp & (d[:tt] <= r * cell).any(0), d0_cells=d[0] / cell,
+                        dpsi=np.abs((yaw[tb] - yaw[t0] + 180) % 360 - 180),
+                        goal_offset_cells=np.linalg.norm(pos[t0] - np.roll(pos[t0], meta.get("goal_shift", 0), 0), axis=-1) / cell))
+    return {k: np.concatenate([o[k] for o in out]) for k in out[0]} | {"view_heading": src}
+
+
+def strata_masks(h):
+    m = {"all": np.ones(len(h["trial"]), bool)}
+    m |= {f"head_{nm}": (h["dpsi"] >= lo) & (h["dpsi"] < hi) for nm, lo, hi in HEAD_STRATA}
+    m |= {f"disp_{nm}": (h["d0_cells"] >= lo) & (h["d0_cells"] < hi) for nm, lo, hi in DISP_STRATA}
+    return m
+
+
+def body_sums(h, m, n):
+    return (np.bincount(h["body"][m], weights=h["success"][m].astype(float), minlength=n),
+            np.bincount(h["body"][m], weights=h["displaced"][m].astype(float), minlength=n))
+
+
+def homing_strata(h, n, rng):
+    out = {}
+    for k, m in strata_masks(h).items():
+        s, d = body_sums(h, m, n)
+        out[k] = dict(success=int(s.sum()), displaced=int(d.sum()), rate=round(float(s.sum() / max(1, d.sum())), 4), ci95=boot(s, rng, den=d))
+    return out
+
+
+def pair(a):
+    (mt, tt), (ms, ts) = load(a.true), load(a.shifted)
+    same = ("game", "arm", "ckpt_sha256", "arm_source_sha256", "gate_sha256", "seed", "arm_seed", "bodies", "ticks", "homing", "lead_in", "opening_first",
+            "prefix", "start_walk", "mask", "deny", "mode", "trials", "block")
+    diff = {k: (mt.get(k), ms.get(k)) for k in same if mt.get(k) != ms.get(k)}
+    if diff or mt.get("goal_shift", 0) != 0 or ms.get("goal_shift", 0) == 0 or not mt["trials"]:
+        sys.exit(f"not a seed-paired true-goal / shifted-goal couple: differing {diff}; goal_shift {mt.get('goal_shift')} / {ms.get('goal_shift')}")
+    n = mt["bodies"]
+    ht, hs = homing_trials(mt, tt), homing_trials(ms, ts)
+    near = hs["goal_offset_cells"] <= 0.5
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, n, (2000, n))
+    out = dict(true=str(a.true), shifted=str(a.shifted), goal_shift=ms["goal_shift"], r_cells=0.5, T=100, away_r=2.0, view_heading=ht["view_heading"],
+               shifted_displaced_trials_with_goal_start_within_r=int((near & hs["displaced"]).sum()), strata={})
+    mt_, ms_ = strata_masks(ht), strata_masks(hs)
+    for k in mt_:
+        row = {}
+        for v, excl in (("all", np.zeros(len(near), bool)), ("excluding_shifted_goal_within_r", near)):
+            st_, dt_ = body_sums(ht, mt_[k], n)
+            ss_, ds_ = body_sums(hs, ms_[k] & ~excl, n)
+            dif = st_[idx].sum(1) / np.maximum(dt_[idx].sum(1), 1e-12) - ss_[idx].sum(1) / np.maximum(ds_[idx].sum(1), 1e-12)
+            rt_, rs_ = st_.sum() / max(1, dt_.sum()), ss_.sum() / max(1, ds_.sum())
+            row[v] = dict(true=[int(st_.sum()), int(dt_.sum()), round(float(rt_), 4)], shifted=[int(ss_.sum()), int(ds_.sum()), round(float(rs_), 4)],
+                          true_minus_shifted=round(float(rt_ - rs_), 4), ci95=[round(float(x), 4) for x in np.percentile(dif, [2.5, 97.5])],
+                          one_sided_lower95=round(float(np.percentile(dif, 5)), 4))
+        out["strata"][k] = row
+    Path(a.json).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.json).write_text(json.dumps(out, indent=1))
+    print(json.dumps({k: v["all"] for k, v in out["strata"].items()}), flush=True)
+
+
 def boot(x, rng, B=2000, den=None):
     idx = rng.integers(0, len(x), (B, len(x)))
     s = x[idx].sum(1) / np.maximum(den[idx].sum(1), 1e-12) if den is not None else x[idx].mean(1)
@@ -484,11 +578,12 @@ def report(a):
     for d in a.runs:
         meta, tape = load(d)
         key = f"{meta['game']}/{meta['arm']}/{meta.get('label')}" + ("" if a.pool else f"/{Path(d).name}")
-        g = groups.setdefault(key, dict(runs=[], metas=[], m=[], hom=[]))
+        g = groups.setdefault(key, dict(runs=[], metas=[], m=[], hom=[], trl=[]))
         g["runs"].append(str(d))
         g["metas"].append(meta)
         g["m"].append(per_body(meta, tape))
         g["hom"].append(homing(meta, tape) if meta["trials"] else None)
+        g["trl"].append(homing_trials(meta, tape) if meta["trials"] else None)
     out = {}
     for key, g in groups.items():
         meta, m = g["metas"][0], {k: np.concatenate([np.asarray(x[k]) for x in g["m"]]) for k in g["m"][0]}
@@ -510,6 +605,10 @@ def report(a):
             row["homing"] = {k: dict(ok=int(v["ok"].sum()), displaced=int(v["displaced"].sum()), success=int(v["success"].sum()),
                                      rate=round(float(v["success"].sum() / max(1, v["displaced"].sum())), 4), ci95=boot(v["success"], rng, den=v["displaced"]))
                              for k, v in hom.items()}
+            off = np.cumsum([0] + [x["bodies"] for x in g["metas"]])
+            trl = {k: np.concatenate([h[k] + (off[i] if k == "body" else 0) for i, h in enumerate(g["trl"])]) for k in g["trl"][0] if k != "view_heading"}
+            row["homing_strata_K_r0.5cell_T100_away2"] = homing_strata(trl, int(off[-1]), np.random.default_rng(1)) | {
+                "view_heading": sorted({h["view_heading"] for h in g["trl"]})}
         row["per_body"] = {k: np.asarray(v).astype(float).round(5).tolist() for k, v in m.items()}
         out[key] = row
         print(json.dumps({k: row[k] for k in ("run", "arm", "r1068")}), flush=True)
@@ -522,7 +621,11 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--game", required=True, choices=sorted(EVAL))
-    r.add_argument("--arm", required=True, help="random | held_random | r1068 | module:Class | path/file.py:Class")
+    r.add_argument("--arm", required=True, help="random | held_random | r1068 | module:Class | path/file.py:Class. Optional arm hooks: "
+                                                 "set_goal(frames, mask) at each phase-B opening; warm(frames) on each warm-up frame (the still pad is "
+                                                 "executed on it) so the first decision is not a cold start; observe(executed_pad) every tick with the pad "
+                                                 "the body really got (the harness driver's in phase A, the resent previous pad on late real-time ticks); "
+                                                 "an arm with observe is also given act(frames, first) on phase-A ticks, its pad discarded")
     r.add_argument("--ckpt")
     r.add_argument("--out", required=True)
     r.add_argument("--label", default="")
@@ -537,7 +640,12 @@ def main():
                                                      "none = no scripted boot at all: tick 0 is the power-on title screen")
     r.add_argument("--start-walk", default="", help="LO,HI: before tick 0 the harness walks each body LO-HI ticks of seeded uniform stick, no buttons")
     r.add_argument("--homing", default="", help="K1,K2,..:T_max")
-    r.add_argument("--goal-shift", type=int, default=0, help="roll goal frames across bodies (wrong-goal control)")
+    r.add_argument("--lead-in", type=int, default=0, help="homing trials start after this many ticks of the arm's own play (0 = trial 0 at tick 0, as in the G0 pilot)")
+    r.add_argument("--opening-first", choices=("auto", "always", "never"), default="auto",
+                   help="raise first at a phase-B opening: auto = only for arms without set_goal (the G0 pilot's behaviour for every arm it ran); "
+                        "arms with set_goal get the goal through set_goal alone and keep their context")
+    r.add_argument("--goal-shift", type=int, default=0, help="roll goal frames across bodies (wrong-goal control; run it with the true-goal run's "
+                                                              "--seed and --arm-seed and compare the two with `gate.py pair`)")
     r.add_argument("--frame-bodies", type=int, default=4)
     r.add_argument("--device", default="cuda:0")
     r.add_argument("--gpus", default="0")
@@ -553,12 +661,18 @@ def main():
     t.add_argument("runs", nargs="+")
     t.add_argument("--json", required=True)
     t.add_argument("--pool", action="store_true", help="pool runs that share game, arm and label (e.g. real-time waves) into one row")
+    q = sub.add_parser("pair", help="true-goal run vs its seed-paired shifted-goal run: paired body-bootstrap difference per view-overlap stratum")
+    q.add_argument("true")
+    q.add_argument("shifted")
+    q.add_argument("--json", required=True)
     a = p.parse_args()
     if a.cmd == "run":
         a.arm_seed = a.seed if a.arm_seed is None else a.arm_seed
         run(a)
     elif a.cmd == "sheet":
         sheet(a.run, a.cols, a.out, [int(b) for b in a.bodies.split(",")] if a.bodies else None, a.lo, a.hi)
+    elif a.cmd == "pair":
+        pair(a)
     else:
         report(a)
 
