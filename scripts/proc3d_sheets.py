@@ -29,7 +29,7 @@ def drive(env, t, goal, fns=()):
     tank, fp = w["ctrl_mode"] == 1, w["cam_kind"] == 0
     ref = torch.where(tank | fp, yaw, t["cam_yaw"])
     err = wrap(torch.atan2(dx, dz) - yaw)
-    rx = torch.where(tank, (err / (w["turn_v"] * P.DT)).clamp(-1, 1), dx * ref.cos() - dz * ref.sin()) * mv
+    rx = torch.where(tank, (err / w["turn_fast"]).clamp(-1, 1), dx * ref.cos() - dz * ref.sin()) * mv
     ry = torch.where(tank, (err.abs() < 0.5).float(), dx * ref.sin() + dz * ref.cos()) * mv
     c, s = w["stick_rot"].cos(), w["stick_rot"].sin()
     sx, sy = (rx * c + ry * s) * w["mirror"], -rx * s + ry * c
@@ -102,7 +102,7 @@ def mechanics(out, dev):
     t = env.telem()
     w = t["world"]
     lo, hi = w["box_lo"], w["box_hi"]
-    band, follow = w["band"][:, 0], w["cam_kind"] == 1
+    band, follow, beyond = w["band"][:, 0], w["cam_kind"] == 1, w["beyond"][:, 0]
     third = w["cam_kind"] > 0
     used = set()
 
@@ -124,6 +124,7 @@ def mechanics(out, dev):
         env.pos[i], env.safe_pos[i], env.vel[i] = p, p, 0.0
         env.yaw[i], env.cam_yaw[i], env.grounded[i], env.sup[i] = yaw, yaw + side, True, 0
         env.ent_on[i] = False
+        env.can[i], env.fn_on[i], env.latency[i], env.lives[i], env.lives_left[i] = True, True, 0, 0, 0  # staging: full body, no lag
 
     demos = {}
     px0, px1 = w["pit_lo"][:, 0, 0], w["pit_hi"][:, 0, 0]
@@ -134,19 +135,17 @@ def mechanics(out, dev):
     zz = (zb[i] + 2.5 if zb[i] + 2.5 < D[i] - 1 else zb[i] - 2.5).item()
     put(i, px0[i].item() - 1.2, zz, math.pi / 2)
     demos["pit fall -> hurt flash -> fade -> respawn"] = (i, [("go", (px1[i].item() + 2, zz), 7), ("idle", None, 18)])
-    i = choose(band == W.JUMP)
-    zr = ((w["wed_lo"][i, 0, 2] + w["wed_hi"][i, 0, 2]) / 2).item()
+    i = choose((band == W.LEDGE) & ~beyond & (hi[:, W.PLAT, 1] > w["step_h"] + 0.1))
+    zr = ((lo[i, W.PLAT, 2] + hi[i, W.PLAT, 2]) / 2).item()
     put(i, qx0[i].item() - 2.2, zr, math.pi / 2)
-    demos["ledge: blocked, jump up"] = (i, [("go", (qx0[i].item() + 1.2, zr), 6), ("jump", (qx0[i].item() + 1.2, zr), 1), ("go", (qx0[i].item() + 1.2, zr), 8)])
+    demos["ledge: blocked, jump up"] = (i, [("go", (qx0[i].item() + 1.2, zr), 6), ("jump", (qx0[i].item() + 1.2, zr), 3), ("go", (qx0[i].item() + 1.2, zr), 6)])
     i = choose(band == W.CHASM)
     put(i, px0[i].item() - 1.5, zb[i].item(), math.pi / 2)
     demos["narrow bridge over hazard"] = (i, [("go", (px1[i].item() + 2.0, zb[i].item()), 22)])
-    i = choose((band == W.HIGH) & w["wed_on"][:, 1])
+    i = choose((band == W.SLOPE) & ~beyond)
     rz = ((w["wed_lo"][i, 0, 2] + w["wed_hi"][i, 0, 2]) / 2).item()
-    sz = ((w["wed_lo"][i, 1, 2] + w["wed_hi"][i, 1, 2]) / 2).item()
     put(i, w["wed_lo"][i, 0, 0].item() - 1.0, rz, math.pi / 2)
-    demos["ramp climbed (1-3) vs steep slope slides back (4-6)"] = (i, [("go", (qx0[i].item() + 1.0, rz), 14), ("put", (w["wed_lo"][i, 1, 0].item() - 1.0, sz), 1),
-                                                                          ("go", (qx0[i].item() + 1.0, sz), 14)])
+    demos["slope under the traction limit climbed"] = (i, [("go", (qx0[i].item() + 1.0, rz), 28)])
     i = choose(w["gate_door"] == 1)
     dzc = ((hi[i, 4, 2] + lo[i, 5, 2]) / 2).item()
     put(i, lo[i, 4, 0].item() - 2.5, dzc, math.pi / 2)
@@ -157,7 +156,7 @@ def mechanics(out, dev):
     demos["push crate"] = (i, [("go", (cc[0].item() + 6, cc[2].item()), 20)])
     i = choose(torch.ones_like(follow), side_view=True)
     cx, cz = (w["room_x1"][i, 0] / 2).item(), (D[i] / 2).item()
-    env.ball_pos[i, 0] = torch.tensor([cx - 0.6, w["ball_r"][i, 0].item(), cz], device=dev)
+    env.ball_pos[i, 0], env.ball_on[i, 0] = torch.tensor([cx - 0.6, w["ball_r"][i, 0].item(), cz], device=dev), True
     put(i, cx - 1.5, cz, math.pi / 2, side=1.1)
     demos["grab ball, carry, throw on an arc (ball staged mid-room)"] = (i, [("idle", None, 1), ("interact", None, 1), ("go", (cx + 0.6, cz), 4),
                                                                               ("interact", None, 1), ("idle", None, 10)])
@@ -253,8 +252,6 @@ def mechanics(out, dev):
         if name.startswith("collectible"):
             pk = next((k for k in range(n + 1) if tels[k]["events"]["pickup"][i]), 5)
             ks = [0, max(0, pk - 3), max(0, pk - 1), pk, pk + 1, min(n, pk + 4)]
-        if name.startswith("ramp"):
-            ks = [0, 6, 13, 16, 19, 28]
         if name.startswith("pause"):
             ks = [0, 1, 2, 5, 7, 11]
         tiles = []
@@ -265,7 +262,7 @@ def mechanics(out, dev):
             st = ""
             if name.startswith("entity") or name.startswith("flank"):
                 st = " " + ["patrol", "WINDUP", "LUNGE", "recover", "disabled"][tl["ent_state"][i, 0 if name.startswith("entity") else 1].item()]
-            if name.startswith("ramp") or name.startswith("ledge"):
+            if name.startswith("slope") or name.startswith("ledge"):
                 st = f" y={tl['pos'][i, 1].item():.2f}"
             tiles.append(tile(frames[k][i], f"t={k} hp={tl['health'][i].item():.2f}{st} {' '.join(ev)}"[:40]))
         rows += tiles
@@ -276,124 +273,92 @@ def mechanics(out, dev):
     return report
 
 
-def route(w):
-    lo, hi, D, B = w["box_lo"], w["box_hi"], w["depth"], w["depth"].shape[0]
-    sw = (lo[:, W.SWITCH] + hi[:, W.SWITCH])[:, [0, 2]] / 2
-    zero = torch.zeros_like(D)
-    pts = []
-
-    def add(x, z, jx=None):
-        pts.append(torch.stack([x, z, jx if jx is not None else torch.full_like(D, 1e9)], -1))
-
-    for j in range(2):
-        zc = (hi[:, 4 + 3 * j, 2] + lo[:, 5 + 3 * j, 2]) / 2
-        a = torch.stack([lo[:, 4 + 3 * j, 0] - 0.7, zc], -1)
-        e = torch.stack([hi[:, 4 + 3 * j, 0] + 0.7, zc], -1)
-        if j == 0:
-            s = torch.where((w["gate_door"] == 0)[:, None], sw, a)
-            add(s[:, 0], s[:, 1])
-        add(a[:, 0], a[:, 1])
-        add(e[:, 0], e[:, 1])
-        if j == 0:
-            s = torch.where((w["gate_door"] == 1)[:, None], sw, e)
-            add(s[:, 0], s[:, 1])
-        b = w["band"][:, j]
-        px0, px1 = w["pit_lo"][:, j, 0], w["pit_hi"][:, j, 0]
-        qx0, qx1 = lo[:, W.PLAT + j, 0], hi[:, W.PLAT + j, 0]
-        zr = (w["wed_lo"][:, 2 * j, 2] + w["wed_hi"][:, 2 * j, 2]) / 2
-        zb = (lo[:, W.BRIDGE + j, 2] + hi[:, W.BRIDGE + j, 2]) / 2
-        rx0, rs = w["wed_lo"][:, 2 * j, 0], w["room_x0"][:, j + 1] + 0.5
-        x1 = torch.where(b == W.CHASM, px0 - 1.4, torch.where(b == W.GAP, px0 - 1.8, torch.where(b == W.HIGH, rx0 - 0.8, qx0 - 1.6))).clamp(min=rs)
-        x2 = torch.where(b == W.CHASM, (px0 + px1) / 2, torch.where(b == W.GAP, px1 + 1.2, qx0 + 1.0))
-        jx = torch.where(b == W.GAP, px0 - 0.1, torch.where(b == W.JUMP, qx0 - 0.6, torch.full_like(D, 1e9)))
-        z = torch.where(b == W.CHASM, zb, zr)
-        x3 = torch.where(b >= W.STEP, qx1 + 0.8, torch.where(b == W.CHASM, px1 + 0.8, x2))
-        flat = b == W.FLAT
-        nxt = lo[:, 7, 0] - 0.7 if j == 0 else w["room_x1"][:, 2] - 1.0
-        add(torch.where(flat, nxt, x1), torch.where(flat, D / 2, z))
-        add(torch.where(flat, nxt, x2), torch.where(flat, D / 2, z), jx)
-        add(torch.where(flat, nxt, x3), torch.where(flat, D / 2, z))
-    add(w["room_x1"][:, 2] - 1.0, D / 2)
-    return torch.stack(pts, 1)
-
-
-def follow_routes(dev, n=256, ticks=900, seed=777, entities=False):
-    env = P.Proc3DEnv(n_envs=n, hw=(16, 16), device=dev, seed=seed, episode_len=100_000)
+def limits(out, dev):
+    # one strip per obstacle at 0.6, 1.0 and 1.4 of this body's limit (gap: walking jump reach, ledge: jump height, slope:
+    # traction), then a crib run of 48-tick worlds; evaluation-only staging places each body before its obstacle
+    rows, labels, report = [], [], {}
+    specs = [("gap", 0.1, lambda f: f / 1.6, "reach"), ("ledge", 0.5, lambda f: f / 1.8, "jump height"), ("slope", 0.7, lambda f: (f - 0.3) / 1.5, "traction")]
+    fr_ = (0.6, 1.0, 1.4)
+    p = torch.full((9, len(W.NAMES)), 0.5, device=dev)
+    for k, v in dict(can_turn=1, can_walk=1, can_jump=1, can_interact=1, can_dash=0, can_strafe=1, latency=0, tank=0, cam=0.6, detour=0,
+                     entities=0, balls=0, lives=0, jump_hold=0, indoor=0, bright=0.65, fog=0.2, cam_dist=0.9, cam_height=0.6, fov=0.5).items():
+        p[:, W.IDX[k]] = v
+    for a_, (name, bp, conv, unit) in enumerate(specs):
+        for b_, f in enumerate(fr_):
+            p[3 * a_ + b_, W.IDX["band1"]], p[3 * a_ + b_, W.IDX[name]] = bp, conv(f)
+    env = P.Proc3DEnv(n_envs=9, hw=(112, 112), device=dev, seed=7, sampler=p, episode_len=100_000)
     env.reset()
-    if not entities:
-        env.ent_on[:] = False
     t = env.telem()
-    pts = route(t["world"])
-    k = torch.zeros(n, dtype=torch.long, device=dev)
-    ar = torch.arange(n, device=dev)
-    reached = torch.zeros(n, pts.shape[1], dtype=torch.bool, device=dev)
-    best = torch.full((n,), 1e9, device=dev)
-    since = torch.zeros(n, dtype=torch.long, device=dev)
-    detour = torch.zeros(n, 2, device=dev)
-    dleft = torch.zeros(n, dtype=torch.long, device=dev)
-    tries = torch.zeros(n, dtype=torch.long, device=dev)
-    falls = torch.zeros(n, dtype=torch.long, device=dev)
-    jumped = torch.zeros(n, dtype=torch.bool, device=dev)
-    for step in range(ticks):
-        tgt = pts[ar, k.clamp(max=pts.shape[1] - 1)]
-        d = (t["pos"][:, [0, 2]] - tgt[:, :2]).norm(dim=-1)
-        prog = d < best - 0.25
-        best, since = torch.where(prog, d, best), torch.where(prog, 0, since + 1)
-        stuck = (since > 12) & (dleft == 0)
-        v = tgt[:, :2] - t["pos"][:, [0, 2]]
-        side = torch.where(tries % 2 == 0, 1.0, -1.0)[:, None] * torch.stack([v[:, 1], -v[:, 0]], -1) / v.norm(dim=-1, keepdim=True).clamp(min=1e-3)
-        detour = torch.where(stuck[:, None], t["pos"][:, [0, 2]] + 1.6 * side, detour)
-        dleft, tries, since = torch.where(stuck, 6, (dleft - 1).clamp(min=0)), tries + stuck.long(), torch.where(stuck, 0, since)
-        pad = drive(env, t, torch.where((dleft > 0)[:, None], detour, tgt[:, :2]))
-        xn = t["pos"][:, 0] + t["vel"][:, 0] * P.DT
-        jumpnow = ((t["pos"][:, 0] > tgt[:, 2] - 0.3) | (xn > tgt[:, 2])) & t["grounded"] & ~jumped
-        pad[ar[jumpnow], 1 + env.btn_fn[jumpnow, P.JUMP]] = 1
-        jumped = jumpnow
-        env.step(pad)
-        t = env.telem()
-        falls += t["events"]["fall"].long()
-        near = (t["pos"][:, [0, 2]] - tgt[:, :2]).norm(dim=-1) < 0.4
-        reached[ar[near], k[near].clamp(max=pts.shape[1] - 1)] = True
-        k = torch.where(near, k + 1, k)
-        best = torch.where(near, torch.full_like(best, 1e9), best)
-        k = torch.where(t["events"]["death"], torch.zeros_like(k), k)
-    done = k >= pts.shape[1]
     w = t["world"]
-    by_band = {}
-    for j in range(2):
-        for b in range(6):
-            m = w["band"][:, j] == b
-            if m.any():
-                seg = reached[:, 6 if j == 0 else 11]
-                by_band[f"room{j + 1} {W.BANDS[b]}"] = f"{int(seg[m].sum())}/{int(m.sum())}"
-    fails = [dict(world=i, waypoint=int(k[i]), bands=[W.BANDS[b] for b in w["band"][i].tolist()], falls=int(falls[i]),
-                  pos=[round(v, 2) for v in t["pos"][i].tolist()], target=[round(v, 2) for v in pts[i, min(int(k[i]), pts.shape[1] - 1), :2].tolist()],
-                  cam=W.CAMS[w["cam_kind"][i]], tank=bool(w["ctrl_mode"][i])) for i in (~done).nonzero().squeeze(1).tolist()]
-    return dict(worlds=n, ticks=ticks, entities=entities, finished=int(done.sum()), crossed_band_by_type=by_band,
-                stuck_at_waypoint=torch.bincount(k.clamp(max=pts.shape[1]), minlength=pts.shape[1] + 1).tolist(),
-                worlds_with_a_fall=int((falls > 0).sum()), deaths=int(t["health"].lt(1).sum()), switch_on=int(t["sw_on"].sum()),
-                unfinished=fails if not entities else len(fails))
+    lo, hi = w["box_lo"], w["box_hi"]
+    start = torch.where(w["pit_on"][:, 0], w["pit_lo"][:, 0, 0], torch.where(w["wed_on"][:, 0], w["wed_lo"][:, 0, 0], lo[:, W.PLAT, 0]))
+    end = torch.where(w["pit_on"][:, 0], w["pit_hi"][:, 0, 0], hi[:, W.PLAT, 0])
+    zc = torch.where(w["pit_on"][:, 0], (w["pit_lo"][:, 0, 1] + w["pit_hi"][:, 0, 1]) / 2, (lo[:, W.PLAT, 2] + hi[:, W.PLAT, 2]) / 2)
+    for i in range(9):
+        q = torch.tensor([max(start[i].item() - 2.5, w["room_x0"][i, 1].item() + 0.45), 0.0, zc[i].item()], device=dev)
+        env.pos[i], env.safe_pos[i], env.vel[i] = q, q, 0.0
+        env.yaw[i], env.cam_yaw[i], env.grounded[i] = math.pi / 2, math.pi / 2 - 0.9, True
+    goal = torch.stack([end + 3.0, zc], -1)
+    take = torch.where(w["pit_on"][:, 0], start - 0.1, start - 0.6)
+    frames, tels, jumped = [env._frames().cpu().numpy()], [env.telem()], torch.zeros(9, dtype=torch.long, device=dev)
+    for k in range(30):
+        tl = tels[-1]
+        pad = drive(env, tl, goal)
+        go = ((tl["pos"][:, 0] + tl["vel"][:, 0] * P.DT > take) | (jumped > 0)) & (jumped < 8) & (torch.arange(9, device=dev) < 6)  # next tick passes the take-off
+        jumped = jumped + go.long()
+        ar = torch.arange(9, device=dev)
+        pad[ar[go], 1 + env.btn_fn[go, P.JUMP]] = 1
+        fr, _ = env.step(pad)
+        frames.append(fr.cpu().numpy())
+        tels.append(env.telem())
+    for a_, (name, bp, conv, unit) in enumerate(specs):
+        for b_, f in enumerate(fr_):
+            i = 3 * a_ + b_
+            fell = any(bool(tl["events"]["fall"][i]) for tl in tels)
+            ymax = max(tl["pos"][i, 1].item() for tl in tels)
+            past = tels[-1]["pos"][i, 0].item() > end[i].item()
+            out_ = "fell in" if fell else ("crossed" if past else "blocked")
+            lim = w["beyond"][i, 0].item()
+            report[f"{name} {f}"] = dict(outcome=out_, beyond_limit=lim, detour_lane=bool(w["lane"][i, 0]), y_max=round(ymax, 2))
+            rows += [tile(frames[k][i], f"t={k} y={tels[k]['pos'][i, 1].item():.2f}" + (" fall" if tels[k]["events"]["fall"][i] else "")) for k in (0, 6, 10, 14, 20, 30)]
+            labels.append(f"{name} {f} x {unit}\n{'past the limit' if lim else 'within limit'}\n{out_}" + ("\n(lane beside)" if w["lane"][i, 0] else ""))
+    crib = P.Proc3DEnv(n_envs=1, hw=(112, 112), device=dev, seed=11, episode_len=48)
+    fr, _ = crib.reset()
+    g = torch.Generator(device=dev).manual_seed(1)
+    keep = [(0, fr[0].cpu().numpy(), crib.telem())]
+    for k in range(1, 145):
+        pad = torch.cat([torch.randint(0, 41, (1, 1), generator=g, device=dev), (torch.rand(1, crib.nb, generator=g, device=dev) < 0.15).long()], 1)
+        pad[0, 1 + crib.btn_fn[0, P.PAUSE]] = 0
+        fr, first = crib.step(pad)
+        if k % 24 == 0 or bool(first[0]):
+            keep.append((k, fr[0].cpu().numpy(), crib.telem()))
+    keep = keep[:6]
+    rows += [tile(im, f"t={k} {W.CAMS[tl['world']['cam_kind'][0]]} {'tank' if tl['world']['ctrl_mode'][0] else 'rel'}") for k, im, tl in keep]
+    labels.append("crib: 48-tick worlds\n(new world, camera\nand controller each)")
+    report["crib"] = [dict(t=k, seed=int(tl["seed"][0]), cam=W.CAMS[tl["world"]["cam_kind"][0]]) for k, im, tl in keep]
+    grid(rows, 6, 190, labels).save(out / "limits.jpg", quality=90)
+    return report
 
 
 def bench(dev):
     res = {}
-    for B in (64, 256, 512):
-        env = P.Proc3DEnv(n_envs=B, hw=(112, 112), device=dev, seed=9)
+    for name, B, ep in (("B64", 64, None), ("B256", 256, None), ("B512", 512, None), ("B64_crib48", 64, 48)):
+        env = P.Proc3DEnv(n_envs=B, hw=(112, 112), device=dev, seed=9, episode_len=ep)
         env.reset()
-        env.ep_t = (torch.rand(B, generator=torch.Generator().manual_seed(B)) * env.ep_len).long()  # staggered clocks: resets at the steady-state rate
+        env.ep_t = (torch.rand(B, generator=torch.Generator(device=dev).manual_seed(B), device=dev) * env.ep_len).long()  # steady-state reset rate
         g = torch.Generator(device=dev).manual_seed(0)
         pads = [torch.cat([torch.randint(0, 41, (B, 1), generator=g, device=dev), (torch.rand(B, env.nb, generator=g, device=dev) < 0.2).long()], 1) for _ in range(8)]
         for k in range(20):
             env.step(pads[k % 8])
         torch.cuda.synchronize()
-        n = 100
-        resets = int((env.ep_t + n >= env.ep_len).sum())
+        n, resets = 100, 0
         t0 = time.time()
         for k in range(n):
             fr, first = env.step(pads[k % 8])
+            resets = resets + first.sum()
         torch.cuda.synchronize()
         dt = time.time() - t0
-        res[f"B{B}"] = dict(steps_per_s=round(n * B / dt), ms_per_batch_step=round(1000 * dt / n, 2), episodes_reset_while_timed=int(resets))
+        res[name] = dict(steps_per_s=round(n * B / dt), ms_per_batch_step=round(1000 * dt / n, 2), episodes_reset_while_timed=int(resets))
         del env
         torch.cuda.empty_cache()
     return res
@@ -402,7 +367,7 @@ def bench(dev):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="/home/yezus/agent/runs/lab/S1-proc3d-v2/20261201")
-    ap.add_argument("--only", default="gallery,episodes,mechanics,follow,bench")
+    ap.add_argument("--only", default="gallery,episodes,mechanics,limits,bench")
     a = ap.parse_args()
     out, dev = Path(a.out), "cuda"
     out.mkdir(parents=True, exist_ok=True)
@@ -413,15 +378,16 @@ if __name__ == "__main__":
         episodes(out, dev)
     if "mechanics" in todo:
         print(json.dumps(mechanics(out, dev), indent=1))
-    if "follow" in todo:
-        res = dict(no_entities=follow_routes(dev), with_entities=follow_routes(dev, entities=True))
+    if "limits" in todo:
+        res = limits(out, dev)
         print(json.dumps(res, indent=1))
-        (out / "follow.json").write_text(json.dumps(res, indent=1))
+        (out / "limits.json").write_text(json.dumps(res, indent=1))
     if "bench" in todo:
         res = dict(gpu=torch.cuda.get_device_name(0), cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"), hw=[112, 112],
                    torch=torch.__version__, measured=time.strftime("%Y-%m-%d %H:%M"), load_avg=os.getloadavg(),
-                   what="env.step(pad) = physics + render + HUD + auto-reset, eager PyTorch, chunk=64; 20 warm-up then 100 timed steps; "
-                        "random pads (each button p=0.2); world-steps/s = B * steps / wall time; nothing else of this session ran on this GPU",
+                   what="env.step(pad) = physics + render + HUD + auto-reset, eager PyTorch, chunk=64; worlds from the default sampler (uniform "
+                        "params); clocks staggered so episodes end at the steady-state rate; 20 warm-up then 100 timed steps; random pads "
+                        "(each button p=0.2); world-steps/s = B * steps / wall time; nothing else of this session ran on this GPU",
                    **bench(dev))
         print(json.dumps(res, indent=1))
         (out / "bench.json").write_text(json.dumps(res, indent=1))

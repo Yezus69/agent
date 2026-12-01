@@ -17,8 +17,9 @@ def blank(n=2, cam=1, hw=(32, 32), **phys):
     for t in (env.box_on, env.wed_on, env.pit_on, env.ent_on, env.ball_on, env.col_left):
         t[:] = False
     env.arena[:] = torch.tensor([-50.0, -50.0, 50.0, 50.0], device="cuda")
-    ph = dict(grav=20.0, jump_h=1.2, move_v=4.0, turn_v=3.0, tau_acc=0.1, tau_stop=0.1, traction=math.radians(35), step_h=0.3,
-              dash_mul=1.5, push_k=1.0, dmg_pit=0.3, dmg_ent=0.3, throw_v=7.0, throw_up=3.0, gate_t=1.0)
+    ph = dict(grav=20.0, jump_h=1.2, move_v=4.0, turn_slow=0.15, turn_fast=0.3, tau_acc=0.1, tau_stop=0.1, traction=math.radians(35),
+              step_h=0.3, dash_mul=1.5, push_k=1.0, pit_dmg=0.3, dmg_ent=0.3, throw_v=7.0, throw_up=3.0, gate_t=1.0, jump_tap=1.0,
+              face_v=1e3, turn_tau=0.0, hurt_h=1e3, cam_step=0.0, lives=0, lives_left=0, latency=0, can=True, fn_on=True, pit_haz=True)
     ph.update(phys)
     for k, v in ph.items():
         getattr(env, k)[:] = v
@@ -303,38 +304,51 @@ def test_death_respawns_at_start_world_persists_and_only_episode_end_sets_first(
 
 
 def test_generated_worlds_are_solvable_by_construction_and_varied():
-    env = P.Proc3DEnv(n_envs=512, hw=(16, 16), device="cuda", seed=11)
+    env = P.Proc3DEnv(n_envs=1024, hw=(16, 16), device="cuda", seed=11)
     env.reset()
-    w, t = env.telem()["world"], env.telem()
+    t = env.telem()
+    w = t["world"]
     x, z = t["pos"][:, 0], t["pos"][:, 2]
     assert ((x > 0.3) & (x < w["room_x1"][:, 0] - 0.3) & (z > 0.3) & (z < w["depth"] - 0.3)).all()
     lo, hi = w["box_lo"], w["box_hi"]
     inside = w["box_on"] & (x[:, None] > lo[..., 0] - 0.3) & (x[:, None] < hi[..., 0] + 0.3) & (z[:, None] > lo[..., 2] - 0.3) \
         & (z[:, None] < hi[..., 2] + 0.3) & (hi[..., 1] > w["step_h"][:, None])
     assert not inside.any()
-    band, jh, step, trac = w["band"], w["jump_h"][:, None], w["step_h"][:, None], w["traction"][:, None]
-    reach = (w["move_v"] * 2 * w["jump_v"] / w["grav"])[:, None]
+    band, can = w["band"], w["can"]
+    jh, step, trac = w["jump_h"][:, None], w["step_h"][:, None], w["traction"][:, None]
+    t_up = w["jump_v"] / w["grav"]
+    tk = torch.arange(1, 32, device="cuda") * 0.1
+    h2 = (w["jump_v"][:, None] * tk - 0.5 * w["grav"][:, None] * tk ** 2).topk(2, dim=1).values[:, 1]
+    reach_eff = torch.where(can[:, 2], 0.85 * w["move_v"] * torch.where(can[:, 4], w["dash_mul"], 1.0) * 0.1 * ((2 * t_up / 0.1 + 1e-4).floor() - 1), 0.0)[:, None]
+    climb = torch.where(can[:, 2:3], 0.9 * (h2[:, None] - 0.02), step)
+    assert (climb[can[:, 2]] < jh[can[:, 2]] - 0.05).all() and (reach_eff[:, 0] < 0.8 * w["move_v"] * w["dash_mul"] * 2 * t_up).all()
     pw = w["pit_hi"][..., 0] - w["pit_lo"][..., 0]
-    gap = band == W.GAP
-    assert (pw <= torch.maximum(0.55 * reach, torch.full_like(reach, 0.6)) + 1e-4)[gap].all()
-    assert w["box_on"][:, W.BRIDGE:W.BRIDGE + 2][band == W.CHASM].all()
     h = hi[:, W.PLAT:W.PLAT + 2, 1]
-    assert (h <= step)[band == W.STEP].all()
-    assert ((h > step) & (h <= 0.75 * jh + 1e-4))[band == W.JUMP].all()
-    ramp_tan = (w["wed_hi"][..., 1] - w["wed_lo"][..., 1]) / (w["wed_hi"][..., 0] - w["wed_lo"][..., 0])
-    high = band == W.HIGH
-    assert (h > jh)[high].all() and w["wed_on"][:, 0::2][high].all() and (ramp_tan[:, 0::2] < trac.tan())[high].all()
-    assert (ramp_tan[:, 1::2] > trac.tan())[w["wed_on"][:, 1::2]].all()
+    wt = (w["wed_hi"][:, 0::2, 1] - w["wed_lo"][:, 0::2, 1]) / (w["wed_hi"][:, 0::2, 0] - w["wed_lo"][:, 0::2, 0]).clamp(min=1e-6)
+    # an obstacle past this body's effective limits (abilities included) always leaves a lane of at least 2.5 body widths
+    over = ((band == W.GAP) & (pw > reach_eff)) | ((band == W.LEDGE) & (h > climb)) | ((band == W.SLOPE) & (wt.atan() > trac - 0.02)) \
+        | ((band == W.DROP) & (w["pit_d"] > torch.where(can[:, 2:3], 0.8 * (h2[:, None] - 0.02), step)))
+    assert torch.equal(over, w["beyond"]) and w["lane"][over].all()
+    span = torch.where(w["pit_on"], w["pit_hi"][..., 1] - w["pit_lo"][..., 1], hi[:, W.PLAT:W.PLAT + 2, 2] - lo[:, W.PLAT:W.PLAT + 2, 2])
+    assert (w["depth"][:, None] - span >= 1.6 - 1e-4)[w["lane"]].all() and (w["depth"][:, None] - span < 1e-4)[~w["lane"] & (band != W.FLAT)].all()
+    assert (w["pit_haz"] == (w["pit_on"] & ((band != W.DROP) | over))).all()
+    assert (w["box_on"][:, W.BRIDGE:W.BRIDGE + 2][band == W.CHASM]).all()
+    chasm_w = pw[band == W.CHASM]
+    assert (chasm_w > (w["move_v"] * w["dash_mul"] * 2 * t_up)[:, None].expand_as(pw)[band == W.CHASM]).all() and chasm_w.numel() > 0
+    # both sides of every limit occur
+    for k in (W.GAP, W.LEDGE, W.SLOPE, W.DROP):
+        assert (over & (band == k)).any() and (~over & (band == k)).any(), W.BANDS[k]
     assert (w["box_hi"][:, W.SWITCH, 0] < w["box_lo"][:, W.GATE, 0]).all()
     d1 = w["gate_door"] == 1
-    bend = torch.where(band[:, 0] >= W.STEP, hi[:, W.PLAT, 0], torch.where(band[:, 0] == W.FLAT, w["room_x0"][:, 1], w["pit_hi"][:, 0, 0]))
+    bend = torch.where(band[:, 0] == W.FLAT, w["room_x0"][:, 1], torch.where(w["pit_on"][:, 0], w["pit_hi"][:, 0, 0], hi[:, W.PLAT, 0]))
     assert (lo[:, W.SWITCH, 0] > bend)[d1].all()
+    sw = (lo[:, W.SWITCH] + hi[:, W.SWITCH]) / 2
+    other = w["box_on"] & (torch.arange(W.N_BOX, device="cuda") != W.SWITCH)
+    assert not (other & (sw[:, None, 0] + 0.5 > lo[..., 0]) & (sw[:, None, 0] - 0.5 < hi[..., 0]) & (sw[:, None, 2] + 0.5 > lo[..., 2])
+                & (sw[:, None, 2] - 0.5 < hi[..., 2]) & (hi[..., 1] > 0.0)).any()
     el, eh, er = w["ent_home_lo"], w["ent_home_hi"], w["ent_r"]
     assert ((el[..., 1] >= er + 2 * P.BODY_R - 1e-4) & (eh[..., 1] <= w["depth"][:, None] - er - 2 * P.BODY_R + 1e-4)
             & (eh[..., 0] <= w["room_x1"][:, 1:] - er - 2 * P.BODY_R + 1e-4))[w["ent_on"]].all()
-    assert w["cam_pitch"].min() < -0.35
-    crate_h = hi[:, W.CRATE, 1] - lo[:, W.CRATE, 1]
-    assert (crate_h <= 0.75 * w["jump_h"] + 1e-4).all() and (lo[:, [6, 9], 1] - crate_h[:, None] >= P.BODY_H + 0.3).all()
     for k in range(6):
         assert (band == k).any()
     for k in range(3):
@@ -479,19 +493,21 @@ def test_a_pressed_switch_plate_lights_up():
 def test_point_blank_walls_carry_fine_texture():
     env = P.Proc3DEnv(n_envs=24, hw=(112, 112), device="cuda", seed=21)
     env.reset()
-    env.cam_kind[:], env.cam_pitch[:] = 0, 0.0
+    env.cam_kind[:], env.cam_pitch[:], env.amb[:], env.fog_k[:] = 0, 0.0, 0.55, 0.01
     env.ent_on[:], env.ball_on[:], env.col_left[:] = False, False, False
     env.pos[:, 0], env.pos[:, 1], env.pos[:, 2] = 0.31, 0.0, env.depth / 2
     env.box_on[:, 4:] = False
     env.yaw[:], env.cam_yaw[:] = -math.pi / 2, -math.pi / 2
     lum = env._frames().float().mean(-1)[:, 24:88, 24:88] / 255
     g = ((lum[:, 1:] - lum[:, :-1]).abs().mean((1, 2)) + (lum[:, :, 1:] - lum[:, :, :-1]).abs().mean((1, 2))) / 2
-    assert (g > 0.006).all() and (g / lum.mean((1, 2)) > 0.035).all(), g
+    rel = g / lum.mean((1, 2))
+    assert (rel > 0.012).all() and rel.mean() > 0.04, rel
 
 
 def test_paused_frames_do_not_animate():
     env = P.Proc3DEnv(n_envs=16, hw=(48, 48), device="cuda", seed=4, episode_len=10_000)
     env.reset()
+    env.latency[:] = 0
     env.step(pad(env, fns=[P.PAUSE]))
     a = env.step(pad(env))[0]
     b = env.step(pad(env, "forward"))[0]
@@ -544,3 +560,181 @@ def test_a_ball_carried_by_a_jumping_body_against_a_wall_stays_out_of_it():
         env.step(pad(env, "right", [P.JUMP] if k == 4 else []))
         xs.append(env.ball_pos[:, 0, 0].clone())
     assert (torch.stack(xs) < 0.6).all(), torch.stack(xs).amax(0)
+
+
+def mid(n, **kv):
+    p = torch.full((n, len(W.NAMES)), 0.5, device="cuda")
+    for k, v in kv.items():
+        p[:, W.IDX[k]] = torch.as_tensor(v, device="cuda", dtype=torch.float32)
+    return p
+
+
+def test_same_params_and_seed_rebuild_the_same_world_in_any_batch_and_slot():
+    a = P.Proc3DEnv(n_envs=6, hw=(40, 40), device="cuda", seed=5)
+    fa, _ = a.reset()
+    t = a.telem()
+    b = P.Proc3DEnv(n_envs=3, hw=(40, 40), device="cuda", seed=99)
+    fb, _ = b.reset(params=t["params"][[4, 3, 1]], seeds=t["seed"][[4, 3, 1]])
+    wb = b.telem()["world"]
+    for k, v in t["world"].items():
+        assert torch.equal(v[[4, 3, 1]], wb[k]), k
+    assert torch.equal(fa[[4, 3, 1]], fb)
+    c = P.Proc3DEnv(n_envs=3, hw=(40, 40), device="cuda", seed=99)
+    c.reset(params=t["params"][[4, 3, 1]], seeds=t["seed"][[4, 3, 1]] + 1)
+    assert not torch.equal(c.box_lo, b.box_lo)
+
+
+def test_each_parameter_at_0_and_1_gives_what_its_name_says():
+    deg, BH, BW = math.degrees, P.BODY_H, 2 * P.BODY_R
+
+    def band_w(w, k):
+        return w["band"][:, 0] == k
+
+    t_up = lambda w: w["jump_v"] / w["grav"]
+    reach = lambda w: w["move_v"] * 2 * t_up(w)
+    get = dict(
+        jump_h=lambda w: w["jump_h"] / BH, jump_t=t_up, jump_hold=lambda w: 1 - w["jump_tap"], walk_v=lambda w: w["move_v"] / BH,
+        dash=lambda w: w["dash_mul"], accel=lambda w: w["tau_acc"], ice=lambda w: w["tau_stop"], traction=lambda w: deg(1) * w["traction"],
+        step=lambda w: w["step_h"] / BH, turn_slow=lambda w: deg(1) * w["turn_slow"], turn_fast=lambda w: deg(1) * w["turn_fast"],
+        turn_lag=lambda w: w["turn_tau"], face_v=lambda w: deg(1) * w["face_v"], fall_hurt=lambda w: w["hurt_h"] / w["jump_h"],
+        latency=lambda w: w["latency"].float(), tank=lambda w: w["ctrl_mode"].float(), stick_rot=lambda w: deg(1) * w["stick_rot"],
+        mirror=lambda w: (w["mirror"] < 0).float(), cam=lambda w: w["cam_kind"].float(), fov=lambda w: deg(1) * 2 * torch.atan(1 / w["focal"]),
+        cam_dist=lambda w: w["cam_dist"] / BH, cam_height=lambda w: w["cam_h"] / BH, fp_pitch=lambda w: deg(1) * w["cam_pitch"],
+        eye=lambda w: w["eye_h"] / BH, follow_rate=lambda w: w["follow"], cam_step=lambda w: deg(1) * w["cam_step"],
+        lives=lambda w: w["lives"].float(), band1=lambda w: w["band"][:, 0].float(), band2=lambda w: w["band"][:, 1].float(),
+        gap=lambda w: torch.where(band_w(w, W.GAP), (w["pit_hi"][:, 0, 0] - w["pit_lo"][:, 0, 0]) / reach(w), 0.0),
+        ledge=lambda w: torch.where(band_w(w, W.LEDGE), w["box_hi"][:, W.PLAT, 1] / w["jump_h"], 0.0),
+        slope=lambda w: ((w["wed_hi"][:, 0, 1] - w["wed_lo"][:, 0, 1]) / (w["wed_hi"][:, 0, 0] - w["wed_lo"][:, 0, 0])).atan() / w["traction"],
+        bridge=lambda w: (w["box_hi"][:, W.BRIDGE, 2] - w["box_lo"][:, W.BRIDGE, 2]) / BW,
+        drop=lambda w: w["pit_d"][:, 0] / BH, detour=lambda w: w["lane"][:, 0].float(),
+        switch_far=lambda w: ((w["box_lo"][:, W.SWITCH] + w["box_hi"][:, W.SWITCH]) / 2 - w["start_pos"])[:, ::2].norm(dim=-1),
+        entities=lambda w: w["ent_on"].sum(1).float(), ent_speed=lambda w: w["ent_v"][:, 0] / w["move_v"], windup=lambda w: w["ent_tw"][:, 0] * 0.1,
+        lunge=lambda w: w["ent_lv"][:, 0] / w["move_v"], balls=lambda w: w["ball_on"].sum(1).float(), indoor=lambda w: w["indoor"].float(),
+        bright=lambda w: w["amb"], fog=lambda w: w["fog_k"], tex_scale=lambda w: w["mat_sc"].mean(1))
+    get.update({f"can_{a}": (lambda i: lambda w: w["can"][:, i].float())(i) for i, a in enumerate(W.ABILITIES)})
+    ctx = dict(gap=dict(band1=0.1), ledge=dict(band1=0.5), slope=dict(band1=0.7), bridge=dict(band1=0.3, detour=0.0), drop=dict(band1=0.9),
+               detour=dict(band1=0.5, ledge=0.3), switch_far=dict(), entities=dict(band1=0.5, band2=0.5, ledge=0.0))
+    want = dict(cam=(0, 2), latency=(0, 3), lives=(0, 7), band1=(W.GAP, W.DROP), band2=(W.GAP, W.DROP), entities=(0, 2), balls=(0, 2),
+                gap=(0, 1.6), ledge=(0, 1.8), drop=(0.25, None), detour=(0, 1), tank=(0, 1), mirror=(0, 1), indoor=(0, 1), switch_far=(None, None),
+                windup=(0.3, 1.5), tex_scale=(None, None))
+    assert set(get) | {"ep_len"} == set(W.NAMES)
+    seeds = torch.arange(64, device="cuda") + 1000
+    for name, lo, hi, kind, _ in W.PARAMS:
+        if name == "ep_len":
+            continue
+        v = []
+        for x in (0.0, 1.0):
+            env = P.Proc3DEnv(n_envs=64, hw=(8, 8), device="cuda", seed=3)
+            env.reset(params=mid(64, **{**ctx.get(name, {}), name: x}), seeds=seeds)
+            v.append(get[name](env.telem()["world"]))
+        a0, a1 = want.get(name, (lo, hi) if kind in ("lin", "log") else (0, 1))
+        assert v[1].mean() > v[0].mean() + 1e-6, name
+        for got, ref in ((v[0], a0), (v[1], a1)):
+            if ref is not None:
+                assert torch.allclose(got, torch.full_like(got, float(ref)), rtol=2e-3, atol=2e-3), (name, got[:4], ref)
+    env = P.Proc3DEnv(n_envs=2, hw=(8, 8), device="cuda", seed=3)
+    env.reset(params=mid(2, ep_len=torch.tensor([0.0, 1.0])), seeds=seeds[:2])
+    assert env.ep_len.tolist() == [48, 36000]
+    lo_s, hi_s = [p[1:3] for p in W.PARAMS if p[0] == "turn_slow"][0]
+    lo_f, hi_f = [p[1:3] for p in W.PARAMS if p[0] == "turn_fast"][0]
+    assert lo_s <= 6 <= hi_s and lo_f <= 25 <= hi_f  # Doom's inner and outer stick-ring turn rates lie inside the box
+
+
+def test_an_impossible_gap_leaves_a_way_around():
+    env = P.Proc3DEnv(n_envs=8, hw=(8, 8), device="cuda", seed=3, episode_len=10_000)
+    env.reset(params=mid(8, band1=0.1, gap=1.0, detour=0.0, entities=0.0, can_dash=1.0), seeds=torch.arange(8, device="cuda"))
+    w = env.telem()["world"]
+    assert w["beyond"][:, 0].all() and w["lane"][:, 0].all()
+    zl, zh = w["pit_lo"][:, 0, 1], w["pit_hi"][:, 0, 1]
+    lane_z = torch.where(zl > 0.5, zl / 2, (zh + w["depth"]) / 2)
+    env.box_on[:, W.GATE] = False
+    x0 = w["pit_lo"][:, 0, 0] - 1.0
+    for i in range(8):
+        place(env, (x0[i].item(), 0.0, lane_z[i].item()), yaw=math.pi / 2, i=i)
+    env.ctrl_mode[:], env.cam_kind[:], env.stick_rot[:], env.mirror[:], env.latency[:] = 1, 0, 0.0, 1.0, 0
+    fell = torch.zeros(8, dtype=torch.bool, device="cuda")
+    for _ in range(30):
+        env.step(pad(env, "forward"))
+        fell |= env.ev["fall"]
+    assert not fell.any() and (env.pos[:, 0] > w["pit_hi"][:, 0, 0] + 0.3).all()
+
+
+def test_switched_off_abilities_do_nothing():
+    env = blank(n=6, cam=0)
+    env.ball_on[:, 0], env.ball_pos[:, 0] = True, torch.tensor([0.0, 0.25, 0.8], device="cuda")
+    env.can[:] = True
+    for i in range(6):
+        env.can[i, i] = False
+    env.fn_on[:] = torch.stack([env.can[:, 2], env.can[:, 3], env.can[:, 0], env.can[:, 0], env.can[:, 5], env.can[:, 5], env.can[:, 4],
+                                torch.ones_like(env.can[:, 0])], 1)
+    env.ctrl_mode[:] = 1
+    t0 = env.telem()
+    run(env, 1, "center", [P.INTERACT, P.JUMP])
+    tr = run(env, 6, "forward", [P.CAM_R, P.STRAFE_R, P.DASH])
+    t = tr[-1]
+    dyaw = (t["yaw"] - t0["yaw"]).abs()
+    moved = (t["pos"] - t0["pos"])[:, ::2].norm(dim=-1)
+    assert dyaw[0] < 1e-6 and dyaw[1:].min() > 0.3                                                    # turn
+    assert moved[1] < 1e-6 and moved[[0, 2, 3, 4, 5]].min() > 0.5                                       # walk
+    assert not torch.stack([x["events"]["jump"] for x in tr]).any(0)[2] and env.counts["jump"][[0, 1, 3, 4, 5]].min() >= 1
+    assert env.held[3] == -1 and (env.held[[0, 1, 2, 4, 5]] == 0).all()                                 # interact
+    sp = torch.stack([x["vel"][:, ::2].norm(dim=-1) for x in tr])[-1]
+    assert sp[4] < sp[[2, 5]].min() - 0.5                                                                # dash
+
+
+def test_strafe_off_and_hold_jump_and_latency():
+    env = blank(n=2, cam=0)
+    env.ctrl_mode[:] = 1
+    env.can[1, 5], env.fn_on[1, 4], env.fn_on[1, 5] = False, False, False
+    tr = run(env, 5, "center", [P.STRAFE_R])
+    assert tr[-1]["pos"][0, 0].abs() > 0.5 and tr[-1]["pos"][1, ::2].norm() < 1e-6
+    env = blank(n=4, cam=0, jump_tap=0.3)
+    apex = torch.zeros(4, device="cuda")
+    for k in range(14):
+        p = torch.zeros(4, 1 + env.nb, dtype=torch.long, device="cuda")
+        hold = k < torch.tensor([1, 2, 3, 8], device="cuda")
+        p[hold, 1 + env.btn_fn[hold, P.JUMP]] = 1
+        env.step(p)
+        apex = torch.maximum(apex, env.pos[:, 1])
+    assert (apex[:3].diff() > 0.02).all() and abs(apex[-1].item() - 1.2) < 0.05 and apex[0].item() < 0.55 * 1.2, apex
+    env = blank(n=4, cam=0)
+    env.latency[:] = torch.arange(4, device="cuda")
+    first = torch.full((4,), -1, device="cuda")
+    for k in range(8):
+        env.step(pad(env, "forward"))
+        first = torch.where((first < 0) & (env.pos[:, 2] > 1e-4), k, first)
+    assert first.tolist() == [0, 1, 2, 3]
+
+
+def test_tank_turns_at_the_ring_rates_and_lives_regenerate_the_world():
+    env = blank(n=2, cam=0)
+    env.ctrl_mode[:] = 1
+    cells = torch.tensor([[c for c in range(41) if abs(env.stick[c, 0].item() - x) < 1e-6 and abs(env.stick[c, 1].item()) < 1e-6][0] for x in (0.5, 1.0)],
+                         device="cuda")
+    p = torch.zeros(2, 1 + env.nb, dtype=torch.long, device="cuda")
+    p[:, 0] = cells
+    y0 = env.yaw.clone()
+    env.step(p)
+    assert torch.allclose(env.yaw - y0, torch.tensor([0.15, 0.3], device="cuda"), atol=1e-5)
+    env = blank(n=2)
+    env.lives[:], env.lives_left[:] = 1, 1
+    env.lives[1], env.lives_left[1] = 0, 0
+    env.health[:] = 0.2
+    entity(env, slice(None), 3.0, math.pi)
+    box0 = env.box_lo.clone()
+    firsts = []
+    for _ in range(40):
+        firsts.append(env.step(pad(env))[1])
+    firsts = torch.stack(firsts)
+    assert firsts[:, 0].any() and not firsts[:, 1].any() and torch.equal(env.box_lo[1], box0[1])
+
+
+def test_four_by_three_frames_and_crib_lifetimes():
+    env = P.Proc3DEnv(n_envs=4, hw=(192, 256), device="cuda", seed=2, episode_len=48)
+    fr, first = env.reset()
+    assert fr.shape == (4, 192, 256, 3) and fr.dtype == torch.uint8
+    n_first = 0
+    for _ in range(96):
+        fr, first = env.step(torch.zeros(4, 1 + env.nb, dtype=torch.long, device="cuda"))
+        n_first += int(first.sum())
+    assert n_first == 8 and fr.shape == (4, 192, 256, 3)

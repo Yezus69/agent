@@ -2,11 +2,11 @@ import math
 
 import torch
 
-from couch.adapter.base import CELLS, stick_dir
-from couch.sim.proc3d_world import (BODY_H, BODY_R, CEIL, CRATE, FUNCS, GATE, GROUND, HAZARD, N_BALL, N_BOX, N_COL,
-                                    N_ENT, N_WED, PITM, PLATM, RAMP, SWITCH, SWITCHM, WALL, generate)
+from couch.adapter.base import CELLS, STICK, stick_dir
+from couch.sim.proc3d_world import (BODY_H, BODY_R, CEIL, CRATE, DT, FUNCS, GATE, GROUND, HAZARD, N_BALL, N_BOX, N_COL, N_ENT,
+                                    N_WED, NAMES, PITM, PLATM, RAMP, SWITCH, SWITCHM, WALL, Draws, _h32, default_params, generate)
 
-DT, INF, FADE = 0.1, 1e4, 5
+INF, FADE = 1e4, 5
 JUMP, INTERACT, CAM_L, CAM_R, STRAFE_L, STRAFE_R, DASH, PAUSE = range(len(FUNCS))
 PATROL, WIND, LUNGE, RECOVER, DISABLED = range(5)
 EVENTS = ("hurt", "fall", "death", "respawn", "pickup", "switch", "disable", "pause", "grab", "throw", "push", "jump")
@@ -42,13 +42,14 @@ def slab(o, d, lo, hi):
 
 
 class Proc3DEnv:
-    def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=(600, 1200), seed=0, chunk=64):
+    # sampler: None (params uniform over the box, drawn from each world's seed) | tensor (d,) or (B, d) | callable(world indices)
+    # returning params (len, d) or (params, seeds). episode_len (int or (lo, hi)) overrides the ep_len parameter when given.
+    def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=None, seed=0, chunk=64, sampler=None):
         assert n_buttons >= len(FUNCS)
         self.n, self.H, self.W, self.nb, self.chunk = int(n_envs), int(hw[0]), int(hw[1]), int(n_buttons), int(chunk)
         self.dev = torch.device(device)
-        self.ep_lo, self.ep_hi = (episode_len, episode_len) if isinstance(episode_len, int) else episode_len
-        self.gen = torch.Generator(device=self.dev).manual_seed(seed)
-        self.cgen = torch.Generator().manual_seed(seed)
+        self.ep_range = (episode_len, episode_len) if isinstance(episode_len, int) else episode_len
+        self.seed, self.sampler = int(seed), sampler.to(self.dev) if torch.is_tensor(sampler) else sampler
         self.stick = torch.tensor([[ux * r / 2, uy * r / 2] for ux, uy, r in map(stick_dir, range(CELLS))], device=self.dev)
         ys = 1 - (torch.arange(self.H, device=self.dev) + 0.5) / self.H * 2
         xs = ((torch.arange(self.W, device=self.dev) + 0.5) / self.W * 2 - 1) * (self.W / self.H)
@@ -61,16 +62,19 @@ class Proc3DEnv:
 
         self.pos, self.vel, self.safe_pos = z(3), z(3), z(3)
         self.yaw, self.cam_yaw, self.slope, self.health, self.crate_vy = z(), z(), z(), z(), z()
-        self.grounded, self.paused, self.sw_on = z(dt=torch.bool), z(dt=torch.bool), z(dt=torch.bool)
+        self.yaw_rate, self.jump_y0, self.air_top, self.gait = z(), z(), z(), z()
+        self.grounded, self.paused, self.sw_on, self.rising = z(dt=torch.bool), z(dt=torch.bool), z(dt=torch.bool), z(dt=torch.bool)
         self.sup = z(dt=torch.long)
         self.invuln, self.hurt_t, self.fade_t, self.fade_kind, self.stun = (z(dt=torch.long) for _ in range(5))
-        self.held, self.collected = z(dt=torch.long), z(dt=torch.long)
+        self.held, self.collected, self.lives_left = z(dt=torch.long), z(dt=torch.long), z(dt=torch.long)
         self.prev_btn = z(self.nb, dt=torch.bool)
+        self.pads = z(4, 1 + self.nb, dt=torch.long)
         self.ball_pos, self.ball_vel = z(N_BALL, 3), z(N_BALL, 3)
         self.col_left = z(N_COL, dt=torch.bool)
         self.ent_pos, self.ent_yaw, self.ent_wp, self.ent_dir = z(N_ENT, 3), z(N_ENT), z(N_ENT, 2), z(N_ENT, 2)
         self.ent_state, self.ent_t = z(N_ENT, dt=torch.long), z(N_ENT, dt=torch.long)
-        self.ep_t, self.ep_len = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
+        self.ep_t, self.ep_len, self.slot_ep, self.wkey = z(dt=torch.long), z(dt=torch.long), z(dt=torch.long), z(dt=torch.long)
+        self.over = z(dt=torch.bool)
         self.anim = z()
         self.ev = {k: z(dt=torch.bool) for k in EVENTS}
         self.counts = {k: z(dt=torch.long) for k in EVENTS}
@@ -81,22 +85,20 @@ class Proc3DEnv:
 
     # ---------------------------------------------------------------- learner API: pixels only
     @torch.no_grad()
-    def reset(self):
-        self._new_worlds(torch.arange(self.n))
+    def reset(self, params=None, seeds=None):
+        self._new_worlds(torch.arange(self.n, device=self.dev), params, seeds)
         return self._frames(), torch.ones(self.n, dtype=torch.bool, device=self.dev)
 
     @torch.no_grad()
     def step(self, pad):
-        pad = torch.as_tensor(pad, device=self.dev).long()
-        self._tick(pad)
+        self.pads = torch.cat([torch.as_tensor(pad, device=self.dev).long()[:, None], self.pads[:, :-1]], 1)
+        self._tick(self.pads.gather(1, self.latency.view(-1, 1, 1).expand(-1, 1, self.pads.shape[2])).squeeze(1))
         self.ep_t += 1
-        done = self.ep_t >= self.ep_len
-        first = torch.zeros(self.n, dtype=torch.bool)
-        if bool(done.any()):
-            idx = done.nonzero().squeeze(1)
+        first = (self.ep_t >= self.ep_len) | self.over  # a world ends with its lifetime or its last life
+        idx = first.nonzero().squeeze(1)
+        if len(idx):
             self._new_worlds(idx)
-            first[idx] = True
-        return self._frames(), first.to(self.dev, non_blocking=True)
+        return self._frames(), first
 
     # ---------------------------------------------------------------- evaluation only (H1): never feed this to a learner
     def telem(self):
@@ -106,7 +108,7 @@ class Proc3DEnv:
                  crate_hi=self.box_hi[:, CRATE], ball_pos=self.ball_pos, ball_vel=self.ball_vel, col_left=self.col_left,
                  ent_pos=self.ent_pos, ent_yaw=self.ent_yaw, ent_state=self.ent_state, slope=self.slope, support=self.sup,
                  room=(self.pos[:, 0:1] > self.room_x1[:, :2]).sum(1), ego_fwd_lat_dy_dyaw=self.ego, blocked=self.blocked,
-                 safe_pos=self.safe_pos)
+                 safe_pos=self.safe_pos, lives_left=self.lives_left, params=self.params, seed=self.seed_w)
         t = {k: v.clone() for k, v in t.items()}
         t["events"] = {k: v.clone() for k, v in self.ev.items()}
         t["counts"] = {k: v.clone() for k, v in self.counts.items()}
@@ -116,14 +118,27 @@ class Proc3DEnv:
         return t
 
     # ---------------------------------------------------------------- world lifecycle
-    def _new_worlds(self, idx):
-        w = generate(len(idx), self.nb, self.gen, self.dev)
+    def _new_worlds(self, idx, params=None, seeds=None):
         ii = idx.to(self.dev)
+        if seeds is None:
+            seeds = self.seed * 4294967296 + ii * 1048576 + self.slot_ep[ii]
+        if params is None:
+            sp = self.sampler
+            out = default_params(seeds.to(self.dev)) if sp is None else sp(ii) if callable(sp) else (sp if sp.dim() == 1 else sp[ii])
+            params, seeds = out if isinstance(out, tuple) else (out, seeds)
+        seeds = torch.as_tensor(seeds, device=self.dev).long().expand(len(ii))
+        params = torch.as_tensor(params, device=self.dev).float().expand(len(ii), len(NAMES))
+        w = generate(params, seeds, self.nb, self.dev)
+        if self.ep_range is not None:
+            lo, hi = self.ep_range
+            w["ep_len"] = lo + (Draws(seeds, stream=77)(1)[:, 0] * (hi - lo + 1)).long().clamp(max=hi - lo)
+        w["seed_w"] = w.pop("seed")
         for k, v in w.items():
             if not hasattr(self, k):
                 setattr(self, k, torch.zeros((self.n, *v.shape[1:]), dtype=v.dtype, device=self.dev))
                 self.spec_keys.append(k)
             getattr(self, k)[ii] = v
+        self.wkey[ii] = Draws(seeds, stream=99).key
         self.pos[ii] = self.start_pos[ii]
         self.safe_pos[ii] = self.start_pos[ii]
         self.yaw[ii] = self.start_yaw[ii]
@@ -131,6 +146,7 @@ class Proc3DEnv:
         self.health[ii] = 1.0
         self.grounded[ii] = True
         self.held[ii] = -1
+        self.lives_left[ii] = self.lives[ii]
         self.ball_pos[ii] = self.ball_spawn[ii]
         self.col_left[ii] = self.col_on[ii]
         self.ent_pos[ii] = self.ent_pos0[ii]
@@ -138,13 +154,14 @@ class Proc3DEnv:
         self.ent_wp[ii] = self.ent_pos0[ii][..., ::2]
         for t in (self.vel, self.slope, self.crate_vy, self.paused, self.sw_on, self.sup, self.invuln, self.hurt_t,
                   self.fade_t, self.fade_kind, self.stun, self.collected, self.prev_btn, self.ball_vel, self.ent_state,
-                  self.ent_t, self.ent_dir, *self.ev.values()):
+                  self.ent_t, self.ent_dir, self.yaw_rate, self.jump_y0, self.air_top, self.rising, self.pads, self.over, self.ep_t,
+                  *self.ev.values()):
             t[ii] = 0
+        self.pads[ii, :, 0] = STICK["center"]  # the latency queue starts with a neutral pad
         for k in EVENTS:
             self.prev_counts[k][ii] = self.counts[k][ii]
             self.counts[k][ii] = 0
-        self.ep_t[idx] = 0
-        self.ep_len[idx] = torch.randint(self.ep_lo, self.ep_hi + 1, (len(idx),), generator=self.cgen)
+        self.slot_ep[ii] += 1
 
     # ---------------------------------------------------------------- geometry queries (B, N)
     def _wedge_h(self, x, z):
@@ -209,9 +226,13 @@ class Proc3DEnv:
     def _sweep(self, x, z, dx, dz, yb, r, step, head, it=2):
         # a circle at foot height yb moves by (dx, dz): boxes taller than step and lower than head stop it at the first face it
         # would cross, then it slides; a box overhead is the vertical motion's business (it bonks the head)
-        lo = self.box_lo[:, None, :, ::2] - r[..., None, None]
-        hi = self.box_hi[:, None, :, ::2] + r[..., None, None]
+        # each box grown by r along one axis at a time (a rounded box without its corner disks), so a body beside a corner is
+        # never taken for one already inside
+        bl, bh, rr = self.box_lo[:, None, :, ::2], self.box_hi[:, None, :, ::2], r[..., None, None]
+        ex, ez = torch.tensor([1.0, 0.0], device=self.dev), torch.tensor([0.0, 1.0], device=self.dev)
+        lo, hi = torch.cat([bl - rr * ex, bl - rr * ez], -2), torch.cat([bh + rr * ex, bh + rr * ez], -2)
         blk = self.box_on[:, None] & (self.box_hi[:, None, :, 1] > (yb + step)[..., None]) & (self.box_lo[:, None, :, 1] < head[..., None])
+        blk = torch.cat([blk, blk], -1)
         hit, nx, nz = torch.zeros_like(x, dtype=torch.bool), torch.zeros_like(x), torch.zeros_like(x)
         for _ in range(it):
             dl = torch.hypot(dx, dz)
@@ -233,8 +254,8 @@ class Proc3DEnv:
     def _tick(self, pad):
         n, dev, ev = self.n, self.dev, {k: torch.zeros(self.n, dtype=torch.bool, device=self.dev) for k in EVENTS}
         btn = pad[:, 1:1 + self.nb] > 0
-        press = (btn & ~self.prev_btn).gather(1, self.btn_fn)
-        held = btn.gather(1, self.btn_fn).float()
+        press = (btn & ~self.prev_btn).gather(1, self.btn_fn) & self.fn_on  # a switched-off ability leaves its buttons dead
+        held = (btn.gather(1, self.btn_fn) & self.fn_on).float()
         self.prev_btn = btn
         self.paused ^= press[:, PAUSE]
         ev["pause"] = press[:, PAUSE]
@@ -251,16 +272,25 @@ class Proc3DEnv:
         rx, ry = (sx * cr - sy * sr) * cf, (sx * sr + sy * cr) * cf
         strafe, turn = (held[:, STRAFE_R] - held[:, STRAFE_L]) * cf, (held[:, CAM_R] - held[:, CAM_L]) * cf
         tank, fp = self.ctrl_mode == 1, self.cam_kind == 0
-        self.yaw = self.yaw + (torch.where(tank, rx, 0.0) + torch.where(fp, turn, 0.0)) * self.turn_v * DT
+        # turning: the tank stick turns at its ring's rate (inner ring slow, outer fast), camera buttons turn a first-person
+        # view; turn inertia smooths the rate
+        rate = torch.where(s.norm(dim=-1) > 0.75, self.turn_fast, 2 * self.turn_slow) * rx * self.can[:, 0]
+        target = torch.where(tank, rate, 0.0) + torch.where(fp, turn * self.turn_fast, 0.0)
+        self.yaw_rate = self.yaw_rate + (target - self.yaw_rate) * (1 - torch.exp(-dta / self.turn_tau.clamp(min=1e-3)))
+        self.yaw = self.yaw + self.yaw_rate * ctl
         ref = torch.where(tank | fp, self.yaw, self.cam_yaw)
         lat = torch.where(tank, strafe, rx + strafe)
-        mx, mz = ry * ref.sin() + lat * ref.cos(), ry * ref.cos() - lat * ref.sin()
+        mx, mz = (ry * ref.sin() + lat * ref.cos()) * self.can[:, 1], (ry * ref.cos() - lat * ref.sin()) * self.can[:, 1]
         mag = torch.hypot(mx, mz)
         mx, mz = mx / mag.clamp(min=1), mz / mag.clamp(min=1)
         moving = mag > 0.1
-        lim = self.turn_v * 2.5 * DT
-        dyaw = wrap(torch.atan2(mx, mz) - self.yaw)
-        self.yaw = wrap(torch.where(~tank & ~fp & moving, self.yaw + torch.maximum(torch.minimum(dyaw, lim), -lim), self.yaw))
+        # camera-relative third person: the avatar turns toward the stick first and accelerates as it comes to face it
+        rel = ~tank & ~fp & moving
+        lim = self.face_v * dta
+        heading = torch.atan2(mx, mz)
+        self.yaw = wrap(torch.where(rel, self.yaw + torch.maximum(torch.minimum(wrap(heading - self.yaw), lim), -lim), self.yaw))
+        thrust = torch.where(rel, wrap(heading - self.yaw).cos().clamp(min=0) ** 2, 1.0)
+        mx, mz = mx * thrust, mz * thrust
 
         vx, vy, vz = self.vel.unbind(-1)
         g0 = self.grounded
@@ -277,6 +307,12 @@ class Proc3DEnv:
         jump = press[:, JUMP] & g0 & ~steep & ctl & ~stun  # no push-off from a slope past the traction limit
         ev["jump"] = jump
         vy = torch.where(jump, self.jump_v, vy)
+        self.jump_y0 = torch.where(jump, self.pos[:, 1], self.jump_y0)
+        self.rising = (self.rising | jump) & (vy > 0)
+        # releasing the button cuts the rise, so the apex stays at the tap height (jump_tap x jump_h)
+        cut = self.rising & ctl & ~jump & (held[:, JUMP] < 0.5)
+        vcap = (2 * g * (self.jump_tap * self.jump_h - (self.pos[:, 1] - self.jump_y0)).clamp(min=0)).sqrt()
+        vy = torch.where(cut, torch.minimum(vy, vcap), vy)
         air = ~g0 | jump
         vy_end = torch.where(air, vy - g * dta, torch.zeros_like(vy))
         x0, y0, z0 = self.pos.unbind(-1)
@@ -305,7 +341,9 @@ class Proc3DEnv:
         nl, nh = cl + d3, ch + d3
         whit = self.wed_on & (nl[:, None, 0] < self.wed_hi[..., 0]) & (nh[:, None, 0] > self.wed_lo[..., 0]) \
             & (nl[:, None, 2] < self.wed_hi[..., 2]) & (nh[:, None, 2] > self.wed_lo[..., 2])
-        moved = touch & ~hit.any(1) & ~whit.any(1) & ((pdx.abs() + pdz.abs()) > 0)
+        a_ = self.arena
+        roomy = (nl[:, 0] >= a_[:, 0] + 0.65) & (nh[:, 0] <= a_[:, 2] - 0.65) & (nl[:, 2] >= a_[:, 1] + 0.65) & (nh[:, 2] <= a_[:, 3] - 0.65)
+        moved = touch & ~hit.any(1) & ~whit.any(1) & ((pdx.abs() + pdz.abs()) > 0) & roomy  # no body-sized pocket against an outer wall
         ev["push"] = moved
         d3 = d3 * moved[:, None]
         cl, ch = cl + d3, ch + d3
@@ -337,8 +375,12 @@ class Proc3DEnv:
             nx, nz = (t[:, 0] for t in self._sweep(x[:, None], z[:, None], ddx[:, None], ddz[:, None], yb[:, None], rb[:, None], step[:, None], head)[:2])
             nx = torch.where(deep, torch.minimum(torch.maximum(nx, qlo[..., 0]), qhi[..., 0]), nx)
             nz = torch.where(deep, torch.minimum(torch.maximum(nz, qlo[..., 1]), qhi[..., 1]), nz)
-            gs = self._ground(nx[:, None], nz[:, None], y0[:, None], step=step[:, None])[0][:, 0]
-            left = left | (g0 & ~jump & (gs < y0 - self.step_h - 1e-3))
+            pl, ph, lo_, hi_ = self.pit_lo, self.pit_hi, self.box_lo, self.box_hi
+            over = (self.pit_on & (nx[:, None] > pl[..., 0]) & (nx[:, None] < ph[..., 0]) & (nz[:, None] > pl[..., 1]) & (nz[:, None] < ph[..., 1])
+                    & (self.pit_d > self.step_h[:, None])).any(1)
+            cover = (self.box_on & (nx[:, None] >= lo_[..., 0]) & (nx[:, None] <= hi_[..., 0]) & (nz[:, None] >= lo_[..., 2]) & (nz[:, None] <= hi_[..., 2])
+                     & ((hi_[..., 1] - y0[:, None]).abs() <= self.step_h[:, None])).any(1)
+            left = left | (g0 & ~jump & over & ~cover)  # stepped off the rim over a pit: from here on its walls hold the body
             hw, inw, _t = self._wedge_h(nx[:, None], nz[:, None])
             bad = (inw[:, 0] & ~on_w & (hw[:, 0] > (yb + step)[:, None])).any(1)
             x, z = self._inside(torch.where(bad, x, nx), torch.where(bad, z, nz), BODY_R)
@@ -354,6 +396,9 @@ class Proc3DEnv:
         grounded = land | keep
         y = torch.where(grounded | (y1 < gh), gh, y1)
         vy = torch.where(grounded, torch.zeros_like(vy_end), vy_end)
+        top = torch.where(g0, torch.maximum(y0, y), torch.maximum(self.air_top, y))  # highest point since leaving the ground
+        fall_h = torch.where(grounded & ~g0 & ctl, top - y, 0.0)
+        self.air_top = torch.where(ctl, top, self.air_top)
         inb = self.box_on & (x[:, None] >= lo[..., 0]) & (x[:, None] <= hi[..., 0]) & (z[:, None] >= lo[..., 2]) & (z[:, None] <= hi[..., 2])
         roof = torch.where(inb & (lo[..., 1] >= y0[:, None] + BODY_H - 0.05), lo[..., 1], INF).amin(1)
         roof = torch.minimum(roof, self.ceil_h)
@@ -376,7 +421,8 @@ class Proc3DEnv:
 
         # camera
         spd = torch.hypot(self.vel[:, 0], self.vel[:, 2])
-        cy = cy_ + turn * self.turn_v * DT
+        stepped = (press[:, CAM_R].float() - press[:, CAM_L].float()) * self.cam_step * cf
+        cy = cy_ + torch.where(self.cam_step > 0, stepped, turn * self.turn_fast)
         cy = cy + torch.where((self.cam_kind == 1) & (spd > 0.5), self.follow * wrap(self.yaw - cy), 0.0) * ctl.float()
         self.cam_yaw = wrap(torch.where(fp, self.yaw, cy))
 
@@ -443,7 +489,8 @@ class Proc3DEnv:
         hl, hh = self.ent_home_lo, self.ent_home_hi
         home = (x[:, None] > hl[..., 0] - 1) & (x[:, None] < hh[..., 0] + 1) & (z[:, None] > hl[..., 1] - 1) & (z[:, None] < hh[..., 1] + 1)
         aware = act & home & (y[:, None].abs() < 1.0) & (dist < self.ent_sight) & (self.fade_t == 0)[:, None]
-        r2 = torch.rand(n, N_ENT, 2, generator=self.gen, device=dev)
+        r2 = (torch.bitwise_right_shift(_h32(self.wkey[:, None] ^ _h32(self.ep_t[:, None] * 4 + torch.arange(4, device=dev))), 8).float()
+              / 16777216.0).view(n, N_ENT, 2)
         wpd = torch.hypot(self.ent_wp[..., 0] - ep[..., 0], self.ent_wp[..., 1] - ep[..., 2])
         self.ent_wp = torch.where(((wpd < 0.5) & live[:, None])[..., None], hl + r2 * (hh - hl), self.ent_wp)
         tang = torch.where(aware, torch.atan2(tx, tz), torch.atan2(self.ent_wp[..., 0] - ep[..., 0], self.ent_wp[..., 1] - ep[..., 2]))
@@ -518,8 +565,12 @@ class Proc3DEnv:
         kb = self.ent_lv.gather(1, hi_e[:, None]).squeeze(1).clamp(max=10.0) * 0.8
         self.vel = torch.where(hurt[:, None], torch.stack([kdir.sin() * kb, 0.4 * kb, kdir.cos() * kb], -1), self.vel)
         self.grounded = self.grounded & ~hurt
-        fall = ctl & self.grounded & (self.sup == 0) & (self.pos[:, 1] < -0.1)
-        self.health = self.health - self.dmg_ent * hurt - self.dmg_pit * fall
+        inp = self.pit_on & (self.pos[:, None, 0] > self.pit_lo[..., 0]) & (self.pos[:, None, 0] < self.pit_hi[..., 0]) \
+            & (self.pos[:, None, 2] > self.pit_lo[..., 1]) & (self.pos[:, None, 2] < self.pit_hi[..., 1])
+        fall = ctl & self.grounded & (self.sup == 0) & (self.pos[:, 1] < -0.1) & (inp & self.pit_haz).any(1)
+        fdmg = ((fall_h - self.hurt_h) / self.hurt_h).clamp(0, 1) * ~fall  # landing from higher than this body's limit hurts
+        self.health = self.health - self.dmg_ent * hurt - (inp * self.pit_dmg).amax(1) * fall - fdmg
+        hurt = hurt | (fdmg > 0)
         self.stun = torch.where(hurt, 4, self.stun)
         self.invuln = torch.where(hurt, 15, self.invuln)
         self.hurt_t = torch.where(hurt | fall, 2, self.hurt_t)
@@ -539,6 +590,8 @@ class Proc3DEnv:
         self.yaw = torch.where(die, self.start_yaw, self.yaw)
         self.cam_yaw = torch.where(die, self.start_yaw, self.cam_yaw)
         self.health = torch.where(die, torch.ones_like(self.health), self.health)
+        self.lives_left = self.lives_left - (die & (self.lives > 0)).long()
+        self.over = die & (self.lives > 0) & (self.lives_left <= 0)
         self.grounded = self.grounded | resp
         self.sup = torch.where(resp, 0, self.sup)
         self.invuln = torch.where(resp, 20, self.invuln)
@@ -549,6 +602,7 @@ class Proc3DEnv:
         for k in EVENTS:
             self.counts[k] += ev[k]
         self.anim = self.anim + live.float()
+        self.gait = self.gait + torch.hypot(self.vel[:, 0], self.vel[:, 2]) * dtw * 2 * math.pi / 1.2
 
         dp = self.pos - torch.stack([x0, y0, z0], -1)
         cfx, cfz = cy_.sin(), cy_.cos()
@@ -614,10 +668,11 @@ class Proc3DEnv:
         eface = self.ent_face + (hot - self.ent_face) * heat * 0.8
         ecol = torch.where(dis[..., None], torch.full_like(self.ent_col, 0.35), ecol)
         av = (show & ~((self.invuln > 0) & (self.invuln % 2 == 1)))[:, None]
-        head = self.pos + up * 1.18
+        gbob = (0.07 * (torch.hypot(self.vel[:, 0], self.vel[:, 2]) / self.move_v).clamp(0, 1) * self.grounded * self.gait.sin().abs())[:, None] * up
+        head = self.pos + up * 1.18 + gbob
         cen = torch.cat([self.col_pos + up * bob[..., None], self.ball_pos, self.lamp_pos[:, None], ecen,
                          ecen + efw * (self.ent_r * 0.92)[..., None] + up * 0.05,
-                         (self.pos + up * 0.55)[:, None], head[:, None], (head + fwd * 0.24)[:, None]], 1)
+                         (self.pos + up * 0.55 + gbob)[:, None], head[:, None], (head + fwd * 0.24)[:, None]], 1)
         one = torch.ones(n, 1, device=dev)
         rad = torch.cat([0.22 * one.expand(n, N_COL), self.ball_r, 0.2 * one, self.ent_r, 0.32 * self.ent_r, 0.3 * one, 0.25 * one, 0.07 * one], 1)
         sy = torch.cat([one.expand(n, N_COL + N_BALL + 1), esy, one.expand(n, N_ENT), 1.35 * one, one, one], 1)
@@ -759,7 +814,8 @@ class Proc3DEnv:
         pitn = torch.where(pit_floor[..., None], up, torch.stack([sgx, torch.zeros_like(dx), sgz], -1))
         nrm = torch.where((kind == 1)[..., None], pitn, torch.where(((kind == 2) | isw)[..., None], bn,
                           torch.where((kind == 4)[..., None], sn, torch.where((kind == 5)[..., None], -up, up.expand_as(p)))))
-        mat = torch.where(kind == 1, torch.where(pit_floor, HAZARD, PITM), torch.where(kind == 2, self.box_mat[sl].gather(1, kb),
+        haz = self.pit_haz[sl].gather(1, q)
+        mat = torch.where(kind == 1, torch.where(pit_floor, torch.where(haz, HAZARD, GROUND), PITM), torch.where(kind == 2, self.box_mat[sl].gather(1, kb),
                           torch.where(isw, RAMP, torch.where(kind == 5, CEIL, GROUND))))
         sc = self.mat_sc[sl].gather(1, mat)
         uu = torch.where(nrm[..., 0].abs() > 0.5, pz, px) * sc
@@ -778,9 +834,9 @@ class Proc3DEnv:
         sun = self.sun[sl][:, None]
         light = self.amb[sl, None] + self.sun_k[sl, None] * (nrm * sun).sum(-1).clamp(min=0)
         light = light * torch.where(kind == 1, torch.exp(py.clamp(max=0) * 0.45), 1.0)
-        emis = ((kind == 4) & sem.gather(1, ks)) | ((kind == 1) & pit_floor) | lit
+        emis = ((kind == 4) & sem.gather(1, ks)) | ((kind == 1) & pit_floor & haz) | lit
         col = col * torch.where(emis, 1.0, light)[..., None]
-        glow = torch.where((kind == 1) & ~pit_floor, 0.8 * torch.exp(-(py + dq).clamp(min=0) * 1.3), 0.0)
+        glow = torch.where((kind == 1) & ~pit_floor & haz, 0.8 * torch.exp(-(py + dq).clamp(min=0) * 1.3), 0.0)
         col = col + self.mat_c1[sl, HAZARD][:, None] * glow[..., None]
         pd_ =torch.hypot((pl[:, None, :, 0] - px[..., None]).clamp(min=0) + (px[..., None] - ph[:, None, :, 0]).clamp(min=0),
                           (pl[:, None, :, 1] - pz[..., None]).clamp(min=0) + (pz[..., None] - ph[:, None, :, 1]).clamp(min=0))
@@ -837,10 +893,12 @@ class Proc3DEnv:
         img = torch.where(inb[..., None], torch.where(lit[..., None], self.hud_col[:, None, None], torch.full_like(img, 0.12)), img)
         ps = 0.045 * sc
         py0 = torch.where(bottom, y0 - 1.4 * ps, y0 + bh + 0.4 * ps)
-        for i in range(N_COL):
-            px0 = torch.where(right, x0 + bw - (i + 1) * 1.35 * ps, x0 + i * 1.35 * ps)
-            pip = (X >= px0) & (X < px0 + ps) & (Y >= py0) & (Y < py0 + ps) & (self.collected > i)[:, None, None]
-            img = torch.where(pip[..., None], self.col_col[:, None, None], img)
+        k = torch.arange(7, device=self.dev)[None, :, None, None]
+        cx = torch.where(right[:, None], (x0 + bw)[:, None] - (k + 0.5) * 1.35 * ps[:, None], x0[:, None] + (k + 0.5) * 1.35 * ps[:, None])
+        pip = (((X - cx).abs() < ps[:, None] / 2) & ((Y - py0[:, None] - ps[:, None] / 2).abs() < ps[:, None] / 2) & (k < self.collected.view(-1, 1, 1, 1))).any(1)
+        ly = torch.where(bottom, py0 - 1.4 * ps, py0 + 1.4 * ps) + ps / 2  # lives: diamonds in the body's colour
+        life = (((X - cx).abs() + (Y - ly[:, None]).abs() < 0.6 * ps[:, None]) & (k < self.lives_left.view(-1, 1, 1, 1))).any(1)
+        img = torch.where(pip[..., None], self.col_col[:, None, None], torch.where(life[..., None], self.av_col[:, 0, None, None], img))
         img = torch.where((self.hurt_t > 0)[:, None, None, None], img * 0.45 + self.flash_col[:, None, None] * 0.55, img)
         img = img * torch.where(self.fade_t > 0, (self.fade_t - FADE).abs().float() / FADE, 1.0)[:, None, None, None]
         cx, cy = (X - 0.5).abs(), (Y - 0.5).abs()
