@@ -1,202 +1,35 @@
 # Charter
 
-Written by the agent from the owner's messages; the goal, the hard constraints H1-H7 and the honesty section are his text,
-unchanged. The earlier charter with its lab protocol (cards, the protected question, verdict classes, the owner-handling
-section) is at the git tag `pre-cleanup-2026-11-11`; none of that ceremony is in force.
+## The Goal
 
-## The owner's direction (2026-11-11, his words)
+Build one general agent that learns to play any video game from raw pixels, controller inputs, and a manual-style text brief — and surpasses humans given enough compute. SM64 is the current test bed; the same system must work on Elden Ring, GTA 6, Bloodborne-style bosses, real-time online shooters against humans, and ultimately sim-to-real robots where no human demonstration data exists.
 
-- **One architecture.** "why you didnt work on one architecture. i have waste lot of tokens and time on this repo". About 50
-  architectures in four months each re-learned the walk to the castle and stalled inside the course. On 11-11 he chose the
-  network learner (`scripts/one.py`, `couch/agent/one.py`) as the single architecture. Do not start another one. Improve
-  this one, and measure each change.
-- **A teacher is allowed, and must be outgrown.** "i never said NO LLM, i actually allow priors but it cost money. and once
-  the model is trained LLM cant be used cause then to run our agent it cost more money". "agent need to surpass its teacher
-  and not just stay below it ... since our agent is the one actually experiencing the game." So: an LLM may teach during
-  training (H7), its calls are money and must fall, the trained agent plays without it, and the agent's own outcomes, not
-  the teacher's grades, are the final signal.
-- **Small and focused.** "we need to reduce the lines in the repo so future session stays focused on core goal of a general
-  learner and agent of any video games. important parts must stay, i learned the brain surgery tool were super helpful."
-  Delete before adding. `scripts/one_surgery.py` stays and is run on every training run.
-- **Think before running.** "do not spend compute on a run whose answer you could have worked out". Read `docs/FAILED.md`
-  and the saved runs first; score an idea offline on recorded play before any live round.
-- **True learning** (11-10/11): the next star must cost less than the last; the agent comes to understand its world, keeps
-  trying toward a goal as a person does; nothing brittle, no per-game tricks, every part a learning signal.
-- He wants blunt reports with the number first, play shown with a number, and work that does not stop to ask permission.
+- **True intelligence means learning speed:** how fast competence rises from the agent's own play, so each new task/star/game costs less than the last.
+- **No brittle systems or hyperparameter tuning:** avoid hand-tuned constants and per-game heuristics. Rely only on fundamental universal truths and priors; leave everything else to neural networks and optimizers.
+- **Developmental priors, not human gameplay crutches:** grow the agent's visual-motor brain from day-1 fundamentals toward the general physical and spatial competence an 8-year-old brings to any new game — continuously learning without continuous expert feedback.
+- **Outgrow the teacher:** an LLM may teach during training, its calls must fall as the agent learns, and the trained agent plays without it and surpasses it through its own experience.
 
-## The owner's direction since (his words, dated; 11-26 to 11-28 said to Neon, the last to Fable)
+## Hard Constraints (Non-Negotiable)
 
-- 11-26: "dont hypertune code to star 1 on sumit make sure it needs to get all star. dont run useless runs and time and compute on
-  hyper paramerter tunning." And: "dont make brittle system".
-- 11-26: "i am seeing lot of hyper parameters that you are using and i am certian those parameter will need handtuning for other
-  game or other stars within the game. is it possible to only have hyper parameter or constants that are fundamental truths of
-  current universe like speed of light or know truths of the universe. all the other parameter we will leave it to NN and other
-  better optimizers."
-- 11-27: "i am after results not another sets of failures. i will know it when it beats the boss on summit for Star 1 and starts the
-  approach for Star 2".
-- 11-28: "you are making system brittle".
-- 11-28: "please dont waste time doing hyperparameter tuning, yall need to solve the core intelligence problem ... we wanted to make
-  system less brittle but opposite is true. I dont think our agent has learned any useful skills that matters to get all stars.
-  like it has learned nothing important after spending all this time in game."
+- **H1 Pixels in, pad out.** Game telemetry (RAM, positions, internal health, level IDs) is for evaluation only. It never becomes an input, label, reward, threshold, checkpoint promotion signal, or data weight. HUD/counters read from screen pixels are the agent's own senses.
+- **H2 Priors yes, human gameplay data no.** Pretrained general models (vision, video-physics, language) are wanted. Forbidden forever: human gameplay videos, demonstrations, teleoperation, routes, walkthroughs, developer-written game solutions, and models trained mainly on human gameplay or teleoperation (VPT, SIMA, NitroGen, gameplay-video world models, robot VLAs).
+- **H3 Learn from own experience.** Allowed: own replay, imagination inside its own world model starting from remembered moments, and a thinker's own notes/prompts/code written from its own play. Any thinker-written controller is a tool, not the agent's learning; it counts only once compiled into the shared weights and proven without it.
+- **H4 No restores and no placement.** The agent plays the game as a human does. No savestates, emulator restores, or placement (`WARP`, `SETPOS`, `binaries/diag`), even in training, even to states the agent itself reached. Only built-in game checkpoints, natural deaths, respawns, and game restarts.
+- **H5 Real time.** The trained agent emits a controller pad at 10 Hz or faster without waiting for any slow model. Training may run faster than real time in lock-step, but nothing in the architecture may depend on stepping the game. Claims count only from frozen play paced in real time, with frame-to-pad latency reported.
+- **H6 Same code for every game.** No per-game, per-course, or per-star logic. Per game there is only an adapter (frames in, pad out) and a manual-style text brief (goals, controls, moves, HUD, enemy types, general rules — never walkthroughs, routes, or coordinates). Rewards must be general (own deaths/hits, HUD counter changes, novelty/empowerment, teacher judgment of own clips).
+- **H7 Zero LLM at test time.** An LLM may teach during training, with LLM calls per body-hour reported and falling as the agent learns. Every skill claim runs from frozen weights alone, from power-on, with no LLM in the loop and no carried-over LLM labels, notes, or plans.
 
-## The goal
+## Measurement, Evidence & Honesty
 
-One agent that learns to play any video game from the screen, the controller and a text brief, from its own experience. SM64 is
-the test bed. The same code must make sense for a Bloodborne-style boss and for real-time online shooters against humans. The end
-goal is a mind for sim-to-real robots, and a new simulator has no human data; that is why the constraints exist (10-22).
+- **Real-game frozen proof only:** only frozen real-time gameplay rates on real games count (compared against a frozen start baseline / control on new seeds, with denominators and retention reported). Losses, tests, and pretraining metrics are diagnostics, never the claim.
+- **Look at the play:** inspect contact sheets/video before trusting any metric.
+- **Never delete evidence:** keep `runs/`, checkpoints, saves, and `lab/{results,decisions}.jsonl` + `lab/baselines.json` (append-only). Keep diagnostic/surgery tools. Delete dead/brittle code before adding new code.
+- **Think before burning compute:** read `docs/FAILED.md` and saved results first; falsify cheaply before launching long runs.
+- **Honesty:** result first, blunt and concise. Separate fact (with source) from judgement. Say "I don't know" or "this will not work, because..." whenever true. Never agree against the evidence.
 
-**The final bar** (owner 10-03/04, restated 10-20): given enough compute, the same code takes all 120 SM64 stars, bosses
-included. Its learned state accumulates throughout: one network resumed and never re-initialised, a game save that persists,
-the thinker's own notebook. Intelligence means speed of learning: how fast competence rises with the agent's own play, against a
-frozen copy of itself. Stars are the final exam. A star the agent earns stays in the objective it learns from. A star is never
-the primary of an A/B while its rate cannot be measured.
+## Workstation & Hygiene
 
-## Hard constraints (the owner's; nobody else may relax them)
-
-- **H1 Pixels in, pad out.** Game telemetry (RAM, positions, internal health values, level ids) is for evaluation only. It never
-  becomes an input, a label, a reward, a threshold, an automatic checkpoint promotion or a data weight.
-  - Health and counters read from the screen are the agent's own senses.
-  - Choosing between designs from a sealed frozen evaluation is what evaluation is for.
-  - **Diagnostic oracle arm** (D004). Telemetry may pay one arm, marked `diagnostic: oracle` on its card, to measure whether the
-    learner can improve at all when told the true outcome. Its weights, labels and thresholds are quarantined: they never become
-    an input, label, reward, threshold, baseline or parent of anything else. Its result can answer a question but never passes a
-    rung and never counts as the agent's learning.
-- **H2 Priors yes, human gameplay data no.** Pretrained models are wanted.
-  - No gameplay videos, demonstrations, teleoperation, routes, walkthroughs or replayed action tapes.
-  - No developer-written game solutions: per-star text, coordinates, hand-tuned skills.
-  - A pretrained model trained mainly on human gameplay or teleoperation counts as human gameplay data ("forbidden forever",
-    10-22): VPT, SIMA-style models, NitroGen, gameplay-video world models, robot VLAs.
-- **H3 Learn from own experience.** Allowed:
-  - own replay;
-  - imagination inside its own world model, starting from any remembered moment (09-28);
-  - the thinker's own notes, prompts and code written in its harness from its own play, kept across runs (09-20, 10-16).
-  - **Do not handicap the thinker** (D009). It may write and run any notes, prompts and code from its own play.
-  - **A controller the thinker writes is a tool, not the agent's learning** (D005). It fits one scenario or star, while the same
-    system has to play the whole game and other games. It never passes a rung by itself. It counts only once what it does has
-    been learned into the shared controller's weights, and that skill then works where no thinker-written controller exists:
-    a withheld instance, another course, another game. Every result reports thinker-written code on and off.
-- **H4 No restores and no placement.** No savestate or emulator restore of any kind, even in training, even of states the agent
-  reached itself. No placement either: WARP, SETPOS, `binaries/diag`, not even as a diagnostic (10-19 "never place Mario"; 10-22
-  no placed starts, not even for training). Only natural deaths, respawns and game restarts. A placement needs his
-  "override: <reason>".
-- **H5 Real time.** The trained agent emits a pad at 10 Hz or faster and never waits for a slow model.
-  - SM64 training may run faster than real time in lock-step.
-  - Nothing in the architecture may depend on stepping the game: online games give real-time experience only.
-  - A result counts only from frozen play paced in real time on the real-time fleet, with frame-to-pad latency reported.
-- **H6 Same code for every game.** No per-game, per-course or per-star logic. Per game there is an adapter (frames in, pad out)
-  and a text brief, nothing else (09-20, 09-28). The brief is as detailed about the game as possible (D008): everything the
-  game's manual and its own screens tell a player. That covers the goal, the controls and full move set, what the HUD shows,
-  items, the kinds of enemies and how they behave in general, and rules that hold on every level. It never contains a
-  walkthrough, a route, coordinates, or how to get a particular star (H2, D010).
-- **H7 The trained agent plays without any LLM** (D054, 11-05). An LLM such as Terra may teach during training: its ratings,
-  checks, plans and picks may train the agent's own weights. The trained agent never needs it. Every claim of the agent's skill
-  is read from its frozen weights, from power-on, with no LLM in the loop and nothing carried over from training that holds an
-  LLM's labels (notes, plans, picked or labelled spots). The same trained network must take every star and beat the game alone.
-  The agent learns from the LLM and does not copy or lean on it: every training card reports LLM calls per body-hour, and they
-  must fall as the agent learns.
-
-**Rewards may be general** (10-22): own deaths and hits, HUD counter changes, contact, novelty, the thinker's judgement of its own
-clips. A reward that names a game, object, place or star is per-game logic (H6). Test every hand-set piece: with 100x compute,
-does it improve by itself (10-04)?
-
-## The core problem
-
-From its own play, without restores, the agent must:
-1. produce precise acts it was never shown;
-2. sense their outcome itself, at the act's time scale (0.1-5 s);
-3. make attempts cheap: get back to a situation and survive there;
-4. credit the action that caused an outcome, and keep what it learned.
-
-The loop try -> sense -> credit -> change has closed only for events that happen often and that the agent senses itself (the
-walk to the castle and the course, coins, leaving water). One star, 'Behind Chain Chomp's Gate', has been taken by frozen
-weights with no LLM (R407, R410, R424); there is no second star. A learner can only make cheaper what has already happened:
-the open problem is the first success at each new thing, and then learning from it faster than the teacher could teach it.
-Building scaffolding around the learner instead of improving the learner is the failure to avoid.
-
-## How progress is measured
-
-Only learning-speed curves count: a gameplay rate that rises with the agent's own experience, beside a frozen copy and a
-shuffled control, on new seeds.
-- Each point is a frozen checkpoint of the learning arm. Training-time rates are diagnostics.
-- Report the rate's denominator (attempts, time alive, distance), so a curve cannot rise by changing exposure.
-- Report one earlier skill's rate as a retention check.
-- Run the thinker on and off whenever it can act on the primary; the claim is the off arm (H7).
-- Losses, AUCs, green tests and review verdicts are diagnostics, never the claim.
-- Look at the play (contact sheets) before believing a number.
-- **No toy examples** (owner, D028/D030). Learning is tested and judged only on SM64 itself, never on a synthetic or toy task,
-  and no agent writes a toy or synthetic learning test. Deterministic plumbing checks on fake frames that never judge learning
-  (replay rows, saves, process wiring) are allowed.
-
-## Evidence
-
-Never delete evidence or learned state: `runs/`, checkpoints, replays, saves and the ledgers stay. Code, branches and venvs
-may go. Baselines in `lab/baselines.json` are kept and scored beside every new system.
-
-## Our own failure modes (every agent, including reviewers)
-
-- **Artefacts instead of evidence.** When an experiment returns nothing, the next deliverable is a better-sized experiment, not
-  more code.
-- **Tests that confirm the author.** Write tests from the falsifier. Some test must fail when a known bug class is injected:
-  an off-by-one, a shortcut to the present, a mask on the decisive action.
-- **Launching before tracing one example** end to end: observation, executed pad, outcome, stored row, update, changed choice.
-- **Supplying the hard part from our own knowledge of SM64** (routes, constants, hand skills). That is the agent's job, not ours.
-- **Telemetry leaking in** through labels, thresholds, selection or data weighting.
-- **Overclaiming, and agreeing with the owner's mood against the evidence.** Report what the numbers say, nulls first.
-- **Re-inventing measured ideas after losing context.** `grep` `docs/FAILED.md` and `lab/results.jsonl` first.
-- **Calling something built before its critical path has run once** on the exact command.
-
-## Honesty
-
-We are one team. Say "I don't know" and "this will not work, because ..." when true. Separate fact (with a source) from judgement.
-Give the result before the explanation. Disagreement with the owner, with another agent or with this charter is expected: argue it
-with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `lab/results.jsonl`.
-
-**Tooling.** Linux workstation (Ubuntu 24.04, EPYC 9575F, 128 GB, no display). Two RTX 4090s at CUDA indices 0 and 1, and an RTX
-PRO 5000 72 GB at index 2. Python is `~/venvs/gpu/bin/python` (3.12, torch 2.14 cu130); use bash. The game renders headless through
-EGL on the GPU each env is given (`--gpus` takes CUDA indices, round-robin over envs), so the fleet can live on the PRO 5000 while
-the 4090s learn. The thinker is the Codex CLI at `~/.local/bin/codex` (app-server protocol; the owner logs it in).
-- Do not run timing measurements beside a live run.
-- Kill only processes you started, by PID. Never `pkill -f`. Never `git stash` in a tree another
-  agent is editing.
-- Launch multiprocessing code from a `.py` file (the fleet uses spawn).
-- `rg` is unavailable.
-- Code is small and direct: delete before adding, no comments or docstrings.
-- Commit with the box's git identity. The owner pushes.
-
-## Where things are
-
-- `docs/STATE.md`: where the work stands and how to run things. Read it first. `docs/FAILED.md`: every failed idea with
-  its number, the prior-art corpus; `grep` it before proposing anything.
-- `lab/results.jsonl`, `lab/decisions.jsonl`, `lab/baselines.json`: the record of results (R###), of the owner's
-  decisions (D###) and of the frozen baselines. Append to them; never rewrite them.
-- `runs/` is untracked working data and is never deleted (checkpoints, replays, saves, films): `runs/core` holds the
-  lineage's senses, saves and baselines, `runs/lab/<card>/` every experiment since 10-25.
-- Code, one line a part. What each part does in detail and how it came to be is in this file at commit 9afd76da, in
-  `docs/STATE.md` and in the git history; read a file whole before relying on it.
-  - `couch/adapter`: the SM64 lock-step and real-time fleets, the ViZDoom fleet and `make(game, ...)`. Per game there is an
-    adapter and `couch/configs/<game>.yaml` (the brief and the senses), nothing else (H6). `couch/adapter/sm64_senses.py` is
-    everything One knows of SM64.
-  - `couch/perception/encoder.py`: the frozen DINOv3 eyes. `couch/agent/hud.py`: the screen readers. `couch/agent/replay.py`:
-    frame tokens. `couch/agent/climb.py`: the death sense.
-  - `couch/agent/one.py`: One, the network and every loss that trains it. `scripts/one.py`: actors (`--pool`), frozen exams
-    (`--frozen 1`, `--rt 1`) and the learner (`--learn 1`). `couch/tests/test_one_sm64.py`: the whole loop on the real game
-    (`COUCH_LIVE=1`).
-  - Added on branch `neon-v4` from 11-26 (One-v6, One-v7), each behind a flag that `scripts/train.sh` passes:
-    `couch/agent/search.py` (`--search`, `--plan`: a look-ahead over the world model's roll), `couch/agent/pref.py`
-    (`--pref-ens`: an ensemble that scores states from the teacher's pairwise preferences), `couch/agent/quasimetric.py`
-    (`--quasimetric`), `couch/agent/agency.py` (`--agency`), `couch/agent/spatial.py` (`--spatial`). What the flags as
-    run never reached was deleted on 11-29 (13e4b0c9, `couch/agent/frontier.py` among it; shown bit-exact on the as-run path).
-  - `scripts/train.sh` and `scripts/exam.sh`: a training run and the King exam, as run. `CONTROL=n` adds frozen actors of the
-    start net; `PROBE=1` adds `RUN/P0`, the learning net played as a control plays and kept out of the pool: read P0 beside
-    C0 before believing a learning actor. `scripts/one_surgery.py`: what a run changed; `train.sh` runs it.
-  - `scripts/coach.py`: the teacher, gpt-6.2-astra through `couch/agent/s2.py`: the goal's ladder of places, placed frames,
-    confirmed frontier clips, pairwise preferences and visual hints (`advise`; learning actors lean on them with `--hints 1`,
-    passed through `ACTOR_ARGS`). Its stores are under `runs/core/one/`.
-  - Reads (telemetry, evaluation only): `scripts/summit.py`, `scripts/state_read.py`, `scripts/frozen_read.py`,
-    `scripts/post_read.py`, `scripts/climb_read.py`, `scripts/ladder.py`, `scripts/landings.py`; `scripts/film.py` makes
-    contact sheets.
-- Old code and notes: tags `intent-2026-11-22`, `pre-unify-2026-11-21`, `pre-cleanup-2026-11-11`, `pre-trim-2026-09-28`,
-  `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`, `pre-one-2026-10-03`, `pre-replay-2026-10-03`; branches
-  `kept-noise` and `fusion`.
-- Game binary: `binaries/sm64.us.strict` with `manifest.json`, built by `scripts/build_sm64.sh` from `extern/sm64-port`
-  (branch `codex/dxgi-render-device`, commits on this box only). `binaries/diag` (WARP/SETPOS) is excluded by H4.
+- Ubuntu 24.04, EPYC 9575F, 128 GB RAM, headless EGL. GPUs: `0` RTX 4090 (24 GB), `1` RTX 4090 (24 GB), `2` RTX PRO 5000 (72 GB).
+- Python: `~/venvs/gpu/bin/python` (3.12, PyTorch cu130). Codex CLI: `~/.local/bin/codex`. `rg` is unavailable.
+- Never run timing benchmarks beside live runs. Kill only processes you started by PID (never `pkill -f`). Never `git stash` over another agent's work. Launch multiprocessing from `.py` files (spawn).
+- Keep code small, direct, and clean (no unnecessary comments or docstrings). Commit with the box's git identity; the owner pushes.
