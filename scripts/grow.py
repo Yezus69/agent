@@ -164,6 +164,8 @@ class Replay:
         if self.job is not None and not self.job.is_alive() and self.ready is not None:
             self._load()
             self.job = None
+        if self.job is not None and not self.job.is_alive():
+            self.job = None  # the last _prepare found no shard to load (every shard resident): look again
         if self.job is None:
             self.job = threading.Thread(target=self._prepare, daemon=True)
             self.job.start()
@@ -371,7 +373,7 @@ def main():
     c.add_argument("--worlds", type=int, default=64)
     c.add_argument("--chunk", type=int, default=8)
     c.add_argument("--seed", type=int, default=0)
-    c.add_argument("--bindings", choices=("mixed", "canonical", "random"), default="random")
+    c.add_argument("--bindings", choices=("mixed", "canonical", "random", "family", "diagonal"), default="random")
     c.add_argument("--episodes", default="0.75:48-96,0.25:256-640")
     c.add_argument("--hold", type=float, default=8.0)
     c.add_argument("--still-every", type=int, default=4)

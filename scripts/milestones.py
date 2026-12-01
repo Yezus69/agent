@@ -1703,6 +1703,609 @@ def cmd_curve(a):
     print("\n".join(lines))
 
 
+# ---------------------------------------------------------------- Proc3D v2 (B2 day 1): babble sheet, held-out worlds, M1/M2 grading, watcher
+
+FN_LETTERS = "JI<>[]DP"  # jump interact cam_left cam_right strafe_left strafe_right dash pause (proc3d_world.FUNCS order)
+
+
+def v2_enc_view(frames):
+    x = F.interpolate(frames.permute(0, 3, 1, 2).float(), (256, 256), mode="bilinear", align_corners=False)
+    return x.clamp(0, 255).round().byte().permute(0, 2, 3, 1)
+
+
+def v2_world_text(env, w):
+    from couch.sim.proc3d_world import ABILITIES, CAMS
+    off = "".join(a[0] for a, c in zip(ABILITIES, env.can[w].tolist()) if not c)
+    return (f"{CAMS[int(env.cam_kind[w])]} {'tank' if int(env.ctrl_mode[w]) else 'camrel'} rot{math.degrees(float(env.stick_rot[w])):.0f}"
+            f"{' mir' if float(env.mirror[w]) < 0 else ''} lat{int(env.latency[w])} life{int(env.ep_len[w])} lives{int(env.lives[w])}{' off:' + off if off else ''}")
+
+
+def v2_buttons(env, w, pad):
+    inv = {int(b): FN_LETTERS[f] for f, b in enumerate(env.btn_fn[w].tolist()) if bool(env.fn_on[w, f])}
+    return "".join(inv.get(j, "x") for j in range(pad.shape[-1] - 1) if int(pad[w, 1 + j]))
+
+
+@torch.no_grad()
+def cmd_babble2(a):
+    from couch.sim import worlds
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for b in ("canonical", "random"):
+        sim = worlds.make(8, str(dev), a.seed, bindings=b, episodes=a.episodes)
+        env, bab = sim.env, Babble(8, 9, 8.0, dev, a.seed + 1)
+        frames, first = sim.reset()
+        tiles, label = [[] for _ in range(8)], [v2_world_text(env, w) for w in range(8)]
+        p0 = env.pos.clone()
+        for t in range(64):
+            pad, fresh = bab(first)
+            if t % 8 == 0:
+                img = v2_enc_view(frames).cpu().numpy()
+                for w in range(8):
+                    im = np.ascontiguousarray(img[w])
+                    if bool(first[w]) and t > 0:
+                        cv2.rectangle(im, (0, 0), (255, 255), (255, 0, 0), 6)
+                        label[w] += f" | t{t}: " + v2_world_text(env, w)
+                    arrow(im, stick_vec(int(pad[w, 0])), (0, 255, 0), 60, 3)
+                    flags = " ".join(n for n, v in (("PAUSED", env.paused[w]), ("FADE", env.fade_t[w] > 0), ("BLK", env.blocked[w])) if bool(v))
+                    text(im, f"t{t} s{int(pad[w, 0])} {v2_buttons(env, w, pad)}{' F' if bool(fresh[w]) else ''}", 14, sc=0.5)
+                    text(im, f"{flags} d{float((env.pos[w] - p0[w]).norm()):.1f}m", 250, sc=0.5)
+                    tiles[w].append(im)
+            p0 = torch.where(first[:, None], env.pos, p0)
+            frames, first = sim.step(pad)
+        rows = []
+        for w in range(8):
+            hdr = np.full((22, 8 * 260, 3), 30, np.uint8)
+            text(hdr, f"world {w}: {label[w]}", 16, sc=0.5)
+            rows += [hdr, np.concatenate([np.pad(x, ((2, 2), (2, 2), (0, 0))) for x in tiles[w]], 1)]
+        cv2.imwrite(str(out / f"sheet_babble_v2_{b}.jpg"), cv2.cvtColor(np.concatenate(rows, 0), cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    n, T = a.worlds, a.ticks
+    sim = worlds.make(n, str(dev), a.seed + 7, bindings="family", episodes=a.episodes, hw=32)
+    env, bab = sim.env, Babble(n, 9, 8.0, dev, a.seed + 8)
+    frames, first = sim.reset()
+    rec = {k: np.zeros((n, T), np.float32) for k in ("paused", "fade", "ctl", "moved", "blocked", "first", "life", "pit", "toggle", "death", "fall")}
+    for t in range(T):
+        pos, yaw, cam, paused, fade = env.pos.clone(), env.yaw.clone(), env.cam_yaw.clone(), env.paused.clone(), env.fade_t.clone()
+        life = env.ep_len.clone()
+        pad, _ = bab(first)
+        rec["first"][:, t] = first.cpu().numpy()
+        frames, first = sim.step(pad)
+        tl = env.telem()
+        ang = lambda x, y: torch.rad2deg((x - y + math.pi) % (2 * math.pi) - math.pi).abs()
+        mv = ((env.pos[:, ::2] - pos[:, ::2]).norm(dim=-1) > 0.02) | (ang(env.yaw, yaw) > 0.5) | (ang(env.cam_yaw, cam) > 0.5)
+        for k, v in (("paused", paused), ("fade", fade > 0), ("ctl", ~paused & (fade == 0)), ("moved", ~paused & (fade == 0) & mv & ~first),
+                     ("blocked", tl["blocked"]), ("life", life), ("pit", pos[:, 1] < -0.1), ("toggle", tl["events"]["pause"]),
+                     ("death", tl["events"]["death"]), ("fall", tl["events"]["fall"])):
+            rec[k][:, t] = v.float().cpu().numpy()
+    lives = []
+    for w in range(n):
+        st = list(np.nonzero(rec["first"][w])[0]) + [T]
+        for s0, s1 in zip(st[:-1], st[1:]):
+            if s1 == T and s1 - s0 < rec["life"][w, s0]:
+                continue
+            lives.append({k: float(rec[k][w, s0:s1].mean()) for k in ("paused", "fade", "ctl", "moved", "blocked", "pit")} |
+                         {"len": int(s1 - s0), "designed": int(rec["life"][w, s0]), "toggles": int(rec["toggle"][w, s0:s1].sum()),
+                          "deaths": int(rec["death"][w, s0:s1].sum()), "falls": int(rec["fall"][w, s0:s1].sum())})
+    res = {"worlds": n, "ticks": T, "bindings": "family", "episodes": a.episodes, "complete_lives": len(lives),
+           "definition": "per tick, telemetry (evaluation only): paused; fade (death/fall fade-out); ctl = not paused and not fading; moved = ctl and the avatar moved > 2 cm "
+                         "in xz or its yaw or the camera yaw turned > 0.5 deg between this frame and the next; blocked = the sim's own flag; pit = avatar below the floor"}
+    for name, sel in (("all_lives", lambda r: True), ("short_48_96", lambda r: r["designed"] <= 96), ("long_256_640", lambda r: r["designed"] >= 256)):
+        L = [r for r in lives if sel(r)]
+        if not L:
+            continue
+        wt = np.array([r["len"] for r in L], float)
+        res[name] = {"lives": len(L), "ticks": int(wt.sum()), **{f"tick_share_{k}": float(np.average([r[k] for r in L], weights=wt)) for k in ("paused", "fade", "ctl", "moved", "blocked", "pit")},
+                     "lives_with_moved_below_half": float(np.mean([r["moved"] < 0.5 for r in L])), "lives_paused_over_half": float(np.mean([r["paused"] > 0.5 for r in L])),
+                     "pause_toggles_per_100_ticks": float(100 * sum(r["toggles"] for r in L) / wt.sum()), "deaths_per_life": float(np.mean([r["deaths"] for r in L])),
+                     "falls_per_life": float(np.mean([r["falls"] for r in L])), "ended_before_designed": float(np.mean([r["len"] < r["designed"] for r in L]))}
+    jdump(out / "babble_v2_stats.json", res)
+    print(json.dumps(res, indent=1), flush=True)
+
+
+V2_CLASSES = ("canonical", "random", "diagonal")
+
+
+@torch.no_grad()
+def encode_v2(dev, model, out, cls, seed, n, T, n_small, still_every=4, nb=9):
+    from couch.sim import worlds
+    sim = worlds.make(n, str(dev), seed, bindings=cls, episodes=f"1:{T + 1}-{T + 1}")
+    env = sim.env
+    eye = Eye(dev, n_streams=n, graph=False, chunk=32, model=model)
+    mm = {k: np.lib.format.open_memmap(out / f"{cls}_{k}.npy", "w+", np.float32, shp) for k, shp in
+          (("X", (n, T, 64, 256)), ("D", (n, T, 16, 256)), ("S", (n, T // still_every, 64, 256)))}
+    bab = Babble(n, nb, 8.0, dev, seed + 1)
+    rec = {k: np.zeros((n, T) + s, np.float32) for k, s in (("pos", (3,)), ("yaw", ()), ("cam_yaw", ()), ("paused", ()), ("fade", ()), ("blocked", ()))}
+    pads, prev, fresh, first_ = (np.zeros((n, T, 1 + nb), np.int16), np.zeros((n, T, 1 + nb), np.int16), np.zeros((n, T), bool), np.zeros((n, T), bool))
+    small = np.zeros((min(n_small, n), T, 96, 128, 3), np.uint8)
+    seg_w = []
+    neutral = torch.zeros(n, 1 + nb, dtype=torch.long, device=dev)
+    neutral[:, 0] = NEUTRAL
+    frames, first = sim.reset()
+    last = neutral.clone()
+    seg = np.zeros((n, T), np.int64)
+    nseg = np.arange(n)
+    t0 = time.time()
+    for t in range(T):
+        if bool(first.any()):
+            eye.refill |= first
+            tw = env.telem()["world"]
+            for w in first.nonzero().squeeze(1).tolist():
+                if t > 0:
+                    nseg[w] = n + len(seg_w)
+                seg_w.append({"stream": int(nseg[w]), "t0": t, **{k: tw[k][w].cpu().numpy() for k in ("stick_rot", "mirror", "ctrl_mode", "cam_kind", "can", "latency",
+                                                                                                    "box_lo", "box_hi", "box_on", "arena", "lives", "seed_w")}})
+        seg[:, t] = nseg
+        X, D, _ = raw_clip(eye, frames)
+        mm["X"][:, t], mm["D"][:, t] = X.cpu().numpy(), D.cpu().numpy()
+        if t % still_every == 0:
+            mm["S"][:, t // still_every] = raw_still(eye, frames)[0].cpu().numpy()
+        small[:, t] = F.interpolate(frames[:len(small)].permute(0, 3, 1, 2).float(), (96, 128), mode="area").round().byte().permute(0, 2, 3, 1).cpu().numpy()
+        tl = env.telem()
+        for k in ("pos", "yaw", "cam_yaw", "paused", "fade", "blocked"):
+            rec[k][:, t] = tl[k].float().cpu().numpy()
+        pad, fr = bab(first)
+        pv = torch.where(first[:, None], neutral, last)
+        pads[:, t], prev[:, t], fresh[:, t], first_[:, t] = pad.cpu().numpy(), pv.cpu().numpy(), fr.cpu().numpy(), first.cpu().numpy()
+        frames, first = sim.step(pad)
+        last = pad
+        if t % 64 == 0:
+            print(f"[enc2 {cls}] {t}/{T} {time.time() - t0:.0f}s", flush=True)
+    for v in mm.values():
+        v.flush()
+    segs = {k: np.stack([s[k] for s in seg_w]) for k in seg_w[0]}
+    np.savez(out / f"{cls}_meta.npz", pad=pads, prev=prev, fresh=fresh, first=first_, seg=seg, small=small, still_every=still_every,
+             **rec, **{f"seg_{k}": v for k, v in segs.items()})
+    print(f"[enc2 {cls}] done {time.time() - t0:.0f}s segments {len(seg_w)}", flush=True)
+
+
+def cmd_encode2(a):
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    from transformers import VJEPA2Model
+    from couch.brain.perception import NAME
+    model = VJEPA2Model.from_pretrained(NAME, dtype=torch.float32, attn_implementation="sdpa").to(dev, torch.bfloat16).eval().requires_grad_(False)
+    for k, cls in enumerate(V2_CLASSES):
+        encode_v2(dev, model, out, cls, a.seed + 100 * k, a.worlds, a.ticks, a.n_small)
+    (out / "ENC2_DONE").write_text(time.strftime("%H:%M:%S"))
+
+
+# corrected M1 for v2 status lines (orchestrator 2026-12-01 15:45): distinct-candidate chance, a dedicated rng for the "other"
+# alternatives, the hold-preserving time-shift arm, the mean of W's predictions over the alternatives as the blind control
+
+def make_alts2(pads, rows, H, seed, group=None, far=16, n_other=3):
+    rng = np.random.default_rng(seed)
+    maps = cellmaps()
+    N, Tn = len(rows), pads.shape[1]
+    s, t = rows[:, 0], rows[:, 1]
+    ex = pads[s[:, None], t[:, None] + np.arange(H)].astype(np.int64)
+    out = np.repeat(ex[:, None], 5 + n_other, 1)
+    for k, m in enumerate(maps.values()):
+        out[:, k + 1, :, 0] = m[ex[..., 0]]
+    matched = np.zeros(N, bool)
+    cand = np.arange(Tn - H + 1)
+    for i in range(N):
+        ok = np.abs(cand - t[i]) >= far
+        if group is not None:
+            ok &= (group[s[i], cand] == group[s[i], t[i]]) & (group[s[i], cand + H - 1] == group[s[i], t[i]])
+        c0 = pads[s[i], cand, 0]
+        pref = ok & (RING[c0] == RING[ex[i, 0, 0]]) & (SECTOR[c0] != SECTOR[ex[i, 0, 0]])
+        have, got = [out[i, k] for k in range(5)], 0
+        for q, pool_ in enumerate((np.nonzero(pref)[0], np.nonzero(ok & ~pref)[0])):
+            for j in rng.permutation(pool_):
+                if got == n_other:
+                    break
+                w = pads[s[i], cand[j] + np.arange(H)].astype(np.int64)
+                if not any(identical(w, h).all() for h in have):
+                    out[i, 5 + got] = w
+                    have.append(w)
+                    got += 1
+            if q == 0:
+                matched[i] = got == n_other
+    valid = np.ones(out.shape[:2], bool)
+    for k in range(1, out.shape[1]):
+        valid[:, k] = ~np.stack([identical(out[:, k], out[:, j]).all(-1) for j in range(k)], 1).any(1)
+    return out, valid, matched
+
+
+@torch.no_grad()
+def window_states2(brain, Xn, Dn, prev, rows, c, mode, rng):
+    dev, hs, ss, ms, vs = Xn.device, [], [], [], []
+    bs = int(max(8, min(256, 1536 // c)))
+    ar = np.arange(c)
+    for i in range(0, len(rows), bs):
+        r = rows[i:i + bs]
+        idx = r[:, 1:2] - c + 1 + ar[None]
+        valid = idx >= 0
+        idc = np.maximum(idx, 0)
+        pw = prev[r[:, :1], idc].astype(np.int64)
+        for j in range(len(r)) if mode != "plain" else ():
+            v = np.nonzero(valid[j, :-1])[0]
+            if mode == "scramble":
+                pw[j, v] = pw[j, rng.permutation(v)]
+            elif len(v) >= 33:
+                pw[j, v] = pw[j, np.roll(v, int(rng.integers(16, len(v) - 16)))]
+        S_, I_ = torch.as_tensor(r[:, :1], device=dev), torch.as_tensor(idc, device=dev)
+        st = torch.as_tensor(np.where(valid, 0, -1), device=dev)
+        o = brain(Xn[S_, I_].float(), Dn[S_, I_].float(), torch.as_tensor(pw, device=dev), st, mem=brain.w_mem is not None)
+        hs.append(o[0][:, -1])
+        ss.append(o[1][:, -1])
+        if brain.w_mem is not None:
+            m, v = brain.window(o[2], st, torch.arange(len(r), device=dev), torch.full((len(r),), c - 1, device=dev))
+            ms.append(m.half())
+            vs.append(v)
+    return torch.cat(hs), torch.cat(ss), ((torch.cat(ms), torch.cat(vs)) if ms else None)
+
+
+def m1_dataset2(brain, Xn, Dn, pads, prev, rows, cl, H, seed, group=None, arms=("c64", "c1", "scr64", "shift64")):
+    s, t = rows[:, 0], rows[:, 1]
+    dev = Xn.device
+    S_, T_ = torch.as_tensor(s, device=dev), torch.as_tensor(t, device=dev)
+    y0 = brain.targets(Xn[S_, T_].float(), Dn[S_, T_].float())
+    yH = brain.targets(Xn[S_, T_ + H].float(), Dn[S_, T_ + H].float())
+    cands, valid, matched = make_alts2(pads, rows, H, seed, group)
+    res = {}
+    for k, name in enumerate(arms):
+        mode = "scramble" if name.startswith("scr") else "shift" if name.startswith("shift") else "plain"
+        c = int("".join(ch for ch in name if ch.isdigit()))
+        h, sl, mem = window_states2(brain, Xn, Dn, prev, rows, c, mode, np.random.default_rng(seed + 10 + k))
+        sc, l1, lmean = predict_k(brain, h, sl, y0, yH, cands, valid, mem)
+        res[name] = sc
+        if name == arms[0]:
+            l1x, lm = l1[:, 0], lmean
+    copy = np.stack([(y0[q] - yH[q]).float().abs().mean((-2, -1)).cpu().numpy() for q in range(2)], 1)
+    pref = {name: np.where(valid[..., None], sc, -np.inf).argmax(1) for name, sc in res.items()}
+    return {"rows": rows, "cl": cl, "cands": cands, "valid": valid, "matched": matched, "scores": res, "pref": pref, "l1_exec": l1x, "l1_meanalt": lm,
+            "l1_copy": copy}
+
+
+def m1_summary2(d, subsets, full="c64"):
+    out = {}
+    chance = 1.0 / d["valid"].sum(1)
+    for sub, m in subsets.items():
+        if m.sum() == 0:
+            out[sub] = {"n": 0}
+            continue
+        cl = d["cl"][m]
+        r = {"n": int(m.sum()), "clusters": int(len(np.unique(cl))), "chance_distinct": float(chance[m].mean()),
+             "alts_ring_matched_frac": float(d["matched"][m].mean())}
+        for q, part in enumerate(("layout", "motion")):
+            w = {a: strict_win(sc[m][..., q:q + 1], d["valid"][m])[:, 0] for a, sc in d["scores"].items()}
+            pr = {a: {"acc": boot(cl, w[a]), "minus_chance": boot(cl, w[a], chance[m])} for a in w}
+            for a in w:
+                if a != full:
+                    pr[f"{full}_minus_{a}"] = boot(cl, w[full], w[a])
+            ex, cp, ma = d["l1_exec"][m, q], d["l1_copy"][m, q], d["l1_meanalt"][m, q]
+            pr["pred_l1_H"] = {"W_exec": boot(cl, ex), "copy": boot(cl, cp), "blind_mean_of_alts": boot(cl, ma), "W_minus_copy": boot(cl, ex, cp),
+                               "W_minus_blind_mean_of_alts": boot(cl, ex, ma)}
+            r[part] = pr
+        out[sub] = r
+    return out
+
+
+def full_window_rows(fresh, pad, prev, seg, H, c=64):
+    sec, psec = SECTOR[pad[..., 0]], SECTOR[prev[..., 0]]
+    S, T = sec.shape
+    ok = fresh & (sec != psec) & (sec != 8)
+    ok[:, :c - 1] = False
+    ok[:, T - H:] = False
+    ok[:, c - 1:T - H] &= (seg[:, :T - H - c + 1] == seg[:, c - 1:T - H]) & (seg[:, c - 1:T - H] == seg[:, c - 1 + H:])
+    return np.argwhere(ok)
+
+
+def v2_sim_m1(brain, eye, dev, H, enc, seed=11, classes=V2_CLASSES):
+    n0 = float(eye.get("n0", 1.0))
+    out, preds = {}, {}
+    for cls in classes:
+        sm = dict(np.load(enc / f"{cls}_meta.npz"))
+        Xn = normed(np.load(enc / f"{cls}_X.npy", mmap_mode="r"), eye["prior"]["x"], n0, dev, first=sm["first"])
+        Dn = normed(np.load(enc / f"{cls}_D.npy", mmap_mode="r"), eye["prior"]["d"], n0, dev, first=sm["first"])
+        rows = full_window_rows(sm["fresh"], sm["pad"].astype(np.int64), sm["prev"].astype(np.int64), sm["seg"], H)
+        s, t = rows[:, 0], rows[:, 1]
+        d = m1_dataset2(brain, Xn, Dn, sm["pad"].astype(np.int64), sm["prev"].astype(np.int64), rows, sm["seg"][s, t], H, seed, sm["seg"])
+        key = {int(k): i for i, k in enumerate(sm["seg_stream"])}
+        si = np.array([key[int(x)] for x in sm["seg"][s, t]])
+        live = (sm["paused"][s, t] == 0) & (sm["paused"][s, t + H] == 0) & (sm["fade"][s, t] == 0) & (sm["fade"][s, t + H] == 0)
+        path = np.linalg.norm(np.diff(sm["pos"][..., ::2], axis=1), axis=-1)
+        cs = np.concatenate([np.zeros((path.shape[0], 1)), np.cumsum(path, 1)], 1)
+        dyaw = np.degrees(np.abs((sm["cam_yaw"][s, t + H] - sm["cam_yaw"][s, t] + np.pi) % (2 * np.pi) - np.pi))
+        moved = (cs[s, t + H] - cs[s, t] > 0.5) | (dyaw > 10)
+        tank = sm["seg_ctrl_mode"][si] == 1
+        out[cls] = m1_summary2(d, {"all": np.ones(len(rows), bool), "live": live, "moved": moved, "tank": tank, "camrel": ~tank,
+                                   "first_person": sm["seg_cam_kind"][si] == 0, "third_person": sm["seg_cam_kind"][si] > 0})
+        preds[cls] = d
+        del Xn, Dn
+        torch.cuda.empty_cache()
+    return out, preds
+
+
+def v2_real_m1(brain, eye, dev, H, seed=12):
+    n0 = float(eye.get("n0", 1.0))
+    out = {}
+    for g in ("sm64", "doom"):
+        meta = dict(np.load(OUT / f"real_{g}_meta.npz"))
+        pad = meta["pad"].astype(np.int64)
+        Xn = normed(np.load(OUT / f"real_{g}_X.npy", mmap_mode="r"), eye["prior"]["x"], n0, dev)
+        Dn = normed(np.load(OUT / f"real_{g}_D.npy", mmap_mode="r"), eye["prior"]["d"], n0, dev)
+        mk = real_masks(meta, g, 5)
+        rows = np.argwhere(mk["prim"])
+        group = meta["t_level"].astype(np.int64) if g == "sm64" else (meta["t_dead"] == 0).astype(np.int64)
+        d = m1_dataset2(brain, Xn, Dn, pad, real_prev(pad), rows, rows[:, 0], H, seed, group)
+        out[g] = m1_summary2(d, {"prim": np.ones(len(rows), bool)})
+        del Xn, Dn
+        torch.cuda.empty_cache()
+    return out
+
+
+def stored_sets(card, train_shards=("a0_000000", "a0_000001")):
+    from couch.sim import worlds
+    D = Path(card) / "data"
+    sets = {}
+    for name, d, shard_names in (("train", D / "main", train_shards), *[(f"heldout_{c}", D / f"heldout_{c}", None) for c in ("canon", "random", "diagonal")]):
+        names = list(shard_names) if shard_names else sorted(p.name[:-3] for p in d.glob("*.ok"))
+        if not names or not all((d / f"{nm}.ok").exists() for nm in names):
+            continue
+        sets[name] = {k: np.concatenate([np.load(d / f"{nm}_{k}.npy", mmap_mode="r") for nm in names], 0) for k in ("X", "D", "pad", "prev", "fresh", "first", "stream")}
+    if "train" in sets:
+        meta = json.loads(next((D / "main").glob("actor0_*.json")).read_text())
+        w = worlds.Worlds(meta["worlds"], "cpu", meta["seed"], meta["bindings"], meta["episodes"], 8, meta["n_buttons"])
+        first = np.concatenate([np.load(D / "main" / f"{nm}_first.npy") for nm in train_shards], 1)
+        stream = np.concatenate([np.load(D / "main" / f"{nm}_stream.npy") for nm in train_shards], 1)
+        kind = {}
+        for t in range(first.shape[1]):
+            for wi in np.nonzero(first[:, t])[0]:
+                p = w.sample(torch.tensor([int(wi)]))[0][0]
+                rot, mir = float(p[22]) * 360 - 180, float(p[23]) >= 0.5
+                kind[int(stream[wi, t])] = "canon" if abs(rot) < 1e-3 and not mir else "quarter" if abs(rot / 90 - round(rot / 90)) < 1e-4 else "uniform"
+        sets["train"]["kind"] = kind
+    return sets
+
+
+def v2_stored_m1(brain, dev, H, card, seed=13):
+    out = {}
+    for name, st in stored_sets(card).items():
+        Xn = torch.as_tensor(np.asarray(st["X"]), device=dev)
+        Dn = torch.as_tensor(np.asarray(st["D"]), device=dev)
+        pad, prev = st["pad"].astype(np.int64), st["prev"].astype(np.int64)
+        rows = full_window_rows(st["fresh"], pad, prev, st["stream"], H)
+        if len(rows) == 0:
+            continue
+        cl = st["stream"][rows[:, 0], rows[:, 1]]
+        d = m1_dataset2(brain, Xn, Dn, pad, prev, rows, cl, H, seed, st["stream"], arms=("c64",))
+        subs = {"all": np.ones(len(rows), bool)}
+        if "kind" in st:
+            for k in ("canon", "quarter", "uniform"):
+                subs[k] = np.array([st["kind"].get(int(c)) == k for c in cl])
+        out[name] = m1_summary2(d, subs)
+        del Xn, Dn
+        torch.cuda.empty_cache()
+    return out
+
+
+def pair_classes2(P, yaw, T, close, far, rng, stride, K=3000):
+    # pair_classes on stills taken every `stride` ticks: gaps in ticks
+    iu, ju = np.triu_indices(T, 1)
+    E = np.linalg.norm(P[iu] - P[ju], axis=1)
+    A = np.abs((yaw[iu] - yaw[ju] + 180) % 360 - 180)
+    G = (ju - iu) * stride
+    cl, fr, sv = E < close, E >= far, A <= 20
+    rev = cl & sv & (G >= 100)
+    ex = np.zeros(len(G))
+    w = np.nonzero(rev)[0]
+    for u in np.unique(iu[w]):
+        run = np.maximum.accumulate(np.linalg.norm(P[u:] - P[u], axis=1))
+        m = w[iu[w] == u]
+        ex[m] = run[ju[m] - u]
+    cls = {f"turn_{lo}_{hi}": cl & (A >= lo) & (A < hi) for lo, hi in TURN_BINS}
+    cls.update({"turn_lt60": cl & (A < 60), "a_neg": fr & sv, "f_same": cl & sv, "d_ret": rev & (ex >= far), "d_stay": rev & (ex < far), "d_neg": fr & sv & (G >= 100)})
+    out = {}
+    for k, m in cls.items():
+        w = np.nonzero(m)[0]
+        if len(w) > K:
+            w = np.sort(rng.choice(w, K, replace=False))
+        out[k] = dict(i=iu[w], j=ju[w], gap=G[w], dist=E[w], dyaw=A[w])
+    return out
+
+
+def v2_m2_sim(brain, eye, dev, enc, rng):
+    n0 = float(eye.get("n0", 1.0))
+    res = {}
+    for cls in V2_CLASSES:
+        sm = dict(np.load(enc / f"{cls}_meta.npz"))
+        k = int(sm["still_every"])
+        tk = np.arange(0, sm["seg"].shape[1], k)
+        first = sm["first"][:, tk] | np.concatenate([np.zeros((sm["seg"].shape[0], 1), bool), sm["seg"][:, tk[1:]] != sm["seg"][:, tk[:-1]]], 1)
+        Sn = normed(np.load(enc / f"{cls}_S.npy", mmap_mode="r"), eye["prior"]["s"], n0, dev, first=first)
+        z = place_codes(brain, Sn)
+        del Sn
+        store, tw, sp, cc = {}, [], [], []
+        for s in range(z.shape[0]):
+            seg = sm["seg"][s, tk]
+            for sid in np.unique(seg):
+                ii = np.nonzero(seg == sid)[0]
+                if len(ii) < 10:
+                    continue
+                d = dsym(brain, z[s, torch.as_tensor(ii, device=dev)]).cpu().numpy()
+                dc = calib(brain, d)
+                P = sm["pos"][s, tk[ii]][:, ::2].astype(np.float64)
+                yaw = np.degrees(sm["cam_yaw"][s, tk[ii]]).astype(np.float64)
+                pr = pair_classes2(P, yaw, len(ii), 1.0, 5.0, rng, k)
+                for v in pr.values():
+                    v["sim"] = {"F": -d[v["i"], v["j"]]}
+                    v["dcal"] = dc[v["i"], v["j"]]
+                store[int(sid)] = pr
+                path = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(sm["pos"][s, :, ::2], axis=0), axis=-1))][tk[ii]]
+                j = np.arange(len(ii) - 2)
+                pk, ek = path[j + 2] - path[j], np.linalg.norm(P[j + 2] - P[j], axis=1)
+                ak = np.abs((yaw[j + 2] - yaw[j] + 180) % 360 - 180)
+                tw.append((int(sid), d[j, j + 2], (pk < 0.15) & (ak >= 20), (ek >= 0.25 * 2 * k) & (ak < 10)))
+                cc.append(dc[j, j + 2])
+                iu, ju = np.triu_indices(len(ii), 1)
+                E = np.linalg.norm(P[iu] - P[ju], axis=1)
+                w = np.nonzero(E <= 10.0)[0]
+                rho = spearman(d[iu[w], ju[w]], E[w]) if len(w) >= 10 else float("nan")
+                if np.isfinite(rho):
+                    sp.append((int(sid), rho))
+        U = units_for(store, SIM_TESTS, ["F"])
+        r = {t: cluster_auc(u, ["F"]) for t, u in U.items()}
+        cl = np.concatenate([np.full(len(e[1]), e[0]) for e in tw])
+        dr, tu, wa = (np.concatenate([e[i] for e in tw]) for i in (1, 2, 3))
+        r["turn_vs_walk_k8_raw_ratio"] = boot_ratio(cl, dr, tu, dr, wa) if tu.any() and wa.any() else None
+        r["turn_vs_walk_counts"] = [int(tu.sum()), int(wa.sum())]
+        r["spearman_euclid_le10m"] = boot(np.array([e[0] for e in sp]), np.array([e[1] for e in sp])) if sp else None
+        v = np.concatenate(cc) if cc else np.array([np.nan])
+        r["consec8_median_dcal"] = float(np.nanmedian(v)) if np.isfinite(v).any() else None
+        res[cls] = r
+    return res
+
+
+def v2_status(tag, ck, m1s, m1r, st, m2s, m2r, ref, learn_log):
+    a = lambda e: None if e is None else [round(x, 4) if x is not None else None for x in e]
+    line = {"tag": tag, "minutes": ck.get("minutes"), "minutes_total": ck.get("minutes_total"), "step": ck.get("step"), "ticks_seen": ck.get("ticks_seen"),
+            "lives_seen": ck.get("episodes_seen")}
+    line["train_vs_heldout_c64_motion"] = {f"{n}{'' if s == 'all' else '_' + s}": {"acc": a(r[s]["motion"]["c64"]["acc"]), "chance": round(r[s]["chance_distinct"], 4), "n": r[s]["n"]}
+                                          for n, r in st.items() for s in r if r[s].get("n")}
+    line["m1_v2"] = {}
+    for cls, r in m1s.items():
+        e = r["all"]["motion"]
+        line["m1_v2"][cls] = {"c64": a(e["c64"]["acc"]), "c1": a(e["c1"]["acc"]), "scr64": a(e["scr64"]["acc"]), "shift64": a(e["shift64"]["acc"]),
+                              "chance": round(r["all"]["chance_distinct"], 4), "n": r["all"]["n"], "worlds": r["all"]["clusters"],
+                              "c64_minus_scr64": a(e["c64_minus_scr64"]), "c64_minus_shift64": a(e["c64_minus_shift64"]),
+                              "W_minus_copy": a(e["pred_l1_H"]["W_minus_copy"]), "W_minus_blind_meanalt": a(e["pred_l1_H"]["W_minus_blind_mean_of_alts"]),
+                              "live_c64": a(r["live"]["motion"]["c64"]["acc"]) if r["live"].get("n") else None, "live_n": r["live"]["n"]}
+    line["m1_real"] = {}
+    for g, r in m1r.items():
+        e = r["prim"]["motion"]
+        line["m1_real"][g] = {"c64": a(e["c64"]["acc"]), "scr64": a(e["scr64"]["acc"]), "shift64": a(e["shift64"]["acc"]), "chance": round(r["prim"]["chance_distinct"], 4),
+                              "n": r["prim"]["n"], "c64_minus_scr64": a(e["c64_minus_scr64"]), "c64_minus_shift64": a(e["c64_minus_shift64"]),
+                              "canon_only_ref_run2_c64": a(ref[g]["prim"]["motion"]["c64"]["acc"]) if ref else None}
+    g = lambda r, t: ((r.get(t) or {}).get("F") or {}).get("auc", [None])[0]
+    line["m2_sim"] = {cls: {"cam_ge90": g(r, "cam_turn_90_181"), "cam_0_30": g(r, "cam_turn_0_30"), "cam_30_60": g(r, "cam_turn_30_60"), "cam_60_90": g(r, "cam_turn_60_90"),
+                            "revisit": g(r, "revisit_returned"), "turn_walk_raw": (r["turn_vs_walk_k8_raw_ratio"] or [None])[0],
+                            "spearman_euclid": (r["spearman_euclid_le10m"] or [None])[0], "consec8_dcal": r["consec8_median_dcal"]} for cls, r in m2s.items()}
+    line["m2_real"] = {gm: {t: {"F": (b.get(t) or {}).get("F_auc", [None])[0], "best_frozen": (b.get(t) or {}).get("best_frozen_auc", [None])[0]}
+                            for t in ("cam_turn_90_181", "cam_turn_lt60")} for gm, b in m2r.items() if isinstance(b, dict)}
+    if learn_log:
+        f = lambda k: (learn_log.get(k) or {}).get("cf_acc_motion_H_fresh")
+        line["learner_log"] = {"minutes": learn_log.get("minutes"), "train_worlds_fresh": f("eval_train_worlds"), "heldout_canon_fresh": f("eval_heldout_canon"),
+                               "heldout_random_fresh": f("eval_heldout_random"), "train_batch_total": (learn_log.get("train_batch") or {}).get("total")}
+    return line
+
+
+def grade2(ckpt, tag, dev, card, sheets=True):
+    card = Path(card)
+    enc, d = card / "milestones", card / "milestones" / tag
+    d.mkdir(parents=True, exist_ok=True)
+    brain, eye, ck = load_ckpt(ckpt, dev)
+    H, t0 = brain.H, time.time()
+    info = {k: ck.get(k) for k in ("step", "samples", "minutes", "minutes_total", "ticks_seen", "episodes_seen", "sim", "bindings", "transform", "data", "lineage")}
+    m1s, preds = v2_sim_m1(brain, eye, dev, H, enc)
+    m1r = v2_real_m1(brain, eye, dev, H)
+    st = v2_stored_m1(brain, dev, H, card) if ck.get("sim") == "proc3d-v2" else {}
+    print(f"[{tag}] M1 done {time.time() - t0:.0f}s", flush=True)
+    rng = np.random.default_rng(2)
+    m2s = v2_m2_sim(brain, eye, dev, enc, rng)
+    m2r, _ = m2_real(brain, eye, dev, rng)
+    m2rb = m2_real_bars(m2r)
+    print(f"[{tag}] M2 done {time.time() - t0:.0f}s", flush=True)
+    jdump(d / "grade2.json", {"info": info, "m1_v2_sim": m1s, "m1_real": m1r, "train_vs_heldout_stored": st, "m2_v2_sim": m2s, "m2_real_bars": m2rb,
+                              "note": "corrected M1 (orchestrator 15:45): chance = mean 1/distinct valid candidates; 'other' alternatives from a dedicated rng; "
+                                      "shift64 = context pads rolled 16-47 ticks with the pad at t kept; blind = mean of W's predictions over the valid alternatives"})
+    save_preds(d / "m1_v2_preds.npz", preds)
+    if sheets:
+        sm = dict(np.load(enc / "canonical_meta.npz"))
+        p = preds["canonical"]
+        n = len(sm["pos"])
+        meta = {"x": sm["pos"][..., 0], "z": sm["pos"][..., 2], "cam_yaw": sm["cam_yaw"], "canon": np.ones(n, bool), "is_third": sm["seg_cam_kind"][:n] > 0,
+                "ctrl_mode": sm["seg_ctrl_mode"][:n], "stick_rot": sm["seg_stick_rot"][:n], "stick_flip": sm["seg_mirror"][:n]}
+        ns = len(sm["small"])
+        m1_sheet(d / "m1_sheet_v2_canonical.jpg", p, "sim", meta, lambda s, t: sm["small"][s, t], p["rows"][:, 0] < ns, H, np.random.default_rng(3), 12,
+                 title=f"{tag} M1 v2 canonical held-out: green pressed, red W pick (c64 motion), cyan true move (telemetry)")
+    return {"info": info, "m1s": m1s, "m1r": m1r, "st": st, "m2s": m2s, "m2r": m2rb, "ck": ck}
+
+
+def last_log_before(path, minutes):
+    best = None
+    if Path(path).exists():
+        for line in Path(path).read_text().splitlines():
+            e = json.loads(line)
+            if e.get("event") == "interval" and minutes is not None and e["minutes"] <= minutes + 0.01:
+                best = e
+    return best
+
+
+def cmd_grade2(a):
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
+    r = grade2(a.ckpt, a.tag, dev, a.card, sheets=not a.no_sheets)
+    if a.ref:
+        jdump(Path(a.card) / "milestones" / "ref_run2_real.json", r["m1r"])
+
+
+def cmd_watch2(a):
+    import shutil
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
+    card = Path(a.card)
+    learn, ms, status = card / "learn", card / "milestones", card / "status.jsonl"
+    stops = [card / "data" / "STOP_a0", card / "data" / "STOP_a1"]
+    done, tags = set(), {}
+    for x in (status.read_text().splitlines() if status.exists() else []):
+        if x.strip():
+            e = json.loads(x)
+            done.add(e["tag"])
+            if e.get("minutes_total") is not None:
+                done.add(f"L{round(e['minutes_total'])}")
+
+    def lineage_tag(p):
+        # one tag per lineage minute, so a resumed run's ckpt_15min never collides with an earlier one
+        if p not in tags:
+            tags[p] = f"L{round(torch.load(p, map_location='cpu', weights_only=False)['minutes_total'])}"
+        return tags[p]
+    say = lambda s: print(time.strftime("%H:%M:%S ") + s, flush=True)
+    while not (ms / "STOP").exists():
+        free = shutil.disk_usage(card).free / 1e9
+        if free < 300 and not all(p.exists() for p in stops):
+            for p in stops:
+                p.write_text(f"stop rule (b): free disk {free:.0f} GB < 300 GB at {time.strftime('%F %T')}")
+            say(f"STOP RULE (b) fired: free disk {free:.0f} GB; actors told to stop")
+        dl = (card / "DEADLINE").read_text().strip() if (card / "DEADLINE").exists() else None
+        if dl and time.strftime("%Y-%m-%d %H:%M") >= dl and not (learn / "STOP").exists():
+            for p in stops + [learn / "STOP"]:
+                p.write_text(f"hard cap {dl} reached (DEADLINE) at {time.strftime('%F %T')}")
+            say(f"DEADLINE {dl} reached: actors and learner told to stop")
+        if not (ms / "ENC2_DONE").exists():
+            time.sleep(30)
+            continue
+        ref = json.loads((ms / "ref_run2_real.json").read_text()) if (ms / "ref_run2_real.json").exists() else None
+        ready = [p for p in sorted(card.glob("learn*/ckpt_*.pt"), key=lambda q: q.stat().st_mtime) if time.time() - p.stat().st_mtime > 30]
+        todo = [p for p in ready if lineage_tag(p) not in done]
+        if todo:
+            p = todo[0]
+            tag = lineage_tag(p)
+            try:
+                r = grade2(str(p), tag, dev, card)
+                line = v2_status(tag, r["ck"], r["m1s"], r["m1r"], r["st"], r["m2s"], r["m2r"], ref, last_log_before(p.parent / "log.jsonl", r["ck"].get("minutes")))
+                line["ckpt"], line["graded_at"] = str(p.relative_to(card)), time.strftime("%F %T")
+                with open(status, "a") as f:
+                    f.write(json.dumps(line) + "\n")
+                say(f"graded {p} as {tag}")
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                (ms / f"FAILED_{tag}.txt").write_text(repr(e))
+            done.add(tag)
+            torch.cuda.empty_cache()
+            continue
+        finished = all((q / "LEARN_DONE").exists() for q in card.glob("learn*") if any(q.glob("ckpt_*.pt")))
+        if dl and time.strftime("%Y-%m-%d %H:%M") >= dl and finished and not todo:
+            break  # past the deadline with every learner folder finished; a later shift that extends DEADLINE restarts it
+        time.sleep(30)
+    (ms / "WATCH2_DONE").write_text(time.strftime("%F %T"))
+
+
 def main():
     p = argparse.ArgumentParser()
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -1727,8 +2330,33 @@ def main():
     c = sp.add_parser("watch")
     c.add_argument("--device", default="cuda:2")
     c.add_argument("--minutes", type=float, default=150)
+    c = sp.add_parser("babble2")
+    c.add_argument("--device", default="cuda:2")
+    c.add_argument("--out", required=True)
+    c.add_argument("--seed", type=int, default=6100)
+    c.add_argument("--episodes", default="0.75:48-96,0.25:256-640")
+    c.add_argument("--worlds", type=int, default=256)
+    c.add_argument("--ticks", type=int, default=800)
+    c = sp.add_parser("encode2")
+    c.add_argument("--device", default="cuda:2")
+    c.add_argument("--out", required=True)
+    c.add_argument("--seed", type=int, default=7300)
+    c.add_argument("--worlds", type=int, default=32)
+    c.add_argument("--ticks", type=int, default=384)
+    c.add_argument("--n-small", type=int, default=16)
+    c = sp.add_parser("grade2")
+    c.add_argument("--device", default="cuda:2")
+    c.add_argument("--card", required=True)
+    c.add_argument("--ckpt", required=True)
+    c.add_argument("--tag", required=True)
+    c.add_argument("--no-sheets", action="store_true")
+    c.add_argument("--ref", action="store_true")
+    c = sp.add_parser("watch2")
+    c.add_argument("--device", default="cuda:2")
+    c.add_argument("--card", required=True)
     a = p.parse_args()
-    {"encode": cmd_encode, "r0": cmd_r0, "r2": cmd_r2, "r0b": cmd_r0b, "grade": cmd_grade, "watch": cmd_watch, "curve": cmd_curve}[a.cmd](a)
+    {"encode": cmd_encode, "r0": cmd_r0, "r2": cmd_r2, "r0b": cmd_r0b, "grade": cmd_grade, "watch": cmd_watch, "curve": cmd_curve,
+     "babble2": cmd_babble2, "encode2": cmd_encode2, "grade2": cmd_grade2, "watch2": cmd_watch2}[a.cmd](a)
 
 
 if __name__ == "__main__":
