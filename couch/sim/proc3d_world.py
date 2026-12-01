@@ -2,9 +2,12 @@ import math
 
 import torch
 
-N_BOX, N_WED, N_PIT, N_COL, N_BALL, N_ENT, N_MAT = 19, 4, 2, 6, 2, 2, 11
-GATE, BRIDGE, PLAT, ISLE, CRATE, SWITCH = 10, 11, 13, 15, 17, 18
-GROUND, WALL, PLATM, BRIDGEM, GATEM, CRATEM, SWITCHM, PITM, HAZARD, CEIL, RAMP = range(N_MAT)
+N_BOX, N_WED, N_PIT, N_COL, N_BALL, N_ENT, N_MAT = 31, 4, 2, 6, 2, 2, 14
+GATE, BRIDGE, PLAT, ISLE, CRATE, SWITCH, FEN, CON, OCC = 10, 11, 13, 15, 17, 18, 19, 22, 26
+SW = (18, 28, 29, 30)  # switch plates; the first is the foundation's
+N_FEN, N_CON, N_OCC, N_LOOK, N_MOB, N_MOV, N_TRIAL = 3, 4, 2, 6, 4, 2, 8
+GROUND, WALL, PLATM, BRIDGEM, GATEM, CRATEM, SWITCHM, PITM, HAZARD, CEIL, RAMP, FENCE, GLASS, MARK = range(N_MAT)
+SEE = (FENCE, GLASS)  # see-through materials; generate() never makes GLASS (test scenes only)
 FLAT, CHASM, GAP, LEDGE, SLOPE, DROP = range(6)
 BANDS = ("flat", "chasm+bridge", "gap", "ledge", "slope", "drop")
 FUNCS = ("jump", "interact", "cam_left", "cam_right", "strafe_left", "strafe_right", "dash", "pause")
@@ -12,6 +15,10 @@ ABILITIES = ("turn", "walk", "jump", "interact", "dash", "strafe")
 CAMS = ("first", "follow", "orbit")
 BODY_R, BODY_H = 0.3, 1.5
 DT = 0.1
+INF, FADE = 1e4, 5
+JUMP, INTERACT, CAM_L, CAM_R, STRAFE_L, STRAFE_R, DASH, PAUSE = range(len(FUNCS))
+PATROL, WIND, LUNGE, RECOVER, DISABLED = range(5)
+EVENTS = ("hurt", "fall", "death", "respawn", "pickup", "switch", "disable", "pause", "grab", "throw", "push", "jump", "open", "tag", "title", "dialog")
 
 # Every world is generate(params, seed), params in [0, 1]^d. Kinds: lin / log map [0, 1] onto [lo, hi]; count rounds down
 # onto the integers lo..hi; flag is on at p >= lo; share splits [0, 1] as its text says. bh = body height (1.5 m),
@@ -70,6 +77,25 @@ PARAMS = (
     ("bright", 0.3, 0.75, "lin", "ambient light"),
     ("fog", 0.004, 0.06, "log", "fog density, 1/m"),
     ("tex_scale", 0.6, 1.8, "lin", "texture frequency, 1/m"),
+    # nursery and game layer; each one's 0 is its simplest form (all at 0 except rooms = 1 gives the foundation's world)
+    ("rooms", 1, 3, "count", "rooms in a row; 1 is the crib (one room, its doorway sealed)"),
+    ("fixed_cam", 0.75, 1.0, "flag", "fixed camera high in a corner of the body's room, aimed at the room's centre (overrides cam)"),
+    ("lookalikes", 0, 6, "count", "look-alikes of the body in room 0 (colour within 5%), moved by pads replayed from other worlds"),
+    ("mobiles", 0, 2, "count", "mobiles in room 0 that orbit, bob or light up only while one secret button is held or with the stick"),
+    ("decoys", 0, 2, "count", "decoy mobiles: the same, driven by another world's pad"),
+    ("movers", 0, 2, "count", "harmless balls rolling back and forth behind an occluder in room 0"),
+    ("containers", 0, 3, "count", "boxes in room 0 that sink into the floor when touched, showing what is inside"),
+    ("fences", 0, 3, "count", "see-through fences in room 0"),
+    ("chaser", 0.5, 1.0, "flag", "entity 0 chases: it finds its way around obstacles to the body and tags it"),
+    ("blind", 0.0, 150.0, "lin", "half-angle of a guard's blind sector behind it, deg (0 = it sees all around)"),
+    ("weak", 0.0, 1.0, "share", "entities' weak side, quarters: back or a thrown object, side, top (land on it), thrown object only"),
+    ("cue", 0.0, 1.0, "share", "wind-up cue, quarters: colour flash, rearing up, glow ring on the floor, shake"),
+    ("switches", 1, 4, "count", "switch plates for the gate"),
+    ("rule", 0.0, 1.0, "share", "switch rule, quarters: one plate is the cause, any plate, all plates, all lit at once (each stays lit 2-6 s)"),
+    ("title", 0.75, 1.0, "flag", "a title screen that waits for one secret button"),
+    ("dialog", 0.0, 3.0, "lin", "dialog boxes of random glyphs per minute; play freezes until a secret button is pressed"),
+    ("path", 0.4, 1.0, "flag", "a path texture on the floor from the start through the doorways"),
+    ("cue_lie", 0.85, 1.0, "flag", "cues decorrelated: the path runs to dead ends and collectibles neither shine nor bob"),
 )
 NAMES = tuple(p[0] for p in PARAMS)
 IDX = {k: i for i, k in enumerate(NAMES)}
@@ -77,7 +103,9 @@ SEED_ONLY = ("room sizes, wall thickness and height, doorway widths and position
              "room-0 islands and crate sizes and heights; positions of start, switch, balls, collectibles, entity homes",
              "push_k 0.5-1, pit damage 0.25-1, entity damage 0.2-0.45, throw speed 5-9 and lift 2-4.5 m/s, gate sinking 0.8-2 s",
              "entity size 0.45-0.75 m, lunge 3-6 ticks, recovery 8-20 ticks, sight 4-9 m, range 2-4 m; ball size 0.22-0.32 m",
-             "button permutation, start yaw (toward the room centre +-57 deg), palettes, texture families, sun, sky, clouds, HUD style")
+             "button permutation, start yaw (toward the room centre +-57 deg), palettes, texture families, sun, sky, clouds, HUD style",
+             "nursery: places and sizes of fences 1.2-3 m, containers 0.5-0.6 m, occluders 1.2-2 m wide; mover speed 0.6-1.6 m/s; mobile kinds "
+             "and inputs; look-alike spawns; dialog and title buttons; timed-switch hold 2-6 s; the cause plate")
 
 
 def decode(p):
@@ -172,6 +200,7 @@ def generate(params, seeds, nb, dev):
     beyond = ((band == GAP) & (wg > reach_eff)) | ((band == LEDGE) & (hl > climb)) | ((band == SLOPE) & steep) \
         | ((band == DROP) & (dd > climb_out))
     lane = (band != FLAT) & (beyond | q["detour"][:, None])
+    w["lim"] = torch.stack([reach_eff[:, 0], climb[:, 0], trac], 1)  # what this body is sure to manage: gap, ledge, slope
     pit_b, plat = (band == GAP) | (band == CHASM) | (band == DROP), (band == LEDGE) | (band == SLOPE)
     H = (jh + step + 0.25)[:, None].expand(m, 2)
     lw_ = torch.where(band == SLOPE, H / th.tan(), torch.zeros_like(H))
@@ -333,14 +362,14 @@ def generate(params, seeds, nb, dev):
                       col(hb + U(0.2, 0.35), 0.2, 0.7, 0.45, 0.85), col(U(0.05, 0.12), 0.4, 0.7, 0.45, 0.7), sw_col,
                       col(U(0.05, 0.14), 0.4, 0.75, 0.5, 0.8), sw_col * 0.4, col(hb + 0.5, 0.1, 0.5, 0.25, 0.45),
                       col(U(0, 1), 0.8, 1.0, 0.9, 1.0), col(U(0, 1), 0.0, 0.3, 0.45, 0.8), col(hb + U(0.2, 0.35), 0.2, 0.7, 0.45, 0.85)], 1)
-    c2 = c1 * U(0.55, 0.85, N_MAT)[..., None]
+    c2 = c1 * U(0.55, 0.85, 11)[..., None]
     c2[:, HAZARD] = c1[:, HAZARD] * U(0.3, 0.6)[:, None]
 
     def fam(choices):
         t = torch.tensor(choices, device=dev)
         return t[(R() * len(choices)).long().clamp(max=len(choices) - 1)]
 
-    w.update(sw_col=sw_col, mat_c1=c1, mat_c2=c2, mat_sc=q["tex_scale"][:, None] * U(0.75, 1.33, N_MAT),
+    w.update(sw_col=sw_col, mat_c1=c1, mat_c2=c2, mat_sc=q["tex_scale"][:, None] * U(0.75, 1.33, 11),
              mat_fam=torch.stack([fam([0, 2, 3, 4, 5]), fam([1, 3, 4, 5, 2]), fam([0, 1, 2, 3, 4]), f(2).long(), f(6).long(), f(7).long(),
                                   f(8).long(), fam([1, 3, 4, 5]), f(9).long(), fam([0, 3, 4]), fam([0, 1, 2, 3, 4])], 1))
     sky = torch.where(P(0.8)[:, None], col(U(0.52, 0.66), 0.25, 0.75, 0.65, 1.0), col(U(0, 1), 0.2, 0.6, 0.5, 0.95))
@@ -355,4 +384,171 @@ def generate(params, seeds, nb, dev):
              hud_corner=(R() * 4).long().clamp(max=3), hud_sc=U(0.8, 1.25),
              hud_col=col(U(0, 1), 0.7, 0.95, 0.8, 1.0), hud_seg=fam([1, 3, 4, 5, 8]).float(),
              pause_col=col(U(0, 1), 0.0, 0.8, 0.7, 1.0), pause_box=P(0.5), flash_col=col(U(-0.05, 0.05), 0.5, 0.9, 0.8, 1.0))
+    nursery(w, q, seeds, nb, dev, m)
     return w
+
+
+def nursery(w, q, seeds, nb, dev, m):
+    # drawn from their own stream, so the foundation's worlds keep every number they had
+    R = Draws(seeds, stream=0xC21B)
+
+    def U(lo, hi, *s):
+        return R(*s) * (hi - lo) + lo
+
+    lo, hi, on, mat = w["box_lo"], w["box_hi"], w["box_on"], w["box_mat"]
+    W0, D, st, rooms = w["room_x1"][:, 0], w["depth"], w["start_pos"], q["rooms"]
+    zero = torch.zeros_like(D)
+    c1 = torch.stack([hsv(U(0, 1), U(0.1, 0.4), U(0.75, 0.95)), hsv(U(0.45, 0.6), U(0.05, 0.2), U(0.8, 1.0)),
+                      hsv(U(0, 1), U(0.7, 0.95), U(0.75, 1.0))], 1)
+    w["mat_c1"] = torch.cat([w["mat_c1"], c1], 1)
+    w["mat_c2"] = torch.cat([w["mat_c2"], c1 * U(0.55, 0.85, 3)[..., None]], 1)
+    w["mat_sc"] = torch.cat([w["mat_sc"], q["tex_scale"][:, None] * U(0.75, 1.33, 3)], 1)
+    w["mat_fam"] = torch.cat([w["mat_fam"], torch.tensor([4, 0, 0], device=dev).expand(m, 3)], 1)
+    # rooms: a doorway is sealed by bringing its lintel down to the floor
+    lo[:, 6, 1] = torch.where(rooms < 2, 0.0, lo[:, 6, 1])
+    lo[:, 9, 1] = torch.where(rooms < 3, 0.0, lo[:, 9, 1])
+    w["ent_on"] = w["ent_on"] & torch.stack([rooms >= 2, rooms >= 3], 1)
+    w["col_on"] = w["col_on"] & torch.stack([rooms > 0, rooms > 0, rooms > 0, rooms >= 2, rooms >= 3, rooms >= 3], 1)
+    w["ball_on"] = w["ball_on"] & torch.stack([rooms > 0, rooms >= 2], 1)
+    w["cam_kind"] = torch.where(q["fixed_cam"], 3, w["cam_kind"])
+    w["cam_corner"] = (R(2) < 0.5).long()
+
+    # switch plates: the extras sit along room 0's wall strip (door-0 gate) or in z bands past band 1 (door-1 gate)
+    nsw = q["switches"]
+    sx, sz = (lo[:, SWITCH, 0] + hi[:, SWITCH, 0]) / 2, (lo[:, SWITCH, 2] + hi[:, SWITCH, 2]) / 2
+    a, b = W0 - 1.3, D - 1.3
+    per = 2 * (a + b)
+    px, pz = sx - 0.65, sz - 0.65
+    s0 = torch.where(pz < 1e-3, px, torch.where((px - a).abs() < 1e-3, a + pz, torch.where((pz - b).abs() < 1e-3, 2 * a + b - px, per - pz)))
+    for k in range(1, 4):
+        s = (s0 + k * per / 4) % per
+        x0 = torch.where(s < a, s, torch.where(s < a + b, a, torch.where(s < 2 * a + b, 2 * a + b - s, zero))) + 0.65
+        z0 = torch.where(s < a, zero, torch.where(s < a + b, s - a, torch.where(s < 2 * a + b, b, per - s))) + 0.65
+        z1 = 1.0 + ((sz - 1.0) + k * (D - 2.0) / 4) % (D - 2.0)
+        x, z = torch.where(w["gate_door"] == 0, x0, sx), torch.where(w["gate_door"] == 0, z0, z1)
+        lo[:, SW[k]] = torch.stack([x - 0.5, zero, z - 0.5], -1)
+        hi[:, SW[k]] = torch.stack([x + 0.5, zero + 0.12, z + 0.5], -1)
+        on[:, SW[k]], mat[:, SW[k]] = nsw > k, SWITCHM
+    w.update(n_sw=nsw, sw_rule=(q["rule"] * 4).floor().clamp(max=3).long(), sw_cause=(R() * nsw).floor().long().clamp(max=3),
+             sw_hold=U(20, 60).round().long(), gate_has=on[:, GATE].clone(), gate_open_t=torch.full_like(nsw, 10 ** 9))
+
+    # room 0's nursery objects, each placed where it overlaps no box (with a body width to spare) and keeps off the start;
+    # the overlap search is skipped when no world in the call wants that kind (the same numbers are drawn either way)
+    busy = torch.stack([q["movers"].max(), q["containers"].max(), q["fences"].max(), q["lookalikes"].max()]).tolist()
+
+    def put(k, hx, hz, h, mt, want, clear=0.9, skip=False):
+        n = 16
+        cx = (0.9 + hx)[:, None] + R(n) * (W0 - 1.8 - 2 * hx).clamp(min=0)[:, None]
+        cz = (0.9 + hz)[:, None] + R(n) * (D - 1.8 - 2 * hz).clamp(min=0)[:, None]
+        if skip:
+            on[:, k] = False
+            return cx[:, 0], cz[:, 0]
+        e = lambda t: t[:, None, None]
+        hit = on[:, None] & (cx[..., None] + e(hx) + clear > lo[:, None, :, 0]) & (cx[..., None] - e(hx) - clear < hi[:, None, :, 0]) \
+            & (cz[..., None] + e(hz) + clear > lo[:, None, :, 2]) & (cz[..., None] - e(hz) - clear < hi[:, None, :, 2])
+        dx = (cx - st[:, None, 0]).abs() - hx[:, None]
+        dz = (cz - st[:, None, 2]).abs() - hz[:, None]
+        ok = ~hit.any(-1) & (torch.hypot(dx.clamp(min=0), dz.clamp(min=0)) > 1.3) & (W0 - 1.8 - 2 * hx > 0)[:, None]
+        i = ok.int().argmax(1, keepdim=True)
+        x, z = cx.gather(1, i)[:, 0], cz.gather(1, i)[:, 0]
+        lo[:, k] = torch.stack([x - hx, zero, z - hz], -1)
+        hi[:, k] = torch.stack([x + hx, h, z + hz], -1)
+        on[:, k], mat[:, k] = want & ok.any(1), mt
+        return x, z
+
+    along = R(N_OCC) < 0.5
+    occ = []
+    for k in range(N_OCC):
+        half = U(0.6, 1.0)
+        occ.append(put(OCC + k, torch.where(along[:, k], half, 0.08), torch.where(along[:, k], 0.08, half), U(1.0, 1.6), PLATM, q["movers"] > k, skip=not busy[0]))
+    ncon = q["containers"]
+    for k in range(N_CON):
+        hs = U(0.45, 0.6)
+        put(CON + k, hs, hs, U(0.7, 1.0), GATEM, ncon > k, skip=not busy[1])
+    fl = R(N_FEN) < 0.5
+    for k in range(N_FEN):
+        half = U(0.6, 1.5)
+        put(FEN + k, torch.where(fl[:, k], half, 0.05), torch.where(fl[:, k], 0.05, half), U(1.0, 1.5), FENCE, q["fences"] > k, skip=not busy[2])
+    w.update(con_full=hi[:, CON:CON + N_CON, 1].clone(), con_has=on[:, CON:CON + N_CON].clone())
+
+    # movers roll along the far side of their occluder (away from the start), past both of its ends
+    mr, mv_ = U(0.2, 0.3, N_MOV), U(0.6, 1.6, N_MOV)
+    ma, mb = [], []
+    for k in range(N_MOV):
+        ox, oz = occ[k]
+        al = along[:, k]
+        half = torch.where(al, hi[:, OCC + k, 0] - ox, hi[:, OCC + k, 2] - oz) + 1.0
+        nx = torch.where(al, 0.0, torch.where(ox > st[:, 0], 1.0, -1.0))
+        nz = torch.where(al, torch.where(oz > st[:, 2], 1.0, -1.0), 0.0)
+        cx, cz = ox + 0.8 * nx, oz + 0.8 * nz
+        tx, tz = al.float(), (~al).float()
+        for sg, out in ((-1, ma), (1, mb)):
+            out.append(torch.stack([(cx + sg * tx * half).clamp(0.5, None).minimum(W0 - 0.5), mr[:, k], (cz + sg * tz * half).clamp(0.5, None).minimum(D - 0.5)], -1))
+    ma, mb = torch.stack(ma, 1), torch.stack(mb, 1)
+    w.update(mov_on=(q["movers"][:, None] > torch.arange(N_MOV, device=dev)) & on[:, OCC:OCC + N_OCC], mov_a=ma, mov_b=mb, mov_r=mr,
+             mov_T=((mb - ma).norm(dim=-1) / (mv_ * DT)).clamp(min=1), mov_dwell=U(5, 20, N_MOV).round(), mov_loop=torch.ones(m, N_MOV, dtype=torch.bool, device=dev),
+             mov_dst=mb[:, None].expand(m, N_TRIAL, N_MOV, 3).clone(), mov_col=hsv(U(0, 1, N_MOV), U(0.6, 0.95, N_MOV), U(0.75, 1.0, N_MOV)))
+
+    # mobiles hang 0.9 m in from room 0's walls; inputs: a secret button (never the pause button) or the stick's x, y or size
+    pm = U(0, 1, N_MOB) * per[:, None]
+    ax_ = torch.where(pm < a[:, None], pm, torch.where(pm < (a + b)[:, None], a[:, None], torch.where(pm < (2 * a + b)[:, None], (2 * a + b)[:, None] - pm, 0.0))) + 0.65
+    az_ = torch.where(pm < a[:, None], 0.0, torch.where(pm < (a + b)[:, None], pm - a[:, None], torch.where(pm < (2 * a + b)[:, None], b[:, None], per[:, None] - pm))) + 0.65
+    ax_ = ax_.clamp(min=0.9).minimum(W0[:, None] - 0.9)
+    az_ = az_.clamp(min=0.9).minimum(D[:, None] - 0.9)
+    ay_ = torch.minimum(U(1.9, 2.3, N_MOB), w["wall_h"][:, None] - 0.5)
+    pb = w["btn_fn"][:, 7:8]
+    bi = (R(N_MOB) * (nb - 1)).floor().long()
+    bi = bi + (bi >= pb).long()
+    src = torch.where(R(N_MOB) < 0.6, bi, nb + (R(N_MOB) * 3).floor().long().clamp(max=2))
+    kmob = torch.arange(N_MOB, device=dev)
+    mon = torch.where(kmob < 2, q["mobiles"][:, None] > kmob, q["decoys"][:, None] > kmob - 2)
+    w.update(mob_on=mon, mob_yoked=(kmob >= 2).expand(m, N_MOB), mob_anchor=torch.stack([ax_, ay_, az_], -1), mob_kind=(R(N_MOB) * 3).floor().long().clamp(max=2),
+             mob_src=src, mob_col=hsv(U(0, 1, N_MOB), U(0.6, 0.9, N_MOB), U(0.8, 1.0, N_MOB)), mob_lag=U(20, 200, N_MOB).round().long(),
+             mob_t0=torch.zeros_like(nsw), mob_t1=torch.full_like(nsw, 10 ** 9))
+
+    # look-alikes: same body and colour within 5%, spawned clear of boxes, of the start and of each other
+    nla, las = q["lookalikes"], []
+    for k in range(N_LOOK):
+        cx = 0.8 + R(16) * (W0 - 1.6)[:, None]
+        cz = 0.8 + R(16) * (D - 1.6)[:, None]
+        if not busy[3]:
+            las.append((cx[:, 0], cz[:, 0]))
+            continue
+        inb = on[:, None] & (cx[..., None] > lo[:, None, :, 0] - 0.45) & (cx[..., None] < hi[:, None, :, 0] + 0.45) \
+            & (cz[..., None] > lo[:, None, :, 2] - 0.45) & (cz[..., None] < hi[:, None, :, 2] + 0.45) & (hi[:, None, :, 1] > w["step_h"][:, None, None])
+        ok = ~inb.any(-1) & (torch.hypot(cx - st[:, None, 0], cz - st[:, None, 2]) > 1.2)
+        for px_, pz_ in las:
+            ok = ok & (torch.hypot(cx - px_[:, None], cz - pz_[:, None]) > 0.8)
+        i = ok.int().argmax(1, keepdim=True)
+        las.append((cx.gather(1, i)[:, 0], cz.gather(1, i)[:, 0]))
+    lx, lz = torch.stack([t[0] for t in las], 1), torch.stack([t[1] for t in las], 1)
+    w.update(la_on=nla[:, None] > torch.arange(N_LOOK, device=dev), la_pos0=torch.stack([lx, torch.zeros_like(lx), lz], -1), la_yaw0=U(-math.pi, math.pi, N_LOOK),
+             la_tint=U(0.95, 1.05, N_LOOK, 3), la_lag=U(20, 200, N_LOOK).round().long(), la_hold=U(2, 15, N_LOOK).round().long(),
+             la_babble=torch.zeros(m, dtype=torch.bool, device=dev))
+
+    # others and causes
+    weak = (q["weak"] * 4).floor().clamp(max=3).long()
+    w["ent_r"] = torch.where((weak == 2)[:, None], torch.minimum(w["ent_r"], 0.35 * w["jump_h"][:, None]), w["ent_r"])
+    w.update(ent_chase=torch.stack([q["chaser"], torch.zeros_like(q["chaser"])], 1) & w["ent_on"], ent_cos=(math.pi - torch.deg2rad(q["blind"])).cos()[:, None].expand(m, N_ENT),
+             ent_weak=weak[:, None].expand(m, N_ENT).clone(), ent_cue=(q["cue"] * 4).floor().clamp(max=3).long(),
+             ent_post=torch.zeros(m, N_ENT, dtype=torch.bool, device=dev),
+             cue_col=hsv(U(0, 0.12), U(0.8, 1.0), U(0.9, 1.0)))
+
+    # game layer
+    w.update(title=q["title"], title_btn=(R() * nb).floor().long().clamp(max=nb - 1), dlg_rate=q["dialog"] / 600, dlg_btn=(R() * nb).floor().long().clamp(max=nb - 1),
+             dlg_col=hsv(U(0, 1), U(0.0, 0.5), U(0.05, 0.3)), title_col=hsv(U(0, 1), U(0.4, 0.9), U(0.3, 0.8)), glyph_col=hsv(U(0, 1), U(0.0, 0.3), U(0.85, 1.0)),
+             shine=~q["cue_lie"])
+    zc = [(hi[:, 4 + 3 * j, 2] + lo[:, 5 + 3 * j, 2]) / 2 for j in range(2)]
+    rx0, rx1 = w["room_x0"], w["room_x1"]
+    true_pts = torch.stack([st[:, ::2], torch.stack([rx1[:, 0] - 0.6, zc[0]], -1), torch.stack([rx0[:, 1] + 0.6, zc[0]], -1),
+                            torch.stack([rx1[:, 1] - 0.6, zc[1]], -1), torch.stack([rx0[:, 2] + 0.6, zc[1]], -1), w["col_pos"][:, 5, ::2]], 1)
+    cen = torch.stack([W0 / 2, D / 2], -1)[:, None]
+    true_pts = torch.where((rooms < 2)[:, None, None] & (torch.arange(6, device=dev) > 0)[:, None], cen, true_pts)
+    true_pts = torch.where((rooms == 2)[:, None, None] & (torch.arange(6, device=dev) > 2)[:, None], torch.stack([rx1[:, 1] - 1.5, D / 2], -1)[:, None], true_pts)
+    lie = torch.stack([0.8 + R(6) * (W0 - 1.6)[:, None], 0.8 + R(6) * (D - 1.6)[:, None]], -1)
+    lie[:, 0] = st[:, ::2]
+    w.update(path_on=q["path"], path_pts=torch.where(q["cue_lie"][:, None, None], lie, true_pts), path_w=U(0.35, 0.6))
+
+    # test scenes only (fixtures.py sets these; generate() leaves them inert)
+    w.update(trial_len=torch.zeros_like(nsw), trial_pos=st[:, None].expand(m, N_TRIAL, 3).clone(), trial_yaw=w["start_yaw"][:, None].expand(m, N_TRIAL).clone(),
+             trial_spin=torch.zeros_like(nsw), trial_end_pickup=torch.zeros(m, dtype=torch.bool, device=dev), trial_next=torch.zeros_like(nsw))

@@ -26,8 +26,18 @@ def blank(n=2, cam=1, hw=(32, 32), **phys):
     env.jump_v[:] = (2 * env.grav * env.jump_h).sqrt()
     env.cam_kind[:], env.ctrl_mode[:], env.stick_rot[:], env.mirror[:] = cam, 0, 0.0, 1.0
     env.btn_fn[:] = torch.arange(len(W.FUNCS), device="cuda")
+    plain(env)
     place(env, (0.0, 0.0, 0.0))
     return env
+
+
+def plain(env):
+    # no nursery or game-layer content: the foundation's world
+    for k in ("la_on", "mob_on", "mov_on", "con_has", "gate_has", "title", "title_on", "dlg_on", "ent_chase", "path_on", "con_open", "plate_lit"):
+        getattr(env, k)[:] = False
+    env.dlg_rate[:], env.ent_weak[:], env.ent_cos[:], env.ent_cue[:], env.n_sw[:], env.sw_rule[:], env.sw_cause[:] = 0.0, 0, -1.0, 0, 1, 0, 0
+    env.shine[:], env.trial_len[:] = True, 0
+    env.refresh()
 
 
 def place(env, xyz, yaw=0.0, i=slice(None)):
@@ -41,6 +51,9 @@ def box(env, k, lo, hi, i=slice(None), mat=W.WALL):
     env.box_lo[i, k] = torch.tensor(lo, device="cuda", dtype=torch.float32)
     env.box_hi[i, k] = torch.tensor(hi, device="cuda", dtype=torch.float32)
     env.box_on[i, k], env.box_mat[i, k] = True, mat
+    if k == W.GATE:
+        env.gate_has[i] = True
+    env.refresh()
 
 
 def pad(env, stick="center", fns=()):
@@ -485,7 +498,7 @@ def test_a_pressed_switch_plate_lights_up():
     off = env._frames()
     env.box_on[:, W.SWITCH] = False
     plate = (off.int() - env._frames().int()).abs().amax(-1) > 8
-    env.box_on[:, W.SWITCH], env.sw_on[:] = True, True
+    env.box_on[:, W.SWITCH], env.plate_lit[:, 0] = True, True
     on = env._frames()
     d = (on.int() - off.int()).abs().float().mean(-1)[plate].mean()
     assert plate.sum() > 30 and d > 40, (plate.sum(), d)
@@ -508,6 +521,7 @@ def test_point_blank_walls_carry_fine_texture():
 def test_paused_frames_do_not_animate():
     env = P.Proc3DEnv(n_envs=16, hw=(48, 48), device="cuda", seed=4, episode_len=10_000)
     env.reset()
+    plain(env)
     env.latency[:] = 0
     env.step(pad(env, fns=[P.PAUSE]))
     a = env.step(pad(env))[0]
@@ -563,9 +577,12 @@ def test_a_ball_carried_by_a_jumping_body_against_a_wall_stays_out_of_it():
     assert (torch.stack(xs) < 0.6).all(), torch.stack(xs).amax(0)
 
 
+FOUNDATION = dict(rooms=1.0, **{k: 0.0 for k in W.NAMES[W.NAMES.index("fixed_cam"):]})
+
+
 def mid(n, **kv):
     p = torch.full((n, len(W.NAMES)), 0.5, device="cuda")
-    for k, v in kv.items():
+    for k, v in {**FOUNDATION, **kv}.items():
         p[:, W.IDX[k]] = torch.as_tensor(v, device="cuda", dtype=torch.float32)
     return p
 
@@ -611,13 +628,20 @@ def test_each_parameter_at_0_and_1_gives_what_its_name_says():
         switch_far=lambda w: ((w["box_lo"][:, W.SWITCH] + w["box_hi"][:, W.SWITCH]) / 2 - w["start_pos"])[:, ::2].norm(dim=-1),
         entities=lambda w: w["ent_on"].sum(1).float(), ent_speed=lambda w: w["ent_v"][:, 0] / w["move_v"], windup=lambda w: w["ent_tw"][:, 0] * 0.1,
         lunge=lambda w: w["ent_lv"][:, 0] / w["move_v"], balls=lambda w: w["ball_on"].sum(1).float(), indoor=lambda w: w["indoor"].float(),
-        bright=lambda w: w["amb"], fog=lambda w: w["fog_k"], tex_scale=lambda w: w["mat_sc"].mean(1))
+        bright=lambda w: w["amb"], fog=lambda w: w["fog_k"], tex_scale=lambda w: w["mat_sc"][:, :11].mean(1),
+        rooms=lambda w: 1.0 + (w["box_lo"][:, 6, 1] > 0).float() + (w["box_lo"][:, 9, 1] > 0).float(), fixed_cam=lambda w: (w["cam_kind"] == 3).float(),
+        lookalikes=lambda w: w["la_on"].sum(1).float(), mobiles=lambda w: w["mob_on"][:, :2].sum(1).float(), decoys=lambda w: w["mob_on"][:, 2:].sum(1).float(),
+        movers=lambda w: w["mov_on"].sum(1).float(), containers=lambda w: w["con_has"].sum(1).float(), fences=lambda w: w["box_on"][:, W.FEN:W.FEN + 3].sum(1).float(),
+        chaser=lambda w: w["ent_chase"].any(1).float(), blind=lambda w: deg(1) * (math.pi - w["ent_cos"][:, 0].clamp(-1, 1).acos()),
+        weak=lambda w: w["ent_weak"][:, 0].float(), cue=lambda w: w["ent_cue"].float(), switches=lambda w: w["n_sw"].float(), rule=lambda w: w["sw_rule"].float(),
+        title=lambda w: w["title"].float(), dialog=lambda w: 600 * w["dlg_rate"], path=lambda w: w["path_on"].float(), cue_lie=lambda w: (~w["shine"]).float())
     get.update({f"can_{a}": (lambda i: lambda w: w["can"][:, i].float())(i) for i, a in enumerate(W.ABILITIES)})
     ctx = dict(gap=dict(band1=0.1), ledge=dict(band1=0.5), slope=dict(band1=0.7), bridge=dict(band1=0.3, detour=0.0), drop=dict(band1=0.9),
-               detour=dict(band1=0.5, ledge=0.3), switch_far=dict(), entities=dict(band1=0.5, band2=0.5, ledge=0.0))
+               detour=dict(band1=0.5, ledge=0.3), switch_far=dict(), entities=dict(band1=0.5, band2=0.5, ledge=0.0), chaser=dict(entities=1.0, band1=0.5, ledge=0.0))
     want = dict(cam=(0, 2), latency=(0, 3), lives=(0, 7), band1=(W.GAP, W.DROP), band2=(W.GAP, W.DROP), entities=(0, 2), balls=(0, 2),
                 gap=(0, 1.6), ledge=(0, 1.8), drop=(0.25, None), detour=(0, 1), tank=(0, 1), mirror=(0, 1), indoor=(0, 1), switch_far=(None, None),
-                windup=(0.3, 1.5), tex_scale=(None, None))
+                windup=(0.3, 1.5), tex_scale=(None, None), rooms=(1, 3), lookalikes=(0, 6), mobiles=(0, 2), decoys=(0, 2), movers=(0, None),
+                containers=(0, None), fences=(0, None), chaser=(0, None), weak=(0, 3), cue=(0, 3), switches=(1, 4), rule=(0, 3))
     assert set(get) | {"ep_len"} == set(W.NAMES)
     seeds = torch.arange(64, device="cuda") + 1000
     for name, lo, hi, kind, _ in W.PARAMS:
