@@ -326,7 +326,8 @@ def test_generated_worlds_are_solvable_by_construction_and_varied():
     h = hi[:, W.PLAT:W.PLAT + 2, 1]
     wt = (w["wed_hi"][:, 0::2, 1] - w["wed_lo"][:, 0::2, 1]) / (w["wed_hi"][:, 0::2, 0] - w["wed_lo"][:, 0::2, 0]).clamp(min=1e-6)
     # an obstacle past this body's effective limits (abilities included) always leaves a lane of at least 2.5 body widths
-    over = ((band == W.GAP) & (pw > reach_eff)) | ((band == W.LEDGE) & (h > climb)) | ((band == W.SLOPE) & (wt.atan() > trac - 0.02)) \
+    over = ((band == W.GAP) & (pw > reach_eff)) | ((band == W.LEDGE) & (h > climb)) \
+        | ((band == W.SLOPE) & ((wt.atan() > trac - 0.02) | (wt * P.BODY_R > step - 0.01))) \
         | ((band == W.DROP) & (w["pit_d"] > torch.where(can[:, 2:3], 0.8 * (h2[:, None] - 0.02), step)))
     assert torch.equal(over, w["beyond"]) and w["lane"][over].all()
     span = torch.where(w["pit_on"], w["pit_hi"][..., 1] - w["pit_lo"][..., 1], hi[:, W.PLAT:W.PLAT + 2, 2] - lo[:, W.PLAT:W.PLAT + 2, 2])

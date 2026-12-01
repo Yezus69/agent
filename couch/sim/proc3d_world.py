@@ -167,7 +167,9 @@ def generate(params, seeds, nb, dev):
     dd = (0.25 * BODY_H * (2.4 * hurt / (0.25 * BODY_H)) ** q["drop"])[:, None].expand(m, 2)
     band = torch.stack([torch.where(wg > 0.05, GAP, FLAT), torch.full_like(kind, CHASM), torch.where(hl > 0.03, LEDGE, FLAT),
                         torch.full_like(kind, SLOPE), torch.full_like(kind, DROP)], -1).gather(-1, kind[..., None]).squeeze(-1)
-    beyond = ((band == GAP) & (wg > reach_eff)) | ((band == LEDGE) & (hl > climb)) | ((band == SLOPE) & (th > trac[:, None] - 0.02)) \
+    # a slope also needs the plateau's lip within a step of the slope under the body's centre, a body radius short of the lip
+    steep = (th > trac[:, None] - 0.02) | (th.tan() * BODY_R > step[:, None] - 0.01)
+    beyond = ((band == GAP) & (wg > reach_eff)) | ((band == LEDGE) & (hl > climb)) | ((band == SLOPE) & steep) \
         | ((band == DROP) & (dd > climb_out))
     lane = (band != FLAT) & (beyond | q["detour"][:, None])
     pit_b, plat = (band == GAP) | (band == CHASM) | (band == DROP), (band == LEDGE) | (band == SLOPE)
