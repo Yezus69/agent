@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from couch.adapter.base import STICK
-from couch.brain.embodied import EmbodiedBrain, EpisodicViewMemory
+from couch.brain.embodied import EmbodiedBrain, EpisodicViewMemory, cross_mnn_sim
 from couch.brain.eye import DualEye
 
 STILL = STICK["center"]
@@ -33,8 +33,7 @@ class EmbodiedArm:
         if self.eye is None or self.eye.n != self.n:
             eye_sd = self.ckpt_data.get("eye") if self.ckpt_data else None
             seed = int(eye_sd["seed"]) if eye_sd else 0
-            n0 = float(eye_sd["n0"]) if eye_sd else 4.0
-            self.eye = DualEye(self.dev, n_streams=self.n, seed=seed, n0=n0, graph=(self.n == 1))
+            self.eye = DualEye(self.dev, n_streams=self.n, seed=seed, graph=(self.n == 1))
             if eye_sd:
                 self.eye.load_state_dict(eye_sd)
         else:
@@ -46,12 +45,20 @@ class EmbodiedArm:
         self.has_goal = torch.zeros(self.n, dtype=torch.float32, device=self.dev)
         self.g_s = torch.zeros(self.n, 64, self.eye.d, dtype=torch.float32, device=self.dev)
         self.g_v = torch.zeros(self.n, 64, self.eye.d, dtype=torch.float32, device=self.dev)
-        self.prev_gsim = torch.zeros(self.n, dtype=torch.float32, device=self.dev)
+        self.prev_pblend = torch.zeros(self.n, dtype=torch.float32, device=self.dev)
+        self.last_s = torch.zeros(self.n, 64, self.eye.d, dtype=torch.float32, device=self.dev)
+        self.prev_rgb = torch.zeros(self.n, 3, dtype=torch.float32, device=self.dev)
+        self.was_dark = torch.zeros(self.n, dtype=torch.bool, device=self.dev)
         self.warmed = False
 
     @torch.no_grad()
     def warm(self, frames):
-        self.eye.step(frames, new=None, update_norm=True)
+        self.eye.step(frames, new=None)
+        f = torch.as_tensor(np.asarray(frames), device=self.dev, dtype=torch.float32)
+        if f.ndim == 3:
+            f = f.unsqueeze(0)
+        self.prev_rgb.copy_(f.mean(dim=(1, 2)) / 255.0)
+        self.was_dark.copy_(self.prev_rgb.mean(dim=-1) < 0.08)
         self.warmed = True
 
     @torch.no_grad()
@@ -60,18 +67,25 @@ class EmbodiedArm:
         if not bool(m.any()):
             return
         idx = m.nonzero().squeeze(1)
-        gs, gv = self.eye.encode_goal(goal_frames[m.cpu().numpy()], streams=idx)
+        gs, gv = self.eye.encode_goal(goal_frames[m.cpu().numpy()])
         self.g_s[idx] = gs
         self.g_v[idx] = gv
         self.has_goal[idx] = 1.0
-        self.prev_gsim[idx] = (self.mem.last_v[idx] * gv).sum(-1).mean(-1)
+        p0 = torch.sigmoid(self.brain.prox(self.last_s[idx], self.mem.last_v[idx], gs, gv))
+        c0 = cross_mnn_sim(self.mem.last_v[idx], gv)
+        self.prev_pblend[idx] = 0.65 * p0 + 0.35 * c0
+        # Clear prev_stick on goal switch so the arm never blindly holds the prior driver's walk-away stick!
+        self.prev_pad[idx, 0] = STILL
 
     @torch.no_grad()
     def clear_goal(self, mask=None):
         if mask is None:
             self.has_goal.zero_()
+            self.prev_pblend.zero_()
         else:
-            self.has_goal[torch.as_tensor(mask, device=self.dev, dtype=torch.bool)] = 0.0
+            m = torch.as_tensor(mask, device=self.dev, dtype=torch.bool)
+            self.has_goal[m] = 0.0
+            self.prev_pblend[m] = 0.0
 
     @torch.no_grad()
     def observe(self, sent_pad):
@@ -85,20 +99,38 @@ class EmbodiedArm:
         if bool(fst.any()):
             self.mem.reset(fst)
             self.has_goal[fst] = 0.0
-            self.prev_gsim[fst] = 0.0
+            self.prev_pblend[fst] = 0.0
             self.prev_pad[fst] = 0
             self.prev_pad[fst, 0] = STILL
+            self.was_dark[fst] = False
+        f_t = torch.as_tensor(np.asarray(frames), device=self.dev, dtype=torch.float32)
+        if f_t.ndim == 3:
+            f_t = f_t.unsqueeze(0)
+        mean_rgb = f_t.mean(dim=(1, 2)) / 255.0
+        is_dark = mean_rgb.mean(dim=-1) < 0.08
+        emerged = (~fst) & self.was_dark & (~is_dark)
+        rgb_jump = (mean_rgb - self.prev_rgb).abs().max(dim=-1).values
+        is_flash = (~fst) & (~is_dark) & (~self.was_dark) & (rgb_jump > 0.22)
+        pain_sig = (is_dark | is_flash).float()
+        new_life = (fst | emerged).float()
+        self.prev_rgb.copy_(mean_rgb)
+        self.was_dark.copy_(is_dark)
+
         eye_new = None if self.warmed else fst
         self.warmed = False
-        S, M, V = self.eye.step(frames, new=eye_new, update_norm=True)
+        S, M, V = self.eye.step(frames, new=eye_new)
+        self.last_s.copy_(S)
         d_step, d_novel = self.mem.step(S, V, store=True)
-        gsim = torch.where(self.has_goal > 0.5, (V * self.g_v).sum(-1).mean(-1), torch.zeros(self.n, device=self.dev))
-        d_gsim = torch.where(self.has_goal > 0.5, gsim - self.prev_gsim, torch.zeros(self.n, device=self.dev))
-        self.prev_gsim.copy_(gsim)
-        sense = torch.stack([d_step, d_novel, gsim, d_gsim, self.has_goal, fst.float()], -1)
+        hg_b = self.has_goal > 0.5
+        cmnn = torch.where(hg_b, cross_mnn_sim(V, self.g_v), torch.zeros(self.n, device=self.dev))
+        prox_p = torch.where(hg_b, torch.sigmoid(self.brain.prox(S, V, self.g_s, self.g_v)), torch.zeros(self.n, device=self.dev))
+        p_blend = 0.65 * prox_p + 0.35 * cmnn
+        d_pb = torch.where(hg_b & (~fst), p_blend - self.prev_pblend, torch.zeros(self.n, device=self.dev))
+        self.prev_pblend.copy_(torch.where(hg_b, p_blend, torch.zeros_like(p_blend)))
+        sense = torch.stack([d_step, d_novel, cmnn, prox_p, d_pb, self.has_goal, pain_sig, new_life], -1)
         with torch.autocast("cuda", torch.bfloat16):
-            _, sl, bl, _ = self.brain.step(self.st, S, M, V, self.g_s, self.g_v, self.has_goal,
-                                           self.prev_pad, sense, new=fst)
-        pad, _ = self.brain.sample_pad(sl, bl, allowed=self.allowed_t, deterministic=self.det)
+            _, hl, mu, logstd, bl, _ = self.brain.step(self.st, S, M, V, self.g_s, self.g_v, self.has_goal,
+                                                       self.prev_pad, sense, new=fst)
+        pad, _, _, _, _ = self.brain.sample_pad(hl, mu, logstd, bl, prev_stick=self.prev_pad[:, 0], allowed=self.allowed_t, deterministic=self.det)
         self.prev_pad.copy_(pad)
         return pad[:, :1 + self.nb].cpu().numpy().astype(np.uint8)

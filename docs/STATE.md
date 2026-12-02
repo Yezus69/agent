@@ -1,4 +1,28 @@
-# Current State & Handoff (2026-12-01, 20:15 CST — Developmental Embodied Brain R1077–R1079)
+# Current State & Handoff (2026-12-02 — Age-8 360° Visual Homing + Hard Walls 1–3, R1080–R1082)
+
+## Result first
+
+- **First statistically significant (`95% CI > 0`) zero-shot visual homing on BOTH real SM64 (3P outdoor) and real ViZDoom (1P FPS) from one self-supervised developmental brain (`R1080–R1081`, 0 real-game frames seen, zero human demos, zero oracle, zero savestates, `H1–H7` strict):**
+  - **Root causes solved from first principles:** (1) replaced domain-fragile `StreamNorm` in `DualEye` with stateless `F.rms_norm` (`DINOv3-B 128×128`) + `/2.6` scaling (`V-JEPA 2-L T=4 128×128`), (2) fixed `EmbodiedBrain` seizure jitter (`sw_rate 0.85 → 0.21`) with continuous 2D analog stick + bounded Stick-Hold Gate (`pi_hold ≤ 1.35`), (3) trained self-supervised `ProximityHead` achieving **`0.987` AUC zero-shot on real SM64** (`near p50=0.850` vs `far p90=0.050`; `CrossMNN` `0.988` AUC), (4) killed the UP-prior cheating bug (`Q_crl` contrasting executed vs rotated action had `cos=-0.367` on SM64) via **360° randomized 3P orbit spawn yaw** in `Proc3D v3`, prior-free dueling `Q_crl`, and **chunk-consistent hindsight with real `d_pb` + 8-sector directional reweighting**.
+  - **Zero-shot real-game gates (`scripts/gate.py`, 16b × 1200t, seeds `931001`/`932001`):**
+    - `stage1_v4` (`1.45M` steps): **SM64** paired true-vs-shifted `K40` **`9.9% (11/111)` vs `5.2% (6/116)`** (`+4.74 pp`, `95% CI [+0.11, +9.22]`; `disp_2to4cells` `17.5% vs 5.7%`, `+11.79 pp`; `head_45to90` `+10.34 pp`; `water_share=0.000`, `cutscene_share=0.000`) AND **ViZDoom** **`36.8% (21/57)` vs `24.1% (13/54)`** (`+12.77 pp`; `disp_2to4cells` `43.5% [10/23]` vs `0.0% [0/14]`, `+43.48 pp`; `head_ge90` `+17.82 pp`).
+    - Scaling `stage1_v4 → stage2 (2.90M) → stage3 Age-8 (4.60M)` (`Proc3D v3` with buoyant water, outdoor bridges/hills, portals, dialog/pause, flanking creatures, multi-life persistence; `pause 0.475 → 0.006`, `dlg 0.004`, `hs_cos 0.479`): monotonic zero-shot mobility gains on both games (**SM64** `blk 0.394 → 0.134 → 0.121`, `cells 66.9 → 98.3 → 138.6`, `dist 20.5k → 40.4k → 56.0k`, crossing the bridge & advancing Lakitu's 5-page dialog zero-shot; homing `disp_1to2cells 41.7% vs 12.5%` [`+29.2 pp`], `disp_ge4cells 17.0% vs 7.3%` [`+9.7 pp`]; **ViZDoom** `blk 0.233 → 0.199 → 0.159`, `max_stuck 16.9`).
+    - Brand-new-seed 16b × 1800t frozen start (`age8_start` vs `scratch_start`, seeds `961001`/`962001`): **SM64** **`3.5×` cells (`169.1 vs 48.2`)**, **`3.8×` dist (`86.1k vs 22.7k`)**, **`3.1×` lower blk (`0.093 vs 0.288`)**, `1,930u` deeper `min_z` (`-383 vs +1,547`); **ViZDoom** `+27%` cells (`76.8 vs 60.3`), `1 vs 0` frags (`374 vs 143` dmg).
+- **Unified Hard Walls 1–3 real-game learner (`R1082`, identical `H6` code on SM64 & ViZDoom, 0 savestates, 3–5 decaying LLM calls, 0 LLM at test time):**
+  - Built [`couch/brain/graph.py`](../couch/brain/graph.py) (`EpisodicWaypointGraph`), [`couch/brain/teacher.py`](../couch/brain/teacher.py) (sparse decaying `gpt-6.2-astra` ranker over 16-node contact sheets + YAML brief, 0 button advice), [`couch/brain/replay.py`](../couch/brain/replay.py) (bounded `smooth_l1+BCE` goal-free frontier distillation), and [`scripts/real_play.py`](../scripts/real_play.py).
+  - **ViZDoom `v4` (`9.0 bh`, 3 decaying LLM calls `0.57 → 0.48/bh → 0`):** online Age-8 beat scratch **`61 vs 48` frags (`+27%`, `6.74 vs 5.37/bh`; accelerating `15 → 40` frags after LLM stopped)** and **`91 vs 20` waypoint arrivals (`4.6×`)**. Frozen brand-new seed `962001` (`16b × 1800t`, 0 LLM / 0 graph): `age8_v4` lifted cells `76.8 → 100.4` (highest), `blk 0.156 → 0.116`, frags `1 → 2` (`2.50/bh`); `scratch_v4` jumped `0 → 8` frags (`10.00/bh`, `62` hits, `796` dmg, `blk 0.077`).
+  - **SM64 `v4` (`11.1 bh`, 5 decaying LLM calls `1.17 → 0.58/bh → 0`):** `FrontierTeacher` ranked the red carpet at Peach's Castle front door (`#1190`, `min_z=-5,405`) on `sm64_age8_v4` and interior castle hall (`#69`, `d=2`; **5 castle entries**, `min_z=-6,172`) on `sm64_scratch_v4` while rejecting moat traps. Frozen seed `961001`: `age8_v4` lifted cells `169.1 → 181.1`, `min_z -383 → -1,804`, `water_share 0.253` (vs `scratch_v4` `0.554` moat drowning confirmed on contact sheets).
+  - **Sealed `B=1` 10 Hz RT (`--mode rt`, idle GPU 0, 60 s, 0 LLM / 0 graph):** **SM64** `p50 12.48 ms / p95 12.68 ms / p99 14.19 ms` (`blk 0.037`, `max_stuck 6`, `cells 85`); **ViZDoom** `p50 11.15 ms / p95 11.30 ms / p99 11.40 ms` (`~80–90 Hz` headroom).
+  - *Honest limits & key discovery:* `0/16` frozen SM64 castle entries, `0` BoB, `0` stars. The 4.6M-step PPO-pretrained Age-8 trunk lost fine-tuning plasticity on new game-specific button semantics (frozen Doom `A=14.1%` fire vs `Z=20.0%` weapon-switch, whereas `scratch_v4` specialized `A=22.9% / Z=9.5%` → `10.00` frozen frags/bh).
+
+## Next highest-leverage levers
+
+1. **Preserve Age-8 trunk plasticity during `Proc3D v3` pretraining:** keep `ent_b ~ 1.0` across Stages 2–3 (avoid over-penalizing buttons in Stage 2) and add Shrink-and-Perturb / LayerNorm-everywhere / ReDo so the 4.6M-step trunk adapts button semantics as fast as scratch while keeping its `3.5×` Day-1 spatial-motor & homing advantage.
+2. **Prevent SM64 moat-diving novelty exploits universally (`H6`):** in `Proc3D v3`, add dive/rise underwater buoyancy physics (and air-drain hurt flash) so underwater swimming never out-earns land exploration, and weight `FrontierReplayBuffer` distillation strictly toward teacher-approved / higher-depth (`scene_depth > 0`) breakthroughs so castle entries distill into frozen weights immediately.
+
+---
+
+# Previous Session Handoff (2026-12-01, 20:15 CST — Developmental Embodied Brain R1077–R1079)
 
 ## Result first
 

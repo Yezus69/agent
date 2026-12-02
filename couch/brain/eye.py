@@ -2,10 +2,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from couch.brain.perception import MEAN, STD, StreamNorm, projection
+from couch.brain.perception import MEAN, STD, projection
 
 DINO_NAME = "facebook/dinov3-vitb16-pretrain-lvd1689m"
 VJEPA_NAME = "facebook/vjepa2-vitl-fpc64-256"
+VJEPA_DIFF_SCALE = 2.6
 
 
 class DualEye:
@@ -28,8 +29,6 @@ class DualEye:
         self.n_reg = int(getattr(dino.config, "num_register_tokens", 4))
         self.R_s = projection(seed, dino.config.hidden_size, d).to(self.dev)
         self.R_m = projection(seed + 1009, vjepa.config.hidden_size, d).to(self.dev)
-        self.norm_s = StreamNorm(self.n, d, n0, self.dev)
-        self.norm_m = StreamNorm(self.n, d, n0, self.dev)
         self.mean = torch.tensor(MEAN, device=self.dev).view(1, 3, 1, 1)
         self.std = torch.tensor(STD, device=self.dev).view(1, 3, 1, 1)
         self.ring = torch.zeros(self.n, self.T, 3, self.hw, self.hw, device=self.dev, dtype=torch.bfloat16)
@@ -62,8 +61,12 @@ class DualEye:
     def reset(self, mask=None):
         m = torch.ones(self.n, dtype=torch.bool, device=self.dev) if mask is None else torch.as_tensor(mask, device=self.dev).bool()
         self.refill |= m
-        self.norm_s.restart(m)
-        self.norm_m.restart(m)
+
+    def _static_feats(self, od):
+        ps = od[:, 1 + self.n_reg:, :] @ self.R_s
+        S = F.rms_norm(ps, (self.d,))
+        V = F.normalize(ps, dim=-1)
+        return S, V
 
     @torch.no_grad()
     def step(self, frames, new=None, update_norm=True):
@@ -84,12 +87,9 @@ class DualEye:
                             for i in range(0, self.n, self.chunk)]).float()
             ov = torch.cat([self.vjepa(pixel_values_videos=self.ring[i:i + self.chunk], skip_predictor=True).last_hidden_state
                             for i in range(0, self.n, self.chunk)]).float()
-        ps = od[:, 1 + self.n_reg:, :] @ self.R_s
+        S, V = self._static_feats(od)
         v = ov.view(self.n, self.T // 2, 64, -1)
-        pm = (v[:, -1] - v[:, 0]) @ self.R_m
-        S = self.norm_s(ps, update=update_norm)
-        M = self.norm_m(pm, update=update_norm)
-        V = F.normalize(S, dim=-1)
+        M = ((v[:, -1] - v[:, 0]) @ self.R_m) / VJEPA_DIFF_SCALE
         return S, M, V
 
     @torch.no_grad()
@@ -97,23 +97,15 @@ class DualEye:
         f = self._prep(frames)
         od = torch.cat([self.dino(pixel_values=f[i:i + self.chunk]).last_hidden_state
                         for i in range(0, f.shape[0], self.chunk)]).float()
-        ps = od[:, 1 + self.n_reg:, :] @ self.R_s
-        idx = torch.arange(f.shape[0], device=self.dev) if streams is None else torch.as_tensor(streams, device=self.dev).long()
-        S = self.norm_s(ps, idx=idx, update=False)
-        return S, F.normalize(S, dim=-1)
+        return self._static_feats(od)
 
     def state_dict(self):
         return {
-            "R_s": self.R_s.cpu(), "R_m": self.R_m.cpu(), "seed": self.seed, "n0": self.n0, "d": self.d,
-            "hw": self.hw, "T": self.T,
-            "prior_s": [self.norm_s.pmean.cpu(), self.norm_s.psq.cpu(), self.norm_s.pn.cpu()],
-            "prior_m": [self.norm_m.pmean.cpu(), self.norm_m.psq.cpu(), self.norm_m.pn.cpu()],
+            "R_s": self.R_s.cpu(), "R_m": self.R_m.cpu(), "seed": self.seed,
+            "n0": self.n0, "d": self.d, "hw": self.hw, "T": self.T, "stateless": True,
         }
 
     def load_state_dict(self, sd):
         self.R_s = sd["R_s"].to(self.dev)
         self.R_m = sd["R_m"].to(self.dev)
-        for nm, key in ((self.norm_s, "prior_s"), (self.norm_m, "prior_m")):
-            if key in sd:
-                nm.pmean, nm.psq, nm.pn = (t.to(self.dev, torch.float64) for t in sd[key])
         self.reset()

@@ -3,13 +3,14 @@ import math
 import torch
 
 from couch.adapter.base import CELLS, STICK, stick_dir
-from couch.sim.proc3d_world import (BODY_H, BODY_R, CEIL, CRATE, DT, FUNCS, GATE, GROUND, HAZARD, N_BALL, N_BOX, N_COL, N_ENT,
-                                    N_WED, NAMES, PITM, PLATM, RAMP, SWITCH, SWITCHM, WALL, Draws, _h32, default_params, generate)
+from couch.sim.proc3d_world import (BODY_H, BODY_R, BRIDGE, BRIDGEM, CEIL, CRATE, DT, FUNCS, GATE, GROUND, HAZARD, N_BALL, N_BOX,
+                                    N_COL, N_ENT, N_WED, NAMES, PITM, PLAT, PLATM, RAMP, SWITCH, SWITCHM, WALL, Draws, _h32,
+                                    default_params, generate)
 
 INF, FADE = 1e4, 5
 JUMP, INTERACT, CAM_L, CAM_R, STRAFE_L, STRAFE_R, DASH, PAUSE = range(len(FUNCS))
 PATROL, WIND, LUNGE, RECOVER, DISABLED = range(5)
-EVENTS = ("hurt", "fall", "death", "respawn", "pickup", "switch", "disable", "pause", "grab", "throw", "push", "jump")
+EVENTS = ("hurt", "fall", "death", "respawn", "pickup", "switch", "disable", "pause", "grab", "throw", "push", "jump", "portal", "dialog")
 
 
 def wrap(a):
@@ -45,10 +46,12 @@ class Proc3DEnv:
     # sampler: None (params uniform over the box, drawn from each world's seed) | tensor (d,) or (B, d) | callable(world indices)
     # returning params (len, d) or (params, seeds). episode_len (int or (lo, hi)) overrides the ep_len parameter when given.
     def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=None, seed=0, chunk=64, sampler=None,
-                 canonical_buttons=False, allow_pause=True):
+                 canonical_buttons=False, allow_pause=True, v3_features=False, allow_dialog=False, open_gate_frac=0.0):
         assert n_buttons >= len(FUNCS)
         self.n, self.H, self.W, self.nb, self.chunk = int(n_envs), int(hw[0]), int(hw[1]), int(n_buttons), int(chunk)
         self.canonical_buttons, self.allow_pause = bool(canonical_buttons), bool(allow_pause)
+        self.v3_features, self.allow_dialog = bool(v3_features), bool(allow_dialog)
+        self.open_gate_frac = float(open_gate_frac)
         self.dev = torch.device(device)
         self.ep_range = (episode_len, episode_len) if isinstance(episode_len, int) else episode_len
         self.seed, self.sampler = int(seed), sampler.to(self.dev) if torch.is_tensor(sampler) else sampler
@@ -66,6 +69,13 @@ class Proc3DEnv:
         self.yaw, self.cam_yaw, self.slope, self.health, self.crate_vy = z(), z(), z(), z(), z()
         self.yaw_rate, self.jump_y0, self.air_top, self.gait = z(), z(), z(), z()
         self.grounded, self.paused, self.sw_on, self.rising = z(dt=torch.bool), z(dt=torch.bool), z(dt=torch.bool), z(dt=torch.bool)
+        self.in_water = z(dt=torch.bool)
+        self.pit_water = z(2, dt=torch.bool)
+        self.portal_on = z(dt=torch.bool)
+        self.portal_pos, self.portal_dst = z(3), z(3)
+        self.portal_yaw, self.portal_cd = z(), z(dt=torch.long)
+        self.dialog_left, self.dialog_at = z(dt=torch.long), z(dt=torch.long)
+        self.dialog_top = z(dt=torch.bool)
         self.sup = z(dt=torch.long)
         self.invuln, self.hurt_t, self.fade_t, self.fade_kind, self.stun = (z(dt=torch.long) for _ in range(5))
         self.held, self.collected, self.lives_left = z(dt=torch.long), z(dt=torch.long), z(dt=torch.long)
@@ -105,7 +115,8 @@ class Proc3DEnv:
     # ---------------------------------------------------------------- evaluation only (H1): never feed this to a learner
     def telem(self):
         t = dict(pos=self.pos, vel=self.vel, yaw=self.yaw, cam_yaw=self.cam_yaw, grounded=self.grounded, health=self.health,
-                 collected=self.collected, held=self.held, paused=self.paused, fade=self.fade_t, invuln=self.invuln,
+                 collected=self.collected, held=self.held, paused=self.paused, dialog=self.dialog_left > 0, in_water=self.in_water,
+                 fade=self.fade_t, invuln=self.invuln,
                  sw_on=self.sw_on, gate_top=self.box_hi[:, GATE, 1], gate_on=self.box_on[:, GATE], crate_lo=self.box_lo[:, CRATE],
                  crate_hi=self.box_hi[:, CRATE], ball_pos=self.ball_pos, ball_vel=self.ball_vel, col_left=self.col_left,
                  ent_pos=self.ent_pos, ent_yaw=self.ent_yaw, ent_state=self.ent_state, slope=self.slope, support=self.sup,
@@ -161,13 +172,117 @@ class Proc3DEnv:
         for t in (self.vel, self.slope, self.crate_vy, self.paused, self.sw_on, self.sup, self.invuln, self.hurt_t,
                   self.fade_t, self.fade_kind, self.stun, self.collected, self.prev_btn, self.ball_vel, self.ent_state,
                   self.ent_t, self.ent_dir, self.yaw_rate, self.jump_y0, self.air_top, self.rising, self.pads, self.over, self.ep_t,
-                  *self.ev.values()):
+                  self.in_water, self.pit_water, self.portal_on, self.portal_pos, self.portal_dst, self.portal_yaw, self.portal_cd,
+                  self.dialog_left, self.dialog_at, self.dialog_top, *self.ev.values()):
             t[ii] = 0
         self.pads[ii, :, 0] = STICK["center"]  # the latency queue starts with a neutral pad
+        if self.open_gate_frac > 0.0:
+            ug = Draws(seeds, stream=0x7301)(1)[:, 0]
+            open_g = ug < self.open_gate_frac
+            self.box_on[ii, GATE] &= ~open_g
+        if self.allow_dialog:
+            ud = Draws(seeds, stream=0x7302)(3)
+            has_dlg = ud[:, 0] < 0.35
+            self.dialog_at[ii] = torch.where(has_dlg, (25 + ud[:, 1] * 140).long(), torch.full_like(ii, 10**9))
+            self.dialog_top[ii] = ud[:, 2] < 0.5
+        else:
+            self.dialog_at[ii] = 10**9
+        if self.v3_features:
+            self._apply_v3_world(ii, seeds)
         for k in EVENTS:
             self.prev_counts[k][ii] = self.counts[k][ii]
             self.counts[k][ii] = 0
         self.slot_ep[ii] += 1
+
+    def _apply_v3_world(self, ii, seeds):
+        # Universal 3D outdoor/water/portal/flanking priors (zero game-specific rules, pure GPU-vectorized geometry)
+        u = Draws(seeds, stream=0x7303)(12)
+        m = len(ii)
+        # 1. Buoyant water basins on ~55% of non-flat pits (replaces instant-death pit with swimmable water!)
+        is_w = self.pit_on[ii] & (u[:, :2] < 0.55)
+        self.pit_water[ii] = is_w
+        self.pit_haz[ii] = self.pit_haz[ii] & ~is_w
+        self.pit_d[ii] = torch.where(is_w, 1.8 + 0.8 * u[:, 2:3], self.pit_d[ii])
+        # 2. Wide outdoor hilly courtyard + moat + narrow bridge + doorway portal (~45% of v3 worlds)
+        out = u[:, 3] < 0.45
+        oi = ii[out]
+        if len(oi) > 0:
+            uo = u[out]
+            k = len(oi)
+            # Open outdoor courtyard in Room 0..1: widen scale, remove ceiling, open gate, make Room 0+1 a bright outdoor ground
+            self.indoor[oi] = False
+            self.ceil_h[oi] = 1e3
+            self.box_on[oi, GATE] = False
+            # Make Room 0 wide and place a water basin + narrow bridge across Room 1 leading to a walkable portal at Door 1!
+            # Keep exact arena/wall bounds consistent so collision/rendering stay exact
+            rx0_1 = self.room_x0[oi, 1]
+            rx1_1 = self.room_x1[oi, 1]
+            D = self.depth[oi]
+            # Turn band 0 into a full-width water moat with a narrow wooden bridge
+            px0 = rx0_1 + 1.2
+            px1 = (rx1_1 - 1.5).clamp(min=px0 + 2.2)
+            bw = 1.4 + 1.0 * uo[:, 4]
+            bz = 1.2 + uo[:, 5] * (D - 2.4 - bw).clamp(min=0.2)
+            self.pit_on[oi, 0] = True
+            self.pit_water[oi, 0] = True
+            self.pit_haz[oi, 0] = False
+            self.pit_lo[oi, 0, 0], self.pit_hi[oi, 0, 0] = px0, px1
+            self.pit_lo[oi, 0, 1], self.pit_hi[oi, 0, 1] = 0.0, D
+            self.pit_d[oi, 0] = 2.0
+            self.box_on[oi, BRIDGE] = True
+            self.box_mat[oi, BRIDGE] = BRIDGEM
+            self.box_lo[oi, BRIDGE] = torch.stack([px0 - 0.4, torch.full_like(px0, -0.3), bz], -1)
+            self.box_hi[oi, BRIDGE] = torch.stack([px1 + 0.4, torch.full_like(px0, 0.06), bz + bw], -1)
+            # Disable any conflicting wedge/plat in room 1 so bridge is clean
+            self.box_on[oi, PLAT] = False
+            self.wed_on[oi, 0] = False
+            # Add a gentle climbable hill/ramp in Room 0 so 3P outdoor terrain has real elevation
+            w0_end = self.room_x1[oi, 0]
+            self.wed_on[oi, 1] = True
+            self.wed_lo[oi, 1] = torch.stack([w0_end * 0.25, torch.zeros_like(D), D * 0.12], -1)
+            self.wed_hi[oi, 1] = torch.stack([w0_end * 0.72, 0.9 + 0.5 * uo[:, 6], D * 0.48], -1)
+            # Walkable doorway portal at the far end of Room 1 -> warps into Room 2 interior!
+            p_x = rx1_1 - 0.65
+            p_z = bz + bw * 0.5
+            dst_x = self.room_x0[oi, 2] + 1.2
+            dst_z = D * 0.5
+            self.portal_on[oi] = True
+            self.portal_pos[oi] = torch.stack([p_x, torch.zeros_like(D), p_z], -1)
+            self.portal_dst[oi] = torch.stack([dst_x, torch.zeros_like(D), dst_z], -1)
+            self.portal_yaw[oi] = math.pi / 2.0  # facing +x deeper into Room 2!
+            self.lamp_pos[oi] = torch.stack([p_x, torch.full_like(D, 1.4), p_z], -1)
+            self.sw_on[oi] = True
+            self.sw_col[oi] = torch.tensor([1.0, 0.85, 0.25], device=self.dev)
+            # Outdoor bright grass/earth/sky palette on half of outdoor worlds
+            nat = uo[:, 7] < 0.65
+            ni = oi[nat]
+            if len(ni) > 0:
+                self.mat_c1[ni, GROUND] = torch.tensor([0.28, 0.62, 0.24], device=self.dev)
+                self.mat_c2[ni, GROUND] = torch.tensor([0.20, 0.48, 0.16], device=self.dev)
+                self.mat_c1[ni, WALL] = torch.tensor([0.74, 0.72, 0.68], device=self.dev)
+                self.mat_c2[ni, WALL] = torch.tensor([0.56, 0.54, 0.50], device=self.dev)
+                self.mat_c1[ni, BRIDGEM] = torch.tensor([0.58, 0.38, 0.20], device=self.dev)
+                self.mat_c2[ni, BRIDGEM] = torch.tensor([0.42, 0.26, 0.12], device=self.dev)
+                self.sky_top[ni] = torch.tensor([0.22, 0.52, 0.95], device=self.dev)
+                self.sky_hor[ni] = torch.tensor([0.62, 0.80, 0.98], device=self.dev)
+        # 4. Randomize initial 3P orbit camera yaw (360-deg symmetry -> prevents artificial UP-bias!)
+        is_orb = (self.cam_kind[ii] == 2) & (self.ctrl_mode[ii] == 0) & (u[:, 9] < 0.75)
+        if bool(is_orb.any()):
+            self.cam_yaw[ii] = torch.where(is_orb, wrap(self.start_yaw[ii] + (u[:, 10] * 2.0 - 1.0) * math.pi), self.cam_yaw[ii])
+        # 3. Accessible flanking creature in Room 0 (away from start) on ~35% of worlds with entities active
+        spawn_r0 = (u[:, 8] < 0.35) & (self.ent_on[ii, 0])
+        si = ii[spawn_r0]
+        if len(si) > 0:
+            w0 = self.room_x1[si, 0]
+            D = self.depth[si]
+            # Place creature in far half of Room 0 relative to start_pos
+            ex = torch.where(self.start_pos[si, 0] < w0 * 0.5, w0 * 0.72, w0 * 0.28)
+            ez = torch.where(self.start_pos[si, 2] < D * 0.5, D * 0.72, D * 0.28)
+            self.ent_pos[si, 0] = torch.stack([ex, torch.zeros_like(ex), ez], -1)
+            self.ent_pos0[si, 0] = self.ent_pos[si, 0]
+            self.ent_home_lo[si, 0] = torch.stack([torch.full_like(ex, 1.0), torch.full_like(ex, 1.0)], -1)
+            self.ent_home_hi[si, 0] = torch.stack([(w0 - 1.0).clamp(min=1.5), (D - 1.0).clamp(min=1.5)], -1)
+            self.ent_wp[si, 0] = torch.stack([ex, ez], -1)
 
     # ---------------------------------------------------------------- geometry queries (B, N)
     def _wedge_h(self, x, z):
@@ -266,7 +381,12 @@ class Proc3DEnv:
         self.paused ^= press[:, PAUSE]
         ev["pause"] = press[:, PAUSE]
         live = ~self.paused
-        ctl = live & (self.fade_t == 0)
+        trig_dlg = self.allow_dialog & live & (self.fade_t == 0) & (self.dialog_left == 0) & (self.ep_t == self.dialog_at)
+        self.dialog_left = torch.where(trig_dlg, torch.full_like(self.dialog_left, 2), self.dialog_left)
+        dlg_adv = live & (self.dialog_left > 0) & (press[:, JUMP] | press[:, INTERACT])
+        self.dialog_left = (self.dialog_left - dlg_adv.long()).clamp(min=0)
+        ev["dialog"] = dlg_adv
+        ctl = live & (self.fade_t == 0) & (self.dialog_left == 0)
         stun = self.stun > 0
         dtw, dta = DT * live.float(), DT * ctl.float()
         cf = (ctl & ~stun).float()
@@ -300,9 +420,13 @@ class Proc3DEnv:
 
         vx, vy, vz = self.vel.unbind(-1)
         g0 = self.grounded
-        speed = self.move_v * (1 + (self.dash_mul - 1) * held[:, DASH] * cf)
-        steep = g0 & (self.slope > self.traction)
-        tau = torch.where(g0, torch.where(moving, self.tau_acc, self.tau_stop), self.tau_acc * 3)
+        x0, y0, z0 = self.pos.unbind(-1)
+        in_w = (self.pit_on & self.pit_water & (x0[:, None] > self.pit_lo[..., 0]) & (x0[:, None] < self.pit_hi[..., 0])
+                & (z0[:, None] > self.pit_lo[..., 1]) & (z0[:, None] < self.pit_hi[..., 1])).any(1) & (y0 < -0.1)
+        self.in_water = in_w
+        speed = self.move_v * (1 + (self.dash_mul - 1) * held[:, DASH] * cf) * torch.where(in_w, 0.55, 1.0)
+        steep = g0 & ~in_w & (self.slope > self.traction)
+        tau = torch.where(g0 | in_w, torch.where(moving, self.tau_acc, self.tau_stop), self.tau_acc * 3)
         tau = torch.where(steep | stun, torch.full_like(tau, 0.6), tau)
         ctrl_k = torch.where(steep, 0.15, 1.0)
         blend = 1 - torch.exp(-dta / tau)
@@ -310,21 +434,25 @@ class Proc3DEnv:
         vz = vz + (mz * speed * ctrl_k - vz) * blend
         vmag = torch.hypot(vx, vz)
         vx, vz = vx * (11.0 / vmag.clamp(min=11.0)), vz * (11.0 / vmag.clamp(min=11.0))
-        jump = press[:, JUMP] & g0 & ~steep & ctl & ~stun  # no push-off from a slope past the traction limit
-        ev["jump"] = jump
+        jump = press[:, JUMP] & g0 & ~steep & ~in_w & ctl & ~stun  # no push-off from a slope past the traction limit
+        ev["jump"] = jump | (in_w & press[:, JUMP] & ctl & ~stun)
         vy = torch.where(jump, self.jump_v, vy)
+        # Buoyant water swimming: pressing Jump strokes/leaps upward so body can surface and jump onto land!
+        swim_tap = in_w & ctl & ~stun & press[:, JUMP]
+        swim_hold = in_w & ctl & ~stun & (held[:, JUMP] > 0.5)
+        vy = torch.where(swim_tap, 0.85 * self.jump_v, torch.where(swim_hold, torch.maximum(vy, 0.35 * self.jump_v), vy))
         self.jump_y0 = torch.where(jump, self.pos[:, 1], self.jump_y0)
-        self.rising = (self.rising | jump) & (vy > 0)
+        self.rising = (self.rising | jump) & (vy > 0) & ~in_w
         # releasing the button cuts the rise, so the apex stays at the tap height (jump_tap x jump_h)
         cut = self.rising & ctl & ~jump & (held[:, JUMP] < 0.5)
         vcap = (2 * g * (self.jump_tap * self.jump_h - (self.pos[:, 1] - self.jump_y0)).clamp(min=0)).sqrt()
         vy = torch.where(cut, torch.minimum(vy, vcap), vy)
-        air = ~g0 | jump
-        vy_end = torch.where(air, vy - g * dta, torch.zeros_like(vy))
-        x0, y0, z0 = self.pos.unbind(-1)
+        air = ~g0 | jump | in_w
+        vy_w = vy * 0.78 - 1.4 * dta
+        vy_end = torch.where(in_w, vy_w, torch.where(air, vy - g * dta, torch.zeros_like(vy)))
         y1 = y0 + 0.5 * (vy + vy_end) * dta  # exact for constant gravity, so the apex is jump_h
         yb = torch.maximum(y0, y1)
-        step = torch.where(g0 & ~jump, self.step_h, 0.0) + 1e-3  # only a body standing on ground steps up
+        step = torch.where((g0 & ~jump) | (in_w & (y1 > -0.55)), self.step_h + torch.where(in_w, 0.45, 0.0), 0.0) + 1e-3
 
         # crate: pushed along the dominant contact axis; swept, so it stops at anything taller than a step
         cl, ch = self.box_lo[:, CRATE], self.box_hi[:, CRATE]
@@ -378,6 +506,7 @@ class Proc3DEnv:
             pen = ((BODY_R + self.ent_r - dd).clamp(min=0) * ent_solid).clamp(max=0.15)
             ddx, ddz = vx * dta / 3 + (ex_ / dd * pen).sum(1), vz * dta / 3 + (ez_ / dd * pen).sum(1)
             qlo, qhi, deep = (t[:, 0] for t in self._pit_walls(x[:, None], z[:, None], ((y0 < -step) | left)[:, None], BODY_R))
+            deep = deep & ~(in_w & (y1 >= -0.55))  # swimming near the surface can exit onto the bank/bridge!
             nx, nz = (t[:, 0] for t in self._sweep(x[:, None], z[:, None], ddx[:, None], ddz[:, None], yb[:, None], rb[:, None], step[:, None], head)[:2])
             nx = torch.where(deep, torch.minimum(torch.maximum(nx, qlo[..., 0]), qhi[..., 0]), nx)
             nz = torch.where(deep, torch.minimum(torch.maximum(nz, qlo[..., 1]), qhi[..., 1]), nz)
@@ -574,34 +703,46 @@ class Proc3DEnv:
         inp = self.pit_on & (self.pos[:, None, 0] > self.pit_lo[..., 0]) & (self.pos[:, None, 0] < self.pit_hi[..., 0]) \
             & (self.pos[:, None, 2] > self.pit_lo[..., 1]) & (self.pos[:, None, 2] < self.pit_hi[..., 1])
         fall = ctl & self.grounded & (self.sup == 0) & (self.pos[:, 1] < -0.1) & (inp & self.pit_haz).any(1)
-        fdmg = ((fall_h - self.hurt_h) / self.hurt_h).clamp(0, 1) * ~fall  # landing from higher than this body's limit hurts
-        self.health = self.health - self.dmg_ent * hurt - (inp * self.pit_dmg).amax(1) * fall - fdmg
+        fdmg = ((fall_h - self.hurt_h) / self.hurt_h).clamp(0, 1) * ~fall * ~in_w  # landing in water cushions fall
+        air_dmg = torch.where(in_w & (self.pos[:, 1] < -0.9) & ctl, 0.04 * dta, torch.zeros_like(dta))
+        self.health = self.health - self.dmg_ent * hurt - (inp * self.pit_dmg).amax(1) * fall - fdmg - air_dmg
         hurt = hurt | (fdmg > 0)
         self.stun = torch.where(hurt, 4, self.stun)
         self.invuln = torch.where(hurt, 15, self.invuln)
         self.hurt_t = torch.where(hurt | fall, 2, self.hurt_t)
         dead = ctl & (self.health <= 0)
-        start_fade = fall | dead
+        # Walkable portal fade-to-black transition (two-way doorway between outdoor courtyard and indoor chamber!)
+        p_dist = torch.hypot(self.pos[:, 0] - self.portal_pos[:, 0], self.pos[:, 2] - self.portal_pos[:, 2])
+        enter_p = self.portal_on & ctl & ~dead & ~fall & (self.portal_cd == 0) & (p_dist < 0.95) & (self.pos[:, 1].abs() < 1.2)
+        start_fade = fall | dead | enter_p
         self.fade_t = torch.where(start_fade, 2 * FADE, self.fade_t)
-        self.fade_kind = torch.where(start_fade, torch.where(dead, 2, 1), self.fade_kind)
-        dropped = start_fade[:, None] & (torch.arange(N_BALL, device=dev) == self.held[:, None])
+        self.fade_kind = torch.where(start_fade, torch.where(dead, 2, torch.where(enter_p, 3, 1)), self.fade_kind)
+        dropped = (fall | dead)[:, None] & (torch.arange(N_BALL, device=dev) == self.held[:, None])
         self.ball_vel = torch.where(dropped[..., None], torch.zeros_like(self.ball_vel), self.ball_vel)
-        self.held = torch.where(start_fade, -1, self.held)
-        ev.update(hurt=hurt | fall, fall=fall, death=dead)
+        self.held = torch.where(fall | dead, -1, self.held)
+        ev.update(hurt=hurt | fall, fall=fall, death=dead, portal=enter_p)
         self.fade_t = (self.fade_t - (live & ~start_fade).long()).clamp(min=0)
         resp = live & (self.fade_t == FADE) & ~start_fade
         die = resp & (self.fade_kind == 2)
-        self.pos = torch.where(resp[:, None], torch.where(die[:, None], self.start_pos, self.safe_pos), self.pos)
+        port = resp & (self.fade_kind == 3)
+        self.pos = torch.where(resp[:, None], torch.where(port[:, None], self.portal_dst, torch.where(die[:, None], self.start_pos, self.safe_pos)), self.pos)
         self.vel = torch.where(resp[:, None], torch.zeros_like(self.vel), self.vel)
-        self.yaw = torch.where(die, self.start_yaw, self.yaw)
-        self.cam_yaw = torch.where(die, self.start_yaw, self.cam_yaw)
+        self.yaw = torch.where(port, self.portal_yaw, torch.where(die, self.start_yaw, self.yaw))
+        self.cam_yaw = torch.where(port, self.portal_yaw, torch.where(die, self.start_yaw, self.cam_yaw))
+        if bool(port.any()):
+            old_p = self.portal_pos[port].clone()
+            self.portal_pos[port] = self.portal_dst[port]
+            self.portal_dst[port] = old_p
+            self.portal_yaw[port] = wrap(self.portal_yaw[port] + math.pi)
+            self.portal_cd[port] = 50
+        self.portal_cd = (self.portal_cd - live.long()).clamp(min=0)
         self.health = torch.where(die, torch.ones_like(self.health), self.health)
         self.lives_left = self.lives_left - (die & (self.lives > 0)).long()
         self.over = die & (self.lives > 0) & (self.lives_left <= 0)
         self.grounded = self.grounded | resp
         self.sup = torch.where(resp, 0, self.sup)
-        self.invuln = torch.where(resp, 20, self.invuln)
-        ev["respawn"] = resp
+        self.invuln = torch.where(resp & ~port, 20, self.invuln)
+        ev["respawn"] = resp & ~port
         dec = live.long()
         self.invuln, self.hurt_t, self.stun = ((t - dec).clamp(min=0) for t in (self.invuln, self.hurt_t, self.stun))
         self.ev = ev
@@ -821,6 +962,7 @@ class Proc3DEnv:
         nrm = torch.where((kind == 1)[..., None], pitn, torch.where(((kind == 2) | isw)[..., None], bn,
                           torch.where((kind == 4)[..., None], sn, torch.where((kind == 5)[..., None], -up, up.expand_as(p)))))
         haz = self.pit_haz[sl].gather(1, q)
+        wat = self.pit_water[sl].gather(1, q)
         mat = torch.where(kind == 1, torch.where(pit_floor, torch.where(haz, HAZARD, GROUND), PITM), torch.where(kind == 2, self.box_mat[sl].gather(1, kb),
                           torch.where(isw, RAMP, torch.where(kind == 5, CEIL, GROUND))))
         sc = self.mat_sc[sl].gather(1, mat)
@@ -829,6 +971,10 @@ class Proc3DEnv:
         tex = self._tex(uu, vv, self.mat_fam[sl].gather(1, mat), self.anim[sl, None])
         c1, c2 = g3(self.mat_c1[sl], mat), g3(self.mat_c2[sl], mat)
         col = c2 + (c1 - c2) * tex[..., None]
+        # Vibrant animated blue/teal water tint for buoyant water pits
+        wrip = 0.78 + 0.22 * vnoise(px * 2.2 + self.anim[sl, None] * 0.25, pz * 2.2 - self.anim[sl, None] * 0.18)
+        wcol = torch.tensor([0.14, 0.46, 0.88], device=self.dev) * wrip[..., None]
+        col = torch.where(((kind == 1) & wat)[..., None], wcol, col)
         # fine detail for close surfaces, each octave faded out once a pixel covers half its period
         fpix = 2 * t / (foc[:, None] * self.H)
         det = sum(a * (1 - fpix * sc * fq).clamp(0, 1) * (vnoise(uu * fq + o, vv * fq - o) - 0.5) for a, fq, o in ((0.8, 4.0, 0.0), (0.8, 13.0, 3.1), (0.8, 37.0, 7.7)))
@@ -863,7 +1009,10 @@ class Proc3DEnv:
         skyc = torch.where(((d * sun).sum(-1) > 0.996)[..., None], torch.full_like(skyc, 1.0), skyc)
         fog = (1 - torch.exp(-t.clamp(max=200) * self.fog_k[sl, None]))[..., None]
         col = col * (1 - fog) + self.fog_col[sl][:, None] * fog
-        return torch.where((t >= INF)[..., None], skyc, col)
+        # Underwater blue tint when immersed in buoyant water
+        sub = (self.in_water[sl] & (ro[:, 1] < 0.4))[:, None, None]
+        out_c = torch.where((t >= INF)[..., None], skyc, col)
+        return torch.where(sub, out_c * 0.68 + torch.tensor([0.05, 0.22, 0.42], device=self.dev) * 0.32, out_c)
 
     def _tex(self, u, v, fam, k):
         fu, fv = u.floor(), v.floor()
@@ -911,4 +1060,14 @@ class Proc3DEnv:
         icon = (cx > 0.025) & (cx < 0.075) & (cy < 0.11)
         frame = self.pause_box[:, None, None] & (cx < 0.3) & (cy < 0.22) & ~((cx < 0.285) & (cy < 0.205))
         dim = torch.where((icon | frame)[..., None], self.pause_col[:, None, None], img * 0.35)
+        # Universal dialog / cutscene text-box overlay (cleared by Jump or Interact)
+        dy0 = torch.where(self.dialog_top[:, None, None], 0.08, 0.66)
+        in_d = (X >= 0.08) & (X <= 0.92) & (Y >= dy0) & (Y <= dy0 + 0.24)
+        brd_d = in_d & ((X < 0.10) | (X > 0.90) | (Y < dy0 + 0.02) | (Y > dy0 + 0.22))
+        line1 = (X >= 0.14) & (X <= 0.80) & ((Y - (dy0 + 0.06)).abs() < 0.012)
+        line2 = (X >= 0.14) & (X <= 0.72) & ((Y - (dy0 + 0.12)).abs() < 0.012)
+        line3 = (X >= 0.14) & (X <= 0.56) & ((Y - (dy0 + 0.18)).abs() < 0.012)
+        dlg_c = torch.where(brd_d[..., None], torch.full_like(img, 0.92),
+                            torch.where((line1 | line2 | line3)[..., None], torch.full_like(img, 0.95), img * 0.22 + 0.05))
+        img = torch.where(((self.dialog_left > 0)[:, None, None] & in_d)[..., None], dlg_c, img)
         return torch.where(self.paused[:, None, None, None], dim, img)
