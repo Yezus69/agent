@@ -1,4 +1,34 @@
-# Current State & Handoff (2026-12-02 — Genesis Multi-Step JEPA + 3D Object Permanence, R1083)
+# Current State & Handoff (2026-12-02 — Zero-PPO Latent World-Model MPC, R1084)
+
+## Result first
+
+- **Honest verdict on `E6-vmb` (zero-sim reactive PPO) and `E7-lmpc` (zero-PPO, zero-sim, zero-hardcoded-rules Latent World-Model MPC on frozen `TriStreamEye`, `R1084`, `H1–H7` strict):** **NEITHER entered Peach's Castle on SM64 (`0/16` frozen) and `E7-lmpc` regressed on ViZDoom frozen frags (`2 vs 5` scratch), despite achieving `11–12 ms` `B=1` RT (`~83–90 Hz`), cutting SM64 moat immersion `7×` (`water 0.068 vs E5-jepa 0.475`), cutting Doom deaths `-20%` (`84 vs 105`) and repeat-blocks `-8.3 pp` (`20.4% vs 28.7%`), and advancing SM64 exploration `2.69×` (`112.0 vs 41.6` cells, `2/16` bridge, `1/16` castle front-door red carpet `z=-1,482`).**
+  - **What was built & kept (`couch/brain/{geosem_eye,lmpc,lmpc_arm,progress_teacher}.py`, `scripts/train_lmpc.py`, `couch/tests/test_lmpc.py`):**
+    1. Upgraded frozen `TriStreamEye` (`return_vj=True` exposing both `V-JEPA 2` spatiotemporal state `vj_last` and motion `mot`), pure-pixel 5-tick background stall detector `PurePixelMotionSense` (`0.962` ROC AUC on real SM64 wall blockage, 0 telemetry, 0 sim), and empirically falsified dense patch-level affordance value `dense_affordance_prior(aff)` (`moat -0.014 < spawn +0.384 < castle_approach +0.490 < painting_room +0.607 < castle_interior +0.818`; global `SigLIP 2` value was falsified and rejected).
+    2. `LatentMPCBrain`: off-policy `H=4` (`1.6s`) autoregressive latent world model + double-Q TD + frozen `Q_ema` actor + 2-iteration `K=64` GPU CEM planner + decaying `ProgressTeacher` (`gpt-6.2-astra`, 4–5 calls → 0 at test time). Abandoned `E6-vmb` PPO code deleted from tree (evidence preserved in `runs/lab/E6-vmb/`).
+  - **Brand-new-seed frozen SM64 exam (`seed 971001`, `16b × 1800t = 0.8 bh`, 0 LLM — identical protocol to `R1083`):**
+    - `lmpc_scratch`: `cells=41.62`, `path=18,143`, `blk=0.1284`, `max_st=9.2`, `rep_blk=18.8% (6/32)`, `bridge=0/16`, `red_carpet=0/16`, `castle=0/16`, `water=0.000`, `still(s12)=80.0%`.
+    - `sm64_lmpc_nollm` (`13.18 bh`, 0 LLM): `cells=93.75 (2.25×)`, `path=34,552`, `blk=0.2463`, `max_st=31.8`, `rep_blk=29.3%`, `bridge=0/16`, `red_carpet=0/16`, `castle=0/16`, `water=0.062`, `still=37.6%`.
+    - `sm64_lmpc_main` (`13.10 bh`, 4 valid LLM calls `0.431/bh` → 0 at test time): `cells=112.00 (2.69×)`, `path=39,783 (2.19×)`, `blk=0.2198`, `max_st=174.6 (p90 575.5)`, **`rep_blk=12.8% (19/148)`**, **`bridge=2/16 (559t)`**, **`red_carpet=1/16 (180t, b0 t981..1103 reached z=-1,482 at castle door)`**, **`castle=0/16`**, **`paint=0/16`**, **`bob=0/16`**, **`stars=0/16`**, **`water=0.068`**, `still=32.5%` (`inner=14.9%`).
+  - **Brand-new-seed frozen ViZDoom exam (`seed 972001`, `16b × 1800t = 0.8 bh`, 0 LLM — identical protocol to `R1083`):**
+    - `lmpc_scratch`: `cells=117.38`, `path=36,419`, `blk=0.1033`, `max_st=18.1`, `rep_blk=28.7% (138/481)`, `frags=5 (6.25/bh)`, `suic=7`, `hits=72 (90.0/bh)`, `dmg_taken=12,884`, `deaths=105`, `pickups=154`.
+    - `doom_lmpc_main` (`17.49 bh`, 4 LLM calls `0.300/bh` → 0 at test time; `181` online frags): `cells=120.94`, `path=39,405`, `blk=0.1026`, `max_st=20.1`, **`rep_blk=20.4% (106/520)`**, **`deaths=84 (-20%)`**, **`dmg_taken=10,979 (-15%)`**, `pickups=158`, **BUT** **`frags=2 (2.50/bh)`**, **`hits=46 (57.5/bh)`**, **`suic=9`**, `C_LEFT+C_RIGHT` pressed simultaneously `32.1%` of ticks.
+  - **Sealed `B=1` 10 Hz RT (`--mode rt`, idle GPU 0, 60 s, 0 LLM):**
+    - **SM64 (`sm64_lmpc_main`):** **`p50 12.05 ms / p95 17.17 ms / p99 18.58 ms`** (`1/615` cold-start late, `~83 Hz`).
+    - **ViZDoom (`doom_lmpc_main`):** **`p50 11.14 ms / p95 16.18 ms / p99 16.34 ms`** (`1/635` cold-start late, `~90 Hz`).
+  - **Three root causes directly proven by code & tape audit (must fix before any next run):**
+    1. **Detached context Transformer bug (`scripts/train_lmpc.py:518`):** `c0 = batch["c0"]` came from detached replay tensors, giving `blocks`, `pad_enc`, and `sense_enc` **zero gradients** for the entire 25-min training run on both games.
+    2. **Stationary loophole (`PurePixelMotionSense` `pushing = sxy.norm > 0.35`):** Holding center stick (`s12`, `32.5%` of frozen SM64 ticks; `47.4%` incl. inner ring) emitted `st_real = 0` (`st_m = 0.003` while `blk = 0.286`), letting CEM park safely away from walls/moat or sit idle underwater (`max_st = 174.6`).
+    3. **Action collapse / survival cowardice on Doom + `1.6s` flat-scalar horizon limit on SM64:** Heavy damage/flash failure penalties without stick/button diversity taught Doom to avoid fights (`deaths 105 → 84`) while collapsing `pi_prior` onto `C_LEFT+C_RIGHT` (`32.1%`) and slashing frags (`5 → 2`); on SM64, `b0` reached the castle door red carpet (`z=-1,482`) and walked back off the bridge because `H=4` (`1.6s`) flat-scalar `Q` cannot hold a persistent 3D spatial subgoal across narrow multi-second bottlenecks (`bridge → Lakitu → castle door`).
+
+## Next highest-leverage levers
+
+1. **Fix the 3 proven `E7-lmpc` bugs first (cheap falsifier before long runs):** (a) Backpropagate through a short sequence window of the causal context Transformer during replay updates (add unit test asserting non-zero finite grad on `blocks[0].qkv.weight` and `pad_enc`), (b) remove the `s12` idle loophole (penalize prolonged zero background displacement when not in UI dialog, and ensure CEM elite sampling never collapses onto `s12` or conflicting strafe pairs), (c) decouple combat aggression from hurt-avoidance in `doom` (don't penalize firing/combat engagement via `CausalPlaceMemory` flash).
+2. **Add goal-conditioned persistent 3D subgoal planning on top of the latent world model (`H6` strict):** Bind a persistent egocentric 3D visual/affordance subgoal (e.g. doorway/bridge/passage/enemy patch tracked across turns without hardcoded SM64 rules) and score multi-step latent rollouts by progress toward that subgoal + learned `Q`, closing the gap between `E5-jepa` (`3/16` Castle, `1/16` BoB) and `E7-lmpc` (`water=0.068`, `rep_blk=12.8%`, zero sim, zero hardcoded rules).
+
+---
+
+# Previous Session Handoff (2026-12-02 — Genesis Multi-Step JEPA + 3D Object Permanence, R1083)
 
 ## Result first
 

@@ -131,6 +131,7 @@ class TriStreamEye:
         self.R_vis = projection(seed, D_s, self.d_vis).to(self.dev)
         self.R_place = projection(seed + 503, D_s, self.d_place).to(self.dev)
         self.R_mot = projection(seed + 1009, D_v, self.d_mot).to(self.dev)
+        self.R_vj = projection(seed + 1511, D_v, self.d_mot).to(self.dev)
 
         self.mean_im = torch.tensor(MEAN, device=self.dev).view(1, 3, 1, 1)
         self.std_im = torch.tensor(STD, device=self.dev).view(1, 3, 1, 1)
@@ -186,7 +187,7 @@ class TriStreamEye:
         xv = ((F.interpolate(x, (self.vjepa_hw, self.vjepa_hw), mode="bilinear", align_corners=False) - self.mean_im) / self.std_im).to(torch.bfloat16)
         return xd, xs, xv
 
-    def _decode(self, d_raw, seq, sem, ov, update_prev=True):
+    def _decode(self, d_raw, seq, sem, ov, update_prev=True, return_vj=False):
         B = d_raw.shape[0]
         # 1. 3D Geometry (14x14x4): robust 5th-95th pct normalized inverse depth [d_norm, grad_x, grad_y, d_delta]
         d14 = F.adaptive_avg_pool2d(d_raw.float().unsqueeze(1), (14, 14)).squeeze(1)
@@ -218,16 +219,20 @@ class TriStreamEye:
         p_full = (seq_f @ self.R_place).view(B, 14, 14, self.d_place).permute(0, 3, 1, 2)
         v_place = F.normalize(F.avg_pool2d(p_full, 2).permute(0, 2, 3, 1).reshape(B, 49, self.d_place), dim=-1)
 
-        # 4. Dorsal Video-Physics Motion (8x8x64)
+        # 4. Dorsal Video-Physics State + Motion (8x8x64 each)
         if ov is not None:
             v = ov.float().view(B, self.T // 2, 64, -1)
             mot = (((v[:, -1] - v[:, 0]) @ self.R_mot) / VJEPA_DIFF_SCALE).view(B, 8, 8, self.d_mot)
+            vj_last = F.rms_norm(v[:, -1] @ self.R_vj, (self.d_mot,)).view(B, 8, 8, self.d_mot)
         else:
             mot = torch.zeros(B, 8, 8, self.d_mot, device=self.dev, dtype=torch.float32)
+            vj_last = torch.zeros_like(mot)
+        if return_vj:
+            return geo, aff, vis, mot, vj_last, v_place
         return geo, aff, vis, mot, v_place
 
     @torch.no_grad()
-    def step(self, frames, new=None):
+    def step(self, frames, new=None, return_vj=False):
         if new is not None:
             self.reset(new)
         xd, xs, xv = self._prep(frames)
@@ -252,7 +257,7 @@ class TriStreamEye:
             seq, sem = torch.cat(seqs, 0), torch.cat(sems, 0)
             ov = torch.cat([self.vjepa(pixel_values_videos=self.ring[i:i + self.chunk], skip_predictor=True).last_hidden_state
                             for i in range(0, self.n, self.chunk)], 0)
-        return self._decode(d_raw, seq, sem, ov, update_prev=True)
+        return self._decode(d_raw, seq, sem, ov, update_prev=True, return_vj=return_vj)
 
     @torch.no_grad()
     def encode_static(self, frames):
@@ -271,7 +276,7 @@ class TriStreamEye:
 
     def state_dict(self):
         return {
-            "R_vis": self.R_vis.cpu(), "R_place": self.R_place.cpu(), "R_mot": self.R_mot.cpu(),
+            "R_vis": self.R_vis.cpu(), "R_place": self.R_place.cpu(), "R_mot": self.R_mot.cpu(), "R_vj": self.R_vj.cpu(),
             "U_text": self.U_text.cpu(), "d_vis": self.d_vis, "d_place": self.d_place, "d_mot": self.d_mot,
             "depth_hw": self.depth_hw, "siglip_hw": self.siglip_hw, "vjepa_hw": self.vjepa_hw, "T": self.T,
             "seed": self.seed, "aff_temp": self.aff_temp,
@@ -281,6 +286,8 @@ class TriStreamEye:
         self.R_vis = sd["R_vis"].to(self.dev)
         self.R_place = sd["R_place"].to(self.dev)
         self.R_mot = sd["R_mot"].to(self.dev)
+        if "R_vj" in sd:
+            self.R_vj = sd["R_vj"].to(self.dev)
         self.U_text = sd["U_text"].to(self.dev)
         self.aff_temp = float(sd.get("aff_temp", self.aff_temp))
         self.reset()
