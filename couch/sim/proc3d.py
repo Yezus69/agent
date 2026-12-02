@@ -44,9 +44,11 @@ def slab(o, d, lo, hi):
 class Proc3DEnv:
     # sampler: None (params uniform over the box, drawn from each world's seed) | tensor (d,) or (B, d) | callable(world indices)
     # returning params (len, d) or (params, seeds). episode_len (int or (lo, hi)) overrides the ep_len parameter when given.
-    def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=None, seed=0, chunk=64, sampler=None):
+    def __init__(self, n_envs=64, hw=(112, 112), device="cuda", n_buttons=9, episode_len=None, seed=0, chunk=64, sampler=None,
+                 canonical_buttons=False, allow_pause=True):
         assert n_buttons >= len(FUNCS)
         self.n, self.H, self.W, self.nb, self.chunk = int(n_envs), int(hw[0]), int(hw[1]), int(n_buttons), int(chunk)
+        self.canonical_buttons, self.allow_pause = bool(canonical_buttons), bool(allow_pause)
         self.dev = torch.device(device)
         self.ep_range = (episode_len, episode_len) if isinstance(episode_len, int) else episode_len
         self.seed, self.sampler = int(seed), sampler.to(self.dev) if torch.is_tensor(sampler) else sampler
@@ -129,6 +131,10 @@ class Proc3DEnv:
         seeds = torch.as_tensor(seeds, device=self.dev).long().expand(len(ii))
         params = torch.as_tensor(params, device=self.dev).float().expand(len(ii), len(NAMES))
         w = generate(params, seeds, self.nb, self.dev)
+        if self.canonical_buttons:
+            w["btn_fn"] = torch.arange(len(FUNCS), device=self.dev).expand(len(ii), -1).clone()
+        if not self.allow_pause:
+            w["fn_on"][:, PAUSE] = False
         if self.ep_range is not None:
             lo, hi = self.ep_range
             w["ep_len"] = lo + (Draws(seeds, stream=77)(1)[:, 0] * (hi - lo + 1)).long().clamp(max=hi - lo)

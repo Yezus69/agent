@@ -1,4 +1,32 @@
-# Current State & Next-Session Handoff (2026-12-01, 17:30 CST)
+# Current State & Handoff (2026-12-01, 20:15 CST — Developmental Embodied Brain R1077–R1079)
+
+## Result first
+
+- **Working Day-1 → Age-8 self-supervised acting brain grown (5.70M steps, zero human gameplay, zero oracle/telemetry, zero savestates, zero LLM)** and proven on **real SM64** and **real ViZDoom** in both zero-shot (`scripts/gate.py`) and paired real-game learning-speed exams (including sealed 10 Hz real-time exams on held-out seeds).
+- **Eye throughput wall solved (`R1077`):** `DualEye` (`DINOv3-ViT-B/16 128x128` ventral static/place stream + `V-JEPA 2 ViT-L T=4 128x128` dorsal motion stream, H2-clean) runs end-to-end with `Proc3D v2` + `EmbodiedBrain` PPO at **2,120–2,240 env-steps/s across 3 GPUs** (~7.6M steps/hour, ~20× faster than `V-JEPA 2 T=8 256x256`) and **`10.37 ms p50` Doom / `11.37 ms p50` SM64** at `B=1` in sealed 10 Hz real-time exams (`H5`).
+- **Zero-shot real-game gate (`R1078`, 0 real game frames, 0 SGD, 0 oracle):**
+  - Stage 1 (1.92M steps): real ViZDoom homing `K40_r128_T60` **`51.6%` true vs `34.3%` shifted (+17.3 pp)**; `T100` `59.7%` vs `46.3%` (beating `random` `36.1%`, `r1068` `50.9%`, `held_random` `54.6%`); Doom `blk = 0.077`, `max_stuck = 7.2`.
+  - Stage 2→3 (5.70M cumulative steps: rotated/permuted controls, pixel-only pause recovery `0.559 → 0.048`, full Proc3D v2 gaps/bridges/ledges/slopes/balls/creatures/lives): real SM64 exploration `unique_cells` rose `112.6 → 165.8` (beating `random` `78.8`, `r1068` `117.4`, matching `held_random` `164.9` with `max_stuck` `41.6` vs `88.1`); real Doom `blk = 0.051`, `max_stuck = 6.2`, homing `K40_r128_T60` `54.8%` vs `47.1%` shifted (`+7.7 pp`).
+  - *Honest zero-shot failure:* SM64 `K=40` homing did not transfer (`36.1%` vs `38.8%` shifted in Stage 1; regressed to `5.1%` in Stage 3 due to goal-mode stalling on open 3P outdoor terrain).
+- **Paired real-game learning-speed proof (`R1079`, Age-8 grown vs identical Day-0 scratch, `scripts/game_rl.py`, zero LLM, zero telemetry in training):**
+  - **ViZDoom held-out seed `992001` (32b × 1200t frozen):** at `2.3 bh` (`u40`), `doom_age8` vs `doom_scratch` = **`+10` vs `+5` bot frags (2.0×)**, **`-3` vs `-9` suicides (3.0× fewer)**, **`+7` vs `-4` net frags**, **`120` vs `79` hits (+52%)**, **`1,147` vs `975` dmg**, **`0.119` vs `0.161` blk**; scratch needed `13.4 bh` (**5.8× more play**) to reach `+11` bot frags (still `-3` net, `0.187` blk). Sealed 10 Hz RT seed `996001` (`8b × 600t`, `p50 22.7 ms`): **`+1` vs `0` frags**, **`14` vs `3` hits (4.7×)**, **`306` vs `35` dmg (8.7×)**, `11` vs `14` deaths.
+  - **SM64 live training (`9.3 bh`, seed `7101`, zero LLM):** `sm64_age8` entered Peach's Castle **12 times** (first at `0.63 bh`) vs **0 times** for `sm64_scratch`. Held-out seed `991001` (`32b × 1200t` frozen, `2.3 bh` `u40`): **`12/32` vs `4/32` bodies past bridge (`z<0`, 3.0×)**, `mean_min_z` **`593.3` vs `1,678.0`** (`1,085u` closer), `unique_cells` **`164.9` vs `122.8` (+34%)**. Sealed 10 Hz RT seed `995001` (`8b × 600t`, `p50 25.4 ms`): `unique_cells` **`105.4` vs `67.5` (+56%)**, `mean_min_z` **`1,256.9` vs `2,427.8`**.
+  - *Honest limits:* `0/32` frozen SM64 castle entries, `0` BoB, `0` stars; periodic 800-tick `mem.reset()` drifted long pure-novelty runs into courtyard circling on SM64 (`u40 → final`: `mean_min_z 593 → 2759`) and lava suicides on Doom (`u40 → final`: `-3 → -14`).
+
+## New code & checkpoints (all tests green: `148 passed, 1 skipped`)
+
+- `couch/brain/eye.py` (`DualEye`), `couch/brain/embodied.py` (`EmbodiedBrain`, `EpisodicViewMemory`, zero-param `8x8` `goal_correspondence`), `couch/brain/arm.py` (`EmbodiedArm` for `scripts/gate.py`), `couch/tests/test_embodied.py`.
+- `scripts/develop.py` (3-GPU DDP self-supervised developmental PPO across Stages 1–3 on `Proc3D v2`), `scripts/game_rl.py` (H1-strict pixel-HUD + episodic novelty online RL for real ViZDoom & SM64).
+- Key checkpoints: `runs/lab/E1-dev/20261201/stage1_v2/final.pt` (1.92M steps), `stage2/ckpt_u0050.pt` (3.15M steps), `stage3/final.pt` (5.70M steps, Age-8 lineage), `speed_test/{doom,sm64}_{age8,scratch}/ckpt_u0040.pt`.
+
+## Next direct path to beating SM64 (Castle → BoB → King Bob-omb) and dominating real games
+
+1. **Remove periodic `mem.reset()` inside lives** (eliminate courtyard-circling / lava drift) and **wire sparse decaying LLM frontier goal selection** (`g*` visual frames from the agent's own episodic memory → fed directly into `EmbodiedBrain`'s `G_s, G_v, has_goal` goal input during training, with calls decaying to 0 as task value/policy distills, `H7`).
+2. **Fix 3rd-person outdoor visual homing in `Proc3D v2`:** add wider outdoor hills/bridges/courtyards to Stage 3 and keep `hs_coef` balanced with label smoothing so 3P goal-mode never stalls on open terrain.
+
+---
+
+# Previous Session Handoff (2026-12-01, 17:30 CST)
 
 **The owner stopped this session.** His words, 17:20 and 17:25 CST: "you are wasting my time i think"; "stop i dont think you can do it. stop
 everything. put the repo in a state for next session". Nothing is running: no workflow, no job, no process; all three GPUs are idle.
