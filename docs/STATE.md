@@ -1,4 +1,39 @@
-# Current State & Handoff (2026-12-02 — Age-8 360° Visual Homing + Hard Walls 1–3, R1080–R1082)
+# Current State & Handoff (2026-12-02 — Genesis Multi-Step JEPA + 3D Object Permanence, R1083)
+
+## Result first
+
+- **First frozen, brand-new-seed Bob-omb Battlefield (`L9`) + Peach's Castle (`L6`) entry on real SM64 from a real-physics Genesis developmental JEPA brain (`R1083`, `H1–H7` strict: 0 human gameplay, 0 telemetry in policy/training, 0 savestates, 0 LLM / 0 graph at test time, identical code on SM64 & ViZDoom, `13–14 ms` `B=1` RT):**
+  - **Architecture (`couch/brain/{geosem_eye,jepa_world,jepa_arm}.py`, `couch/sim/genesis_physics.py`):**
+    1. Frozen H2-clean `TriStreamEye` (`Depth-Anything-V2-Small` 140×140 + `SigLIP 2 Base` 14×14×10 universal affordances & 7×7×64 place tokens + `V-JEPA 2 ViT-L` T=4 motion; `7.30 ms` `B=1` CUDA graph).
+    2. Real-physics `GenesisPhysicsGym` (Genesis 1.5 rigid-body worlds with randomized gravity/speed/jump/cameras/controls, bridges over water, lava chasms, castle doorway & corridors, moving creatures, UI dialogs, horizontal wind).
+    3. Multi-step autoregressive latent `JepaWorld` (`d=256` `LayerNorm` causal Transformer + EMA target + VICReg std hinge + 4-step `1.6s` rollout in `1.16 ms` + pure-pixel visual odometry + `arXiv:2611.24778v1` Eq. 7 counterfactual readout) + `JepaHierarchicalArm` (egocentric 3D `ObjectPermanenceMemory` across turns, 48×4 structured plans, rising-edge UI tap, `CausalPlaceMemory`).
+  - **Brand-new-seed frozen SM64 exam (`seed 971001`, `16b × 1800t = 0.8 bh`, 0 LLM / 0 graph):**
+    - `jepa_scratch_zs` (untrained Day-0): **`0/16` Castle**, **`0/16` Painting Room**, **`0/16` BoB**, `cells=192.69`, `min_z=+1,618.9`, `blk=0.0776`, `water=0.000`.
+    - `sm64_jepa_scratch_trained` (`6.10 bh` SM64, 2 LLM calls): **`0/16` Castle**, **`0/16` Painting Room**, **`0/16` BoB**, `cells=220.06`, `min_z=+189.6`, `blk=0.0889`, `water=0.129` (`0` castle entries in `6.10 bh` online training).
+    - `jepa_v1_zs` (12-min Genesis JEPA, **0 SM64 frames seen**): **`1/16` Peach's Castle (`1,356t`, `b6`)**, **`1/16` Bob-omb Painting Room (`1,302t`)**, `0/16` BoB, `cells=210.88`, `min_z=-3,701.7`, `blk=0.1989`, `water=0.571`.
+    - `sm64_jepa_v2_trained` (Genesis JEPA + `5.16 bh` SM64, 2 LLM calls, physics backbone preserved; `28` castle / `1,646` paint_t online): **`3/16` Peach's Castle (`1,613t`, `b1, b4, b13`)**, **`3/16` Bob-omb Painting Room (`1,152t`)**, **`1/16` Bob-omb Battlefield `L9` (`929t`, `b4`, `max_y=1,000`, visually verified on `b4_bob_zoom.jpg`: crossed bridge -> dismissed Lakitu -> opened castle door -> entered painting room -> jumped into painting -> crossed BoB wooden bridge)**, **`0/16` stars**, `cells=220.44`, `min_z=-3,766.6`, `blk=0.2194`, `max_st=92.6`, `water=0.475`.
+  - **Brand-new-seed frozen ViZDoom exam (`seed 972001`, `16b × 1800t = 0.8 bh`, 0 LLM / 0 graph):**
+    - `jepa_scratch_zs`: `cells=93.38`, `blk=0.1412`, `rep_blk=33.0%`, `frags=16 (20.0/bh, suic=13)`, `hits=218`, `pk=157`.
+    - `jepa_v1_zs` (**0 Doom frames seen**): `cells=119.06 (+28%)`, `blk=0.2891`, `max_st=106.9`, `rep_blk=24.8%`, `frags=15 (18.8/bh, suic=11)`, `hits=195`, `pk=174`.
+    - `doom_jepa_scratch_trained` (`6.19 bh` Doom, `131` online frags): `cells=108.69`, `blk=0.1209`, `max_st=20.2`, `rep_blk=27.3%`, **`frags=21 (26.25/bh, suic=6, +15 net)`**, **`hits=260 (325/bh)`**, `pk=182`.
+    - `doom_jepa_v2_trained` (`6.19 bh` Doom, `144` online frags; `16 vs 7` in first `0.55 bh`): **`cells=129.19` (highest)**, **`rep_blk=22.6%` (lowest)**, `dmg=13,897`, `pk=181`, **BUT** `blk=0.2316`, `max_st=87.6`, `frags=11 (13.75/bh, suic=15)`.
+  - **Sealed `B=1` 10 Hz RT (`--mode rt`, idle GPU 0, 60 s, 0 LLM / 0 graph):**
+    - **SM64 (`sm64_jepa_v2`)**: `p50 13.92 ms / p95 17.89 ms / p99 18.34 ms` (`1/615` cold-start late, `~72 Hz`).
+    - **ViZDoom (`doom_jepa_v2`)**: `p50 13.02 ms / p95 17.04 ms / p99 17.18 ms` (`1/635` cold-start late, `~77 Hz`).
+  - **Honest limits & root causes verified by measurement:**
+    1. **What transferred vs what did not yet transfer from 12-min Genesis:** Genesis's calibrated directional action-to-egomotion mapping (`head_ego`, flat `ego_r2 0.57–0.61` over `0.4s..1.6s`) transferred and unlocked SM64 bridge -> castle -> painting -> BoB navigation, **whereas** raw metric visual odometry (`zs_vo_speed_corr` `0.104` SM64 / `0.001` Doom), zero-shot blockage (`zs_blk_auc` `0.532` / `0.422`), and `2611.24778v1` wind residual reuse (`rho_gt=1.255`, `rho_vo=1.373` because factual RMSE `0.778m` > wind offset) did NOT beat baselines yet.
+    2. **ViZDoom wall-firing stall bug:** Firing (`A=1`) produces muzzle flash that raises `d_step > 0.014`, blinding `stalled_now` and `CausalPlaceMemory` (`A=0.90–1.00` during `62–232t` stuck bouts -> `15` rocket self-suicides and `11` vs `21` frozen frags).
+    3. **SM64 moat immersion (`water=0.475`) & `0/16` stars:** Bodies still fall off the castle bridge/moat edge; `b4` reached `L9` BoB (`max_y=1,000`) but not the summit (`y ~ 4,200`) or King Bob-omb.
+
+## Next highest-leverage levers
+
+1. **Fix muzzle-flash stall blindness & `build_multistep_plans` slot 5 (`STICK['forward']=22`, not `2`):** Detect stalls using `Depth-Anything-V2` + background border patches (excluding weapon/muzzle-flash region) and require non-zero predicted displacement so Doom stops face-firing into walls (`blk 0.23 → <0.12`, `suic 15 → <6`) while keeping `129` cells coverage.
+2. **Scale Genesis `JepaWorld` visual-odometry & physics precision (`vo_r2 0.34 → >0.75`, factual RMSE `< 0.25m`):** Longer multi-environment texture/lighting domain randomization in `GenesisPhysicsGym` + optical-flow-consistent depth warping so metric `vo` transfers zero-shot to SM64/Doom AND `2611.24778v1` residual reuse crosses `rho < 1.0`.
+3. **Eliminate SM64 moat falls & push BoB → Summit → Star 1:** Add steep-drop / water-edge avoidance in Genesis (`haz` supervision on water banks) and longer online `real_play_jepa.py` runs (compiling `v_game` inside BoB toward the summit without forgetting Castle/BoB entry).
+
+---
+
+# Previous Session Handoff (2026-12-02 — Age-8 360° Visual Homing + Hard Walls 1–3, R1080–R1082)
 
 ## Result first
 
