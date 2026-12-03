@@ -1,4 +1,33 @@
-# Current State & Handoff (2026-12-02 — Zero-PPO Latent World-Model MPC, R1084)
+# Current State & Handoff (2026-12-02 — Visual-Motor Jacobian + Spatial Pointer Distillation `E8-jacservo`, R1085 + H7 Clarification D098)
+
+## Result first
+
+- **Largest real-game visual-motor leap in repo history (`E8-jacservo`, `R1085`, `H1–H7` strict, identical code on SM64 & ViZDoom, 2 losses `loss_jacobian + loss_target`, `$0` local `Qwen3.8-27B` teacher during ~3 min training → 0 LLM at frozen test, `2.4–3.4 ms` `B=1` RT) — WITH TWO HONEST SM64 CEILINGS + ZERO OWN-OUTCOME LEARNING YET:**
+  - **Architecture ([jac_servo.py](../couch/brain/jac_servo.py), [vlm_coach.py](../couch/brain/vlm_coach.py), [train_jac_servo.py](../scripts/train_jac_servo.py), [test_jac_servo.py](../couch/tests/test_jac_servo.py); `8/8` tests pass):**
+    1. **Phase 1 (~13s, 0 VLM calls):** Self-supervised 2×2 visuomotor Jacobian `J` + self-calibrated `stall_thr` from random stick bursts measured via `DINOv3-B/16` patch flow + training-only `Depth-Anything-V2-Small`; polar inversion `R = U V^T` maps `(target_x, fwd)` directly onto the 32 outer-ring stick cells (`angle_deg = +2.18°` Doom, `-4.47°` SM64, `det_R = 1.0`).
+    2. **Phase 2 (~2.8 min, 6 decaying rounds `240 → 200 → 160 → 120 → 80 → 0` = 800 local `Qwen3.8-27B` frames, `$0`):** Distills single-frame visual target `(x, y)`, forward drive `f`, and allowed buttons `b` onto frozen 2-frame `DINOv3-B/16` `15×20` spatial patches via a 2-conv spatial pointer + horizontal-flip equivariance + opposite-button mutual exclusion & rising-edge button hygiene.
+  - **Sealed Real-Time ViZDoom (`seed 992001`, `--mode rt`, `16b × 1200t = 0.533 bh`, 0 LLM at test):**
+    - `jacservo_scratch_rt`: `0` frags (`0.0/bh`), `1` hit, `cells=43.31`, `blk=0.5886`.
+    - **`jacservo_v3_rt`:** **`+71` frags (`133.1 frags/bh`, `+65` net, `16/16` bodies positive net frags!)**, **`984` hits (`1,845/bh`)**, `6` suicides, `fists=5.9%`, `Z=0.000`, `both_C=0.000`, `cells=113.19`, `blk=0.1830`, `max_st=40.9` — **5× higher frag rate than the previous repo best (`26.25/bh`), visually verified crosshair-locked aiming + strafing + firing** (`v2` lockstep `seed 982002` scored `93` frags / `1,167` hits in `0.8 bh`).
+    - Latency: **`B=1` `p50 2.35 ms / p99 2.49 ms`**; **`B=16` `p50 10.24 ms / p99 11.54 ms`** (`0` late evaluated ticks; `16/19,760` tick-0 clock arming).
+  - **Sealed Real-Time SM64 (`seed 991001`, `--mode rt`, `16b × 1200t = 0.533 bh`, 0 LLM at test):**
+    - `jacservo_scratch_rt`: `0/16` Castle, `water=0.0179`, `blk=0.4177`, `cells=89.88`.
+    - **`jacservo_v3_rt`:** **`8/16` Peach's Castle entries (`3,737t`)** (`10/16` in `v2` RT, `12/16` in `v1` lockstep), **`water=0.0025` (0.25%)**, `0` deaths, `still=0.022`, `cells=102.12`, `blk=0.2742`, `rep_blk=75.8% (141/186)`.
+    - Latency: **`B=1` `p50 3.36 ms / p99 3.63 ms`**; **`B=16` `p50 13.26 ms / p99 14.68 ms`** (`0` late evaluated ticks; `16/19,440` tick-0 clock arming).
+  - **Honest Audit Findings (Verified directly from `tape.npz` & `sheet.jpg`):**
+    1. **16× revolving front-door loop (0 interior progress):** All `8/16` entering SM64 bodies walked straight back out the castle foyer doors (`enter=14..17, exit=14..16`, confined to foyer `x ∈ [-1100, 0], z ∈ [0, 2216]`); `0/16` explored the lobby or entered the Bob-omb painting room (same in `v2`: `10/16` looped `enter=8..11, exit=7..11`).
+    2. **Spawn-heading lottery + `75.8%` grass-wall repeat blocks:** `7/8` entering SM64 bodies spawned already facing within `±36°` of the castle (`|cam_yaw| < 6,600`); all `8/8` missing bodies spawned facing `>46°` away (`|cam_yaw| > 8,400`) and ground repeatedly into the left grassy hill (`rep_blk=75.8%`) because 1-frame `Qwen` kept labeling empty grass/sand as `"open path ahead"`.
+    3. **Pure VLM behavior cloning (`DAgger`), zero outcome learning yet:** Aside from 2×2 `J` and `stall_thr`, `JacServoNet` clones 1-frame `Qwen3.8-27B` labels without learning from game outcomes (frags, suicides, deaths, room transitions, stalls) — hard-capped below 1-frame `Qwen3.8-27B` (which mislabels underwater sand as `"sandy ground"` and cannot learn boss timing or outplay humans).
+- **Policy clarification (`D098`, updated `AGENTS.md` `H7`):** Zero **paid/API** LLM calls at test time; **local models on this workstation (`$0` marginal cost) ARE allowed at test time** (e.g., async System-2 guidance) provided `H5` (`>= 10 Hz` non-blocking real-time control) holds strictly. Paid API LLMs remain allowed sparingly during training when cost-effective.
+
+## Next highest-leverage levers
+
+1. **Temporal Working Memory + Dense Visual Familiarity Map + Async Local System-2 (`< 5 ms` System-1 + `$0` async local System-2):** Add a rolling `15×20` `DINOv3` visit-recency/stall channel + short causal sequence state (`2–4s`) to `JacServoNet`, and feed 3–4 frame strips (plus optional async local `Qwen3.8-27B` System-2 redirection every few seconds at test time without blocking `>= 10 Hz` control) to eliminate the `16×` revolving door, `cam_yaw` spawn lottery, and `75.8%` hill repeat-blocks — unlocking Castle Foyer → Bob-omb Painting Room → Bob-omb Battlefield (`L9`).
+2. **Own-Experience Outcome Self-Improvement (`Outgrow the Teacher`, `H3`):** Starting from the 3-minute `JacServoNet` warm-start, run **outcome-driven Advantage-Weighted Regression (`AWR`) / KL-anchored critic learning** directly in factored `(xy, fwd, btn)` + learned residual stick space using pure pixel-only outcomes (HUD deltas, novel scene transitions, stalls, hurt/deaths). Falsifier: strictly beat the VLM-distilled `doom_v3` baseline (`133 → 180+` frozen RT frags/bh, suicides `6 → <= 1`) AND progress up Bob-omb Mountain toward Star 1.
+
+---
+
+# Previous Session Handoff (2026-12-02 — Zero-PPO Latent World-Model MPC, R1084)
 
 ## Result first
 

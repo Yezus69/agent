@@ -7,7 +7,7 @@ Build one general agent that learns to play any video game from raw pixels, cont
 - **True intelligence means learning speed:** how fast competence rises from the agent's own play, so each new task/star/game costs less than the last.
 - **No brittle systems or hyperparameter tuning:** avoid hand-tuned constants and per-game heuristics. Rely only on fundamental universal truths and priors; leave everything else to neural networks and optimizers.
 - **Developmental priors, not human gameplay crutches:** grow the agent's visual-motor brain from day-1 fundamentals toward the general physical and spatial competence an 8-year-old brings to any new game — continuously learning without continuous expert feedback.
-- **Outgrow the teacher:** an LLM may teach during training, its calls must fall as the agent learns, and the trained agent plays without it and surpasses it through its own experience.
+- **Outgrow the teacher:** paid API LLMs may teach sparingly during training when cost-effective, their calls must fall as the agent learns, and the trained agent runs at zero API cost and surpasses both local and paid teachers through its own experience.
 
 ## Hard Constraints (Non-Negotiable)
 
@@ -17,7 +17,7 @@ Build one general agent that learns to play any video game from raw pixels, cont
 - **H4 No restores and no placement.** The agent plays the game as a human does. No savestates, emulator restores, or placement (`WARP`, `SETPOS`, `binaries/diag`), even in training, even to states the agent itself reached. Only built-in game checkpoints, natural deaths, respawns, and game restarts.
 - **H5 Real time.** The trained agent emits a controller pad at 10 Hz or faster without waiting for any slow model. Training may run faster than real time in lock-step, but nothing in the architecture may depend on stepping the game. Claims count only from frozen play paced in real time, with frame-to-pad latency reported.
 - **H6 Same code for every game.** No per-game, per-course, or per-star logic. Per game there is only an adapter (frames in, pad out) and a manual-style text brief (goals, controls, moves, HUD, enemy types, general rules — never walkthroughs, routes, or coordinates). Rewards must be general (own deaths/hits, HUD counter changes, novelty/empowerment, teacher judgment of own clips).
-- **H7 Zero LLM at test time.** An LLM may teach during training, with LLM calls per body-hour reported and falling as the agent learns. Every skill claim runs from frozen weights alone, from power-on, with no LLM in the loop and no carried-over LLM labels, notes, or plans.
+- **H7 Zero paid LLM at test time (local models allowed).** Paid/API LLMs may be used sparingly during training when cost-effective (report calls per body-hour and cost, falling as the agent learns), with **zero paid LLM calls at test time** and no carried-over training notes/plans. Local models running on this workstation (`$0` marginal cost) ARE allowed at test time (e.g., async System-2 guidance) provided `H5` holds strictly (the controller emits pads at `>= 10 Hz` without blocking on any slow model).
 
 ## Measurement, Evidence & Honesty
 
