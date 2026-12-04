@@ -1,4 +1,26 @@
-# Current State & Handoff (2026-12-02 — Visual-Motor Jacobian + Spatial Pointer Distillation `E8-jacservo`, R1085 + H7 Clarification D098)
+# Current State & Handoff (2026-12-04 — `Apex-Cortex` 3-GPU SM64 `LifelongNGU` + Within-Stage `Qwen4` `ProgressSenseNet`, `H1–H7` Strict)
+
+## Result first
+
+- **Active 3-GPU SM64 run (`sm64_apex_v1`, `--minutes 600`, running live cleanly at `u = 162`, `25 min`, `6.91 bh`, `0` crashes / `0` NaNs) broke past the `1,544–1,579` vertical ceiling (`best_y = 1,798.0` solid standing height on the upper mountain ledge / white boulder-rolling ramp), crushed the unclimbable `25°` grass-slope local optimum (`-5.24`, bottom of archive), and lifted frozen solo `CortexArm` (`0` VLM, `~10 ms` RT) from `eval_u0080` (`L6 = 2/8, L9 = 0/8, water = 0.361`) to `eval_u0160` (`L6 = 3/8, L9 = 3/8 [100% L6→L9], prog_mean = 0.50 coins, water = 0.182, stood_y = [256, 895, 1,083]`):**
+  - **What was built & verified (`couch/brain/cortex.py`, `couch/brain/progress_judge.py`, `scripts/train_omega.py`, `couch/tests/test_cortex.py`; `99 passed, 1 skipped` before deleting falsified Dreamer code, `19/19` CPU `test_cortex` + `test_world_atlas` green):**
+    1. **`LifelongNGU` (`couch/brain/cortex.py`):** Exact Badia et al. episodic first-visit × `1 / sqrt(N_life)` lifelong visual place-count frontier bonus (`cap = 4,096` unit-norm `DINOv3` CLS clusters, motion-gated `sim4 < 0.96`, hazard-gated `haz < 0.30`), automatic `new_node` Breakthrough `AWR` retention (`elite_buf`), and 0-VLM empirical `(rare_frontier > stuck_dead_end)` de-biasing pairs into `ProgressSenseNet`.
+    2. **Zero-Stationary-Trap Reward (`scripts/train_omega.py`):** Deleted the `+0.02 * (phi_ema - phi_med)` per-tick state reward that previously paid `+7.6` infinite discounted value to sit on any `+5.5` grass hill or trench; replaced with strictly unfarmable monotonic high-water `hw` + multi-horizon Agent57-tiered `LifelongNGU` (`0.4 / 1.0 / 1.8`) + hazard/loop penalties + safe `net_anchor` gating (`stage_rate >= 0.375`).
+    3. **Non-Saturating Within-Stage `ProgressSenseNet` (`couch/brain/progress_judge.py`, `cortex.py`):** Widened `ProgressSenseNet` clamp `±6.0 → ±12.0` and stratified `GlobalProgressArchive.select_pairs()` to **65% within-stage comparisons (`stage_hud=YES`)** + `visits=N` context. Visual inspection of [`prog_top_u0120.jpg`](../runs/lab/C1-cortex/20261204/sm64_apex_v1/prog_top_u0120.jpg) and [`prog_top_u0160.jpg`](../runs/lab/C1-cortex/20261204/sm64_apex_v1/prog_top_u0160.jpg) (`1,500` items, `1,572` prefs, `acc = 0.969`) confirms zero saturation (`+5.03 → +5.46` out of `±12.0`), top-6 exclusively on upper canyon / archway / floating lift / white boulder-rolling ramp, and bottom-6 demoting moat drowning (`hz = 1.00`), bottom canyon trench (`-5.19`), and the `25°` green grass slope (`-5.24`).
+  - **Six falsified paths documented honestly in [`docs/FAILED.md`](FAILED.md) (evidence preserved in `runs/lab/C1-cortex/20261204/`):** on-policy PPO + saturated `ProgressSenseNet` (`sm64_cortex_rl_v1–v4`), offline `Qwen4` Python scripts (`sm64_evolve_v1–v3`), async `Qwen4` steering (`falsify_rt_qwen4_v1–v8`), `WorldAtlas` unimodal steering (`sm64_cortex_atlas_v1–v4`), `2×2` `Qwen4` DAgger (`sm64_causal_dagger_v1–v3`, deleted), and flat-MLP `2×3`-pooled `Cortex-Dreamer` (`sm64_dreamer_v1–v3`, deleted after proving `0/24` live Castle entries and fence-jittering in `eval_u0100.jpg`).
+  - **Live Infrastructure:**
+    - GPU 2 (`RTX PRO 5000 72 GB`): SGLang `Qwen/Qwen4-35B-A3B-FP8` (`:8792`) + `s2_mind` proxy (`:8791`).
+    - GPUs 0 & 1 (`2× RTX 4090 24 GB`): `sm64_apex_v1` (`B = 24`, `MultiGpuTriEye` shards `0,1`, SM64 EGL on GPU `1`, `--lifelong-save`, `--eval-every 80`).
+  - **Honest status on Star 1:** `0` stars and `0` King Bob-omb grabs so far at minute 25 (`best_y = 1,798.0`, summit is `y ≈ 4,242`). `sm64_apex_v1` is still actively running with ~9.5 hours of compute budget remaining to climb the boulder ramp → spiral road → King Bob-omb → Star 1 (`lifelong_save.bin` enabled for multi-star continuation).
+
+## Next steps once `sm64_apex_v1` earns Star 1 (or finishes overnight)
+
+1. Visually inspect the latest `eval_uXXXX.jpg` and `prog_top_uXXXX.jpg` in `runs/lab/C1-cortex/20261204/sm64_apex_v1/` and check `eval_log.jsonl` for `obj_rate > 0` / `stars > 0` / `best_y`.
+2. Run the sealed blank-save real-time exam (`scripts/gate.py run --game sm64 --arm couch.brain.cortex:CortexArm --ckpt runs/lab/C1-cortex/20261204/sm64_apex_v1/best.pt --mode rt --bodies 8 --ticks 2400 --seed 444901` + `scripts/summit.py --exam`), inspect `sheet.jpg`, and append the verified result to `lab/results.jsonl`.
+
+---
+
+# Previous Session Handoff (2026-12-02 — Visual-Motor Jacobian + Spatial Pointer Distillation `E8-jacservo`, R1085 + H7 Clarification D098)
 
 ## Result first
 
