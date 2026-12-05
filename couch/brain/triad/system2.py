@@ -157,7 +157,7 @@ def build_system2_prompt(game: str) -> str:
         "1. If ANY dialog box, text message, or stage-select card is visible on screen right now, ALWAYS choose mode='CONFIRM'. Read its text carefully: copy any course/mission objective into 'objective', AND if the message says a door/path is LOCKED (e.g. needs more stars/keys), record that specific door/barrier in 'dead_end' so you immediately avoid it next!\n"
         "2. Respect factual failure outcomes strictly! If the previous outcome was BLOCKED, SLID_BACK (steep slippery slope), or a locked-door dialog, DO NOT pick that same target again — steer around it via SCAN_LEFT/SCAN_RIGHT, RETREAT, or a different walkable path. ONLY add permanent structural dead ends (locked doors, shut bars, unclimbable slopes) to 'dead_end' — NEVER add valid routes/bridges/stairs/shores just because you clipped an edge!\n"
         "3. Pick WALKABLE INTERMEDIATE WAYPOINTS! Never point directly through a fence, railing, wall, or across water/a gap toward a distant landmark — point first to the near open path, bridge entrance, staircase, or doorway that safely leads around the obstacle.\n"
-        "4. NEVER walk back out through the doorway you JUST entered! When LIVE SENSORS says JUST_ENTERED_NEW_AREA, if you see the entrance double doors directly in front of the camera, use RETREAT or SCAN_LEFT/SCAN_RIGHT to turn AWAY from those entrance doors and explore deeper into the new room/hall (e.g. open rooms, paintings, side doors without star locks, paths leading upward).\n"
+        "4. NEVER walk back out through the doorway you JUST entered! When LIVE SENSORS says JUST_ENTERED_NEW_AREA and the camera faces the entrance doors/doorway directly ahead (your character facing toward the camera), ALWAYS choose mode='RETREAT' with (x, y)=(0.50, 0.90) (or 0.25,0.90 / 0.75,0.90) to walk toward the camera away from those entrance doors into the interior hall — NEVER pick APPROACH or INTERACT on those entrance doors! Once you face an open interior hall, unnumbered/unlocked side door, painting/portal, or upward path, move into it (APPROACH or JUMP_TO).\n"
         "5. Use the yellow coordinate ruler on the NOW frame to give exact (x, y) in [0.05, 0.95] pointing DIRECTLY onto the specific visible target — do NOT lazily default to (0.50, 0.50).\n"
         "6. Commit to a coherent exploration direction across calls instead of oscillating SCAN_LEFT then SCAN_RIGHT.\n"
         "7. Respond ONLY with valid compact JSON:\n"
@@ -209,6 +209,10 @@ def parse_system2_json(text: str) -> dict:
         x, y, commit_s = 0.5, 0.5, 3.5
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(commit_s)):
         x, y, commit_s = 0.5, 0.5, 3.5
+    def _clean_opt(val, cap: int) -> str:
+        s = str(val or "").strip()[:cap]
+        return "" if s.lower() in ("empty", "none", "n/a", "null", "unknown", "-") else s
+
     return {
         "ok": True,
         "scene": str(obj.get("scene", ""))[:96],
@@ -217,9 +221,9 @@ def parse_system2_json(text: str) -> dict:
         "y": float(np.clip(y, 0.04, 0.96)),
         "commit_s": float(np.clip(commit_s, 1.5, 6.0)),
         "target_desc": str(obj.get("target_desc", ""))[:64],
-        "dead_end": str(obj.get("dead_end", ""))[:96],
-        "discovery": str(obj.get("discovery", ""))[:96],
-        "objective": str(obj.get("objective", ""))[:96],
+        "dead_end": _clean_opt(obj.get("dead_end", ""), 96),
+        "discovery": _clean_opt(obj.get("discovery", ""), 96),
+        "objective": _clean_opt(obj.get("objective", ""), 96),
     }
 
 

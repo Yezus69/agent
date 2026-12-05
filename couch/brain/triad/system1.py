@@ -18,7 +18,7 @@ from couch.brain.triad.motor import (
     measure_visual_flow,
     steer_to_cells,
 )
-from couch.brain.triad.memory import GRID_H, GRID_W, MODES
+from couch.brain.triad.memory import GRID_H, GRID_W, MODES, _patch_3x3_descriptors
 
 N_MODES = len(MODES)
 
@@ -46,11 +46,12 @@ def mode_directional_prior(
     """
     n = len(tx)
     dx = (np.asarray(tx, dtype=np.float32) - 0.5) * 2.0  # [-1, 1]
-    # Forward component: positive when target is above lower-edge feet (0.78), smoothly curving if far sideways
-    dy_raw = (0.78 - np.asarray(ty, dtype=np.float32)) / 0.55
-    vy_app = np.clip(dy_raw, -0.5, 1.0)
-    # When target is far to the side, preserve strong lateral component instead of blindly running straight
-    vy_app = np.where(np.abs(dx) > 0.55, np.clip(vy_app, 0.15, 0.55), np.clip(vy_app, 0.25, 1.0))
+    ty_a = np.asarray(ty, dtype=np.float32)
+    # Forward component: positive when target is above lower-edge feet (0.76), negative when in lower foreground (toward camera)
+    dy_raw = (0.76 - ty_a) / 0.52
+    vy_pos = np.where(np.abs(dx) > 0.55, np.clip(dy_raw, 0.15, 0.55), np.clip(dy_raw, 0.25, 1.0))
+    vy_neg = np.clip((0.76 - ty_a) / 0.20, -0.95, -0.15)
+    vy_app = np.where(ty_a > 0.76, vy_neg, vy_pos)
 
     vx = np.zeros(n, dtype=np.float32)
     vy = np.zeros(n, dtype=np.float32)
@@ -70,10 +71,12 @@ def mode_directional_prior(
             vx[i] = 1.0
             vy[i] = 0.22
         elif m == "RETREAT":
-            # Turn sharply away from the blocked/dead-end center toward the chosen open side
-            side = float(np.sign(dx[i])) if abs(float(dx[i])) > 0.12 else float(escape_sign[i])
-            vx[i] = side * 0.85
-            vy[i] = -0.75
+            # Walk cleanly toward camera / away from entrance door or dead end so 3P camera orbits around
+            if abs(float(dx[i])) > 0.12:
+                vx[i] = float(np.sign(dx[i])) * 0.65
+            else:
+                vx[i] = float(escape_sign[i]) * 0.55
+            vy[i] = -0.85
         else:
             vx[i] = float(dx[i])
             vy[i] = float(vy_app[i])
@@ -348,8 +351,8 @@ def compute_triad_losses(
         batch["h_prev"],
     )
 
-    # 1. Autonomous pointer compilation (weighted only on clean/positive transitions!)
-    ptr_w = batch["ptr_weight"]  # (B,) >= 0
+    # 1. Autonomous pointer compilation (STRICTLY masked by 1 - has_goal so conv1 cannot shortcut-copy ghm!)
+    ptr_w = batch["ptr_weight"] * (1.0 - batch["has_goal"].float()).clamp(0.0, 1.0)  # (B,) >= 0
     if float(ptr_w.sum()) > 1e-4:
         tgt_xy = batch["tgt_xy"]  # (B, 2) in [0, 1]
         xy_flat = net.xy_grid.flatten(1).T.unsqueeze(0)  # (1, 300, 2)
@@ -372,10 +375,24 @@ def compute_triad_losses(
 
     # 3. Critic + Advantage-Weighted Outcome RL & HER motor policy
     ret = batch["ret"]
-    l_val = F.smooth_l1_loss(out["value"], ret, beta=1.0)
-    adv = (ret - out["value"].detach())
-    adv_norm = (adv - adv.mean()) / adv.std().clamp_min(0.25)
-    awr_w = torch.exp((adv_norm * 0.7).clamp(-2.5, 2.5))
+    val_w = batch.get("val_weight")
+    if val_w is None:
+        l_val = F.smooth_l1_loss(out["value"], ret, beta=1.0)
+        adv = ret - out["value"].detach()
+        adv_norm = (adv - adv.mean()) / adv.std().clamp_min(0.25)
+        awr_w = torch.exp((adv_norm * 0.7).clamp(-2.5, 2.5))
+    else:
+        vw = val_w.float()
+        if float(vw.sum()) > 1e-4:
+            l_val = (F.smooth_l1_loss(out["value"], ret, reduction="none", beta=1.0) * vw).sum() / vw.sum().clamp_min(1e-4)
+            adv = ret - out["value"].detach()
+            adv_m = (adv * vw).sum() / vw.sum().clamp_min(1e-4)
+            adv_sd = (((adv - adv_m) ** 2) * vw).sum().div(vw.sum().clamp_min(1e-4)).sqrt().clamp_min(0.25)
+            awr_real = torch.exp(((adv - adv_m) / adv_sd * 0.7).clamp(-2.5, 2.5))
+            awr_w = torch.where(vw > 0.5, awr_real, torch.ones_like(awr_real))
+        else:
+            l_val = out["value"].sum() * 0.0
+            awr_w = torch.ones_like(ret)
     # Combine AWR outcome weight with clean-HER mask
     motor_w = awr_w * batch["motor_weight"]
     w_sum = motor_w.sum().clamp_min(1e-4)
@@ -386,10 +403,9 @@ def compute_triad_losses(
 
     mask = allowed_mask.bool()
     if mask.any():
-        # Mild pos_weight=2.0 keeps rare A/B presses alive without causing dry-land jump spam
-        pos_w = torch.full((int(mask.sum()),), 2.0, device=out["btn_logits"].device, dtype=torch.float32)
+        # Unbiased BCE (pos_weight=1.0) prevents autocatalytic dry-land A-jump spam under online self-imitation
         bce = F.binary_cross_entropy_with_logits(
-            out["btn_logits"][:, mask], batch["exec_btn"][:, mask], pos_weight=pos_w, reduction="none"
+            out["btn_logits"][:, mask], batch["exec_btn"][:, mask], reduction="none"
         ).mean(dim=-1)
         l_btn = (bce * motor_w).sum() / w_sum
     else:
@@ -461,7 +477,7 @@ def compute_triad_sequence_loss(
         )
         h = out["h_next"]
 
-        ptr_w = step_b["ptr_weight"]
+        ptr_w = step_b["ptr_weight"] * (1.0 - step_b["has_goal"].float()).clamp(0.0, 1.0)
         if float(ptr_w.sum()) > 1e-4:
             xy_flat = net.xy_grid.flatten(1).T.unsqueeze(0)
             d2 = ((xy_flat - step_b["tgt_xy"].unsqueeze(1)) ** 2).sum(dim=-1)
@@ -481,10 +497,24 @@ def compute_triad_sequence_loss(
             l_q = out["q_patch"].sum() * 0.0
 
         ret = step_b["ret"]
-        l_val = F.smooth_l1_loss(out["value"], ret, beta=1.0)
-        adv = ret - out["value"].detach()
-        adv_norm = (adv - adv.mean()) / adv.std().clamp_min(0.25)
-        awr_w = torch.exp((adv_norm * 0.7).clamp(-2.5, 2.5))
+        val_w = seq.get("val_weight")
+        if val_w is None:
+            l_val = F.smooth_l1_loss(out["value"], ret, beta=1.0)
+            adv = ret - out["value"].detach()
+            adv_norm = (adv - adv.mean()) / adv.std().clamp_min(0.25)
+            awr_w = torch.exp((adv_norm * 0.7).clamp(-2.5, 2.5))
+        else:
+            vw = val_w[:, t].float()
+            if float(vw.sum()) > 1e-4:
+                l_val = (F.smooth_l1_loss(out["value"], ret, reduction="none", beta=1.0) * vw).sum() / vw.sum().clamp_min(1e-4)
+                adv = ret - out["value"].detach()
+                adv_m = (adv * vw).sum() / vw.sum().clamp_min(1e-4)
+                adv_sd = (((adv - adv_m) ** 2) * vw).sum().div(vw.sum().clamp_min(1e-4)).sqrt().clamp_min(0.25)
+                awr_real = torch.exp(((adv - adv_m) / adv_sd * 0.7).clamp(-2.5, 2.5))
+                awr_w = torch.where(vw > 0.5, awr_real, torch.ones_like(awr_real))
+            else:
+                l_val = out["value"].sum() * 0.0
+                awr_w = torch.ones_like(ret)
         motor_w = awr_w * step_b["motor_weight"]
         w_sum = motor_w.sum().clamp_min(1e-4)
 
@@ -493,9 +523,8 @@ def compute_triad_sequence_loss(
 
         mask = allowed_mask.bool()
         if mask.any():
-            pos_w = torch.full((int(mask.sum()),), 2.0, device=out["btn_logits"].device, dtype=torch.float32)
             bce = F.binary_cross_entropy_with_logits(
-                out["btn_logits"][:, mask], step_b["exec_btn"][:, mask], pos_weight=pos_w, reduction="none"
+                out["btn_logits"][:, mask], step_b["exec_btn"][:, mask], reduction="none"
             ).mean(dim=-1)
             l_btn = (bce * motor_w).sum() / w_sum
         else:
@@ -513,3 +542,151 @@ def compute_triad_sequence_loss(
 
     mean_loss = torch.stack(totals).mean()
     return mean_loss, {k: v / float(t_len) for k, v in acc.items()}
+
+
+def apply_goal_dropout(
+    seq: dict[str, torch.Tensor],
+    drop_prob: float = 0.60,
+    rng: np.random.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Randomly drop external S2 goals on Scout chunks so ptr_auto & solo motor compile purely from pixels."""
+    if drop_prob <= 0.0:
+        return seq
+    b, t_len = seq["has_goal"].shape
+    has_any = (seq["has_goal"].mean(dim=1) > 0.1).cpu().numpy()
+    # Keep routine JUMP_TO chunks goal-conditioned unless they achieved a breakthrough (ptr_weight >= 1.5),
+    # so shoreline/hill JUMP_TO A-taps never leak into solo dry-land APPROACH!
+    is_jump = (seq["mode_idx"] == 1).any(dim=1).cpu().numpy()
+    is_breakthrough = (seq["ptr_weight"].amax(dim=1) >= 1.5).cpu().numpy()
+    eligible = has_any & ((~is_jump) | is_breakthrough)
+    if not eligible.any():
+        return seq
+    r = np.random.default_rng() if rng is None else rng
+    drop = eligible & (r.random(b) < float(drop_prob))
+    if not drop.any():
+        return seq
+
+    out = dict(seq)
+    has_goal = seq["has_goal"].clone()
+    goal_hm = seq["goal_hm"].clone()
+    mode_idx = seq["mode_idx"].clone()
+    prior_v = seq["prior_v"].clone()
+    tgt_xy_np = seq["tgt_xy"].detach().cpu().numpy()
+    zeros_m = np.zeros(t_len, dtype=np.int64)
+    zeros_hg = np.zeros(t_len, dtype=bool)
+    ones_esc = np.ones(t_len, dtype=np.float32)
+
+    for i in np.flatnonzero(drop):
+        has_goal[i].zero_()
+        goal_hm[i].zero_()
+        mode_idx[i].zero_()
+        vx_p, vy_p = mode_directional_prior(tgt_xy_np[i, :, 0], tgt_xy_np[i, :, 1], zeros_m, zeros_hg, ones_esc)
+        pv = np.stack([vx_p, vy_p], axis=-1).astype(np.float32)
+        prior_v[i] = torch.from_numpy(pv).to(prior_v.device, non_blocking=True)
+
+    out["has_goal"] = has_goal
+    out["goal_hm"] = goal_hm
+    out["mode_idx"] = mode_idx
+    out["prior_v"] = prior_v
+    return out
+
+
+@torch.no_grad()
+def build_visual_patch_her_batch(
+    seq: dict[str, torch.Tensor],
+    xy_grid: torch.Tensor,
+    idx_a: int = 0,
+    max_k: int = 8,
+) -> dict[str, torch.Tensor] | None:
+    """Short-horizon (~1.5s) chunk-consistent visual-patch HER on clean moving dry-land chunks (H1 & H6 strict).
+
+    Picks the visible landmark at t=0 that physically arrived in the lower-center foreground at t=T-1 (~1.5s later),
+    tracks its 3x3 DINOv3 patch descriptor cleanly across t=0..T-1, and trains goal-conditioned motor execution
+    (has_goal=1, ptr_weight=0, q_weight=0, val_weight=0) without polluting ptr_auto or the outcome critic.
+    """
+    b, t_len = seq["has_goal"].shape
+    if t_len < 6:
+        return None
+    dev = seq["p"].device
+    clean = (seq["motor_weight"].mean(dim=1) >= 0.80) & (~seq["done"].bool().any(dim=1))
+    c0 = F.normalize(seq["cls"][:, 0].float(), dim=-1)
+    cg = F.normalize(seq["cls"][:, -1].float(), dim=-1)
+    moved = (c0 * cg).sum(dim=-1) < 0.945
+    cand = torch.nonzero(clean & moved, as_tuple=False).flatten()
+    if cand.numel() == 0:
+        return None
+    if cand.numel() > max_k:
+        cand = cand[:max_k]
+
+    k_n = int(cand.numel())
+    p_sub = seq["p"][cand]  # (K, T, 300, 768)
+    desc = _patch_3x3_descriptors(p_sub.view(k_n * t_len, GRID_H, GRID_W, -1)).view(k_n, t_len, GRID_H, GRID_W, -1)
+    xy_flat = xy_grid.to(dev).flatten(1).T  # (300, 2)
+
+    kept_idx = []
+    her_hms = []
+    her_modes = []
+    her_priors = []
+    ones_hg = np.ones(t_len, dtype=bool)
+    ones_esc = np.ones(t_len, dtype=np.float32)
+
+    for ki in range(k_n):
+        # Foreground arrival candidates at t=T-1 (rows 8..13, cols 5..15) matched against visible upper/mid scene at t=0
+        arr = desc[ki, -1, 8:14, 5:15].reshape(-1, desc.shape[-1])  # (60, D)
+        src0 = desc[ki, 0, 1:12, 1:19].reshape(-1, desc.shape[-1])  # (198, D)
+        sim0 = arr @ src0.T  # (60, 198)
+        best_per_arr, best_src_idx = sim0.max(dim=-1)
+        # Prefer landmarks that actually moved downward (closer to avatar) from t=0 to t=T-1
+        r0 = (best_src_idx // 18 + 1).float()
+        rg = (torch.arange(60, device=dev) // 10 + 8).float()
+        score = best_per_arr + 0.04 * (rg - r0).clamp(-2.0, 6.0)
+        pick = int(score.argmax())
+        if float(best_per_arr[pick]) < 0.62:
+            continue
+
+        g_desc = arr[pick]  # (D,)
+        sim_t = torch.einsum("thwd,d->thw", desc[ki], g_desc)  # (T, 15, 20)
+        hm = F.softmax(sim_t.reshape(t_len, -1) * 14.0, dim=-1).view(t_len, GRID_H, GRID_W)
+        xy_h = (hm.view(t_len, -1) @ xy_flat).cpu().numpy()  # (T, 2)
+
+        bi = int(cand[ki])
+        jumped = (idx_a >= 0) and (float(seq["exec_btn"][bi, :, idx_a].sum()) > 0.5)
+        m_id = 1 if jumped else 0  # JUMP_TO if A pressed in chunk else APPROACH
+        m_arr = np.full(t_len, m_id, dtype=np.int64)
+        vx_p, vy_p = mode_directional_prior(xy_h[:, 0], xy_h[:, 1], m_arr, ones_hg, ones_esc)
+        pv = torch.from_numpy(np.stack([vx_p, vy_p], axis=-1).astype(np.float32)).to(dev)
+
+        kept_idx.append(bi)
+        her_hms.append(hm)
+        her_modes.append(torch.full((t_len,), m_id, device=dev, dtype=torch.long))
+        her_priors.append(pv)
+
+    if not kept_idx:
+        return None
+
+    idx_t = torch.tensor(kept_idx, device=dev, dtype=torch.long)
+    m_k = len(kept_idx)
+    return {
+        "p": seq["p"][idx_t],
+        "dp": seq["dp"][idx_t],
+        "cls": seq["cls"][idx_t],
+        "depth_map": seq["depth_map"][idx_t],
+        "mem_maps": seq["mem_maps"][idx_t],
+        "m_scene": seq["m_scene"][idx_t],
+        "goal_hm": torch.stack(her_hms, dim=0),
+        "has_goal": torch.ones(m_k, t_len, device=dev, dtype=torch.float32),
+        "mode_idx": torch.stack(her_modes, dim=0),
+        "h_init": seq["h_init"][idx_t],
+        "done": seq["done"][idx_t],
+        "exec_v": seq["exec_v"][idx_t],
+        "prior_v": torch.stack(her_priors, dim=0),
+        "exec_btn": seq["exec_btn"][idx_t],
+        "ret": torch.ones(m_k, t_len, device=dev, dtype=torch.float32),
+        "tgt_xy": seq["tgt_xy"][idx_t],
+        "tgt_patch_idx": seq["tgt_patch_idx"][idx_t],
+        "ptr_weight": torch.zeros(m_k, t_len, device=dev, dtype=torch.float32),
+        "q_weight": torch.zeros(m_k, t_len, device=dev, dtype=torch.float32),
+        "q_target": torch.zeros(m_k, t_len, device=dev, dtype=torch.float32),
+        "motor_weight": seq["motor_weight"][idx_t],
+        "val_weight": torch.zeros(m_k, t_len, device=dev, dtype=torch.float32),
+    }

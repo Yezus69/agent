@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 import sys
 import time
@@ -6,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +17,13 @@ from couch.adapter.fleet import make as make_sm64_fleet
 from couch.adapter.sm64 import BUTTONS as SM64_BUTTONS
 from couch.brain.triad.agent import TriadArm
 from couch.brain.triad.memory import GRID_H, GRID_W, MODES
-from couch.brain.triad.system1 import TriadNet, calibrate_jacobian, compute_triad_sequence_loss
+from couch.brain.triad.system1 import (
+    TriadNet,
+    apply_goal_dropout,
+    build_visual_patch_her_batch,
+    calibrate_jacobian,
+    compute_triad_sequence_loss,
+)
 from couch.configs import load as load_cfg
 
 HEAVY_SM64 = (0x08000208, 0x00000447, 0x80000589)
@@ -79,7 +87,12 @@ class SequenceReplayPool:
         return out
 
 
-def compute_pixel_reward(events: list[str], out_info: dict, m_scene_np: np.ndarray) -> np.ndarray:
+def compute_pixel_reward(
+    events: list[str],
+    out_info: dict,
+    m_scene_np: np.ndarray,
+    stage_entered: np.ndarray | None = None,
+) -> np.ndarray:
     """100% pure-pixel outcome reward (ZERO VLM scalar phi, ZERO telemetry, H1 & H6 strict)."""
     n = len(events)
     r = np.zeros(n, dtype=np.float32)
@@ -87,13 +100,13 @@ def compute_pixel_reward(events: list[str], out_info: dict, m_scene_np: np.ndarr
     for b in range(n):
         r[b] += 20.0 * float(hud["obj_pos"][b])
         r[b] += 0.8 * float(hud["prog_pos"][b])
+        if stage_entered is not None and bool(stage_entered[b]):
+            # One-shot transition reward for entering an active stage/course (zero per-tick farming!)
+            r[b] += 4.0
         if bool(hud["dead"][b]):
             r[b] -= 3.0
         if float(hud["hurt"][b]) > 0.0:
             r[b] -= 0.8 * min(float(hud["hurt"][b]), 3.0)
-        # Hub water swimming mild drain so agent exits water rapidly
-        if bool(hud["health_vis"][b]) and (not bool(hud["stage_hud"][b])):
-            r[b] -= 0.05
 
         ev = events[b]
         if ev == "SCENE_CHANGED":
@@ -105,7 +118,7 @@ def compute_pixel_reward(events: list[str], out_info: dict, m_scene_np: np.ndarr
         elif ev in ("BLOCKED", "SLID_BACK", "DIALOG_LOCKED"):
             r[b] -= 0.5
         elif ev == "HAZARD_HURT":
-            r[b] -= 1.0
+            r[b] -= 1.5
     return r
 
 
@@ -134,6 +147,8 @@ def run_frozen_eval(
     bodies: int = 4,
     ticks: int = 1200,
     pace_hz: float = 0.0,
+    ptr_ent_thr: float = 0.855,
+    fam_thr: float = 0.72,
 ) -> dict:
     """Held-out frozen evaluation (use_s2=False tests pure compiled System-1 weights!)."""
     net.eval()
@@ -146,7 +161,9 @@ def run_frozen_eval(
         game="sm64",
         use_s2=use_s2,
         enable_thinking=False,
-        s2_cadence_ticks=25,
+        s2_cadence_ticks=35,
+        ptr_ent_thr=ptr_ent_thr,
+        fam_thr=fam_thr,
     )
     arm.reset(bodies)
     env = make_sm64_fleet(bodies, out_dir / f"eval_{tag}_sims", seed, shards=min(4, bodies), buttons=buttons, prefix=(15, 25), gpus=(1,))
@@ -160,8 +177,15 @@ def run_frozen_eval(
     stars = 0
     coins_px = 0.0
     stars_px = 0.0
+    stage_px_t = 0
+    water_px_t = 0
+    hurt_px = 0.0
+    hazard_cnt = 0
+    dead_px = 0
     novel_sc = 0
     blocked_cnt = 0
+    uniq_banks: list[list[np.ndarray]] = [[] for _ in range(bodies)]
+    ptr_ents = []
     f2p = []
     snaps = [[] for _ in range(bodies)]
     snap_every = max(1, ticks // 10)
@@ -177,16 +201,34 @@ def run_frozen_eval(
             pad, info = arm.step_full(frames, first)
             if t >= 2:
                 f2p.append((time.perf_counter() - t0) * 1000.0)
+            ptr_ents.append(float(np.median(info["ptr_ent"])))
 
             hud = info["out_info"]["hud"]
             coins_px += float(hud["prog_pos"].sum())
             stars_px += float(hud["obj_pos"].sum())
             m_sc = info["m_scene"].cpu().numpy()
+            cls_np = F.normalize(info["cls"].float(), dim=-1).cpu().numpy()
             for b in range(bodies):
+                in_w_px = bool(hud["health_vis"][b]) and (not bool(hud["stage_hud"][b]))
+                if bool(hud["stage_hud"][b]):
+                    stage_px_t += 1
+                if in_w_px:
+                    water_px_t += 1
+                if bool(hud["dead"][b]):
+                    dead_px += 1
+                hurt_px += float(hud["hurt"][b])
+                if info["events"][b] == "HAZARD_HURT":
+                    hazard_cnt += 1
                 if info["events"][b] == "SCENE_CHANGED" and float(m_sc[b, 0]) < 0.86:
                     novel_sc += 1
                 if info["events"][b] == "BLOCKED":
                     blocked_cnt += 1
+                # Count unique dry-land visual viewpoints purely from DINOv3 pixels (every 4 ticks)
+                if (t % 4 == 0) and (not bool(info["out_info"]["is_fade"][b])) and (not in_w_px):
+                    bank = uniq_banks[b]
+                    v = cls_np[b]
+                    if (not bank) or max(float(np.dot(v, u)) for u in bank) < 0.85:
+                        bank.append(v)
 
                 lvi = int(tel["level"][b])
                 if lvi == 6:
@@ -226,10 +268,28 @@ def run_frozen_eval(
     finally:
         env.close()
         arm.close()
+        arm.eye = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     save_eval_sheet(snaps, out_dir / f"eval_{tag}.jpg")
-    # Pure pixel promotion score (H1 strict: zero telemetry!)
-    px_score = 20.0 * stars_px + 1.0 * coins_px + 2.0 * novel_sc - 0.05 * blocked_cnt
+    # Pure pixel water/novelty-aware promotion score (H1 & H6 strict: zero telemetry!)
+    water_px_frac = water_px_t / max(1, tot_t)
+    stage_px_frac = stage_px_t / max(1, tot_t)
+    uniq_dry_views = sum(len(bk) for bk in uniq_banks)
+    px_score = (
+        30.0 * stars_px
+        + 1.5 * coins_px
+        + 8.0 * stage_px_frac * bodies
+        + 3.0 * novel_sc
+        + 0.10 * uniq_dry_views
+        - 2.0 * water_px_frac * bodies
+        - 1.5 * hurt_px
+        - 0.8 * hazard_cnt
+        - 0.05 * blocked_cnt
+        - 1.0 * dead_px
+    )
     return {
         "tag": tag,
         "use_s2": use_s2,
@@ -239,9 +299,13 @@ def run_frozen_eval(
         "best_y_bob": round(float(max_y.max()), 1) if (max_y > -1e8).any() else None,
         "stars": int(stars),
         "water": round(water_t / max(1, tot_t), 4),
+        "water_px": round(water_px_frac, 4),
+        "stage_px": round(stage_px_frac, 4),
+        "uniq_views": int(uniq_dry_views),
+        "novel_sc": int(novel_sc),
+        "ptr_ent_p50": round(float(np.median(ptr_ents)), 3) if ptr_ents else 0.0,
         "f2p_p50_ms": round(float(np.median(f2p)), 2) if f2p else 0.0,
         "px_score": round(px_score, 3),
-        "novel_sc": novel_sc,
     }
 
 
@@ -256,8 +320,15 @@ def main():
     p.add_argument("--pace-hz", type=float, default=14.0, help="Fleet step cap so S2 lag stays inside 36-tick PatchTracker ring")
     p.add_argument("--batch-chunks", type=int, default=16)
     p.add_argument("--sgd-per-chunk", type=int, default=4)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--eval-every", type=int, default=100)
+    p.add_argument("--cap-recent", type=int, default=768)
+    p.add_argument("--cap-elite", type=int, default=768)
+    p.add_argument("--her-weight", type=float, default=0.35)
+    p.add_argument("--goal-drop", type=float, default=0.60)
+    p.add_argument("--ptr-ent-thr", type=float, default=0.855)
+    p.add_argument("--fam-thr", type=float, default=0.72)
+    p.add_argument("--lr", type=float, default=2.5e-4)
+    p.add_argument("--restart-every", type=int, default=12000)
+    p.add_argument("--eval-every", type=int, default=1000)
     p.add_argument("--seed", type=int, default=661001)
     a = p.parse_args()
 
@@ -268,6 +339,7 @@ def main():
     cfg = load_cfg("sm64")
     keep = set(cfg["action_buttons"])
     buttons = tuple(SM64_BUTTONS)
+    idx_a = buttons.index("A") if "A" in buttons else -1
     allowed = np.array([b in keep for b in buttons], dtype=bool)
     allowed_t = torch.as_tensor(allowed, device="cuda:0", dtype=torch.bool)
     rng = np.random.default_rng(a.seed)
@@ -281,7 +353,7 @@ def main():
         print(f"[triad] Loaded checkpoint {a.ckpt}", flush=True)
 
     # Dual arms sharing the EXACT SAME live TriadNet weights:
-    # 1) Scout arm (GPU 0 + async GPU 2 Qwen4 System 2)
+    # 1) Scout arm (GPU 0 + confidence-gated on-demand GPU 2 Qwen4 System 2)
     # 2) Auto arm  (GPU 0 SOLO, zero LLM — tests compilation & runs pure outcome RL!)
     scout_arm = TriadArm(
         net=net,
@@ -292,7 +364,9 @@ def main():
         game="sm64",
         use_s2=(a.scouts > 0),
         enable_thinking=False,
-        s2_cadence_ticks=25,
+        s2_cadence_ticks=35,
+        ptr_ent_thr=a.ptr_ent_thr,
+        fam_thr=a.fam_thr,
         explore_noise=0.05,
     )
     auto_arm = TriadArm(
@@ -303,6 +377,8 @@ def main():
         seed=a.seed + 1000,
         game="sm64",
         use_s2=False,
+        ptr_ent_thr=a.ptr_ent_thr,
+        fam_thr=a.fam_thr,
         explore_noise=0.14,
     )
 
@@ -324,12 +400,13 @@ def main():
     if n_au > 0:
         auto_arm.reset(n_au)
 
-    env = make_sm64_fleet(n_tot, out / "sims", a.seed, shards=min(6, n_tot), buttons=buttons, prefix=(15, 25), gpus=(1,), restart_every=9600)
+    env = make_sm64_fleet(n_tot, out / "sims", a.seed, shards=min(6, n_tot), buttons=buttons, prefix=(15, 25), gpus=(1,), restart_every=a.restart_every)
     opt = torch.optim.AdamW([p for n, p in net.named_parameters() if n != "J"], lr=a.lr, weight_decay=1e-4)
-    pool = SequenceReplayPool(cap_recent=256, cap_elite=256)
+    pool = SequenceReplayPool(cap_recent=a.cap_recent, cap_elite=a.cap_elite)
 
     # Per-body rolling trajectory buffers for clean 16-step BPTT chunk construction + outcome back-labeling
     roll: list[list[dict]] = [[] for _ in range(n_tot)]
+    prev_stage_hud = np.zeros(n_tot, dtype=bool)
     best_px_score = -1e9
     t_wall0 = time.perf_counter()
     bh_tot = 0.0
@@ -343,6 +420,9 @@ def main():
     prev_lv = np.zeros(n_tot, dtype=np.int32)
     diag_l6_entries = 0
     diag_l9_entries = 0
+    last_her_loss = 0.0
+    last_her_k = 0
+    last_ptr_ent = 0.0
 
     def save_ckpt(name: str):
         torch.save(
@@ -387,9 +467,14 @@ def main():
             h_init_all = np.concatenate(h_inits, axis=0)
 
             # Record pure-pixel transitions (zero telemetry!)
+            prev_stage_hud[first] = False
             for lo, hi, inf, is_scout in infos:
                 m_sc_np = inf["m_scene"].cpu().numpy()
-                r_vec = compute_pixel_reward(inf["events"], inf["out_info"], m_sc_np)
+                st_now = np.asarray(inf["out_info"]["hud"]["stage_hud"], dtype=bool)
+                st_ent = st_now & (~prev_stage_hud[lo:hi])
+                prev_stage_hud[lo:hi] = st_now
+                last_ptr_ent = float(np.median(inf["ptr_ent"]))
+                r_vec = compute_pixel_reward(inf["events"], inf["out_info"], m_sc_np, stage_entered=st_ent)
                 p_np = inf["p"].cpu().numpy()
                 dp_np = inf["dp"].cpu().numpy()
                 cls_np = inf["cls"].cpu().numpy()
@@ -398,6 +483,8 @@ def main():
                 ghm_np = inf["goal_hm"].half().cpu().numpy()
                 hg_np = inf["has_goal"].cpu().numpy()
                 mi_np = inf["mode_idx"].cpu().numpy()
+                wait_s2_np = inf["scene_wait_s2"]
+                dlg_np = inf["dialog_any"]
 
                 for j in range(hi - lo):
                     b = lo + j
@@ -406,16 +493,25 @@ def main():
                     tx_b, ty_b = float(inf["xy_act"][j, 0]), float(inf["xy_act"][j, 1])
                     ri = int(np.clip(round(ty_b * GRID_H - 0.5), 0, GRID_H - 1))
                     ci = int(np.clip(round(tx_b * GRID_W - 0.5), 0, GRID_W - 1))
-                    in_water = bool(inf["out_info"]["hud"]["health_vis"][j]) and (not bool(inf["out_info"]["hud"]["stage_hud"][j]))
+                    is_hurt = (ev == "HAZARD_HURT") or (float(inf["out_info"]["hud"]["hurt"][j]) > 0.0) or bool(inf["out_info"]["hud"]["dead"][j])
                     was_esc = bool(inf["escaped"][j])
-                    clean_move = (not bool(inf["out_info"]["is_fade"][j])) and (ev not in ("BLOCKED", "SLID_BACK", "HAZARD_HURT")) and (not in_water) and (not was_esc)
-                    # Clean active Scout subgoal ticks (including scanning/retreat turns!) compile into ptr_auto (zeroed on failure!)
+                    was_wait = bool(wait_s2_np[j])
+                    was_dlg = bool(dlg_np[j]) or (float(hg_np[j]) > 0.5 and MODES[int(mi_np[j])] == "CONFIRM")
+                    clean_move = (
+                        (not bool(inf["out_info"]["is_fade"][j]))
+                        and (ev not in ("BLOCKED", "SLID_BACK", "HAZARD_HURT"))
+                        and (not is_hurt)
+                        and (not was_esc)
+                        and (not was_wait)
+                        and (not was_dlg)
+                    )
+                    # Clean active Scout subgoal ticks (including RETREAT/SCAN turns!) compile into ptr_auto (zeroed on failure!)
                     is_guided_nav = bool(is_scout) and (float(hg_np[j]) > 0.5) and (MODES[int(mi_np[j])] != "CONFIRM")
-                    base_pw = 0.35 if (is_guided_nav and clean_move) else 0.0
-                    # Zero motor imitation weight during water-swim / escape overrides so A-swim pulses never leak onto dry land!
+                    base_pw = 0.45 if (is_guided_nav and clean_move) else 0.0
+                    # Zero motor imitation weight during forced dialog/escape/scene-wait/hazard overrides
                     m_w = 1.0 if clean_move else 0.0
-                    q_w0 = 1.0 if in_water else 0.0
-                    q_t0 = -2.0 if in_water else 0.0
+                    q_w0 = 1.0 if is_hurt else 0.0
+                    q_t0 = -2.0 if is_hurt else 0.0
 
                     rec = {
                         "p": p_np[j],
@@ -440,6 +536,9 @@ def main():
                         "q_target": np.float32(q_t0),
                         "motor_weight": np.float32(m_w),
                         "obj_pos": float(inf["out_info"]["hud"]["obj_pos"][j]),
+                        "prog_pos": float(inf["out_info"]["hud"]["prog_pos"][j]),
+                        "stage_hud": float(st_now[j]),
+                        "stage_ent": float(st_ent[j]),
                         "novel_sc": float(ev == "SCENE_CHANGED" and float(m_sc_np[j, 0]) < 0.86),
                         "ev": ev,
                         "is_scout": is_scout,
@@ -447,23 +546,27 @@ def main():
                     roll[b].append(rec)
 
                     # Back-label recent ticks of current subgoal upon factual outcome termination!
-                    if ev in ("SCENE_CHANGED", "HUD_GAIN", "REACHED", "BLOCKED", "SLID_BACK", "HAZARD_HURT", "DIALOG_LOCKED"):
+                    if bool(st_ent[j]) or is_hurt or ev in ("SCENE_CHANGED", "HUD_GAIN", "REACHED", "BLOCKED", "SLID_BACK", "HAZARD_HURT", "DIALOG_LOCKED"):
                         win_k = min(len(roll[b]), 16)
-                        if ev in ("SCENE_CHANGED", "HUD_GAIN", "REACHED"):
-                            is_novel_win = (ev != "SCENE_CHANGED") or (float(m_sc_np[j, 0]) < 0.86)
+                        if (bool(st_ent[j]) or ev in ("SCENE_CHANGED", "HUD_GAIN", "REACHED")) and (not is_hurt):
+                            is_novel_win = bool(st_ent[j]) or (ev != "SCENE_CHANGED") or (float(m_sc_np[j, 0]) < 0.86)
                             if is_novel_win:
-                                pw = 3.5 if ev in ("SCENE_CHANGED", "HUD_GAIN") else 1.5
-                                qt = 1.8 if ev in ("SCENE_CHANGED", "HUD_GAIN") else 0.7
+                                pw = 3.5 if (bool(st_ent[j]) or ev in ("SCENE_CHANGED", "HUD_GAIN")) else 1.5
+                                qt = 1.8 if (bool(st_ent[j]) or ev in ("SCENE_CHANGED", "HUD_GAIN")) else 0.7
                                 for k in range(1, win_k + 1):
                                     roll[b][-k]["ptr_weight"] = max(float(roll[b][-k]["ptr_weight"]), pw)
                                     roll[b][-k]["q_weight"] = 1.0
                                     roll[b][-k]["q_target"] = np.float32(qt)
                         else:
                             # Negative outcome: NEVER distill into ptr_auto; train q_patch DOWN!
-                            for k in range(1, min(len(roll[b]), 12) + 1):
+                            bad_win = min(len(roll[b]), 16 if is_hurt else 12)
+                            qt_bad = -2.0 if is_hurt else -1.5
+                            for k in range(1, bad_win + 1):
                                 roll[b][-k]["ptr_weight"] = np.float32(0.0)
                                 roll[b][-k]["q_weight"] = 1.0
-                                roll[b][-k]["q_target"] = np.float32(-1.5)
+                                roll[b][-k]["q_target"] = np.float32(qt_bad)
+                                if is_hurt:
+                                    roll[b][-k]["motor_weight"] = np.float32(0.0)
 
             frames = env.step(pad).copy()
             step_idx += 1
@@ -508,7 +611,14 @@ def main():
                                     tr["ptr_weight"] = np.float32(0.4)
 
                         immortal = any(tr["obj_pos"] > 0.0 for tr in seg)
-                        elite_sc = chunk_ret + 3.0 * sum(tr["novel_sc"] for tr in seg)
+                        in_st_clean = (sum(tr["stage_hud"] for tr in seg) >= 8.0) and (sum(float(tr["motor_weight"]) for tr in seg) >= 12.0)
+                        elite_sc = (
+                            chunk_ret
+                            + 3.0 * sum(tr["novel_sc"] for tr in seg)
+                            + 8.0 * sum(tr["stage_ent"] for tr in seg)
+                            + 2.0 * sum(tr["prog_pos"] for tr in seg)
+                            + (0.8 if (in_st_clean and chunk_ret >= 0.0) else 0.0)
+                        )
                         chunk_dict = {
                             "p": np.stack([tr["p"] for tr in seg], axis=0),
                             "dp": np.stack([tr["dp"] for tr in seg], axis=0),
@@ -541,8 +651,18 @@ def main():
                     last_st = {}
                     for _ in range(a.sgd_per_chunk):
                         batch = pool.sample(a.batch_chunks, torch.device("cuda:0"), rng)
+                        # 1) Goal-dropout prevents conv1 ghm shortcut & compiles winning Scout paths into solo System 1
+                        batch_train = apply_goal_dropout(batch, drop_prob=a.goal_drop, rng=rng)
                         opt.zero_grad(set_to_none=True)
-                        loss, last_st = compute_triad_sequence_loss(net, batch, allowed_t)
+                        loss, last_st = compute_triad_sequence_loss(net, batch_train, allowed_t)
+                        # 2) Short-horizon (~1.5s) visual-patch HER sharpens goal-conditioned visuomotor execution
+                        if a.her_weight > 0.0:
+                            her_b = build_visual_patch_her_batch(batch, net.xy_grid, idx_a=idx_a, max_k=max(4, a.batch_chunks // 2))
+                            if her_b is not None:
+                                loss_her, st_her = compute_triad_sequence_loss(net, her_b, allowed_t)
+                                loss = loss + float(a.her_weight) * loss_her
+                                last_her_loss = float(st_her["tot"])
+                                last_her_k = int(her_b["has_goal"].shape[0])
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
                         opt.step()
@@ -557,13 +677,20 @@ def main():
                         l9_au = int((lv[n_sc:] == 9).sum())
                         s2_calls = scout_arm.s2.calls if scout_arm.s2 else 0
                         s2_lat = float(np.mean(scout_arm.s2.latencies[-20:])) if (scout_arm.s2 and scout_arm.s2.latencies) else 0.0
+                        s2_tr = dict(scout_arm.s2_triggers) if n_sc > 0 else {}
+                        s2_rate = round(100.0 * s2_calls / max(1, s2_tr.get("ticks", 1)), 2) if n_sc > 0 else 0.0
                         log_row = {
                             "u": upd,
                             "min": round((time.perf_counter() - t_wall0) / 60.0, 2),
                             "bh": round(bh_tot, 3),
                             "pool": [len(pool.recent), len(pool.elite)],
                             "s2_calls": s2_calls,
+                            "s2_rate_100t": s2_rate,
                             "s2_lat": round(s2_lat, 2),
+                            "s2_trig": {k: v for k, v in s2_tr.items() if k != "ticks"},
+                            "ptr_ent": round(last_ptr_ent, 3),
+                            "her_k": last_her_k,
+                            "her_l": round(last_her_loss, 4),
                             "live_sc_L6_L9": [l6_sc, l9_sc],
                             "live_au_L6_L9": [l6_au, l9_au],
                             "cum_L6_L9": [diag_l6_entries, diag_l9_entries],
@@ -580,7 +707,17 @@ def main():
                         save_ckpt(f"ckpt_u{upd:04d}.pt")
                         save_ckpt("latest.pt")
                         ev_solo = run_frozen_eval(
-                            net, buttons, allowed, out, f"u{upd:04d}_solo", seed=a.seed + 50000, use_s2=False, bodies=4, ticks=1200
+                            net,
+                            buttons,
+                            allowed,
+                            out,
+                            f"u{upd:04d}_solo",
+                            seed=a.seed + 50000,
+                            use_s2=False,
+                            bodies=4,
+                            ticks=1200,
+                            ptr_ent_thr=a.ptr_ent_thr,
+                            fam_thr=a.fam_thr,
                         )
                         print(f"[EVAL SOLO u{upd:04d}] {json.dumps(ev_solo)}", flush=True)
                         with open(out / "eval_log.jsonl", "a", encoding="utf-8") as fp:

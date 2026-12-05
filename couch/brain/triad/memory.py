@@ -139,16 +139,20 @@ class PatchTracker:
                 continue
             self.elapsed[b] += 1
             m_name = MODES[int(self.mode[b])]
-            if m_name in ("SCAN_LEFT", "SCAN_RIGHT", "CONFIRM"):
-                # Scanning / dialog-confirm modes have no fixed patch landmark
+            if m_name in ("SCAN_LEFT", "SCAN_RIGHT", "CONFIRM", "RETREAT"):
+                # Directional/modal modes have no receding patch landmark to track
                 self.conf[b] = 1.0
-                self.cur_r[b] = GRID_H * 0.5
-                if m_name == "SCAN_LEFT":
-                    self.cur_c[b] = 1.5
-                elif m_name == "SCAN_RIGHT":
-                    self.cur_c[b] = GRID_W - 2.5
+                if m_name == "RETREAT":
+                    self.cur_r[b] = max(float(self.start_r[b]), GRID_H * 0.90)
+                    self.cur_c[b] = float(self.start_c[b])
                 else:
-                    self.cur_c[b] = GRID_W * 0.5
+                    self.cur_r[b] = GRID_H * 0.5
+                    if m_name == "SCAN_LEFT":
+                        self.cur_c[b] = 1.5
+                    elif m_name == "SCAN_RIGHT":
+                        self.cur_c[b] = GRID_W - 2.5
+                    else:
+                        self.cur_c[b] = GRID_W * 0.5
                 d2 = (self.rr - self.cur_r[b]) ** 2 + (self.cc - self.cur_c[b]) ** 2
                 hm_out[b] = F.softmax((-0.5 * d2 / 4.0).reshape(-1), dim=0).view(GRID_H, GRID_W)
                 continue
@@ -217,14 +221,19 @@ class PatchTracker:
 
         r0 = float(np.clip(y, 0.02, 0.98) * GRID_H - 0.5)
         c0 = float(np.clip(x, 0.02, 0.98) * GRID_W - 0.5)
+        if MODES[mode_idx] == "RETREAT":
+            r0 = max(r0, GRID_H * 0.90)
+            self.commit_ticks[b] = int(np.clip(self.commit_ticks[b], 15, 25))
         self.cur_r[b] = r0
         self.cur_c[b] = c0
         self.start_r[b] = r0
         self.start_c[b] = c0
         self.active[b] = True
 
-        if MODES[mode_idx] in ("SCAN_LEFT", "SCAN_RIGHT", "CONFIRM"):
+        if MODES[mode_idx] in ("SCAN_LEFT", "SCAN_RIGHT", "CONFIRM", "RETREAT"):
             self.conf[b] = 1.0
+            d2 = (self.rr - self.cur_r[b]) ** 2 + (self.cc - self.cur_c[b]) ** 2
+            self.last_heatmap[b] = F.softmax((-0.5 * d2 / 4.0).reshape(-1), dim=0).view(GRID_H, GRID_W)
             return True
 
         ring = self.rings[b]
@@ -434,7 +443,14 @@ class PixelOutcomeSensor:
             self.stall_cnt = np.zeros(self.n, dtype=np.int32)
             self.in_fade = np.zeros(self.n, dtype=bool)
             self.fade_ticks = np.zeros(self.n, dtype=np.int32)
+            self.fade_min_lum = np.full(self.n, 255.0, dtype=np.float32)
+            self.fade_max_lum = np.zeros(self.n, dtype=np.float32)
+            self.awaiting_post_fade = np.zeros(self.n, dtype=bool)
+            self.post_fade_wait = np.zeros(self.n, dtype=np.int32)
+            self.pending_fade_extreme = np.zeros(self.n, dtype=bool)
             self.pre_fade_cls = torch.zeros(self.n, 768, device=self.device, dtype=torch.float32)
+            self.last_bright_cls = torch.zeros(self.n, 768, device=self.device, dtype=torch.float32)
+            self.has_bright = np.zeros(self.n, dtype=bool)
             self.prev_cls = torch.zeros(self.n, 768, device=self.device, dtype=torch.float32)
             self.has_prev = np.zeros(self.n, dtype=bool)
             self.sub_start_cls = torch.zeros(self.n, 768, device=self.device, dtype=torch.float32)
@@ -453,7 +469,14 @@ class PixelOutcomeSensor:
             self.stall_cnt[m] = 0
             self.in_fade[m] = False
             self.fade_ticks[m] = 0
+            self.fade_min_lum[m] = 255.0
+            self.fade_max_lum[m] = 0.0
+            self.awaiting_post_fade[m] = False
+            self.post_fade_wait[m] = 0
+            self.pending_fade_extreme[m] = False
             self.pre_fade_cls[mt].zero_()
+            self.last_bright_cls[mt].zero_()
+            self.has_bright[m] = False
             self.prev_cls[mt].zero_()
             self.has_prev[m] = False
             self.sub_start_cls[mt].zero_()
@@ -489,7 +512,7 @@ class PixelOutcomeSensor:
             self.reset(first)
 
         lum = frames_np.mean(axis=(1, 2, 3))
-        is_fade = lum < 14.0
+        is_fade = (lum < 14.0) | (lum > 242.0)
         hud = self.hud.step(frames_np, frames_gpu, first, is_fade)
 
         scene_changed = np.zeros(self.n, dtype=bool)
@@ -504,34 +527,62 @@ class PixelOutcomeSensor:
                 self.prev_cls[b] = cls_u[b].float()
                 self.sub_start_cls[b] = cls_u[b].float()
                 self.has_prev[b] = True
+                if 38.0 <= float(lum[b]) <= 235.0:
+                    self.last_bright_cls[b] = cls_u[b].float()
+                    self.has_bright[b] = True
                 continue
 
             if self.post_scene_cool[b] > 0:
                 self.post_scene_cool[b] -= 1
 
-            # Fade-based & cut-based scene transition detection (pure pixels)
+            lum_b = float(lum[b])
+            clean_bright = 38.0 <= lum_b <= 235.0
+
+            # Fade-based (black iris/fade & white portal/painting fade) & cut-based scene transition detection
             if is_fade[b]:
                 if not self.in_fade[b]:
                     self.in_fade[b] = True
                     self.fade_ticks[b] = 1
-                    self.pre_fade_cls[b] = self.prev_cls[b].clone()
+                    self.fade_min_lum[b] = lum_b
+                    self.fade_max_lum[b] = lum_b
+                    self.pre_fade_cls[b] = self.last_bright_cls[b].clone() if self.has_bright[b] else self.prev_cls[b].clone()
                 else:
                     self.fade_ticks[b] += 1
+                    self.fade_min_lum[b] = min(float(self.fade_min_lum[b]), lum_b)
+                    self.fade_max_lum[b] = max(float(self.fade_max_lum[b]), lum_b)
+                self.awaiting_post_fade[b] = False
+                self.post_fade_wait[b] = 0
             else:
                 if self.in_fade[b]:
-                    # Returned from fade-to-black
                     if self.fade_ticks[b] >= 2:
-                        sim_pre = float((cls_u[b].float() * self.pre_fade_cls[b]).sum())
-                        if sim_pre < 0.72:
-                            scene_changed[b] = True
-                            self.post_scene_cool[b] = 15
+                        self.awaiting_post_fade[b] = True
+                        self.post_fade_wait[b] = 0
+                        self.pending_fade_extreme[b] = bool(
+                            self.fade_ticks[b] >= 3
+                            and (float(self.fade_min_lum[b]) < 5.0 or float(self.fade_max_lum[b]) > 248.0)
+                        )
                     self.in_fade[b] = False
                     self.fade_ticks[b] = 0
+
+                if self.awaiting_post_fade[b]:
+                    self.post_fade_wait[b] += 1
+                    if clean_bright or self.post_fade_wait[b] >= 5:
+                        sim_pre = float((cls_u[b].float() * self.pre_fade_cls[b]).sum())
+                        if bool(self.pending_fade_extreme[b]) or sim_pre < 0.84:
+                            scene_changed[b] = True
+                            self.post_scene_cool[b] = 15
+                        self.awaiting_post_fade[b] = False
+                        self.post_fade_wait[b] = 0
+                        self.pending_fade_extreme[b] = False
                 elif self.has_prev[b] and self.post_scene_cool[b] == 0:
                     sim_step = float((cls_u[b].float() * self.prev_cls[b]).sum())
                     if sim_step < 0.42 and not hud["text_box"][b]:
                         scene_changed[b] = True
                         self.post_scene_cool[b] = 15
+
+            if clean_bright and (not self.awaiting_post_fade[b]):
+                self.last_bright_cls[b] = cls_u[b].float()
+                self.has_bright[b] = True
 
             # Track subgoal displacement & locked-dialog rejection
             sim_start = float((cls_u[b].float() * self.sub_start_cls[b]).sum())
@@ -590,7 +641,6 @@ class PixelOutcomeSensor:
                 and MODES[int(tracker.mode[b])] in ("APPROACH", "JUMP_TO")
                 and not is_fade[b]
                 and not tb
-                and not self.in_water_state[b]
             ):
                 if float(self.sub_min_sim[b]) < 0.80 and sim_start > 0.86 and (sim_start - float(self.sub_min_sim[b])) > 0.10:
                     slid_back[b] = True
@@ -624,7 +674,7 @@ class PixelOutcomeSensor:
         return {
             "events": events,
             "hud": hud,
-            "is_fade": is_fade,
+            "is_fade": is_fade | self.awaiting_post_fade,
             "scene_changed": scene_changed,
             "dialog_locked": dialog_locked,
             "blocked": blocked,

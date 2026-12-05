@@ -1,9 +1,11 @@
 import numpy as np
 import torch
 
-from couch.brain.triad.memory import EpisodicWorkingMemory, GRID_H, GRID_W, MODES, PatchTracker
+from couch.brain.triad.memory import EpisodicWorkingMemory, GRID_H, GRID_W, MODES, PatchTracker, PixelOutcomeSensor
 from couch.brain.triad.system1 import (
     TriadNet,
+    apply_goal_dropout,
+    build_visual_patch_her_batch,
     compute_triad_losses,
     compute_triad_sequence_loss,
     mode_directional_prior,
@@ -175,3 +177,152 @@ def test_sequence_bptt_trains_gru_weight_hh_from_zero_init():
     loss.backward()
     assert net.gru.weight_hh.grad is not None
     assert float(net.gru.weight_hh.grad.abs().max()) > 1e-6
+
+
+def test_mode_directional_prior_lower_foreground_retreats():
+    vx, vy = mode_directional_prior(
+        np.array([0.50, 0.50]),
+        np.array([0.40, 0.92]),
+        np.array([0, 0]),
+        np.array([False, False]),
+        np.array([1.0, 1.0]),
+    )
+    assert vy[0] > 0.4
+    assert vy[1] < -0.5
+
+
+def test_ptr_auto_masked_when_has_goal_and_goal_dropout_compiles():
+    torch.manual_seed(4)
+    net = TriadNet(n_buttons=3, d_dino=768, ch=32, h_dim=64)
+    b, t_len = 2, 4
+    seq = {
+        "p": torch.randn(b, t_len, GRID_H * GRID_W, 768),
+        "dp": torch.randn(b, t_len, GRID_H * GRID_W, 768) * 0.1,
+        "cls": torch.randn(b, t_len, 768),
+        "depth_map": torch.randn(b, t_len, 4, GRID_H, GRID_W),
+        "mem_maps": torch.rand(b, t_len, 3, GRID_H, GRID_W),
+        "m_scene": torch.rand(b, t_len, 12),
+        "goal_hm": torch.softmax(torch.randn(b, t_len, GRID_H * GRID_W), dim=-1).view(b, t_len, GRID_H, GRID_W),
+        "has_goal": torch.ones(b, t_len),
+        "mode_idx": torch.full((b, t_len), 6, dtype=torch.long),
+        "h_init": net.init_hidden(b, torch.device("cpu")),
+        "done": torch.zeros(b, t_len, dtype=torch.bool),
+        "ptr_weight": torch.ones(b, t_len),
+        "tgt_xy": torch.full((b, t_len, 2), 0.90),
+        "q_weight": torch.zeros(b, t_len),
+        "tgt_patch_idx": torch.zeros(b, t_len, dtype=torch.long),
+        "q_target": torch.zeros(b, t_len),
+        "ret": torch.zeros(b, t_len),
+        "motor_weight": torch.ones(b, t_len),
+        "exec_v": torch.zeros(b, t_len, 2),
+        "prior_v": torch.zeros(b, t_len, 2),
+        "exec_btn": torch.zeros(b, t_len, 3),
+    }
+    _, st_guided = compute_triad_sequence_loss(net, seq, torch.tensor([True, True, True]))
+    assert st_guided["ptr"] == 0.0  # never cheat via ghm!
+
+    dropped = apply_goal_dropout(seq, drop_prob=1.0, rng=np.random.default_rng(0))
+    assert float(dropped["has_goal"].abs().max()) == 0.0
+    assert float(dropped["goal_hm"].abs().max()) == 0.0
+    assert float(dropped["prior_v"][:, :, 1].mean()) < -0.4  # tgt_xy y=0.90 retreats in solo prior!
+    net.zero_grad()
+    loss_d, st_d = compute_triad_sequence_loss(net, dropped, torch.tensor([True, True, True]))
+    assert st_d["ptr"] > 0.0
+    loss_d.backward()
+    assert float(net.ptr_auto.weight.grad.abs().max()) > 1e-6
+
+
+def test_visual_patch_her_tracks_1_5s_landmark_and_preserves_critic():
+    torch.manual_seed(5)
+    net = TriadNet(n_buttons=3, d_dino=768, ch=32, h_dim=64)
+    b, t_len = 2, 16
+    landmark = torch.randn(768)
+    landmark = landmark / landmark.norm()
+    p = torch.randn(b, t_len, GRID_H, GRID_W, 768) * 0.2
+    cls = torch.randn(b, t_len, 768)
+    # Body 0 moves cleanly toward landmark sliding from row 3 -> row 11 over 1.5s
+    for t in range(t_len):
+        r = int(round(3 + (8.0 * t) / (t_len - 1)))
+        p[0, t, max(0, r - 1) : min(GRID_H, r + 2), 9:12] = landmark * 3.0
+    cls[0, 0] = torch.randn(768)
+    cls[0, -1] = -cls[0, 0]  # moved strongly
+
+    seq = {
+        "p": p.view(b, t_len, GRID_H * GRID_W, 768),
+        "dp": torch.zeros(b, t_len, GRID_H * GRID_W, 768),
+        "cls": cls,
+        "depth_map": torch.zeros(b, t_len, 4, GRID_H, GRID_W),
+        "mem_maps": torch.zeros(b, t_len, 3, GRID_H, GRID_W),
+        "m_scene": torch.zeros(b, t_len, 12),
+        "goal_hm": torch.zeros(b, t_len, GRID_H, GRID_W),
+        "has_goal": torch.zeros(b, t_len),
+        "mode_idx": torch.zeros(b, t_len, dtype=torch.long),
+        "h_init": net.init_hidden(b, torch.device("cpu")),
+        "done": torch.zeros(b, t_len, dtype=torch.bool),
+        "ptr_weight": torch.ones(b, t_len),
+        "tgt_xy": torch.full((b, t_len, 2), 0.5),
+        "q_weight": torch.ones(b, t_len),
+        "tgt_patch_idx": torch.zeros(b, t_len, dtype=torch.long),
+        "q_target": torch.ones(b, t_len),
+        "ret": torch.zeros(b, t_len),
+        "motor_weight": torch.ones(b, t_len),
+        "exec_v": torch.full((b, t_len, 2), 0.4),
+        "prior_v": torch.zeros(b, t_len, 2),
+        "exec_btn": torch.zeros(b, t_len, 3),
+    }
+    her_b = build_visual_patch_her_batch(seq, net.xy_grid, idx_a=0)
+    assert her_b is not None
+    assert float(her_b["has_goal"].min()) == 1.0
+    assert float(her_b["ptr_weight"].abs().max()) == 0.0
+    assert float(her_b["val_weight"].abs().max()) == 0.0
+    # Heatmap must start high (row ~3) and arrive low (row ~11)
+    hm0 = her_b["goal_hm"][0, 0]
+    hm15 = her_b["goal_hm"][0, -1]
+    r0 = int(hm0.argmax() // GRID_W)
+    r15 = int(hm15.argmax() // GRID_W)
+    assert r0 <= 5 and r15 >= 9
+
+    net.zero_grad()
+    loss_h, st_h = compute_triad_sequence_loss(net, her_b, torch.tensor([True, True, True]))
+    assert st_h["ptr"] == 0.0 and st_h["val"] == 0.0 and st_h["stk"] > 0.0
+    loss_h.backward()
+    assert net.value_head[0].weight.grad is None or float(net.value_head[0].weight.grad.abs().max()) == 0.0
+    assert float(net.stick_res.weight.grad.abs().max()) > 1e-6
+
+
+def test_patch_tracker_retreat_and_fade_scene_changed():
+    dev = torch.device("cpu")
+    tracker = PatchTracker(n=1, device=dev, ring_len=8)
+    assert tracker.bind_subgoal(0, req_tick=1, mode_str="RETREAT", x=0.50, y=0.80, commit_s=4.0)
+    assert tracker.commit_ticks[0] <= 25
+    out = tracker.push_and_track(2, torch.randn(1, GRID_H * GRID_W, 768), torch.zeros(1, GRID_H, GRID_W), np.array([False]))
+    assert out["ty"][0] > 0.88 and not out["lost"][0]
+
+    # Test iris-wipe black fade (even when sim_pre=0.81) & white painting fade!
+    sensor = PixelOutcomeSensor("sm64", 1, dev)
+    try:
+        cls_a = torch.zeros(1, 768)
+        cls_a[0, 0] = 1.0
+        cls_b = torch.zeros(1, 768)
+        cls_b[0, 0] = 0.81
+        cls_b[0, 1] = float(np.sqrt(1.0 - 0.81**2))
+        lums_black = [110, 36, 12, 2, 0, 0, 6, 17, 34, 50]
+        fired = []
+        for t, lv in enumerate(lums_black):
+            fr = np.full((1, 240, 320, 3), lv, dtype=np.uint8)
+            cu = cls_a if t < 5 else cls_b
+            res = sensor.step(fr, torch.from_numpy(fr), cu, np.array([0.5]), np.array([0.5]), np.array([t == 0]), tracker, out)
+            if res["scene_changed"][0]:
+                fired.append((t, lv))
+        assert fired == [(9, 50)], f"Expected clean post-fade SCENE_CHANGED at (9, 50), got {fired}"
+
+        lums_white = [110, 250, 255, 255, 248, 120]
+        fired_w = []
+        for t, lv in enumerate(lums_white):
+            fr = np.full((1, 240, 320, 3), lv, dtype=np.uint8)
+            res = sensor.step(fr, torch.from_numpy(fr), cls_a, np.array([0.5]), np.array([0.5]), np.array([False]), tracker, out)
+            if res["scene_changed"][0]:
+                fired_w.append((t, lv))
+        assert fired_w == [(5, 120)], f"Expected clean post-white-fade SCENE_CHANGED at (5, 120), got {fired_w}"
+    finally:
+        sensor.close()

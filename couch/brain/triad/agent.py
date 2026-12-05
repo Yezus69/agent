@@ -1,4 +1,5 @@
 from collections import deque
+import math
 from pathlib import Path
 
 import numpy as np
@@ -61,7 +62,7 @@ def _make_sensor_note(
             f"JUST_ENTERED_NEW_AREA ({just_entered_s:.1f}s ago): move AWAY from the entrance doorway you just came through and explore DEEPER INSIDE this new room/area!"
         )
     if health_vis and (not stage_hud):
-        parts.append("SWIMMING_IN_HAZARD=YES (pick JUMP_TO directly onto nearest dry land/shoreline edge!)")
+        parts.append("health_meter=SHOWN_IN_HUB (if character is actually swimming in water on screen, pick JUMP_TO onto nearest dry shore; if on dry land, navigate normally)")
     if conf > 0.0:
         parts.append(f"tracked_prev=({tx:.2f},{ty:.2f}) conf={conf:.2f} mode={mode_str}")
     return " | ".join(parts)
@@ -93,6 +94,9 @@ class TriadArm:
         res_scale: float = 1.0,
         explore_noise: float = 0.0,
         s2_cadence_ticks: int = 35,
+        ptr_ent_thr: float = 0.855,
+        fam_thr: float = 0.72,
+        s2_cooldown_ticks: int = 10,
     ):
         self.game = str(game)
         self.buttons = tuple(buttons)
@@ -103,6 +107,9 @@ class TriadArm:
         self.res_scale = float(res_scale)
         self.explore_noise = float(explore_noise)
         self.s2_cadence_ticks = int(s2_cadence_ticks)
+        self.ptr_ent_thr = float(ptr_ent_thr)
+        self.fam_thr = float(fam_thr)
+        self.s2_cooldown_ticks = int(s2_cooldown_ticks)
         self.gain_x = 1.35
 
         # Auto-detect whether System 2 is allowed/available (respects --block couch.brain.triad.system2)
@@ -212,9 +219,13 @@ class TriadArm:
         self.consec_blocks = np.zeros(self.n, dtype=np.int32)
         self.frozen_cnt = np.zeros(self.n, dtype=np.int32)
         self.scene_enter_tick = np.full(self.n, -999, dtype=np.int32)
+        self.scene_enter_cls = torch.zeros(self.n, 768, device=self.device, dtype=torch.float32)
+        self.scene_wait_s2 = np.zeros(self.n, dtype=bool)
+        self.scene_wait_until = np.zeros(self.n, dtype=np.int32)
         self.free_ticks = np.full(self.n, 100, dtype=np.int32)
         self.escape_sign = np.where((np.arange(self.n) % 2) == 0, 1.0, -1.0).astype(np.float32)
         self.last_s2_req_tick = np.full(self.n, -999, dtype=np.int32)
+        self.s2_triggers = {"scene": 0, "event": 0, "dialog": 0, "water": 0, "unfam": 0, "uncert": 0, "ticks": 0}
         self.s2_log.clear()
 
         # Warm up System 1 network on GPU so tick 0 never spikes
@@ -256,6 +267,9 @@ class TriadArm:
             self.consec_blocks[first] = 0
             self.frozen_cnt[first] = 0
             self.scene_enter_tick[first] = -999
+            self.scene_enter_cls[ft].zero_()
+            self.scene_wait_s2[first] = False
+            self.scene_wait_until[first] = 0
             self.free_ticks[first] = 100
             self.last_s2_req_tick[first] = -999
             for b in np.flatnonzero(first):
@@ -287,6 +301,7 @@ class TriadArm:
         events = out_info["events"]
 
         # 4. Update Episodic Working Memory (D087 neural keyframe bank)
+        scene_changed_bodies = []
         for b in range(self.n):
             ev = events[b]
             ri = int(np.clip(round(float(self.tracker.cur_r[b])), 0, GRID_H - 1))
@@ -294,24 +309,43 @@ class TriadArm:
             tgt_patch = self.tracker.goal_desc[b] if self.tracker.active[b] else desc_grid[b, ri, ci]
             if ev == "SCENE_CHANGED":
                 self.scene_enter_tick[b] = self.tick
+                self.scene_enter_cls[b] = cls_u[b].clone()
                 self.mem.write_slot(b, self.tick, cls_u[b], tgt_patch, outcome=ev, force=True)
-                # Also mark the doorway/view directly behind the entry camera as already-traversed to prevent revolving doors
-                self.mem.write_slot(b, self.tick - 25, cls_u[b], desc_grid[b, GRID_H // 2, GRID_W // 2], outcome="NONE", force=True)
+                scene_changed_bodies.append(b)
             elif ev in ("BLOCKED", "DIALOG_LOCKED", "SLID_BACK", "HAZARD_HURT", "HUD_GAIN", "REACHED"):
                 self.mem.write_slot(b, self.tick, cls_u[b], tgt_patch, outcome=ev, force=True)
             else:
                 # Write routine visit patch (center view) for revisit suppression
                 self.mem.write_slot(b, self.tick, cls_u[b], desc_grid[b, GRID_H // 2, GRID_W // 2], outcome="NONE", force=False)
 
+        # Query BEFORE writing backdated (tick-25) doorway revisit slots so m_scene[b,0] reflects true pre-arrival novelty!
         mem_maps, m_scene = self.mem.query(self.tick, cls_u, desc_grid)
+        for b in scene_changed_bodies:
+            # Mark upper-center & center doorway patches as already-traversed to suppress revolving doors on subsequent ticks
+            self.mem.write_slot(b, self.tick - 25, cls_u[b], desc_grid[b, GRID_H // 2, GRID_W // 2], outcome="NONE", force=True)
+            self.mem.write_slot(b, self.tick - 25, cls_u[b], desc_grid[b, max(0, GRID_H // 3), GRID_W // 2], outcome="NONE", force=True)
+
+        # Update pure-pixel frozen-screen modal detector (catches boxes/menus missed by text CNN, e.g. Bowser welcome)
+        modal_frozen = np.zeros(self.n, dtype=bool)
+        for b in range(self.n):
+            if (float(sim4[b]) > 0.990) and (not bool(out_info["is_fade"][b])):
+                self.frozen_cnt[b] += 1
+            else:
+                self.frozen_cnt[b] = 0
+            modal_frozen[b] = self.frozen_cnt[b] >= 10
 
         # 5. Poll completed Async System-2 replies (ZERO blocking!)
         s2_events = []
         if self.use_s2 and self.s2 is not None:
             ready = self.s2.poll()
             for b, (req_tick, lat_s, reply) in ready.items():
+                self.scene_wait_s2[b] = False
                 if not reply.get("ok"):
                     continue
+                if reply.get("dead_end") and (reply["mode"] in ("CONFIRM", "RETREAT", "SCAN_LEFT", "SCAN_RIGHT")):
+                    ri = int(np.clip(round(float(self.tracker.cur_r[b])), 0, GRID_H - 1))
+                    ci = int(np.clip(round(float(self.tracker.cur_c[b])), 0, GRID_W - 1))
+                    self.mem.write_slot(b, self.tick, cls_u[b], desc_grid[b, ri, ci], outcome="DIALOG_LOCKED", force=True)
                 self.beliefs[b].update_from_reply(reply)
                 self.tracker.bind_subgoal(
                     b=b,
@@ -348,11 +382,25 @@ class TriadArm:
                 track_out["active"] = self.tracker.active.copy()
                 track_out["mode"] = self.tracker.mode.copy()
 
-        # 6. Trigger immediate escape on hard failures + async submit to System 2 when needed
+        # 6. Process hard outcomes, dialog transitions & escape arcs before System-1 forward pass
+        dialog_done = np.zeros(self.n, dtype=bool)
         for b in range(self.n):
             ev = events[b]
             in_hub_water = bool(out_info["hud"]["health_vis"][b]) and (not bool(out_info["hud"]["stage_hud"][b]))
-            if ev in ("BLOCKED", "SLID_BACK") and not in_hub_water:
+            dialog_now = bool(out_info["text_box"][b]) or bool(modal_frozen[b])
+
+            # Exit CONFIRM early as soon as the dialog/menu has vanished
+            if (
+                self.tracker.active[b]
+                and MODES[int(self.tracker.mode[b])] == "CONFIRM"
+                and self.tracker.elapsed[b] >= 6
+                and (not dialog_now)
+                and (not bool(out_info["is_fade"][b]))
+            ):
+                self.tracker.clear(b)
+                dialog_done[b] = True
+
+            if ev in ("BLOCKED", "SLID_BACK"):
                 if self.free_ticks[b] >= 25:
                     self.escape_sign[b] *= -1.0
                     self.consec_blocks[b] = 1
@@ -370,23 +418,85 @@ class TriadArm:
                     else "(autonomous)"
                 )
                 self.beliefs[b].record_outcome(sub_str, ev, float(track_out["tx"][b]), float(track_out["ty"][b]))
-                if ev in ("SCENE_CHANGED", "DIALOG_LOCKED", "BLOCKED", "SLID_BACK", "TARGET_LOST"):
+                if ev in ("SCENE_CHANGED", "DIALOG_LOCKED", "BLOCKED", "SLID_BACK", "TARGET_LOST", "HAZARD_HURT"):
                     self.tracker.clear(b)
-                elif ev == "HAZARD_HURT" and not in_hub_water:
-                    self.tracker.clear(b)
-                elif ev in ("TIMEOUT", "REACHED"):
-                    # Keep tracking smoothly until next System-2 reply arrives (no unguided gap on bridges!)
-                    self.tracker.elapsed[b] = 0
 
-            # Decide whether to send an async request to GPU-2 System 2 (never blocks!)
-            if self.use_s2 and self.s2 is not None and (not out_info["is_fade"][b]) and (not self.s2.is_busy(b)):
-                need_s2 = (
-                    (not self.tracker.active[b])
-                    or (ev != "NONE")
-                    or ((self.tick - int(self.last_s2_req_tick[b])) >= self.s2_cadence_ticks)
-                )
-                # Rate-limit slightly to avoid hammering on back-to-back ticks
-                if need_s2 and (self.tick - int(self.last_s2_req_tick[b]) >= 8 or ev in ("SCENE_CHANGED", "DIALOG_LOCKED")):
+        # 7. GPU-0 System-1 Forward Pass (<1.5 ms) — computes w_auto uncertainty for confidence-gated System 2
+        has_goal_t = torch.as_tensor(self.tracker.active, device=self.device, dtype=torch.float32)
+        mode_idx_t = torch.as_tensor(self.tracker.mode, device=self.device, dtype=torch.long)
+        goal_hm_t = self.tracker.last_heatmap
+
+        net_out = self.net(p, dp, cls, depth_map, mem_maps, m_scene, goal_hm_t, has_goal_t, mode_idx_t, self.h)
+        self.h = net_out["h_next"].detach()
+
+        w_auto = net_out["w_auto"]
+        log_k = math.log(GRID_H * GRID_W)
+        ptr_ent = (-(w_auto * w_auto.clamp_min(1e-8).log()).sum(dim=-1) / log_k).cpu().numpy().astype(np.float32)
+        xy_act = net_out["xy_act"].cpu().numpy()  # (B, 2) in [0, 1]
+        res_stick = net_out["res_stick"].cpu().numpy()  # (B, 2)
+        raw_btn_probs = torch.sigmoid(net_out["btn_logits"]).cpu().numpy()
+
+        # 8. Confidence-Gated / On-Demand Async System-2 Trigger (NEVER overrides confident System 1 on familiar terrain!)
+        self.s2_triggers["ticks"] += self.n
+        for b in range(self.n):
+            ev = events[b]
+            in_hub_water = bool(out_info["hud"]["health_vis"][b]) and (not bool(out_info["hud"]["stage_hud"][b]))
+            dialog_now = bool(out_info["text_box"][b]) or bool(modal_frozen[b])
+            fam = float(m_scene[b, 0].item())
+            enter_age = (self.tick - int(self.scene_enter_tick[b])) / 10.0
+            sim_enter = float((cls_u[b] * self.scene_enter_cls[b]).sum()) if enter_age <= 15.0 else 0.0
+            facing_entry = (0.0 <= enter_age <= 15.0) and (sim_enter > 0.80)
+            is_unfam = (self.tick >= 16) and (fam < self.fam_thr)
+            is_uncert = float(ptr_ent[b]) > self.ptr_ent_thr
+
+            # Safety timeout for post-SCENE_CHANGED / post-entry-dialog S2 wait pause
+            if self.scene_wait_s2[b] and ((self.tick > int(self.scene_wait_until[b])) or dialog_now or self.tracker.active[b]):
+                self.scene_wait_s2[b] = False
+
+            # When an active S2 subgoal finishes (REACHED/TIMEOUT), hand back to confident System 1 on familiar terrain!
+            subgoal_finished = ev in ("REACHED", "TIMEOUT")
+            if subgoal_finished:
+                still_needs_s2 = is_unfam or is_uncert or dialog_now or facing_entry
+                if still_needs_s2 and self.use_s2 and self.s2 is not None:
+                    # Keep tracking smoothly until follow-up S2 reply arrives (no unguided gap on unfamiliar terrain)
+                    self.tracker.elapsed[b] = 0
+                else:
+                    self.tracker.clear(b)
+
+            if not (self.use_s2 and self.s2 is not None) or bool(out_info["is_fade"][b]):
+                continue
+
+            urgent_scene = ev == "SCENE_CHANGED"
+            urgent_ev = ev in ("BLOCKED", "SLID_BACK", "DIALOG_LOCKED", "HAZARD_HURT")
+            urgent_dlg = (dialog_now and not (self.tracker.active[b] and MODES[int(self.tracker.mode[b])] == "CONFIRM")) or bool(dialog_done[b])
+            cooldown_ok = (self.tick - int(self.last_s2_req_tick[b])) >= self.s2_cooldown_ticks
+
+            reason = None
+            preempt = False
+            if urgent_scene:
+                reason = "scene"
+                preempt = True
+            elif urgent_ev and (self.tick - int(self.last_s2_req_tick[b]) >= 4):
+                reason = "event"
+                preempt = True
+            elif urgent_dlg and (self.tick - int(self.last_s2_req_tick[b]) >= 4):
+                reason = "dialog"
+                preempt = True
+            elif (not self.s2.is_busy(b)) and cooldown_ok:
+                # On-demand only: when S1 is autonomous (or an S2 subgoal just ended / expired on unfamiliar terrain)
+                can_ask = (not self.tracker.active[b]) or subgoal_finished or ((self.tick - int(self.last_s2_req_tick[b])) >= self.s2_cadence_ticks)
+                if can_ask:
+                    if facing_entry and (not self.tracker.active[b]):
+                        reason = "scene"
+                    elif is_unfam:
+                        reason = "unfam"
+                    elif is_uncert:
+                        reason = "uncert"
+
+            if reason is not None:
+                if preempt:
+                    self.s2.reset_body(b)
+                if not self.s2.is_busy(b):
                     fh = self.frame_hist[b]
                     if len(fh) >= 20:
                         clip = [fh[-20], fh[-1]]
@@ -395,18 +505,17 @@ class TriadArm:
                     else:
                         clip = [fh[-1]]
                     dep_np = depth_map[b, 0].float().cpu().numpy()
-                    enter_age = (self.tick - int(self.scene_enter_tick[b])) / 10.0
-                    just_ent = enter_age if (0.0 <= enter_age <= 7.0) else -1.0
+                    just_ent = enter_age if facing_entry else -1.0
                     note = _make_sensor_note(
                         MODES[int(self.tracker.mode[b])],
                         float(track_out["tx"][b]),
                         float(track_out["ty"][b]),
                         float(track_out["conf"][b]),
                         dep_np,
-                        bool(out_info["text_box"][b]),
+                        bool(dialog_now),
                         bool(out_info["hud"]["stage_hud"][b]),
                         bool(out_info["hud"]["health_vis"][b]),
-                        float(m_scene[b, 0].item()),
+                        fam,
                         just_entered_s=just_ent,
                     )
                     prev_xy = (
@@ -414,7 +523,7 @@ class TriadArm:
                         if self.beliefs[b].last_outcome != "START"
                         else None
                     )
-                    self.s2.submit(
+                    if self.s2.submit(
                         b=b,
                         req_tick=self.tick,
                         frames_chron=clip,
@@ -422,20 +531,12 @@ class TriadArm:
                         sensor_note=note,
                         prev_xy=prev_xy,
                         prev_failed=self.beliefs[b].last_failed,
-                    )
-                    self.last_s2_req_tick[b] = self.tick
-
-        # 7. GPU-0 System-1 Forward Pass (<1.5 ms)
-        has_goal_t = torch.as_tensor(self.tracker.active, device=self.device, dtype=torch.float32)
-        mode_idx_t = torch.as_tensor(self.tracker.mode, device=self.device, dtype=torch.long)
-        goal_hm_t = self.tracker.last_heatmap
-
-        net_out = self.net(p, dp, cls, depth_map, mem_maps, m_scene, goal_hm_t, has_goal_t, mode_idx_t, self.h)
-        self.h = net_out["h_next"].detach()
-
-        xy_act = net_out["xy_act"].cpu().numpy()  # (B, 2) in [0, 1]
-        res_stick = net_out["res_stick"].cpu().numpy()  # (B, 2)
-        raw_btn_probs = torch.sigmoid(net_out["btn_logits"]).cpu().numpy()
+                    ):
+                        self.last_s2_req_tick[b] = self.tick
+                        self.s2_triggers[reason] += 1
+                        if (urgent_scene or (bool(dialog_done[b]) and facing_entry)) and (not dialog_now):
+                            self.scene_wait_s2[b] = True
+                            self.scene_wait_until[b] = self.tick + 16
 
         # Calibrated Jacobian directional prior + learned neural residual
         vx_prior, vy_prior = mode_directional_prior(
@@ -464,30 +565,20 @@ class TriadArm:
 
         idx_a = self._btn_index("A")
         idx_b = self._btn_index("B")
+        dialog_any = np.zeros(self.n, dtype=bool)
         for b in range(self.n):
-            in_hub_hazard = bool(out_info["hud"]["health_vis"][b]) and (not bool(out_info["hud"]["stage_hud"][b]))
-            # Pure-pixel frozen-screen detector (catches modal dialog boxes/menus missed by text CNN, e.g. Bowser welcome!)
-            if (float(sim4[b]) > 0.990) and (not bool(out_info["is_fade"][b])):
-                self.frozen_cnt[b] += 1
-            else:
-                self.frozen_cnt[b] = 0
-            modal_frozen = self.frozen_cnt[b] >= 10
-
+            dialog_any[b] = bool(out_info["text_box"][b]) or bool(modal_frozen[b])
             # Advance on-screen dialog / stage-select / modal prompts cleanly (pure pixel HUD + frozen check)
-            if (bool(out_info["text_box"][b]) or modal_frozen) and idx_a >= 0:
+            if dialog_any[b] and idx_a >= 0:
                 if (self.tick % 3) == 0:
                     probs[b, idx_a] = max(probs[b, idx_a], 0.95)
-            elif in_hub_hazard and idx_a >= 0:
-                # Active swim / jump recovery out of water/hazard toward chosen target
-                if (self.tick % 3) == 0:
-                    probs[b, idx_a] = max(probs[b, idx_a], 0.92)
             elif self.tracker.active[b]:
                 m_str = MODES[int(self.tracker.mode[b])]
                 if m_str == "CONFIRM" and idx_a >= 0:
                     if (self.tick % 3) == 0:
                         probs[b, idx_a] = max(probs[b, idx_a], 0.95)
                 elif m_str == "JUMP_TO" and idx_a >= 0:
-                    # Clean jump taps when approaching target / ledge / painting
+                    # Clean jump taps when approaching target / ledge / painting / shoreline
                     if (self.tracker.elapsed[b] % 6) in (2, 3):
                         probs[b, idx_a] = max(probs[b, idx_a], 0.90)
                 elif m_str == "INTERACT":
@@ -506,6 +597,9 @@ class TriadArm:
             btn_any=btns.any(axis=1),
             fallback_x=self.escape_sign,
         )
+        # On a brand-new SCENE_CHANGED while S2 inspects the new room (~0.7s), hold still so we never walk back out the entrance!
+        if self.scene_wait_s2.any():
+            cells = np.where(self.scene_wait_s2, STILL, cells)
         pad = np.concatenate([cells[:, None], btns], axis=1).astype(np.uint8)
 
         info = {
@@ -519,6 +613,7 @@ class TriadArm:
             "has_goal": has_goal_t.clone(),
             "mode_idx": mode_idx_t.clone(),
             "xy_act": xy_act,
+            "ptr_ent": ptr_ent,
             "prior_v": np.stack([vx_prior, vy_prior], axis=-1),
             "exec_v": np.stack([vx, vy], axis=-1),
             "exec_btn": btns.astype(np.float32),
@@ -527,6 +622,8 @@ class TriadArm:
             "out_info": out_info,
             "s2_events": s2_events,
             "escaped": esc.copy(),
+            "scene_wait_s2": self.scene_wait_s2.copy(),
+            "dialog_any": dialog_any.copy(),
         }
         return pad, info
 
