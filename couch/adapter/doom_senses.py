@@ -12,7 +12,7 @@ import torch
 from couch.adapter.base import CELLS
 from couch.adapter.doom import BUTTONS, FAILS, TELEM, Doom, action as doom_action
 from couch.adapter.sm64_process import kill_children_with_parent
-from couch.agent.one import EVENTS, NSC, weights_hash
+from couch.adapter.senses_base import EVENTS, NSC, weights_hash
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[2]

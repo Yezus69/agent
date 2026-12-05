@@ -1,4 +1,32 @@
-# Current State & Handoff (2026-12-04 — `Apex-Cortex` 3-GPU SM64 `LifelongNGU` + Within-Stage `Qwen4` `ProgressSenseNet`, `H1–H7` Strict)
+# Current State & Handoff (2026-12-05 — `MU-TITAN` 3-GPU 215 bh/hr Stack, `R1086`, `H1–H7` & `D087` Strict)
+
+## Result first
+
+- **Built and scaled `MU-TITAN` (`couch/brain/{mu_titan,mu_memory}.py`, `scripts/{compile_mu_titan,train_mu_titan}.py`, `couch/tests/test_mu_titan.py`), a 15× faster 3-GPU pure-pixel RL + world-model stack (`200–225 body-hours/hr`, ~1,100+ cumulative SM64 body-hours tonight, flat `9.7–11.4 GB` RSS) that reached `100% (8/8)` Peach's Castle entry with `0.0000` moat drowning at `2.99 ms` `B=1` sealed real-time latency (`334 Hz`, `0` LLM, `s2_mind` blocked) and `49/64` (`76.6%`) simultaneous live Bob-omb Battlefield occupancy — WITH HONEST `0` STARS AND A `y = 1,772` BOB-OMB MOUNTAIN CEILING:**
+  - **Architecture (`H1–H7` & `D087` strict, identical `H6` code across games):**
+    1. `MuTitanNet` (`couch/brain/mu_titan.py`): `torch.compile`-ready `120×160` + `CoordConv` `ImpalaEncoder`, offline distilled `aux_depth` (`Depth-Anything-V2-Small`), `aux_dino` (`DINOv3-B/16`), `aux_phi/aux_haz` (`Qwen4-35B-A3B-FP8` Bradley-Terry), `N_POLICIES=64` Agent57 decoupled Two-Hot symlog critics (`129` bins), `Residual LayerNorm GRU (512-d)`, exact 41-cell stick + learned Switch/Hold temporal head + independent Bernoulli buttons (zero button entropy), 5-step `EfficientZero` SimSiam `LatentDynamics` (`cos = 0.96–0.98`), vectorized GPU `gumbel_muzero_plan`, and standalone `MuTitanArm` (`2.99 ms p50` `B=1` RT, `0` LLM, `0` `TriEye`).
+    2. `mu_memory.py` + `train_mu_titan.py`: `FastGpuHud` (GPU-native `bf16` HUD counters + 4-thread meter), `32,768`-cluster mean-centered `LifelongNguEngine` + episodic anti-stagnation (`idle_cl_ticks > 100`), `PatrFrontierReplay` (500 Elite + 500 Frontier, Star-immortal, `.copy()` leak-proof), `AsyncPriorTeacher` (GPU-1 `DINOv3+Depth` + GPU-2 `Qwen4` BT up to `19,819` prefs at `89–94%` acc), per-policy SAC adaptive target entropy (`0.85 / 1.55 / 2.20`), `EZ-Greedy` smooth directional holds (`b=48..63`), and dual-horizon shards (`4×3600t` exploiters + `12×18000t` climbers).
+  - **Official Sealed Real-Time Blank-Save Exam (`scripts/gate.py --mode rt`, `seed 444905`, `8b × 2400t`, `0` LLM, `--block couch.brain.s2_mind`, idle GPUs):**
+    - **Stage-1 Start (`runs/lab/M1-mutitan/20261204/exam_mutitan_start_rt`, `compile_v1/compiled_init.pt`):** `L6 = 1/8 (363t)`, `L9 = 1/8 (198t, max_y=976.0)`, `stars = 0`, **`water = 0.5179`**, `B=8 p50 = 5.75 ms`.
+    - **Stage-2 Trained (`runs/lab/M1-mutitan/20261204/exam_mutitan_v8_rt`, `mutitan_depth_v8/best.pt`, `u=4800`):** **`L6 = 8/8 (100%, 10,666t, 29.4× ticks)`**, **`water = 0.0000` (`-51.8 pp`, 0 water ticks across 19,200 RT ticks)**, `L9 = 1/8 (b1, 1,514t, 7.6× ticks, max_y=976.0; b7 also reached painting room on sheet.jpg)`, `stars = 0`, `B=8 p50 = 5.69 ms` (`8/19,320` tick-0 cold-start late, `0` mid-run late).
+    - **Sealed `B=1` 60s RT Latency (`exam_mutitan_v8_rt_b1`):** **`p50 = 2.99 ms / p95 = 3.20 ms` (`334 Hz`, `1/615` tick-0 cold-start late, `0` mid-run late)**.
+    - **In-training held-out evals & live peaks:** `v8` `eval_u04800` `L6=6/8, L9=3/8, y_bob=1,000, water=0.0096, 2.26 ms`; `eval_u05700` `L6=7/8, L9=2/8, 2.29 ms`; live fleet peaked at **`49/64` (`76.6%`) simultaneous `L9` BoB occupancy (`v9`)**, **`max_y_bob = 1,772` (`v5`, stone archway/pillar past checkered elevator)**, and **`C = 11` coins/upd (`v9`)**.
+  - **Honest Limits & Root Causes Proven Tonight (all documented in [`docs/FAILED.md`](FAILED.md)):**
+    1. **0 Stars / 0 Summit (`y=4,242`) / `y=1,772` Mountain Ceiling:** `Qwen4` BT `phi` was flat (`+3.5..+4.0`) across all BoB heights (`prog_top_u03300.jpg` ranked canyon/Chain-Chomp/archway equally), leaving near-zero extrinsic gradient up the narrow boulder slope → spiral bridge → Summit (`y=1,772 → 4,242`).
+    2. **Castle Lobby Locked-Door Bottleneck (`exam_mutitan_v8_rt/sheet.jpg`):** `7/8` Castle entrants still spent minutes bumping the locked `3`-Star / `1`-Star doors (`blocked_frac = 0.3645`) despite `L6 = 8/8` and `0.0000` water.
+    3. **Falsified shortcuts & bugs caught & documented:** `torch.compile` before `load_state_dict` silently dropped all 24 CNN weights on resume (fixed); NumPy view in replay leaked `65.4 GB` RSS (fixed via `.copy()` -> flat `10–11 GB`); direct `Qwen4-35B` egocentric steering (`enable_thinking=False`) blindly answered `"N"` into the locked `3`-Star door (falsified in 2s); eval-time `0.6s` `Gumbel-MuZero` search regressed `L9` (`2/8 → 0/8` on identical `v5/latest.pt` seed `12345`); `aux_tdepth` 1-step Bellman collapsed to `0.00`; hard `min()` cluster-hop depth wormholed (`v8`); `0.4 * dM` outside stages got camera-jitter-farmed in Castle Lobby at `sim_thr=0.85` (`v9` `u=7500..8270`).
+  - **Live Infrastructure:** GPUs 0 & 1 are IDLE & CLEAN; GPU 2 hosts `Qwen/Qwen4-35B-A3B-FP8` (`:8792`) + `s2_mind` (`:8791`). Superseded prototype `titan` files deleted cleanly; all `runs/` evidence preserved.
+
+## Next highest-leverage levers (breaking `y=1,772 → 4,242 Summit → 120 Stars`)
+
+1. **Fix Lobby Locked-Door Escape + True Non-Flat Mountain Gradient (`H1–H7` strict):**
+   - Zero `d_w` outside active stages (preventing `v9` lobby camera-jitter farming) AND add **pure-pixel HUD text-box / locked-door rejection** (`text_box` dialog on bumping a locked door already detected by `FastGpuHud`!) + **within-course elevation/horizon visual ranking** (paired 3D depth/horizon cues + `Qwen4` with `enable_thinking=True` offline on the 400-item archive ONLY — 0 live steering lag, high reasoning accuracy to separate `y=1,772` archway > `y=1,000` elevator > `y=0` canyon!).
+2. **True Long-Horizon Planning / Hierarchical Options over `LatentDynamics` (`cos = 0.98`):**
+   - Current `gumbel_muzero_plan` only plans `0.6–0.8s` (`depth=3..4, macro_hold=2`), which is too short to cross a doorway fade or climb a ramp (`3–8s`); upgrade `LatentDynamics` to multi-timescale macro-options (`0.5s / 2.0s / 5.0s`) and only enable test-time search once proven strictly superior to `use_search=False` on held-out seeds.
+
+---
+
+# Previous Session Handoff (2026-12-04 — `Apex-Cortex` 3-GPU SM64 `LifelongNGU` + Within-Stage `Qwen4` `ProgressSenseNet`, `H1–H7` Strict)
 
 ## Result first
 

@@ -291,7 +291,8 @@ class ShardedFleet:
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
             args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors[:1 + len(boot_buttons(buttons))], bufs, b)
-            p = CTX.Process(target=_work, args=args, kwargs={"every": int(restart_every) + int(restart_every) // 360 * k}, daemon=True)
+            re_k = int(restart_every[k]) if isinstance(restart_every, (list, tuple)) else int(restart_every)
+            p = CTX.Process(target=_work, args=args, kwargs={"every": re_k + re_k // 360 * k}, daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)

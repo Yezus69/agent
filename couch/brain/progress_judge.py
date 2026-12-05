@@ -58,9 +58,11 @@ class GlobalProgressArchive:
         c = c / max(float(np.linalg.norm(c)), 1e-6)
         is_full = len(self.items) >= self.cap
         thr = self.full_dedup_thr if (is_full and not cand.get("is_win", False)) else self.dedup_thr
+        prev_max_sim = 0.0
         if self.items:
             self._ensure_mat()
-            if float((self._cls_mat @ c).max()) >= thr:
+            prev_max_sim = float((self._cls_mat @ c).max())
+            if prev_max_sim >= thr:
                 return None
 
         if is_full:
@@ -93,6 +95,7 @@ class GlobalProgressArchive:
             "haz_sum": 0.0,
             "haz_cnt": 0,
             "judged": 0,
+            "novel": bool(prev_max_sim < 0.78 or ("stage_hud=YES" in str(cand.get("meta", ""))) or ("fade1" in str(cand.get("meta", "")))),
             "is_win": bool(cand.get("is_win", False)),
         }
         self._invalidate()
@@ -177,13 +180,28 @@ class GlobalProgressArchive:
             pairs.append((a, b))
             return True
 
-        # 1) Within-stage sharpening (65%): compare newest/top states inside active stages against stage peers
+        # 0) IMMEDIATE novelty-first top-anchor calibration: any newly discovered room/area/stage
+        # (low max_sim < 0.78, post-fade, or stage_hud=YES) with <3 judgments gets paired IMMEDIATELY
+        # against the current TOP-phi anchors so new areas (Castle Lobby, BoB, Summit) NEVER sit at phi=0!
+        top_anchors = ids_by_phi[-min(6, n) :]
+        urgent = [i for i in ids if self.items[i].get("novel", False) and self.items[i]["judged"] < 3]
+        urgent.sort(key=lambda i: (self.items[i]["judged"], -i))
+        n_urg = max(1, int(0.40 * k))
+        for a in urgent:
+            if len(pairs) >= min(k, n_urg):
+                break
+            b = int(top_anchors[int(rng.integers(0, len(top_anchors)))])
+            if not _push(int(a), b):
+                b2 = int(anchors[int(rng.integers(0, len(anchors)))])
+                _push(int(a), b2)
+
+        # 1) Within-stage sharpening (up to 45%): compare newest/top states inside active stages against stage peers
         if len(stage_by_phi) >= 4:
-            n_stage = max(1, int(0.65 * k))
+            n_stage = len(pairs) + max(1, int(0.45 * k))
             st_unjudged = sorted(stage_ids, key=lambda i: (self.items[i]["judged"], -i))
             st_top = stage_by_phi[-max(2, int(0.40 * len(stage_by_phi))):]
             for a in st_unjudged:
-                if len(pairs) >= n_stage // 2:
+                if len(pairs) >= min(k, n_stage):
                     break
                 b = int(stage_by_phi[int(rng.integers(0, len(stage_by_phi)))])
                 _push(int(a), b)
@@ -194,8 +212,8 @@ class GlobalProgressArchive:
                 a, b = rng.choice(pool, size=2, replace=False)
                 _push(int(a), int(b))
 
-        # 2) Unjudged global anchor insertion (20%)
-        n_ins = len(pairs) + max(1, int(0.20 * k))
+        # 2) Unjudged global anchor insertion (25%)
+        n_ins = len(pairs) + max(1, int(0.25 * k))
         for a in unjudged:
             if len(pairs) >= min(k, n_ins):
                 break
@@ -359,7 +377,7 @@ class GlobalProgressArchive:
                 hz = it["haz_sum"] / max(1, it["haz_cnt"])
                 tag = f"phi={it['phi']:+.2f} hz={hz:.2f} j={it['judged']} {it['meta'][:18]}"
                 dr.text((x0 + 3, y0 + 3), tag[:36], fill=col_txt)
-                fr = it["clip"][1] if len(it["clip"]) >= 2 else it["clip"][-1]
+                fr = it["clip"][-1]
                 im = Image.fromarray(fr).resize((W, H), Image.Resampling.LANCZOS)
                 canvas.paste(im, (x0, y0 + hdr))
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -396,12 +414,14 @@ class AsyncProgressJudge:
         *,
         pairs_per_batch: int = 16,
         cap: int = 1500,
+        dedup_thr: float = 0.945,
+        full_dedup_thr: float = 0.88,
         seed: int = 0,
     ):
         self.coach = coach
         self.game = str(game)
         self.pairs_per_batch = int(pairs_per_batch)
-        self.archive = GlobalProgressArchive(cap=cap)
+        self.archive = GlobalProgressArchive(cap=cap, dedup_thr=dedup_thr, full_dedup_thr=full_dedup_thr)
         self.rng = np.random.default_rng(int(seed))
         self.cpu_net = copy.deepcopy(prog_net_init).cpu()
         self.cpu_opt = torch.optim.AdamW(self.cpu_net.parameters(), lr=8e-4, weight_decay=0.08)
@@ -631,6 +651,8 @@ class AsyncProgressJudge:
             with self._lock:
                 n_pr = len(self.archive.prefs)
                 has_win = bool(self._win_q)
-            if not has_win:
-                wait_s = 6.0 if n_pr >= 4000 else (2.0 if n_pr >= 1500 else 0.2)
+            with self._arch_lock:
+                has_urg = any(it.get("novel", False) and int(it.get("judged", 0)) < 3 for it in self.archive.items.values())
+            if not has_win and not has_urg:
+                wait_s = 4.0 if n_pr >= 4000 else (1.5 if n_pr >= 1500 else 0.2)
                 self._stop.wait(timeout=wait_s)

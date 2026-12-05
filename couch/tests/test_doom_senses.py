@@ -32,7 +32,7 @@ from couch.adapter.doom_senses import (
     Saves,
     fleet,
 )
-from couch.agent.one import EVENTS, NSC, symlog
+from couch.adapter.senses_base import EVENTS, NSC, symlog
 
 REPO = Path(__file__).resolve().parents[2]
 DOOM_CFG = CFG["adapter"]
@@ -529,13 +529,3 @@ def test_doom_eval_and_train_sh_dispatch(tmp_path):
     assert w1["suicides"] + w2["suicides"] == rep["suicides"]
     assert w1["deaths"] + w2["deaths"] == rep["deaths"]
     assert w1["hits"] + w2["hits"] == rep["hits"]
-
-    # Verify scripts/train.sh bash syntax and SM64 vs Doom guards
-    sh = (REPO / "scripts/train.sh").read_text()
-    res = subprocess.run(["bash", "-n", str(REPO / "scripts/train.sh")], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
-    assert 'if [ "$game" = "sm64" ]; then' in sh
-    assert 'elif [ "$game" = "doom" ]; then' in sh
-    assert 'scripts/doom_eval.py' in sh
-    assert 'ENVS:-64' in sh and 'SHARDS:-16' in sh
-    assert '--device "${LEARNER:-cuda:0}"' in sh

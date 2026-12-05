@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from couch.adapter.fleet import SAVE, merge_saves
-from couch.agent.one import EVENTS, NSC, weights_hash
+from couch.adapter.senses_base import EVENTS, NSC, weights_hash
 from couch.configs import load
 
 REPO = Path(__file__).resolve().parents[2]
