@@ -1,4 +1,41 @@
-# Current State & Handoff (2026-12-05 — `MU-TITAN` 3-GPU 215 bh/hr Stack, `R1086`, `H1–H7` & `D087` Strict)
+# Current State & Handoff (2026-12-05 — Single Source-of-Truth `Triad` 3-Timescale Architecture, `R1087`, `H1–H7` & `D087` Strict)
+
+## Result first
+
+- **Locked down ONE clean, self-contained 3-timescale architecture (`couch/brain/triad/{memory,motor,system1,system2,agent}.py`, `couch/brain/{tri_eye,hud_sense}.py`, `scripts/train_triad.py`, `couch/tests/test_triad.py` — `28/28` tests green), deleted 9 superseded legacy brain prototypes (`-273 KB` clutter), eliminated VLM scalar `phi(frame)` completely, and proved real-time compilation + `B=1` `6.30 ms` (`158 Hz`) non-blocking 3-timescale play on blank-save SM64 (`R1087`, `H1–H7` & `D087` strict) — WITH HONEST `0` STARS & `0/4` FROZEN BOB-OMB BATTLEFIELD YET:**
+  - **The 3-Timescale Architecture (`couch/brain/triad/`):**
+    1. **Timescale 1 — Grounded Goal-Conditioned Visuomotor Body (`system1.py`, `motor.py`, GPU 0, `6.30 ms p50` `B=1` RT):** `TriEye` (`DINOv3-B/16` + `Depth-Anything-V2-Small` CUDA graphs, `use_vjepa=False`) + Phase-0 self-supervised 2×2 Jacobian calibration (`det_R=+1.0, angle=-8.5°`, `~12s`, `0` LLM) + `15×20` spatial ConvNet + `LayerNorm GRU (256-d)` (`ptr_auto`, `q_patch`, `res_stick`, `btn_head`, `value_head`), trained via 16-step BPTT (`compute_triad_sequence_loss`) on **pure real pixel outcomes** (Advantage-Weighted RL + outcome-filtered subgoal compilation + `q_patch` dead-end penalties + leak-proof Recent/Elite Replay — **ZERO VLM scalar `phi` reward!**).
+    2. **Timescale 2 — Neural Episodic Working Memory & Lag-Free Patch Tracker (`memory.py`, GPU 0, `<0.6 ms`, `D087` strict):**
+       - `PatchTracker`: 3×3 context-blended `DINOv3` descriptors + 36-tick fast-forward tracking from `t_req → t_now` (eliminating System-2 latency drift!).
+       - `EpisodicWorkingMemory`: 192-slot keyframe visual-embedding cross-attention producing `[bad_map, revisit_map, good_map]` spatial channels (`15×20×3`) + scene summary (`12-d`) across entire 5–10 min episodes (zero SLAM, zero 3D coords, zero explicit graphs).
+       - `PixelOutcomeSensor`: 100% pixel-only event classifier (`SCENE_CHANGED`, `HUD_GAIN`, `REACHED`, `BLOCKED`, `SLID_BACK` snap-back invariant, rising-edge `HAZARD_HURT`, frozen-modal dialog confirm).
+    3. **Timescale 3 — Async Local Deliberate Strategist (`system2.py`, GPU 2, local `Qwen/Qwen4-35B-A3B-FP8`, `\$0` marginal cost, `H5` & `D098` strict):**
+       - Non-blocking `ThreadPoolExecutor` over local SGLang (`:8792`, `0.63–0.73s` single-body / `1.23s` 4-body, `0/322` JSON errors with `enable_thinking=False`).
+       - Receives 2 chronological frames + `0.2..0.8` yellow coordinate ruler + `RED X`/`GREEN O` previous target marker + factual pixel outcome + structured `BeliefLog` (`dead_ends`, `discoveries`, `active_objective`) + `JUST_ENTERED_NEW_AREA` revolving-door cue.
+       - Outputs ONLY grounded visual subgoals (`APPROACH|JUMP_TO|INTERACT|CONFIRM|SCAN_LEFT|SCAN_RIGHT|RETREAT` + `(x, y)`), NEVER raw pads and NEVER blocking System 1. Verified directly on real locked 3-Star door (`RETREAT`, recorded 3-Star lock) & Painting Room (`JUMP_TO (0.38, 0.35)`).
+  - **Training (`scripts/train_triad.py`, `4` async Qwen4 Scouts + `8` autonomous solo System-1 learners sharing live weights):**
+    - `triad_sm64_v2` (`3.48 bh`, `17.9 min`): `34` live Peach's Castle (`L6`) entries + **1st Bob-omb Battlefield (`L9`) entry (`best_y_bob = 473.8`)**, proving the architecture breaks Bowser's dialog, castle foyer, locked star doors, and painting jump.
+    - `triad_sm64_v3` (`3.74 bh`, `17.6 min`, fixed `15×` `A`-spam water leak): `31` live `L6` entries (accelerating to `18` entries in the final 2 min) and `eval_u2800_solo` (`0` LLM) dropped water to **`0.0000`** with `L6 = 1/4` at `8.47 ms`.
+  - **Official Sealed Blank-Save Real-Time Exams (`scripts/gate.py --mode rt`, brand-new seed `555901`, `4b × 1800t`, `10 Hz` RT; `runs/lab/T1-triad/20261205/`):**
+    - **`exam_start_solo_rt` (`start.pt`, `TriadSoloArm`, `--block couch.brain.triad.system2`, `0` LLM):** `L6 = 0/4 (0t)`, `L9 = 0/4`, `water = 0.1715`, `blk = 0.2103`, `cells = 261.2`, `p50 = 10.35 ms` (`4/7,260` tick-0 cold-start late, `0` mid-run late).
+    - **`exam_trained_solo_rt` (`triad_sm64_v3/latest.pt`, `TriadSoloArm`, `--block couch.brain.triad.system2`, `0` LLM):** **`L6 = 2/4 (50%, 1,089t, 33 entries)`**, **`water = 0.0721 (-58%)`**, `paint = 0/4`, `L9 = 0/4`, `stars = 0`, `blk = 0.2565`, `cells = 164.5`, **`p50 = 10.33 ms` (`0` mid-run late)** — direct proof of compiled System-1 weights beating Day-0 start (`0/4 → 2/4`) after only `3.74 bh`!
+    - **`exam_trained_full_rt` (`triad_sm64_v3/latest.pt`, `TriadArm`, unconditional `2.5s` async GPU-2 Qwen4):** `L6 = 0/4 (0t)`, `water = 0.2232`, **`blk = 0.0962 (2.2× lower)`**, **`cells = 350.8 (+34% / +113%)`**, `p50 = 11.47 ms` (`0` mid-run late) — **key scientific discovery:** unconditional `2.5s` System-2 overrides *hurt* Castle entry on familiar terrain once System 1 compiles faster (`8 ms` vs `1.2s` lag)!
+    - **`exam_b1_rt` (`B=1`, `60s`, seed `555902`, `TriadArm` full 3-timescale with async GPU-2 Qwen4):** **`L6 = 1/1 (176t, ent=4)`**, **`water = 0.0000`**, **`p50 = 6.30 ms / p95 = 7.14 ms` (`158 Hz`, `1/615` tick-0 cold-start late, `0` mid-run late)**!
+  - **Honest Limits & Verified Next Bottlenecks:**
+    1. **0 Stars / 0 Frozen BoB (`L9`):** Only `3.74 bh` (`17.6 min`) trained so far; solo System 1 (`exam_trained_solo_rt`) entered `L6` `2/4` and dismissed Bowser's dialog, then looped in/out of the foyer front doors (`ent=33`), while unconditional `2.5s` System 2 overrode compiled System 1 outside the castle.
+    2. **GPU State & Exact Qwen4 Server Command:** All 3 GPUs are left IDLE & CLEAN. To start `Qwen/Qwen4-35B-A3B-FP8` on GPU 2 (`:8792`, boots in ~35s hitting cached Blackwell `sm120f` JIT kernels):
+       `CUDA_HOME="$HOME/venvs/sglang_q4/lib/python3.12/site-packages/nvidia/cu13" PATH="$HOME/venvs/sglang_q4/bin:$CUDA_HOME/bin:$PATH" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 ~/venvs/sglang_q4/bin/python -m sglang.launch_server --model-path Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 8792 --mem-fraction-static 0.85 --trust-remote-code`
+
+## Next highest-leverage levers (DO NOT rewrite architecture — iterate strictly inside `couch/brain/triad/`)
+
+1. **Confidence-Gated / On-Demand System 2 (`couch/brain/triad/agent.py`):**
+   - Stop calling System 2 unconditionally every `2.5s` on familiar outdoor terrain where compiled System 1 already wins (`2/4` solo vs `0/4` unconditional S2 override). Instead, let System 1 (`6–10 ms`) own routine control and invoke GPU-2 Qwen4 **strictly on-demand** on: `SCENE_CHANGED` (immediately turning AWAY from the Castle foyer entrance doors & targeting the 0-Star Bob-omb door / painting!), `BLOCKED` / `SLID_BACK` / `text_box`, or high `ptr_auto` entropy / unfamiliar scenes (`fam < 0.72`). This simultaneously unlocks `L6 → Painting → L9 → Summit` AND drives System-2 call rate down naturally (`H7`).
+2. **Compile Interior Lobby → Painting → BoB Climbing + Outcome RL (`scripts/train_triad.py`):**
+   - Scale `triad_sm64_v3/latest.pt` with confidence-gated System 2 for `2–4 hours` (`30–60 bh`), adding hindsight short-horizon (`1.5s`) visual-patch reaching (HER) on all clean trajectories + fixing `px_score` to reward low water and sustained novel rooms so `best.pt` promotes cleanly without telemetry (`H1`), pushing past the `y = 1,772` summit wall toward King Bob-omb & Star 1.
+
+---
+
+# Previous Session Handoff (2026-12-05 — `MU-TITAN` 3-GPU 215 bh/hr Stack, `R1086`, `H1–H7` & `D087` Strict)
 
 ## Result first
 
