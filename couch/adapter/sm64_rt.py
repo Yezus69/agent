@@ -187,7 +187,7 @@ class RtGame:
 class RtFleet:
     def __init__(
         self, n, run_dir, seed, tick_hz=10, framebuffer=(320, 240), gpus=(0,),
-        prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE,
+        prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE, align_frames=False, seed_ids=None,
     ):
         if n < 1 or int(n) != n or not gpus or not 10 <= tick_hz <= 30:
             raise ValueError("need n >= 1, gpus, 10 <= tick_hz <= 30")
@@ -198,6 +198,10 @@ class RtFleet:
             raise ValueError("buttons must be distinct")
         self._sticks = np.array([stick_xy(i) for i in range(CELLS)], np.int64)
         self._seed, self._hz = seed, tick_hz
+        self._seed_ids = tuple(range(self.n) if seed_ids is None else seed_ids)
+        if len(self._seed_ids) != self.n:
+            raise ValueError("need one seed index per body")
+        self._align_frames = align_frames
         self._framebuffer, self._gpus = framebuffer, gpus
         self._prefix, self._exe = prefix, exe
         Path(run_dir).mkdir(parents=True, exist_ok=True)
@@ -234,6 +238,8 @@ class RtFleet:
             for i in range(self.n):
                 self.sims[i] = self._boots[i].result()
                 self._boots[i] = None
+            if self._align_frames:
+                next_refresh = time.perf_counter_ns() + round(2_000_000_000 / Sm64.native_fps)
             for game in self.sims:
                 game.start(wait=False)
             for i, game in enumerate(self.sims):
@@ -242,6 +248,11 @@ class RtFleet:
                 self._capture(i)
             self._dones[:] = True
             self._epoch = time.perf_counter_ns()
+            if self._align_frames and self._epoch < next_refresh:
+                # Center the controller clock between first RGB delivery and the next refresh.
+                self._epoch = (self._epoch + next_refresh) // 2
+                while (left := self._epoch - time.perf_counter_ns()) > 0:
+                    time.sleep(left / 1e9)
             self._boundary = 0
             self._age(self._epoch)
         except BaseException:
@@ -254,7 +265,7 @@ class RtFleet:
         if self._closed:
             return None
         return RtGame(
-            self._dir / f"sim{i}", body_seed(self._seed + int(self._restarts[i]), i, self._prefix is not None),
+            self._dir / f"sim{i}", body_seed(self._seed + int(self._restarts[i]), self._seed_ids[i], self._prefix is not None),
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,
             gpu=self._gpus[i % len(self._gpus)], exe=self._exe, start=start,
         )

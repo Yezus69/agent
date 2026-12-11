@@ -1,4 +1,26 @@
-# State on December 11, 2026
+# Big Bob-omb on the Summit · December 11, 2026
+
+**A frozen network earned and saved the Summit star on 1 of 48 fresh power-ons. Its starting weights earned 0 of 48.** It entered Bob-omb Battlefield on 48/48 against 0/48. This is one verified completion. It gives little information about the true win rate. [Full real-time play](../runs/lab/S1-practice/20261211/rt3/power-on.mp4) · [Fight and pickup](../runs/lab/S1-practice/20261211/rt3/summit.mp4) · [Contact sheet](../runs/lab/S1-practice/20261211/rt3/proof.jpg) · [Paired records](../runs/lab/S1-practice/20261211/summary.json).
+
+The trained actor saw two RGB frames, controller time and a hashed goal identity. The [checkpoint](../runs/core/baselines/s1_rehearsal.pt) contains learned weights and controller metadata. There was no replay file, manual input, LLM, game state, prior save or automatic menu boot at deployment. The [save](../runs/core/saves/s1_rehearsal/sm64_save_file.bin) came from body 5 of the CPU run, seed 389017206. The film shows the boss encounter, the pickup at 397.8 seconds, the name of the star and the save prompt. The independent game save check passed.
+
+| Matched 10 Hz exams, 415 s each | Trained wins | Start wins | Trained frame to pad p50 / p95 / p99 ms |
+|---|---:|---:|---:|
+| [GPU, disk recording](../runs/lab/S1-practice/20261211/rt1/trained/result.json) | 0/16 | 0/16 | 19.99 / 21.27 / 21.47 |
+| [GPU, RAM recording](../runs/lab/S1-practice/20261211/rt2/trained/result.json) | 0/16 | 0/16 | 19.69 / 21.09 / 21.32 |
+| [CPU, RAM recording](../runs/lab/S1-practice/20261211/rt3/trained/result.json) | 1/16 | 0/16 | 20.23 / 22.53 / 22.82 |
+
+All three used identical weights, 16 paired new seeds each, zero 100 ms scheduling deadline drops and zero restarts. Native action logs show occasional irregular holds at 30 fps. The first two groups had about 62 per body and the third 5–7. Hardware and seeds changed together. The winning body’s maximum frame age at send was 95.63 ms. The maximum across all trained bodies was 117.63 ms.
+
+**What was learned.** The winning policy emitted the same pad as the training experience on 4,141/4,147 ticks, including every tick after 455. This is a timed behavior compiled into a neural network. Recovery, autonomous discovery, and transfer to another objective remain unproven. The starting model comparison cannot establish that visual feedback caused the win.
+
+**How practice worked.** I acted as the training thinker on the agent's own frames, continuing a past teacher-rated attempt and trying different actions on repeated full starts. Two training games earned the star. I found a shorter variation by matching a visual transition to a later point in that successful experience and replaying the combined candidate from power-on. Four visibly successful recordings on different seeds shared the exact same pads. The student learned from those frames and pads. No paid inference jobs were launched. The earlier recording involved a paid teacher and this conversation supplied training guidance. The full cost is unknown. [Origin, training seeds and limitations](../runs/lab/S1-practice/20261211/ORIGIN.md) · [Design](../runs/lab/S1-practice/20261211/design.txt).
+
+The same [collection tool](../scripts/recollect.py) can replay or combine the agent's own experiences from a fresh boot. [Training](../scripts/rehearse.py) accepts multiple episode directories with different goal strings. The [paired evaluator](../scripts/paired_exam.py) runs both policies on one clock. For the measured fit use c0, c6, c9 and c15 with the [recorded training configuration](../runs/lab/S1-practice/20261211/policy4/config.json). The adapter and button mask included existing working-tree changes. The evaluation source and patch are preserved under [source](../runs/lab/S1-practice/20261211/source/).
+
+---
+
+# Earlier feedback study on December 11, 2026
 
 **Zero stars in the new SM64 comparison.** A saved controller uses feedback to reach the castle on some starts. The ability to reproduce a useful outcome farther into the game remains open. Earlier work recorded a different star on a save and a frozen test with 23/24 course entries and no Summit stars ([history](../lab/results.jsonl#L424), [R1028](../lab/results.jsonl#L1029)).
 
