@@ -1,5 +1,4 @@
 import copy
-import math
 
 import numpy as np
 import torch
@@ -8,17 +7,12 @@ import torch.nn.functional as F
 
 from couch.adapter.base import CELLS
 from couch.brain.vge.field import GRID_H, GRID_W, dense_visual_goal_field
-from couch.brain.vge.motor import RING, STILL, UNIT
-from couch.brain.vge.net import N_BINS, symlog, symexp, two_hot_decode, two_hot_loss
+from couch.brain.vge.motor import STILL, UNIT
+from couch.brain.vge.net import N_BINS, symexp, symlog, two_hot_decode, two_hot_loss
 
 
 class NeuralGoalPolicy(nn.Module):
-    """100% Neural Room-Invariant Visual Goal Follower (ZERO Polar Jacobian, ZERO hardcoded steering!).
-
-    Takes ONLY universal spatial correspondence (goal_field 7ch + goal_sum 10d) + depth_map (4ch) +
-    motion magnitude (1ch). Because it sees NO raw scene-identity features, online HER generalizes
-    zero-shot across unseen rooms (Courtyard -> Castle -> BoB -> Summit) AND physical arenas (BallToss)!
-    """
+    """Recurrent policy conditioned on a visual goal field, depth and motion."""
 
     def __init__(self, n_buttons: int = 6, n_stick: int = CELLS, ch: int = 48, h_dim: int = 128):
         super().__init__()
@@ -73,15 +67,7 @@ class NeuralGoalPolicy(nn.Module):
 
 
 class UniNet(nn.Module):
-    """Unified Universal Spatial Goal-Conditioned World-Model & Outcome-RL Brain (H1-H7 & D087 strict).
-
-    ZERO per-game heuristics, ZERO hardcoded Jacobians or steering laws.
-    One shared neural architecture handles:
-      - Online HER visual-goal reaching (has_goal=1, prev_act masked to 0 to prevent copy shortcuts)
-      - Autonomous outcome-maximizing & curiosity/empowerment RL (has_goal=0, beta-conditioned)
-      - Frozen real-time control at >=120 Hz (~7.5 ms) with has_goal=0, beta=0
-      - Action-effect latent forward world model f(h, a) vs action-free f0(h) -> causal empowerment I(A; Z' | H)!
-    """
+    """Recurrent actor, value heads, visual goal follower and predictive model."""
 
     def __init__(
         self,
@@ -276,12 +262,7 @@ class UniNet(nn.Module):
         rng: np.random.Generator,
         prev_cell: int | None = None,
     ) -> tuple[int, np.ndarray]:
-        """100% Universal Learned World-Model 1-Step MPC Planner (0.15 ms, ZERO game heuristics!).
-
-        Evaluates all candidate stick actions + allowed buttons through wm_act(h, a), choosing the
-        action maximizing: predicted extrinsic reward + predicted episodic novelty + causal displacement
-        - prior try count (automatically avoids walls & backtracking, probes impactful buttons!).
-        """
+        """Sample a stick direction and buttons from predicted reward and visual change."""
         dev = h_b.device
         ns, nb = self.n_stick, self.n_buttons
         cells_all = torch.arange(ns, device=dev, dtype=torch.long)
@@ -289,11 +270,9 @@ class UniNet(nn.Module):
         b_zero = torch.zeros(ns, nb, device=dev, dtype=torch.float32)
         _, dz_all, r_all = self.predict_dynamics(h_rep, cells_all, b_zero)  # (ns, D), (ns,)
 
-        # Predicted causal visual shift magnitude (automatically avoids wall-bumping where dz ~ 0!)
         disp = dz_all.norm(dim=-1)
         disp_n = (disp - disp.mean()) / disp.std().clamp_min(1e-3)
 
-        # Predicted episodic novelty in latent WM space (automatically avoids backtracking to spawn/visited states!)
         if z_hist is not None and z_hist.shape[0] > 0:
             z_pred = z_now_b.view(1, -1) + dz_all * 0.25
             dists = torch.cdist(z_pred, z_hist)  # (ns, M)
@@ -323,7 +302,6 @@ class UniNet(nn.Module):
         p /= p.sum()
         chosen_cell = int(rng.choice(ns, p=p))
 
-        # Check allowed buttons via World Model causal impact: fire button j if it predicts reward or big causal shift!
         btns = np.zeros(nb, dtype=np.uint8)
         if nb > 0 and allowed.any():
             all_idx = np.flatnonzero(allowed)
@@ -353,7 +331,7 @@ def make_ema_copy(net: UniNet) -> UniNet:
 
 @torch.no_grad()
 def update_ema(ema: UniNet, net: UniNet, tau: float = 0.04):
-    for pe, p in zip(ema.parameters(), net.parameters()):
+    for pe, p in zip(ema.parameters(), net.parameters(), strict=True):
         pe.data.mul_(1.0 - tau).add_(p.data, alpha=tau)
 
 
@@ -366,7 +344,7 @@ def compute_wm_loss(
     r_ext_true: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Train action-free & action-conditioned latent dynamics + return causal empowerment I(A; Z' | H)."""
+    """Measure prediction error reduction from seeing the executed action."""
     b, t_len = cell_seq.shape
     h_f = h_seq.reshape(b * t_len, -1)
     c_f = cell_seq.reshape(b * t_len)
@@ -375,7 +353,6 @@ def compute_wm_loss(
     r_f = symlog(r_ext_true.reshape(b * t_len).float())
     vm = valid_mask.reshape(b * t_len).float()
 
-    # Normalize target delta to unit RMS so 1-to-4-tick visual physics shifts always have O(1) causal signal!
     dz_scale = dz_f[vm > 0.5].std().clamp_min(1e-3).detach() if (vm > 0.5).any() else torch.tensor(1.0, device=dz_f.device)
     dz_n = dz_f / dz_scale
 
@@ -392,7 +369,6 @@ def compute_wm_loss(
 
     denom = vm.sum().clamp_min(1.0)
     loss = ((err_base + err_act + 0.5 * err_r) * vm).sum() / denom
-    # Causal Action-Effect Empowerment: positive ONLY when knowing action a reduces next-state prediction error!
     emp = (err_base.detach() - err_act.detach()).clamp(0.0, 2.0).view(b, t_len) * valid_mask.float()
     return loss, emp, {
         "wm_loss": float(loss.detach()),
@@ -539,13 +515,7 @@ def compute_awr_rl_loss(
     ent_coef: float = 0.020,
     kl_coef: float = 0.015,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Zero-Explosion Asymmetric-Mask PPO + Dual Two-Hot Critics + Gentle EMA KL Anchor.
-
-    - Stick + Switch/Hold: true clipped PPO surrogate (actively moves AWAY from bad actions, zero mode-collapse!).
-    - Buttons: clipped PPO strictly masked to (btn == 1) | (adv > 0), so positive button outcomes are reinforced
-      and wasteful presses (btn==1, adv<0) are pruned, while negative advantages on btn==0 can NEVER invert
-      logits into button spam!
-    """
+    """Clipped policy update with a separate mask for button decisions."""
     p_s = roll["p"]
     dp_s = roll["dp"]
     cls_s = roll["cls"]
@@ -610,7 +580,9 @@ def compute_awr_rl_loss(
             ratio_b = (lp_b_per - old_b_per).clamp(-4.0, 4.0).exp()
             a_b = a_t.unsqueeze(-1).expand_as(lp_b_per)
             # Asymmetric mask: update button ONLY on on-policy ticks if pressed (b_t==1) OR positive adv (a_b > 0)!
-            b_upd = (((b_t > 0.5) | (a_b > 0.0)) & (op_t.unsqueeze(-1) > 0.5)).float()
+            b_upd = ((b_t > 0.5) | (a_b > 0.0)) & (op_t.unsqueeze(-1) > 0.5)
+            if "btn_free" in roll:
+                b_upd &= roll["btn_free"][:, t, mask]
             surr_b = torch.minimum(ratio_b * a_b, ratio_b.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_b)
             l_pi_b = -(surr_b * b_upd).sum() / b_upd.sum().clamp_min(1.0)
         else:

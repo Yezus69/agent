@@ -1,17 +1,5 @@
-"""Real-time Pixel BallToss (balltoss.comma.ai-style) Falsifier for UniAgent.
-
-Tests H1-H7 & H6 universality:
-  - Sloped physical field with gravity, wall bounces, 2 moving orange balls, a red scoring line,
-    and 3 controllable robotic tossing arms (bottom-left, bottom-center, bottom-right).
-  - Agent receives ONLY 240x320 raw RGB camera pixels (including a rendered green score bar at top)
-    and outputs a controller pad (stick selects/aims arm + A button triggers strong upward toss).
-  - Points accumulate every tick a ball stays above the red line, with a 2.5x multiplier when
-    BOTH balls are simultaneously above the red line!
-  - Runs the EXACT SAME UniTrainer code (zero game-specific changes!) from pure scratch,
-    then compares frozen UniArm (has_goal=0, beta=0, 0 VLM) against Day-0 start.pt on fresh seeds.
-"""
+"""Unpaced two-ball paddle simulation for UniAgent diagnostics."""
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -23,19 +11,29 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from couch.adapter.base import CELLS
 from couch.brain.uni import UniArm, UniTrainer
 from couch.brain.vge.motor import UNIT
 
+STACKED_HUD = "balltoss_stacked"
+PIXELS_PER_POINT = 2.2
+
+
+def _draw_bar(bar: np.ndarray, score: float, stacked: bool):
+    pixels = int(score * PIXELS_PER_POINT)
+    if stacked:
+        # The 400-tick maximum is 2,200 pixels. The HUD holds 3,360.
+        bar.flat[:3 * pixels] = (60, 235, 90)
+    else:
+        bar[:, :pixels] = (60, 235, 90)
+
 
 class PixelBallTossFleet:
-    """Vectorized real-time sloped-table 3-arm BallToss physics simulator (pixels in, pad out)."""
-
     BUTTONS = ("A",)
 
-    def __init__(self, n: int = 8, seed: int = 0, ep_ticks: int = 400):
+    def __init__(self, n: int = 8, seed: int = 0, ep_ticks: int = 400, *, stacked_hud: bool = False):
         self.n = int(n)
         self.ep_ticks = int(ep_ticks)
+        self.stacked_hud = stacked_hud
         self.rng = np.random.default_rng(seed)
         self.H, self.W = 240, 320
         # 3 robotic arm mounts along bottom of sloped field (normalized [0,1]x[0,1], y=0 top, y=1 bottom)
@@ -93,10 +91,7 @@ class PixelBallTossFleet:
         frs[:, ry - 2 : ry + 3, 16:-16] = (235, 45, 45)
 
         for b in range(self.n):
-            # Top pixel score meter (green progress bar + numeric tick flashes -> 100% readable from pixels!)
-            sc_px = int(min(W - 40, self.score[b] * 2.2))
-            if sc_px > 0:
-                frs[b, 6:18, 20 : 20 + sc_px] = (60, 235, 90)
+            _draw_bar(frs[b, 6:18, 20:300], self.score[b], self.stacked_hud)
             # Draw 3 robotic arms (stem + bright cyan toss paddle)
             for k in range(3):
                 ax = int(np.clip(self.arm_x[b, k] * W, 24, W - 25))
@@ -198,19 +193,22 @@ class PixelBallTossFleet:
 
 
 class PixelScoreBarReader:
-    """100% Pure-Pixel outcome sensor for BallToss (reads ONLY the green score bar pixels in top strip — strict H1!)."""
-
-    def __init__(self, n: int):
+    def __init__(self, n: int, *, stacked_hud: bool = False):
         self.prev_px = np.zeros(n, dtype=np.float32)
+        self.stacked_hud = stacked_hud
+
+    def pixels(self, frs: np.ndarray) -> np.ndarray:
+        strip = frs[:, 6:18, 20:300, :]
+        green = (strip[..., 1] > 180) & (strip[..., 0] < 100) & (strip[..., 2] < 130)
+        if self.stacked_hud:
+            return green.sum(axis=(1, 2), dtype=np.float32)
+        return green[:, 2:10].any(axis=1).sum(axis=1, dtype=np.float32)
 
     def __call__(self, frs: np.ndarray, obs: dict, first: np.ndarray) -> dict[str, np.ndarray]:
         n = len(frs)
-        # Measure green score bar width strictly from RGB pixels (rows 6..18, cols 20..300)
-        strip = frs[:, 8:16, 20:300, :]  # (B, 8, 280, 3)
-        green = (strip[..., 1] > 180) & (strip[..., 0] < 100) & (strip[..., 2] < 130)
-        bar_w = green.any(axis=1).sum(axis=1).astype(np.float32)
-        delta = np.where(first, 0.0, np.maximum(0.0, bar_w - self.prev_px))
-        self.prev_px = bar_w
+        pixels = self.pixels(frs)
+        delta = np.where(first, 0.0, np.maximum(0.0, pixels - self.prev_px))
+        self.prev_px = pixels
         return {
             "obj_pos": (delta / 10.0).astype(np.float32),
             "prog_pos": np.zeros(n, dtype=np.float32),
@@ -221,11 +219,11 @@ class PixelScoreBarReader:
 
 
 def eval_frozen_balltoss(ckpt: Path, out_dir: Path, tag: str, device: torch.device, seed: int = 888001, bodies: int = 4, ticks: int = 400) -> dict:
-    env = PixelBallTossFleet(n=bodies, seed=seed, ep_ticks=ticks + 10)
     arm = UniArm(
         ckpt=str(ckpt), buttons=PixelBallTossFleet.BUTTONS, allowed=np.array([True]),
         device=str(device), seed=seed + 1, game="balltoss", use_hud=False,
     )
+    env = PixelBallTossFleet(n=bodies, seed=seed, ep_ticks=ticks + 10, stacked_hud=arm.game == STACKED_HUD)
     arm.reset(bodies)
     frs = env.initial_frames().copy()
     arm.warm(frs)
@@ -253,10 +251,13 @@ def eval_frozen_balltoss(ckpt: Path, out_dir: Path, tag: str, device: torch.devi
             canvas.paste(im, (c * w, r * h))
     canvas.save(out_dir / f"eval_{tag}_frozen.jpg", quality=88)
 
+    reader = PixelScoreBarReader(bodies, stacked_hud=env.stacked_hud)
+    px_score = float(reader.pixels(frs).mean()) / PIXELS_PER_POINT
     mean_sc = float(env.score.mean())
     max_sc = float(env.score.max())
     return {
         "tag": tag,
+        "px_score": round(px_score, 2),
         "score": round(mean_sc, 2),
         "max_score": round(max_sc, 2),
         "a_rate": round(a_cnt / float(bodies * ticks), 4),
@@ -275,8 +276,8 @@ def main():
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device("cuda:0")
-    env = PixelBallTossFleet(n=args.bodies, seed=args.seed, ep_ticks=400)
-    reader = PixelScoreBarReader(args.bodies)
+    env = PixelBallTossFleet(n=args.bodies, seed=args.seed, ep_ticks=400, stacked_hud=True)
+    reader = PixelScoreBarReader(args.bodies, stacked_hud=env.stacked_hud)
 
     trainer = UniTrainer(
         env=env,
@@ -286,7 +287,7 @@ def main():
         outcome_fn=reader,
         manual_goal="Control the 3 cyan robotic arms to intercept orange balls and toss them above the red line to maximize score and multi-ball multipliers.",
         device=dev,
-        game="balltoss",
+        game=STACKED_HUD,
         n_goal_bodies=args.bodies // 2,
         ep_len=400,
         babble_ticks=120,
@@ -298,7 +299,7 @@ def main():
     trainer.save_ckpt(out_dir / "start.pt", trainer.net)
     ev0 = eval_frozen_balltoss(out_dir / "start.pt", out_dir, "start", dev, seed=888001, bodies=4, ticks=400)
     print(f"=== DAY-0 FROZEN START BASELINE (BallToss): {ev0} ===", flush=True)
-    res = trainer.run(minutes=args.minutes)
+    trainer.run(minutes=args.minutes)
     ev_best = eval_frozen_balltoss(out_dir / "best.pt", out_dir, "best_fresh", dev, seed=888777, bodies=4, ticks=400)
     print(f"=== BEST FROZEN HELD-OUT SEED 888777 (BallToss): {ev_best} ===", flush=True)
 

@@ -1,12 +1,5 @@
-"""Universal Zero-Heuristic UniAgent on Sparse-Reward SM64 (EXACT SAME UniTrainer as BallToss!).
-
-Strict H1-H7 & D087 compliance:
-  - ZERO Polar Jacobian R, ZERO hardcoded ReturnController, ZERO FrontierExplorer,
-    ZERO Tier 1/2/3/4, ZERO had_hub_water, ZERO in_interior, ZERO seen_clean_fade, ZERO bridges!
-  - Telemetry is strictly for diagnostic eval logging (never enters any reward, memory, or promotion).
-"""
+"""Train UniAgent on SM64 with a screen-based HUD reader."""
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -181,10 +174,9 @@ def main():
     def diag_fn():
         stats["ticks"] += 1
         tel = env.telem()
-        out = {}
         for b in range(args.bodies):
             lv = int(tel["level"][b])
-            x, y, z = float(tel["x"][b]), float(tel["y"][b]), float(tel["z"][b])
+            x, y = float(tel["x"][b]), float(tel["y"][b])
             if lv == 6 and stats["prev_lv"][b] != 6:
                 stats["cum_l6"] += 1
             if lv == 6:
@@ -202,7 +194,6 @@ def main():
             stats["prev_lv"][b] = lv
             stats["prev_lob"][b] = in_lob
             stats["prev_paint"][b] = in_p
-            out[b] = {"lv": lv, "x": round(x, 0), "y": round(y, 0), "z": round(z, 0)}
         if stats["ticks"] % 200 == 0:
             l6_now = int((tel["level"] == 6).sum())
             l9_now = int((tel["level"] == 9).sum())
@@ -211,9 +202,8 @@ def main():
                 f"cum(L6={stats['cum_l6']} lob={stats['cum_lob']} paint={stats['cum_paint']} minX6={stats['min_x6']:.0f} L9={stats['cum_l9']} maxY={stats['max_y_bob']:.0f})",
                 flush=True,
             )
-        return out
 
-    manual_goal = str(cfg.get("manual", cfg.get("goal", "Enter Peach's Castle, enter paintings into courses, climb to the summit, defeat bosses, and collect Power Stars.")))[:400]
+    manual_goal = cfg["brief"]
 
     try:
         trainer = UniTrainer(

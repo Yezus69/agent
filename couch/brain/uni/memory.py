@@ -1,28 +1,17 @@
-import base64
-import io
-import json
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from PIL import Image
 
-from couch.brain.vge.archive import LifelongVisualIndex, _encode_cropped_jpg, _query_vlm_pair
+from couch.brain.vge.archive import LifelongVisualIndex, _encode_cropped_jpg, compare_frontiers
 from couch.brain.vge.field import extract_keyframe_chain
 from couch.brain.vge.motor import STILL, UNIT
 
 
 class OnlineHerBuffer:
-    """Universal Progress-Weighted Online Hindsight Replay Buffer (H1/H3/H6/D087 strict).
-
-    Stores recent raw trajectories from ALL bodies and samples (chunk, future visual goal g)
-    weighted strictly by causal visual progress toward g (eliminating random backward-babble noise).
-    Works identically on 3D games (SM64/Doom/Elden Ring) and real-time robotics (balltoss.comma.ai).
-    """
+    """Replay own trajectories with future visual goals."""
 
     def __init__(self, max_episodes: int = 120, chunk_len: int = 10):
         self.max_episodes = int(max_episodes)
@@ -161,16 +150,11 @@ class VisualFrontier:
     children: int = 0
     vlm_elo: float = 0.0
     vlm_matches: int = 0
-    act_tries: np.ndarray = field(default_factory=lambda: np.zeros(25, dtype=np.int32))
-    diag_meta: dict = field(default_factory=dict)
+    act_tries: np.ndarray = field(default_factory=lambda: np.zeros(len(UNIT), dtype=np.int32))
 
 
 class VisualFrontierMemory:
-    """100% Universal Game-Agnostic Visual Frontier Memory (ZERO tiers, ZERO fade/water/room hacks!).
-
-    Ranks frontiers by ONE universal law across SM64, Doom, Elden Ring, and balltoss.comma.ai:
-      real observed visual outcome gain + async optional manual-brief VLM preference + inverse-UCB - empirical fail/saturation.
-    """
+    """Rank previously reached views for new exploration attempts."""
 
     def __init__(
         self,
@@ -194,6 +178,7 @@ class VisualFrontierMemory:
         self._lock = threading.Lock()
         self._stop = False
         self._vlm_calls = 0
+        self._vlm_errors = 0
         self._vlm_agreed = 0
         self._vlm_thread: threading.Thread | None = None
         if self.vlm_url:
@@ -224,29 +209,7 @@ class VisualFrontierMemory:
             if pair is None:
                 time.sleep(0.8)
                 continue
-            fa, ba, fb, bb = pair
-            w1 = _query_vlm_pair(self.vlm_url, self.vlm_model, ba, bb, self.manual_goal)
-            if self._stop:
-                break
-            w2 = _query_vlm_pair(self.vlm_url, self.vlm_model, bb, ba, self.manual_goal)
-            self._vlm_calls += 2
-            if w1 != 0 and w1 == -w2:
-                self._vlm_agreed += 1
-                with self._lock:
-                    if fa in self.entries and fb in self.entries:
-                        ea, eb = self.entries[fa], self.entries[fb]
-                        p_a = 1.0 / (1.0 + np.exp(np.clip(eb.vlm_elo - ea.vlm_elo, -6.0, 6.0)))
-                        s_a = 1.0 if w1 > 0 else 0.0
-                        ea.vlm_elo = float(np.clip(ea.vlm_elo + 0.45 * (s_a - p_a), -4.0, 4.0))
-                        eb.vlm_elo = float(np.clip(eb.vlm_elo + 0.45 * ((1.0 - s_a) - (1.0 - p_a)), -4.0, 4.0))
-                        ea.vlm_matches += 1
-                        eb.vlm_matches += 1
-            else:
-                with self._lock:
-                    if fa in self.entries:
-                        self.entries[fa].vlm_matches += 1
-                    if fb in self.entries:
-                        self.entries[fb].vlm_matches += 1
+            compare_frontiers(self, pair)
             time.sleep(0.25)
 
     def _score_unlocked(self, e: VisualFrontier) -> float:
@@ -282,7 +245,6 @@ class VisualFrontierMemory:
         patch_mean: torch.Tensor,
         cls_mean: np.ndarray,
         parent_fid: int | None = None,
-        diag_meta: dict | None = None,
         cut_depth: int = 0,
     ) -> tuple[int | None, bool]:
         if len(p_seq) < 8:
@@ -327,8 +289,6 @@ class VisualFrontierMemory:
                     ent.chain = chain
                     ent.pruned_len = len(kfs)
                     ent.b64_crop = _encode_cropped_jpg(end_frame_rgb)
-                    if diag_meta:
-                        ent.diag_meta = dict(diag_meta)
                 return best_fid, False
 
             # Anti-churn gate once archive is full: only accept higher scene_depth, genuinely distinct new scenes
@@ -352,7 +312,6 @@ class VisualFrontierMemory:
                 scene_novelty=sc_nov,
                 start_disp=float(start_disp),
                 scene_depth=int(sc_depth),
-                diag_meta=dict(diag_meta or {}),
             )
             self.entries[fid] = ent
             if parent_fid is not None and parent_fid in self.entries:
@@ -391,8 +350,8 @@ class VisualFrontierMemory:
         with self._lock:
             if fid in self.entries:
                 t = self.entries[fid].act_tries
-                if len(t) == n_stick:
-                    return t.copy()
+                if n_stick <= len(t):
+                    return t[:n_stick].copy()
         return np.zeros(n_stick, dtype=np.int32)
 
     def record_act_try(self, fid: int, act_idx: int):
@@ -402,13 +361,13 @@ class VisualFrontierMemory:
                 if 0 <= act_idx < len(t):
                     t[act_idx] += 1
 
-    def record_arrival(self, fid: int) -> tuple[float, float, int]:
+    def record_arrival(self, fid: int) -> tuple[float, int]:
         with self._lock:
             if fid in self.entries:
                 e = self.entries[fid]
                 e.arrivals += 1
-                return float(e.outcome_val), float(e.vlm_elo), int(e.scene_depth)
-        return 0.0, 0.0, 0
+                return float(e.outcome_val), int(e.scene_depth)
+        return 0.0, 0
 
     def record_fail(self, fid: int):
         with self._lock:
@@ -422,6 +381,7 @@ class VisualFrontierMemory:
                 "n_frontiers": len(ents),
                 "n_clusters": self.clusters.n,
                 "vlm_calls": self._vlm_calls,
+                "vlm_errors": self._vlm_errors,
                 "vlm_agreed": self._vlm_agreed,
                 "top": [
                     {
@@ -434,7 +394,6 @@ class VisualFrontierMemory:
                         "fail": e.fails,
                         "elo": round(e.vlm_elo, 2),
                         "sc": round(self._score_unlocked(e), 2),
-                        "diag": e.diag_meta,
                     }
                     for e in ents[:6]
                 ],

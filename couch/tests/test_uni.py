@@ -130,4 +130,7 @@ def test_uni_memory_her_frontiers_and_stratified_replay():
     f1, _ = fm.add_or_update(torch.from_numpy(p[:16]), torch.from_numpy(dr[:16]), np.tile(v1, (16, 1)), rgb, 0.0, torch.zeros(768), cls_mean)
     f2, _ = fm.add_or_update(torch.from_numpy(p[:16]), torch.from_numpy(dr[:16]), np.tile(v2, (16, 1)), rgb, 15.0, torch.zeros(768), cls_mean)
     assert f1 is not None and f2 is not None
+    fm.record_act_try(f1, CELLS - 1)
+    assert fm.get_act_tries(f1, CELLS)[-1] == 1
+    assert fm.get_act_tries(f2, CELLS).sum() == 0
     assert fm.summary()["top"][0]["fid"] == f2  # Higher real outcome automatically ranks #1!

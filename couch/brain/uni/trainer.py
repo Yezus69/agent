@@ -1,7 +1,8 @@
 import json
 import time
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import torch
@@ -37,11 +38,7 @@ def _compute_gae(rews: np.ndarray, vals: np.ndarray, dones: np.ndarray, last_v: 
 
 
 class _EpNovelty:
-    """Universal NGU / Agent57 Episodic Visual Novelty Memory (resets every episode, H1/H6/D087 strict).
-
-    Eliminates spawn-room circling on ANY sparse-reward game or robot task: revisiting states already
-    seen in the current episode yields r_ep -> 0, while pushing continuously into fresh states yields r_ep -> 1.
-    """
+    """Episodic novelty based on similarity to previously visited frames."""
 
     def __init__(self, cap: int = 400, z_dim: int = 84):
         self.cap = int(cap)
@@ -132,12 +129,6 @@ class _EpTrace:
 
 
 class UniTrainer:
-    """100% Universal Game-Agnostic Self-Improving Neural Trainer (H1-H7 & D087 strict).
-
-    Identical code for SM64, Doom, Elden Ring, and real-time physical robotics (balltoss.comma.ai).
-    ZERO hardcoded controllers, ZERO Polar Jacobians, ZERO room/door/water/tier heuristics.
-    """
-
     def __init__(
         self,
         env,
@@ -155,7 +146,7 @@ class UniTrainer:
         vlm_url: str | None = None,
         vlm_model: str = "Qwen/Qwen4-35B-A3B-FP8",
         seed: int = 1000,
-        diag_fn: Callable[[], dict] | None = None,
+        diag_fn: Callable[[], None] | None = None,
         eval_fn: Callable[[Path, str], dict] | None = None,
         eval_every_min: float = 6.0,
     ):
@@ -201,7 +192,7 @@ class UniTrainer:
         )
         self.replay = StratifiedSceneReplay(max_buckets=32, cap_per_bucket=48, sim_thr=0.35, chunk_len=12)
 
-        # Online running EMA statistics for zero-calibration mean-centering (works from tick 1 on ANY game!)
+        # Online running EMA statistics for zero-calibration mean-centering
         self.patch_mean = torch.zeros(768, device=self.device, dtype=torch.float32)
         self.cls_mean = torch.zeros(768, device=self.device, dtype=torch.float32)
         self.mean_n = 0
@@ -219,6 +210,13 @@ class UniTrainer:
             },
             path,
         )
+
+    def _promote(self, result: dict, best: float) -> float:
+        score = float(result["px_score"])
+        if score >= best:
+            self.save_ckpt(self.out_dir / "best.pt")
+            return score
+        return best
 
     def run(self, minutes: float = 10.0) -> dict:
         t_wall0 = time.perf_counter()
@@ -242,7 +240,7 @@ class UniTrainer:
         last_front_t = np.full(B, -100, dtype=np.int32)
         last_novel_t = np.zeros(B, dtype=np.int32)
 
-        # Smooth correlated babble state for initial motor discovery (works for ANY robot/controller!)
+        # Smooth correlated babble state for initial motor discovery
         bab_cell = np.full(B, self.still_id, dtype=np.int64)
         bab_left = np.zeros(B, dtype=np.int32)
 
@@ -270,10 +268,12 @@ class UniTrainer:
         beta_t = torch.from_numpy(beta_all).to(self.device)
 
         T_ROLL = 16
+        recent = [deque(maxlen=T_ROLL + 1) for _ in range(B)] if self.frontiers.vlm_url else None
         r_p, r_cls, r_dep, r_pa = [], [], [], []
         r_cell, r_held, r_canh, r_btn, r_lpm, r_lpb, r_onp = [], [], [], [], [], [], []
         r_ve, r_vi, r_rext, r_rint, r_done, r_z = [], [], [], [], [], []
-        roll_h0 = h_all.detach().clone()
+        r_dp, r_hidden, r_btn_free = [], [], []
+        roll_h0 = h_all.clone()
         ema_ep_out = 0.0
         n_ep_done = 0
 
@@ -311,7 +311,7 @@ class UniTrainer:
             )
 
         try:
-            while (time.perf_counter() - t_wall0) < minutes * 60.0:
+            while True:
                 t_tick += 1
                 dones = self.env.dones()
                 first = dones | pending_first | (t_tick == 1)
@@ -329,6 +329,8 @@ class UniTrainer:
                             if t_tick > self.babble_ticks and ep_outcome[b] > max(1.0, ema_ep_out * 1.15):
                                 _compile_trace(b, quality=2.0 + float(np.log1p(ep_outcome[b])))
                         traces[b].reset()
+                        if recent is not None:
+                            recent[b].clear()
                         ep_nov[b].reset()
                         h_all[b] = 0.0
                         h_goal[b] = 0.0
@@ -380,11 +382,258 @@ class UniTrainer:
                 cls_u = cls_mc / np.linalg.norm(cls_mc, axis=-1, keepdims=True).clip(1e-6, None)
                 cls_u_gpu = torch.from_numpy(cls_u).to(self.device)
 
-                # 1. Advance visual goal keyframes for active GOAL bodies (pure visual correspondence!)
+                restart_mask = np.zeros(B, dtype=bool)
+                with torch.no_grad():
+                    z_now = self.net.encode_wm_target(obs["cls"], obs["p"], self.cls_mean)
+                p_cpu = obs["p"].cpu().numpy()
+                cls_cpu = obs["cls"].cpu().numpy()
+                dep_cpu = obs["depth_map"].cpu().numpy()
+                draw_cpu = obs["depth_raw"].half().cpu().numpy()
+
+                r_ext = np.zeros(B, dtype=np.float32)
+                r_int = np.zeros(B, dtype=np.float32)
+                if self.diag_fn is not None:
+                    self.diag_fn()
+
+                z_now_np = z_now.cpu().numpy()
+                for b in range(B):
+                    if recent is not None:
+                        recent[b].append(frs[b].copy())
+                    ep_ticks[b] += 1
+                    is_fade = bool(obs["is_fade"][b])
+                    obj_b = float(hv["obj_pos"][b])
+                    prog_b = float(hv["prog_pos"][b])
+                    hurt_b = float(hv["hurt"][b]) > 0.0
+                    dead_b = bool(hv["dead"][b])
+                    sim4_b = float(obs["sim4"][b])
+                    clean_b = (not is_fade) and (not hurt_b) and (not dead_b)
+
+                    # Universal non-hazard, non-backtrack global visual scene-cut detector (0 on BallToss; +1 per room/level!)
+                    if hurt_b or dead_b:
+                        recent_haz[b] = 40
+                    elif recent_haz[b] > 0:
+                        recent_haz[b] -= 1
+
+                    scene_cut_fwd = False
+                    if is_fade:
+                        if not in_fade[b]:
+                            in_fade[b] = True
+                            pre_fade_cls[b] = cls_u[b]
+                        post_fade_wait[b] = 0
+                    elif in_fade[b]:
+                        post_fade_wait[b] += 1
+                        if post_fade_wait[b] >= 5:
+                            in_fade[b] = False
+                            post_fade_wait[b] = 0
+                            if recent_haz[b] == 0 and float(pre_fade_cls[b] @ cls_u[b]) < 0.58:
+                                max_prev_sim = 0.0
+                                if len(traces[b]) >= 30:
+                                    prev_c = np.stack(traces[b].cls[:-20:2], 0).astype(np.float32) - cls_m_np.reshape(1, -1)
+                                    prev_u = prev_c / np.linalg.norm(prev_c, axis=-1, keepdims=True).clip(1e-6, None)
+                                    max_prev_sim = float(np.max(prev_u @ cls_u[b]))
+                                if max_prev_sim >= 0.62:
+                                    cut_depth[b] = max(0, cut_depth[b] - 1)
+                                else:
+                                    cut_depth[b] += 1
+                                    scene_cut_fwd = True
+
+                    out_step = 0.0 if first[b] else 20.0 * obj_b + prog_b
+                    ep_outcome[b] += out_step
+                    if len(traces[b]):
+                        traces[b].out[-1] = out_step
+
+                    # Universal Agent57 / NGU Episodic x Lifelong Visual Novelty (strictly motion-gated & clean!)
+                    is_new_cl, cl_cnt = False, 999
+                    r_ep = 0.0
+                    if clean_b and sim4_b < 0.95 and ep_ticks[b] >= 5:
+                        r_ep = ep_nov[b].query_and_add(cls_u[b], z_np=z_now_np[b], add=(ep_ticks[b] % 2 == 0))
+                        _, is_new_cl, cl_cnt = self.frontiers.clusters.query_and_update(cls_u[b], update=True)
+
+                    r_ext[b] = out_step + (1.5 if scene_cut_fwd else 0.0) - (0.6 if hurt_b else 0.0) - (1.5 if dead_b else 0.0)
+                    r_life_mod = 1.0 + min(2.0, 2.0 / float(np.sqrt(max(1, cl_cnt))))
+                    r_int[b] = (0.16 * r_ep * r_life_mod) if (clean_b and sim4_b < 0.95 and ep_ticks[b] >= 5) else 0.0
+
+                    # Universal Frontier Capture (immediate on real outcome or forward scene-cut; rate-limited otherwise!)
+                    should_add = (t_tick >= 60) and len(traces[b]) >= 20 and (
+                        scene_cut_fwd
+                        or (out_step > 0.0 and ep_ticks[b] - last_front_t[b] >= 25)
+                        or (clean_b and is_new_cl and ep_ticks[b] - last_front_t[b] >= 25)
+                    )
+                    if should_add:
+                        trace = traces[b]
+                        stride = max(2, len(trace) // 160) if len(trace) > 80 else 1
+                        p_t = torch.from_numpy(np.stack([*trace.p[::stride], p_cpu[b]])).to(self.device)
+                        d_t = torch.from_numpy(np.stack([*trace.d_raw[::stride], draw_cpu[b]])).to(self.device)
+                        c_t = np.stack([*trace.cls[::stride], cls_cpu[b]])
+                        views = frs[b]
+                        if recent is not None:
+                            frames = recent[b]
+                            views = np.stack([frames[0], frames[len(frames) // 2], frames[-1]])
+                        fid_new, is_new_f = self.frontiers.add_or_update(
+                            p_t, d_t, c_t, views,
+                            outcome_val=float(ep_outcome[b]),
+                            patch_mean=self.patch_mean, cls_mean=cls_m_np,
+                            parent_fid=int(g_fid[b]) if g_fid[b] > 0 else None,
+                            cut_depth=int(cut_depth[b]),
+                        )
+                        last_front_t[b] = ep_ticks[b]
+                        # Compile real outcome gains OR genuine forward scene-cut breakthroughs (cut_depth >= 1)!
+                        if t_tick > self.babble_ticks and fid_new is not None:
+                            if out_step > 0.0 or scene_cut_fwd or (is_new_f and int(cut_depth[b]) >= 1):
+                                q_w = 2.5 + 1.5 * float(cut_depth[b]) + float(np.log1p(max(0.0, ep_outcome[b])))
+                                _compile_trace(b, quality=q_w)
+
+                    if is_new_cl or out_step > 0.0 or g_mode[b] == "GOAL":
+                        last_novel_t[b] = ep_ticks[b]
+
+                    if hurt_b or dead_b:
+                        if g_fid[b] > 0:
+                            self.frontiers.record_fail(int(g_fid[b]))
+
+                    # Universal adaptive episode horizon: restart stalled GOAL bodies after 26s of zero novelty/outcome,
+                    # while keeping active novel exploration alive up to full ep_len!
+                    stalled_goal = (b < self.n_goal) and (t_tick > self.babble_ticks) and (g_mode[b] != "GOAL") and (ep_ticks[b] - last_novel_t[b] >= 260)
+                    if ep_ticks[b] >= self.ep_len or stalled_goal:
+                        restart_mask[b] = True
+
+                # The current frame completes the previous action, even at a rollout boundary.
+                if r_p:
+                    r_rext.append(np.where(first, 0.0, r_ext))
+                    r_rint.append(np.where(first, 0.0, r_int))
+                    r_done.append(first)
+
+                if len(r_p) == T_ROLL:
+                    with torch.no_grad():
+                        out_l = self.net(
+                            obs["p"], obs["dp"], obs["cls"], obs["depth_map"], h_all,
+                            prev_act=torch.as_tensor(prev_act, device=self.device), beta=beta_t,
+                        )
+                        lv_e = out_l["v_ext"].cpu().numpy()
+                        lv_i = out_l["v_int"].cpu().numpy()
+
+                    # Predict the visual change over the next three ticks.
+                    z_seq = torch.stack(r_z + [z_now], dim=1)  # (B, T+1, wm_tgt_dim)
+                    k_wm = 3
+                    idx_fut = torch.arange(T_ROLL, device=self.device) + k_wm
+                    idx_fut = idx_fut.clamp_max(T_ROLL)
+                    dz_true = z_seq[:, idx_fut] - z_seq[:, :T_ROLL]
+                    dn_arr = np.stack(r_done, 0)  # (T, B)
+                    # Mask out transitions crossing a reset within k_wm steps
+                    dn_k = dn_arr.copy()
+                    for kk in range(1, k_wm):
+                        dn_k[:-kk] |= dn_arr[kk:]
+                    valid_wm = torch.from_numpy((~dn_k.T).copy()).to(self.device)
+
+                    p_stack = torch.stack(r_p, 1)  # (B, T, 300, 768) fp16
+                    dp_stack = torch.stack(r_dp, 1)
+                    with torch.no_grad():
+                        h_emp_seq = torch.stack(r_hidden, 1)
+                        _, emp_t, _ = compute_wm_loss(
+                            self.net, h_emp_seq,
+                            torch.stack(r_cell, 1), torch.stack(r_btn, 1),
+                            dz_true, torch.from_numpy(np.stack(r_rext, 0).T.copy()).to(self.device),
+                            valid_wm,
+                        )
+                    emp_np = emp_t.cpu().numpy().T  # (T, B)
+
+                    re_arr = np.stack(r_rext, 0)
+                    ri_arr = np.stack(r_rint, 0) + 0.25 * emp_np
+                    ve_arr = np.stack(r_ve, 0)
+                    vi_arr = np.stack(r_vi, 0)
+                    adv_e, ret_e = _compute_gae(re_arr, ve_arr, dn_arr, lv_e, gamma=0.992, lam=0.95)
+                    adv_i, ret_i = _compute_gae(ri_arr, vi_arr, dn_arr, lv_i, gamma=0.975, lam=0.95)
+                    adv_tot = adv_e + beta_all.reshape(1, B) * adv_i
+
+                    roll_dict = {
+                        "p": p_stack,
+                        "dp": dp_stack,
+                        "cls": torch.stack(r_cls, 1),
+                        "dep": torch.stack(r_dep, 1),
+                        "prev_act": torch.stack(r_pa, 1),
+                        "cell": torch.stack(r_cell, 1),
+                        "held": torch.stack(r_held, 1),
+                        "can_hold": torch.stack(r_canh, 1),
+                        "btn": torch.stack(r_btn, 1),
+                        "btn_free": torch.stack(r_btn_free, 1),
+                        "old_lp_move": torch.stack(r_lpm, 1),
+                        "old_lp_btn": torch.stack(r_lpb, 1),
+                        "on_pol": torch.stack(r_onp, 1),
+                        "adv": torch.from_numpy(adv_tot.T.copy()).to(self.device),
+                        "ret_ext": torch.from_numpy(ret_e.T.copy()).to(self.device),
+                        "ret_int": torch.from_numpy(ret_i.T.copy()).to(self.device),
+                        "done": torch.from_numpy(dn_arr.T.copy()).to(self.device),
+                        "beta": beta_t.unsqueeze(1).expand(B, T_ROLL),
+                        "h0": roll_h0,
+                    }
+
+                    self.net.train()
+                    # Joint policy and world model update.
+                    mb = min(B, 8)
+                    re_t_full = torch.from_numpy(re_arr.T.copy()).to(self.device)
+                    for _ in range(2):
+                        for s0 in range(0, B, mb):
+                            s1 = min(B, s0 + mb)
+                            sub = {k: v[s0:s1] for k, v in roll_dict.items()}
+                            self.opt.zero_grad(set_to_none=True)
+                            l_awr, h_seq_tr, last_awr_st = compute_awr_rl_loss(
+                                self.net, self.ema, sub, self.allowed_t, clip_eps=0.2, ent_coef=0.020, kl_coef=0.015
+                            )
+                            l_wm, _, last_wm_st = compute_wm_loss(
+                                self.net, h_seq_tr, sub["cell"], sub["btn"],
+                                dz_true[s0:s1], re_t_full[s0:s1], valid_wm[s0:s1],
+                            )
+                            (l_awr + 0.5 * l_wm).backward()
+                            torch.nn.utils.clip_grad_norm_(self.net.parameters(), 2.0)
+                            self.opt.step()
+
+                    # Also commit live partial traces into OnlineHerBuffer every 4 updates so HER learns within ~15s!
+                    if n_updates % 4 == 0:
+                        for b in range(B):
+                            if len(traces[b]) >= 24:
+                                arr_b = traces[b].tail(64)
+                                self.her_buf.add_episode(
+                                    arr_b["p"], arr_b["cls"], arr_b["dep"],
+                                    arr_b["d_raw"], arr_b["pad"], arr_b["out"],
+                                )
+
+                    # Train the goal follower on futures observed in replay.
+                    if len(self.her_buf) >= 4:
+                        for _ in range(6):
+                            hb = self.her_buf.sample_batch(12, cls_m_np, self.rng, self.device)
+                            if hb is not None:
+                                self.opt_goal.zero_grad(set_to_none=True)
+                                l_her, last_her_st = compute_online_her_loss(
+                                    self.net, hb, self.patch_mean, self.allowed_t
+                                )
+                                l_her.backward()
+                                torch.nn.utils.clip_grad_norm_(self.net.goal_net.parameters(), 2.0)
+                                self.opt_goal.step()
+
+                    # Compile replay from different scenes into the autonomous policy.
+                    if self.replay.total_chunks() >= 8:
+                        for _ in range(2):
+                            cb = self.replay.sample_batch(12, self.rng, self.device)
+                            if cb is not None:
+                                self.opt.zero_grad(set_to_none=True)
+                                l_cmp, _ = compute_stratified_compile_loss(self.net, cb, self.allowed_t)
+                                l_cmp.backward()
+                                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 2.0)
+                                self.opt.step()
+
+                    update_ema(self.ema, self.net, tau=0.04)
+                    n_updates += 1
+                    roll_h0 = h_all.clone()
+
+                    for history in (r_p, r_cls, r_dep, r_pa, r_cell, r_held, r_canh, r_btn, r_btn_free,
+                                    r_lpm, r_lpb, r_onp, r_ve, r_vi, r_rext, r_rint, r_done, r_z, r_dp, r_hidden):
+                        history.clear()
+
+                if time.perf_counter() - t_wall0 >= minutes * 60.0:
+                    break
+
                 has_goal_np = np.zeros(B, dtype=np.float32)
                 gf_all = torch.zeros(B, 7, 15, 20, device=self.device, dtype=torch.float32)
                 gs_all = torch.zeros(B, 10, device=self.device, dtype=torch.float32)
-                restart_mask = np.zeros(B, dtype=bool)
 
                 for b in range(self.n_goal):
                     if g_mode[b] != "GOAL" or g_chains[b] is None:
@@ -415,10 +664,10 @@ class UniTrainer:
                         (cur == m - 1 and (a_r[cur] >= 0.36 or (c_r[cur] >= 0.50 and s_all[cur] >= 0.45)))
                         or (cur >= m - 2 and g_kf_ticks[b] >= 55 and g_req_dep[b] >= 1)
                     ):
-                        out_f, elo_f, dep_f = self.frontiers.record_arrival(int(g_fid[b]))
+                        out_f, dep_f = self.frontiers.record_arrival(int(g_fid[b]))
                         tot_g_arr += 1
                         if out_f > 0.0 or dep_f >= 1:
-                            q_w = 2.5 + 1.5 * float(dep_f) + float(np.log1p(max(0.0, out_f))) + max(0.0, elo_f)
+                            q_w = 2.5 + 1.5 * float(dep_f) + float(np.log1p(max(0.0, out_f)))
                             _compile_trace(b, quality=q_w)
                         g_mode[b] = "EXPLORE"
                         g_chains[b] = None
@@ -468,7 +717,6 @@ class UniTrainer:
                             h_goal[b] = 0.0
                             tot_g_att += 1
 
-                # 2. Neural Forward Pass: autonomous UniNet for all B + room-invariant NeuralGoalPolicy for GOAL bodies!
                 with torch.no_grad():
                     self.net.eval()
                     out = self.net(
@@ -482,7 +730,6 @@ class UniTrainer:
                     pr_b = torch.sigmoid(out["btn_logits"]).cpu().numpy() if nb > 0 else np.zeros((B, 0), dtype=np.float32)
                     ve_np = out["v_ext"].cpu().numpy()
                     vi_np = out["v_int"].cpu().numpy()
-                    z_now = self.net.encode_wm_target(obs["cls"], obs["p"], self.cls_mean)
 
                     g_idxs = np.flatnonzero(has_goal_np > 0.5)
                     if len(g_idxs) > 0:
@@ -495,7 +742,6 @@ class UniTrainer:
                         if nb > 0:
                             pr_b[g_idxs] = torch.sigmoid(out_g["btn_logits"]).cpu().numpy()
 
-                # Sample actions (initial smooth babble for first babble_ticks -> 100% neural UniNet after!)
                 can_h = (~first) & (prev_cell != self.still_id)
                 cells = np.zeros(B, dtype=np.uint8)
                 held = np.zeros(B, dtype=bool)
@@ -548,16 +794,10 @@ class UniTrainer:
                             if g_mode[b] != "EXPLORE":
                                 btns_raw[b] = ((self.rng.random(nb) < pr_b[b]) & self.allowed).astype(np.uint8)
 
-                btns_exec = btns_raw.copy()
-                if nb > 0:
+                btn_free = (hold_len < 4) & self.allowed
+                btns_exec = btns_raw & btn_free
+                if nb > 0 and self.allowed[self.idx_a]:
                     for b in range(B):
-                        for j in range(nb):
-                            if btns_exec[b, j]:
-                                hold_len[b, j] += 1
-                                if hold_len[b, j] > 4:
-                                    btns_exec[b, j] = 0
-                            else:
-                                hold_len[b, j] = 0
                         is_txt = bool(hv["text_box"][b])
                         is_fade = bool(obs["is_fade"][b])
                         is_mod = is_txt or ((float(obs["sim4"][b]) > 0.988) and (float(obs["depth_mot"][b]) < 0.025) and (not is_fade))
@@ -565,13 +805,17 @@ class UniTrainer:
                         if is_txt:
                             post_txt_cd[b] = 20
                             if t_tick % 3 == 0:
+                                btn_free[b, self.idx_a] = False
                                 btns_exec[b, self.idx_a] = 1
                         else:
                             if post_txt_cd[b] > 0:
                                 post_txt_cd[b] -= 1
+                                btn_free[b, self.idx_a] = False
                                 btns_exec[b, self.idx_a] = 0
                             elif still_age[b] >= 12 and (t_tick % 4 == 0):
+                                btn_free[b, self.idx_a] = False
                                 btns_exec[b, self.idx_a] = 1
+                hold_len[:] = np.where(btns_exec, hold_len + 1, 0)
                 pad = np.concatenate([cells[:, None], btns_exec], axis=1).astype(np.uint8)
 
                 # Compute exact old log-probs for Asymmetric-Mask PPO (strictly on-policy for has_goal==0 post-babble!)
@@ -579,7 +823,7 @@ class UniTrainer:
                     c_at = torch.as_tensor(cells, device=self.device, dtype=torch.long)
                     h_at = torch.as_tensor(held.astype(np.float32), device=self.device)
                     ch_at = torch.as_tensor(can_h.astype(np.float32), device=self.device)
-                    b_at = torch.as_tensor(btns_raw.astype(np.float32), device=self.device)
+                    b_at = torch.as_tensor(btns_exec, dtype=torch.float32, device=self.device)
                     lp_s_now = F.log_softmax(out["stick_logits"].float(), dim=-1)
                     lp_c_now = lp_s_now.gather(1, c_at.unsqueeze(1)).squeeze(1)
                     lp_h_now = -F.binary_cross_entropy_with_logits(out["hold_logit"].float(), h_at, reduction="none") * ch_at
@@ -595,112 +839,12 @@ class UniTrainer:
                         device=self.device,
                     )
 
-                # 3. Universal Pure-Pixel Outcome & Novelty Accounting (ZERO SM64 heuristics!)
-                p_cpu = obs["p"].cpu().numpy()
-                cls_cpu = obs["cls"].cpu().numpy()
-                dep_cpu = obs["depth_map"].cpu().numpy()
-                draw_cpu = obs["depth_raw"].half().cpu().numpy()
-
-                r_ext = np.zeros(B, dtype=np.float32)
-                r_int = np.zeros(B, dtype=np.float32)
-                diag_now = self.diag_fn() if self.diag_fn is not None else {}
-
-                z_now_np = z_now.cpu().numpy()
                 for b in range(B):
-                    ep_ticks[b] += 1
-                    is_fade = bool(obs["is_fade"][b])
-                    obj_b = float(hv["obj_pos"][b])
-                    prog_b = float(hv["prog_pos"][b])
-                    hurt_b = float(hv["hurt"][b]) > 0.0
-                    dead_b = bool(hv["dead"][b])
-                    sim4_b = float(obs["sim4"][b])
-                    clean_b = (not is_fade) and (not hurt_b) and (not dead_b)
+                    clean = not (obs["is_fade"][b] or hv["hurt"][b] > 0 or hv["dead"][b])
+                    traces[b].append(p_cpu[b], cls_cpu[b], dep_cpu[b], draw_cpu[b], pad[b].copy(), 0.0, clean)
 
-                    # Universal non-hazard, non-backtrack global visual scene-cut detector (0 on BallToss; +1 per room/level!)
-                    if hurt_b or dead_b:
-                        recent_haz[b] = 40
-                    elif recent_haz[b] > 0:
-                        recent_haz[b] -= 1
-
-                    scene_cut_fwd = False
-                    if is_fade:
-                        if not in_fade[b]:
-                            in_fade[b] = True
-                            pre_fade_cls[b] = cls_u[b]
-                        post_fade_wait[b] = 0
-                    elif in_fade[b]:
-                        post_fade_wait[b] += 1
-                        if post_fade_wait[b] >= 5:
-                            in_fade[b] = False
-                            post_fade_wait[b] = 0
-                            if recent_haz[b] == 0 and float(pre_fade_cls[b] @ cls_u[b]) < 0.58:
-                                max_prev_sim = 0.0
-                                if len(traces[b]) >= 30:
-                                    prev_c = np.stack(traces[b].cls[:-20:2], 0).astype(np.float32) - cls_m_np.reshape(1, -1)
-                                    prev_u = prev_c / np.linalg.norm(prev_c, axis=-1, keepdims=True).clip(1e-6, None)
-                                    max_prev_sim = float(np.max(prev_u @ cls_u[b]))
-                                if max_prev_sim >= 0.62:
-                                    cut_depth[b] = max(0, cut_depth[b] - 1)
-                                else:
-                                    cut_depth[b] += 1
-                                    scene_cut_fwd = True
-
-                    out_step = 20.0 * obj_b + 1.0 * prog_b
-                    ep_outcome[b] += out_step
-                    traces[b].append(p_cpu[b], cls_cpu[b], dep_cpu[b], draw_cpu[b], pad[b].copy(), out_step, clean_b)
-
-                    # Universal Agent57 / NGU Episodic x Lifelong Visual Novelty (strictly motion-gated & clean!)
-                    is_new_cl, cl_cnt = False, 999
-                    r_ep = 0.0
-                    if clean_b and sim4_b < 0.95 and ep_ticks[b] >= 5:
-                        r_ep = ep_nov[b].query_and_add(cls_u[b], z_np=z_now_np[b], add=(ep_ticks[b] % 2 == 0))
-                        _, is_new_cl, cl_cnt = self.frontiers.clusters.query_and_update(cls_u[b], update=True)
-
-                    r_ext[b] = out_step + (1.5 if scene_cut_fwd else 0.0) - (0.6 if hurt_b else 0.0) - (1.5 if dead_b else 0.0)
-                    r_life_mod = 1.0 + min(2.0, 2.0 / float(np.sqrt(max(1, cl_cnt))))
-                    r_int[b] = (0.16 * r_ep * r_life_mod) if (clean_b and sim4_b < 0.95 and ep_ticks[b] >= 5) else 0.0
-
-                    # Universal Frontier Capture (immediate on real outcome or forward scene-cut; rate-limited otherwise!)
-                    should_add = (t_tick >= 60) and len(traces[b]) >= 20 and (
-                        scene_cut_fwd
-                        or (out_step > 0.0 and ep_ticks[b] - last_front_t[b] >= 25)
-                        or (clean_b and is_new_cl and ep_ticks[b] - last_front_t[b] >= 25)
-                    )
-                    if should_add:
-                        arr = traces[b].arrays()
-                        st_s = max(2, len(arr["p"]) // 160) if len(arr["p"]) > 80 else 1
-                        p_t = torch.from_numpy(arr["p"][::st_s]).to(self.device)
-                        d_t = torch.from_numpy(arr["d_raw"][::st_s]).to(self.device)
-                        d_meta = diag_now.get(b, {}) if isinstance(diag_now, dict) else {}
-                        fid_new, is_new_f = self.frontiers.add_or_update(
-                            p_t, d_t, arr["cls"][::st_s], frs[b],
-                            outcome_val=float(ep_outcome[b]),
-                            patch_mean=self.patch_mean, cls_mean=cls_m_np,
-                            parent_fid=int(g_fid[b]) if g_fid[b] > 0 else None,
-                            diag_meta=d_meta,
-                            cut_depth=int(cut_depth[b]),
-                        )
-                        last_front_t[b] = ep_ticks[b]
-                        # Compile real outcome gains OR genuine forward scene-cut breakthroughs (cut_depth >= 1)!
-                        if t_tick > self.babble_ticks and fid_new is not None:
-                            if out_step > 0.0 or scene_cut_fwd or (is_new_f and int(cut_depth[b]) >= 1):
-                                q_w = 2.5 + 1.5 * float(cut_depth[b]) + float(np.log1p(max(0.0, ep_outcome[b])))
-                                _compile_trace(b, quality=q_w)
-
-                    if is_new_cl or out_step > 0.0 or g_mode[b] == "GOAL":
-                        last_novel_t[b] = ep_ticks[b]
-
-                    if hurt_b or dead_b:
-                        if g_fid[b] > 0:
-                            self.frontiers.record_fail(int(g_fid[b]))
-
-                    # Universal adaptive episode horizon: restart stalled GOAL bodies after 26s of zero novelty/outcome,
-                    # while keeping active novel exploration alive up to full ep_len!
-                    stalled_goal = (b < self.n_goal) and (t_tick > self.babble_ticks) and (g_mode[b] != "GOAL") and (ep_ticks[b] - last_novel_t[b] >= 260)
-                    if ep_ticks[b] >= self.ep_len or stalled_goal:
-                        restart_mask[b] = True
-
-                # Record transition for World Model + Asymmetric-Mask PPO (dp computed on-the-fly to halve VRAM!)
+                r_hidden.append(h_next.clone())
+                r_dp.append(obs["dp"])
                 r_p.append(obs["p"].clone())
                 r_cls.append(obs["cls"].clone())
                 r_dep.append(obs["depth_map"].clone())
@@ -708,15 +852,13 @@ class UniTrainer:
                 r_cell.append(torch.from_numpy(cells.astype(np.int64)).to(self.device))
                 r_held.append(torch.from_numpy(held.astype(np.float32)).to(self.device))
                 r_canh.append(torch.from_numpy(can_h.astype(np.float32)).to(self.device))
-                r_btn.append(torch.from_numpy(btns_raw.astype(np.float32)).to(self.device))
+                r_btn.append(b_at)
+                r_btn_free.append(torch.from_numpy(btn_free).to(self.device))
                 r_lpm.append(old_lpm_now)
                 r_lpb.append(old_lpb_now)
                 r_onp.append(on_pol_now)
                 r_ve.append(ve_np)
                 r_vi.append(vi_np)
-                r_rext.append(r_ext)
-                r_rint.append(r_int)
-                r_done.append(first | restart_mask)
                 r_z.append(z_now.clone())
 
                 h_all = h_next
@@ -730,159 +872,7 @@ class UniTrainer:
                     pending_first |= restart_mask
                 frs = self.env.step(pad).copy()
 
-                # 4. Unified Learning Update every T_ROLL ticks (World Model + Empowerment + Online HER + AWR + Stratified Compile!)
-                if len(r_p) >= T_ROLL:
-                    with torch.no_grad():
-                        obs_last = self.eye.encode_static(frs)
-                        z_last = self.net.encode_wm_target(obs_last["cls"], obs_last["p"], self.cls_mean)
-                        d_n = obs_last["depth_n"]
-                        gx = F.pad(d_n[:, :, 1:] - d_n[:, :, :-1], (0, 1))
-                        gy = F.pad(d_n[:, 1:, :] - d_n[:, :-1, :], (0, 0, 0, 1))
-                        dm_l = torch.stack([d_n, gx, gy, torch.zeros_like(d_n)], dim=1).half()
-                        out_l = self.net(
-                            obs_last["p"], torch.zeros_like(obs_last["p"]), obs_last["cls"], dm_l, h_all,
-                            prev_act=torch.as_tensor(prev_act, device=self.device, dtype=torch.float32),
-                            beta=beta_t,
-                        )
-                        lv_e = out_l["v_ext"].cpu().numpy()
-                        lv_i = out_l["v_int"].cpu().numpy()
-
-                    # Compute causal multi-step (k=3 tick = 0.3s) latent delta dz_true across rollout!
-                    z_seq = torch.stack(r_z + [z_last], dim=1)  # (B, T+1, wm_tgt_dim)
-                    k_wm = 3
-                    idx_fut = torch.arange(T_ROLL, device=self.device) + k_wm
-                    idx_fut = idx_fut.clamp_max(T_ROLL)
-                    dz_true = z_seq[:, idx_fut] - z_seq[:, :T_ROLL]
-                    dn_arr = np.stack(r_done, 0)  # (T, B)
-                    # Mask out transitions crossing a reset within k_wm steps
-                    dn_k = dn_arr.copy()
-                    for kk in range(1, k_wm):
-                        dn_k[:-kk] |= dn_arr[kk:]
-                    valid_wm = torch.from_numpy((~dn_k.T).copy()).to(self.device)
-
-                    p_stack = torch.stack(r_p, 1)  # (B, T, 300, 768) fp16
-                    dp_stack = torch.zeros_like(p_stack)
-                    dp_stack[:, 1:] = p_stack[:, 1:] - p_stack[:, :-1]
-
-                    # Compute live Action-Effect Empowerment emp_t from current WM before updating!
-                    with torch.no_grad():
-                        self.net.eval()
-                        h_tmp = roll_h0.clone()
-                        h_for_emp = []
-                        for tt in range(T_ROLL):
-                            if tt > 0:
-                                h_tmp = torch.where(
-                                    torch.from_numpy(dn_arr[tt - 1]).to(self.device).unsqueeze(-1),
-                                    torch.zeros_like(h_tmp), h_tmp,
-                                )
-                            o_t = self.net(
-                                p_stack[:, tt], dp_stack[:, tt], r_cls[tt], r_dep[tt], h_tmp,
-                                prev_act=r_pa[tt], beta=beta_t,
-                            )
-                            h_tmp = o_t["h_next"]
-                            h_for_emp.append(h_tmp)
-                        h_emp_seq = torch.stack(h_for_emp, dim=1)
-                        _, emp_t, _ = compute_wm_loss(
-                            self.net, h_emp_seq,
-                            torch.stack(r_cell, 1), torch.stack(r_btn, 1),
-                            dz_true, torch.from_numpy(np.stack(r_rext, 0).T.copy()).to(self.device),
-                            valid_wm,
-                        )
-                    emp_np = emp_t.cpu().numpy().T  # (T, B)
-
-                    re_arr = np.stack(r_rext, 0)
-                    ri_arr = np.stack(r_rint, 0) + 0.25 * emp_np  # Universal Novelty + Causal Empowerment!
-                    ve_arr = np.stack(r_ve, 0)
-                    vi_arr = np.stack(r_vi, 0)
-                    adv_e, ret_e = _compute_gae(re_arr, ve_arr, dn_arr, lv_e, gamma=0.992, lam=0.95)
-                    adv_i, ret_i = _compute_gae(ri_arr, vi_arr, dn_arr, lv_i, gamma=0.975, lam=0.95)
-                    adv_tot = adv_e + beta_all.reshape(1, B) * adv_i
-
-                    roll_dict = {
-                        "p": p_stack,
-                        "dp": dp_stack,
-                        "cls": torch.stack(r_cls, 1),
-                        "dep": torch.stack(r_dep, 1),
-                        "prev_act": torch.stack(r_pa, 1),
-                        "cell": torch.stack(r_cell, 1),
-                        "held": torch.stack(r_held, 1),
-                        "can_hold": torch.stack(r_canh, 1),
-                        "btn": torch.stack(r_btn, 1),
-                        "old_lp_move": torch.stack(r_lpm, 1),
-                        "old_lp_btn": torch.stack(r_lpb, 1),
-                        "on_pol": torch.stack(r_onp, 1),
-                        "adv": torch.from_numpy(adv_tot.T.copy()).to(self.device),
-                        "ret_ext": torch.from_numpy(ret_e.T.copy()).to(self.device),
-                        "ret_int": torch.from_numpy(ret_i.T.copy()).to(self.device),
-                        "done": torch.from_numpy(dn_arr.T.copy()).to(self.device),
-                        "beta": beta_t.unsqueeze(1).expand(B, T_ROLL),
-                        "h0": roll_h0,
-                    }
-
-                    self.net.train()
-                    # (a) Joint Asymmetric-Mask PPO + Latent Forward World Model (micro-batched <=8 bodies for low VRAM!)
-                    mb = min(B, 8)
-                    re_t_full = torch.from_numpy(re_arr.T.copy()).to(self.device)
-                    for _ in range(2):
-                        for s0 in range(0, B, mb):
-                            s1 = min(B, s0 + mb)
-                            sub = {k: v[s0:s1] for k, v in roll_dict.items()}
-                            self.opt.zero_grad(set_to_none=True)
-                            l_awr, h_seq_tr, last_awr_st = compute_awr_rl_loss(
-                                self.net, self.ema, sub, self.allowed_t, clip_eps=0.2, ent_coef=0.020, kl_coef=0.015
-                            )
-                            l_wm, _, last_wm_st = compute_wm_loss(
-                                self.net, h_seq_tr, sub["cell"], sub["btn"],
-                                dz_true[s0:s1], re_t_full[s0:s1], valid_wm[s0:s1],
-                            )
-                            (l_awr + 0.5 * l_wm).backward()
-                            torch.nn.utils.clip_grad_norm_(self.net.parameters(), 2.0)
-                            self.opt.step()
-
-                    # Also commit live partial traces into OnlineHerBuffer every 4 updates so HER learns within ~15s!
-                    if n_updates % 4 == 0:
-                        for b in range(B):
-                            if len(traces[b]) >= 24:
-                                arr_b = traces[b].tail(64)
-                                self.her_buf.add_episode(
-                                    arr_b["p"], arr_b["cls"], arr_b["dep"],
-                                    arr_b["d_raw"], arr_b["pad"], arr_b["out"],
-                                )
-
-                    # (b) Online Progress-Weighted HER updates on room-invariant NeuralGoalPolicy (fast lr=1e-3, 6 steps!)
-                    if len(self.her_buf) >= 4:
-                        for _ in range(6):
-                            hb = self.her_buf.sample_batch(12, cls_m_np, self.rng, self.device)
-                            if hb is not None:
-                                self.opt_goal.zero_grad(set_to_none=True)
-                                l_her, last_her_st = compute_online_her_loss(
-                                    self.net, hb, self.patch_mean, self.allowed_t
-                                )
-                                l_her.backward()
-                                torch.nn.utils.clip_grad_norm_(self.net.goal_net.parameters(), 2.0)
-                                self.opt_goal.step()
-
-                    # (c) Zero-Forgetting Scene-Stratified Compilation into autonomous mode (has_goal=0)
-                    if self.replay.total_chunks() >= 8:
-                        for _ in range(2):
-                            cb = self.replay.sample_batch(12, self.rng, self.device)
-                            if cb is not None:
-                                self.opt.zero_grad(set_to_none=True)
-                                l_cmp, _ = compute_stratified_compile_loss(self.net, cb, self.allowed_t)
-                                l_cmp.backward()
-                                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 2.0)
-                                self.opt.step()
-
-                    update_ema(self.ema, self.net, tau=0.04)
-                    n_updates += 1
-
-                    r_p.clear(); r_cls.clear(); r_dep.clear(); r_pa.clear()
-                    r_cell.clear(); r_held.clear(); r_canh.clear(); r_btn.clear()
-                    r_lpm.clear(); r_lpb.clear(); r_onp.clear()
-                    r_ve.clear(); r_vi.clear(); r_rext.clear(); r_rint.clear(); r_done.clear(); r_z.clear()
-                    roll_h0 = h_all.detach().clone()
-
-                # 5. Periodic logging & frozen eval
+                # Periodic logging and frozen evaluation
                 now = time.perf_counter()
                 if now - last_log_t >= 20.0:
                     last_log_t = now
@@ -893,7 +883,8 @@ class UniTrainer:
                         f"[uni:{self.game} m={el_m:4.1f} u={n_updates:4d}] "
                         f"wm={last_wm_st['wm_loss']:.3f} emp={last_wm_st['emp_mean']:.3f} "
                         f"her(acc={last_her_st['her_acc']:.2f} cos={last_her_st['her_cos']:.2f} arr={tot_g_arr}/{tot_g_att}) "
-                        f"front(F={fsum['n_frontiers']} C={fsum['n_clusters']} vlm={fsum['vlm_calls']}/{fsum['vlm_agreed']}) "
+                        f"front(F={fsum['n_frontiers']} C={fsum['n_clusters']} calls={fsum['vlm_calls']} "
+                        f"errors={fsum['vlm_errors']} agreed={fsum['vlm_agreed']}) "
                         f"rep={rstat}",
                         flush=True,
                     )
@@ -908,10 +899,7 @@ class UniTrainer:
                     (self.out_dir / "frontier_summary.json").write_text(json.dumps(self.frontiers.summary(), indent=2))
                     ev = self.eval_fn(self.out_dir / "latest.pt", tag)
                     eval_log.append(ev)
-                    sc = float(ev.get("score", ev.get("px_score", 0.0)))
-                    if sc >= best_eval_score:
-                        best_eval_score = sc
-                        self.save_ckpt(self.out_dir / "best.pt", self.ema)
+                    best_eval_score = self._promote(ev, best_eval_score)
                     with open(self.out_dir / "eval_log.jsonl", "a") as ef:
                         ef.write(json.dumps(ev) + "\n")
                     print(f"  *** FROZEN EVAL [{tag}]: {ev}", flush=True)
@@ -923,9 +911,7 @@ class UniTrainer:
         fin = self.eval_fn(self.out_dir / "latest.pt", "final") if self.eval_fn is not None else {}
         if fin:
             eval_log.append(fin)
-            sc = float(fin.get("score", fin.get("px_score", 0.0)))
-            if sc >= best_eval_score:
-                self.save_ckpt(self.out_dir / "best.pt", self.ema)
+            self._promote(fin, best_eval_score)
             with open(self.out_dir / "eval_log.jsonl", "a") as ef:
                 ef.write(json.dumps(fin) + "\n")
             print(f"\n=== FINAL FROZEN EVAL: {fin} ===", flush=True)

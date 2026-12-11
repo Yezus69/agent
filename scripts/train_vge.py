@@ -317,7 +317,7 @@ def main():
     start_room_cls = start_room_cls / max(1e-6, float(np.linalg.norm(start_room_cls)))
 
     vlm_url = None if args.no_vlm else args.vlm_url
-    manual_goal = str(cfg.get("manual", cfg.get("goal", "Enter Peach's Castle, jump into paintings, climb to the summit, defeat bosses, and collect Power Stars.")))[:400]
+    manual_goal = cfg["brief"]
     archive = FrontierArchive(
         dev,
         max_entries=48,

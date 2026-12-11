@@ -8,17 +8,16 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 
 from couch.brain.vge.field import extract_keyframe_chain
 
 
 def _encode_cropped_jpg(frame_rgb: np.ndarray, crop_top_frac: float = 0.24) -> str:
-    """HUD-cropped JPEG (removes top 24% counters to prevent coin-counter VLM shortcuts!)."""
-    h = frame_rgb.shape[0]
-    y0 = int(round(h * crop_top_frac))
-    im = Image.fromarray(frame_rgb[y0:]).resize((256, 144), Image.BILINEAR)
+    frames = frame_rgb[None] if frame_rgb.ndim == 3 else frame_rgb
+    y0 = int(round(frames.shape[1] * crop_top_frac))
+    row = np.concatenate(frames[:, y0:], axis=1)
+    im = Image.fromarray(row).resize((256 * len(frames), 144), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=80)
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -31,19 +30,21 @@ def _query_vlm_pair(
     b64_b: str,
     manual_goal: str,
     timeout: float = 12.0,
-) -> int:
-    """Ask local GPU-2 VLM which HUD-cropped scene is closer to winning (returns +1 for A, -1 for B, 0 unsure)."""
+) -> int | None:
     prompt = (
-        f"Game goal: {manual_goal}\n"
-        "Compare Image A (first) vs Image B (second). Top HUD counters are cropped out.\n"
-        "Which scene shows deeper real progress toward the objective (inside the course, higher up/further along, "
-        "closer to the boss/goal — NOT swimming in water, facing a blank wall, stuck in a starting lobby, or slipping on a steep grass hill)?\n"
-        'Reply ONLY with JSON: {"winner": "A"} or {"winner": "B"} or {"winner": "TIE"}.'
+        f"{manual_goal}\n\n"
+        "Compare attempts A (first image) and B (second image) from the player's own experience. "
+        "Each image shows a single view or consecutive views ordered left to right. "
+        "For each attempt briefly describe what changed from its first to its last view. "
+        "Which ending gives the player better access to the objective or achieves more of it? "
+        "Use only the brief and visible evidence. Ignore camera changes or motion that reverses. "
+        "If neither has an advantage, choose TIE.\n"
+        'Return JSON only, with winner A, B or TIE. Format {"a":"change","b":"change","winner":"..."}.'
     )
     payload = {
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 32,
+        "max_tokens": 128,
         "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
             {
@@ -66,14 +67,38 @@ def _query_vlm_pair(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
-        txt = str(raw["choices"][0]["message"].get("content", "")).strip().upper()
-        if '"A"' in txt or "'A'" in txt or txt.endswith("A"):
-            return 1
-        if '"B"' in txt or "'B'" in txt or txt.endswith("B"):
-            return -1
-    except Exception:
-        pass
-    return 0
+        text = raw["choices"][0]["message"]["content"].strip()
+        result = json.loads(text.removeprefix("```json").removeprefix("```").removesuffix("```"))
+        return {"A": 1, "B": -1, "TIE": 0}[result["winner"]]
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
+def compare_frontiers(archive, pair):
+    fa, ba, fb, bb = pair
+    votes = []
+    for left, right in ((ba, bb), (bb, ba)):
+        if archive._stop:
+            return
+        vote = _query_vlm_pair(archive.vlm_url, archive.vlm_model, left, right, archive.manual_goal)
+        archive._vlm_calls += 1
+        if vote is None:
+            archive._vlm_errors += 1
+            return
+        votes.append(vote)
+    with archive._lock:
+        a, b = archive.entries.get(fa), archive.entries.get(fb)
+        if a is None or b is None or a.b64_crop != ba or b.b64_crop != bb:
+            return
+        a.vlm_matches += 1
+        b.vlm_matches += 1
+        if not votes[0] or votes[0] != -votes[1]:
+            return
+        archive._vlm_agreed += 1
+        expected = 1.0 / (1.0 + np.exp(np.clip(b.vlm_elo - a.vlm_elo, -6.0, 6.0)))
+        delta = 0.45 * (float(votes[0] > 0) - expected)
+        a.vlm_elo = float(np.clip(a.vlm_elo + delta, -4.0, 4.0))
+        b.vlm_elo = float(np.clip(b.vlm_elo - delta, -4.0, 4.0))
 
 
 class LifelongVisualIndex:
@@ -152,7 +177,7 @@ class FrontierArchive:
         merge_sim: float = 0.74,
         vlm_url: str | None = None,
         vlm_model: str = "Qwen/Qwen4-35B-A3B-FP8",
-        manual_goal: str = "Explore Peach's Castle, enter paintings into courses, climb to the summit, defeat bosses, and collect Power Stars.",
+        manual_goal: str = "Maximize game progress and score.",
     ):
         self.device = torch.device(device)
         self.max_entries = int(max_entries)
@@ -168,6 +193,7 @@ class FrontierArchive:
         self._lock = threading.Lock()
         self._stop = False
         self._vlm_calls = 0
+        self._vlm_errors = 0
         self._vlm_agreed = 0
         self._vlm_thread: threading.Thread | None = None
         if self.vlm_url:
@@ -202,31 +228,7 @@ class FrontierArchive:
             if pair is None:
                 time.sleep(1.0)
                 continue
-            fa, ba, fb, bb = pair
-            w1 = _query_vlm_pair(self.vlm_url, self.vlm_model, ba, bb, self.manual_goal)
-            if self._stop:
-                break
-            w2 = _query_vlm_pair(self.vlm_url, self.vlm_model, bb, ba, self.manual_goal)
-            self._vlm_calls += 2
-            # Strict both-order agreement (eliminates VLM position bias!)
-            if w1 != 0 and w1 == -w2:
-                self._vlm_agreed += 1
-                with self._lock:
-                    if fa in self.entries and fb in self.entries:
-                        ea, eb = self.entries[fa], self.entries[fb]
-                        p_a = 1.0 / (1.0 + np.exp(np.clip(eb.vlm_elo - ea.vlm_elo, -6.0, 6.0)))
-                        s_a = 1.0 if w1 > 0 else 0.0
-                        k_lr = 0.45
-                        ea.vlm_elo = float(np.clip(ea.vlm_elo + k_lr * (s_a - p_a), -4.0, 4.0))
-                        eb.vlm_elo = float(np.clip(eb.vlm_elo + k_lr * ((1.0 - s_a) - (1.0 - p_a)), -4.0, 4.0))
-                        ea.vlm_matches += 1
-                        eb.vlm_matches += 1
-            else:
-                with self._lock:
-                    if fa in self.entries:
-                        self.entries[fa].vlm_matches += 1
-                    if fb in self.entries:
-                        self.entries[fb].vlm_matches += 1
+            compare_frontiers(self, pair)
             time.sleep(0.25)
 
     def add_or_update(
@@ -542,6 +544,7 @@ class FrontierArchive:
                 "n_rooms": self.rooms.n,
                 "n_clusters": self.clusters.n,
                 "vlm_calls": self._vlm_calls,
+                "vlm_errors": self._vlm_errors,
                 "vlm_agreed": self._vlm_agreed,
                 "top": top,
             }

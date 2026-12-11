@@ -1,4 +1,50 @@
-# Current State & Handoff (2026-12-06 — `VGE` Sealed RT Bob-omb Battlefield Phase Transition `R1089` + 100% Universal Zero-Heuristic `UniAgent` BallToss & Pure-Neural HER Proof `R1090`, `H1–H7` & `D087` Strict)
+# State on December 11, 2026
+
+**Zero stars in the new SM64 comparison.** A saved controller uses feedback to reach the castle on some starts. The ability to reproduce a useful outcome farther into the game remains open. Earlier work recorded a different star on a save and a frozen test with 23/24 course entries and no Summit stars ([history](../lab/results.jsonl#L424), [R1028](../lab/results.jsonl#L1029)).
+
+## What changed when the screen stopped controlling the pad
+
+[Design](../runs/lab/F1-feedback/20261211/design.txt) · [per-run checks](../runs/lab/F1-feedback/20261211/summary.json) · [side by side examples from the controller](../runs/lab/F1-feedback/20261211/training_views.jpg)
+
+Frozen VGE v9, seed 681213, 12 starts per condition, 120 seconds each at 10 Hz. As in R1089, the adapter handled the opening menus and applied 15–25 random pad ticks before warmup. No placement, restores, or LLM calls. This tests the deployed controller including its existing button overrides. The new UniTrainer changes were absent from these weights.
+
+| Condition and film | Castle | Bob-omb Battlefield | Stars | Frame to pad p50 / p95 / p99, ms |
+|---|---:|---:|---:|---:|
+| [Start](../runs/lab/F1-feedback/20261211/start/sheet.jpg) | 0/12 | 0/12 | 0 | 46.93 / 52.18 / 53.82 |
+| [Trained u0729](../runs/lab/F1-feedback/20261211/trained/sheet.jpg) | 4/12 | 0/12 | 0 | 46.85 / 51.75 / 53.33 |
+| [Same pads reassigned across starts](../runs/lab/F1-feedback/20261211/matched2/sheet.jpg) | 0/12 | 0/12 | 0 | 46.35 / 51.49 / 53.28 |
+
+The control reran inference and discarded its output. Each game received the recorded sequence from the previous body, wrapping at zero. All 14,400 pad decisions matched that reassignment. Starting positions, facings, camera yaw and actions agreed for all 12. Each condition had 24 late decisions during warmup and zero during measured play. The earlier replay without inference had nine camera mismatches and zero entries. The first timed repeat was interrupted before producing a tape. All artifacts remain under [F1-feedback](../runs/lab/F1-feedback/20261211/). This is a small test on one seed group. No retention or transfer claim follows.
+
+Use the same `scripts/gate.py run` command with a fresh output directory and `--shifted-replay <original-run-directory>` to repeat the control. The original run metadata records the command and checkpoint hash. The working tree included pre-existing adapter, HUD, config and eye changes. The [source snapshot](../runs/lab/F1-feedback/20261211/source/) preserves that context.
+
+## Why the teacher cannot certify its own progress
+
+Today's [teacher film](../runs/lab/N1-nova/falsifier21c_1/sheet.jpg) shows repeated slides back beside the same sign. [Gemma's log](../runs/lab/N1-nova/falsifier21c_1/teacher_log.jsonl#L15) raises progress from 48 to 96 over 14 calls to the same target. Its own input reports a stall at call 20. R957 recorded an earlier failure where 186 of 187 arrivals led to a slide.
+
+The VGE and Uni launchers looked up nonexistent manual keys and fell back to a hardcoded sentence. Both now send the configured brief. Uni supplies three chronological frames from its own play to the asynchronous local teacher. The teacher compares visible changes in both presentation orders and affects where to explore. Its preference no longer directly increases the weight of a replayed success. Visual scene cuts and HUD readings remain fallible.
+
+In a [small check on additional clips](../runs/lab/F1-feedback/20261211/checks_held.jpg), [Qwen4's replies](../runs/lab/F1-feedback/20261211/manual_held.json) preferred entering over missing the door in both orders. When the alternative was the **same entry played backward**, Qwen4 preferred the backward sequence in both orders. On two stalled sequences it gave inconsistent answers. The reversed sequence was a diagnostic only. The six calls followed twelve development calls on separate clips. All were local. Agreement under swapping can catch order bias and still accept a mistake.
+
+## Correction to R1090
+
+The local two-ball paddle simulator is an unpaced diagnostic. [Comma's challenge](https://blog.comma.ai/balltoss/) used three physical arms in 4.5-minute sessions. No run on the rig took place. On [32 fresh simulated starts](../runs/lab/F1-feedback/20261211/paddles/results.json), seed 681214, 400 ticks each, the old final Uni weights averaged 149.64, their shifted pad sequences 115.14, starting weights 108.63, shifted starting pads 109.11, and a fixed forward stick 23.90. [Film rows](../runs/lab/F1-feedback/20261211/paddles/sheet.jpg) show start, shifted start, final, shifted final and constant on the first arena.
+
+R1090 selected checkpoints with internal score, violating H1. The final and selected model tensors happened to be identical. The old visible meter saturated near 127 points. The new meter has capacity for the full 400-tick episode and only pixel scores can promote a checkpoint. The new training loop credits changes to the preceding action, isolates resets, uses the actual motion inputs and executed buttons, and masks forced button decisions. These repairs have no demonstrated frozen SM64 gain yet.
+
+## Integration check
+
+The first one-minute Uni training job saved its final weights, but the Qwen server received SIGTERM and the evaluation was interrupted. Its call counter included failed requests. The comparison worker now distinguishes failed calls from ties and ignores replies about replaced frames. The [retry](../runs/lab/F1-feedback/20261211/retry.log) ran 8 SM64 games for 30 seconds of training, seed 681216. The local server logged 30 training requests after warmup. The [summary](../runs/lab/F1-feedback/20261211/retry/frontier_summary.json) captured 29 returns including one error, and 4 pairs with consistent preferences. The [unpaced final check](../runs/lab/F1-feedback/20261211/retry/eval_final_frozen.jpg) had 0/4 castle entries. One game reached the approach and then fell into water. There were zero paid calls per body-hour and zero API cost across these runs.
+
+The separate uncommitted Nova scripts were left alone. Their trainer also pairs pre-action observations with actions and includes save-based selection. Keep telemetry-selected episodes out of training.
+
+## Next experiment
+
+On natural repeat visits, randomize between a proposed action sequence and an alternative. Compare the probability of a specific visible outcome that persists after the sequence ends. Withhold both the proposal and the teacher's previous score from the judge. Check reversed and stalled clips before trusting that judge. Freeze the shared weights and compare against the parent on fresh starts, including earlier skills and the next objective. Count opportunities and successes separately. The distinction matters because earlier randomized interventions improved movement while the effect on task progress remained uncertain ([R1061](../lab/results.jsonl#L1062)).
+
+---
+
+# Historical report from December 6, 2026
 
 ## Result first
 
