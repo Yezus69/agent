@@ -105,3 +105,36 @@ def test_next_intervention_never_leaks_into_visual_return(tmp_path):
     trial.gate[0] = -1
     with pytest.raises(ValueError, match="missing"):
         examples(pack, trial, [0])
+
+
+def test_support_separates_known_starts_from_other_views():
+    from scripts.learn_continuations import support_region
+
+    starts = torch.tensor([[1., 0.], [.96, .28]])
+    other = torch.tensor([[.28, .96], [-1., 0.]])
+    axis, radius = support_region(starts, other)
+    assert (1 - starts @ axis <= radius).all()
+    assert (1 - other @ axis > radius).all()
+    with pytest.raises(ValueError):
+        support_region(starts[:1], starts[:1])
+
+
+def test_registration_is_independent_of_repeated_language_guesses():
+    from scripts.traverse import visual_identifier
+
+    used = {"Visual outcome 1", "An earlier name", "Visual outcome 3"}
+    new = visual_identifier(used)
+    assert new not in used
+    assert visual_identifier(used | {new}) != new
+
+
+def test_intervention_has_an_unmodified_control_and_stops_on_time():
+    from scripts.repair_motion import assign
+
+    base = np.tile([STICK["left"], 1, 0], (8, 1)).astype(np.uint8)
+    x, groups = assign(base, ["x", "y"], ["x", "y"], 3, 5, np.random.default_rng(4))
+    assert np.bincount(groups).tolist() == [5, 5, 5]
+    assert (x[:, groups == 0] == base[:, None]).all()
+    assert (x[3:] == base[3:, None]).all()
+    assert (x[:3, groups == 1, 1] == 0).all()
+    assert (x[:3, groups == 2, 2] == 1).all()

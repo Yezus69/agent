@@ -34,6 +34,14 @@ class Frontier:
     direction: int
 
 
+def visual_identifier(known):
+    """A language guess can be wrong or repeated. It must never identify a learned destination."""
+    i = 1
+    while f"Visual outcome {i}" in known:
+        i += 1
+    return f"Visual outcome {i}"
+
+
 def distinct(rows):
     """Keep the best place to switch from each attempted movement."""
     used = set()
@@ -170,30 +178,6 @@ class Traversal:
 
     def consolidate(self, frontier, folder):
         sample = frontier.source
-        i = int(np.flatnonzero(frontier.visits)[0])
-        last = sample.frames[0, i]
-        q = self.questions.brief + """
-Describe the physical change visible across the panels in chronological order. Include a short goal
-name and concrete visible evidence that differentiates the last situation from a failed attempt.
-No timing, controls or instructions. Never claim overall success without explicit visible proof.
-Return JSON only: {"task":"name","effect":"observed change","distractor":"insufficient evidence"}"""
-        sequence = []
-        path = sample.folder.parent
-        while (path / "plan.json").exists():
-            record = read(path / "plan.json")
-            item = record["selection"]
-            prior = Trial(record["trial"])
-            sequence.append(prior.frames[0, item["index"]])
-            if prior.folder == self.initial:
-                break
-            path = prior.folder.parent
-        sequence = list(reversed(sequence)) + [last]
-        indices = np.linspace(0, len(sequence)-1, min(9, len(sequence)), dtype=int)
-        name = self.questions.ask(folder / "name", panel([sequence[j] for j in indices]), q)
-        if not isinstance(name.get("task"), str) or not name["task"].strip():
-            return False
-        proof = dict(trial=str(sample.folder), ids=np.flatnonzero(frontier.visits).tolist(),
-                     until_arrival=True, criterion=name)
         history = self.parent.parent / "training.json"
         if history.exists():
             groups = read(history)["sources"]
@@ -201,12 +185,14 @@ Return JSON only: {"task":"name","effect":"observed change","distractor":"insuff
             groups = [[read(self.parent.parent / "source.json")]]
         else:
             groups = []
-        if name["task"] in [s[0]["criterion"]["task"] for s in groups] + [q["task"] for q in self.info["goals"]]:
-            return False
+        known = {s[0]["criterion"]["task"] for s in groups} | {q["task"] for q in self.info["goals"]}
+        name = visual_identifier(known)
+        proof = dict(trial=str(sample.folder), ids=np.flatnonzero(frontier.visits).tolist(),
+                     until_arrival=True, criterion={"task": name})
         write(folder / "source.json", proof)
         train(self.parent, [*groups, [proof]], folder / "frozen", device=self.device,
               seed=self.seed(), steps=self.args.steps)
-        return name["task"]
+        return name
 
     def verify(self, out, name, reference, initial):
         """Verify the compiled player from new launches before allowing it to teach the next cycle."""
@@ -240,7 +226,6 @@ Return JSON only: {"task":"name","effect":"observed change","distractor":"insuff
                 raise ValueError("starting trial used a different policy")
         else:
             initial = self.sample(out / "initial", self.parent)
-        self.initial = initial.folder
         valid = initial.gate >= 0
         if self.args.visits:
             valid &= np.asarray(read(self.args.visits)["visits"], dtype=bool)
@@ -250,7 +235,6 @@ Return JSON only: {"task":"name","effect":"observed change","distractor":"insuff
         for j in range(self.args.cycles):
             folder = out / f"cycle{j:03}"
             folder.mkdir()
-            self.initial = initial.folder
             result = self.cycle(folder, initial, valid)
             if not result or (out / "pause").exists():
                 break

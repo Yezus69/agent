@@ -21,6 +21,48 @@ class Visit(NamedTuple):
     target: torch.Tensor
     parent: int
     done: torch.Tensor
+    approach: torch.Tensor
+
+
+def support_region(success, earlier):
+    """Choose a cosine radius by separating successful starts from earlier views."""
+    if not len(earlier) or not len(success):
+        raise ValueError("need both successful and earlier views")
+    axis = F.normalize(success.mean(0), dim=0)
+    positive = 1 - success @ axis
+    negative = 1 - earlier @ axis
+    values = torch.cat((positive, negative)).unique(sorted=True)
+    if len(values) < 2:
+        raise ValueError("no visual separation at this switch")
+    candidates = values[:-1] + (values[1:] - values[:-1]) / 2
+
+    def rates(distances):
+        return torch.searchsorted(distances.sort().values, candidates, right=True) / len(distances)
+
+    advantage = rates(positive) - rates(negative)
+    if advantage.max() <= 0:
+        raise ValueError("no predictive support for this switch")
+    return axis, candidates[advantage.argmax()]
+
+
+@torch.no_grad()
+def calibrate_entries(pack, visits):
+    data = pack["skills"]
+    net = SkillNet(*data["shape"])
+    net.load_state_dict(data["weights"])
+    net.eval()
+    result = {}
+    for key in sorted({v.parent for v in visits}):
+        starts, background = [], []
+        for v in visits:
+            if v.parent != key or not len(v.approach):
+                continue
+            features = F.normalize(net.view(torch.cat((v.approach, v.views[:1]))))
+            starts.append(features[-1:])
+            background.append(features[:-1])
+        if starts:
+            result[key] = support_region(torch.cat(starts), torch.cat(background))
+    return result
 
 
 @torch.no_grad()
@@ -74,11 +116,11 @@ def examples(pack, trial, rows, *, until_arrival=False):
             raise ValueError("no movement after the parent event")
         views = x[start:stop]
         done = arrival_labels(views, 1 if until_arrival else span)
-        result.append(Visit(views, x[start-1:stop-1], pads, x[end], goal, done))
+        result.append(Visit(views, x[start-1:stop-1], pads, x[end], goal, done, x[span:start]))
     return result
 
 
-def fit(pack, groups, names, *, device, seed, steps):
+def fit(pack, groups, names, *, device, seed, steps, calibrate=False):
     """Give equal weight to each outcome, irrespective of the number of successful visits."""
     if not groups or not all(groups) or len(names) != len(groups) or steps < 1:
         raise ValueError("each outcome needs successful experience and a training budget")
@@ -114,6 +156,10 @@ def fit(pack, groups, names, *, device, seed, steps):
     net.cpu().eval()
     child = dict(shape=shape, weights=net.state_dict(), commands=commands, names=names,
                  keys=net.view(goals).detach(), ids=[group[0].parent for group in groups])
+    if calibrate:
+        child["support"] = calibrate_entries(pack, [v for _, v in samples])
+    elif "support" in pack.get("after", {}):
+        child["support"] = pack["after"]["support"]
     return {k: pack[k] for k in pack if k != "approaches"} | {"after": child}
 
 
@@ -142,6 +188,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--steps", type=int, default=900)
+    parser.add_argument("--calibrate", action="store_true")
     args = parser.parse_args()
     train(args.parent, [[read(f) for f in paths] for paths in args.source], args.out,
-          device=args.device, seed=args.seed, steps=args.steps)
+          device=args.device, seed=args.seed, steps=args.steps, calibrate=args.calibrate)
