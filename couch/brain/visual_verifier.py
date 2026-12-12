@@ -206,9 +206,11 @@ class LocalVlmVerifier:
                 "Rules:\n"
                 "1. Require clear, sustained, direct visual evidence across at least TWO of Frames 2-4 that the required outcome "
                 "newly occurred after Frame 1 (a fleeting mid-air pass or single-frame glance does NOT count).\n"
-                "2. Frame 1 is the start of the attempt: if the required outcome was ALREADY active in Frame 1 "
+                "2. Verify that the target object/interaction itself is clearly visible in Frames 2-4. Pause screens, menus, "
+                "swimming/hazards, or unrelated screens NEVER count as achieving the task.\n"
+                "3. Frame 1 is the start of the attempt: if the required outcome was ALREADY active in Frame 1 "
                 "(standing still in an earlier outcome), answer false.\n"
-                "3. Merely walking toward, looking at, passing by, or standing near the object does NOT count. If uncertain, answer false.\n"
+                "4. Merely walking toward, looking at, passing by, or standing near the object does NOT count. If uncertain, answer false.\n"
                 'Return JSON only: {"evidence": "one brief sentence", "achieved": true or false}'
             )
 

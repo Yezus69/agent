@@ -111,6 +111,12 @@ class OnlineGoalArm(_BaseGoalArm):
         self.decode_temp = float(cfg.get("decode_temp", 0.7))
         self.decode_hold = int(cfg.get("decode_hold", 2))
         self.decode_btn = str(cfg.get("decode_btn", "sample"))
+        abm = cfg.get("active_btn_mask")
+        self.active_btn_mask = (
+            torch.tensor(abm, dtype=torch.bool, device=self.device)
+            if abm is not None
+            else torch.ones(len(data["buttons"]), dtype=torch.bool, device=self.device)
+        )
         self._seed = int(seed)
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(self._seed + 1337)
@@ -217,9 +223,9 @@ class OnlineGoalArm(_BaseGoalArm):
                     self._hold_left = (self._hold_left - 1).clamp_min(0)
 
                 if self.decode_btn == "sample":
-                    btns = (torch.rand(b_probs.shape, device=self.device, generator=self._rng) < b_probs).to(torch.uint8)
+                    btns = ((torch.rand(b_probs.shape, device=self.device, generator=self._rng) < b_probs) & self.active_btn_mask.unsqueeze(0)).to(torch.uint8)
                 else:
-                    btns = (b_probs >= self.btn_thresh).to(torch.uint8)
+                    btns = ((b_probs >= self.btn_thresh) & self.active_btn_mask.unsqueeze(0)).to(torch.uint8)
 
                 pred = torch.cat([stick.unsqueeze(1).to(torch.uint8), btns], dim=1).cpu().numpy()
                 out[np.ix_(active, self.cols)] = pred[active]

@@ -18,6 +18,7 @@ from couch.adapter.base import CELLS, RING, STICK, stick_dir
 from couch.brain.gcrl import GRID_H, GRID_W, _shared_eye
 from couch.brain.gcrl_online import SpatialGoalValueNet
 from couch.brain.pulses import PulseArm
+from couch.configs import load as load_game_cfg
 from couch.brain.visual_verifier import (
     LocalVlmVerifier,
     ScreenerManager,
@@ -82,7 +83,7 @@ def _extract_window(p_full: np.ndarray, d_full: np.ndarray, c_full: np.ndarray, 
     )
 
 
-def save_checkpoint(path: Path, base_ckpt: dict, net: SpatialGoalValueNet, args) -> None:
+def save_checkpoint(path: Path, base_ckpt: dict, net: SpatialGoalValueNet, args, active_btn_mask: list[bool]) -> None:
     cfg = dict(base_ckpt["gcrl"])
     cfg["weights"] = {k: v.detach().cpu() for k, v in net.state_dict().items()}
     cfg["cfg_w"] = 0.0
@@ -92,6 +93,7 @@ def save_checkpoint(path: Path, base_ckpt: dict, net: SpatialGoalValueNet, args)
     cfg["decode_hold"] = int(args.hold)
     cfg["decode_btn"] = "sample"
     cfg["btn_thresh"] = 0.5
+    cfg["active_btn_mask"] = [bool(x) for x in active_btn_mask]
     out = {
         "access": base_ckpt["access"],
         "buttons": base_ckpt["buttons"],
@@ -154,6 +156,11 @@ def main():
     seq_len = int(cfg.get("seq_len", 8))
     buttons = list(base_ckpt["buttons"])
     game = adapter.game(args.game)
+    game_cfg = load_game_cfg(args.game)
+    meta_set = set(game_cfg.get("meta_buttons", []))
+    # Mask meta_buttons (e.g. START pause menu) to 0 during active play & exclude from PPO button logp (H6-general)
+    abm_list = [b not in meta_set for b in buttons]
+    active_btn_mask = torch.tensor(abm_list, dtype=torch.bool, device=device)
     cols = [0, *(1 + game.BUTTONS.index(b) for b in buttons)]
     keep = np.isin(game.BUTTONS, buttons)
 
@@ -201,7 +208,7 @@ def main():
             "stick": [], "btns": [], "logp_joint": [], "v": [], "hold_start": [],
         }
 
-    save_checkpoint(args.out / "init.pt", base_ckpt, net, args)
+    save_checkpoint(args.out / "init.pt", base_ckpt, net, args, abm_list)
 
     for b_idx in range(1, args.batches + 1):
         b_t0 = time.time()
@@ -236,8 +243,8 @@ def main():
         held_stick = torch.full((n,), STICK["center"], dtype=torch.long, device=device)
         hold_left = torch.zeros(n, dtype=torch.long, device=device)
 
-        # Exogenous exploratory initial turn on attempt 0 (identical across real & shuffled arms!)
-        init_p_dur = np.where(sim_rng.random(n) < args.init_perturb_prob, sim_rng.integers(4, 11, size=n), 0)
+        # Exogenous exploratory initial turn on attempt 0 (3..7 ticks, identical across real & shuffled arms!)
+        init_p_dur = np.where(sim_rng.random(n) < args.init_perturb_prob, sim_rng.integers(3, 8, size=n), 0)
         init_p_stick = OUTER[sim_rng.integers(len(OUTER), size=n)]
 
         # Rolling context rings of last (seq_len + 1) frames BEFORE each attempt starts -> exact GRU & dd match!
@@ -365,10 +372,11 @@ def main():
                             held_stick[ai_t] = new_hs
                             hold_left[ai_t] = (new_hl - 1).clamp_min(0)
 
-                            btns_t = (torch.rand(b_probs.shape, device=device, generator=t_rng) < b_probs).to(torch.uint8)
+                            btns_t = ((torch.rand(b_probs.shape, device=device, generator=t_rng) < b_probs) & active_btn_mask.unsqueeze(0)).to(torch.uint8)
                             logp_s_t = s_scaled.gather(1, new_hs.unsqueeze(1)).squeeze(1)
-                            logp_b_sum = -F.binary_cross_entropy_with_logits(b_log, btns_t.float(), reduction="none").sum(dim=-1)
-                            # Exact joint log-prob of actions sampled at this tick
+                            logp_b_mat = -F.binary_cross_entropy_with_logits(b_log, btns_t.float(), reduction="none")
+                            logp_b_sum = (logp_b_mat * active_btn_mask.float()).sum(dim=-1)
+                            # Exact joint log-prob of actions sampled at this tick (excluding masked meta_buttons)
                             logp_joint_t = torch.where(need_new, logp_s_t + logp_b_sum, logp_b_sum)
                             v_prob_t = torch.sigmoid(v_log)
 
@@ -632,7 +640,7 @@ def main():
                 s_log, b_log, _, _ = net.act_and_value(z, p_seq[:, -1], d_seq[:, -1], dd_seq[:, -1], gp, gd, psi_g)
                 s_sc = F.log_softmax(s_log / max(0.05, args.temp), dim=-1)
                 new_lps = s_sc.gather(1, stick_t.unsqueeze(1)).squeeze(1)
-                new_lpb = -F.binary_cross_entropy_with_logits(b_log, btns_t, reduction="none").sum(dim=-1)
+                new_lpb = (-F.binary_cross_entropy_with_logits(b_log, btns_t, reduction="none") * active_btn_mask.float()).sum(dim=-1)
                 new_lpj = torch.where(hs_mask, new_lps + new_lpb, new_lpb)
                 ratio_err = float((new_lpj - old_lpj).abs().max().item())
             if ratio_err > 5e-3:
@@ -696,10 +704,10 @@ def main():
                     l_v = F.binary_cross_entropy_with_logits(v_log, r_t)
                     adv = r_t - v_old_t
 
-                    # 2. Exact Joint Clipped PPO (unbiased over stick + buttons, zero std division!)
+                    # 2. Exact Joint Clipped PPO (unbiased over stick + active non-meta buttons, zero std division!)
                     s_scaled = F.log_softmax(s_log / max(0.05, args.temp), dim=-1)
                     new_lps = s_scaled.gather(1, stick_t.unsqueeze(1)).squeeze(1)
-                    new_lpb = -F.binary_cross_entropy_with_logits(b_log, btns_t, reduction="none").sum(dim=-1)
+                    new_lpb = (-F.binary_cross_entropy_with_logits(b_log, btns_t, reduction="none") * active_btn_mask.float()).sum(dim=-1)
                     new_lpj = torch.where(hs_mask, new_lps + new_lpb, new_lpb)
                     rho = (new_lpj - old_lpj).clamp(-5.0, 5.0).exp()
                     l_ppo = -torch.minimum(rho * adv, rho.clamp(0.8, 1.2) * adv).mean()
@@ -841,9 +849,9 @@ def main():
             flush=True,
         )
 
-        save_checkpoint(args.out / "latest.pt", base_ckpt, net, args)
+        save_checkpoint(args.out / "latest.pt", base_ckpt, net, args, abm_list)
         if b_idx % args.save_every == 0 or b_idx == args.batches:
-            save_checkpoint(args.out / f"b{b_idx:04d}.pt", base_ckpt, net, args)
+            save_checkpoint(args.out / f"b{b_idx:04d}.pt", base_ckpt, net, args, abm_list)
 
 
 if __name__ == "__main__":
