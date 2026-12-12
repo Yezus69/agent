@@ -2,9 +2,32 @@
 
 The research goal is a single player that gets better through its own experiments in unfamiliar games. SM64 is the current environment. The [charter](AGENTS.md) defines the input boundary. All training episodes begin through normal gameplay. No hidden game state is used by the learner.
 
-## What runs today
+## Current result
 
-The [latest frozen comparison](docs/STATE.md) used one goal-conditioned neural player to read a sign and grip a tree. It completed 14/40 assignments. It earned no stars and failed castle entry. The [footage](runs/lab/G2-motion/20261212/round3/interactions.jpg) shows every successful response to a nonzero turn by that player in the primary trial. The earlier example-based player still reaches the castle more often.
+The [latest frozen study](docs/STATE.md) reached Bob-omb Battlefield and cleared its opening message on 4/8 ordinary starts and 7/8 in the delay group. It failed on all seven nonzero steering disturbances and earned zero stars. Each evaluation starts at power-on, with one of nine assigned goals. [Full game](runs/lab/G4-acquire/20261212/exam/course/gameplay.mp4) · [Key frames](runs/lab/G4-acquire/20261212/exam/course/proof.jpg) · [Checkpoint](runs/lab/G4-acquire/20261212/frozen/latest.pt)
+
+## Training from an earlier discovery
+
+A small [neural player](couch/brain/skills.py) learns joint button and stick choices, together with a prediction of when it has reached each requested outcome. Its movement policy takes the current image, the change from the previous image and a learned goal vector. The original opening routine is shared. Goal names select vectors. They are not free-form instructions.
+
+To learn more, [the training program](scripts/acquire.py) makes fresh visits under that policy. It can test controls, measure whether subsequent movements become effective, explore possible directions, ask a local visual teacher to propose interactions, and retry from new places seen in failed attempts. For a visible textured object, [the steering estimate](scripts/skill_geometry.py) compares scale and bearing changes under different inputs. Approaches used only in training are discarded when compiling the new shared policy. A fresh comparison against its predecessor is required before the new policy becomes the starting point of another round.
+
+This example runs two training rounds on the workstation. It needs the existing practice index and independent opening checkpoint, local captures, the optional `practice` dependencies and a local OpenAI-compatible multimodal server. Here the worker uses GPU 1 for game rendering and CPU for its neural controller. Give it an unused output directory. `--budget` limits decisions per game including opening. Each round can contain multiple batches and use several gigabytes. Do not overlap the run with latency measurements.
+
+```bash
+export PYTHONPATH=. HF_HUB_OFFLINE=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
+py=~/venvs/gpu/bin/python
+study=runs/lab/G4-acquire/20261212
+"$py" -m scripts.acquire --start "$study/frozen" --out runs/local-practice \
+  --seed 1753626 --rounds 2 --gpu 1 --url http://127.0.0.1:8792 \
+  --model Qwen/Qwen4-35B-A3B-FP8 --workers 6
+```
+
+Read each `round*/status.json` for the current policy folder, pending opportunities, failed hypotheses, local call counts and total decisions. To continue from an existing complete round, repeat with `--resume`. No inference server is needed to run the resulting controller. Never use training judgments alone as evidence that a task was achieved. In development the teacher described a disappearing wall when a message cleared. The useful measurable result was that different subsequent movement attempts started producing repeatably different views.
+
+## Earlier neural comparison
+
+The [earlier frozen comparison](docs/STATE.md) used one goal-conditioned neural player to read a sign and grip a tree. It completed 14/40 assignments. It earned no stars and failed castle entry. The [footage](runs/lab/G2-motion/20261212/round3/interactions.jpg) shows every successful response to a nonzero turn by that player in the primary trial. The earlier example-based player still reaches the castle more often.
 
 On the workstation, this runs the follow-up with a fresh output directory, local pretrained encoders and the archived evaluation actor. It uses the original follow-up seed for reproduction. Run it on an idle workstation. It launches 48 games for 80 seconds and records roughly 9 GB of RGB observations. The command requires the local run archive.
 

@@ -1,3 +1,56 @@
+# From blank to a playable course · R1112 · December 12, 2026
+
+**The player entered Bob-omb Battlefield and cleared its opening message in 4/8 ordinary games, 7/8 games in a delay group and 1/8 in a steering group. Zero stars.** It failed all seven nonzero steering disturbances. It also lost some reliability on earlier tasks. The independent program is still far from beating the game.
+
+[Watch the first complete 144-second game](../runs/lab/G4-acquire/20261212/exam/course/gameplay.mp4) · [Key frames](../runs/lab/G4-acquire/20261212/exam/course/proof.jpg) · [Frozen weights](../runs/lab/G4-acquire/20261212/frozen/latest.pt) · [Controller](../couch/brain/skills.py) · [Training history](../runs/lab/G4-acquire/20261212/ORIGIN.md)
+
+The [protocol](../runs/lab/G4-acquire/20261212/exam/design.md) used blank power-on launches and separate games for each requested goal. The frozen player used only current and past pixels, its trained weights and the requested goal. After the learned opening and a settling period, the network emits each command from the current view, its change from the previous view and an encoded goal. The evaluator selects the goal by name. The controller can memorize a particular approach through its visual features.
+
+### Primary outcome
+
+Success requires outdoor gameplay **and** dismissal of the initial tutorial. The same game ID appears during mission selection and in the course, so an ID alone would overcount. The old player received the new goal image through its own encoder. A second control requested the last skill from the player trained up to course entry, before it learned to regain control. The shifted arm delivered a neighboring game's requests before applying each recipient's disturbance.
+
+| Power-on games | New learner | Initial learner | Before tutorial skill | Shifted requests |
+|---|---:|---:|---:|---:|
+| [Ordinary](../runs/lab/G4-acquire/20261212/exam/course/evidence8.jpg) | 4/8 | 0/8 | 0/8 | 4/8 |
+| [Delay, 0–20 ticks](../runs/lab/G4-acquire/20261212/exam/delay/evidence8.jpg) | 7/8 | 0/8 | 0/8 | 0/8 |
+| [Turn, five ticks](../runs/lab/G4-acquire/20261212/exam/turn/brief.jpg) | 1/8 | 0/8 | 0/8 | 0/8 |
+
+In the ordinary group, the previous controller did reach outdoor terrain twice. The message remained on screen. The last two seconds of each ordinary recording supplied a movement-only probe to check control after scoring. The four new-player successes moved in response. No score depends on actions after the cutoff.
+
+Only the zero-delay game failed in the delay group. Only the zero-rotation game succeeded in the turn group. In the other seven, three to five stick commands actually changed. The player can compensate for a delay. The identical ordinary rate with shifted commands and the failure under steering mean we do not have a robust navigation solution. The sample sizes are small, with nearly identical early game states.
+
+### Other requests on the same weights
+
+| Assigned outcome | New learner | Initial learner | Shifted |
+|---|---:|---:|---:|
+| Read sign | 5/6 | 6/6 | 5/6 |
+| [Above-ground tree grip](../runs/lab/G4-acquire/20261212/exam/first/evidence1.jpg) | 3/6 | 4/6 | 3/6 |
+| Castle interior | 3/6 | 6/6 | 3/6 |
+| [Dismiss the indoor message](../runs/lab/G4-acquire/20261212/exam/access/brief.jpg) | 6/6 | 0/6 | 6/6 |
+| [Enter the checkered hall](../runs/lab/G4-acquire/20261212/exam/rooms/grid4.jpg) | 6/6 | 0/6 | 6/6 |
+| [Enter a brick passage](../runs/lab/G4-acquire/20261212/exam/rooms/brief.jpg) | 6/6 | 0/6 | 6/6 |
+| Open the mission selector | 6/6 | 0/6 | 6/6 |
+| Start the course, tutorial permitted | 6/6 | 0/6 | 6/6 |
+
+These are separate requests with different goal vectors. Gripping the tree does not require reaching its top. The indoor message task uses the original teacher's imprecise name, which attributed the message to a character that the images do not establish. The painting task required a visible mission selector. In three tree trials, the player read the sign instead. The three original skills went from 16/18 to 11/18 in the matched comparison. No replacement of the earlier baseline was justified.
+
+### How it learned
+
+The initial checkpoint learned from one representative of the agent's approved S9 attempts per task. S9 had used deterministic replay during its own search. The new experiments returned through the neural controller from power-on. Each visit tested a new interaction or continued under the previous policy. The language model proposed explanations and judged outcomes from the images. It could misread the scene. Its proposed staircase successes failed repeated checks. It later invented a disappearing wall. A separate [randomized experiment](../runs/lab/G4-acquire/20261212/response/impact.json) established a measurable change in how movement affected the view instead.
+
+One useful discovery came from [twenty unsuccessful attempts at another interaction](../runs/lab/G4-acquire/20261212/investigate1/test/finish.jpg). The program asked the local model to reconsider every attempt. It selected an opportunity revealed in a failed approach. The next twenty attempts failed too. The program [grounded the visual target](../runs/lab/G4-acquire/20261212/investigate2/ground/objects.png) in two orientations and tracked changes of apparent size and bearing under alternative movements. None of the [24 refinements](../runs/lab/G4-acquire/20261212/steer1/test/finish.jpg) entered the course, but the learner had moved visibly closer. It learned a temporary approach to the best supported view. The next [twenty trials](../runs/lab/G4-acquire/20261212/closer1/test/finish.jpg) yielded five verified mission screens. The shared player learned the new behavior from accepted play. A separate interaction study then learned to start the course.
+
+This was a development experiment. I inspected failures, changed the methods in stages and initiated the training batches. The code selected the actions and successful attempts. The integrated [acquisition program](../scripts/acquire.py) was consolidated afterward and needs separate unattended evaluation. The results do not show arbitrary new skill acquisition from a manual alone.
+
+### Cost and checks
+
+The incremental [development ledger](../runs/lab/G4-acquire/20261212/budget.json) includes 437 games, 532,146 decisions, 14.78 simulated body-hours and 484 local teacher requests, about 32.7 per body-hour. It excludes the earlier S8/S9 groundwork. No paid inference was used by the learner. No language model was called by the players during the exam.
+
+All [327,780 decisions](../runs/lab/G4-acquire/20261212/exam/aggregate.json) across six groups met the 10 Hz schedule, including the external probes. No process restarted. Replaying recorded RGB through the frozen policies reproduced the requested actions. All delivered commands matched the native logs. The new player submitted 97,740 decisions with median / p95 / maximum frame ages of 19.58 / 23.00 / 97.65 ms. The aggregate file's raw course field counts loading candidates. The visual scores above distinguish selection, outdoor play and control.
+
+Packaging the original weights with goal embeddings reproduced 7,200 development decisions. The original multithreaded training did not reproduce bit-identical weights on two rebuilds. The frozen study used the original [hashed files](../runs/lab/G4-acquire/20261212/exam/seal.json). A correction to the video stick overlay converts unsigned cells to integers in gameplay.mp4. Use that file when reviewing inputs.
+
 # One neural player learned two interactions · R1111 · December 12, 2026
 
 **One imitation model completed 14/40 assigned interactions. The contrastive model completed 10/40. Neither entered the castle or earned a star.** The earlier S9 example-based player completed 32/40 under the corresponding conditions in R1110 on different seeds. Each neural player now uses one policy for all three goals. They choose controls from recent visual history and goal images. They do not look up S9 actions during play. The experimenter's task selection and the earlier S9 training search are still necessary. This experiment demonstrates learning from the agent's own past attempts. It does not demonstrate independent discovery of a new objective.
