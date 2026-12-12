@@ -78,6 +78,37 @@ def game(games, tmp_path):
     proc.close()
 
 
+def test_self_connection_during_startup_is_closed_and_retried(games, tmp_path, monkeypatch):
+    real_connect = socket.create_connection
+    attempts = []
+
+    class Loop:
+        closed = False
+
+        def getsockname(self):
+            return attempts[0]
+
+        getpeername = getsockname
+
+        def close(self):
+            self.closed = True
+
+    loop = Loop()
+
+    def connect(address, timeout):
+        attempts.append(address)
+        return loop if len(attempts) == 1 else real_connect(address, timeout)
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    proc = m.Sm64Process(tmp_path, seed=11, executable=tmp_path / "sm64.us.strict", connect_timeout=5.0)
+    try:
+        proc.start()
+        assert loop.closed and len(attempts) == 2
+        assert games[0].seed == 11
+    finally:
+        proc.close()
+
+
 @pytest.fixture
 def adapter(games, tmp_path):
     ad = Sm64(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict")

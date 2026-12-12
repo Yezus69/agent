@@ -169,7 +169,13 @@ class Sm64Process:
                         f"SM64 exited during startup (rc={self.proc.returncode}); see {self._log.name}"
                     )
                 try:
-                    self.sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+                    # On loopback the kernel can choose the pending server port as
+                    # the client's ephemeral port. No game will send a greeting.
+                    if sock.getsockname() == sock.getpeername():
+                        sock.close()
+                        raise ConnectionRefusedError("loopback client connected to itself")
+                    self.sock = sock
                     break
                 except OSError as error:
                     if time.monotonic() > deadline:
