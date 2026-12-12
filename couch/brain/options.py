@@ -55,12 +55,14 @@ def values(net, inputs):
 
 class OptionArm:
     fixed = False
+    fixed_repair = False
 
     def __init__(self, ckpt, buttons, allowed, device, seed=0):
         ck = torch.load(ckpt, map_location="cpu", weights_only=True)
         self.device = torch.device(device)
         self.value = {k: v.to(device) for k, v in ck["value"].items()}
-        self.motor = Motor(len(ck["buttons"]), len(self.value["fixed"]))
+        self.repair = {k: v.to(device) for k, v in ck.get("repair", {}).items()}
+        self.motor = Motor(len(ck["buttons"]), len(self.value["fixed"]) * (2 if self.repair else 1))
         self.motor.load_state_dict(ck["motor"])
         self.motor.to(device).eval()
         self.shape = ck["clip_shape"]
@@ -77,6 +79,8 @@ class OptionArm:
     def reset(self, n):
         self.clock = torch.zeros(n, dtype=torch.long, device=self.device)
         self.choice = torch.full_like(self.clock, -1)
+        if self.repair:
+            self.corrected = torch.full_like(self.clock, -1)
         self.history = torch.zeros((n, *self.shape), dtype=torch.uint8, device=self.device)
         self.cursor = 0
 
@@ -84,6 +88,12 @@ class OptionArm:
         self.act(frames, np.ones(len(frames), bool))
         if len(self.value["fixed"]) > 1:
             values(self.value, self.history)
+        if self.repair:
+            self.repair_scores(self.history)
+
+    def repair_scores(self, clips):
+        w = self.repair["weight"]
+        return clips[:, -len(w):].flatten(1).float() @ w.flatten() + self.repair["bias"]
 
     def select(self, decide, scores):
         self.choice[decide] = scores.argmax(-1)
@@ -102,13 +112,27 @@ class OptionArm:
         self.cursor = (self.cursor + 1) % length
         logits = self.motor(self.clock, self.goal.expand(n, -1))
         actions = decode(logits.flatten(0, 1)).reshape(n, logits.size(1), -1)
+        if self.repair:
+            actions, proposed = actions.chunk(2, dim=1)
         decide = (self.choice < 0) & (actions != actions[:, :1]).flatten(1).any(1)
         if decide.any():
             clips = self.history[decide].roll(-self.cursor, dims=1)
             score = self.value["fixed"] if self.fixed else values(self.value, clips)
             self.select(decide, score)
         self.clock.add_(1)
-        chosen = actions[torch.arange(n, device=self.device), self.choice.clamp_min(0)]
+        rows = torch.arange(n, device=self.device), self.choice.clamp_min(0)
+        chosen = actions[rows]
+        if self.repair:
+            self.corrected.masked_fill_(reset, -1)
+            alternate = proposed[rows]
+            branch = (self.corrected < 0) & (alternate != chosen).any(1)
+            if branch.any():
+                if self.fixed_repair:
+                    score = self.repair["fixed"]
+                else:
+                    score = self.repair_scores(self.history[branch].roll(-self.cursor, dims=1))
+                self.corrected[branch] = (score > 0).long()
+            chosen = torch.where((self.corrected == 1)[:, None], alternate, chosen)
         output = np.zeros((n, 1 + self.n_buttons), np.uint8)
         output[:, [0, *self.cols]] = chosen.cpu().numpy()
         return output
@@ -116,3 +140,7 @@ class OptionArm:
 
 class FixedArm(OptionArm):
     fixed = True
+
+
+class FixedRepairArm(OptionArm):
+    fixed_repair = True

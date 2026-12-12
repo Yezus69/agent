@@ -1,3 +1,40 @@
+# Learning a correction from failed attempts · R1099 · December 12, 2026
+
+**The agent saved Chip Off Whomp’s Block on 5/48 starts, versus 2/48 for its parent.** Three of the five wins used a newly discovered movement. The correction did not help on the tower objective. This is a limited acquisition result, with too few wins for a reliable rate comparison.
+
+[Watch the correction and parent side by side](../runs/lab/S6-autonomy/20261212/source1/example/paired.mp4) · [Whole game](../runs/lab/S6-autonomy/20261212/source1/example/power-on.mp4) · [Award frames](../runs/lab/S6-autonomy/20261212/awards.jpg) · [Experimental weights](../runs/core/baselines/s6_repair.pt)
+
+| Objective and ordinary initial file | Visual choice | Unchanged S5 | Always apply available edit | Shifted requests | New p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Chip, one star | 5/48 | 2/48 | 3/48 | 3/48 | 21.72 / 23.40 ms |
+| Tower, two stars | 2/32 | 2/32 | 0/32 | 1/32 | 21.92 / 23.31 ms |
+| Gate, blank | 11/16 | 9/16 | 11/16 | 12/16 | 21.67 / 22.91 ms |
+
+One frozen checkpoint and one instruction served all three starting conditions. The source and transfer starts used the actual one- and two-star progress of S5 file 23. All games began at power-on. Each arm got 203 seconds per earned-file attempt and 285 seconds per blank attempt, scheduled at 10 Hz with no deadline drops, restarts or native input mismatches. No model server, paid call, exploratory controller, action recording or save data was used to choose inputs at deployment. All Gate requests matched S5 during the 2,838 learned decisions. Seven differed in the last 12 decisions after that horizon. Different native frame holds can produce different results. [Design](../runs/lab/S6-autonomy/20261212/design.txt) · [All groups](../runs/lab/S6-autonomy/20261212/summary.json) · [Input and visual comparisons](../runs/lab/S6-autonomy/20261212/paired_audit.json).
+
+## What was learned
+
+The [discovery program](../scripts/discover_repair.py) used 1,440 earlier matched attempts and one prior success. It found a recurring visual error and proposed small changes to the timing of neighboring controls. The first change took 14 of 20 similar misses much farther. All still failed. Comparing the remaining images to the earlier success localized a second search. The two changes together saved the star on those 14 training starts. On the six starts where the prior behavior already won, the same changes lost every time.
+
+The [learner](../scripts/learn_repair.py) compares pre-action images from pairs where changing the movement changed the outcome. Of 144 training pairs, 124 lost under both choices. They informed search and coverage measurements, with no preference label for that decision. The network retains S5’s opening choice and adds one later visual decision. On Chip the two learned steering changes occur at 69.9 and 170.6 seconds. The second is committed at the first choice. Substantial parts of the action sequence still rely on elapsed time.
+
+The controller applied the correction on 33/48 Chip starts and won three. It kept the parent movement on 15 and won two. The full-resolution visual histories just before the choice were identical to the parent’s in 27/48 pairs. For the filmed win in the first group, every frame matched through the decision. On the tower objective, a shared action segment let the learner transplant only the first edit, 80 decisions earlier. It won 0/11 with the edit and 2/21 without. Shared controls alone are weak evidence that a correction will have the same effect.
+
+## Reproduction and limitations
+
+Earlier AI-assisted experience supplied the initial movements and the prior success. I designed and revised the search after examining training failures. The program selected the two new inputs. The [full investigation](../runs/lab/S6-autonomy/20261212/ORIGIN.md) took 79.16 simulated body-hours on 2,404 completed training starts, plus prior experience. A subsequent clean rerun took another 19.32 hours on 354 starts and reproduced the exact checkpoint, SHA-256 `d2d1b8d3537fe3c7cbf299e58bdc0736a0e7a2003e6423962e2e6aed0ceb5f41`. Both use the same archived data. No fresh discovery speedup on a different objective is established.
+
+Use a new output directory in this checkout. The archive aggregates S3 image errors, returns, button sequences and training seed assignments. New `scripts.option_trials --binary` runs also record those inputs on adapters supporting matched seeds. Inspect terminal images before trusting a visual match as a reward.
+
+```bash
+r=runs/lab/S6-autonomy/20261212
+bash "$r"/replay.sh fresh_discovery
+```
+
+The search requires a prior success with a reproducible action context, matched training starts and an observable difference between successful and failed endings. It fits one binary correction to a campaign checkpoint. It has no mechanism yet to discover an entirely new objective, combine an arbitrary number of corrections, or use feedback continuously. This experiment used separate starts. The best demonstrated same-policy campaign remains two of 120.
+
+---
+
 # One controller choosing its next objective on the same file · R1098 · December 11, 2026
 
 **Best observed result from blank with one frozen checkpoint and one instruction was 2/120.** Two of 24 private files reached two distinct saved stars. All 24 earned at least one. There were five scheduled power-ons per file. The game reused each file in place. No one selected the next star, switched weights or supplied a starting file during evaluation. The older three-star file came from different checkpoint versions.

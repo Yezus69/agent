@@ -116,22 +116,25 @@ def run(args):
     window = slice(choice+1-args.history, choice+1)
     clips = np.stack(frames[window], axis=1)
     del frames
-    distances = [error[-args.terminal:].mean(0)]
+    traces = [error]
     for index, seq in enumerate(bank[1:], 1):
         error, frames = collect(args, game, names, ref, seq, index)
         if not np.array_equal(clips, np.stack(frames[window], axis=1)):
             raise ValueError("pre-choice observations differ across matched experiments")
         del frames
-        distances.append(error[-args.terminal:].mean(0))
-    distances = np.stack(distances, axis=1)
+        traces.append(error)
+    errors = np.stack(traces, axis=2)
+    distances = errors[-args.terminal:].mean(0)
     returns = -distances
     if args.binary:
         ordered = np.sort(distances.ravel())
         gap = np.diff(ordered).argmax()
         returns = distances < ordered[gap:gap+2].mean()
         print("check both sides of the split in end.png before treating it as success", ordered[gap:gap+2])
+    extra = {"seeds": game.trial_seeds(args.seed, args.starts)} if hasattr(game, "trial_seeds") else {}
     np.savez_compressed(args.out/"trials.npz", clips=clips, pads=bank, buttons=names, goal=goal,
-                        group=np.arange(args.starts), returns=returns, distances=distances)
+                        group=np.arange(args.starts), returns=returns, distances=distances,
+                        history=args.history, errors=errors, **extra)
 
 
 if __name__ == "__main__":

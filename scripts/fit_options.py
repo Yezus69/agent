@@ -65,7 +65,7 @@ def train(args):
     compile_motor(args, episodes, value, buttons, tuple(shape))
 
 
-def compile_motor(args, episodes, value, buttons, clip_shape):
+def compile_motor(args, episodes, value, buttons, clip_shape, *, repair=None):
     device = torch.device(args.device)
     goal, first = episodes[0]
     k = len(first)
@@ -92,7 +92,7 @@ def compile_motor(args, episodes, value, buttons, clip_shape):
     if errors:
         raise RuntimeError("incorrect motor outputs would invalidate the intervention comparison")
     torch.save(dict(motor=model.cpu().state_dict(), value=value, buttons=buttons, goal=goal,
-                    clip_shape=clip_shape), args.out/"latest.pt")
+                    clip_shape=clip_shape, repair=repair or {}), args.out/"latest.pt")
 
 
 if __name__ == "__main__":

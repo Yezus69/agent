@@ -85,12 +85,18 @@ def merge_saves(paths, out):
 
 
 class Fleet:
-    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0, legacy_boot=True):
+    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE,
+                 first=0, legacy_boot=True, seeds=None):
         self.n = n
         self.factors = [CELLS] + [3] * 14
+        if seeds is None:
+            seeds = [body_seed(seed, i, legacy_boot) for i in range(n)]
+        if len(seeds) != n:
+            raise ValueError("need one seed per game")
         self.pool = ThreadPoolExecutor(n)
-        futs = [self.pool.submit(lambda i=i: Sm64(Path(run_dir) / f"sim{first + i}", body_seed(seed, i, legacy_boot), exe, framebuffer=framebuffer, exclusive=False,
-                                                  gpu=gpus[i % len(gpus)], legacy_boot=legacy_boot)) for i in range(n)]
+        futs = [self.pool.submit(Sm64, Path(run_dir) / f"sim{first + i}", int(s), exe, framebuffer=framebuffer,
+                                 exclusive=False, gpu=gpus[i % len(gpus)], legacy_boot=legacy_boot)
+                for i, s in enumerate(seeds)]
         sims, err = [], None
         for f in futs:
             try:

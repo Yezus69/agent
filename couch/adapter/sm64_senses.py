@@ -27,6 +27,30 @@ def fleet(n, sims, seed, rt=False, gpus=(0,), shards=8, restart_every=0):
     return make(n, sims, seed, shards=min(shards, n), buttons=BUTTONS, prefix=None, gpus=gpus, restart_every=restart_every)
 
 
+def trial_seeds(seed, count):
+    from couch.adapter.sm64 import body_seed
+
+    return np.asarray([body_seed(seed, i, False) for i in range(count)])
+
+
+def matched_play(sims, seeds, gpus, names, pads):
+    """Fresh processes for training interventions, including repeated seeds."""
+    from couch.adapter.fleet import Fleet
+    from couch.adapter.sm64 import BUTTONS as native
+
+    cols = [1 + native.index(k) for k in names]
+    full = np.zeros((len(seeds), len(native)+1), dtype=np.int64)
+    env = Fleet(len(seeds), sims, None, gpus=gpus, legacy_boot=False, seeds=seeds)
+    try:
+        for batch in pads.transpose(1, 0, 2):
+            yield env.recv()
+            full[:, 0] = batch[:, 0]
+            full[:, cols] = 2 * batch[:, 1:]
+            env.send(full)
+    finally:
+        env.close()
+
+
 def copy_initial_save(source, sims, count, first=0):
     source = source.resolve(strict=True)
     data = source.read_bytes()

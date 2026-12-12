@@ -42,7 +42,7 @@ One concrete next experiment is to withhold the outcome labels of a complete gro
 
 [R1098](STATE.md) is a first step on sequential play. One objective and the same frozen weights produced two saved stars from blank on 2/24 files over five power-ons. The second movement succeeded on only 2/81 attempts. The experiment did not test uninterrupted play or a previously unseen objective. Even perfect selection would still be limited to the options already acquired.
 
-The immediate gap is observable in the second stage. Compare attempts that enter the same course, find the first visual change that predicts a missed movement, and try alternatives *before* the opportunity closes. Keep the same controller playing after a miss and score how often it recovers without another power-on. A reusable correction should reduce the cost of reaching the next unfamiliar situation. The more demanding test below must still hold out the entire new objective.
+[R1099](STATE.md) found a later visual choice and a two-input repair from the agent’s own failures. The same repair failed to help on a second objective. The next step is to test proposed edits in the receiving context before incorporating them. Compare returning from a miss within a running game against restarting, counting the full interaction cost of each. Check the outcome of each short correction before making another decision. The two discovered changes were over 100 seconds apart, yet the agent committed to both at the first change. The more demanding test below must still hold out the entire new objective.
 
 ## The next unseen objective
 
