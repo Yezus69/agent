@@ -13,7 +13,7 @@ from PIL import Image
 
 from couch.adapter.sm64 import body_seed
 from couch.adapter.sm64_rt import RtFleet
-from couch.adapter.sm64_senses import BUTTONS
+from couch.adapter.sm64_senses import BUTTONS, copy_initial_save
 from scripts.gate import allowed_buttons, load_arm
 
 
@@ -29,6 +29,9 @@ def run(args):
     names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label in ("trained", "start")]
     models = [args.trained, args.start] * len(goals)
     n = len(names) * b
+    save = {}
+    if getattr(args, "initial_save", None) is not None:
+        save = copy_initial_save(args.initial_save, root / "sims", n)
     if args.buttons is None:
         keep = allowed_buttons("sm64", BUTTONS, "yaml", [])
     else:
@@ -51,7 +54,8 @@ def run(args):
         arm.reset(b)
         arms.append(arm)
         write(d / "config.json", dict(
-            arm=args.arm, seed=args.seed, envs=b, ticks=ticks, starting_saves=[None] * b, rt=True, frozen=True,
+            arm=args.arm, seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
+            starting_saves=[save.get("initial_save_sha256")] * b, **save,
             source=source, source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
@@ -142,6 +146,7 @@ if __name__ == "__main__":
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--goal", action="append", help="repeat to evaluate each checkpoint on multiple tasks")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--initial-save", type=Path, help="earned SM64 save file to copy before power-on")
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--bodies", type=int, required=True)
     p.add_argument("--ticks", type=int, required=True)

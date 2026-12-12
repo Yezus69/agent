@@ -27,6 +27,22 @@ def fleet(n, sims, seed, rt=False, gpus=(0,), shards=8, restart_every=0):
     return make(n, sims, seed, shards=min(shards, n), buttons=BUTTONS, prefix=None, gpus=gpus, restart_every=restart_every)
 
 
+def copy_initial_save(source, sims, count):
+    source = source.resolve(strict=True)
+    data = source.read_bytes()
+    if len(data) != 512:
+        raise ValueError(f"expected a 512-byte SM64 game save: {source}")
+    digest = hashlib.sha256(data).hexdigest()
+    for i in range(count):
+        dest = sims / f"sim{i}" / SAVE
+        dest.parent.mkdir(parents=True, exist_ok=False)
+        with dest.open("xb") as f:
+            f.write(data)
+        if hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
+            raise OSError(f"initial save copy differs from source: {dest}")
+    return dict(initial_save=str(source), initial_save_sha256=digest)
+
+
 class Saves:
     def __init__(self, sims, n, lineage=""):
         self.sims, self.n, self.lineage = Path(sims), n, lineage

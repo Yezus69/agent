@@ -28,6 +28,8 @@ def actions(path, body):
 
 def run(args):
     game = adapter.game(args.game)
+    if getattr(args, "initial_save", None) is not None and not hasattr(game, "copy_initial_save"):
+        raise ValueError(f"{args.game} does not support starting from a save")
     names, pads = actions(args.source, args.body)
     if args.continuation:
         other, tail = actions(args.continuation, args.tail_body)
@@ -42,6 +44,10 @@ def run(args):
     expanded[:, [1 + game.BUTTONS.index(k) for k in names]] = pads[:, 1:]
     args.out.mkdir(parents=True, exist_ok=False)
     config = dict(vars(args), ticks=len(pads), pad_sha256=hashlib.sha256(pads.tobytes()).hexdigest())
+    initial = config.pop("initial_save", None)
+    if initial is not None:
+        config.update(game.copy_initial_save(initial, args.out / "sims", args.bodies))
+        config["starting_saves"] = [config["initial_save_sha256"]] * args.bodies
     (args.out / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n")
     env = game.fleet(args.bodies, args.out / "sims", args.seed, shards=min(4, args.bodies), gpus=tuple(args.gpus))
     try:
@@ -76,6 +82,7 @@ if __name__ == "__main__":
     p.add_argument("--goal", required=True)
     p.add_argument("--seed", required=True, type=int)
     p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--initial-save", type=Path, help="earned game save file to copy before power-on")
     p.add_argument("--source", required=True, type=Path, help="agent-generated pads and buttons NPZ")
     p.add_argument("--body", type=int, default=0)
     p.add_argument("--bodies", type=int, default=1)

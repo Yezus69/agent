@@ -1,3 +1,40 @@
+# Chip Off Whomp’s Block saved in frozen play · December 11, 2026 · R1094
+
+**First documented win for this star in the retained project history.** The [three-goal checkpoint](../runs/core/baselines/s2_three_goals.pt) added Chip Off Whomp’s Block to the [Summit save](../runs/core/saves/s1_joint/summit/sm64_save_file.bin) earned in R1093. The game powered on from an unchanged copy of that ordinary save. The [resulting file](../runs/core/saves/s2_whomp/sm64_save_file.bin) holds two stars. Gate was evaluated separately.
+
+[Boss fight and save](../runs/lab/S2-new/20261211/rt5/win10/finish.mp4) · [Full run from power-on](../runs/lab/S2-new/20261211/rt5/win10/power-on.mp4) · [Award frames](../runs/lab/S2-new/20261211/rt5/win10/proof.jpg) · [Older goals](../runs/lab/S2-new/20261211/retention/awards.jpg) · [All groups](../runs/lab/S2-new/20261211/summary.json)
+
+| Goal | Starting file | Frozen joint4 | Frozen s1_joint on matched seeds | joint4 frame-to-pad p50 / p95 |
+|---|---|---:|---:|---:|
+| Chip Off Whomp’s Block | Summit | 1/92 | 0/92 | 21.03 / 23.40 ms |
+| Big Bob-omb on the Summit | Blank | 5/12 | 3/12 | 22.44 / 23.94 ms |
+| Behind Chain Chomp’s Gate | Blank | 8/12 | 4/12 | 17.82 / 21.28 ms |
+
+Every game ran at a scheduled 10 Hz, with no controller deadline drops, restarts, LLM calls or input playback. New-goal attempts lasted 203 seconds, older goals 415 seconds. The new-goal latency peaked at 223 ms across all joint4 games and 56.54 ms for the winner. The earlier joint3 checkpoint saved the new star 0/36 times against 0/36 for the parent. The four joint4 groups were 0/24, 0/20, 1/24 and 0/24. In [rt5](../runs/lab/S2-new/20261211/rt5/report.json) body 10, seed 784461360, the pickup was at 188.7 s. The named screen, HUD increase, save and recorded inputs were checked. The counts establish a completion and retention, with too few wins to establish a reliable improvement.
+
+**Where it breaks.** All 92 joint4 games reached the course. The win matched 2,021/2,021 practiced decisions. In 89/91 losses the first different input was between 63.1 and 69.2 s. The [same moments across five games](../runs/lab/S2-new/20261211/divergence.jpg) show moving blocks in different positions while steering still matches. These timings alone cannot identify which input caused a fall. Each of the 13 older wins also matched its corresponding practice sequence. The controller learned precise timing. Reliable correction when the scene changes remains unproven.
+
+I guided exploration during training using the agent’s own images. The unchanged learner trained on eight new recordings of one successful input sequence across five distinct effective seeds, alongside eight older episodes. It uses recent pixels, elapsed ticks and a goal identifier. All 128 paired new-objective seeds were distinct at 16-bit resolution and disjoint from those five seeds. No new paid API jobs ran. This session’s training guidance has unknown cost and prior experience includes paid teacher input. [Training history](../runs/lab/S2-new/20261211/ORIGIN.md) · [Fit](../runs/lab/S2-new/20261211/joint4/config.json) · [Evaluation decisions](../runs/lab/S2-new/20261211/design.txt) · [Save and controller audit](../runs/lab/S2-new/20261211/report.py)
+
+## Repeat the frozen comparison on fresh starts
+
+Use a new output directory each time. Omitting `--initial-save` starts blank. The game adapter copies the earned file before power-on and verifies its hash. Only the game sees the save contents during play.
+
+```bash
+base=runs/lab/S2-new/20261211
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE \
+~/venvs/gpu/bin/python -m scripts.paired_exam \
+  --arm couch.brain.rehearsal:RehearsalArm \
+  --trained runs/core/baselines/s2_three_goals.pt --start runs/core/baselines/s1_joint.pt \
+  --out "$base"/repeat --seed 27661833 --bodies 16 --ticks 2030 --device cpu \
+  --buttons A B Z C_LEFT C_RIGHT C_DOWN R START \
+  --goal "Chip Off Whomp's Block" --initial-save runs/core/saves/s1_joint/summit/sm64_save_file.bin
+PYTHONPATH=. ~/venvs/gpu/bin/python "$base"/report.py repeat
+```
+
+---
+
 # Two stars in one frozen checkpoint · December 11, 2026
 
 [One set of weights](../runs/core/baselines/s1_joint.pt) earned **Big Bob-omb on the Summit** and **Behind Chain Chomp's Gate** on separate blank power-ons. Each goal succeeded once in 24 fresh starts. This checkpoint has no demonstrated ability to collect the two in one save, recover reliably, or learn a new objective unaided.
