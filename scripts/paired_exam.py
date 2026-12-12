@@ -25,8 +25,9 @@ def run(args):
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
     b, ticks = args.bodies, args.ticks
-    names = ["trained", "start"]
-    models = [args.trained, args.start]
+    goals = args.goal or [None]
+    names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label in ("trained", "start")]
+    models = [args.trained, args.start] * len(goals)
     n = len(names) * b
     if args.buttons is None:
         keep = allowed_buttons("sm64", BUTTONS, "yaml", [])
@@ -41,6 +42,8 @@ def run(args):
         for i in range(b):
             (d / "sims" / f"sim{i}").symlink_to(Path("../../sims") / f"sim{i + b * group}")
         arm, source = load_arm(args.arm, str(ckpt), BUTTONS, keep, args.device, args.seed)
+        if goals[group // 2] is not None:
+            arm.set_task(goals[group // 2])
         arm.reset(b)
         if hasattr(arm, "warm"):
             for _ in range(4):
@@ -53,7 +56,7 @@ def run(args):
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
             goal=getattr(arm, "goal_text", None), offset=getattr(arm, "offset", None),
-            gpus=args.gpus, device=args.device,
+            gpus=args.gpus, device=args.device, video_start=group * b, live_history=False,
         ))
     # Fault in the recording buffer before the real-time clock starts. Write it after play.
     video = np.empty((ticks, n, 240, 320, 3), dtype=np.uint8)
@@ -66,9 +69,10 @@ def run(args):
     wall = np.empty(ticks, np.float64)
     observed = np.empty_like(wall)
     inferred = np.empty_like(wall)
-    cohort = [slice(0, b), slice(b, n)]
+    cohort = [slice(i, i + b) for i in range(0, n, b)]
     env = RtFleet(n, root / "sims", args.seed, gpus=tuple(map(int, args.gpus.split(","))),
-                  prefix=None, buttons=BUTTONS, align_frames=True, seed_ids=list(range(b)) * len(names))
+                  prefix=None, buttons=BUTTONS, align_frames=True, seed_ids=list(range(b)) * len(names),
+                  live_history=False)
     telemetry = []
     gc.collect()
     collecting = gc.isenabled()
@@ -93,7 +97,8 @@ def run(args):
             video[t] = frames
             if t % 100 == 0 or t == ticks - 1:
                 print(f"t={t} wall={wall[t]:.3f}s late={late[:t+1].sum()}", flush=True)
-                rows = np.array_split(frames[:b], 4 if b % 4 == 0 else 1)
+                playing = np.concatenate([frames[sl] for sl in cohort[::2]])
+                rows = np.array_split(playing, len(goals) * (4 if b % 4 == 0 else 1))
                 preview = np.vstack([np.hstack(row) for row in rows])
                 Image.fromarray(preview[::2, ::2]).save(root / f"t{t:05d}.jpg", quality=86)
             frames = env.recv()
@@ -135,6 +140,7 @@ if __name__ == "__main__":
     p.add_argument("--arm", required=True)
     p.add_argument("--trained", type=Path, required=True)
     p.add_argument("--start", type=Path, required=True)
+    p.add_argument("--goal", action="append", help="repeat to evaluate each checkpoint on multiple tasks")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--bodies", type=int, required=True)

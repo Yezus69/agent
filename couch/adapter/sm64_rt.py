@@ -187,7 +187,7 @@ class RtGame:
 class RtFleet:
     def __init__(
         self, n, run_dir, seed, tick_hz=10, framebuffer=(320, 240), gpus=(0,),
-        prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE, align_frames=False, seed_ids=None,
+        prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE, align_frames=False, seed_ids=None, live_history=True,
     ):
         if n < 1 or int(n) != n or not gpus or not 10 <= tick_hz <= 30:
             raise ValueError("need n >= 1, gpus, 10 <= tick_hz <= 30")
@@ -202,6 +202,7 @@ class RtFleet:
         if len(self._seed_ids) != self.n:
             raise ValueError("need one seed index per body")
         self._align_frames = align_frames
+        self._live_history = live_history
         self._framebuffer, self._gpus = framebuffer, gpus
         self._prefix, self._exe = prefix, exe
         Path(run_dir).mkdir(parents=True, exist_ok=True)
@@ -278,7 +279,9 @@ class RtFleet:
     def _capture(self, i):
         game = self.sims[i]
         frame, self._meta[i] = game.newest()
-        self._history[i] = game.history.read(self._meta[i]["frame_seq"], self._meta[i]["capture_ns"], self._meta[i]["applied_action_seq"])
+        if self._live_history:
+            meta = self._meta[i]
+            self._history[i] = game.history.read(meta["frame_seq"], meta["capture_ns"], meta["applied_action_seq"])
         self.frames[i] = frame
         seq = self._meta[i]["applied_action_seq"]
         self._executed[i] = self._actions[i][seq]

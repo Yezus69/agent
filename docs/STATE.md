@@ -1,4 +1,46 @@
-# Big Bob-omb on the Summit · December 11, 2026
+# Two stars in one frozen checkpoint · December 11, 2026
+
+[One set of weights](../runs/core/baselines/s1_joint.pt) earned **Big Bob-omb on the Summit** and **Behind Chain Chomp's Gate** on separate blank power-ons. Each goal succeeded once in 24 fresh starts. This checkpoint has no demonstrated ability to collect the two in one save, recover reliably, or learn a new objective unaided.
+
+| Goal | Joint weights | Earlier Summit weights on the same seeds | Joint frame-to-pad p50 / p95 | Frozen play |
+|---|---:|---:|---:|---|
+| Big Bob-omb on the Summit | 1/24 | 0/24 | 23.44 / 25.13 ms | [Boss and save](../runs/lab/S1-practice/20261211/rt5/summit.mp4) · [Full game](../runs/lab/S1-practice/20261211/rt5/power-on.mp4) · [Frames](../runs/lab/S1-practice/20261211/rt5/proof.jpg) |
+| Behind Chain Chomp's Gate | 1/24 | 0/24 | 18.93 / 22.74 ms | [Encounter and save](../runs/lab/S1-practice/20261211/rt4/gate.mp4) · [Full game](../runs/lab/S1-practice/20261211/rt4/power-on.mp4) · [Frames](../runs/lab/S1-practice/20261211/rt4/proof.jpg) |
+
+The [first group](../runs/lab/S1-practice/20261211/rt4/summary.json) had 12 seeds and the Gate win. The [second group](../runs/lab/S1-practice/20261211/rt5/summary.json) had 12 more and the Summit win. Each seed ran both goals with both checkpoints. The same actor and same joint checkpoint served both objectives. The only task input that changed was the goal string. Each game got 4,150 decisions at a scheduled 10 Hz over 415 s, zero restarts, zero controller deadline drops and zero LLM calls. Native hold durations varied. We kept raw action logs for both groups and stopped rereading them inside the second group's controller loop. The longest gaps between submissions in the two groups were 151 and 104 ms. The saves are separate [Summit](../runs/core/saves/s1_joint/summit/sm64_save_file.bin) and [Gate](../runs/core/saves/s1_joint/gate/sm64_save_file.bin) files. Neither was loaded for training or testing.
+
+**Interpretation.** The assistant explored in training using the agent's own screens. The same learner then fit four new recordings for the second goal alongside four earlier Summit recordings. The goals serve as learned identifiers. Each had a single practiced input sequence. The [audit](../runs/lab/S1-practice/20261211/audit_wins.json) verified the deployed actions against the game logs. The Summit win reproduced 4,147/4,147 practiced decisions. The Gate win reproduced 2,809/2,838. On those fixed images replacing the goal changed only one and six decisions respectively. Blacking out the frames changed 2,544 and 1,707. Both clock and image dependence deserve controlled gameplay tests. These low win counts do not establish a reliable improvement over controls or justify extrapolating to 120 stars.
+
+The [training history](../runs/lab/S1-practice/20261211/ORIGIN.md) documents assistance and costs. No human demonstrations, restores, placement or per-star control code were added. Game internals were used for evaluation only. [Fit configuration](../runs/lab/S1-practice/20261211/joint/config.json) · [Evaluation design](../runs/lab/S1-practice/20261211/design.txt) · [Save and action audit](../runs/lab/S1-practice/20261211/joint_report.py).
+
+## Reproduction
+
+Run from the checkout root. Use new output directories and fresh seeds. The following commands use the existing own-play corpus. The original recordings, model and saves remain in place.
+
+```bash
+base=runs/lab/S1-practice/20261211
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=1 ~/venvs/gpu/bin/python -m scripts.rehearse \
+  "$base"/c{0,6,9,15} "$base"/second{0,6,9,15}/0 \
+  --resume runs/core/baselines/s1_rehearsal.pt --out "$base"/new_fit \
+  --epochs 96 --batch 512 --seed 444 --device cuda:0
+
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE \
+~/venvs/gpu/bin/python -m scripts.paired_exam \
+  --arm couch.brain.rehearsal:RehearsalArm \
+  --trained runs/core/baselines/s1_joint.pt --start runs/core/baselines/s1_rehearsal.pt \
+  --out "$base"/new_exam --seed 33192817 --bodies 12 --ticks 4150 --device cpu \
+  --buttons A B Z C_LEFT C_RIGHT C_DOWN R START \
+  --goal "Big Bob-omb on the Summit" --goal "Behind Chain Chomp's Gate"
+
+PYTHONPATH=. ~/venvs/gpu/bin/python "$base"/joint_report.py new_exam
+```
+
+The exam command measures the preserved checkpoint. To compare a new fit, use its latest.pt as the trained argument. The four cohorts require about 43 GiB for the captured RGB alone. This machine had pre-existing adapter and config edits preserved under the run's source directory. The explicit controller mask in the command matches the measured run.
+
+---
+
+# Earlier Summit-only checkpoint · December 11, 2026
 
 **A frozen network earned and saved the Summit star on 1 of 48 fresh power-ons. Its starting weights earned 0 of 48.** It entered Bob-omb Battlefield on 48/48 against 0/48. This is one verified completion. It gives little information about the true win rate. [Full real-time play](../runs/lab/S1-practice/20261211/rt3/power-on.mp4) · [Fight and pickup](../runs/lab/S1-practice/20261211/rt3/summit.mp4) · [Contact sheet](../runs/lab/S1-practice/20261211/rt3/proof.jpg) · [Paired records](../runs/lab/S1-practice/20261211/summary.json).
 
