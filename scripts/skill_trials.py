@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from couch.adapter.base import CELLS, STICK, stick_dir
+from couch.brain.continuation import ContinuationArm
 from couch.brain.skills import SkillArm, SkillNet, observe
 from scripts.explore_landmarks import panel
 from scripts.learn_skills import read, write
@@ -92,27 +93,40 @@ def fan(buttons, span, hold, count, rng, button=None):
     return np.concatenate((pulses, pads), axis=1)
 
 
-class Explorer(SkillArm):
+class Explorer:
     """A training-only extension of a known policy to provisional visual targets."""
 
     def __init__(self, checkpoint, game):
-        super().__init__(checkpoint, game.BUTTONS, game.ACTION_MASK, "cpu")
         self.links = []
         pack = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        policy = ContinuationArm if "after" in pack else SkillArm
+        self.base = policy(checkpoint, game.BUTTONS, game.ACTION_MASK, "cpu")
+        self.span, self.stride = self.base.span, self.base.stride
         for item in pack.get("approaches", []):
             net = SkillNet(*item["shape"])
             net.load_state_dict(item["weights"])
             self.links.append((net.eval(), item["goal"], item["commands"].numpy()))
 
+    def set_task(self, goal):
+        self.base.set_task(goal)
+
     def reset(self, n):
-        super().reset(n)
+        self.base.reset(n)
         self.stage = np.zeros(n, int)
+
+    @property
+    def root_arrived(self):
+        if isinstance(self.base, ContinuationArm) and self.base.code is not None:
+            return self.base.arrived
+        return self.base.motion_ready & (self.base.arrival > .5)
 
     @torch.inference_mode()
     def act(self, frames, first):
         self.stage[first] = 0
-        previous = self.previous
-        pads = super().act(frames, first)
+        previous = self.base.previous
+        pads = self.base.act(frames, first)
+        self.arrival = self.base.arrival.copy()
+        self.motion_ready = self.base.motion_ready
         if not self.links or not self.motion_ready.any():
             return pads
         for k, (net, goal, commands) in enumerate(self.links):
@@ -121,8 +135,8 @@ class Explorer(SkillArm):
             selected = np.flatnonzero(self.stage == k+1)
             if not len(selected):
                 continue
-            logits, done = net(self.previous[selected], previous[selected], goal.expand(len(selected), -1))
-            pads[np.ix_(selected, self.cols)] = commands[logits.argmax(1).numpy()]
+            logits, done = net(self.base.previous[selected], previous[selected], goal.expand(len(selected), -1))
+            pads[np.ix_(selected, self.base.cols)] = commands[logits.argmax(1).numpy()]
             self.arrival[selected] = done.sigmoid().numpy()
         return pads
 
@@ -151,11 +165,15 @@ class Trial:
             np.save(dest / "rgb.npy", data["frames"][:stop, row:row+1])
         return dict(path=str(dest), index=0, subsampled=True, source_row=row, trim=outcome.get("trim", 0))
 
-    def learn_approach(self, checkpoint, row, path, seed):
+    def learn_approach(self, checkpoint, row, path, seed, *, stop=None):
         """Learn which actions led to a promising view, including a visual stopping cue."""
         parent = torch.load(checkpoint, weights_only=True, map_location="cpu")
         stride = parent["skills"]["stride"]
-        x = observe(self.frames[:, row], stride)
+        if stop is None:
+            stop = len(self.frames) - 1
+        if not 0 < stop < len(self.frames):
+            raise ValueError("the target must be an observed effect of a movement")
+        x = observe(self.frames[:stop+1, row], stride)
         start = self.gate[row]
         if start < 1:
             raise ValueError("missing approach")
@@ -199,6 +217,8 @@ def collect(game, checkpoint, goal, out, seed, gpu, budget, probes):
     actor.reset(n)
     span = actor.span
     start, gate = np.full(n, -1), np.full(n, -1)
+    handoff = np.full(n, -1)
+    root = np.full(n, -1)
     logs = deque(maxlen=span)
     np.save(out / "probes.npy", probes)
     env = game.fleet(n, out / "sims", seed, gpus=(gpu,), shards=1)
@@ -218,6 +238,11 @@ def collect(game, checkpoint, goal, out, seed, gpu, budget, probes):
                 history[:span, entering] = np.stack([v[entering] for v, _ in logs])
                 actions[:span, entering] = np.stack([a[entering] for _, a in logs])
             active = np.flatnonzero(start >= 0)
+            reached = (root < 0) & actor.root_arrived
+            root[reached] = t - start[reached] + span
+            if actor.links:
+                switch = (actor.stage == len(actor.links)) & (handoff < 0)
+                handoff[switch] = t - start[switch] + span
             gate[(gate < 0) & actor.motion_ready & (actor.arrival > .5)] = t
             age = t-gate
             rows = np.flatnonzero((gate >= 0) & (age <= h))
@@ -239,6 +264,8 @@ def collect(game, checkpoint, goal, out, seed, gpu, budget, probes):
     gate = np.where((gate >= 0) & (age >= h), gate-start+span, -1)
     np.savez_compressed(out / "experience.npz", frames=history[:t+1+span], actions=actions[:t+1+span])
     meta = dict(task=goal, seed=seed, bodies=n, buttons=game.BUTTONS, starts=start.tolist(), gate=gate.tolist(),
+                handoff=handoff.tolist(), root_arrived=root.tolist(),
+                duration=np.where(start >= 0, t+1-start+span, 0).tolist(),
                 cost=(t+1)*n, stride=actor.stride, net=str(checkpoint))
     write(out / "config.json", meta)
     Image.fromarray(panel(clips[-1])).save(out / "finish.jpg", quality=95)
