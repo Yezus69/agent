@@ -1,3 +1,46 @@
+# One neural player learned two interactions · R1111 · December 12, 2026
+
+**One imitation model completed 14/40 assigned interactions. The contrastive model completed 10/40. Neither entered the castle or earned a star.** The earlier S9 example-based player completed 32/40 under the corresponding conditions in R1110 on different seeds. Each neural player now uses one policy for all three goals. They choose controls from recent visual history and goal images. They do not look up S9 actions during play. The experimenter's task selection and the earlier S9 training search are still necessary. This experiment demonstrates learning from the agent's own past attempts. It does not demonstrate independent discovery of a new objective.
+
+[All three imitation successes after nonzero turns](../runs/lab/G2-motion/20261212/round3/interactions.jpg) · [Protocol](../runs/lab/G2-motion/20261212/round3/design.md) · [Outcomes](../runs/lab/G2-motion/20261212/round3/summary_clean_split0.json) · [Checkpoint hashes](../runs/lab/G2-motion/20261212/round3/weights.sha256) · [Frozen actor](../runs/lab/G2-motion/20261212/round3/source/gcrl.py)
+
+| Frozen from blank | Imitation | Contrastive | Contrastive without extra guidance | Shifted contrastive |
+|---|---:|---:|---:|---:|
+| Sign, ordinary | 8/8 | 8/8 | 8/8 | 8/8 |
+| Tree grip, ordinary | 2/8 | 0/8 | 0/8 | 0/8 |
+| Sign, turns | 2/8 | 2/8 | 2/8 | 0/8 |
+| Tree grip, turns | 2/8 | 0/8 | 0/8 | 0/8 |
+| Castle, ordinary | 0/8 | 0/8 | 0/8 | 0/8 |
+| **Total** | **14/40** | **10/40** | **10/40** | **8/40** |
+
+The turn condition includes one zero-degree row per goal. The [imitation player](../runs/lab/G1-gcrl/20261212/gcbc_r3/best.pt) read the sign after one of seven nonzero rotations and [grabbed a tree](../runs/lab/G2-motion/20261212/round3/turn_split1/events0.jpg) after two of seven. Its two [ordinary tree grips](../runs/lab/G2-motion/20261212/round3/clean_split1/events0.jpg) both ended before the episode did. There is no credit for walking near a target or touching the trunk at ground level. Separate starts for each goal use the same eight effective seeds within a condition. Different seeds can still produce almost identical game states.
+
+The [contrastive sign recovery](../runs/lab/G2-motion/20261212/round3/turn_split0/events0.jpg) after a 180° reversal involved holding the same requested direction for 20 decisions instead of 11 on the zero-degree row. The actor then left the pad neutral for 166 decisions before pressing B. The text appeared just before the cutoff. Turning off guidance produced the same successful assignments. All eight shifted players read the sign on ordinary starts. A clean win by itself is weak evidence for visual recovery.
+
+## Does feedback help the imitation player?
+
+After the primary trial I requested a [separate matched control](../runs/lab/G2-motion/20261212/round3/control_design.md) for the better-performing player. Its 16 games used eight new seeds crossed with the two goals. The shifted arm took a neighboring game's requests before applying the recipient's own steering disturbance. All seven nonzero rows changed all five initial stick commands for every arm and goal.
+
+| Imitation control | Sign | Tree grip | Total | Nonzero turns only |
+|---|---:|---:|---:|---:|
+| Own views with guidance | 3/8 | 3/8 | 6/16 | 5/14 |
+| Same weights without guidance | 4/8 | 1/8 | 5/16 | 4/14 |
+| Shifted guided requests | 0/8 | 1/8 | 1/16 | 1/14 |
+
+[Recorded events](../runs/lab/G2-motion/20261212/round3/feedback/events0.jpg) · [Additional grips](../runs/lab/G2-motion/20261212/round3/feedback/events1.jpg) · [Per-game records](../runs/lab/G2-motion/20261212/round3/feedback/checks.json) · [Timing](../runs/lab/G2-motion/20261212/round3/latency_feedback.json)
+
+This is suggestive evidence that decisions based on the correct history helped after an intervention. The small set and repeated starts leave considerable uncertainty. There is little evidence for a gain from extra guidance. All 38,400 decisions met the scheduled deadline and matched native commands. The guided player's p95 frame age was 66.14 ms with a maximum of 118.70 ms. Five frames were over 100 ms, including two after the opening. No game restarted. A separate model consultation ran outside the game loop. No answers went to the players.
+
+## What changed
+
+Antigravity trained both models with 228 unmirrored S9 attempts added to the previous 320 exploration episodes. The additional 29,280 decisions included failed attempts and successful interactions. This time the model could learn from the actions leading to an outcome. The data came from the independent player's own training archives, including experiments that had returned to places by replaying earlier inputs from cold start. No test trajectories, human gameplay, hidden game state or assisted campaign controls were supplied. No language model was called by the players during these tests.
+
+Sampling, smoothing, the training objective and training duration changed too. The difference from R1110 cannot be attributed solely to adding replay. The original archive retains the earlier bias toward two buttons and the missing labels for some camera inputs. The extra guidance emphasizes actions whose scores increase when shown the goal. A bias in its training signal matters here. The no-goal pass used the first 32 rows in an ordered batch of 128, which meant 16 starts and 16 action changes with no uniform rows. The unguided control uses identical weights and still sees the goal. It measures the effect of using extra guidance at execution. Both copies inherited the same training bias.
+
+The attempts behind the [25 paired choices](../runs/lab/G2-motion/20261212/round3/new_pairs.log) are now part of the training data. Imitation preferred the corresponding actions under both goals in 15/25 cases. Contrastive did so in 9/25 with or without guidance. Treat this comparison solely as a fit diagnostic.
+
+All [140,800 primary decisions](../runs/lab/G2-motion/20261212/round3/latency_clean_split0.json) ran at 10 Hz. No missed submissions, restarts or native input discrepancies occurred. Imitation frame age at submission was 17.92 ms median, 53.05 ms p95 and 251.08 ms maximum. Its 16 frames older than 100 ms all occurred during the opening. Its maximum in free play was 87.55 ms. Contrastive p95 was 55.09 ms. These figures include the concurrent controls. The task durations were 80 seconds for sign and tree and 120 seconds for castle.
+
 # Goal conditioning under steering errors · R1110 · December 12, 2026
 
 **The neural controllers failed to complete the requested tasks.** They can point toward short-term visual targets in recorded experience. That ability did not turn into reliable interaction in play. No stars were collected. No new checkpoint was promoted.

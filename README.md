@@ -2,7 +2,21 @@
 
 The research goal is a single player that gets better through its own experiments in unfamiliar games. SM64 is the current environment. The [charter](AGENTS.md) defines the input boundary. All training episodes begin through normal gameplay. No hidden game state is used by the learner.
 
-## Current path
+## What runs today
+
+The [latest frozen comparison](docs/STATE.md) used one goal-conditioned neural player to read a sign and grip a tree. It completed 14/40 assignments. It earned no stars and failed castle entry. The [footage](runs/lab/G2-motion/20261212/round3/interactions.jpg) shows every successful response to a nonzero turn by that player in the primary trial. The earlier example-based player still reaches the castle more often.
+
+On the workstation, this runs the follow-up with a fresh output directory, local pretrained encoders and the archived evaluation actor. It uses the original follow-up seed for reproduction. Run it on an idle workstation. It launches 48 games for 80 seconds and records roughly 9 GB of RGB observations. The command requires the local run archive.
+
+```bash
+export g1=runs/lab/G1-gcrl/20261212
+export e3=runs/lab/G2-motion/20261212/round3
+bash "$e3/control.sh" "repeat_$(date +%s)" 17
+```
+
+The two assignments use the same trained weights. The controls remove extra goal guidance or send requested inputs to a different game. Each player receives a named goal selected by the evaluator. No language model serves the game loop.
+
+## Where the training experience came from
 
 1. [Acquire control](scripts/learn_access.py) from random play. Locate a period when actions have predictable effects. Test which earlier actions were prerequisites by removing them and starting new games.
 2. [Discover interactions](scripts/learn_landmarks.py) using a local vision-language model, a manual and the player's own views. Try different approaches. Use camera-relative depth estimates during search and train on outcomes.
