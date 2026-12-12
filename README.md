@@ -4,7 +4,9 @@ The research goal is a single player that gets better through its own experiment
 
 ## Current result
 
-The [latest frozen study](docs/STATE.md) reached Bob-omb Battlefield and cleared its opening message on 4/8 ordinary starts and 7/8 in the delay group. It failed on all seven nonzero steering disturbances and earned zero stars. Each evaluation starts at power-on, with one of nine assigned goals. [Full game](runs/lab/G4-acquire/20261212/exam/course/gameplay.mp4) · [Key frames](runs/lab/G4-acquire/20261212/exam/course/proof.jpg) · [Checkpoint](runs/lab/G4-acquire/20261212/frozen/latest.pt)
+[Two learned controllers](docs/STATE.md) reached the path beyond the first wooden bridge in Bob-omb Battlefield on 14/32 and 16/32 frozen starts, compared with 0/32 for the parent. A shifted control also crossed on 10/12 ordinary starts. All seven nonzero turns failed. A separate recovery study learned to compensate for 38/42 initial turns on the castle approach. No autonomous star yet.
+
+[Full game](runs/lab/G6-traverse/20261212/exam/clean/gameplay.mp4) · [Key frames](runs/lab/G6-traverse/20261212/exam/clean/proof.jpg) · [Weights](runs/lab/G6-traverse/20261212/cross/latest.pt) · [Training history and limitations](runs/lab/G6-traverse/20261212/ORIGIN.md)
 
 ## Training from an earlier discovery
 

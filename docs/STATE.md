@@ -1,3 +1,35 @@
+# Reaching the far side of the bridge · R1115 · December 12, 2026
+
+**Two learned continuations reached the raised path beyond the wooden bridge in 14/32 and 16/32 games. Their parent reached it in 0/32. Neither earned a star.** The camera experiment had looked better during practice. Its advantage disappeared in real-time play.
+
+[Watch the first full 163-second trial](../runs/lab/G6-traverse/20261212/exam/clean/gameplay.mp4) · [Key frames](../runs/lab/G6-traverse/20261212/exam/clean/proof.jpg) · [What was automated](../runs/lab/G6-traverse/20261212/ORIGIN.md) · [Frozen controller](../couch/brain/continuation.py)
+
+The [criterion](../runs/lab/G6-traverse/20261212/exam/design.md) required reaching the path beyond the bridge. A [fall at the far edge](../runs/lab/G6-traverse/20261212/exam/clean/edge.jpg) failed. Each row counts every blank power-on start, including failures before the course. Each player received the same seeds and interventions. The shifted player received a neighboring camera player's requested pads and its own disturbance. I reviewed the recorded game with the arm labels visible. The ratings were only for evaluation.
+
+| Crossings in frozen play | Camera practice | Ordinary practice | Earlier player | Shifted |
+|---|---:|---:|---:|---:|
+| [Ordinary](../runs/lab/G6-traverse/20261212/exam/clean/evidence9.jpg) | 9/12 | 9/12 | 0/12 | 10/12 |
+| [Initial delays of 0–20 decisions](../runs/lab/G6-traverse/20261212/exam/delay/evidence9.jpg) | 5/12 | 6/12 | 0/12 | 0/12 |
+| [Initial turns for five decisions](../runs/lab/G6-traverse/20261212/exam/turn/evidence9.jpg) | 0/8 | 1/8 | 0/8 | 0/8 |
+
+Among the 11 nonzero delays, the two learners crossed four and five times. All seven nonzero turns failed for both. The control receiving shifted requests crossed ten times on ordinary starts. Some of the game's early events are extremely repeatable. The delay result shows that matching actions to the current play matters somewhere along the journey. It does not isolate feedback on the bridge.
+
+### The transition itself can fail
+
+Both players used the nine earlier goals unchanged, with the last one serving as the activation for this new assignment. The parent signaled arrival [on the mission screen and during dialogue](../runs/lab/G6-traverse/20261212/exam/delay/switch.jpg), and [in the courtyard on five of seven turns](../runs/lab/G6-traverse/20261212/exam/turn/switch.jpg). In the delay group the earlier player reached outdoor control on 9/12 compared to 7/12 for each continuation. All original weights were checked for equality. Each original goal also produced identical controller decisions on two recorded games from the earlier study, 51,840 comparisons across both players. That comparison is an offline check. Fresh success rates on all nine earlier assignments were not remeasured.
+
+The G4 acquisition algorithm had accepted zero new skills in three complete rounds. Its own failed survey provided the initial observations for this experiment. The new training procedure used local Qwen4 to propose opportunities and controls. It estimated 3D movement from pixels, learned returns, found an unstable transition and tested camera changes. The developer revised these methods between launches. The program selected the movements and examples. The full approach was not discovered by a single unattended run.
+
+The [randomized camera trials](../runs/lab/G6-traverse/20261212/replicate/result.json) matched the desired view 16/16 times versus 11/16 with ordinary movement. The [trainer](../scripts/learn_continuations.py) used every matched visit for each alternative. The two resulting networks had different amounts of data. Both were [reproduced exactly](../runs/lab/G6-traverse/20261212/reproduced.json) from their respective training archives. Training cost after the initial survey was 260 games, 14.50 body-hours and 12 local prompts including analysis of the next view. Zero paid agent calls. The player used local neural weights without a model server.
+
+The [timing audit](../runs/lab/G6-traverse/20261212/exam/aggregate.json) covered 208,640 decisions at 10 Hz on 32 matched starts per player, with zero late submissions, held intervals or restarts. Frame-to-pad median, p95 and maximum were 20.83, 23.20 and 57.73 ms for the camera learner and 18.36, 21.36 and 79.56 ms for ordinary practice. Each request was reproduced from the recorded views and the resulting commands matched native input logs.
+
+### A separate recovery result · R1114
+
+On another set of power-on games, the [spatial player](../couch/brain/g5_spatial.py) reached the castle after 38/42 unseen initial turns. The pixel network trained on the same recoveries reached it 27/42 times, the unchanged parent 4/42 and shifted requests 1/42. The spatial controller also reached [playable Bob-omb Battlefield on 5/7 turns](../runs/lab/G5-recover/20261212/sealed_exam/main_bob_t5/settled_proof.jpg) versus 0/7 for the previous player. [Recorded results](../runs/lab/G5-recover/20261212/sealed_exam/summary.json).
+
+The training search used [hand-set escape behavior at particular waypoint indices](../scripts/g5_recover.py). The successful neural player ran independently of that tool. The steering durations tested were inside the range practiced. This is evidence for acquiring corrections on one approach. Those weights were separate from the bridge study.
+
 # From blank to a playable course · R1112 · December 12, 2026
 
 **The player entered Bob-omb Battlefield and cleared its opening message in 4/8 ordinary games, 7/8 games in a delay group and 1/8 in a steering group. Zero stars.** It failed all seven nonzero steering disturbances. It also lost some reliability on earlier tasks. The independent program is still far from beating the game.
