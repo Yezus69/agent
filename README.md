@@ -1,0 +1,38 @@
+# Learning to play from experience
+
+The research goal is a single player that gets better through its own experiments in unfamiliar games. SM64 is the current environment. The [charter](AGENTS.md) defines the input boundary. All training episodes begin through normal gameplay. No hidden game state is used by the learner.
+
+## Current path
+
+1. [Acquire control](scripts/learn_access.py) from random play. Locate a period when actions have predictable effects. Test which earlier actions were prerequisites by removing them and starting new games.
+2. [Discover interactions](scripts/learn_landmarks.py) using a local vision-language model, a manual and the player's own views. Try different approaches. Use camera-relative depth estimates during search and train on outcomes.
+3. [Practice corrections](scripts/improve_landmarks.py) using the earlier visual judgments and fresh control experiments. This stage makes no language-model calls.
+4. [Extend a failed approach](scripts/explore_landmarks.py) by sampling short continuations and reusing previously learned interactions. Verify a proposed transition by examining what happens next.
+5. [Play](couch/brain/landmark.py) using frozen local weights. The controller matches two consecutive images to learned actions. The task name selects a learned goal. It cannot interpret arbitrary new instructions.
+
+The independent player has learned a few interactions. It has earned **zero stars**. The [earlier campaign](docs/STATE.md) reached three stars using AI-assisted movements. None of those movements were supplied to the independent player.
+
+## Reproduce the spatial player
+
+On the research workstation, use an unused output directory. This example reuses the independent opening checkpoint, previously grounded observations and logged intervention trials. It runs without a model server or new game launches. The practice archive and checkpoints are local and excluded from Git.
+
+```bash
+export PYTHONPATH=. CUDA_DEVICE_ORDER=PCI_BUS_ID HF_HUB_OFFLINE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+py=~/venvs/gpu/bin/python
+data=runs/lab/S9-spatial/20261212
+out=runs/spatial-rebuild
+"$py" -m scripts.learn_landmarks --game sm64 \
+  --opener runs/core/baselines/s8_access.pt --practice "$data/sustained" \
+  --out "$out/first" --seed 76431604
+"$py" -m scripts.improve_landmarks --game sm64 \
+  --opener "$out/first/latest.pt" --practice "$data/sustained" --reuse "$data" \
+  --out "$out/second" --seed 4457843
+"$py" -m scripts.explore_landmarks --game sm64 \
+  --opener "$out/second/latest.pt" --proposals "$data/complete" --practice "$data/causal1" \
+  --out "$out/third" --seed 782917482
+```
+
+For new experience, omit `--practice` from the first and third commands and provide a local multimodal server using `--url` and `--model`. The experiment used Qwen4, the locally installed VGGT-SLAM fork with `--geometry-python ~/venvs/slam2/bin/python`, and `--gpus 0 1`. For the second command, point `--practice` to the first command's output and omit `--reuse`. The correction learner uses a cached DINOv3 encoder. For the third command, supply a teacher archive with at least one unfinished goal via `--proposals`. New runs may discover different tasks or fail. The programs assume the current adapter's analog stick representation, camera-relative movement, and a visible avatar.
+
+Read [the results](docs/STATE.md), [failure modes](docs/FAILED.md) and [scaling questions](docs/SCALING.md) before extending the agent. The run cleanup is recorded under D099 in [the decisions ledger](lab/decisions.jsonl). Historical reports may reference retired source or raw captures that were removed. Git revision `8cc1b126` contains the retired training code.

@@ -1,3 +1,56 @@
+# Learning a longer interaction from the agent's own play · R1106–R1109 · December 12, 2026
+
+**The independent player entered the castle on 6/6 ordinary starts, 12/12 with movement delayed and 1/12 after a sideways push.** It earned zero stars. The previous assisted campaign remains at 3/120.
+
+[Castle highlights](../runs/lab/S9-spatial/20261212/journey/castle.mp4) · [Uncut game](../runs/lab/S9-spatial/20261212/journey/full.mp4) · [Key frames](../runs/lab/S9-spatial/20261212/journey/proof.jpg) · [Frozen weights](../runs/core/baselines/s9_landmarks.pt) · [Rebuild instructions](../README.md)
+
+One frozen checkpoint, SHA-256 `2a40a97d59b5ef95c966d6b6a3ea1448304437327fc0d71b935f28833399e77d`, served the three requested goals in separate games from blank. It uses the independent S8 opening. It has no S7 movements. The evaluator selected the goal by name. The visual policy then chose its inputs at each step from two consecutive images. The timed control used the representative input sequence starting from the same learned opening. The other controls ran the visual policy with the next task assigned, or gave the live requests to an adjacent game.
+
+| R1109, one goal per game | Visual | Timed | Other goal | Shifted requests |
+|---|---:|---:|---:|---:|
+| Read sign, ordinary | 6/6 | 6/6 | 0/6 | 6/6 |
+| Grab tree above ground, ordinary | 6/6 | 6/6 | 0/6 | 6/6 |
+| Enter castle, ordinary | 6/6 | 6/6 | 0/6 | 6/6 |
+| Enter castle, 0–20 neutral requests | 12/12 | 1/12 | 0/12 | 0/12 |
+| Enter castle, first five stick requests redirected | 1/12 | 0/12 | 0/12 | 2/12 |
+
+The zero-delay case was the only timed win in the delay group. Steering was changed by one or two adjacent positions on the 32-direction ring relative to the first request. These are small disturbances. The timed and shifted controls matched ordinary play. The policy reliably handles an interruption in time. Its ability to recover from a changed path is limited. The tree task was scored by sustained contact with the trunk above ground. Some attempts went higher. The score does not require reaching the top.
+
+Each game lasted 120 seconds at 10 Hz. All 50,400 decisions per arm were submitted without a missed deadline, restart or native input mismatch. Replaying recorded RGB reproduced the requested actions. The visual player's median / p95 / maximum frame ages at submission were 20.06 / 25.43 / 63.16 ms. The [audit](../runs/lab/S9-spatial/20261212/journey/results.json) counted entering the interior using post-game records and checked the [images](../runs/lab/S9-spatial/20261212/journey/clean/finish2.jpg). No telemetry was used by the learner. [Protocol](../runs/lab/S9-spatial/20261212/journey/design.txt).
+
+## How the language model helped
+
+Local Qwen4 proposed visible interactions from the manual and the agent's images. The agent tested movements from fresh launches. The teacher also judged outcomes. It sometimes hallucinated objects outside the screen, including a painting at a waterfall. The mirrored image helped catch the error. The [spatial search](../scripts/learn_landmarks.py) used camera-relative points from VGGT depth and intrinsics. Different windows disagreed on scale. Comparing sustained progress within a window helped reject an apparently close object seen only at the end. For both short successes an image-plane calculation chose the same initial directions, so these results cannot establish that the depth model was necessary.
+
+To extend the search, the [planner](../scripts/explore_landmarks.py) proposed alternative futures from earlier experience. It played every approach from power-on. I designed and revised the search after inspecting earlier failures. The code and the local teacher chose the actions and intermediate destinations. Movement alone failed at a dialogue. Reusing the earlier interaction controls produced a change when different movements had almost identical effects. A later short clip led Qwen to mistake an interior door for a failed entry. Showing the [surroundings before and after, plus a subsequent interaction](../runs/lab/S9-spatial/20261212/causal1/8/follow/view.png) let it verify the transition.
+
+The [deployed controller](../couch/brain/landmark.py) is a nearest-example classifier over visual transitions. It runs entirely on local weights with no language model, search or external notes. The search used open-loop repetition to revisit places during training. The controller has no learned global map, no semantic interpretation of new instructions and no autonomous mechanism for choosing the next objective. Recompilation from the recorded practice reproduced all three checkpoint hashes. The teacher's decisions themselves may vary on another run.
+
+## Did more practice help?
+
+[Watch a correction](../runs/lab/S9-spatial/20261212/again/correction.mp4) · [Matched frames](../runs/lab/S9-spatial/20261212/again/proof.jpg) · [Input comparison](../runs/lab/S9-spatial/20261212/again/paired.json)
+
+R1106's [first player](../runs/lab/S9-spatial/20261212/outcomes.json) learned two interactions but repeatedly missed the sign under lateral disturbances. The [next practice round](../scripts/improve_landmarks.py) tried 101 corrections from new games. It compared the effects with previous Qwen judgments using DINOv3 features. No more teacher calls or hand labels were needed. The model retained four additional approaches per task. In the filmed pair both games had identical pixels from power-on through decision 607, when their control requests diverged.
+
+| R1107 matched starts | After practice | Before practice | Timed | Shifted |
+|---|---:|---:|---:|---:|
+| Sign, practiced steering ranges | 16/16 | 0/16 | 0/16 | 5/16 |
+| Tree, practiced steering ranges | 13/16 | 12/16 | 2/16 | 4/16 |
+| Sign, larger steering error | 0/8 | 0/8 | 0/8 | 0/8 |
+| Tree, larger steering error | 3/8 | 2/8 | 4/8 | 2/8 |
+| Ordinary, both tasks | 16/16 | 16/16 | 16/16 | 16/16 |
+| Delayed, both tasks | 16/16 | 16/16 | 3/16 | 2/16 |
+
+Each 80-second group ran at 10 Hz. The earlier and revised players had median / p95 latencies of 19.80 / 22.42 ms in R1106 and 20.14 / 23.26 ms in R1107 respectively. The [results](../runs/lab/S9-spatial/20261212/again/outcomes.json) include 80 starts per arm. The larger error was three adjacent stick positions. I replaced a whole interrupted group on fresh seeds after [process restarts](../runs/lab/S9-spatial/20261212/again/novel_interrupted/fleet.json). All valid groups had complete native inputs. Repeated observations within this one scene limit the statistical interpretation.
+
+**R1108 failed to establish a benefit for the learned linear displacement model.** With comparable practice, predicting corrections from the fitted 3D changes scored 31/48. Using stick directions alone scored 33/48, timed actions 6/48 and shifted inputs 8/48. These trials used the same heading distribution with 2, 5 or 7 affected decisions. Both visual approaches retained 16/16 ordinary outcomes. Deduplication produced 101 vs 98 practice attempts, 72 of which were shared. Both still used the earlier grounded practice and outcome labels. This comparison isolates the correction proposal, leaving the role of depth in initial discovery open. Median / p95 for the fitted player were 21.72 / 25.15 ms, one observation reached 123.19 ms, and no valid group missed a submission. [Comparison](../runs/lab/S9-spatial/20261212/ablate/outcomes.json).
+
+## Costs and evidence
+
+The full [training history](../runs/lab/S9-spatial/20261212/ORIGIN.md) includes failures, ablations, pilots and 61 subsequent castle probes whose checkpoint was never evaluated or promoted. The [completed training budget](../runs/lab/S9-spatial/20261212/total.json) was 2,003 launches and 44.19 simulated body-hours beyond S8. There were 1,979 local teacher requests and zero paid training or runtime calls. All frozen exams ran with the teacher shut down. One setup error before play and a port conflict during training are preserved. The [clean-up manifest](../runs/lab/S9-spatial/20261212/cleanup.json) records removal of 551 older files under D099. Earlier reports retain their result summaries, films and input logs. Replaying all historical raw frames is no longer possible.
+
+---
+
 # Reaching playable control from blank games · R1105 · December 12, 2026
 
 **A standalone learner started the game and cleared the introductory dialogue on 16/16 fresh starts after a new training run.** The earlier opener stalled at the dialogue on all 16. The new player earned zero stars. The campaign record with previously assisted skills remains 3/120.

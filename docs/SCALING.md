@@ -2,6 +2,14 @@
 
 Treat this as a research plan. The general agent does not exist yet. Keep SM64 as the only game until the code can discover a new objective, recover under visual feedback and keep earlier skills without an operator supplying actions. A second game will be a transfer test.
 
+## The immediate bottleneck
+
+The [spatial experiments](STATE.md) recovered a few useful interactions from the independent opening. The longer search still replays a prefix on every branch. When an encounter changes, the same prefix may no longer return the agent to the place it meant to investigate. The visual controller can recognize familiar transitions and still have no idea which way to turn after displacement.
+
+Separate two questions. Can the player reach a specified visual goal from an unfamiliar approach? Can it choose a useful intermediate goal when the destination is out of view? First compare a goal-conditioned imitation policy and a goal-conditioned value learner with the same experience, perception and budget. Include other goals in the same scene. Hold out entire approach families. Test free movement on real games with fresh seeds, delays and signed heading errors. Count failures to begin moving. Only then test planning over edges that have been successfully traversed in both training and fresh games.
+
+These questions are related to [GameBoyWorlds](https://arxiv.org/abs/2609.32093), which tests learning from experience on held-out games, and [The Planning Limits of Latent World Models](https://arxiv.org/abs/2609.39235), which studies how prediction horizon affects action selection. The results in those settings do not establish transfer to this game. The most useful comparison here is whether a learned model can outperform equally expensive control exploration using simple displacement assumptions.
+
 ## Learning without an expert in the loop
 
 The [motor practice experiment](../scripts/learn_access.py) separates two uses of a model. It can adjust the timing of a movement during a game. It can also judge where to spend more training effort. These need separate evidence. In R1103 the sensor recognized 45/48 imposed delays at the first eligible movement, but the controller saved 14/48, equal to the parent. It made harmful changes when deployed more broadly.
