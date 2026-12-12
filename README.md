@@ -12,6 +12,16 @@ The research goal is a single player that gets better through its own experiment
 
 The independent player has learned a few interactions. It has earned **zero stars**. The [earlier campaign](docs/STATE.md) reached three stars using AI-assisted movements. None of those movements were supplied to the independent player.
 
+## Comparing choices after practice
+
+The [matched experiment](docs/STATE.md) compares the earlier spatial player with goal-conditioned imitation and contrastive control on fresh starts. To find the decisions separating success from failure in the original practice archive, install the optional `practice` dependencies and run
+
+```bash
+~/venvs/gpu/bin/python -m scripts.decision_pairs runs/lab/S9-spatial/20261212/frozen runs/choices.json
+```
+
+Each record points to two attempts in the same batch and the first time their requests differed. Index `rgb.npy` and `plans.npy` by time and attempt. The view at time `t` precedes the requested action at `t`. Unknown outcomes and identical request sequences supply no action comparisons. Later requests can also differ, so these pairs identify decisions worth investigating. They do not prove which action caused a win.
+
 ## Reproduce the spatial player
 
 On the research workstation, use an unused output directory. This example reuses the independent opening checkpoint, previously grounded observations and logged intervention trials. It runs without a model server or new game launches. The practice archive and checkpoints are local and excluded from Git.

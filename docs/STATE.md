@@ -1,3 +1,43 @@
+# Goal conditioning under steering errors · R1110 · December 12, 2026
+
+**The neural controllers failed to complete the requested tasks.** They can point toward short-term visual targets in recorded experience. That ability did not turn into reliable interaction in play. No stars were collected. No new checkpoint was promoted.
+
+[Combined evidence](../runs/lab/G2-motion/20261212/summary_clean_final.json) · [Protocol](../runs/lab/G2-motion/20261212/design.md) · [Frozen source](../runs/lab/G2-motion/20261212/source/gcrl.py) · [Hashes](../runs/lab/G2-motion/20261212/weights.sha256) · [Decision analysis](../runs/lab/G2-motion/20261212/notes.md)
+
+The two models trained by Antigravity shared a visual encoder, relative depth estimates, a short recurrent history and the same replay. One imitated actions conditioned on future images. The other also learned to distinguish actual futures from alternative goals and used its predictions to rank actions. Both got their goal images from the S9 agent's own earlier discoveries. They had no S9 control trajectories. S9 itself learned directly from those trials. The shifted control sent each contrastive player's requested commands to a neighboring game before applying the recipient's disturbance. Every group started from blank power-on. All players used S8 for opening control. No paid or local language model participated during evaluation.
+
+| Goal and condition | Contrastive R2 | Imitation R2 | S9 | Shifted |
+|---|---:|---:|---:|---:|
+| Sign, clean | 0/8 | 0/8 | 8/8 | 0/8 |
+| Tree, clean | 0/8 | 0/8 | 8/8 | 0/8 |
+| Sign, delay | 0/8 | 0/8 | 8/8 | 0/8 |
+| Tree, delay | 0/8 | 0/8 | 8/8 | 0/8 |
+| Sign, turns | 0/8 | 0/8 | 4/8 | 0/8 |
+| Tree, turns | 0/8 | 0/8 | 4/8 | 0/8 |
+| Castle, clean | 0/8 | 0/8 | 8/8 | 0/8 |
+| Castle, turns | 0/8 | 0/8 | 2/8 | 0/8 |
+| **Total** | **0/64** | **0/64** | **50/64** | **0/64** |
+
+The [castle steering group](../runs/lab/G2-motion/20261212/castleturn_fresh/events0.jpg) includes one unperturbed S9 success and one after steering reversal. The imitation player read a sign while assigned the castle. That did not earn credit. In a [separate turn group](../runs/lab/G2-motion/20261212/summary_prior.json), the contrastive model from the first round, the second round and the second round with only the final visual target each completed 0/16 short tasks.
+
+### Timing and exclusions
+
+[All 230,400 primary decisions](../runs/lab/G2-motion/20261212/latency_clean_final.json) ran at 10 Hz. The four players ran concurrently. None missed a scheduled submission, restarted or disagreed with the native command record. The number of native frames under a command varied. The contrastive player's median / p95 / maximum frame ages at submission were 22.55 / 69.85 / 236.04 ms, with 17 frames older than 100 ms. Two of those occurred after the opening. Imitation and S9 p95 were 68.45 and 67.24 ms. The separate turn group's contrastive R2 p95 was 93.67 ms.
+
+The [protocol log](../runs/lab/G2-motion/20261212/design.md) records startup problems, scheduling overlap during the opener, a terminated turn run, a completed extra clean run and a castle steering run with 32 restarts and 51 late commands. Fresh groups replaced those attempts. I retained their records. The repeated complete clean group agreed on all four scores.
+
+Each turn group includes a zero-degree row. The other seven rows received a requested rotation of ±45°, ±90°, ±135° or 180° for the first five decisions after requesting movement. The harness rotates each issued direction to the nearest supported stick cell while preserving tilt. This is a different disturbance from R1109. The [S9 sign and tree results](../runs/lab/G2-motion/20261212/turn_retry/events0.jpg) include three successes each at nonzero angles. The delay groups include one zero-delay row. The imitation player never requested directional movement on any of the 24 sign assignments, so its failures include cases where a scheduled intervention never triggered. Neither neural model achieved either short interaction while assigned the other short goal in the primary comparison. An [unintended tree grip](../runs/lab/G2-motion/20261212/castle/events0.jpg) during an imitation run with the castle goal did not count. Events were checked throughout each game, including interactions that the player subsequently left. R1109's short-task scoring used the end of play.
+
+## Where the policies failed
+
+On the [clean sign attempts](../runs/lab/G2-motion/20261212/clean_final/overview0.jpg) the contrastive player ran past the sign and the imitation player stayed near the start. Across all 24 sign trials the contrastive controller requested B on one decision after the opening. The [tree runs](../runs/lab/G2-motion/20261212/clean_final/overview1.jpg) also show the contrastive controller getting close without attaching. Two of the [training targets](../runs/lab/G2-motion/20261212/intended.jpg) for each of these tasks already showed success. The model saw a target after the action without necessarily knowing which action could cause it.
+
+The [matched choices](../runs/lab/G2-motion/20261212/choices.jpg) suggest a specific way to investigate this failure. Pair earlier successes with similar failed attempts and compare the first decision that differed. Hold the visual history fixed and swap the two desired outcomes. On 22/25 such training pairs the contrastive actor shifted its relative preference in the right direction. Only 1/25 pairs actually favored the corresponding action for both goals. This offline diagnostic uses two supplied choices, can be confounded by later actions and cannot establish that the first difference caused the result. A useful next experiment would teach the model to choose between actions at these moments and check its choices by trying them in new games.
+
+## Limits
+
+The 320 exploration episodes supplied 160,000 decisions after the opening. The replay split held out 40 original episodes and their horizontal reflections. A round-one policy collected 96 of the episodes. Its selection had already used some validation families. The training sampler favored two buttons and tried them under an image-change rule. This hand-selected prior limits claims of cross-game generality. A camera button was missing from the saved action vocabulary on some training ticks. Both players trained on the same imperfect records. The collector audit estimated at most 41 such ticks across the three batches. Test actions were checked against the native records. Different seeds can produce identical starts, so rates within a group should not be treated as independent evidence of generalization.
+
 # Learning a longer interaction from the agent's own play · R1106–R1109 · December 12, 2026
 
 **The independent player entered the castle on 6/6 ordinary starts, 12/12 with movement delayed and 1/12 after a sideways push.** It earned zero stars. The previous assisted campaign remains at 3/120.
