@@ -43,9 +43,11 @@ def run(args):
         specs.append(("shuffled", None, args.trained))
     names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label, _, _ in specs]
     n = len(names) * b
-    save = {}
-    if getattr(args, "initial_save", None) is not None:
-        save = copy_initial_save(args.initial_save, root / "sims", n)
+    initial = getattr(args, "goal_save", None)
+    if initial is None:
+        initial = [getattr(args, "initial_save", None)] * len(goals)
+    if len(initial) != len(goals):
+        raise ValueError("provide one --goal-save per goal, using '-' for a blank file")
     if args.buttons is None:
         keep = allowed_buttons("sm64", BUTTONS, "yaml", [])
     else:
@@ -54,6 +56,8 @@ def run(args):
     warm = np.zeros((b, 240, 320, 3), np.uint8)
     for group, name in enumerate(names):
         goal_id, which = divmod(group, len(specs))
+        src = initial[goal_id]
+        save = {} if src in (None, "-") else copy_initial_save(Path(src), root / "sims", b, first=group * b)
         _, spec, ckpt = specs[which]
         d = root / name
         (d / "telem").mkdir(parents=True)
@@ -182,7 +186,9 @@ if __name__ == "__main__":
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--goal", action="append", help="repeat to evaluate each checkpoint on multiple tasks")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--initial-save", type=Path, help="earned SM64 save file to copy before power-on")
+    saves = p.add_mutually_exclusive_group()
+    saves.add_argument("--initial-save", type=Path, help="earned SM64 save file to copy before power-on")
+    saves.add_argument("--goal-save", action="append", help="initial file per goal in order, or '-' to start blank")
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--bodies", type=int, required=True)
     p.add_argument("--ticks", type=int, required=True)

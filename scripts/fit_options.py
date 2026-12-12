@@ -14,30 +14,55 @@ from couch.brain.rehearsal import decode, goal_code
 from scripts.recollect import actions
 
 
-def train(args):
-    args.out.mkdir(parents=True, exist_ok=False)
-    torch.manual_seed(args.seed)
-    with np.load(args.trials) as z:
+def read_trials(path):
+    with np.load(path) as z:
         clips, rewards, variants = z["clips"], z["returns"], z["pads"]
         buttons, goal = z["buttons"].tolist(), z["goal"].item()
         ids = z["group"]
     k, steps, cols = variants.shape
     if rewards.shape != (len(clips), k) or clips.ndim != 5 or clips.dtype != np.uint8 or clips.shape[-1] != 3:
         raise ValueError("expected grouped RGB histories and one return per alternative")
-    if len(set(ids)) != len(clips) or not np.isfinite(rewards).all():
+    if len(ids) != len(clips) or len(set(ids)) != len(ids) or not np.isfinite(rewards).all():
         raise ValueError("need independent experiments and finite returns")
     if cols != len(buttons)+1 or (variants[:, :, 0] >= CELLS).any() or (variants[:, :, 1:] > 1).any():
         raise ValueError("invalid alternatives")
-    value = fit_value(clips, rewards)
-    episodes = [(goal, variants)]
+    return goal, buttons, variants, clips, rewards
+
+
+def train(args):
+    args.out.mkdir(parents=True, exist_ok=False)
+    torch.manual_seed(args.seed)
+    paths = [args.trials, *args.rehearse_trials]
+    episodes, histories, returns, datasets = [], [], [], []
+    for file in paths:
+        goal, names, variants, clips, rewards = read_trials(file)
+        if not episodes:
+            k, buttons, shape = len(variants), names, clips.shape[1:]
+        if len(variants) != k or clips.shape[1:] != shape or set(names) != set(buttons):
+            raise ValueError("each trial bank needs the same action set, head count and visual history shape")
+        # Rank within each goal so the fixed ablation is its best constant alternative.
+        order = (-rewards.mean(0)).argsort(kind="stable") if len(paths) > 1 else np.arange(k)
+        variants = variants[order][:, :, [0, *(names.index(b)+1 for b in buttons)]]
+        episodes.append((goal, variants))
+        histories.append(clips)
+        returns.append(rewards[:, order])
+        datasets.append(dict(goal=goal, steps=variants.shape[1], count=len(clips),
+                             order=order.tolist(), mean_returns=rewards.mean(0).tolist()))
+    # Ignore features varying solely between goals, such as changes of background.
+    active = np.logical_or.reduce([(h != h[:1]).any(0) for h in histories])
+    value = fit_value(np.concatenate(histories), np.concatenate(returns), np.flatnonzero(active))
     for file in args.retain:
         names, seq = actions(file, 0)
+        if set(names) != set(buttons):
+            raise ValueError("incompatible retained controller")
         seq = seq[:, [0, *(names.index(b)+1 for b in buttons)]]
         with np.load(file) as z:
             episodes.append((z["goal"].item(), np.repeat(seq[None], k, axis=0)))
-    meta = dict(vars(args), count=len(clips), steps=steps, heads=k, mean_returns=rewards.mean(0).tolist())
+    if len(set(g for g, _ in episodes)) != len(episodes):
+        raise ValueError("one bank or retained trajectory per distinct goal")
+    meta = dict(vars(args), heads=k, datasets=datasets, **datasets[0])
     (args.out / "config.json").write_text(json.dumps(meta, default=str, indent=2)+"\n")
-    compile_motor(args, episodes, value, buttons, tuple(clips.shape[1:]))
+    compile_motor(args, episodes, value, buttons, tuple(shape))
 
 
 def compile_motor(args, episodes, value, buttons, clip_shape):
@@ -73,6 +98,7 @@ def compile_motor(args, episodes, value, buttons, clip_shape):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", type=Path)
+    p.add_argument("--rehearse-trials", type=Path, nargs="+", default=[], help="additional matched trial banks")
     p.add_argument("--retain", type=Path, nargs="*", default=[])
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)

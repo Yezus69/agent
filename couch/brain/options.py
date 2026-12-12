@@ -24,10 +24,13 @@ class Motor(nn.Module):
         return self.net(torch.cat((phase.cos(), phase.sin(), goal), dim=1))
 
 
-def fit_value(clips, outcomes):
+def fit_value(clips, outcomes, index=None):
     """Interpolate measured returns with a radial basis network and a constant bias."""
     x = torch.as_tensor(clips).flatten(1)
-    index = torch.where((x != x[0]).any(0))[0]
+    if index is None:
+        index = torch.where((x != x[0]).any(0))[0]
+    else:
+        index = torch.as_tensor(index, dtype=torch.long)
     if not len(index):
         raise ValueError("identical observations cannot identify a choice")
     x = x[:, index].double() / 255

@@ -12,13 +12,17 @@ from couch.adapter.base import CELLS, STICK
 from scripts.recollect import actions
 
 
-def edits(pads, error, budget, seed):
-    """Locate a rise in visual error and vary the nearest button holds."""
+def change_point(error):
     # Fit two segments to the error scale. A late scene cut can have the largest raw jump.
     y = np.log1p(np.median(error, axis=1))
     t = np.arange(1, len(y))
     gain = (np.cumsum(y)[:-1] - y.mean() * t) ** 2 / (t * (len(y)-t))
-    split = int(gain.argmax()) + 1
+    return int(gain.argmax()) + 1
+
+
+def edits(pads, error, budget, seed):
+    """Locate a rise in visual error and vary the nearest button holds."""
+    split = change_point(error)
     idle = (pads[:split, 0] == STICK["center"]) & ~pads[:split, 1:].any(1)
     rest = np.flatnonzero(idle)
     begin = int(rest[-1])+1 if len(rest) else 0
@@ -51,7 +55,7 @@ def edits(pads, error, budget, seed):
     raise ValueError("not enough distinct button edits for this budget")
 
 
-def collect(args, game, names, ref, seq, index):
+def collect(args, game, names, ref, seq, index, ref_shift=0):
     d = args.out / f"trial{index}"
     d.mkdir()
     meta = {}
@@ -69,7 +73,7 @@ def collect(args, game, names, ref, seq, index):
             if t > 1 and env.dones().any():
                 raise RuntimeError("unexpected restart invalidates pairing")
             clips.append(frames[:, ::3, ::4].copy())
-            diff = frames[:, ::6, ::8].astype(np.float32) - ref[t, ::6, ::8]
+            diff = frames[:, ::6, ::8].astype(np.float32) - ref[max(0, t+ref_shift), ::6, ::8]
             error[t] = np.abs(diff).mean((1, 2, 3))
             frames = env.step(np.repeat(pad[None], args.starts, axis=0))
     finally:

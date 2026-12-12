@@ -1,3 +1,63 @@
+# To the Top of the Fortress · December 11, 2026 · R1097
+
+**The frozen agent earned and saved a previously unrecorded star twice in 32 starts.** The [three-star file](../runs/core/saves/s4_tower/sm64_save_file.bin) preserves the two earlier awards from [the starting file](../runs/core/saves/s2_whomp/sm64_save_file.bin). This is a continuation across versions, with a normal cold boot for each attempt. The checkpoint has separate goals. No uninterrupted trip from a blank file to three stars was tested.
+
+[Tower climb](../runs/lab/S4-discovery/20261211/rt1/win11/tower.mp4) · [Full power-on](../runs/lab/S4-discovery/20261211/rt1/win11/power-on.mp4) · [Contact sheet](../runs/lab/S4-discovery/20261211/rt1/win11/proof.jpg) · [Second win](../runs/lab/S4-discovery/20261211/rt2/win12/power-on.mp4) · [Shared weights](../runs/core/baselines/s4_four_goals.pt)
+
+| Frozen controller | First 16 | Next 16 | Total | Frame-to-pad p50 / p95 |
+|---|---:|---:|---:|---:|
+| Four goals, visual choice | 1 | 1 | 2/32 | 20.96 / 22.17 ms |
+| Previous three goals, asked for the new one | 0 | 0 | 0/32 | 18.42 / 20.40 ms |
+| Fixed best training alternative | 1 | 3 | 4/32 | 16.05 / 19.06 ms |
+| Candidate inputs shifted to different games | 1 | 2 | 3/32 | 14.62 / 17.78 ms |
+
+The parent had no learned meaning for the new goal ID. The two successful candidate runs used the same sequence as the fixed alternative. In one matched game those same decisions produced different outcomes. All 32 choices were independently reproduced from the 13 observed frames up to the choice at 51.4 seconds. Native action hold times can vary. The trained actor had no deadline drops in 200 seconds per game at a scheduled 10 Hz. Its maximum frame age on submission was 98.87 ms. [First audit](../runs/lab/S4-discovery/20261211/rt1/results.json) · [Second audit](../runs/lab/S4-discovery/20261211/rt2/results.json) · [Pooled results](../runs/lab/S4-discovery/20261211/summary.json).
+
+**Interpretation.** The evidence supports reuse of earlier experience and acquisition of a new movement sequence with training assistance. It gives no evidence that visual selection improves the tower win rate. After the single choice the actor is driven by elapsed time and a goal identifier. The separate duration experiment in R1096 was not part of this checkpoint.
+
+## What transferred
+
+The old inputs missed the painting on the two-star file. A vote over visual matches to the previous recording identified an eight-second change in timing. Searching how long to wait before two later mismatches found an additional 87 and 48 controller ticks. The tower was new. I designed exploratory action families and judged which resulting frames showed useful intermediate landings. The search sampled pads, chose representative endpoints and replayed the full game each time. The screen reader saw the count increase on ten final trials. A continuation from an earlier award accepted the save.
+
+The [transfer tools](../scripts/transfer_skills.py) recover the first visual rejoin, propose searches near a change in visual error and transplant variations when they fit a shared action segment. The [reconstruction](../runs/lab/S4-discovery/20261211/reproduce.py) recovered both waits from stored searches and all ten alternatives from the old bank and new success. Training compared those ten alternatives on 60 matched starts. There were 32 visually confirmed matches to the ending, concentrated in 13 starts. The best single alternative worked on 8/60. More compute on unrelated failures is unlikely to resolve this on its own.
+
+The total for completed S4 training and exploratory attempts was 2,694 power-ons, 123.56 simulated body-hours, plus an interrupted training batch and earlier assisted experience. No new paid API job ran. This assistant's training guidance has unknown cost. No paid or local LLM, exploratory tool, action tape, game internals or training notes were used to choose actions during frozen play. The [training history](../runs/lab/S4-discovery/20261211/ORIGIN.md) includes unsuccessful probes and visual feedback. [Design](../runs/lab/S4-discovery/20261211/design.txt) · [Training costs](../runs/lab/S4-discovery/20261211/cost.json) · [Screens](../runs/lab/S4-discovery/20261211/hits10.jpg) · [Scaling criteria](SCALING.md).
+
+## Earlier goals on the same checkpoint
+
+| Goal | Initial save | S4 | S3 on matched starts | S4 p50 / p95 |
+|---|---|---:|---:|---:|
+| Big Bob-omb on the Summit | Blank | 1/10 | 0/10 | 22.09 / 22.93 ms |
+| Behind Chain Chomp’s Gate | Blank | 7/10 | 8/10 | 19.08 / 20.89 ms |
+| Chip Off Whomp’s Block | Summit | 0/50 | 1/50 | 19.66 / 22.12 ms |
+
+The first group ran all three older goals for 415 seconds on the same ten seeds. Chip scored 0/10 on both checkpoints. We added 24 matched starts for Chip (0/24 vs 1/24) and a final 16 with the fixed and shuffled controls (all arms 0/16). Extra groups ran for 203 seconds each. Chip latency uses the common first 203 seconds. The oldest submitted frame in that comparison was 314.57 ms old even though all scheduling deadlines were met. No restarts or native pad mismatches occurred. [Results](../runs/lab/S4-discovery/20261211/kept.json) · [Confirmed award frames](../runs/lab/S4-discovery/20261211/kept.jpg).
+
+**Chip retention is unproven.** The actor was trained on four goals and earned three distinct awards in the frozen comparisons. Feeding the two selectors identical retained Chip images changed the selected movement on 10/50 of S4’s clips and 12/50 of S3’s. They chose the same action sequence on the parent’s only winning clip. The evidence cannot attribute the failure to forgetting alone. [Choice audit](../runs/lab/S4-discovery/20261211/interference.json).
+
+## Reproducing the fit and the tower comparison
+
+Run from the checkout root. The archived corpus and models live locally under runs. The two new directories below must be fresh. The evaluation command measures the preserved checkpoint. Use refit/latest.pt to measure a new fit instead.
+
+```bash
+r=runs/lab/S4-discovery/20261211
+s=runs/lab/S3-correction/20261211
+old=runs/lab/S1-practice/20261211
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=1 ~/venvs/gpu/bin/python -m scripts.fit_options "$r"/bank10.npz \
+  --rehearse-trials "$s"/trial24.npz --retain "$old"/c0/actions.npz "$old"/second0/0/actions.npz \
+  --out "$r"/refit --device cuda:0 --epochs 350
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE \
+~/venvs/gpu/bin/python -m scripts.paired_exam --arm couch.brain.options:OptionArm \
+  --trained runs/core/baselines/s4_four_goals.pt --start "$s"/fit24/latest.pt \
+  --goal "To the Top of the Fortress" --initial-save runs/core/saves/s2_whomp/sm64_save_file.bin \
+  --control-arm couch.brain.options:FixedArm --shuffle --seed 16410752 --device cpu \
+  --buttons A B Z C_LEFT C_RIGHT C_DOWN R START --bodies 16 --ticks 2000 --out "$r"/repeat
+PYTHONPATH=. ~/venvs/gpu/bin/python "$r"/results.py repeat
+```
+
+---
+
 # Learning when to finish a movement · December 11, 2026 · R1096
 
 **A learned visual correction compensated for a late start in 12/16 delayed games.** This is a separate checkpoint from the Whomp experiment below. In [this Summit comparison](../runs/lab/S3-correction/20261211/duration_retry/summit-paired.mp4) all three controllers saw pixel-identical frames from onset through the decision. The game received the previous pad for an extra 400 ms. The visual policy extended its motion by exactly four 100 ms decisions and earned the star. The fixed and shuffled controls missed. [Comparison frames](../runs/lab/S3-correction/20261211/duration_retry/comparison.jpg) · [Input audit](../runs/lab/S3-correction/20261211/duration_retry/summary.json) · [Checkpoint](../runs/lab/S3-correction/20261211/duration/latest.pt) · [Research plan](SCALING.md).

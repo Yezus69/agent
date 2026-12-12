@@ -32,9 +32,15 @@ For a first implementation, use the following loop.
 
 These pieces address different bottlenecks. A larger world model helps only if its preferred actions cause better outcomes in real play. A language model can propose an experiment without knowing how to carry it out. Neither can reliably infer an arbitrary hidden objective from pixels alone. An informative brief or observable consequence is necessary.
 
-## The next SM64 experiment
+## What the fourth goal taught us
 
-Start with the [earned two-star file](../runs/core/saves/s2_whomp/sm64_save_file.bin). Define the objective as earning and saving any previously unrecorded star. For evaluation, exclude all previously documented awards even if missing from this file. The player gets the manual and on-screen information. Only the independent evaluator inspects the saved result. The agent must leave the file-select screen, choose an objective, experiment and save via the controller. A repeated old award is still useful experience, with zero credit toward the new objective.
+The [tower result](STATE.md) extended the two-star file and reused an old skill even though the start changed. It also exposed two bottlenecks. The new policy committed to one movement sequence at 51.4 seconds, long before the tower. Both wins used the best fixed timing. Gathering trials for the last few seconds required replaying almost three minutes every time. I still had to judge intermediate landings during training.
+
+One concrete next experiment is to withhold the outcome labels of a complete group of tower attempts, including their descendants. Learn to predict which visually distinct endpoints permit a successful next move using other groups. Then give the same trial budget to the learned selector, uniform selection and selection by the strongest fixed action. Let each continue from its own selected episodes by playing from power-on. Compare the cost of reaching a new, reproducible effect, then freeze each learner and compare named awards. Treat offline accuracy as diagnostic. This directly targets the remaining training assistance.
+
+## The next unseen objective
+
+Start with the [earned three-star file](../runs/core/saves/s4_tower/sm64_save_file.bin). Define the objective as earning and saving any previously unrecorded star. For evaluation, exclude all previously documented awards even if missing from this file. The player gets the manual and on-screen information. Only the independent evaluator inspects the saved result. The agent must leave the file-select screen, choose an objective, experiment and save via the controller. A repeated old award is still useful experience, with zero credit toward the new objective.
 
 Run two learners from the same ordinary game file with matched budgets. Both have the same general pretrained models and manual. Only the warm learner gets weights and own-play experience from the previous objectives. No one supplies a winning trace, picks a shortlist, marks a failure time or chooses a route. Record all intervention proposals and the evidence for accepting or rejecting each one. Freeze snapshots at predetermined body-hour budgets and score them on new starts. Do not train on those evaluations.
 
