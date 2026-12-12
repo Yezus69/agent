@@ -1,3 +1,22 @@
+# Three stars from blank with one frozen agent · R1102 · December 12, 2026
+
+**Six of 32 files reached three distinct saved stars.** This raises the observed single-checkpoint campaign from two to three of 120. The earlier recovery model reached three on five files in the same comparison. The one-file difference gives little evidence of an overall advantage. All three awards were familiar from training.
+
+[Watch file 20 earn all three](../runs/lab/S7-recover/20261212/campaign/file20/highlights.mp4) · [First three power-ons in full](../runs/lab/S7-recover/20261212/campaign/file20/power-ons.mp4) · [Award frames](../runs/lab/S7-recover/20261212/campaign/file20/progress.jpg) · [Frozen weights](../runs/core/baselines/s7_verified.pt) · [Three-star save](../runs/core/saves/s7_campaign/sm64_save_file.bin)
+
+| Frozen checkpoint | At least one star | At least two | At least three | At least four | Frame-to-pad p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Revised return, R1101 | 32/32 | 18/32 | 6/32 | 0/32 | 21.70 / 24.43 ms |
+| Original return, R1100 | 32/32 | 21/32 | 5/32 | 0/32 | 17.21 / 21.26 ms |
+
+Each file started blank. The game kept its own ordinary save across four scheduled 330-second power-ons. There was one instruction, “Earn new objectives”, throughout. No external choice of mission, input recording, save merging, placement, model switching or API calls. Both arms had the same 128 fresh seeds. Each emitted all 422,400 pads at 10 Hz with zero missed submissions and zero native input mismatches. Maximum frame age at submission was 93.32 ms for the revised controller and 120.98 ms for the original, with one original observation over 100 ms. Recomputing from captured images reproduced every decision. The independent evaluator checked each save against its own predecessor and retained every earlier award. [Design](../runs/lab/S7-recover/20261212/campaign_design.txt) · [All files](../runs/lab/S7-recover/20261212/campaign/summary4.json) · [Audit](../runs/lab/S7-recover/20261212/campaign/checks.txt).
+
+File 20 earned Behind Chain Chomp’s Gate on the first power-on. It fell three times before earning Chip Off Whomp’s Block on the second and twice before earning To the Top of the Fortress on the third. [All five returns](../runs/lab/S7-recover/20261212/campaign/file20fails.jpg) happened inside live games. The fourth power-on made no additional progress. Both models eventually reached three on this particular file. The example illustrates recovery and continuity. See the [matched pair](../runs/lab/S7-recover/20261212/mixed/retry/paired.mp4) in R1101 for a comparison of what the revision changed.
+
+Across all revised files the first, second and third awards took 51, 54 and 20 starts respectively, producing 32, 18 and 6 gains. Ten of the 18 second awards and four of the six third awards followed an in-game retry. The original had 14/21 and 0/5 respectively. Only three revised starts and two original starts began with three awards. All five chose the existing third behavior again. The current agent has no learned fourth option. More retries cannot solve objective discovery by themselves. These are campaign outcomes after the training described below. They do not establish faster learning on later objectives or superhuman play.
+
+---
+
 # Preserving an objective through a retry · R1101 · December 12, 2026
 
 **The revised agent earned the tower star on 8/44 fresh starts, six after falling.** Its frozen predecessor earned it on 3/44, all on the first attempt. These trials used an existing two-star file. The improvement in mission selection is clear. The estimated win rates are still uncertain.
