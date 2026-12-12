@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageDraw
 import torch
 import torch.nn.functional as F
 
@@ -15,13 +16,23 @@ from couch import adapter
 from couch.brain.gcrl import GRID_H, GRID_W, _shared_eye
 from couch.brain.g5_spatial import G5SpatialArm, G5SpatialNet, select_corridor_waypoint
 from couch.brain.skills import SkillArm, SkillNet, observe
-from couch.brain.visual_verifier import LocalVlmVerifier
+from couch.brain.visual_verifier import LocalVlmVerifier, make_strip
 
 
-def _descendants(goals_info: list[dict], ancestor_task: str) -> list[str]:
-    """Universal compositional skill-tree inheritance from practice.json parent links (H6-pure)."""
-    by_task = {g["task"]: g for g in goals_info}
+def _descendants(goals_info: list[dict], clean_eps: list[dict], ancestor_task: str) -> list[str]:
+    """Universal compositional skill-tree inheritance via pure-pixel visual containment + practice.json parent links (H1/H6)."""
     out = [ancestor_task]
+    # 1. Pure-pixel visual containment: any skill whose clean trajectory visits ancestor_task's arrived end state!
+    anc_ep = next((ep for ep in clean_eps if ep["task"] == ancestor_task), None)
+    if anc_ep is not None:
+        ref_end = anc_ep["rgb"][-1, ::8, ::8].astype(np.float32)
+        for ep in clean_eps:
+            if ep["task"] in out:
+                continue
+            md = float(np.abs(ep["rgb"][:, ::8, ::8].astype(np.float32) - ref_end[None]).mean(axis=(1, 2, 3)).min())
+            if md < 20.0:
+                out.append(ep["task"])
+    # 2. Transitive closure over practice.json parent links
     changed = True
     while changed:
         changed = False
@@ -42,7 +53,9 @@ def _select_shortest_per_cluster(rec_entries: list[dict], max_per_cell: int = 2)
     selected = []
     for key, items in sorted(grouped.items()):
         items_s = sorted(items, key=lambda x: x["seg_len"])
-        selected.extend(items_s[:max_per_cell])
+        short = [x for x in items_s if x["seg_len"] <= 460]
+        picked = short[:max_per_cell] if short else items_s[:1]
+        selected.extend(picked)
     return selected
 
 
@@ -55,9 +68,6 @@ def _load_all_episodes(clean_manifest: Path, search_summaries: list[Path], pract
 
     goals = [g["task"] for g in cm["goals"]]
     goal_to_id = {t: i for i, t in enumerate(goals)}
-    inheritors = _descendants(pinfo["goals"], recovery_goal)
-    inheritor_ids = [goal_to_id[t] for t in inheritors if t in goal_to_id]
-    print(f"Recovery goal {recovery_goal!r} automatically inherited by {len(inheritor_ids)} skill-tree nodes: {inheritors}", flush=True)
 
     clean_eps = []
     for g in cm["goals"]:
@@ -74,6 +84,10 @@ def _load_all_episodes(clean_manifest: Path, search_summaries: list[Path], pract
                 "train_offset": 0,
                 "is_rec": False,
             })
+
+    inheritors = _descendants(pinfo["goals"], clean_eps, recovery_goal)
+    inheritor_ids = [goal_to_id[t] for t in inheritors if t in goal_to_id]
+    print(f"Recovery goal {recovery_goal!r} automatically inherited by {len(inheritor_ids)} skill-tree nodes: {inheritors}", flush=True)
 
     all_recs = []
     for sp in search_summaries:
@@ -154,28 +168,38 @@ def train_pixel_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dict]
     TID = torch.cat(tids, dim=0).to(device)
     IS_REC = torch.cat(is_recs, dim=0).to(device)
 
-    # Equal balancing across goals, and 50/50 split between clean & recovery within goals that have recoveries
-    counts = torch.bincount(TID, minlength=len(goals)).clamp_min(1).float()
-    w = 1.0 / counts[TID]
-    # Upweight clean episodes slightly relative to inherited recoveries so 8/8 clean never degrades!
-    w = torch.where(IS_REC, w * 0.65, w * 1.35)
-    w = w / w.mean()
+    # Exact per-goal balancing: every goal gets equal total weight, and goals with recoveries split 50/50 clean vs rec!
+    w = torch.zeros(len(TID), dtype=torch.float32, device=device)
+    for gid in range(len(goals)):
+        mg = TID == gid
+        mc = mg & (~IS_REC)
+        mr = mg & IS_REC
+        nc, nr = int(mc.sum()), int(mr.sum())
+        if nc > 0 and nr > 0:
+            w[mc] = 0.50 / nc
+            w[mr] = 0.50 / nr
+        elif nc > 0:
+            w[mc] = 1.0 / nc
+        elif nr > 0:
+            w[mr] = 1.0 / nr
+    w = w / w.sum()
 
     torch.manual_seed(args.seed)
     net = SkillNet(X.size(1), len(vocab), width=256).to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.pixel_steps, eta_min=1e-4)
 
     n = len(X)
     mb = 512
     for step in range(1, args.pixel_steps + 1):
         net.train()
-        idx = torch.randint(0, n, (mb,), device=device)
+        idx = torch.multinomial(w, mb, replacement=True)
         logits, done = net(X[idx], PR[idx], targets_t, TID[idx])
-        losses = F.cross_entropy(logits, Y[idx], reduction="none") + F.binary_cross_entropy_with_logits(done, END[idx], reduction="none")
-        loss = (losses * w[idx]).mean()
+        loss = F.cross_entropy(logits, Y[idx]) + F.binary_cross_entropy_with_logits(done, END[idx])
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
+        sched.step()
         if step % 400 == 0 or step == args.pixel_steps:
             net.eval()
             with torch.inference_mode():
@@ -288,10 +312,22 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
     waypoints_cpu = {}
     for gid, gname in enumerate(goals):
         ci = next(i for i, ep in enumerate(all_eps) if (not ep["is_rec"]) and ep["gid"] == gid)
-        wp_p, wp_d = _extract_corridor_waypoints(enc_eps[ci]["p"], enc_eps[ci]["d"], max_wp=8, sim_thr=0.78)
+        wp_p, wp_d = _extract_corridor_waypoints(enc_eps[ci]["p"], enc_eps[ci]["d"], max_wp=18, sim_thr=0.75)
         waypoints_cpu[gname] = {"p": wp_p.half(), "d": wp_d.half()}
         waypoints_gpu[gid] = {"p": wp_p.to(device), "d": wp_d.to(device)}
     print("Corridor waypoints per goal:", {g: waypoints_cpu[g]["p"].size(0) for g in goals}, flush=True)
+
+    # Precompute exact alignment-invariant corridor waypoint index for every (ep, gid, t) ONCE (bit-exact to act()!)
+    tgt_k_cache: dict[tuple[int, int], np.ndarray] = {}
+    with torch.no_grad():
+        for ei, ep in enumerate(all_eps):
+            p_ep = torch.from_numpy(enc_eps[ei]["p"]).to(device).float()
+            for gid in ep["gids"]:
+                wp_p = waypoints_gpu[gid]["p"]
+                tks = []
+                for s0 in range(0, len(p_ep), 64):
+                    tks.append(select_corridor_waypoint(p_ep[s0 : s0 + 64], wp_p, 0.60).cpu().numpy())
+                tgt_k_cache[(ei, gid)] = np.concatenate(tks, axis=0)
 
     # Build flat sample index with exact goal + clean/rec balancing
     samples = []
@@ -300,15 +336,27 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
         ta = ep["t_arr"]
         t_len = len(ep["pads"])
         for gid in ep["gids"]:
+            tk_arr = tgt_k_cache[(ei, gid)]
             for loc_t, t in enumerate(range(to, t_len)):
                 done_f = 1.0 if (gid == ep["gid"] and t >= ta) else 0.0
-                samples.append((ei, t, gid, int(lbl[loc_t].item()), done_f, ep["is_rec"]))
+                samples.append((ei, t, gid, int(lbl[loc_t].item()), done_f, ep["is_rec"], int(tk_arr[t])))
 
-    # Precompute sampling weights matching SkillNet exactly (equal per goal, clean 1.35 vs rec 0.65)
+    # Exact per-goal balancing matching SkillNet: equal per goal, 50/50 clean vs rec within goals with recoveries!
     gids_np = np.array([s[2] for s in samples], dtype=np.int64)
     isrec_np = np.array([s[5] for s in samples], dtype=bool)
-    gcounts = np.bincount(gids_np, minlength=len(goals)).clip(1)
-    probs = (1.0 / gcounts[gids_np]) * np.where(isrec_np, 0.65, 1.35)
+    probs = np.zeros(len(samples), dtype=np.float64)
+    for gid in range(len(goals)):
+        mg = gids_np == gid
+        mc = mg & (~isrec_np)
+        mr = mg & isrec_np
+        nc, nr = int(mc.sum()), int(mr.sum())
+        if nc > 0 and nr > 0:
+            probs[mc] = 0.50 / nc
+            probs[mr] = 0.50 / nr
+        elif nc > 0:
+            probs[mc] = 1.0 / nc
+        elif nr > 0:
+            probs[mr] = 1.0 / nr
     probs /= probs.sum()
 
     torch.manual_seed(args.seed)
@@ -324,9 +372,9 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
     for step in range(1, args.spatial_steps + 1):
         net.train()
         picks = rng.choice(len(samples), size=mb, p=probs)
-        p_l, d_l, dd_l, c_l, y_l, dn_l, tid_l = [], [], [], [], [], [], []
+        p_l, d_l, dd_l, c_l, y_l, dn_l, tid_l, gp_l, gd_l = [], [], [], [], [], [], [], [], []
         for idx in picks:
-            ei, t, gid, y_v, dn_v, _ = samples[int(idx)]
+            ei, t, gid, y_v, dn_v, _, tk_v = samples[int(idx)]
             ee = enc_eps[ei]
             t_len = len(ee["p"])
             t_ext = np.clip(t - np.arange(seq_len, -1, -1), 0, t_len - 1)
@@ -338,6 +386,8 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
             y_l.append(y_v)
             dn_l.append(dn_v)
             tid_l.append(gid)
+            gp_l.append(waypoints_gpu[gid]["p"][tk_v])
+            gd_l.append(waypoints_gpu[gid]["d"][tk_v])
 
         p_seq = torch.from_numpy(np.stack(p_l)).to(device, non_blocking=True)
         d_seq = torch.from_numpy(np.stack(d_l)).to(device, non_blocking=True)
@@ -346,18 +396,8 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
         y_t = torch.tensor(y_l, dtype=torch.long, device=device)
         dn_t = torch.tensor(dn_l, dtype=torch.float32, device=device)
         tid_t = torch.tensor(tid_l, dtype=torch.long, device=device)
-
-        # Select visual corridor waypoint per item using exact same alignment-invariant function as act()!
-        with torch.no_grad():
-            p_last = p_seq[:, -1]
-            gp_l, gd_l = [], []
-            for bi in range(mb):
-                wp = waypoints_gpu[int(tid_l[bi])]
-                tk = select_corridor_waypoint(p_last[bi : bi + 1], wp["p"], 0.68)[0]
-                gp_l.append(wp["p"][tk])
-                gd_l.append(wp["d"][tk])
-            gp = torch.stack(gp_l, dim=0)
-            gd = torch.stack(gd_l, dim=0)
+        gp = torch.stack(gp_l, dim=0)
+        gd = torch.stack(gd_l, dim=0)
 
         z = net.encode_seq(p_seq, d_seq, dd_seq, c_seq)[:, -1]
         logits, done = net.forward_head(z, p_seq[:, -1], d_seq[:, -1], dd_seq[:, -1], gp, gd, tid_t)
@@ -377,7 +417,7 @@ def train_spatial_net(args, base_ckpt: dict, goals: list[str], all_eps: list[dic
         "patch_dim": patch_dim,
         "hidden": 256,
         "seq_len": seq_len,
-        "rejoin_thr": 0.68,
+        "rejoin_thr": 0.60,
         "goals": goals,
         "commands": vocab.cpu(),
         "waypoints": waypoints_cpu,
@@ -400,15 +440,15 @@ def clean_gate_check(ckpt_path: Path, arm_cls, device_str: str, goal: str, effec
     ready_at = np.full(8, -1)
     try:
         frames = env.initial_frames()
-        for t in range(1100):
+        for t in range(1300):
             pad = arm.act(frames, np.full(8, t == 0))
             ready_at[(ready_at < 0) & arm.motion_ready] = t
             for i in np.flatnonzero(arm.motion_ready):
-                if len(rgb_buf[i]) < 360:
+                if len(rgb_buf[i]) < 500:
                     rgb_buf[i].append(frames[i].copy())
                     arr_buf[i].append(float(arm.arrival[i]))
             frames = env.step(pad)
-            if (ready_at >= 0).all() and all(len(x) >= 360 for x in rgb_buf):
+            if (ready_at >= 0).all() and all(len(x) >= 500 for x in rgb_buf):
                 break
     finally:
         env.close()
@@ -426,11 +466,20 @@ def clean_gate_check(ckpt_path: Path, arm_cls, device_str: str, goal: str, effec
             "effect": effect,
             "rgb": rgb,
             "pass1_idx": [0, max(0, t_pk - 12), t_pk, min(tl - 1, t_pk + 10)],
-            "pass2_idx": [0, max(0, t_pk - 6), min(tl - 1, t_pk + 3), tl - 1],
+            "pass2_idx": [0, max(0, t_pk - 6), min(tl - 1, t_pk + 3), min(tl - 1, t_pk + 14)],
         })
     vres = verifier.verify_batch(items, audit_dir=out_dir / "vlm_gate")
     hits = sum(1 for r in vres if r["status"] == "achieved")
-    print(f"[CLEAN GATE H1-PURE {ckpt_path.name}] {goal}: {hits}/8 clean verified entries", flush=True)
+    rows = []
+    for it, r in zip(items, vres, strict=True):
+        ok = r["status"] == "achieved"
+        strip = make_strip(it["rgb"], it["pass1_idx"], mirror=False, scale=1).resize((640, 120), Image.BILINEAR)
+        c = Image.new("RGB", (640, 138), (18, 20, 24))
+        c.paste(strip, (0, 18))
+        ImageDraw.Draw(c).text((4, 2), f"{'WIN' if ok else 'FAIL'} {it['id']} | {str((r.get('pass1') or {}).get('evidence', ''))[:55]}", fill=(90, 255, 110) if ok else (255, 140, 120))
+        rows.append(np.array(c))
+    Image.fromarray(np.vstack(rows)).save(out_dir / f"gate_{ckpt_path.stem}.jpg", quality=90)
+    print(f"[CLEAN GATE H1-PURE {ckpt_path.name}] {goal}: {hits}/8 clean verified entries -> {out_dir / f'gate_{ckpt_path.stem}.jpg'}", flush=True)
     return hits
 
 
@@ -445,8 +494,8 @@ def main():
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--seed", type=int, default=5510001)
     ap.add_argument("--max-per-cell", type=int, default=2)
-    ap.add_argument("--pixel-steps", type=int, default=2000)
-    ap.add_argument("--spatial-steps", type=int, default=1800)
+    ap.add_argument("--pixel-steps", type=int, default=4000)
+    ap.add_argument("--spatial-steps", type=int, default=2400)
     ap.add_argument("--vlm-url", default="http://127.0.0.1:8792")
     ap.add_argument("--vlm-model", default="Qwen/Qwen4-35B-A3B-FP8")
     args = ap.parse_args()

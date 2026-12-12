@@ -110,22 +110,15 @@ class G5SpatialNet(nn.Module):
         return self.cmd_out(h), self.done_out(h).squeeze(-1)
 
 
-def select_corridor_waypoint(p_t: torch.Tensor, wp_p: torch.Tensor, rejoin_thr: float = 0.68) -> torch.Tensor:
+def select_corridor_waypoint(p_t: torch.Tensor, wp_p: torch.Tensor, rejoin_thr: float = 0.60) -> torch.Tensor:
     """Nearest visual corridor waypoint targeting (zero clocks, alignment-invariant).
     p_t: (B, 300, D), wp_p: (K, 300, D) -> target index (B,).
     """
-    # Compute pairwise alignment-invariant patch similarity to all K corridor waypoints
     k = wp_p.size(0)
     if k == 1:
         return torch.zeros(p_t.size(0), dtype=torch.long, device=p_t.device)
-    # (B, K, 300, 300) via einsum -> max over target patches -> mean over query patches
-    sims = []
-    for wi in range(k):
-        s_w = torch.matmul(p_t, wp_p[wi].T).max(dim=-1).values.mean(dim=-1)
-        sims.append(s_w)
-    sim_mat = torch.stack(sims, dim=1)  # (B, K)
+    sim_mat = torch.einsum("bqd,kpd->bkqp", p_t, wp_p).max(dim=-1).values.mean(dim=-1)  # (B, K)
     best_s, best_k = sim_mat.max(dim=1)
-    # If on-corridor (>= rejoin_thr), step toward next waypoint ahead; if off-corridor, steer back to nearest waypoint!
     tgt_k = torch.where(best_s >= rejoin_thr, (best_k + 1).clamp_max(k - 1), best_k)
     return tgt_k
 
