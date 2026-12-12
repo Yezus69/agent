@@ -50,6 +50,23 @@ def movement_duration(goals, span):
     return max(lengths, default=span)
 
 
+def recent_views(goals):
+    """Only the training teacher sees the visual history of prior outcomes."""
+    views = []
+    for goal in goals[-6:-1]:
+        first = representative(goal["trials"])
+        path = Path(first["path"])
+        clips = path.parent / "clips.npy"
+        if clips.exists() and "source_row" in first:
+            frames = np.load(clips, mmap_mode="r")
+            end = len(frames) - 1 - first.get("trim", 0)
+            views.append(frames[end, first["source_row"]])
+        elif not first.get("subsampled"):
+            frames = np.load(path / "rgb.npy", mmap_mode="r")
+            views.append(frames[-1, first["index"]])
+    return views
+
+
 class Practice:
     def __init__(self, args):
         self.args = args
@@ -115,19 +132,7 @@ class Practice:
             self.options.extend(offers)
 
     def objective(self, out, current):
-        # Only the training teacher sees the visual history of prior outcomes.
-        views = []
-        for goal in self.info["goals"][-6:-1]:
-            first = representative(goal["trials"])
-            path = Path(first["path"])
-            clips = path.parent / "clips.npy"
-            if clips.exists() and "source_row" in first:
-                frames = np.load(clips, mmap_mode="r")
-                end = len(frames) - 1 - first.get("trim", 0)
-                views.append(frames[end, first["source_row"]])
-            elif not first.get("subsampled"):
-                frames = np.load(path / "rgb.npy", mmap_mode="r")
-                views.append(frames[-1, first["index"]])
+        views = recent_views(self.info["goals"])
         self.teacher.objective(out / "objective", [*views, current])
 
     def verify_response(self, learner, parent, name, out):

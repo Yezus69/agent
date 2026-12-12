@@ -22,7 +22,7 @@ def run(args):
         raise ValueError(f"missing VGGT parameters {missing}")
     model.aggregator.to(torch.bfloat16)
     model.to(args.device).eval()
-    frames = np.load(args.episode/"rgb.npy", mmap_mode="r")
+    frames = np.load(args.episode / args.images, mmap_mode="r")
     records = []
     for i in range(frames.shape[1]):
         x = torch.from_numpy(frames[args.ticks, i]).to(args.device).permute(0, 3, 1, 2).float()/255
@@ -45,6 +45,7 @@ if __name__ == "__main__":
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--weights", type=Path, required=True)
     p.add_argument("--episode", type=Path, required=True)
+    p.add_argument("--images", default="rgb.npy")
     p.add_argument("--ticks", type=int, nargs="+", required=True)
     p.add_argument("--device", default="cuda:0")
     run(p.parse_args())
