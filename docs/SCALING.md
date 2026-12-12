@@ -2,6 +2,16 @@
 
 Treat this as a research plan. The general agent does not exist yet. Keep SM64 as the only game until the code can discover a new objective, recover under visual feedback and keep earlier skills without an operator supplying actions. A second game will be a transfer test.
 
+## Learning without an expert in the loop
+
+The [motor practice experiment](../scripts/learn_access.py) separates two uses of a model. It can adjust the timing of a movement during a game. It can also judge where to spend more training effort. These need separate evidence. In R1103 the sensor recognized 45/48 imposed delays at the first eligible movement, but the controller saved 14/48, equal to the parent. It made harmful changes when deployed more broadly.
+
+The second use turns timing recognition into a source of training goals. Start with random actions. Given short clips of visual change, try to infer when a command began. Find a period when commands affect a substantial part of the scene more than passive observation and their timing is predictable. Try removing earlier actions one at a time. Then try the survivors together, paying for a fresh start each time. If control survives, learn when to issue those actions from scenes where withholding them prevented progress. This can expose the steps needed to reach a controllable context without knowing what the context is called.
+
+The design is related to several research directions. [Hindsight Experience Replay](https://arxiv.org/abs/1707.01495) reuses outcomes from attempts that missed their original goals. [TACO](https://arxiv.org/abs/2306.13229) learns from how actions and observations relate across time. [Task-agnostic pretraining](https://arxiv.org/abs/2607.02466) separates movement learning from task supervision. [Go-Explore](https://arxiv.org/abs/1901.10995) motivates returning to a useful situation before exploring further. Here the agent has to return through the controller. No gameplay or robot model from these papers was used. Generalization of this implementation remains untested.
+
+The next hard case is a controllable area that offers no useful progress. A player can stay in one location turning the camera or moving a cursor. A useful extension would require the new skill to make a second, independently chosen interaction easier on fresh attempts. Measure whether removing the first skill makes that later outcome disappear. Compare against simple alternatives under the same total cost. Only verified awards can establish progress in the actual game.
+
 ## What this machine has established
 
 The [frozen comparisons](STATE.md) separate two learnable decisions. The first model chose *which action sequence* to attempt using observations before the alternatives diverged. The second learned *when to finish a movement* from the final frames of earlier successes. The second problem supplies a label at every earlier frame in the movement, even when no game reward occurs there. This is a useful source of supervision for short skills. The experiments used different checkpoints, and both depended on previously successful episodes.

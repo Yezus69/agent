@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from couch.adapter.base import RING, STICK
 from couch.adapter.fleet import SAVE
 from couch.adapter.sm64 import body_seed
 from couch.adapter.sm64_rt import RtFleet
@@ -30,12 +31,18 @@ def run(args, live=None):
     goals = args.goal or [None]
     specs = [("trained", args.arm, args.trained), ("start", getattr(args, "start_arm", None) or args.arm, args.start)]
     sticky = getattr(args, "sticky_at", None)
+    probe_ticks = getattr(args, "probe_ticks", 0)
+    if not 0 <= probe_ticks < ticks:
+        raise ValueError("the movement probe must leave time for play")
+    play_ticks = ticks-probe_ticks
     if sticky:
-        if len(sticky) != len(goals) or min(sticky) < 1 or max(sticky) + args.sticky_max >= ticks:
+        if len(sticky) != len(goals) or min(sticky) < 0 or max(sticky) + args.sticky_max >= play_ticks:
             raise ValueError("provide one in-range disturbance onset per goal")
         if args.sticky_max < 1:
             raise ValueError("a disturbance requires a positive maximum duration")
         lags = np.arange(b) % (args.sticky_max + 1)
+        if args.sticky_max >= b:
+            lags = np.rint(np.linspace(0, args.sticky_max, b)).astype(int)
         np.random.default_rng(args.seed).shuffle(lags)
     if getattr(args, "control_arm", None):
         specs.append(("control", args.control_arm, args.trained))
@@ -57,6 +64,12 @@ def run(args, live=None):
         keep = np.isin(BUTTONS, args.buttons)
     arms = []
     warm = np.zeros((b, 240, 320, 3), np.uint8)
+    neutral = np.zeros((b, 1 + len(BUTTONS)), dtype=np.uint8)
+    neutral[:, 0] = STICK["center"]
+    if probe_ticks:
+        probe = neutral.copy()
+        probe[:, 0] = np.resize([i for _, i in RING], b)
+        np.random.default_rng([args.seed, 1]).shuffle(probe)
     for group, name in enumerate(names):
         goal_id, which = divmod(group, len(specs))
         src = initial[goal_id]
@@ -89,6 +102,7 @@ def run(args, live=None):
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
             goal=getattr(arm, "goal_text", goals[goal_id]), offset=getattr(arm, "offset", None),
+            play_ticks=play_ticks, probe_sticks=probe[:, 0].tolist() if probe_ticks else None,
             gpus=args.gpus, device=args.device, video_start=group * b, live_history=False,
             sticky_at=sticky[goal_id] if sticky else None, sticky_ticks=lags.tolist() if sticky else None,
         ))
@@ -96,7 +110,7 @@ def run(args, live=None):
     video = np.empty((ticks, n, 240, 320, 3), dtype=np.uint8)
     video.fill(0)
     pads = np.zeros((ticks, n, 1 + len(BUTTONS)), np.uint8)
-    requested = np.empty_like(pads) if sticky else None
+    requested = np.empty_like(pads) if sticky or probe_ticks else None
     submitted = np.empty_like(pads)
     latency = np.empty((ticks, n), np.float32)
     late = np.empty((ticks, n), bool)
@@ -126,17 +140,22 @@ def run(args, live=None):
                     pads[t, sl] = arm.act(frames[sl], first[t, sl])
             inferred[t] = time.perf_counter() - t0
             pads[t, :, 1:] *= keep
-            if sticky:
+            if requested is not None:
                 requested[t] = pads[t]
+            if t >= play_ticks:
+                for sl in cohort:
+                    pads[t, sl] = probe
+            elif sticky:
                 for j, sl in enumerate(cohort):
                     age = t - sticky[j // len(specs)]
                     if 0 <= age < args.sticky_max:
-                        pads[t, sl][age < lags] = submitted[t - 1, sl][age < lags]
+                        previous = submitted[t - 1, sl] if t else neutral
+                        pads[t, sl][age < lags] = previous[age < lags]
             env.send(pads[t])
             wall[t] = time.perf_counter() - t0
             latency[t] = env.latency_ms()
             late[t] = env.late_actions()
-            prior = submitted[t - 1] if t else np.array([12] + [0] * len(BUTTONS))
+            prior = submitted[t - 1] if t else neutral[0]
             submitted[t] = np.where(late[t, :, None], prior, pads[t])
             telemetry.append(env.telem().copy())
             video[t] = frames
@@ -176,7 +195,7 @@ def run(args, live=None):
         pos = np.stack([data[k] for k in "xyz"], axis=-1)
         np.savez_compressed(d / "telem/t00000000.npz", level=data["level"], action=data["action"],
                             pos=pos, stars=data["stars"])
-        extra = {"requested": requested[:, sl]} if sticky else {}
+        extra = {"requested": requested[:, sl]} if requested is not None else {}
         np.savez_compressed(d / "tape.npz", tel=data, intended=pads[:, sl], first=first[:, sl], lat=latency[:, sl],
                             submitted=submitted[:, sl], late=late[:, sl], wall=wall, **extra)
         ms = latency[:, sl]
@@ -218,8 +237,11 @@ if __name__ == "__main__":
     p.add_argument("--start-arm", help="optional separate implementation for the frozen baseline")
     p.add_argument("--control-arm", help="additional control using the trained weights")
     p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
-    p.add_argument("--sticky-at", action="append", type=int, help="repeat the previous pad at this tick, once per goal")
+    p.add_argument("--sticky-at", action="append", type=int,
+                   help="repeat the previous pad at this tick, neutral at tick zero, once per goal")
     p.add_argument("--sticky-max", type=int, default=0, help="maximum disturbance in controller ticks")
+    p.add_argument("--probe-ticks", type=int, default=0,
+                   help="reserve the final ticks for an external matched stick probe after play")
     p.add_argument("--trained", type=Path, required=True)
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--goal", action="append", help="repeat to evaluate each checkpoint on multiple tasks")

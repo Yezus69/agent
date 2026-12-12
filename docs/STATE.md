@@ -1,3 +1,94 @@
+# Reaching playable control from blank games · R1105 · December 12, 2026
+
+**A standalone learner started the game and cleared the introductory dialogue on 16/16 fresh starts after a new training run.** The earlier opener stalled at the dialogue on all 16. The new player earned zero stars. The campaign record with previously assisted skills remains 3/120.
+
+[Watch the comparison](../runs/lab/S8-learn/20261212/test30/example/learning.mp4) · [Uncut 90 seconds](../runs/lab/S8-learn/20261212/test30/example/raw-play.mp4) · [Key frames](../runs/lab/S8-learn/20261212/test30/example/panel.jpg) · [Independent weights](../runs/core/baselines/s8_access.pt) · [Training command](../scripts/learn_access.py)
+
+The training program received the controller vocabulary and RGB. No earlier player, reference film, action hints, demonstration, dialogue crop, manually chosen action time or star label was supplied. I designed the learning objective and revised it after seeing the earlier failures. The fourth training run used a previously unused seed pair after the algorithm was locked. This demonstrates one small skill in SM64. Acquiring a new star or transferring to another game remains open.
+
+| Training data | New learner ready to move | Earlier two-command model | New requests shifted across games | New p50 / p95 |
+|---|---:|---:|---:|---:|
+| Development 1 | 16/16 | 0/16 | 6/16 | 17.42 / 19.88 ms |
+| Development 2 | 16/16 | 0/16 | 11/16 | 18.55 / 19.86 ms |
+| Development 3 | 16/16 | 0/16 | 12/16 | 18.95 / 20.26 ms |
+| New practice after lock | 16/16 | 0/16 | 11/16 | 18.72 / 20.06 ms |
+
+Each frozen controller got 90 seconds at 10 Hz from blank. The harness ignored the first zero to 16 seconds of requests without notifying it. **After play**, the evaluator applied the same new one-second stick input to each matched game. The check required a stationary character before the probe, followed by horizontal movement in the outside scene. The evaluator alone read game state. The [pictured response](../runs/lab/S8-learn/20261212/final_frames.jpg) verifies that the game would accept movement. The evaluator chose the direction. No navigation or deliberate destination follows from that check.
+
+Every valid group had zero missed submissions, native mismatches or restarts. On the new run, 32 of 14,400 observations exceeded 100 ms in age at submission, with a maximum of 286.16 ms. The controller still sent a pad on every scheduled interval. An interrupted attempt on development group 2 missed 48 submissions across arms. I replaced the entire group on fresh seeds and preserved the [failed run](../runs/lab/S8-learn/20261212/test28/fleet.json). [Protocol](../runs/lab/S8-learn/20261212/holdout.txt) · [All groups](../runs/lab/S8-learn/20261212/standalone.json) · [Holdout audit](../runs/lab/S8-learn/20261212/test30/audit.json).
+
+## What the code discovered
+
+The [sensor](../scripts/learn_onset.py) learns when its own commands start affecting pixels. The [search](../scripts/discover_access.py) finds a stretch of random play where more of the scene responds predictably. It then asks which earlier actions made that possible. Each trial starts the game again, with parts of the earlier attempt removed, followed by fresh stick-only movements. The program works backwards, retaining an action whenever shortening the prefix would lose the effect. It verifies the surviving actions together and then omits them individually. The [visual fit](../scripts/fit_access.py) uses the images from those failed trials to learn when the [player](../couch/brain/pulses.py) should issue the corresponding controls.
+
+This fixes a flaw in R1104. During training, the random actions used to assess control were also clearing the dialogue. The revised probe has no buttons. In the new run the program kept four of 51 candidate pulses. They occurred at cycles 5, 7, 40 and 42. The player sees no cycle numbers. On the filmed game, game inputs were ignored for 16 seconds. The player issued effective pulses at 16.3, 17.8, 67.8 and 69.1 seconds. [Training record](../runs/lab/S8-learn/20261212/held/ORIGIN.md) · [Interventions](../runs/lab/S8-learn/20261212/held/trials/config.json).
+
+## Reproduction
+
+The independent pipeline used 219 launches and 16.87 simulated body-hours for the held-out run, including random practice, calibration and 155 intervention trials. The [whole investigation](../runs/lab/S8-learn/20261212/cost.json) used 3,251 training launches and 141.91 simulated hours including earlier failed investigations and repeats, plus real-time evaluation. These jobs used zero paid or local language model calls. The assistant session cost is unknown. The following command reproduces the training configuration on this workstation. Choose an unused output path.
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+~/venvs/gpu/bin/python -m scripts.learn_access --game sm64 --motion-probe \
+  --buttons A B Z C_LEFT C_RIGHT C_DOWN R START --gpus 0 1 2 \
+  --seed 1224814339 --validation-seed 2038980145 --out runs/access-repeat
+```
+
+The result is `policy/skill.pt`, runnable with `couch.brain.pulses:PulseArm`. The separate R1104 combined policy uses the earlier two-command skill. It can be reproduced with `--no-motion-probe`, the original seeds, S7 and a prior recording. The four-command learner has no dependency on them.
+
+The implementation needs matched training launches through the adapter. It relies on a useful event occurring during random practice, visible preconditions and a measurable effect of stick input. Its fixed pulse duration and greedy selection can fail on timing-sensitive or redundant actions. The next question is how to continue discovering useful outcomes once free movement is already available. More accessible movement alone does not tell the agent which objective to pursue.
+
+---
+
+# Learning two opening actions from blank games · R1104
+
+**Under a variable startup interruption, the new opening reached the intended course on 36/36 starts.** S7 reached it on 12/36. The new player earned a star on 10 starts, S7 on two and the fixed wait on nine. On ordinary starts the new player and S7 both saved seven of 18. The result supports a more robust opening. It gives little evidence of better overall play than a simple wait when the maximum delay is known.
+
+[Watch the comparison](../runs/lab/S8-learn/20261212/opening/compare.mp4) · [Frames with all three strategies](../runs/lab/S8-learn/20261212/opening/compare.jpg) · [Full results](../runs/lab/S8-learn/20261212/opening/summary.json) · [Combined checkpoint](../runs/lab/S8-learn/20261212/access/latest.pt)
+
+| Startup | Controller | Outside | Target course | Gate | Chip | Tower |
+|---|---|---:|---:|---:|---:|---:|
+| Variable | Learned opening + S7 | 36/36 | 36/36 | 5/12 | 3/12 | 2/12 |
+| Variable | Original S7 | 12/36 | 12/36 | 1/12 | 1/12 | 0/12 |
+| Variable | Wait 16 s then S7 | 36/36 | 12/36 | 9/12 | 0/12 | 0/12 |
+| Variable | Shifted requests | 15/36 | 13/36 | 4/12 | 0/12 | 0/12 |
+| Ordinary | Learned opening + S7 | 18/18 | 18/18 | 3/6 | 3/6 | 1/6 |
+| Ordinary | Original S7 | 18/18 | 18/18 | 3/6 | 3/6 | 1/6 |
+| Ordinary | Wait 16 s then S7 | 18/18 | 6/18 | 2/6 | 0/6 | 0/6 |
+| Ordinary | Shifted requests | 18/18 | 18/18 | 3/6 | 1/6 | 0/6 |
+
+The [search](../scripts/discover_access.py) used the R1103 sensor to score when random commands started having predictable, widespread visual effects. It selected a promising stretch of play. Deleting each of the 20 preceding pulses separately and then trying only the two survivors from new power-ons took 24 launches. The learner found START and B. The earlier assisted player pressed A for selection. The [visual controller](../couch/brain/pulses.py) learned when to initiate each pulse from what the game looked like when the pulse was withheld. The old controller, manual action labels, game-specific code, reference film and teacher did not participate in discovering these actions.
+
+The [independent model](../runs/lab/S8-learn/20261212/independent/skill.pt) loaded the outside scene in 16/16 variable-start games versus 4/16 under random practice, 6/16 with the two discovered commands played by time and 7/16 shifted. Without an interruption the same counts were 16, 5, 16 and 16. Each game lasted 90 seconds at 10 Hz, with median / p95 frame-to-pad latency of 19.18 / 20.39 ms in the variable group and 19.48 / 20.73 ms in the ordinary group. It stopped at the [first dialogue](../runs/lab/S8-learn/20261212/independent/variable/trained/short.jpg). The subsequent random inputs in the discovery experiment had been doing useful work. Two new practice seeds also exposed failures to fit distinct cues or combine individually useful actions. See R1105.
+
+The table above tests [composition with the earlier player](../couch/brain/access.py). One previous AI-assisted training film supplies a visual handoff to S7 at its first decision between goals. The original selector broke when the same visual evidence appeared at a different pace. I changed it to match earlier observations in order at variable speed. The combined controller therefore includes an improved handoff as well as the two new commands. S7 still does the navigation and star collection. These are separate starts on blank, one-star and two-star files. No new star was discovered.
+
+The [test harness](../scripts/paired_exam.py) replaced the first 0 to 160 controller requests with neutral at 10 Hz, with balanced assignment across matched bodies. The controller kept receiving images. Each variable group reused six seeds across the three objectives. Two valid variable groups and one ordinary group ran 330 seconds each at 10 Hz. Median / p95 latency for the learned opening with S7 was 23.23 / 27.63 ms variable and 24.20 / 27.47 ms ordinary. All valid groups had zero missed submissions, restarts or mismatched native inputs. The first variable group suffered 70 missed submissions and 65 restarts. It was [preserved](../runs/lab/S8-learn/20261212/opening/variable1/interruption.json) and replaced in full on fresh seeds. [Protocol](../runs/lab/S8-learn/20261212/opening/design.txt) · [Training history and limitations](../runs/lab/S8-learn/20261212/opening/ORIGIN.md).
+
+---
+
+# Learning to sense movement from random play · R1103 · December 12, 2026
+
+**The sensor recognized 45/48 imposed delays on the first eligible movement. Both it and the previous player saved 14/48.** When tested later in play or without an imposed delay, the new controller earned fewer awards. I kept the timing estimator out of the main player.
+
+| Test on fresh matched starts | Timing feedback | Unchanged S7 | Shifted proposed inputs |
+|---|---:|---:|---:|
+| First movement delayed, Gate | 11/16 | 12/16 | 10/16 |
+| First movement delayed, Chip | 2/16 | 1/16 | 0/16 |
+| First movement delayed, tower | 1/16 | 1/16 | 0/16 |
+| First test, zero-delay subset | 6/12 | 5/12 | 3/12 |
+| Later movement delayed, Chip and tower | 1/18 | 6/18 | 0/18 |
+| Later test, zero-delay subset | 1/6 | 3/6 | 0/6 |
+| Separate undisturbed group, all three | 7/24 | 11/24 | 6/24 |
+
+The [practice routine](../scripts/learn_onset.py) launched games from blank. It alternated rest with random controller pulses, varying stick and buttons. Each movement supplies several examples by cropping the observations to place the same command onset at different offsets. The predictor sees a short history of the magnitude and extent of pixel changes. It uses no target images, action sequences from earlier agents, game telemetry or star labels. Fitting used 9,555 directional pulses, calibration 3,178 on separate starts. Both sets together cost 64 launches and 10.67 simulated body-hours. A fresh rerun with the original seeds produced the same checkpoint bytes.
+
+The [deployment experiment](../couch/brain/onset.py) added this estimate to S7. After a long rest followed by a sustained movement it could extend the motion by its predicted missing duration. This compensation rule was my design. Startup, navigation and goals still used S7. I inspected older training clips during development. The evaluation harness alone knew the scheduled delays. Times came from the previous player's controls. Both earned files share the first movement. On later tests a fall could put the player in another context before the scheduled intervention. Only 4/18 later delays were matched exactly. On undisturbed starts the policy made 21 extensions. A useful perception task can be a poor control policy.
+
+Each arm made 356,400 decisions over 108 real-time, 330-second starts at 10 Hz, without late submissions or native input mismatches. New median / p95 frame-to-pad latency was 23.20 / 29.42 ms. One observation was 100.58 ms old at submission. No model service was used. The [development record](../runs/lab/S8-learn/20261212/ORIGIN.md) includes the first failed waiting experiment. The [full development budget](../runs/lab/S8-learn/20261212/budget.json) before reproduction was 46.11 simulated hours. [Design](../runs/lab/S8-learn/20261212/design.txt) · [All outcomes](../runs/lab/S8-learn/20261212/summary.json) · [Random play](../runs/lab/S8-learn/20261212/random1/overview.jpg).
+
+---
+
 # Three stars from blank with one frozen agent · R1102 · December 12, 2026
 
 **Six of 32 files reached three distinct saved stars.** This raises the observed single-checkpoint campaign from two to three of 120. The earlier recovery model reached three on five files in the same comparison. The one-file difference gives little evidence of an overall advantage. All three awards were familiar from training.
