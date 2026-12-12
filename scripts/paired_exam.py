@@ -18,6 +18,7 @@ from couch.adapter.sm64 import body_seed
 from couch.adapter.sm64_rt import RtFleet
 from couch.adapter.sm64_senses import BUTTONS, copy_initial_save
 from scripts.gate import allowed_buttons, load_arm
+from scripts.motion_challenge import MotionChallenge
 
 
 def write(path, data):
@@ -44,14 +45,30 @@ def run(args, live=None):
         if args.sticky_max >= b:
             lags = np.rint(np.linspace(0, args.sticky_max, b)).astype(int)
         np.random.default_rng(args.seed).shuffle(lags)
+    control = getattr(args, "control_checkpoint", None)
     if getattr(args, "control_arm", None):
-        specs.append(("control", args.control_arm, args.trained))
+        specs.append(("control", args.control_arm, control or args.trained))
+    elif control:
+        raise ValueError("specify --control-arm for the additional control checkpoint")
+    if getattr(args, "cross_goals", False):
+        if len(goals) < 2 or len(set(goals)) != len(goals):
+            raise ValueError("crossing requires at least two distinct goals")
+        specs.append(("crossed", args.arm, args.trained))
     if getattr(args, "shuffle", False):
         if b < 2:
             raise ValueError("shuffling requires at least two starts")
         specs.append(("shuffled", None, args.trained))
     names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label, _, _ in specs]
     n = len(names) * b
+    turns = getattr(args, "turn_degrees", None)
+    duration = getattr(args, "turn_ticks", 0)
+    delay = getattr(args, "move_delay_max", 0)
+    challenge = None
+    if turns or duration or delay:
+        if sticky or probe_ticks:
+            raise ValueError("run motion challenges separately from fixed-time probes")
+        challenge = MotionChallenge(args.seed, b, len(names), turns, duration, delay)
+    ready = np.zeros((ticks, n), dtype=bool) if challenge else None
     sims = root / "sims" if live is None else live
     initial = getattr(args, "goal_save", None)
     if initial is None:
@@ -78,6 +95,7 @@ def run(args, live=None):
         if live is not None:
             starts = [digest(live / f"sim{i}" / SAVE) for i in range(group*b, (group+1)*b)]
         _, spec, ckpt = specs[which]
+        goal = goals[(goal_id+1) % len(goals)] if specs[which][0] == "crossed" else goals[goal_id]
         d = root / name
         (d / "telem").mkdir(parents=True)
         (d / "sims").mkdir()
@@ -87,13 +105,15 @@ def run(args, live=None):
             arm, source = None, __file__
         else:
             arm, source = load_arm(spec, str(ckpt), BUTTONS, keep, args.device, args.seed)
-            if goals[goal_id] is not None:
-                arm.set_task(goals[goal_id])
+            if goal is not None:
+                arm.set_task(goal)
             arm.reset(b)
             if hasattr(arm, "warm"):
                 for _ in range(4):
                     arm.warm(warm)
             arm.reset(b)
+            if challenge is not None and not hasattr(arm, "motion_ready"):
+                raise ValueError(f"{spec} must expose a motion_ready mask for the motion challenge")
         arms.append(arm)
         write(d / "config.json", dict(
             arm=spec or "shifted_trained_pads", seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
@@ -101,7 +121,10 @@ def run(args, live=None):
             source=source, source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
-            goal=getattr(arm, "goal_text", goals[goal_id]), offset=getattr(arm, "offset", None),
+            goal=goals[goal_id] or getattr(arm, "goal_text", None), assigned_goal=getattr(arm, "goal_text", goal),
+            offset=getattr(arm, "offset", None),
+            turn_degrees=challenge.angles[:b].tolist() if challenge else None, turn_ticks=duration,
+            move_delays=challenge.delays[:b].tolist() if challenge else None,
             play_ticks=play_ticks, probe_sticks=probe[:, 0].tolist() if probe_ticks else None,
             gpus=args.gpus, device=args.device, video_start=group * b, live_history=False,
             sticky_at=sticky[goal_id] if sticky else None, sticky_ticks=lags.tolist() if sticky else None,
@@ -110,7 +133,7 @@ def run(args, live=None):
     video = np.empty((ticks, n, 240, 320, 3), dtype=np.uint8)
     video.fill(0)
     pads = np.zeros((ticks, n, 1 + len(BUTTONS)), np.uint8)
-    requested = np.empty_like(pads) if sticky or probe_ticks else None
+    requested = np.empty_like(pads) if sticky or probe_ticks or challenge else None
     submitted = np.empty_like(pads)
     latency = np.empty((ticks, n), np.float32)
     late = np.empty((ticks, n), bool)
@@ -135,22 +158,29 @@ def run(args, live=None):
             first[t] = env.dones()
             for j, (sl, arm) in enumerate(zip(cohort, arms, strict=True)):
                 if arm is None:
-                    pads[t, sl] = np.roll(pads[t, cohort[j - j % len(specs)]], 1, axis=0)
+                    source = cohort[j - j % len(specs)]
+                    pads[t, sl] = np.roll(pads[t, source], 1, axis=0)
+                    if challenge:
+                        ready[t, sl] = np.roll(ready[t, source], 1)
                 else:
                     pads[t, sl] = arm.act(frames[sl], first[t, sl])
+                    if challenge:
+                        ready[t, sl] = arm.motion_ready
             inferred[t] = time.perf_counter() - t0
             pads[t, :, 1:] *= keep
             if requested is not None:
                 requested[t] = pads[t]
-            if t >= play_ticks:
+            if challenge:
+                challenge.apply(t, pads[t], ready[t])
+            elif t >= play_ticks:
                 for sl in cohort:
                     pads[t, sl] = probe
             elif sticky:
                 for j, sl in enumerate(cohort):
                     age = t - sticky[j // len(specs)]
                     if 0 <= age < args.sticky_max:
-                        previous = submitted[t - 1, sl] if t else neutral
-                        pads[t, sl][age < lags] = previous[age < lags]
+                        previous_pad = submitted[t - 1, sl] if t else neutral
+                        pads[t, sl][age < lags] = previous_pad[age < lags]
             env.send(pads[t])
             wall[t] = time.perf_counter() - t0
             latency[t] = env.latency_ms()
@@ -196,6 +226,9 @@ def run(args, live=None):
         np.savez_compressed(d / "telem/t00000000.npz", level=data["level"], action=data["action"],
                             pos=pos, stars=data["stars"])
         extra = {"requested": requested[:, sl]} if requested is not None else {}
+        if challenge:
+            extra.update(motion_ready=ready[:, sl], motion_onset=challenge.onset[sl],
+                         rotated_ticks=challenge.count[sl])
         np.savez_compressed(d / "tape.npz", tel=data, intended=pads[:, sl], first=first[:, sl], lat=latency[:, sl],
                             submitted=submitted[:, sl], late=late[:, sl], wall=wall, **extra)
         ms = latency[:, sl]
@@ -235,8 +268,13 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arm", required=True)
     p.add_argument("--start-arm", help="optional separate implementation for the frozen baseline")
-    p.add_argument("--control-arm", help="additional control using the trained weights")
+    p.add_argument("--control-arm", help="additional control, defaults to the trained weights")
+    p.add_argument("--control-checkpoint", type=Path, help="separate weights for the additional control")
     p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
+    p.add_argument("--cross-goals", action="store_true", help="rotate the tasks of a second copy of the trained arm")
+    p.add_argument("--turn-degrees", type=float, nargs="+", help="balanced rotations of each requested stick direction")
+    p.add_argument("--turn-ticks", type=int, default=0, help="length of rotation after movement begins")
+    p.add_argument("--move-delay-max", type=int, default=0, help="force neutral after motion onset for 0 to N ticks")
     p.add_argument("--sticky-at", action="append", type=int,
                    help="repeat the previous pad at this tick, neutral at tick zero, once per goal")
     p.add_argument("--sticky-max", type=int, default=0, help="maximum disturbance in controller ticks")
