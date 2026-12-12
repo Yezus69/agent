@@ -26,8 +26,22 @@ def run(args):
     root.mkdir(parents=True, exist_ok=False)
     b, ticks = args.bodies, args.ticks
     goals = args.goal or [None]
-    names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label in ("trained", "start")]
-    models = [args.trained, args.start] * len(goals)
+    specs = [("trained", args.arm, args.trained), ("start", getattr(args, "start_arm", None) or args.arm, args.start)]
+    sticky = getattr(args, "sticky_at", None)
+    if sticky:
+        if len(sticky) != len(goals) or min(sticky) < 1 or max(sticky) + args.sticky_max >= ticks:
+            raise ValueError("provide one in-range disturbance onset per goal")
+        if args.sticky_max < 1:
+            raise ValueError("a disturbance requires a positive maximum duration")
+        lags = np.arange(b) % (args.sticky_max + 1)
+        np.random.default_rng(args.seed).shuffle(lags)
+    if getattr(args, "control_arm", None):
+        specs.append(("control", args.control_arm, args.trained))
+    if getattr(args, "shuffle", False):
+        if b < 2:
+            raise ValueError("shuffling requires at least two starts")
+        specs.append(("shuffled", None, args.trained))
+    names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label, _, _ in specs]
     n = len(names) * b
     save = {}
     if getattr(args, "initial_save", None) is not None:
@@ -38,34 +52,41 @@ def run(args):
         keep = np.isin(BUTTONS, args.buttons)
     arms = []
     warm = np.zeros((b, 240, 320, 3), np.uint8)
-    for group, (name, ckpt) in enumerate(zip(names, models, strict=True)):
+    for group, name in enumerate(names):
+        goal_id, which = divmod(group, len(specs))
+        _, spec, ckpt = specs[which]
         d = root / name
         (d / "telem").mkdir(parents=True)
         (d / "sims").mkdir()
         for i in range(b):
             (d / "sims" / f"sim{i}").symlink_to(Path("../../sims") / f"sim{i + b * group}")
-        arm, source = load_arm(args.arm, str(ckpt), BUTTONS, keep, args.device, args.seed)
-        if goals[group // 2] is not None:
-            arm.set_task(goals[group // 2])
-        arm.reset(b)
-        if hasattr(arm, "warm"):
-            for _ in range(4):
-                arm.warm(warm)
-        arm.reset(b)
+        if spec is None:
+            arm, source = None, __file__
+        else:
+            arm, source = load_arm(spec, str(ckpt), BUTTONS, keep, args.device, args.seed)
+            if goals[goal_id] is not None:
+                arm.set_task(goals[goal_id])
+            arm.reset(b)
+            if hasattr(arm, "warm"):
+                for _ in range(4):
+                    arm.warm(warm)
+            arm.reset(b)
         arms.append(arm)
         write(d / "config.json", dict(
-            arm=args.arm, seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
+            arm=spec or "shifted_trained_pads", seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
             starting_saves=[save.get("initial_save_sha256")] * b, **save,
             source=source, source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
-            goal=getattr(arm, "goal_text", None), offset=getattr(arm, "offset", None),
+            goal=getattr(arm, "goal_text", goals[goal_id]), offset=getattr(arm, "offset", None),
             gpus=args.gpus, device=args.device, video_start=group * b, live_history=False,
+            sticky_at=sticky[goal_id] if sticky else None, sticky_ticks=lags.tolist() if sticky else None,
         ))
     # Fault in the recording buffer before the real-time clock starts. Write it after play.
     video = np.empty((ticks, n, 240, 320, 3), dtype=np.uint8)
     video.fill(0)
     pads = np.zeros((ticks, n, 1 + len(BUTTONS)), np.uint8)
+    requested = np.empty_like(pads) if sticky else None
     submitted = np.empty_like(pads)
     latency = np.empty((ticks, n), np.float32)
     late = np.empty((ticks, n), bool)
@@ -87,10 +108,19 @@ def run(args):
         for t in range(ticks):
             observed[t] = time.perf_counter() - t0
             first[t] = env.dones()
-            for sl, arm in zip(cohort, arms, strict=True):
-                pads[t, sl] = arm.act(frames[sl], first[t, sl])
+            for j, (sl, arm) in enumerate(zip(cohort, arms, strict=True)):
+                if arm is None:
+                    pads[t, sl] = np.roll(pads[t, cohort[j - j % len(specs)]], 1, axis=0)
+                else:
+                    pads[t, sl] = arm.act(frames[sl], first[t, sl])
             inferred[t] = time.perf_counter() - t0
             pads[t, :, 1:] *= keep
+            if sticky:
+                requested[t] = pads[t]
+                for j, sl in enumerate(cohort):
+                    age = t - sticky[j // len(specs)]
+                    if 0 <= age < args.sticky_max:
+                        pads[t, sl][age < lags] = submitted[t - 1, sl][age < lags]
             env.send(pads[t])
             wall[t] = time.perf_counter() - t0
             latency[t] = env.latency_ms()
@@ -101,7 +131,7 @@ def run(args):
             video[t] = frames
             if t % 100 == 0 or t == ticks - 1:
                 print(f"t={t} wall={wall[t]:.3f}s late={late[:t+1].sum()}", flush=True)
-                playing = np.concatenate([frames[sl] for sl in cohort[::2]])
+                playing = np.concatenate([frames[sl] for sl in cohort[::len(specs)]])
                 rows = np.array_split(playing, len(goals) * (4 if b % 4 == 0 else 1))
                 preview = np.vstack([np.hstack(row) for row in rows])
                 Image.fromarray(preview[::2, ::2]).save(root / f"t{t:05d}.jpg", quality=86)
@@ -126,8 +156,9 @@ def run(args):
         pos = np.stack([data[k] for k in "xyz"], axis=-1)
         np.savez_compressed(d / "telem/t00000000.npz", level=data["level"], action=data["action"],
                             pos=pos, stars=data["stars"])
+        extra = {"requested": requested[:, sl]} if sticky else {}
         np.savez_compressed(d / "tape.npz", tel=data, intended=pads[:, sl], first=first[:, sl], lat=latency[:, sl],
-                            submitted=submitted[:, sl], late=late[:, sl], wall=wall)
+                            submitted=submitted[:, sl], late=late[:, sl], wall=wall, **extra)
         ms = latency[:, sl]
         pct = {f"p{p}": round(float(np.nanpercentile(ms, p)), 3) for p in (50, 95, 99)}
         rt = dict(clock=stats["clock"], tick_hz=stats["tick_hz"], decisions=int(np.isfinite(ms).sum()),
@@ -142,6 +173,11 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arm", required=True)
+    p.add_argument("--start-arm", help="optional separate implementation for the frozen baseline")
+    p.add_argument("--control-arm", help="additional control using the trained weights")
+    p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
+    p.add_argument("--sticky-at", action="append", type=int, help="repeat the previous pad at this tick, once per goal")
+    p.add_argument("--sticky-max", type=int, default=0, help="maximum disturbance in controller ticks")
     p.add_argument("--trained", type=Path, required=True)
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--goal", action="append", help="repeat to evaluate each checkpoint on multiple tasks")

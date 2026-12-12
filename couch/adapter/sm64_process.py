@@ -20,6 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 STRICT_EXE = REPO / "binaries" / "sm64.us.strict"
 TELEM_BYTES = {"TELEMv1": 24, "TELEMv2": 64}
 _PORTS, _PORT_LOCK = set(), threading.Lock()
+_SPAWN_LOCK = threading.Lock()
 PORTS = None
 PR_SET_PDEATHSIG = 1
 
@@ -155,10 +156,12 @@ class Sm64Process:
             if self.gpu is not None:
                 env["SM64_RL_GPU"] = str(self.gpu)
             self._log = open(self.instance_dir / "sm64.log", "a", encoding="utf-8")
-            self.proc = subprocess.Popen(
-                [str(self.executable)], cwd=str(self.instance_dir), env=env, stdout=self._log, stderr=subprocess.STDOUT,
-                preexec_fn=kill_children_with_parent,
-            )
+            # Fleet workers can boot concurrently, but avoid concurrent forks with Python pre-exec hooks.
+            with _SPAWN_LOCK:
+                self.proc = subprocess.Popen(
+                    [str(self.executable)], cwd=str(self.instance_dir), env=env,
+                    stdout=self._log, stderr=subprocess.STDOUT, preexec_fn=kill_children_with_parent,
+                )
             deadline = time.monotonic() + self.connect_timeout
             while True:
                 if self.proc.poll() is not None:

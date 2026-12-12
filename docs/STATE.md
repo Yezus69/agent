@@ -1,3 +1,63 @@
+# Learning when to finish a movement · December 11, 2026 · R1096
+
+**A learned visual correction compensated for a late start in 12/16 delayed games.** This is a separate checkpoint from the Whomp experiment below. In [this Summit comparison](../runs/lab/S3-correction/20261211/duration_retry/summit-paired.mp4) all three controllers saw pixel-identical frames from onset through the decision. The game received the previous pad for an extra 400 ms. The visual policy extended its motion by exactly four 100 ms decisions and earned the star. The fixed and shuffled controls missed. [Comparison frames](../runs/lab/S3-correction/20261211/duration_retry/comparison.jpg) · [Input audit](../runs/lab/S3-correction/20261211/duration_retry/summary.json) · [Checkpoint](../runs/lab/S3-correction/20261211/duration/latest.pt) · [Research plan](SCALING.md).
+
+Each goal had ten new blank power-ons per arm, of which eight had a delay of one to four controller ticks. We used the same ten seeds for both goals. The controller received no indication of whether or how long inputs were delayed. All attempts lasted 415 seconds at 10 Hz with zero missed controller deadlines, restarts, input-log mismatches or LLM calls.
+
+| Delayed games only | Visual duration | Identical weights, timing only | Shifted requests | Visual frame-to-pad p50 / p95, all starts |
+|---|---:|---:|---:|---:|
+| Big Bob-omb on the Summit | 6/8 | 4/8 | 4/8 | 20.63 / 21.59 ms |
+| Behind Chain Chomp’s Gate | 6/8 | 6/8 | 7/8 | 16.48 / 18.80 ms |
+
+In the four clean games per arm the visual and timed variants both saved 0/4. The shifted arm saved Gate once. Across all 20 starts the visual variant saved 12, timed 10 and shifted 12. The two goals share early inputs, so these are not 20 independent seeds. Do not infer an overall win-rate advantage. [Full denominators](../runs/lab/S3-correction/20261211/duration_retry/scores.json) · [Matched visual histories](../runs/lab/S3-correction/20261211/duration_retry/matches.json). Four of the twelve delayed wins had at least one different pixel from the timed arm during the comparison interval. Even with a matched seed, native timing can shift the scene.
+
+**Scope.** One movement per goal was selected from successful input history by the product of prior rest and movement lengths. Earlier frames along that motion supply a label for time remaining, with no new gameplay required for fitting. The evaluation applied the delay at the trained location. The rest of play is still tightly timed. This shows local correction on a known movement. No unseen objective, general navigation, recovery from a fall or autonomous discovery was demonstrated.
+
+The [first version](../runs/lab/S3-correction/20261211/delay/scores.json) used a binary continue decision. It saved 5/16 delayed and 1/4 clean, versus timed 4/16 and 1/4, shifted 0/16 and 1/4. When the scene was wrong, it continued through the end of all 14 failed games. The revised [learner](../scripts/learn_duration.py) predicts remaining ticks and learns zero from unrelated clips. The [controller](../couch/brain/holds.py) can shorten an extension as new images arrive. Each tick consumes one unit. It extended zero ticks in all eight failed games on the new seeds. These samples differ, so the change in win counts does not isolate the effect of this repair.
+
+[Design and launch history](../runs/lab/S3-correction/20261211/hold_design.txt) · [Training command](../runs/lab/S3-correction/20261211/durationfit.sh) · [Exact evaluation arguments](../runs/lab/S3-correction/20261211/duration_retry.json) · [Training provenance](../runs/lab/S3-correction/20261211/ORIGIN.md). The first revised launch crashed during game-process startup before any decisions. The retry serialized process creation with unchanged seeds and weights. Earlier recordings involved training assistance. No paid inference job ran in these experiments.
+
+---
+
+# A screen-dependent choice on Whomp · December 11, 2026 · R1095
+
+**Chip Off Whomp’s Block was saved on 5/32 completed starts.** The parent saved it on 0/32, the best fixed timing from training on 1/32 and the same decisions sent to different games on 1/32. This warrants a larger replication only if we can make search cheaper. It does not establish a reliable advantage. [Scaling plan](SCALING.md) · [Comparison frames](../runs/lab/S3-correction/20261211/matched.jpg) · [Five wins](../runs/lab/S3-correction/20261211/awards.jpg) · [Full run](../runs/lab/S3-correction/20261211/rt2/win2/power-on.mp4) · [Checkpoint](../runs/lab/S3-correction/20261211/fit24/latest.pt).
+
+| Goal | Starting file | S3 options | Parent S2 | S3 frame-to-pad p50 / p95 |
+|---|---|---:|---:|---:|
+| Chip Off Whomp’s Block | R1093 Summit | 5/32 | 0/32 | 21.98 / 23.29 ms |
+| Big Bob-omb on the Summit | Blank | 5/12 | 2/12 | 21.76 / 22.86 ms |
+| Behind Chain Chomp’s Gate | Blank | 9/12 | 7/12 | 17.55 / 20.48 ms |
+
+One frozen checkpoint, separate power-ons. 10 Hz, 203 seconds for Whomp and 415 for each older goal, no missed controller deadlines, no LLM, no runtime trajectory or training notes. The completed Whomp groups scored 3/16 and 2/16. Two further groups of 16 starts per arm were interrupted at about 120 and 24 seconds. We kept those partial logs and used previously reserved seeds for the second complete group. Across every launch there were five observed wins in 64 candidate starts, half censored. [Design](../runs/lab/S3-correction/20261211/design.txt) · [Totals](../runs/lab/S3-correction/20261211/summary.json) · [Retention](../runs/lab/S3-correction/20261211/retention/summary.json).
+
+**What changed.** A timing search around the first large visual divergence proposed 42 edits to one previous success. I selected nine alternatives using training footage and image comparisons. The program tried each and the original from each of 144 matched starts. All trials began at power-on with an unchanged earned save. The terminal screen matched on 47 of 1,440 trials, distributed over 26 starts. The best single alternative matched on nine starts. That gap is potential headroom with perfect hindsight. The leave-one-start-out diagnostic using the 13-frame history gave only 5/144. Training probes and search used 99.34 simulated body-hours, including 80.84 for the full comparison, in addition to the earlier assisted experience. No new paid jobs. [Provenance](../runs/lab/S3-correction/20261211/ORIGIN.md) · [Training screens](../runs/lab/S3-correction/20261211/trial24.jpg).
+
+The [shared policy](../couch/brain/options.py) uses a learned visual return estimate at the first disagreement between its motor heads. Recomputing it from just the pre-choice images reproduces all 32 selections at 59.4 seconds. The five wins used three different timings. They changed only two to six decisions per game relative to the old successful sequence. Three wins used different actions than the fixed control. A fourth win where the fixed control lost used identical pad decisions, with different native hold durations. [Timing audit](../runs/lab/S3-correction/20261211/comparisons.json) · [Visual decisions](../runs/lab/S3-correction/20261211/choice_audit.json). On the older goals all heads predict the same actions. Those scores measure retention of timed behavior. Independent goal discovery, continuous control and one continuing 120-star game remain open.
+
+## Reproduce S3
+
+The corpus, weights, source snapshots and game films are local to this workstation. The following commands use the preserved 144-start comparison, including the earlier recordings. Change the seed and each output directory for subsequent runs. Inspect end screens and paired outcomes before making claims.
+
+```bash
+r=runs/lab/S3-correction/20261211
+old=runs/lab/S1-practice/20261211
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=1 ~/venvs/gpu/bin/python -m scripts.fit_options "$r"/trial24.npz \
+  --retain "$old"/c0/actions.npz "$old"/second0/0/actions.npz --out "$r"/refit
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE \
+~/venvs/gpu/bin/python -m scripts.paired_exam \
+  --arm couch.brain.options:OptionArm --start-arm couch.brain.rehearsal:RehearsalArm \
+  --control-arm couch.brain.options:FixedArm --shuffle --trained "$r"/fit24/latest.pt \
+  --start runs/core/baselines/s2_three_goals.pt --out "$r"/new_exam --seed 20497821 \
+  --bodies 16 --ticks 2030 --device cpu --buttons A B Z C_LEFT C_RIGHT C_DOWN R START \
+  --goal "Chip Off Whomp's Block" --initial-save runs/core/saves/s1_joint/summit/sm64_save_file.bin
+```
+
+The [trial collector](../scripts/option_trials.py) accepts an own-play episode and can propose button timing changes automatically or take an existing bank via `--library`. Its automatic shortlist differs from the assisted one used for these frozen rates. It is limited to synchronized starts. The default score is negative final-clip distance to the agent’s reference. Treat this as a proxy and inspect the captured outcomes. The optional binary split requires visible confirmation on both sides of the gap. No perception of arbitrary new rewards is assumed.
+
+---
+
 # Chip Off Whomp’s Block saved in frozen play · December 11, 2026 · R1094
 
 **First documented win for this star in the retained project history.** The [three-goal checkpoint](../runs/core/baselines/s2_three_goals.pt) added Chip Off Whomp’s Block to the [Summit save](../runs/core/saves/s1_joint/summit/sm64_save_file.bin) earned in R1093. The game powered on from an unchanged copy of that ordinary save. The [resulting file](../runs/core/saves/s2_whomp/sm64_save_file.bin) holds two stars. Gate was evaluated separately.
