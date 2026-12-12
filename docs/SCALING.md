@@ -44,6 +44,14 @@ One concrete next experiment is to withhold the outcome labels of a complete gro
 
 [R1099](STATE.md) found a later visual choice and a two-input repair from the agent’s own failures. The same repair failed to help on a second objective. The next step is to test proposed edits in the receiving context before incorporating them. Compare returning from a miss within a running game against restarting, counting the full interaction cost of each. Check the outcome of each short correction before making another decision. The two discovered changes were over 100 seconds apart, yet the agent committed to both at the first change. The more demanding test below must still hold out the entire new objective.
 
+## When does a retry become useful?
+
+[R1100](STATE.md) acquired a return movement from a failed attempt. Two starts earned Chip after falling. On the tower objective the same weights made 75 returns without a subsequent win. Every one selected an earlier mission. Verify that the intended objective is still active across transitions, even when the next screen is familiar. A useful return also has to change what the agent can learn on the next attempt.
+
+The [visual audit](../runs/lab/S7-recover/20261212/downstream.json) gives a way to look for the next experiment. On these two objectives the retry usually resembled the first approach until the moving obstacles came into view. Most clips then drifted before the learned steering decision. Find where this happens in **training** by comparing each short clip to the same agent's previous approaches. Locate the first sustained divergence across attempts. In a new game those times must come from play. Do not copy timings from an evaluation.
+
+Use the return movement during training to try different actions *before* that divergence. Keep identical-action retries to estimate how often the scene changes enough to succeed by chance. Learn from which interventions improve the next observable outcome and which lose it again later. Compare equal body-hours of such in-game practice and cold starts, including time spent regaining the decision. Count distinct successful corrections, cost per saved award, and earlier skills retained. The decisive comparison is whether frozen play changes the failed action before the error and finishes more often on fresh starts.
+
 ## The next unseen objective
 
 Start with the [earned three-star file](../runs/core/saves/s4_tower/sm64_save_file.bin). Define the objective as earning and saving any previously unrecorded star. For evaluation, exclude all previously documented awards even if missing from this file. The player gets the manual and on-screen information. Only the independent evaluator inspects the saved result. The agent must leave the file-select screen, choose an objective, experiment and save via the controller. A repeated old award is still useful experience, with zero credit toward the new objective.

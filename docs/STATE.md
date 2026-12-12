@@ -1,3 +1,93 @@
+# Preserving an objective through a retry · R1101 · December 12, 2026
+
+**The revised agent earned the tower star on 8/44 fresh starts, six after falling.** Its frozen predecessor earned it on 3/44, all on the first attempt. These trials used an existing two-star file. The improvement in mission selection is clear. The estimated win rates are still uncertain.
+
+[Watch the two agents side by side](../runs/lab/S7-recover/20261212/mixed/retry/paired.mp4) · [Full power-on](../runs/lab/S7-recover/20261212/mixed/retry/power-on.mp4) · [Key frames](../runs/lab/S7-recover/20261212/mixed/retry/proof.jpg) · [Weights](../runs/core/baselines/s7_verified.pt) · [Three-star save](../runs/core/saves/s7_verified/sm64_save_file.bin)
+
+| Ordinary initial file | Revised saves | Original saves | Revised saves after re-entry | Original saves after re-entry | Revised frame-to-pad p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Gate and Chip, attempt tower | 8/44 | 3/44 | 6/44 | 0/44 | 23.57 / 26.26 ms |
+| Gate, attempt Chip | 4/12 | 4/12 | 3/12 | 3/12 | 21.64 / 24.20 ms |
+| Blank, attempt Gate | 8/12 | 8/12 | 0/12 | 0/12 | 17.88 / 22.17 ms |
+
+On tower, the revised agent kept the correct mission on **120 of 120 completed returns across 38 games**. The original selected the correct mission on **0 of 125 returns across 35 games**. One further revised interruption had not completed at cutoff. Repeated returns within a game are correlated. Each arm's denominator for the star remains all 44 starts. Seven matched starts won only under the revision, two only under the original and one under both. The two-sided exact paired test gives p = 0.18 for saved awards. On Chip both agents kept the correct mission on all 28 returns each. Gate inputs were unchanged.
+
+In the [filmed pair](../runs/lab/S7-recover/20261212/mixed/retry/paired.json), only frame 8 differed through the first changed input at decision 675. Both games lost three lives. After their last return the controllers sent the same 1,371 inputs through the revised agent's pickup. The revised game had a tower. The other had a boss. A familiar starting view masked a decision made several seconds earlier.
+
+## How the agent learned
+
+I found the mismatch in the previous evaluation and designed a broader check. The [learner](../scripts/learn_reentry.py) takes the agent's own return and an equally long segment leading up to the original arrival. At every action change in either segment, it tries switching from the recovery to the earlier movement. Each candidate must get there from power-on. It measures image error over a longer window spanning both sides of the arrival. The program tried 22 variants using one matched training seed and chose the first of eight tied best. It retained 37 decisions and learned the earlier movement for the last 55. All other weights and runtime code remained identical. It learned no text reader, mission rule, action hint or coordinate.
+
+The new comparisons used two fresh seed groups of 12 and 32, with the smaller group also used for retention. Each game got 330 seconds at 10 Hz. The agent saw pixels and the unchanged instruction. Every native input matched, with zero deadline drops and no restarts. The revised maximum frame age at submission was 76.91 ms or less. The evaluator separately compared the displayed title lettering, verified new save bits, and checked the actor against recorded RGB. The first title crop included one moving star pixel above the letters. The final audit matches only the rendered text rows, with the sheets retained for inspection. [Design](../runs/lab/S7-recover/20261212/verified_design.txt) · [Results](../runs/lab/S7-recover/20261212/verified_results.json) · [First group of retries](../runs/lab/S7-recover/20261212/mixed/trained/titles.png) · [Second group](../runs/lab/S7-recover/20261212/extra/trained/titles.png).
+
+## Reproduction and limits
+
+The [investigation](../runs/lab/S7-recover/20261212/ORIGIN.md) including the previous study took [326 training starts and 19.21 simulated hours](../runs/lab/S7-recover/20261212/full_budget.json), plus earlier AI-assisted experience. No paid API calls were made by the jobs. Using the same training seeds and earlier data, the shorter procedure takes 32 probes and 22 interventions, 2.27 simulated hours. Run in a new directory with the existing agent-owned episode and ordinary earned save.
+
+```bash
+r=runs/lab/S7-recover/20261212/fresh
+episode=runs/lab/S4-discovery/20261211/complete/0
+parent=runs/core/baselines/s6_repair.pt
+py=~/venvs/gpu/bin/python
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+"$py" -m scripts.probe_reentry --game sm64 --parent "$parent" --episode "$episode" \
+  --initial-save runs/core/saves/s2_whomp/sm64_save_file.bin --starts 32 \
+  --gpus 0 1 2 --seed 7248009 --out "$r"/probe
+"$py" -m scripts.learn_reentry --parent "$parent" --probes "$r"/probe/experience.npz \
+  --reference "$episode"/frames.npy --verify --out "$r"/model
+```
+
+The learner used no test images to compute the correction. I chose the experiment after examining both tasks. The training adapter must support matched interventions. The policy still depends on long timed movements, a previously successful approach, and an accidental return. The evidence concerns two familiar missions in one course. It does not demonstrate learning a new objective, identifying a mission by meaning or avoiding the original mistake.
+
+---
+
+# Learning to retry during play · R1100 · December 12, 2026
+
+**The agent fell, returned and saved Chip twice on 32 frozen starts.** Including first attempts, it saved Chip 8/32 versus 4/32 for the unchanged parent. The controller that timed the return also saved 8/32. The tower comparison gave no gain. No new star was discovered. The best single-checkpoint campaign from blank remains two of 120.
+
+[Watch the fall, recovery and award](../runs/lab/S7-recover/20261212/chip1/example/combined.mp4) · [Whole power-on](../runs/lab/S7-recover/20261212/chip1/example/power-on.mp4) · [Second recovery](../runs/lab/S7-recover/20261212/chip2/example_check.jpg) · [Weights](../runs/core/baselines/s7_reentry.pt) · [Saved file](../runs/core/saves/s7_reentry/sm64_save_file.bin)
+
+| Initial file and award | S7 | Parent S6 | Timed return | Shifted inputs | S7 p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| One star, Chip | 8/32 | 4/32 | 8/32 | 3/32 | 22.79 / 24.59 ms |
+| Two stars, tower | 3/32 | 4/32 | 1/32 | 0/32 | 23.65 / 25.79 ms |
+| Blank, Gate | 9/16 | 9/16 | 10/16 | 10/16 | 21.22 / 23.23 ms |
+
+All four arms played 285 seconds from power-on at 10 Hz per start. Each received the same set of fresh seeds. All S7 starts used one frozen checkpoint and “Earn new objectives”. The initial files were ordinary progress from S5 file 23 or blank. These are separate starts. The agent never read save data. Evaluation checked new saved awards, prior awards retained, native inputs and time in each course after play. The controller submitted every scheduled pad and native logs matched. Three of its 228,000 frame ages at submission exceeded 100 ms, all in the second Chip group, with a maximum of 156.64 ms. Neither filmed recovery exceeded 61 ms. Gate inputs were identical to the parent. [Design](../runs/lab/S7-recover/20261212/design.txt) · [Complete results](../runs/lab/S7-recover/20261212/summary.json).
+
+## What the agent acquired
+
+The [probe collector](../scripts/probe_reentry.py) repeats a learned movement from fresh power-ons. The [learner](../scripts/learn_reentry.py) finds a return to an earlier moving scene after visual divergence, searches for an earlier signal recurring at different times in failures, and trains a small motor on the actions between them. Clips from successful endings help distinguish a loss from the award animation. The learner chose the movement, cues, timing and thresholds from the tower attempts. I had studied both objectives and tried candidates on both. Both were already in the parent's repertoire.
+
+The [controller](../couch/brain/reentry.py) remembers its movement phase at the first sighting of the destination in the current boot. It can interrupt on a failure signal, act to return, and resume the previous movement on seeing the destination again. The game continues throughout. S7 resumed 31 times on Chip and 75 on tower. All 106 took 9.2 seconds from the interrupt and corresponded to real course entries. One tower attempt ended during the return. The timed comparison uses the same learned interruption and inputs and resumes when the motor ends. These runs establish no advantage for confirming the arrival visually.
+
+| Outcome before the award | S7 | Parent | Timed | Shifted |
+|---|---:|---:|---:|---:|
+| Chip starts with another entry | 11/32 | 4/32 | 10/32 | 11/32 |
+| Chip awards after another entry | 2/32 | 0/32 | 1/32 | 0/32 |
+| Tower starts with another entry | 22/32 | 5/32 | 26/32 | 11/32 |
+| Tower awards after another entry | 0/32 | 0/32 | 0/32 | 0/32 |
+
+## Where the retry breaks down
+
+**All 75 tower returns selected the wrong mission.** The [first group](../runs/lab/S7-recover/20261212/tower1/trained/titles.png) and [second group](../runs/lab/S7-recover/20261212/tower2/trained/titles.png) show “To the Top of the Fortress” at all 32 initial entries and “Chip Off Whomp’s Block” on every completed retry. The timed variant had the same issue on all 84 returns. The learned cue detected a return to the course, which is insufficient to establish task identity. [Five approaches in one boot](../runs/lab/S7-recover/20261212/tower2/attempts.mp4) show the variation. The fifth used exactly the same 1,277 remaining inputs as an aligned segment of a winning run, but [the final scenes differ](../runs/lab/S7-recover/20261212/tower2/late.jpg).
+
+The first filmed win repeated all 167 inputs through the original fall. In the other win the earliest changed input was after the original fall. The moving platforms differed between attempts. On both starts the parent and S7 requested identical inputs until the interrupt. Their observed images already differed. Unequal native holds can matter even on paired seeds. Neither the two extra first-attempt Chip wins nor the overall rate difference can be credited to the retry mechanism.
+
+On Chip, 18 of the 31 returns reached the first steering choice again, 10 with enough time left for the full remaining reference movement. On tower those counts were 68 and 41 of 75. Nine Chip returns had a late initial sighting and resumed past the choice. [Post-hoc checks](../runs/lab/S7-recover/20261212/downstream.json) compared subsequent 19-frame clips to all windows of the same boot's first approach. At 9.5 seconds after resuming, the nearest match was at the expected time on 22/22 comparable Chip clips and 71/71 tower clips. At 15.2 seconds only 4/22 and 10/70 were aligned. This measures visual drift. It cannot identify which action would avoid the fall.
+
+## Reproduction
+
+The [investigation](../runs/lab/S7-recover/20261212/ORIGIN.md) used 250 training starts and 16.42 simulated body-hours plus prior AI-assisted experience. [Reproduction](../runs/lab/S7-recover/20261212/replay.sh) used 32 new power-ons at the original training seeds and 1.76 more simulated hours. The probe images, inputs and checkpoint were byte-identical. Training and play used zero paid API calls. The session cost is unknown. To repeat on the same training data and seeds, use a new output name.
+
+```bash
+bash runs/lab/S7-recover/20261212/replay.sh fresh_reentry
+```
+
+The new skill handles one recurring transition. It requires an existing movement, a successful reference and at least one accidental return. It can miss the first sighting, use up every life repeating the same error, or run beyond its trained horizon. Generalization outside this course and discovery of a new objective remain open.
+
+---
+
 # Learning a correction from failed attempts · R1099 · December 12, 2026
 
 **The agent saved Chip Off Whomp’s Block on 5/48 starts, versus 2/48 for its parent.** Three of the five wins used a newly discovered movement. The correction did not help on the tower objective. This is a limited acquisition result, with too few wins for a reliable rate comparison.

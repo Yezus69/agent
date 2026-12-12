@@ -14,10 +14,11 @@ from scripts.fit_options import compile_motor, read_trials
 
 @torch.no_grad()
 def prior_motions(ck, steps):
-    motor = Motor(len(ck["buttons"]), len(ck["value"]["fixed"]))
+    heads = len(ck["value"]["fixed"]) * (2 if ck.get("repair") else 1)
+    motor = Motor(len(ck["buttons"]), heads)
     motor.load_state_dict(ck["motor"])
     logits = motor(torch.arange(steps), goal_code(ck["goal"], "cpu").expand(steps, -1))
-    return decode(logits.flatten(0, 1)).reshape(steps, len(ck["value"]["fixed"]), -1).transpose(0, 1).numpy()
+    return decode(logits.flatten(0, 1)).reshape(steps, heads, -1).transpose(0, 1).numpy()
 
 
 def reuse(motions, source, replacement, radius):
