@@ -4,6 +4,7 @@ import argparse
 import gc
 import hashlib
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from couch.adapter.fleet import SAVE
 from couch.adapter.sm64 import body_seed
 from couch.adapter.sm64_rt import RtFleet
 from couch.adapter.sm64_senses import BUTTONS, copy_initial_save
@@ -21,7 +23,7 @@ def write(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
-def run(args):
+def run(args, live=None):
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
     b, ticks = args.bodies, args.ticks
@@ -43,6 +45,7 @@ def run(args):
         specs.append(("shuffled", None, args.trained))
     names = [label if i == 0 else f"{label}_{i}" for i in range(len(goals)) for label, _, _ in specs]
     n = len(names) * b
+    sims = root / "sims" if live is None else live
     initial = getattr(args, "goal_save", None)
     if initial is None:
         initial = [getattr(args, "initial_save", None)] * len(goals)
@@ -57,7 +60,10 @@ def run(args):
     for group, name in enumerate(names):
         goal_id, which = divmod(group, len(specs))
         src = initial[goal_id]
-        save = {} if src in (None, "-") else copy_initial_save(Path(src), root / "sims", b, first=group * b)
+        save = {} if src in (None, "-") else copy_initial_save(Path(src), sims, b, first=group * b)
+        starts = [save.get("initial_save_sha256")] * b
+        if live is not None:
+            starts = [digest(live / f"sim{i}" / SAVE) for i in range(group*b, (group+1)*b)]
         _, spec, ckpt = specs[which]
         d = root / name
         (d / "telem").mkdir(parents=True)
@@ -78,7 +84,7 @@ def run(args):
         arms.append(arm)
         write(d / "config.json", dict(
             arm=spec or "shifted_trained_pads", seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
-            starting_saves=[save.get("initial_save_sha256")] * b, **save,
+            starting_saves=starts, **save,
             source=source, source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
             ckpt=str(ckpt), ckpt_sha256=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
             seeds=[body_seed(args.seed, i, False) for i in range(b)], buttons=BUTTONS, mask=keep.tolist(),
@@ -99,7 +105,8 @@ def run(args):
     observed = np.empty_like(wall)
     inferred = np.empty_like(wall)
     cohort = [slice(i, i + b) for i in range(0, n, b)]
-    env = RtFleet(n, root / "sims", args.seed, gpus=tuple(map(int, args.gpus.split(","))),
+    previous = set(sims.glob("sim*/*.rt6")) if live is not None else set()
+    env = RtFleet(n, sims, args.seed, gpus=tuple(map(int, args.gpus.split(","))),
                   prefix=None, buttons=BUTTONS, align_frames=True, seed_ids=list(range(b)) * len(names),
                   live_history=False)
     telemetry = []
@@ -153,6 +160,15 @@ def run(args):
             if hasattr(arm, "close"):
                 arm.close()
     write(root / "fleet.json", stats)
+    if live is not None:
+        # Only the game writes the persistent files. These per-boot copies are evidence.
+        for i in range(n):
+            src = live / f"sim{i}"
+            dst = root / "sims" / src.name
+            dst.mkdir(parents=True)
+            for f in [src / SAVE, *src.glob("*.rt6")]:
+                if f.is_file() and f not in previous:
+                    shutil.copyfile(f, dst / f.name)
     np.savez(root / "timing.npz", observed=observed, inferred=inferred, sent=wall)
     for name, sl in zip(names, cohort, strict=True):
         d = root / name
@@ -174,6 +190,28 @@ def run(args):
     np.save(root / "frames.npy", video)
 
 
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def campaign(args):
+    if args.initial_save or args.goal_save or len(args.goal or []) > 1:
+        raise ValueError("a campaign begins blank with one unchanged objective")
+    seeds = [args.seed, *args.continue_seed]
+    ids = [body_seed(seed, i, False) % 65536 for seed in seeds for i in range(args.bodies)]
+    if len(set(ids)) != len(ids):
+        raise ValueError("overlapping effective seeds")
+    root = args.out
+    root.mkdir(parents=True, exist_ok=False)
+    write(root / "campaign.json", dict(seeds=seeds, bodies=args.bodies, ticks=args.ticks, goal=args.goal))
+    for i, seed in enumerate(seeds):
+        boot = argparse.Namespace(**vars(args))
+        boot.out = root / f"boot{i}"
+        boot.seed = seed
+        print(f"power-on {i+1}/{len(seeds)}", flush=True)
+        run(boot, root / "live")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arm", required=True)
@@ -190,6 +228,7 @@ if __name__ == "__main__":
     saves.add_argument("--initial-save", type=Path, help="earned SM64 save file to copy before power-on")
     saves.add_argument("--goal-save", action="append", help="initial file per goal in order, or '-' to start blank")
     p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--continue-seed", type=int, action="append", help="power on again with the same private game file")
     p.add_argument("--bodies", type=int, required=True)
     p.add_argument("--ticks", type=int, required=True)
     p.add_argument("--gpus", default="0,1,2")
@@ -197,4 +236,7 @@ if __name__ == "__main__":
     p.add_argument("--buttons", nargs="+", choices=BUTTONS, help="available controls, defaults to the adapter config")
     opts = p.parse_args()
     torch.manual_seed(opts.seed)
-    run(opts)
+    if opts.continue_seed:
+        campaign(opts)
+    else:
+        run(opts)

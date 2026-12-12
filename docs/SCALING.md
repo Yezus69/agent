@@ -38,6 +38,12 @@ The [tower result](STATE.md) extended the two-star file and reused an old skill 
 
 One concrete next experiment is to withhold the outcome labels of a complete group of tower attempts, including their descendants. Learn to predict which visually distinct endpoints permit a successful next move using other groups. Then give the same trial budget to the learned selector, uniform selection and selection by the strongest fixed action. Let each continue from its own selected episodes by playing from power-on. Compare the cost of reaching a new, reproducible effect, then freeze each learner and compare named awards. Treat offline accuracy as diagnostic. This directly targets the remaining training assistance.
 
+## Continuing after an award
+
+[R1098](STATE.md) is a first step on sequential play. One objective and the same frozen weights produced two saved stars from blank on 2/24 files over five power-ons. The second movement succeeded on only 2/81 attempts. The experiment did not test uninterrupted play or a previously unseen objective. Even perfect selection would still be limited to the options already acquired.
+
+The immediate gap is observable in the second stage. Compare attempts that enter the same course, find the first visual change that predicts a missed movement, and try alternatives *before* the opportunity closes. Keep the same controller playing after a miss and score how often it recovers without another power-on. A reusable correction should reduce the cost of reaching the next unfamiliar situation. The more demanding test below must still hold out the entire new objective.
+
 ## The next unseen objective
 
 Start with the [earned three-star file](../runs/core/saves/s4_tower/sm64_save_file.bin). Define the objective as earning and saving any previously unrecorded star. For evaluation, exclude all previously documented awards even if missing from this file. The player gets the manual and on-screen information. Only the independent evaluator inspects the saved result. The agent must leave the file-select screen, choose an objective, experiment and save via the controller. A repeated old award is still useful experience, with zero credit toward the new objective.

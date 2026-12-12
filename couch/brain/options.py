@@ -82,7 +82,8 @@ class OptionArm:
 
     def warm(self, frames):
         self.act(frames, np.ones(len(frames), bool))
-        values(self.value, self.history)
+        if len(self.value["fixed"]) > 1:
+            values(self.value, self.history)
 
     def select(self, decide, scores):
         self.choice[decide] = scores.argmax(-1)

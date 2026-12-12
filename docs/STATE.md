@@ -1,3 +1,47 @@
+# One controller choosing its next objective on the same file · R1098 · December 11, 2026
+
+**Best observed result from blank with one frozen checkpoint and one instruction was 2/120.** Two of 24 private files reached two distinct saved stars. All 24 earned at least one. There were five scheduled power-ons per file. The game reused each file in place. No one selected the next star, switched weights or supplied a starting file during evaluation. The older three-star file came from different checkpoint versions.
+
+[Watch both awards](../runs/lab/S5-campaign/20261211/file23/highlights2.mp4) · [Frame comparison](../runs/lab/S5-campaign/20261211/earned5.jpg) · [Checkpoint](../runs/core/baselines/s5_campaign.pt) · [Resulting two-star file](../runs/core/saves/s5_campaign/sm64_save_file.bin) · [Counts by power-on](../runs/lab/S5-campaign/20261211/live/summary5.json)
+
+| Frozen controller | Files with at least one star | Files with at least two | Files with at least three | Frame-to-pad median / p95 |
+|---|---:|---:|---:|---:|
+| Visual choice | 24/24 | 2/24 | 0/24 | 21.20 / 23.23 ms |
+| Best constant choice | 24/24 | 0/24 | 0/24 | 17.67 / 20.55 ms |
+| Live inputs shifted across games | 17/24 | 1/24 | 0/24 | 14.51 / 18.17 ms |
+
+All arms used matched fresh starts, 285 seconds per power-on at 10 Hz, no missed submission deadlines and no LLM calls. The oldest frame submitted by the visual policy was 123.15 ms old. All 360 game logs matched submitted pads. The [audit](../runs/lab/S5-campaign/20261211/verify.py) confirmed every starting file hash matched the preceding end of the same lineage. All comparisons count files once. The 120 attempts per arm share persistent history. Native hold lengths varied. The small differences in second-star rates do not establish a reliable performance advantage.
+
+File 23 [missed at first](../runs/lab/S5-campaign/20261211/file23/boot0.mp4), [earned Gate](../runs/lab/S5-campaign/20261211/file23/boot1.mp4), [earned Chip](../runs/lab/S5-campaign/20261211/file23/boot2.mp4), and missed the tower [twice](../runs/lab/S5-campaign/20261211/file23/boot3.mp4) [in succession](../runs/lab/S5-campaign/20261211/file23/boot4.mp4). File 15 also earned both. The visual policy gained the first star on 24/36 attempts from zero, the second on 2/81 from one, and the third on 0/3 from two. It consistently switched after a gain and retried after a miss.
+
+## What the code learns
+
+The [fitter](../scripts/fit_campaign.py) compares progress on earlier self-play attempts grouped by the RGB available before their first conflicting action. It compacted 22 distinct motion sequences to three. A single neural controller learns the actions and which sequence to use. The early file-selection images determined its choice at decision 80. The selector does not read a save, objective name, prior score, seed or attempt index. The same global instruction is used every time. After the choice, the actions are driven by elapsed time. Different inventories with the same appearance can be confused. The controller has no learned solution for arbitrary new stars.
+
+The measured fit used previous AI-assisted experiences, including trials from ordinary earned files. New practice scores came from the pixel reader. No new teacher judgment of actions, human demonstrations or API jobs were used in this stage. The earlier acquisition costs remain additional. Preparation consumed [1,374 power-ons and 79.10 simulated body-hours](../runs/lab/S5-campaign/20261211/budget.json). [Provenance and limits](../runs/lab/S5-campaign/20261211/ORIGIN.md) · [Evaluation design](../runs/lab/S5-campaign/20261211/design.txt).
+
+## Repeat with the measured weights
+
+Use a new directory and fresh non-overlapping seeds. This captures about 221 GiB of raw RGB on this machine. The evaluator keeps the real game files under the live directory and only archives copies for later verification.
+
+```bash
+r=runs/lab/S5-campaign/20261211
+export OPENBLAS_NUM_THREADS=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
+OMP_NUM_THREADS=2 ~/venvs/gpu/bin/python -m scripts.fit_campaign \
+  "$r"/matrix{0,1,2,3}/trials.npz "$r"/observe_{options,later,wide}/trials.npz --out "$r"/repeat_fit --epochs 300
+ck=runs/core/baselines/s5_campaign.pt
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE \
+~/venvs/gpu/bin/python -m scripts.paired_exam --arm couch.brain.options:OptionArm \
+  --start-arm couch.brain.options:FixedArm --trained "$ck" --start "$ck" --shuffle \
+  --goal "Earn new objectives" --buttons A B Z C_LEFT C_RIGHT C_DOWN R START \
+  --bodies 24 --ticks 2850 --seed 95200213 --continue-seed 1377272 --continue-seed 845521 \
+  --continue-seed 33068116 --continue-seed 780182335 --device cpu --out "$r"/repeat_campaign
+```
+
+[Self-practice](../scripts/practice_campaign.py) also runs from blank files using an unordered repertoire from the agent’s own play. The [practice command](../runs/lab/S5-campaign/20261211/practice.sh) produced a separate corpus. Pass its `boot*/motion*.npz` files to `scripts.fit_campaign`. The self-practice fit has no frozen gameplay claim.
+
+---
+
 # To the Top of the Fortress · December 11, 2026 · R1097
 
 **The frozen agent earned and saved a previously unrecorded star twice in 32 starts.** The [three-star file](../runs/core/saves/s4_tower/sm64_save_file.bin) preserves the two earlier awards from [the starting file](../runs/core/saves/s2_whomp/sm64_save_file.bin). This is a continuation across versions, with a normal cold boot for each attempt. The checkpoint has separate goals. No uninterrupted trip from a blank file to three stars was tested.

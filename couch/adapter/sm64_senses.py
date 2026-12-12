@@ -43,6 +43,20 @@ def copy_initial_save(source, sims, count, first=0):
     return dict(initial_save=str(source), initial_save_sha256=digest)
 
 
+def objective_reader(device):
+    from couch.agent.hud import Reader
+
+    cfg = CFG["senses"]
+    reader = Reader(REPO / cfg["dir"] / cfg["reader"], device)
+
+    def read(frames):
+        counts = reader(frames)[ROLE["objective"]].astype(float)
+        counts[counts < 0] = np.nan
+        return counts
+
+    return read
+
+
 class Saves:
     def __init__(self, sims, n, lineage=""):
         self.sims, self.n, self.lineage = Path(sims), n, lineage
