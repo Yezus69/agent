@@ -170,3 +170,31 @@ def test_interaction_priors_do_not_read_other_columns_or_the_next_row():
     rule = conditions(x, rules, 28, 11)
     np.testing.assert_array_equal(rule, conditions(logged, rules, 28, 11))
     assert (rule[:, :, 1] < 0).all() and (rule[:, 1, 7] < 0).all()
+
+
+def test_impact_windows_include_only_current_and_previous_measurements():
+    from scripts.learn_terrain import risk_examples
+
+    body, obj = torch.zeros(8, 2, 6), torch.zeros(8, 2, 10)
+    obj[..., 7] = torch.arange(8)[:, None]
+    obj[:, 1, 7] += 10
+    hit = torch.zeros(8, 2, dtype=torch.bool)
+    hit[3, 0] = True
+    x, y = risk_examples(body, obj, hit, 2)
+    assert y.view(6, 2).nonzero().tolist() == [[1, 0], [2, 0]]
+    assert x[0, 5] == 0 and x[1, 5] == 10
+    assert x[4, 5] == 2 and x[4, 35] == 1.5 and x[4, 65] == 1
+    obj[3:] += 3
+    other, _ = risk_examples(body, obj, hit, 2)
+    torch.testing.assert_close(x[:6], other[:6])
+
+
+def test_steering_credit_excludes_a_lone_unreplicated_improvement():
+    from scripts.learn_terrain import reinforce
+
+    z = np.eye(10)
+    with pytest.raises(ValueError, match="repeated"):
+        reinforce(z, np.arange(10) == 9)
+    score = np.r_[np.arange(7)*.01, [1., 1.01, 1.02]]
+    w = reinforce(z, score)
+    assert w[-3:].sum() > .9 and torch.isclose(w.sum(), torch.tensor(1.))
