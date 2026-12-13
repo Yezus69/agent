@@ -4,9 +4,9 @@ The research goal is a single player that gets better through its own experiment
 
 ## Current result
 
-[Two learned controllers](docs/STATE.md) reached the path beyond the first wooden bridge in Bob-omb Battlefield on 14/32 and 16/32 frozen starts, compared with 0/32 for the parent. A shifted control also crossed on 10/12 ordinary starts. All seven nonzero turns failed. A separate recovery study learned to compensate for 38/42 initial turns on the castle approach. No autonomous star yet.
+The [first unattended extension](docs/STATE.md) reached the grassy field beyond two bridges and a stone step in 18/36 frozen SM64 games. The parent did so in 0/36, the shifted control in 7/36. The agent often fell afterward. No autonomous star yet.
 
-[Full game](runs/lab/G6-traverse/20261212/exam/clean/gameplay.mp4) · [Key frames](runs/lab/G6-traverse/20261212/exam/clean/proof.jpg) · [Weights](runs/lab/G6-traverse/20261212/cross/latest.pt) · [Training history and limitations](runs/lab/G6-traverse/20261212/ORIGIN.md)
+[Watch a complete game](runs/lab/G7-practice/20261212/exam/clean/gameplay.mp4) · [Key frames](runs/lab/G7-practice/20261212/exam/clean/proof.jpg) · [Weights](runs/lab/G7-practice/20261212/learned/latest.pt) · [Training and limits](runs/lab/G7-practice/20261212/ORIGIN.md)
 
 ## Training from an earlier discovery
 

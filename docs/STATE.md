@@ -1,3 +1,28 @@
+# Independent learning beyond the first bridge · R1116 · December 12, 2026
+
+**An unattended training cycle learned to reach the higher field on 18/36 fresh power-on games. The starting player reached it on 0/36, and a control receiving a neighboring player's requests reached it on 7/36. Zero stars.** The player often took damage and fell after arrival. It cannot yet handle the full mission.
+
+[Full 190-second game](../runs/lab/G7-practice/20261212/exam/clean/gameplay.mp4) · [Key frames, including the fall](../runs/lab/G7-practice/20261212/exam/clean/proof.jpg) · [Training record and costs](../runs/lab/G7-practice/20261212/ORIGIN.md) · [Frozen weights](../runs/lab/G7-practice/20261212/learned/latest.pt)
+
+The [predeclared test](../runs/lab/G7-practice/20261212/exam/design.md) required actually reaching the elevated grassy field with the small black enemies beyond the second crossing and stone step. Seeing the field, standing on the plank or approaching the step failed. I inspected contact sheets and reviewed ambiguous landings separately. Scoring used the game pictures. The game and arm labels were visible during some of the review. No evaluation labels entered training.
+
+| Reached the field | New player | Previous player | New player with an extra check | Shifted requests |
+|---|---:|---:|---:|---:|
+| [Ordinary](../runs/lab/G7-practice/20261212/exam/clean/ratings.json) | 9/12 | 0/12 | 9/12 | 6/12 |
+| [Initial movement delayed](../runs/lab/G7-practice/20261212/exam/delay/ratings.json) | 5/12 | 0/12 | 2/12 | 0/12 |
+| [Movement delayed in the course](../runs/lab/G7-practice/20261212/exam/switch/ratings.json) | 4/12 | 0/12 | 4/12 | 1/12 |
+| [Additional initial-delay replication](../runs/lab/G7-practice/20261212/exam/delay_retry/ratings.json) | 4/12 | 0/12 | 7/12 | 0/12 |
+
+The delay groups each included a zero-delay control and delays of up to two seconds. All starts count. In a separate [retention comparison](../runs/lab/G7-practice/20261212/exam/retention/ratings.json) all four players crossed the first bridge on 5/8 ordinary starts when asked only for that earlier goal. The other original goals were not re-evaluated here. The extra check used the hidden visual features of earlier successful transitions to reject unfamiliar places. Its gain changed sign between the two initial-delay groups. There is no consistent benefit.
+
+The [four original groups](../runs/lab/G7-practice/20261212/exam/aggregate.json) contained 325,760 decisions. The new player's median, p95 and maximum frame ages were 21.11, 24.17 and 122.52 ms. At decision 623 in the initial-delay group, 45 submissions across the four players used frames older than 100 ms. The controller still met each scheduled deadline. I kept that group and ran the technical replication with the next reserved seed. The [additional 91,200 decisions](../runs/lab/G7-practice/20261212/exam/delay_retry/checks.json) had a maximum age of 59.34 ms. All five groups ran at 10 Hz with zero late decisions, holds or restarts. The audit reproduced every requested pad and compared each submitted command against the native log.
+
+### What the program learned
+
+Starting with the G6 player and its training observations, the [program](../scripts/traverse.py) chose [six movements](../runs/lab/G7-practice/20261212/survey/cycle000/route.jpg), tried them from blank games, verified returns and trained a shared continuation from the successful visits. No researcher chose a controller input, caption, winning branch or label. The original application was still developed in SM64. Earlier stages relied on nearly identical visits. Success on this extension does not demonstrate general navigation or reliable online recovery.
+
+The local model falsely called the final view a summit and described a star that was absent. The duplicate caption also stopped the second learning cycle. I replaced generated names with neutral identifiers and reproduced all the first player's parameters exactly. The second proposed extension then failed, returning 3/18 times in training. The first cycle cost 134 games and 25 local teacher requests. The full attempt including rejected work cost 350 completed games, 28.90 body-hours and 44 local prompts. No paid model was used by this learner in training or play.
+
 # Reaching the far side of the bridge · R1115 · December 12, 2026
 
 **Two learned continuations reached the raised path beyond the wooden bridge in 14/32 and 16/32 games. Their parent reached it in 0/32. Neither earned a star.** The camera experiment had looked better during practice. Its advantage disappeared in real-time play.
