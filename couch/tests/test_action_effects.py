@@ -131,3 +131,29 @@ def test_pixel_event_report_separates_eligibility_from_randomization():
     result = tally(arm, hits, enrolled)
     assert result["conditional"]["hits"] == result["conditional"]["n"] == 3
     assert result["continue"]["difference"] == 1
+
+
+def test_control_uses_target_and_loses_evidence_when_hidden():
+    from couch.brain.control import respond
+
+    goals = torch.tensor([[1., 0., 0.], [-1., 0., 0.]])
+    move = goals[None, :, None].expand(2, -1, -1, -1)
+    weights = torch.zeros(2, 16)
+    strength = torch.ones(2)
+    scores, ready = respond(weights, move, goals, 1, strength, strength, torch.zeros(2, 2), torch.zeros(2))
+    assert scores.argmax(1).tolist() == [0, 1]
+    for _ in range(3):
+        scores, ready = respond(weights, move, -goals, 1, -strength, strength, scores, ready)
+    assert scores.argmax(1).tolist() == [0, 1]
+    assert (ready < 0).all()
+
+
+def test_tied_outcomes_carry_no_signal_and_lone_win_preserves_diversity():
+    from scripts.learn_control import update
+
+    mean, scale = np.zeros(2), np.ones(2)
+    options = np.eye(2)[[0, 0, 0, 1]]
+    result = update(mean, scale, options, np.zeros(4))
+    assert np.array_equal(result[0], mean) and np.array_equal(result[1], scale)
+    revised, spread = update(mean, scale, options, np.arange(4) == 3)
+    assert .25 < revised[1] < 1 and (spread > 0).all()
