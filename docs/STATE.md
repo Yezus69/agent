@@ -1,3 +1,22 @@
+# Learning a pickup from a new visual event · R1125 · December 13, 2026
+
+**The saved practice star did not transfer to the primary 10 Hz comparison.**
+
+| Outcome from 32 fresh starts | Trained | Before motion and contact training (G11) | Copied controls |
+|---|---:|---:|---:|
+| Entered the course | 31 | 30 | 29 |
+| Summit conversation | 5 | 0 | 1 |
+| Verified throw of the target | 0 | 0 | 0 |
+| Power Star | 0 | 0 | 0 |
+
+The [primary result](../runs/lab/Control/20261212/memory/frozen/primary.json) covers four matched groups. Every native log agreed with the submitted actions, with zero late decisions, held intervals or restarts over 499,200 inputs. The trained player took 31.20 ms median, 32.32 ms at the 95th percentile and 66.19 ms maximum from frame to pad. Two G11 observations exceeded 100 ms, maximum 286.26 ms. Conversations were concentrated in two groups. The differences on this secondary measure were inconclusive.
+
+During practice the local model proposed approaching the newly observed object. Its predicted collection was wrong on an early attempt. Learning color evidence inside each detection region improved contact estimates as the camera pulled back. Together with a proposed vertical movement this led to [one saved star](../runs/lab/Control/20261212/memory/active_contact/export/start11.mp4). It was still there [after power-on](../runs/lab/Control/20261212/memory/active_contact/refine39/reboot/t65.png). Withholding the additional response in a new unpaced run on the same training group preserved the images through the first changed request, then [missed the pickup](../runs/lab/Control/20261212/memory/continuity/withhold/frames11.jpg). The [refit](../scripts/learn_pursuit.py) reproduced all 174,600 commands of the original 36 training games from live images. A researcher designed experiments, reviewed failures and chose what to try next. The player uses only local weights during play.
+
+In the separate timing check on eight deliberately familiar training starts the trained player reached the conversation twice and successfully threw the target once. No player collected a star. With identical RGB observations and past commands, [batch shape changed a near-tied steering choice](../runs/lab/Control/20261212/memory/frozen/precision.log). Swapping only the visual patch features changed the choice back in a [training-input diagnostic](../runs/lab/Control/20261212/memory/continuity/precision.log). The cause of the overall performance gap is still open.
+
+[Earlier pickups](../runs/lab/Control/20261212/memory/frozen/prior_pickup/proof.jpg) stayed at 8/8, 39 coins in each arm. The earlier [character conversation](../runs/lab/Control/20261212/memory/frozen/prior_contact/closest.jpg) stayed at 6/8. The generic text reader missed the later dialogue, so these grades come from visual inspection. The extra comparison against the immediate predecessor had [two technical failures](../runs/lab/Control/20261212/memory/frozen/diagnostic.md) and is excluded. [Training costs, source, and limits](../runs/lab/Control/20261212/memory/ORIGIN.md)
+
 # Learning to react to a moving target · R1123 and R1124 · December 13, 2026
 
 **Zero stars and zero verified throws in frozen play.** In [one of 16 games](../runs/lab/Control/20261212/memory/realtime/alpha/return.mp4) the agent initiated the summit conversation, was thrown off, and returned. The G11 baseline and the player copying a neighbor's commands each had zero encounters in 16 matched starts. The one return gives little evidence of a reliable improvement.

@@ -1,87 +1,57 @@
 # Learning to play from experience
 
-The research goal is a single player that gets better through its own experiments in unfamiliar games. SM64 is the current environment. The [charter](AGENTS.md) defines the input boundary. All training episodes begin through normal gameplay. No hidden game state is used by the learner.
+The goal is one learning process that uses a game's visible output, controls and manual, gains skills through play, and reuses them when the goal changes. [The charter](AGENTS.md) describes the boundaries. SM64 is the current experiment.
 
-## Current result
+## What the player can do
 
-The [first unattended extension](docs/STATE.md) reached the grassy field beyond two bridges and a stone step in 18/36 frozen SM64 games. The parent did so in 0/36, the shifted control in 7/36. The agent often fell afterward. No autonomous star yet.
+**The player earned zero stars in 32 new, frozen 10 Hz games.** It entered the course in 31 and started the summit conversation in five. The earlier navigation player started zero conversations, and a control copying another game’s inputs started one. Neither control collected a star. [Full matched results](runs/lab/Control/20261212/memory/frozen/primary.json)
 
-[Watch a complete game](runs/lab/G7-practice/20261212/exam/clean/gameplay.mp4) · [Key frames](runs/lab/G7-practice/20261212/exam/clean/proof.jpg) · [Weights](runs/lab/G7-practice/20261212/learned/latest.pt) · [Training and limits](runs/lab/G7-practice/20261212/ORIGIN.md)
+In unpaced practice the player earned and saved Big Bob-omb on the Summit. It began at the title screen on a blank file. A separate run of the exported weights on those same 36 training starts reproduced all 174,600 requested inputs from the pictures, including the one game that earned the star. The star persisted after reboot. The evaluated opening policy stalled on the changed file selection screen when restarted from that save.
 
-## Training from an earlier discovery
+[Watch from power-on](runs/lab/Control/20261212/memory/active_contact/export/start11.mp4) · [Watch the 26-second pickup clip](runs/lab/Control/20261212/memory/active_contact/refine39/collection11.mp4) · [Check the reboot](runs/lab/Control/20261212/memory/active_contact/refine39/reboot/t65.png) · [Inspect the experiment](runs/lab/Control/20261212/memory/ORIGIN.md)
 
-A small [neural player](couch/brain/skills.py) learns joint button and stick choices, together with a prediction of when it has reached each requested outcome. Its movement policy takes the current image, the change from the previous image and a learned goal vector. The original opening routine is shared. Goal names select vectors. They are not free-form instructions.
+Practice runs can pause for computation. The [separate evaluation](runs/lab/Control/20261212/memory/frozen/design.md) starts a live game clock and checks actual commands against the native logs. Only new starts count toward the main result. The [results ledger](lab/results.jsonl) and [research notes](docs/STATE.md) distinguish these rates from development observations.
 
-To learn more, [the training program](scripts/acquire.py) makes fresh visits under that policy. It can test controls, measure whether subsequent movements become effective, explore possible directions, ask a local visual teacher to propose interactions, and retry from new places seen in failed attempts. For a visible textured object, [the steering estimate](scripts/skill_geometry.py) compares scale and bearing changes under different inputs. Approaches used only in training are discarded when compiling the new shared policy. A fresh comparison against its predecessor is required before the new policy becomes the starting point of another round.
+## What learned
 
-This example runs two training rounds on the workstation. It needs the existing practice index and independent opening checkpoint, local captures, the optional `practice` dependencies and a local OpenAI-compatible multimodal server. Here the worker uses GPU 1 for game rendering and CPU for its neural controller. Give it an unused output directory. `--budget` limits decisions per game including opening. Each round can contain multiple batches and use several gigabytes. Do not overlap the run with latency measurements.
+| Experience | Training source | Deployed behavior |
+|---|---|---|
+| Commands followed by movement in the player's own images | [Motion](scripts/learn_motion.py), [3D supervision](scripts/lift_views.py) | [Predict displacement for candidate commands](couch/brain/control.py) |
+| Persistent changes to visible counters | [Discover indicators](scripts/discover_indicators.py), [reinforce approach](scripts/learn_control.py) | [Choose a target and correct course](couch/brain/control.py) |
+| Failed approaches, messages, falls and subsequent movement | [Infer actuation](scripts/learn_contact.py), [learn steering and reactions](scripts/learn_terrain.py) | [Navigate](couch/brain/terrain.py) and [act relative to a moving entity](couch/brain/relative.py) |
+| A new object appeared after an interaction. Earlier attempts missed it as the camera changed scale. | [Refit contact locations and the response](scripts/learn_pursuit.py) | [Recognize the opportunity, refine contact estimates, and act](couch/brain/pursuit.py) |
 
-```bash
-export PYTHONPATH=. HF_HUB_OFFLINE=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
-py=~/venvs/gpu/bin/python
-study=runs/lab/G4-acquire/20261212
-"$py" -m scripts.acquire --start "$study/frozen" --out runs/local-practice \
-  --seed 1753626 --rounds 2 --gpu 1 --url http://127.0.0.1:8792 \
-  --model Qwen/Qwen4-35B-A3B-FP8 --workers 6
-```
+The local vision-language model proposed hypotheses from the manual and the player's own images. Several of its judgments were wrong. We checked changes in actual play. A researcher designed experiments, inspected failures and chose which approaches to test. The code does not yet independently discover a whole campaign. The previous researcher-directed star sequences were excluded from this training.
 
-Read each `round*/status.json` for the current policy folder, pending opportunities, failed hypotheses, local call counts and total decisions. To continue from an existing complete round, repeat with `--resume`. No inference server is needed to run the resulting controller. Never use training judgments alone as evidence that a task was achieved. In development the teacher described a disappearing wall when a message cleared. The useful measurable result was that different subsequent movement attempts started producing repeatably different views.
+## Reproduce the most recent update
 
-## Earlier neural comparison
-
-The [earlier frozen comparison](docs/STATE.md) used one goal-conditioned neural player to read a sign and grip a tree. It completed 14/40 assignments. It earned no stars and failed castle entry. The [footage](runs/lab/G2-motion/20261212/round3/interactions.jpg) shows every successful response to a nonzero turn by that player in the primary trial. The earlier example-based player still reaches the castle more often.
-
-On the workstation, this runs the follow-up with a fresh output directory, local pretrained encoders and the archived evaluation actor. It uses the original follow-up seed for reproduction. Run it on an idle workstation. It launches 48 games for 80 seconds and records roughly 9 GB of RGB observations. The command requires the local run archive.
+Run from the repository root on the research workstation. The local archive includes previously learned weights, practice data and general vision models. Git contains the source. The game, its assets and the training archive are not distributed here. This step refits the pursuit behavior given the earlier player and recorded observations. It does not repeat every prior exploration experiment.
 
 ```bash
-export g1=runs/lab/G1-gcrl/20261212
-export e3=runs/lab/G2-motion/20261212/round3
-bash "$e3/control.sh" "repeat_$(date +%s)" 17
-```
-
-The two assignments use the same trained weights. The controls remove extra goal guidance or send requested inputs to a different game. Each player receives a named goal selected by the evaluator. No language model serves the game loop.
-
-## Where the training experience came from
-
-1. [Acquire control](scripts/learn_access.py) from random play. Locate a period when actions have predictable effects. Test which earlier actions were prerequisites by removing them and starting new games.
-2. [Discover interactions](scripts/learn_landmarks.py) using a local vision-language model, a manual and the player's own views. Try different approaches. Use camera-relative depth estimates during search and train on outcomes.
-3. [Practice corrections](scripts/improve_landmarks.py) using the earlier visual judgments and fresh control experiments. This stage makes no language-model calls.
-4. [Extend a failed approach](scripts/explore_landmarks.py) by sampling short continuations and reusing previously learned interactions. Verify a proposed transition by examining what happens next.
-5. [Play](couch/brain/landmark.py) using frozen local weights. The controller matches two consecutive images to learned actions. The task name selects a learned goal. It cannot interpret arbitrary new instructions.
-
-The independent player has learned a few interactions. It has earned **zero stars**. The [earlier campaign](docs/STATE.md) reached three stars using AI-assisted movements. None of those movements were supplied to the independent player.
-
-## Comparing choices after practice
-
-The [matched experiment](docs/STATE.md) compares the earlier spatial player with goal-conditioned imitation and contrastive control on fresh starts. To find the decisions separating success from failure in the original practice archive, install the optional `practice` dependencies and run
-
-```bash
-~/venvs/gpu/bin/python -m scripts.decision_pairs runs/lab/S9-spatial/20261212/frozen runs/choices.json
-```
-
-Each record points to two attempts in the same batch and the first time their requests differed. Index `rgb.npy` and `plans.npy` by time and attempt. The view at time `t` precedes the requested action at `t`. Unknown outcomes and identical request sequences supply no action comparisons. Later requests can also differ, so these pairs identify decisions worth investigating. They do not prove which action caused a win.
-
-## Reproduce the spatial player
-
-On the research workstation, use an unused output directory. This example reuses the independent opening checkpoint, previously grounded observations and logged intervention trials. It runs without a model server or new game launches. The practice archive and checkpoints are local and excluded from Git.
-
-```bash
-export PYTHONPATH=. CUDA_DEVICE_ORDER=PCI_BUS_ID HF_HUB_OFFLINE=1
+export PYTHONPATH=.:$HOME/venvs/jepa/lib/python3.12/site-packages
+export HF_HUB_OFFLINE=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-py=~/venvs/gpu/bin/python
-data=runs/lab/S9-spatial/20261212
-out=runs/spatial-rebuild
-"$py" -m scripts.learn_landmarks --game sm64 \
-  --opener runs/core/baselines/s8_access.pt --practice "$data/sustained" \
-  --out "$out/first" --seed 76431604
-"$py" -m scripts.improve_landmarks --game sm64 \
-  --opener "$out/first/latest.pt" --practice "$data/sustained" --reuse "$data" \
-  --out "$out/second" --seed 4457843
-"$py" -m scripts.explore_landmarks --game sm64 \
-  --opener "$out/second/latest.pt" --proposals "$data/complete" --practice "$data/causal1" \
-  --out "$out/third" --seed 782917482
+py=$HOME/venvs/gpu/bin/python
+study=runs/lab/Control/20261212/memory
+out=$(mktemp -d runs/pursuit.XXXXXXXX)
+"$py" -m scripts.learn_pursuit --start "$study/packed/experiment.pt" \
+  --practice "$study/packed/practice.pt" --out "$out/player.pt" --device cuda:0
 ```
 
-For new experience, omit `--practice` from the first and third commands and provide a local multimodal server using `--url` and `--model`. The experiment used Qwen4, the locally installed VGGT-SLAM fork with `--geometry-python ~/venvs/slam2/bin/python`, and `--gpus 0 1`. For the second command, point `--practice` to the first command's output and omit `--reuse`. The correction learner uses a cached DINOv3 encoder. For the third command, supply a teacher archive with at least one unfinished goal via `--proposals`. New runs may discover different tasks or fail. The programs assume the current adapter's analog stick representation, camera-relative movement, and a visible avatar.
+The game loop loads `couch.brain.pursuit:PursuitArm` and local vision weights. It requires no API or teacher process. The [recorded launcher](runs/lab/Control/20261212/memory/frozen/run.py) specifies all controls, seeds and checkpoint hashes. To play a new matched group, use the same environment and leave the workstation free of competing runs. The full RGB record uses about 29 GB.
 
-Read [the results](docs/STATE.md), [failure modes](docs/FAILED.md) and [scaling questions](docs/SCALING.md) before extending the agent. The run cleanup is recorded under D099 in [the decisions ledger](lab/decisions.jsonl). Historical reports may reference retired source or raw captures that were removed. Git revision `8cc1b126` contains the retired training code.
+```bash
+"$py" -m scripts.paired_exam --arm couch.brain.pursuit:PursuitArm --trained "$out/player.pt" \
+  --start-arm couch.brain.continuation:ContinuationArm \
+  --start runs/lab/G11-hypotheses/20261212/joined/frozen/latest.pt --shuffle \
+  --seed "$("$py" -c 'import secrets; print(secrets.randbits(31))')" --bodies 8 --ticks 5200 \
+  --device cuda:0 --gpus 1,0 --turn-degrees 0 --turn-ticks 5 --out "$out/play"
+```
+
+The comparison includes the earlier navigation policy and a player receiving a neighboring player's commands. Inspect `fleet.json`, each player's `meta.json` and the recorded images before interpreting a result.
+
+## More experiments
+
+[Earlier sensor and motion training](runs/lab/Control/20261212/RUN.md) · [Interaction learning](runs/lab/Control/20261212/novel/ORIGIN.md) · [Independent exploration loop](scripts/acquire.py) · [Known failures](docs/FAILED.md) · [Scaling questions](docs/SCALING.md)
+
+Earlier spatial and goal-conditioning reproduction commands are preserved in Git at `3e04a004:README.md`.
