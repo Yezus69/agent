@@ -10,18 +10,17 @@ from couch.brain.spatial3d import (
     SpatialEye3D,
     _classify_scene_3d,
     _detect_avatar_3d,
-    _estimate_gravity_up_cam,
     _gravity_level_matrix,
+    _is_fade_frame,
     _rel_yaw_pitch_deg,
 )
 
 
 def test_h1_no_telemetry_imports():
     import ast
+
     src = Path("couch/brain/spatial3d.py").read_text()
     tree = ast.parse(src)
-    # Strip docstrings & check identifiers/imports/strings in executable code
-    code_lines = [ln.split("#", 1)[0] for ln in src.splitlines()]
     # Check AST names, attributes, and import names (H1 strict: zero telemetry access anywhere in code)
     tokens = set()
     for node in ast.walk(tree):
@@ -79,7 +78,7 @@ def test_pure_first_person_zero_avatar_reduction():
     depth = np.where(ys > 0.5, 1.5 / np.maximum(ys - 0.35, 0.15), 10.0).astype(np.float32)
     depth = np.broadcast_to(depth, (H, W)).copy()
     normals_g = np.zeros((H, W, 3), dtype=np.float32)
-    normals_g[H // 2 :, :, 1] = 1.0   # flat horizontal floor
+    normals_g[H // 2 :, :, 1] = 1.0  # flat horizontal floor
     normals_g[: H // 2, :, 2] = -1.0  # vertical wall facing camera
     valid = np.ones((H, W), dtype=bool)
     K_norm = np.array([[0.9, 0.0, 0.5], [0.0, 1.2, 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -98,6 +97,17 @@ def test_pure_first_person_zero_avatar_reduction():
     assert wall[: H // 2 - 5, :].mean() > 0.95
 
 
+def test_fade_detection_pure_pixels():
+    black = np.zeros((240, 320, 3), dtype=np.uint8)
+    white = np.full((240, 320, 3), 250, dtype=np.uint8)
+    textured = np.zeros((240, 320, 3), dtype=np.uint8)
+    textured[:120, :, :] = 220
+    textured[120:, :, 1] = 140
+    assert _is_fade_frame(black) is True
+    assert _is_fade_frame(white) is True
+    assert _is_fade_frame(textured) is False
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SpatialEye3D")
 def test_spatial_eye_3d_gpu_streaming_reset_and_1p_identity():
     eye = SpatialEye3D(profile="fast", device="cuda:0", motion_mode="da3")
@@ -107,7 +117,7 @@ def test_spatial_eye_3d_gpu_streaming_reset_and_1p_identity():
     blank = np.zeros((240, 320, 3), dtype=np.uint8)
     blank[120:, :, 1] = 160  # flat green lower half
     blank[:120, :, 2] = 200  # sky upper half
-    st0 = eye.step(blank, time_gpu=True)
+    eye.step(blank, time_gpu=True)
     st1 = eye.step(blank, time_gpu=True)
     assert st1.has_avatar is False
     assert st1.is_first_person is True
@@ -121,13 +131,35 @@ def test_spatial_eye_3d_gpu_streaming_reset_and_1p_identity():
     if clip_p.exists():
         frs = np.load(clip_p)["frames"]
         eye.reset()
-        a0 = eye.step(frs[0], time_gpu=True)
+        eye.step(frs[0], time_gpu=True)
         a1 = eye.step(frs[1], time_gpu=True)
         eye.reset()
-        b0 = eye.step(frs[0], time_gpu=True)
+        eye.step(frs[0], time_gpu=True)
         b1 = eye.step(frs[1], time_gpu=True)
         assert a1.has_avatar is True
         assert a1.walkable_mask.any() and a1.wall_mask.any()
+        assert a1.dino_patches is not None and a1.dino_patches.shape == (15, 20, 768)
+        assert a1.dino_cls is not None and a1.dino_cls.shape == (768,)
         assert np.allclose(a1.depth_m, b1.depth_m, atol=1e-4)
         assert np.allclose(a1.ego_dpos_grav, b1.ego_dpos_grav, atol=1e-4)
         assert a1.step_ms < 50.0  # fast profile must be << 100ms (10 Hz H5)
+
+        # 3. Fade guard & post-fade scene_cut reset (preserves self-learned DINOv3 avatar identity)
+        assert eye._avatar_dino is not None
+        proto_before = eye._avatar_dino.clone()
+        sf = eye.step(np.full((240, 320, 3), 255, dtype=np.uint8))
+        assert sf.is_fade is True and sf.scene_cut is False
+        assert sf.cam_dyaw_deg == 0.0 and np.allclose(sf.cam_dtrans_grav, 0.0)
+        sc = eye.step(frs[2])
+        assert sc.is_fade is False and sc.scene_cut is True
+        assert sc.cam_dyaw_deg == 0.0
+        assert eye._avatar_dino is not None and torch.allclose(eye._avatar_dino, proto_before, atol=0.25)
+
+        # 4. H6 zero-color-bias check: monochrome grayscale 3rd-person frames still track avatar accurately
+        eye.reset()
+        rgb_feet = a1.avatar_feet_uv
+        for k in range(2):
+            g = frs[k].mean(axis=-1, keepdims=True).astype(np.uint8)
+            st_g = eye.step(np.repeat(g, 3, axis=-1))
+        assert st_g.has_avatar is True
+        assert float(np.hypot(st_g.avatar_feet_uv[0] - rgb_feet[0], st_g.avatar_feet_uv[1] - rgb_feet[1])) < 0.06

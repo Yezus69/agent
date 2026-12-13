@@ -51,8 +51,8 @@ def pure_3d_steer(st: SpatialState3D, t: int) -> np.ndarray:
 
 def run_rt_proof(profile: str, ticks: int, seed: int, out_dir: Path, device: str, gpu: int) -> dict:
     eye = SpatialEye3D(profile=profile, device=device, motion_mode="da3")
-    # Warmup GPU kernels BEFORE starting real-time clock (standard deployment warmup)
-    dummy = np.zeros((240, 320, 3), dtype=np.uint8)
+    # Warmup GPU kernels BEFORE starting real-time clock (textured frame bypasses fade guard)
+    dummy = np.random.default_rng(0).integers(0, 255, (240, 320, 3), dtype=np.uint8)
     for _ in range(4):
         eye.step(dummy, time_gpu=False)
     torch.cuda.synchronize()

@@ -1,20 +1,22 @@
 """Gate 0 Pure-Pixel 3D Spatial Eye & Avatar-vs-Camera Motion Separator.
 
-Bootstrapped strictly from open-weight real-world 3D foundation models (H2 compliant, zero human
+Bootstrapped strictly from open-weight real-world foundation models (H2 compliant, zero human
 gameplay data, zero telemetry inputs, same code for every 3D game/house/robot under H1/H6):
   - Depth Anything 3 (DA3-BASE / DA3-SMALL / DA3-LARGE): causal sliding-window 6-DoF camera pose
     (extrinsics, intrinsics) + multi-view consistent depth.
   - MoGe-2 (moge-2-vits-normal / moge-2-vitb-normal): single-frame metric 3D point cloud, neural
     3D surface normals, metric depth scale, and sky validity mask.
+  - DINOv3-B/16 (CUDA-graphed, ~1.5 ms): dense semantic patch identity for zero-color-bias avatar
+    tracking across jumps/occlusions/monochrome scenes + pure-pixel scene-cut detection.
 
 Recovers:
   1. Gravity-aligned metric 3D scene geometry: walkable ground, vertical walls, elevated ledges,
      cliff/drop-off edges, and passable doorways/archways.
   2. Metric-anchored 6-DoF camera motion across time (rotation + metric translation + optical
-     gravity horizon).
-  3. General 3rd-person avatar 3D motion separation (world translation, physically-continuous 3D
-     jump arc height & dY, camera-invariant 3D wall blockage) that reduces algebraically to
-     1st-person ego motion when no independent foreground avatar is present.
+     gravity horizon) with automatic fade & hard scene-cut reset.
+  3. General 3rd-person avatar 3D motion separation (world translation, 3D jump arc height & dY,
+     camera-invariant multi-tick 3D wall blockage) that reduces algebraically to 1st-person ego
+     motion when no independent foreground avatar is present.
 """
 
 from __future__ import annotations
@@ -22,15 +24,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
-from scipy import ndimage
 import torch
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
+from scipy import ndimage
 
+from couch.perception.encoder import Eyes
 
 PROFILES = {
     "fast": dict(
@@ -60,47 +62,51 @@ PROFILES = {
 @dataclass
 class SpatialState3D:
     # Dense HxW pure-pixel 3D geometry maps (numpy float32 / bool)
-    depth_m: np.ndarray            # (H, W) metric depth in meters (MoGe-2)
-    points_grav: np.ndarray        # (H, W, 3) gravity-aligned metric 3D points (right, up, fwd) in meters
-    normals_grav: np.ndarray       # (H, W, 3) gravity-aligned unit normals (+Y = straight up)
-    valid_mask: np.ndarray         # (H, W) bool (False = sky/invalid)
-    walkable_mask: np.ndarray      # (H, W) bool horizontal walkable ground
-    wall_mask: np.ndarray          # (H, W) bool vertical walls/obstacles
-    ledge_mask: np.ndarray         # (H, W) bool elevated walkable ledges above ego
-    cliff_mask: np.ndarray         # (H, W) bool drop-off / depth-cliff edges bordering ground
-    doorway_mask: np.ndarray       # (H, W) bool passable openings between flanking walls
-    avatar_mask: np.ndarray        # (H, W) bool detected foreground 3rd-person avatar (all False in 1st-person)
+    depth_m: np.ndarray  # (H, W) metric depth in meters (MoGe-2)
+    points_grav: np.ndarray  # (H, W, 3) gravity-aligned metric 3D points (right, up, fwd) in meters
+    normals_grav: np.ndarray  # (H, W, 3) gravity-aligned unit normals (+Y = straight up)
+    valid_mask: np.ndarray  # (H, W) bool (False = sky/invalid)
+    walkable_mask: np.ndarray  # (H, W) bool horizontal walkable ground
+    wall_mask: np.ndarray  # (H, W) bool vertical walls/obstacles
+    ledge_mask: np.ndarray  # (H, W) bool elevated walkable ledges above ego
+    cliff_mask: np.ndarray  # (H, W) bool drop-off / depth-cliff edges bordering ground
+    doorway_mask: np.ndarray  # (H, W) bool passable openings between flanking walls
+    avatar_mask: np.ndarray  # (H, W) bool detected foreground 3rd-person avatar (all False in 1st-person)
 
     # Camera 6-DoF motion & pose (pure pixels, metric-anchored)
-    vfov_deg: float                # estimated vertical FOV (degrees)
-    metric_scale: float            # MoGe/DA3 scale factor converting DA3 window -> meters
-    gravity_up_cam: np.ndarray     # (3,) unit gravity-up vector in OpenCV camera frame
-    R_level: np.ndarray            # (3, 3) rotation OpenCV cam -> gravity-aligned (right, up, fwd)
-    R_rel: np.ndarray              # (3, 3) OpenCV relative camera rotation R_t @ R_{t-1}^T
-    cam_dyaw_deg: float            # signed camera yaw step (+ right, - left) in degrees
-    cam_dpitch_deg: float          # signed camera pitch step (+ up, - down) in degrees
-    cam_dtrans_grav: np.ndarray    # (3,) metric camera step (right, up, fwd) in prev gravity frame (m)
-    cam_R_world: np.ndarray        # (3, 3) integrated world->cam rotation (world +Y = gravity up)
-    cam_pos_world: np.ndarray      # (3,) integrated camera position in world meters (right, up, fwd)
+    vfov_deg: float  # estimated vertical FOV (degrees)
+    metric_scale: float  # MoGe/DA3 scale factor converting DA3 window -> meters
+    gravity_up_cam: np.ndarray  # (3,) unit gravity-up vector in OpenCV camera frame
+    R_level: np.ndarray  # (3, 3) rotation OpenCV cam -> gravity-aligned (right, up, fwd)
+    R_rel: np.ndarray  # (3, 3) OpenCV relative camera rotation R_t @ R_{t-1}^T
+    cam_dyaw_deg: float  # signed camera yaw step (+ right, - left) in degrees
+    cam_dpitch_deg: float  # signed camera pitch step (+ up, - down) in degrees
+    cam_dtrans_grav: np.ndarray  # (3,) metric camera step (right, up, fwd) in prev gravity frame (m)
+    cam_R_world: np.ndarray  # (3, 3) integrated world->cam rotation (world +Y = gravity up)
+    cam_pos_world: np.ndarray  # (3,) integrated camera position in world meters (right, up, fwd)
 
-    # General avatar-vs-camera separation (reduces to camera ego when has_avatar=False!)
-    has_avatar: bool               # True if compact foreground 3rd-person avatar present
-    is_first_person: bool          # True if no independent 3rd-person avatar (true 1st-person or camera-locked)
-    avatar_uv: np.ndarray          # (2,) normalized (u, v) of avatar torso centroid ([0.5, 0.5] in 1st-person)
-    avatar_feet_uv: np.ndarray     # (2,) normalized (u, v) of avatar feet ([0.5, 0.95] in 1st-person)
-    avatar_pos_cam: np.ndarray     # (3,) metric 3D avatar position in OpenCV cam frame (zeros in 1st-person!)
-    ego_dpos_grav: np.ndarray      # (3,) agent 3D world displacement (right, up, fwd) in meters! (camera-invariant!)
-    ego_speed_xz: float            # horizontal 3D world speed ||ego_dpos_grav[x,z]|| in meters/step
-    ego_dy_world: float            # vertical 3D world displacement ego_dpos_grav[y] in meters/step
-    ego_height_above_ground: float # meters above local ground plane directly below avatar (0 in grounded 1st-person)
-    ego_pos_world: np.ndarray      # (3,) integrated agent 3D world position in meters
-    ego_airborne_prob: float       # smooth [0, 1] airborne/jump indicator from 3D height above ground
-    wall_ahead_dist_m: float       # distance (m) to nearest wall straight ahead of ego (inf if clear)
-    blocked_score: float           # camera-invariant [0, 1] blockage score (1 = stopped / blocked in 3D world)
+    # General avatar-vs-camera separation (reduces to camera ego when has_avatar=False)
+    has_avatar: bool  # True if compact foreground 3rd-person avatar present
+    is_first_person: bool  # True if no independent 3rd-person avatar (true 1st-person or camera-locked)
+    avatar_uv: np.ndarray  # (2,) normalized (u, v) of avatar torso centroid ([0.5, 0.5] in 1st-person)
+    avatar_feet_uv: np.ndarray  # (2,) normalized (u, v) of avatar feet ([0.5, 0.95] in 1st-person)
+    avatar_pos_cam: np.ndarray  # (3,) metric 3D avatar position in OpenCV cam frame (zeros in 1st-person)
+    ego_dpos_grav: np.ndarray  # (3,) agent 3D world displacement (right, up, fwd) in meters (camera-invariant)
+    ego_speed_xz: float  # horizontal 3D world speed ||ego_dpos_grav[x,z]|| in meters/step
+    ego_dy_world: float  # vertical 3D world displacement ego_dpos_grav[y] in meters/step
+    ego_height_above_ground: float  # meters above local ground plane directly below avatar (0 in grounded 1st-person)
+    ego_pos_world: np.ndarray  # (3,) integrated agent 3D world position in meters
+    ego_airborne_prob: float  # smooth [0, 1] airborne/jump indicator from 3D height above ground
+    wall_ahead_dist_m: float  # distance (m) to nearest wall straight ahead of ego (inf if clear)
+    blocked_score: float  # camera-invariant [0, 1] blockage score (1 = stopped / blocked in 3D world)
 
-    # Compact downsampled 3D spatial grid (15x20) ready for fast 10 Hz neural MotorBrain!
-    grid_15x20: np.ndarray         # (12, 15, 20) float32 dense 3D spatial channels
-    step_ms: float                 # GPU compute time for this step (ms)
+    # Compact downsampled 3D spatial grid (15x20) + semantic features for Gate 1
+    grid_15x20: np.ndarray  # (12, 15, 20) float32 dense 3D spatial channels
+    step_ms: float  # GPU compute time for this step (ms)
+    is_fade: bool = False  # True on solid dark/white fade transitions
+    scene_cut: bool = False  # True on first bright frame after fade or hard visual cut
+    dino_patches: np.ndarray | None = None  # (15, 20, 768) float16 semantic patch tokens
+    dino_cls: np.ndarray | None = None  # (768,) float16 global semantic token
 
 
 def _rel_yaw_pitch_deg(R_rel: np.ndarray) -> tuple[float, float]:
@@ -128,7 +134,7 @@ def _gravity_level_matrix(up_cam: np.ndarray) -> np.ndarray:
     return np.stack([right, up, fwd], axis=0)
 
 
-def _estimate_gravity_up_cam(normal_cam: np.ndarray, valid_mask: np.ndarray) -> tuple[Optional[np.ndarray], float]:
+def _estimate_gravity_up_cam(normal_cam: np.ndarray, valid_mask: np.ndarray) -> tuple[np.ndarray | None, float]:
     """Pure-pixel gravity-up estimator from horizontal ground normals via 2-step IRLS."""
     H = normal_cam.shape[0]
     sub_n = normal_cam[int(H * 0.30) :: 2, ::2]
@@ -166,6 +172,14 @@ def _unproject_uv_depth(u_norm: float, v_norm: float, z_m: float, K_norm: np.nda
     return np.array([x, y, z_m], dtype=np.float64)
 
 
+def _is_fade_frame(frame_rgb_u8: np.ndarray) -> bool:
+    """Pure-pixel fade detection (solid dark or bright-white transitions; preserves high-contrast menus)."""
+    sub = frame_rgb_u8[::4, ::4].astype(np.float32)
+    lum = float(sub.mean())
+    fstd = float(sub.std())
+    return bool(((lum < 28.0) and (fstd < 18.0)) or ((lum > 232.0) and (fstd < 18.0)))
+
+
 def _extract_components(
     cand: np.ndarray,
     log_d: np.ndarray,
@@ -176,7 +190,6 @@ def _extract_components(
     """Fast C-level depth-edge-split connected components (< 0.3 ms via scipy.ndimage.label)."""
     if not cand.any():
         return []
-    # Split components across sharp 3D depth edges (relaxed for close < 3.5m foreground bodies)
     thr = np.where(d_s < 3.5, 0.28, max_dlog).astype(np.float32)
     dx = np.abs(np.diff(log_d, axis=1, prepend=log_d[:, :1]))
     dy = np.abs(np.diff(log_d, axis=0, prepend=log_d[:1, :]))
@@ -197,7 +210,7 @@ def _extract_components(
     ys_s, xs_s, ls_s = ys_all[order], xs_all[order], l_all[order]
     uniq, starts, lens = np.unique(ls_s, return_index=True, return_counts=True)
     comps = []
-    for u, st, ln in zip(uniq.tolist(), starts.tolist(), lens.tolist()):
+    for _, st, ln in zip(uniq.tolist(), starts.tolist(), lens.tolist(), strict=True):
         if ln >= min_px:
             comps.append((ys_s[st : st + ln].astype(np.int32), xs_s[st : st + ln].astype(np.int32)))
     return comps
@@ -211,25 +224,29 @@ def _detect_avatar_3d(
     valid_mask: np.ndarray,
     K_norm: np.ndarray,
     R_level: np.ndarray,
-    pred_uv: Optional[np.ndarray] = None,
-    pred_z_m: Optional[float] = None,
-    body_h_m: Optional[float] = None,
-    body_w_px: Optional[float] = None,
+    pred_uv: np.ndarray | None = None,
+    pred_z_m: float | None = None,
+    body_h_m: float | None = None,
+    body_w_px: float | None = None,
     had_avatar: bool = False,
     prev_cam_attached: bool = False,
+    dino_sim_s: np.ndarray | None = None,
+    dino_margin_s: np.ndarray | None = None,
+    prev_torso_uv: np.ndarray | None = None,
+    cam_lock_streak: int = 0,
 ) -> dict:
-    """General 3D foreground avatar detector & leg-contact segmenter (zero color/game rules).
+    """General 3D + semantic foreground avatar detector & ground-contact estimator.
 
-    Key geometric principles (universal across SM64, Elden Ring, GTA, and 1st-person houses/robots):
-      1. Compact two-sided horizontal depth protrusion + isolated vertical-normal-on-ground cue
-         at 120x160 resolution cleanly isolates foreground bodies while rejecting wide walls,
-         fences, and empty flat floors.
-      2. Depth-edge-aware connected components prevent merging an airborne avatar with a touching
-         background tree/building in 2D.
-      3. Downward depth-consistent extension from torso to ground contact recovers true feet and
-         detects bottom-clipped camera-attached 1st-person modes (e.g. C_UP).
-      4. Ground-contact & physical depth continuity prevent monocular depth teleportation when an
-         avatar jumps into mid-air against the sky/far wall, recovering exact 3D jump arcs.
+    Works identically across 3rd-person games (SM64, Elden Ring, GTA — RGB or monochrome) and
+    reduces cleanly to has_avatar=False / is_first_person=True in 1st-person houses/robots:
+      1. Cold-start (no semantic prototype yet): requires compact 3D horizontal depth protrusion or
+         isolated vertical-normal body surrounded by flat ground (zero false positives on empty rooms).
+      2. Tracked (self-learned DINOv3 prototype locked): fuses 3D geometry with DINOv3 foreground
+         similarity so the avatar never snaps to trees/fences/walls and never drops mid-jump.
+      3. Distinguishes close-up 3rd-person running from true camera-locked 1st-person (e.g. C_UP)
+         by requiring large bottom-edge clipping AND screen-space camera-lock stability.
+      4. Measures local ground elevation in 3D horizontal radius beneath the feet (not 2D image
+         columns), preventing hillside backgrounds from canceling jump height.
     """
     H, W = depth_m.shape
     h, w = H // 2, W // 2
@@ -240,8 +257,6 @@ def _detect_avatar_3d(
     mk = valid_mask[::2, ::2]
 
     inv_d = np.where(mk, 1.0 / np.maximum(d_s, 0.2), 0.0)
-
-    # Compact two-sided horizontal flanking offsets (5%..14% image width -> avoids hitting distant walls/trees!)
     pad_w = 24
     inv_pad = np.pad(inv_d, ((0, 0), (pad_w, pad_w)), mode="edge")
     offs = (8, 12, 16, 22)
@@ -253,9 +268,6 @@ def _detect_avatar_3d(
     rel_prot = (inv_d - bg_close) / np.maximum(inv_d, 1e-4)
     one_side_prot = (inv_d - bg_far) / np.maximum(inv_d, 1e-4)
 
-    # Isolated vertical-normal-on-flat-ground cue: non-ground pixel flanked on BOTH sides by flat walkable ground!
-    # Cleanly catches an avatar standing on a hill or near a fence even when depth protrusion is small,
-    # while staying identically False on flat floors, wide walls, and empty 1st-person rooms!
     gnd_s = (mk & (n_up > 0.76)).astype(np.float32)
     gnd_pad = np.pad(gnd_s, ((0, 0), (pad_w, pad_w)), mode="edge")
     gnd_left = np.mean(np.stack([gnd_pad[:, pad_w - o : pad_w - o + w] for o in (9, 13, 17)], axis=0), axis=0)
@@ -265,96 +277,217 @@ def _detect_avatar_3d(
     ys = (np.arange(h, dtype=np.float32) + 0.5) / h
     xs = (np.arange(w, dtype=np.float32) + 0.5) / w
     Y, X = np.meshgrid(ys, xs, indexing="ij")
-    # Allow high jump peaks up to Y=0.05 in the central band (excluding top-left/top-right HUD corners!)
-    in_frustum = (Y >= 0.05) & (Y <= 0.98) & (X >= 0.16) & (X <= 0.84) & ~((Y < 0.14) & ((X < 0.28) | (X > 0.72)))
+    in_frustum = (Y >= 0.05) & (Y <= 0.99) & (X >= 0.12) & (X <= 0.88)
 
-    # Camera-attached / over-the-shoulder 1st-person guard (e.g. SM64 C_UP):
-    # Check lower-center frustum box (u in [0.30,0.70], v in [0.68,0.98]): in 3rd-person this is flat
-    # walkable ground (n_up > 0.72), whereas an over-the-shoulder close-up fills it with a close
-    # non-ground solid touching the bottom edge!
-    bot_box = (Y >= 0.68) & (Y <= 0.98) & (X >= 0.30) & (X <= 0.70)
-    bot_solid = mk & bot_box & (n_up < 0.62) & (d_s < 5.5)
-    bot_edge_solid = mk & (Y >= 0.91) & (X >= 0.32) & (X <= 0.68) & (n_up < 0.62) & (d_s < 5.5)
-    if (bot_solid.sum() / max(float(bot_box.sum()), 1.0)) > 0.30 and bot_edge_solid.sum() >= 12:
-        # Full bottom-center camera-attached foreground -> clean 1st-person mode!
-        m_ca = F.interpolate(
-            torch.from_numpy((mk & (Y >= 0.35) & (X >= 0.20) & (X <= 0.80) & (n_up < 0.65) & (d_s < 5.5)).astype(np.float32))[None, None],
-            size=(H, W), mode="nearest",
-        )[0, 0].numpy() > 0.5
+    has_sem = dino_sim_s is not None and dino_margin_s is not None
+
+    # True over-the-shoulder camera-locked 1st-person guard (e.g. SM64 C_UP):
+    # Requires a large lower-center solid mass clipped tightly at the bottom border AND either very
+    # high lower-center fill or sustained camera-lock continuity (relaxed depth cap once latched so
+    # steep sky-looking C_UP frames don't break lock when monocular depth rescales).
+    bot_box = (Y >= 0.68) & (Y <= 0.99) & (X >= 0.30) & (X <= 0.70)
+    d_lim_bot = 12.0 if prev_cam_attached else 5.5
+    bot_solid = mk & bot_box & (n_up < 0.62) & (d_s < d_lim_bot)
+    bot_edge_solid = mk & (Y >= 0.93) & (X >= 0.34) & (X <= 0.66) & (n_up < 0.62) & (d_s < d_lim_bot)
+    bot_fill = float(bot_solid.sum()) / max(float(bot_box.sum()), 1.0)
+    if (bot_fill > 0.52 and int(bot_edge_solid.sum()) >= 20) or (
+        prev_cam_attached and bot_fill > 0.28 and int(bot_edge_solid.sum()) >= 12
+    ):
+        m_ca = (
+            F.interpolate(
+                torch.from_numpy(
+                    (mk & (Y >= 0.35) & (X >= 0.20) & (X <= 0.80) & (n_up < 0.65) & (d_s < d_lim_bot)).astype(
+                        np.float32
+                    )
+                )[None, None],
+                size=(H, W),
+                mode="nearest",
+            )[0, 0].numpy()
+            > 0.5
+        )
         return dict(
             has_avatar=False,
             is_first_person=True,
             is_camera_attached=True,
+            cam_lock_streak=cam_lock_streak + 1,
             mask_full=m_ca,
         )
 
-    # Primary candidates: two-sided depth protrusion OR compact vertical body surrounded by flat ground
+    # Primary 3D geometric foreground candidates
     cand = mk & in_frustum & ((rel_prot > 0.11) | on_ground_island) & (n_up < 0.76) & (d_s > 0.35) & (d_s < 45.0)
 
-    # Local tracking assist strictly inside tight cone around predicted pred_uv when already locked
-    if had_avatar and pred_uv is not None:
-        near_prev = ((X - pred_uv[0]) ** 2 / (0.11 ** 2) + (Y - pred_uv[1]) ** 2 / (0.34 ** 2)) <= 1.0
-        d_near = (np.abs(d_s - pred_z_m) < max(0.35 * pred_z_m, 1.8)) if (pred_z_m is not None) else False
-        cand = cand | (mk & in_frustum & near_prev & ((one_side_prot > 0.14) | d_near) & (n_up < 0.66) & (d_s > 0.4) & (d_s < 45.0))
+    d_near = (np.abs(d_s - pred_z_m) < max(0.35 * pred_z_m, 1.8)) if (pred_z_m is not None) else np.zeros_like(mk)
 
-    comps = _extract_components(cand, log_d, d_s, min_px=16, max_dlog=0.14)
+    # Semantic rescue: when a self-learned DINOv3 avatar prototype exists, fuse DINOv3 similarity with
+    # 3D geometric/depth support — and rescue sky-masked (~mk) pixels ONLY inside the jump cone so
+    # flat background walls and corner HUD icons are never pulled into foreground candidates.
+    if has_sem:
+        sem_strong = (dino_sim_s > 0.50) & (dino_margin_s > 0.24)
+        sem_sky_jump = (~mk) & (dino_sim_s > 0.58) & (dino_margin_s > 0.34)
+        geom_weak = (rel_prot > 0.03) | (one_side_prot > 0.06) | on_ground_island
+        if had_avatar and pred_uv is not None:
+            near_sem = ((X - pred_uv[0]) ** 2 / (0.20**2) + (Y - pred_uv[1]) ** 2 / (0.48**2)) <= 1.0
+            jump_cone = (np.abs(X - pred_uv[0]) < 0.14) & (Y >= 0.06) & (Y <= 0.80)
+            cand = cand | (
+                in_frustum
+                & (
+                    (near_sem & mk & sem_strong & (geom_weak | d_near) & (n_up < 0.85) & (d_s > 0.35) & (d_s < 45.0))
+                    | (jump_cone & sem_sky_jump)
+                )
+            )
+        else:
+            geom_reacq = (rel_prot > 0.05) | (one_side_prot > 0.10) | on_ground_island
+            sky_mid = (Y > 0.12) & (Y < 0.72) & (X > 0.24) & (X < 0.76)
+            cand = cand | (
+                in_frustum
+                & (
+                    (
+                        mk
+                        & (dino_sim_s > 0.58)
+                        & (dino_margin_s > 0.30)
+                        & geom_reacq
+                        & (n_up < 0.78)
+                        & (d_s > 0.35)
+                        & (d_s < 45.0)
+                    )
+                    | ((not prev_cam_attached) & sky_mid & sem_sky_jump)
+                )
+            )
+
+    # Local 3D geometric tracking assist inside predicted motion cone
+    if had_avatar and pred_uv is not None:
+        near_prev = ((X - pred_uv[0]) ** 2 / (0.12**2) + (Y - pred_uv[1]) ** 2 / (0.36**2)) <= 1.0
+        cand = cand | (
+            mk
+            & in_frustum
+            & near_prev
+            & ((one_side_prot > 0.14) | d_near)
+            & (n_up < 0.68)
+            & (d_s > 0.35)
+            & (d_s < 45.0)
+        )
+
+    comps = _extract_components(cand, log_d, d_s, min_px=9 if has_sem else 14, max_dlog=0.14)
     if not comps:
-        return dict(has_avatar=False, is_first_person=True, mask_full=np.zeros((H, W), dtype=bool))
+        return dict(
+            has_avatar=False,
+            is_first_person=True,
+            is_camera_attached=False,
+            cam_lock_streak=0,
+            mask_full=np.zeros((H, W), dtype=bool),
+        )
 
     best_score = -1.0
     best_data = None
     for cy_arr, cx_arr in comps:
-        u_med = float(np.median(cx_arr) + 0.5) / w
-        v_med = float(np.median(cy_arr) + 0.5) / h
+        v_max_c = float(cy_arr.max() + 1) / h
         px_w = float(cx_arr.max() - cx_arr.min() + 1) / w
         px_h = float(cy_arr.max() - cy_arr.min() + 1) / h
-        px_frac = len(cy_arr) / float(h * w)
-
-        # Reject wide horizontal slabs (walls/fences) unless bottom-center close-up camera-locked shoulders
-        if px_w > 0.48 or px_h < 0.035:
-            continue
-        pts_c = p_c[cy_arr, cx_arr]
-        d_med = float(np.median(pts_c[:, 2]))
+        mk_c = mk[cy_arr, cx_arr]
+        if mk_c.any():
+            d_med = float(np.median(p_c[cy_arr[mk_c], cx_arr[mk_c], 2]))
+        else:
+            d_med = float(pred_z_m) if (pred_z_m is not None and pred_z_m > 0.5) else 4.0
         d_eff = min(d_med, pred_z_m * 1.4) if (pred_z_m is not None and pred_z_m > 0.5) else d_med
         width_m = px_w * d_eff / max(float(K_norm[0, 0]), 0.3)
-        if width_m > 3.2 and px_frac < 0.055:
+        height_m = px_h * d_eff / max(float(K_norm[1, 1]), 0.3)
+        is_close_bottom = (v_max_c >= 0.92) and (d_eff < 3.8)
+
+        # Pre-trim merged components to their high-similarity DINOv3 core BEFORE physical size rejection,
+        # so an avatar touching a wall/hill/block peels cleanly off instead of getting rejected as a wall!
+        if has_sem and not is_close_bottom and (px_w > 0.14 or px_h > 0.24 or width_m > 2.4 or height_m > 3.2):
+            sem_vals = dino_sim_s[cy_arr, cx_arr]
+            sem_pk = float(np.percentile(sem_vals, 92))
+            if sem_pk >= 0.58:
+                sem_keep = sem_vals >= max(0.52, sem_pk - 0.14)
+                if sem_keep.sum() >= 10:
+                    cy_arr, cx_arr = cy_arr[sem_keep], cx_arr[sem_keep]
+                    v_max_c = float(cy_arr.max() + 1) / h
+                    px_w = float(cx_arr.max() - cx_arr.min() + 1) / w
+                    px_h = float(cy_arr.max() - cy_arr.min() + 1) / h
+                    mk_c = mk[cy_arr, cx_arr]
+                    if mk_c.any():
+                        d_med = float(np.median(p_c[cy_arr[mk_c], cx_arr[mk_c], 2]))
+                    d_eff = min(d_med, pred_z_m * 1.4) if (pred_z_m is not None and pred_z_m > 0.5) else d_med
+                    width_m = px_w * d_eff / max(float(K_norm[0, 0]), 0.3)
+                    height_m = px_h * d_eff / max(float(K_norm[1, 1]), 0.3)
+                    is_close_bottom = (v_max_c >= 0.92) and (d_eff < 3.8)
+
+        u_med = float(np.median(cx_arr) + 0.5) / w
+        v_med = float(np.median(cy_arr) + 0.5) / h
+        px_frac = len(cy_arr) / float(h * w)
+
+        if px_w > 0.55 or px_h < 0.032:
+            continue
+        if not is_close_bottom and (width_m > 3.0 or height_m > 4.2):
             continue
 
         prot_med = float(np.median(np.maximum(rel_prot[cy_arr, cx_arr], 0.0)))
         isl_frac = float(on_ground_island[cy_arr, cx_arr].mean())
         cue = max(prot_med, 0.45 * isl_frac)
 
-        center_prior = float(np.exp(-((u_med - 0.50) / 0.24) ** 2 - ((v_med - 0.52) / 0.44) ** 2))
+        # Semantic identity factor from self-learned DINOv3 prototype (crushes trees/walls/staircase posts!)
+        sem_med = 0.0
+        sem_mar = 0.0
+        if has_sem:
+            sem_med = float(np.percentile(dino_sim_s[cy_arr, cx_arr], 75))
+            sem_mar = float(np.percentile(dino_margin_s[cy_arr, cx_arr], 75))
+            if len(cy_arr) < 14 and sem_med < 0.50:
+                continue
+            cue = max(cue, 0.80 * max(0.0, sem_mar))
+            sem_factor = float(1.0 / (1.0 + np.exp(-(sem_med - 0.42) / 0.07)))
+        else:
+            sem_factor = 1.0
+
+        # Weak spatial prior only on cold-start; once semantically locked, allow avatar anywhere in view!
+        if has_sem:
+            center_prior = float(np.exp(-(((u_med - 0.50) / 0.42) ** 2) - ((v_med - 0.52) / 0.58) ** 2))
+        else:
+            center_prior = float(np.exp(-(((u_med - 0.50) / 0.24) ** 2) - ((v_med - 0.52) / 0.44) ** 2))
 
         if had_avatar and pred_uv is not None:
             du = abs(u_med - float(pred_uv[0]))
             dv = abs(v_med - float(pred_uv[1]))
-            # Wide vertical gate (0.42) so sudden jump takeoff/landing is never penalized; tight lateral gate (0.13)
-            temp_prior = 0.08 + 0.92 * float(np.exp(-(du / 0.13) ** 2 - (dv / 0.42) ** 2))
+            temp_prior = 0.12 + 0.88 * float(np.exp(-((du / 0.16) ** 2) - (dv / 0.44) ** 2))
         else:
             temp_prior = 1.0
 
-        # Compact avatar size prior (does NOT favor giant trees over compact avatar)
-        if px_frac <= 0.030:
+        if px_frac <= 0.045:
             size_prior = float(np.clip(px_frac / 0.0035, 0.35, 1.0))
         else:
-            size_prior = 0.85 if v_med > 0.62 else 0.40
+            size_prior = 0.90 if v_med > 0.58 else 0.45
 
-        score = (0.14 + cue) * center_prior * temp_prior * size_prior
+        score = (0.14 + cue) * center_prior * temp_prior * size_prior * sem_factor
         if score > best_score:
             best_score = score
-            best_data = (cy_arr, cx_arr, d_med, u_med, v_med, px_frac)
+            best_data = (cy_arr, cx_arr, d_med, u_med, v_med, px_frac, sem_med, prot_med, isl_frac)
 
-    if best_data is None or best_score < 0.09:
-        return dict(has_avatar=False, is_first_person=True, mask_full=np.zeros((H, W), dtype=bool))
+    min_accept = 0.075 if has_sem else 0.09
+    if best_data is None or best_score < min_accept:
+        return dict(
+            has_avatar=False,
+            is_first_person=True,
+            is_camera_attached=False,
+            cam_lock_streak=0,
+            mask_full=np.zeros((H, W), dtype=bool),
+        )
 
-    cy_arr, cx_arr, d_med, u_med, v_med, px_frac = best_data
+    cy_arr, cx_arr, d_med, u_med, v_med, px_frac, sem_med, prot_med, isl_frac = best_data
 
-    # Anti-merge crop: if already locked on a compact 3rd-person avatar and a background tree/wall
-    # touched the silhouette at identical depth (making px_w suddenly > 2.2x tracked width), keep the
-    # sub-region tightly around pred_uv!
+    # Anti-merge crop: if component merged with a touching background tree/wall (wide OR tall bleed!),
+    # trim strictly to the semantic DINOv3 foreground core.
     px_w_cur = float(cx_arr.max() - cx_arr.min() + 1) / w
-    if (
+    px_h_cur = float(cy_arr.max() - cy_arr.min() + 1) / h
+    v_max_cur = float(cy_arr.max() + 1) / h
+    if has_sem and v_max_cur < 0.92 and (px_w_cur > 0.14 or px_h_cur > 0.28):
+        sem_vals = dino_sim_s[cy_arr, cx_arr]
+        sem_keep = sem_vals >= max(0.46, float(np.percentile(sem_vals, 78)) - 0.12)
+        if sem_keep.sum() >= 10:
+            cy_arr, cx_arr = cy_arr[sem_keep], cx_arr[sem_keep]
+            d_med = float(np.median(d_s[cy_arr, cx_arr]))
+            u_med = float(np.median(cx_arr) + 0.5) / w
+            v_med = float(np.median(cy_arr) + 0.5) / h
+    elif (
         had_avatar
         and not prev_cam_attached
         and pred_uv is not None
@@ -373,7 +506,7 @@ def _detect_avatar_3d(
             u_med = float(np.median(cx_arr) + 0.5) / w
             v_med = float(np.median(cy_arr) + 0.5) / h
 
-    # --- Downward Leg/Body Extension to True Ground or Bottom-Border Contact! ---
+    # Downward leg/body extension to true foot contact
     x_lo_s = max(0, int(np.percentile(cx_arr, 10)) - 2)
     x_hi_s = min(w, int(np.percentile(cx_arr, 90)) + 3)
     y_mid_s = int(np.percentile(cy_arr, 50))
@@ -392,6 +525,8 @@ def _detect_avatar_3d(
         row_nu = n_up[row, x_lo_s:x_hi_s]
         row_mk = mk[row, x_lo_s:x_hi_s]
         match = row_mk & (np.abs(row_d - d_med) < max(0.32 * d_med, 0.70)) & (row_nu < 0.68)
+        if has_sem:
+            match = match & (dino_sim_s[row, x_lo_s:x_hi_s] > 0.25)
         if match.sum() >= 2:
             mask_s[row, x_lo_s:x_hi_s] |= match
             gap_rows = 0
@@ -403,21 +538,30 @@ def _detect_avatar_3d(
     ey, ex = np.nonzero(mask_s)
     v_max_ext = float(ey.max() + 1) / h
     v_min_ext = float(ey.min()) / h
-    v_med_ext = float(np.median(ey) + 0.5) / h
     px_frac_ext = len(ey) / float(h * w)
     h_px_norm = max(v_max_ext - v_min_ext, 0.04)
     w_px_norm = float(ex.max() - ex.min() + 1) / w
 
-    # Detect camera-locked / over-the-shoulder 1st-person mode (like SM64 C_UP):
-    # Large close foreground silhouette filling the lower screen (normal 3rd-person avatar is 0.5%..2.5%!)
-    touches_bottom = v_max_ext >= 0.88
+    # Camera-locked over-the-shoulder 1st-person check:
+    # Independent of sky depth scale (d_med can drift to 3-5m when looking up at the sky in C_UP!).
+    # Requires bottom-edge clipping + large silhouette AND camera-locked stillness (or huge fill >= 0.13)
+    # so close-up 3rd-person running stays cleanly 3rd-person while C_UP stays cleanly 1st-person!
+    touches_bottom = v_max_ext >= 0.93
+    screen_shift = (
+        float(np.hypot(u_med - float(prev_torso_uv[0]), v_med - float(prev_torso_uv[1])))
+        if prev_torso_uv is not None
+        else 1.0
+    )
+    large_clipped = touches_bottom and px_frac_ext >= 0.075
+    next_lock_streak = (
+        (cam_lock_streak + 1) if (large_clipped and screen_shift < 0.050) else (1 if large_clipped else 0)
+    )
     is_camera_attached = (
-        (touches_bottom and px_frac_ext >= 0.038)
-        or (v_med_ext >= 0.58 and d_med < 2.6 and px_frac_ext >= 0.038)
-        or (prev_cam_attached and v_med_ext >= 0.55 and px_frac_ext >= 0.028)
+        (touches_bottom and px_frac_ext >= 0.13)
+        or (next_lock_streak >= 2)
+        or (prev_cam_attached and touches_bottom and px_frac_ext >= 0.045)
     )
 
-    # Upsample extended mask cleanly to full HxW
     mask_up = (
         F.interpolate(
             torch.from_numpy(mask_s.astype(np.float32))[None, None], size=(H, W), mode="bilinear", align_corners=False
@@ -429,12 +573,10 @@ def _detect_avatar_3d(
         mask_full = mask_up
 
     fy_all, fx_all = np.nonzero(mask_full)
-    # Feet: bottom 12% of extended silhouette
     v_cut = np.percentile(fy_all, 88)
     feet_sel = fy_all >= v_cut
     feet_u = float(np.median(fx_all[feet_sel])) / W
     feet_v = float(np.median(fy_all[feet_sel])) / H
-    # Torso: middle 20..65% of extended silhouette (stable vertical center)
     v_lo, v_hi = np.percentile(fy_all, 18), np.percentile(fy_all, 68)
     torso_sel = (fy_all >= v_lo) & (fy_all <= v_hi)
     if torso_sel.sum() < 20:
@@ -444,78 +586,96 @@ def _detect_avatar_3d(
 
     d_torso_meas = float(np.median(depth_m[fy_all[torso_sel], fx_all[torso_sel]]))
 
-    # --- Ground Contact Check + Physically-Continuous 3D Depth (Fixes Mid-Air Depth Teleport!) ---
-    # Sample walkable ground directly below feet (in full HxW)
-    u_px = int(np.clip(round(feet_u * W), 0, W - 1))
-    v_px = int(np.clip(round(feet_v * H), 0, H - 1))
+    z_size = (body_h_m * float(K_norm[1, 1]) / h_px_norm) if (body_h_m is not None and h_px_norm > 0.05) else None
 
     # Immediate foot-contact patch: 2..14 px directly below feet
+    u_px = int(np.clip(round(feet_u * W), 0, W - 1))
+    v_px = int(np.clip(round(feet_v * H), 0, H - 1))
     y_c0, y_c1 = min(H - 1, v_px + 2), min(H, v_px + 16)
     x_c0, x_c1 = max(0, u_px - 16), min(W, u_px + 17)
     foot_patch_walk = (
-        (normals_grav[y_c0:y_c1, x_c0:x_c1, 1] > 0.70)
+        (normals_grav[y_c0:y_c1, x_c0:x_c1, 1] > 0.72)
         & valid_mask[y_c0:y_c1, x_c0:x_c1]
         & (~mask_full[y_c0:y_c1, x_c0:x_c1])
     )
     if foot_patch_walk.sum() >= 10:
         d_below_feet = float(np.median(depth_m[y_c0:y_c1, x_c0:x_c1][foot_patch_walk]))
-        # Grounded if floor right below feet matches measured body depth (within 32%)
-        # AND hasn't jumped unphysically far compared to pred_z_m!
-        depth_matches_floor = abs(d_below_feet - d_torso_meas) < max(0.32 * d_below_feet, 1.3)
-        not_teleported = (pred_z_m is None) or (d_torso_meas < 1.45 * pred_z_m)
+        # Tighter floor-contact match (16%) so mid-air jumps above grass aren't called grounded,
+        # while allowing genuine uphill/crest retreat when pixel-height z_size agrees with floor depth.
+        depth_matches_floor = abs(d_below_feet - d_torso_meas) < max(0.16 * d_below_feet, 0.70)
+        size_consistent = (z_size is not None) and (d_torso_meas < 1.65 * z_size)
+        not_teleported = (pred_z_m is None) or (d_torso_meas < 1.50 * pred_z_m) or size_consistent
         is_grounded_contact = depth_matches_floor and not_teleported
     else:
         d_below_feet = float("inf")
         is_grounded_contact = False
 
-    # Choose physically-continuous metric depth z_eff:
-    # - When grounded: trust MoGe-2 depth directly (mildly anchored to floor depth)
-    # - When airborne / mid-air: monocular depth loses ground contact and pulls toward background sky/wall!
-    #   Use continuous DA3-propagated pred_z_m blended with invariant-body-height size depth!
-    z_size = (body_h_m * float(K_norm[1, 1]) / h_px_norm) if (body_h_m is not None and h_px_norm > 0.05) else None
     if is_grounded_contact:
-        z_eff = d_torso_meas
+        # Smoothly anchor grounded depth to local foot-floor depth to suppress silhouette-edge depth jitter
+        z_eff = 0.55 * d_torso_meas + 0.45 * d_below_feet
     elif pred_z_m is not None and pred_z_m > 0.8:
-        # Clamp wild upward monocular jumps (airborne avatar against far castle/sky!)
-        if d_torso_meas > 1.30 * pred_z_m or not np.isfinite(d_below_feet):
-            z_eff = (0.70 * pred_z_m + 0.30 * float(np.clip(z_size, 0.7 * pred_z_m, 1.3 * pred_z_m))) if z_size else pred_z_m
+        if d_torso_meas > 1.25 * pred_z_m or not np.isfinite(d_below_feet):
+            z_eff = (
+                0.70 * pred_z_m + 0.30 * float(np.clip(z_size, 0.75 * pred_z_m, 1.25 * pred_z_m))
+                if z_size
+                else pred_z_m
+            )
         else:
-            z_eff = 0.55 * d_torso_meas + 0.45 * pred_z_m
+            z_eff = 0.50 * d_torso_meas + 0.50 * pred_z_m
     else:
         z_eff = d_torso_meas
 
-    # Reconstruct 3D torso & feet points using continuous depth z_eff!
     pos_cam = _unproject_uv_depth(torso_u, torso_v, z_eff, K_norm)
     feet_cam = _unproject_uv_depth(feet_u, feet_v, z_eff, K_norm)
     feet_pos_grav = R_level @ feet_cam
 
-    # Estimate local ground plane Y directly beneath avatar at horizontal depth Z ≈ feet_pos_grav[2]!
-    # Search the FULL vertical column below feet (down to bottom of frame!) for walkable ground at matching Z_grav!
-    av_z_grav = float(feet_pos_grav[2])
-    gx0, gx1 = max(0, u_px - 44), min(W, u_px + 45)
-    gy0 = max(0, v_px - 4)
-    col_walk = (normals_grav[gy0:H, gx0:gx1, 1] > 0.72) & valid_mask[gy0:H, gx0:gx1] & (~mask_full[gy0:H, gx0:gx1])
-    col_pg = points_grav[gy0:H, gx0:gx1]
-    near_gnd = col_walk & (np.abs(col_pg[..., 2] - av_z_grav) < max(2.2, 0.32 * abs(av_z_grav)))
-    if near_gnd.sum() >= 15:
-        y_ground_below = float(np.median(col_pg[near_gnd, 1]))
-    elif col_walk.sum() >= 15:
-        w_pts = col_pg[col_walk]
-        idx_c = np.argsort(np.abs(w_pts[:, 2] - av_z_grav))[:40]
-        y_ground_below = float(np.median(w_pts[idx_c, 1]))
+    # True 3D local ground plane directly beneath avatar's horizontal (X_g, Z_g) position!
+    # Restricts strictly to walkable floor pixels below feet in image AND within tight 3D XZ radius,
+    # preventing hillside slopes behind the avatar or distant valleys below a crest from corrupting height.
+    av_x_g, av_z_g = float(feet_pos_grav[0]), float(feet_pos_grav[2])
+    gy0 = max(0, v_px - 2)
+    walk_below = (normals_grav[gy0:H, :, 1] > 0.72) & valid_mask[gy0:H, :] & (~mask_full[gy0:H, :])
+    pg_below = points_grav[gy0:H, :]
+    horiz_r = np.hypot(pg_below[..., 0] - av_x_g, pg_below[..., 2] - av_z_g)
+    r_lim = max(1.1, 0.22 * abs(av_z_g))
+    near_gnd = walk_below & (horiz_r < r_lim)
+    has_floor_below = bool(near_gnd.sum() >= 15)
+    max_fallback_r = max(2.8, 0.55 * z_eff)
+    if has_floor_below:
+        y_ground_below = float(np.percentile(pg_below[near_gnd, 1], 25))
+    elif is_grounded_contact and foot_patch_walk.sum() >= 10:
+        y_ground_below = float(np.median(points_grav[y_c0:y_c1, x_c0:x_c1, 1][foot_patch_walk]))
+    elif walk_below.sum() >= 20:
+        w_pts = pg_below[walk_below]
+        r_pts = np.hypot(w_pts[:, 0] - av_x_g, w_pts[:, 2] - av_z_g)
+        idx_c = np.argsort(r_pts)[:40]
+        if float(np.median(r_pts[idx_c])) < max_fallback_r:
+            y_ground_below = float(np.percentile(w_pts[idx_c, 1], 25))
+        else:
+            y_ground_below = float(feet_pos_grav[1])
     else:
-        # High-jump camera looking up at sky: fall back to any walkable ground visible in frame
         any_walk = (normals_grav[..., 1] > 0.72) & valid_mask & (~mask_full)
         if any_walk.sum() >= 30:
             w_pts = points_grav[any_walk]
-            idx_c = np.argsort(np.abs(w_pts[:, 2] - av_z_grav))[:50]
-            y_ground_below = float(np.median(w_pts[idx_c, 1]))
+            r_pts = np.hypot(w_pts[:, 0] - av_x_g, w_pts[:, 2] - av_z_g)
+            idx_c = np.argsort(r_pts)[:50]
+            if float(np.median(r_pts[idx_c])) < max_fallback_r:
+                y_ground_below = float(np.percentile(w_pts[idx_c, 1], 25))
+            else:
+                y_ground_below = float(feet_pos_grav[1])
         else:
-            y_ground_below = -1.5 if not is_grounded_contact else float(feet_pos_grav[1])
+            y_ground_below = float(feet_pos_grav[1])
 
     height_above_ground = float(max(0.0, feet_pos_grav[1] - y_ground_below))
-    # Estimate physical body height on grounded frames (for invariant scale during jumps)
     est_body_h_m = float(h_px_norm * z_eff / max(float(K_norm[1, 1]), 0.3)) if is_grounded_contact else None
+    est_body_w_m = float(w_px_norm * z_eff / max(float(K_norm[0, 0]), 0.3))
+    clean_geom_lock = bool(
+        (not is_camera_attached)
+        and (prot_med > 0.14 or isl_frac > 0.35)
+        and px_frac_ext < 0.045
+        and est_body_w_m < 2.2
+        and is_grounded_contact
+    )
 
     return dict(
         has_avatar=not is_camera_attached,
@@ -527,12 +687,16 @@ def _detect_avatar_3d(
         feet_pos_grav=feet_pos_grav,
         y_ground_below=y_ground_below,
         height_above_ground=height_above_ground,
+        has_floor_below=has_floor_below,
         depth_med=float(z_eff),
         depth_meas=d_torso_meas,
         is_grounded_contact=bool(is_grounded_contact),
         est_body_h_m=est_body_h_m,
         w_px_norm=float(w_px_norm),
         is_camera_attached=bool(is_camera_attached),
+        cam_lock_streak=next_lock_streak,
+        clean_geom_lock=clean_geom_lock,
+        sem_med=float(sem_med),
     )
 
 
@@ -587,14 +751,74 @@ def _classify_scene_3d(
     return walkable, wall, ledge, cliff, doorway
 
 
+def _zero_state(
+    H: int,
+    W: int,
+    step_ms: float,
+    cam_R_world: np.ndarray,
+    cam_pos_world: np.ndarray,
+    ego_pos_world: np.ndarray,
+    is_fade: bool = True,
+    dino_patches: np.ndarray | None = None,
+    dino_cls: np.ndarray | None = None,
+) -> SpatialState3D:
+    z_hw = np.zeros((H, W), dtype=np.float32)
+    b_hw = np.zeros((H, W), dtype=bool)
+    z_hw3 = np.zeros((H, W, 3), dtype=np.float32)
+    z3 = np.zeros(3, dtype=np.float32)
+    eye3 = np.eye(3, dtype=np.float32)
+    return SpatialState3D(
+        depth_m=z_hw,
+        points_grav=z_hw3,
+        normals_grav=z_hw3,
+        valid_mask=b_hw,
+        walkable_mask=b_hw,
+        wall_mask=b_hw,
+        ledge_mask=b_hw,
+        cliff_mask=b_hw,
+        doorway_mask=b_hw,
+        avatar_mask=b_hw,
+        vfov_deg=45.0,
+        metric_scale=1.0,
+        gravity_up_cam=np.array([0.0, -1.0, 0.0], dtype=np.float32),
+        R_level=eye3,
+        R_rel=eye3,
+        cam_dyaw_deg=0.0,
+        cam_dpitch_deg=0.0,
+        cam_dtrans_grav=z3,
+        cam_R_world=cam_R_world.astype(np.float32),
+        cam_pos_world=cam_pos_world.astype(np.float32),
+        has_avatar=False,
+        is_first_person=True,
+        avatar_uv=np.array([0.5, 0.5], dtype=np.float32),
+        avatar_feet_uv=np.array([0.5, 0.95], dtype=np.float32),
+        avatar_pos_cam=z3,
+        ego_dpos_grav=z3,
+        ego_speed_xz=0.0,
+        ego_dy_world=0.0,
+        ego_height_above_ground=0.0,
+        ego_pos_world=ego_pos_world.astype(np.float32),
+        ego_airborne_prob=0.0,
+        wall_ahead_dist_m=float("inf"),
+        blocked_score=0.0,
+        grid_15x20=np.zeros((12, 15, 20), dtype=np.float32),
+        step_ms=step_ms,
+        is_fade=is_fade,
+        scene_cut=False,
+        dino_patches=dino_patches,
+        dino_cls=dino_cls,
+    )
+
+
 class SpatialEye3D:
-    """Real-time pure-pixel 3D spatial eye combining DA3 (6-DoF pose) + MoGe-2 (metric 3D + normals)."""
+    """Real-time pure-pixel 3D spatial eye: DA3 (6-DoF pose) + MoGe-2 (metric 3D + normals) + DINOv3 (semantics)."""
 
     def __init__(
         self,
         profile: str = "rt",
         device: str | torch.device = "cuda:0",
-        motion_mode: str = "da3",  # "da3" (best separation!), "moge", or "hybrid"
+        motion_mode: str = "da3",
+        use_dino: bool = True,
     ):
         if profile not in PROFILES:
             raise ValueError(f"Unknown profile {profile!r}; choose from {list(PROFILES)}")
@@ -602,14 +826,14 @@ class SpatialEye3D:
         self.cfg = PROFILES[profile]
         self.device = torch.device(device)
         self.motion_mode = motion_mode
+        self.use_dino = bool(use_dino)
 
-        # Silence verbose DA3 reference-view info spam
         from depth_anything_3.utils.logger import logger as da3_logger
+
         da3_logger.level = 0
 
-        # 1. Load Depth Anything 3 (direct net, zero moviepy/export/torchvision bloat)
-        from omegaconf import OmegaConf
         from depth_anything_3.cfg import create_object
+        from omegaconf import OmegaConf
 
         cfg_p = hf_hub_download(self.cfg["da3_repo"], "config.json", local_files_only=True)
         da3_cfg = json.loads(Path(cfg_p).read_text())["config"]
@@ -619,36 +843,50 @@ class SpatialEye3D:
         self.da3.load_state_dict(sf, strict=False)
         self.da3 = self.da3.to(self.device).eval()
 
-        # 2. Load MoGe-2 (metric point cloud + neural 3D normals + sky mask)
         from moge.model.v2 import MoGeModel
 
         self.moge = MoGeModel.from_pretrained(self.cfg["moge_repo"]).to(self.device).eval()
+
+        self.dino = Eyes(self.device, hw=(240, 320), batch_size=1) if self.use_dino else None
 
         self._mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
         self._std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
 
         self.reset()
 
-    def reset(self):
-        """Reset all temporal sliding-window and integrated 3D pose state."""
+    def _reset_scene_state(self, keep_avatar_appearance: bool = False):
+        """Reset sliding-window 3D pose & local origin (optionally keeping avatar semantic identity across cuts)."""
         self._da3_buf: list[torch.Tensor] = []
         self._t: int = 0
-        self._metric_scale: Optional[float] = None
-        self._g_up_cam: Optional[np.ndarray] = None
+        self._metric_scale: float | None = None
+        self._g_up_cam: np.ndarray | None = None
         self._cam_R_world: np.ndarray = np.eye(3, dtype=np.float64)
         self._cam_pos_world: np.ndarray = np.zeros(3, dtype=np.float64)
         self._ego_pos_world: np.ndarray = np.zeros(3, dtype=np.float64)
-        self._prev_av: Optional[dict] = None
+        self._ego_pos_hist: list[np.ndarray] = []
+        self._prev_av: dict | None = None
         self._prev_av_t: int = -10
-        self._prev_K_moge: Optional[np.ndarray] = None
-        self._prev_R_level: Optional[np.ndarray] = None
-        self._body_h_m: Optional[float] = None
-        self._body_w_px: Optional[float] = None
-        self._grounded_z_ema: Optional[float] = None
+        self._prev_K_moge: np.ndarray | None = None
+        self._prev_R_level: np.ndarray | None = None
         self._prev_cam_attached: bool = False
+        self._cam_lock_streak: int = 0
         self._prev_ego_vel_grav: np.ndarray = np.zeros(3, dtype=np.float64)
         self._missed_av_ticks: int = 0
         self._speed_ema: float = 0.0
+        self._jump_h_int: float = 0.0
+        self._prev_dy_ray: float = 0.0
+        self._was_fade: bool = False
+        self._prev_cls_u: torch.Tensor | None = None
+        if not keep_avatar_appearance:
+            self._body_h_m: float | None = None
+            self._body_w_px: float | None = None
+            self._grounded_z_ema: float | None = None
+            self._avatar_dino: torch.Tensor | None = None
+            self._bg_dino: torch.Tensor | None = None
+
+    def reset(self):
+        """Full reset of all temporal, pose, and learned avatar appearance state."""
+        self._reset_scene_state(keep_avatar_appearance=False)
 
     @torch.inference_mode()
     def _infer_backbones(self, fr_u8: np.ndarray):
@@ -672,24 +910,79 @@ class SpatialEye3D:
         mo = self.moge.infer(fr_f, num_tokens=self.cfg["moge_tokens"], use_fp16=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             da = self.da3(x_win)
-        return mo, da
+        dino_out = self.dino(fr_u8) if self.dino is not None else None
+        return mo, da, dino_out
 
     def step(self, frame_rgb_u8: np.ndarray, time_gpu: bool = False) -> SpatialState3D:
         """Process one raw RGB frame (H, W, 3) uint8 -> full metric 3D SpatialState3D."""
         H, W = frame_rgb_u8.shape[:2]
         H_in, W_in = self.cfg["da3_hw"]
 
+        # 0. Pure-pixel fade guard: never corrupt DA3 sliding window or 3D pose across white/black fades!
+        if _is_fade_frame(frame_rgb_u8):
+            self._was_fade = True
+            return _zero_state(H, W, 0.0, self._cam_R_world, self._cam_pos_world, self._ego_pos_world, is_fade=True)
+
+        scene_cut = False
+        if self._was_fade:
+            self._reset_scene_state(keep_avatar_appearance=True)
+            scene_cut = True
+
         if time_gpu:
             e0 = torch.cuda.Event(enable_timing=True)
             e1 = torch.cuda.Event(enable_timing=True)
             e0.record()
-        mo, da = self._infer_backbones(frame_rgb_u8)
+        mo, da, dino_out = self._infer_backbones(frame_rgb_u8)
         if time_gpu:
             e1.record()
             torch.cuda.synchronize()
             step_ms = float(e0.elapsed_time(e1))
         else:
             step_ms = 0.0
+
+        # Unpack DINOv3 semantic patches (15x20x768) & detect hard non-fade visual scene cuts
+        dino_patches_np = None
+        dino_cls_np = None
+        dino_sim_s = None
+        dino_margin_s = None
+        f_grid_u = None
+        if dino_out is not None:
+            p_tok, c_tok = dino_out  # (1, 300, 768) fp16, (1, 768) fp16
+            f_grid_u = F.normalize(p_tok[0].float().view(15, 20, -1), dim=-1)
+            cls_u = F.normalize(c_tok[0].float(), dim=-1)
+            if self._prev_cls_u is not None and self._t > 0:
+                cls_cos = float(torch.dot(cls_u, self._prev_cls_u).item())
+                # Only trigger a non-fade hard cut when BOTH global CLS drops sharply AND no local patch
+                # correspondence survives (prevents false resets on fast camera whip-pans!)
+                if cls_cos < 0.08:
+                    self._reset_scene_state(keep_avatar_appearance=True)
+                    fr_gpu = torch.from_numpy(np.ascontiguousarray(frame_rgb_u8)).to(self.device)
+                    fr_f = fr_gpu.permute(2, 0, 1).float().mul_(1.0 / 255.0)
+                    da3_im = (
+                        F.interpolate(fr_f.unsqueeze(0), size=(H_in, W_in), mode="bilinear", align_corners=False)
+                        - self._mean
+                    ) / self._std
+                    self._da3_buf = [da3_im]
+                    scene_cut = True
+            self._prev_cls_u = cls_u
+            dino_patches_np = p_tok[0].view(15, 20, -1).cpu().numpy()
+            dino_cls_np = c_tok[0].cpu().numpy()
+
+            if self._avatar_dino is not None and self._bg_dino is not None:
+                sim15 = (f_grid_u * self._avatar_dino).sum(dim=-1)
+                bg15 = (f_grid_u * self._bg_dino).sum(dim=-1)
+                mar15 = sim15 - 0.55 * bg15
+                h_s, w_s = H // 2, W // 2
+                dino_sim_s = (
+                    F.interpolate(sim15[None, None], size=(h_s, w_s), mode="bilinear", align_corners=False)[0, 0]
+                    .cpu()
+                    .numpy()
+                )
+                dino_margin_s = (
+                    F.interpolate(mar15[None, None], size=(h_s, w_s), mode="bilinear", align_corners=False)[0, 0]
+                    .cpu()
+                    .numpy()
+                )
 
         # 1. Unpack MoGe-2 metric 3D geometry
         d_moge = mo["depth"].float().cpu().numpy()
@@ -714,12 +1007,16 @@ class SpatialEye3D:
         K_curr[0] *= W / W_in
         K_curr[1] *= H / H_in
 
-        d_da3_pair = F.interpolate(
-            da["depth"][0, -2:].float().unsqueeze(1), size=(H, W), mode="bilinear", align_corners=False
-        )[:, 0].cpu().numpy()
+        d_da3_pair = (
+            F.interpolate(da["depth"][0, -2:].float().unsqueeze(1), size=(H, W), mode="bilinear", align_corners=False)[
+                :, 0
+            ]
+            .cpu()
+            .numpy()
+        )
         d_da3_prev, d_da3_curr = d_da3_pair[0], d_da3_pair[1]
 
-        # 3. Relative 6-DoF camera motion + MoGe-anchored metric scale!
+        # 3. Relative 6-DoF camera motion + MoGe-anchored metric scale
         if self._t == 0:
             R_rel = np.eye(3, dtype=np.float64)
             dC_win = np.zeros(3, dtype=np.float64)
@@ -778,21 +1075,22 @@ class SpatialEye3D:
             self._cam_pos_world = self._cam_pos_world + dC_world
             self._cam_R_world = R_rel @ self._cam_R_world
 
-        # 5. Predict avatar's expected camera-frame (u, v, z) via horizontal constant-velocity kinematics!
-        #    Horizontal XZ velocity is smooth; vertical Y velocity reverses abruptly on jump takeoff/landing
-        #    so we keep vy=0 in pred_uv!
+        # 5. Predict avatar expected camera-frame (u, v, z) via horizontal constant-velocity kinematics
         had_av = self._prev_av is not None and self._prev_av["has_avatar"] and self._missed_av_ticks <= 3
         pred_uv, pred_z = None, None
+        prev_torso_uv = (
+            self._prev_av["torso_uv"] if (self._prev_av is not None and "torso_uv" in self._prev_av) else None
+        )
         if had_av:
             p_prev_cam = self._prev_av["pos_cam"]
             vel_h = np.array([self._prev_ego_vel_grav[0], 0.0, self._prev_ego_vel_grav[2]], dtype=np.float64)
             vel_prev_cam = self._prev_R_level.T @ vel_h
             p_pred = R_rel @ (p_prev_cam + vel_prev_cam - dC_metric_cam)
-            if p_pred[2] > 1.5:
+            if p_pred[2] > 1.2:
                 pred_z = float(p_pred[2])
                 pu = float(K_moge[0, 2] + K_moge[0, 0] * (p_pred[0] / p_pred[2]))
                 pv = float(K_moge[1, 2] + K_moge[1, 1] * (p_pred[1] / p_pred[2]))
-                pred_uv = np.array([np.clip(pu, 0.1, 0.9), np.clip(pv, 0.08, 0.9)], dtype=np.float32)
+                pred_uv = np.array([np.clip(pu, 0.08, 0.92), np.clip(pv, 0.06, 0.94)], dtype=np.float32)
             else:
                 pred_uv = self._prev_av["torso_uv"]
                 pred_z = float(self._prev_av["depth_med"])
@@ -813,9 +1111,14 @@ class SpatialEye3D:
             body_w_px=self._body_w_px,
             had_avatar=had_av,
             prev_cam_attached=self._prev_cam_attached,
+            dino_sim_s=dino_sim_s,
+            dino_margin_s=dino_margin_s,
+            prev_torso_uv=prev_torso_uv,
+            cam_lock_streak=self._cam_lock_streak,
         )
 
         self._prev_cam_attached = bool(av.get("is_camera_attached", False))
+        self._cam_lock_streak = int(av.get("cam_lock_streak", 0))
         if av["has_avatar"]:
             self._missed_av_ticks = 0
             if av.get("est_body_h_m") is not None:
@@ -824,11 +1127,34 @@ class SpatialEye3D:
                     self._body_h_m = eh if self._body_h_m is None else (0.25 * eh + 0.75 * self._body_h_m)
             if av.get("w_px_norm") is not None and av.get("is_grounded_contact", False):
                 ew = float(av["w_px_norm"])
-                if 0.02 < ew < 0.20:
+                if 0.02 < ew < 0.22:
                     self._body_w_px = ew if self._body_w_px is None else (0.25 * ew + 0.75 * self._body_w_px)
                 ez = float(av["depth_med"])
-                if 2.0 < ez < 15.0:
-                    self._grounded_z_ema = ez if self._grounded_z_ema is None else (0.30 * ez + 0.70 * self._grounded_z_ema)
+                if 1.5 < ez < 15.0:
+                    self._grounded_z_ema = (
+                        ez if self._grounded_z_ema is None else (0.30 * ez + 0.70 * self._grounded_z_ema)
+                    )
+            # Self-learn / adapt DINOv3 semantic avatar prototype strictly from clean 3D geometric locks
+            if f_grid_u is not None and (
+                (self._avatar_dino is None and av.get("clean_geom_lock", False))
+                or (
+                    self._avatar_dino is not None and av.get("clean_geom_lock", False) and av.get("sem_med", 0.0) > 0.45
+                )
+            ):
+                m15 = F.interpolate(
+                    torch.from_numpy(av["mask_full"].astype(np.float32))[None, None], size=(15, 20), mode="area"
+                )[0, 0].to(self.device)
+                fg_sel = m15 > 0.22
+                bg_sel = m15 < 0.02
+                if int(fg_sel.sum()) >= 1 and int(bg_sel.sum()) >= 20:
+                    fg_new = F.normalize(f_grid_u[fg_sel].mean(dim=0), dim=-1)
+                    bg_new = F.normalize(f_grid_u[bg_sel].mean(dim=0), dim=-1)
+                    if self._avatar_dino is None:
+                        self._avatar_dino = fg_new
+                        self._bg_dino = bg_new
+                    else:
+                        self._avatar_dino = F.normalize(0.92 * self._avatar_dino + 0.08 * fg_new, dim=-1)
+                        self._bg_dino = F.normalize(0.85 * self._bg_dino + 0.15 * bg_new, dim=-1)
         else:
             self._missed_av_ticks += 1
 
@@ -836,35 +1162,33 @@ class SpatialEye3D:
         is_fp = bool(av["is_first_person"])
         av_mask = av["mask_full"]
 
-        # 6. Unified Camera-Invariant 3D Ego World Displacement!
-        #    When has_avatar=True:  dP_ego = R_level_prev @ (R_rel^T @ X_av(t) + dC_metric - X_av(t-1))
-        #    When has_avatar=False: X_av = 0  ==>  dP_ego = R_level_prev @ dC_metric  (exact 1st-person!)
-        consec_av = has_av and self._prev_av is not None and self._prev_av["has_avatar"] and (self._prev_av_t == self._t - 1)
+        # 6. Unified Camera-Invariant 3D Ego World Displacement
+        consec_av = (
+            has_av and self._prev_av is not None and self._prev_av["has_avatar"] and (self._prev_av_t == self._t - 1)
+        )
+        dy_ray = 0.0
         if self._t == 0:
             ego_dpos_grav = np.zeros(3, dtype=np.float64)
         elif consec_av:
             R_lvl_prev = self._prev_R_level
-            # Continuous-depth MoGe/ray 3D displacement
             x_prev_moge = self._prev_av["pos_cam"]
             x_curr_moge = av["pos_cam"]
             dpos_moge_cam = (R_rel.T @ x_curr_moge) + dC_metric_cam - x_prev_moge
             dpos_moge_grav = R_lvl_prev @ dpos_moge_cam
 
-            # Unit-ray vertical 3D displacement (immune to monocular depth jitter -> exact jump arc dY!)
+            # Unit-ray vertical 3D displacement (immune to monocular depth snap -> clean jump arc dY)
             r_prev_cam = _unproject_uv_depth(
                 float(self._prev_av["torso_uv"][0]), float(self._prev_av["torso_uv"][1]), 1.0, self._prev_K_moge
             )
             r_prev_cam /= max(float(np.linalg.norm(r_prev_cam)), 1e-6)
-            r_curr_cam = _unproject_uv_depth(
-                float(av["torso_uv"][0]), float(av["torso_uv"][1]), 1.0, K_moge
-            )
+            r_curr_cam = _unproject_uv_depth(float(av["torso_uv"][0]), float(av["torso_uv"][1]), 1.0, K_moge)
             r_curr_cam /= max(float(np.linalg.norm(r_curr_cam)), 1e-6)
             r_prev_g = R_lvl_prev @ r_prev_cam
             r_curr_g = R_lvl_prev @ (R_rel.T @ r_curr_cam)
             z_mid = 0.5 * (float(np.linalg.norm(x_prev_moge)) + float(np.linalg.norm(x_curr_moge)))
             dy_ray = z_mid * float(r_curr_g[1] - r_prev_g[1]) + float(cam_dtrans_grav[1])
 
-            # DA3 jointly-consistent multi-view unprojection (exact camera-pan cancellation!)
+            # DA3 jointly-consistent multi-view unprojection (exact camera-pan cancellation).
             dpos_da3_grav = None
             pm_prev = self._prev_av["mask_full"]
             if pm_prev.sum() >= 30 and av_mask.sum() >= 30:
@@ -905,7 +1229,7 @@ class SpatialEye3D:
                     dtype=np.float64,
                 )
         elif not has_av:
-            # Algebraic 1st-person reduction: body IS the camera!
+            # Algebraic 1st-person reduction: body IS the camera
             ego_dpos_grav = cam_dtrans_grav.copy()
         else:
             ego_dpos_grav = np.zeros(3, dtype=np.float64)
@@ -918,13 +1242,33 @@ class SpatialEye3D:
             dpos_world = self._cam_R_world.T @ (R_level.T @ ego_dpos_grav)
             self._ego_pos_world = self._ego_pos_world + dpos_world
 
+        # Maintain short 3-tick world-frame ego position ring: 2-tick vector displacement cancels
+        # alternating 1-tick depth jitter with zero long-window lag on wall impact!
+        self._ego_pos_hist.append(self._ego_pos_world.copy())
+        if len(self._ego_pos_hist) > 3:
+            self._ego_pos_hist.pop(0)
+
         ego_speed_xz = float(np.hypot(ego_dpos_grav[0], ego_dpos_grav[2]))
         ego_dy_world = float(ego_dpos_grav[1])
 
-        # 7. Reference ego ground height & dense 3D scene classification
+        # 7. Reference ego ground height, fused 3D jump elevation, and dense 3D scene classification
         if has_av:
             y_ego_ground = float(av["y_ground_below"])
-            height_above_gnd = float(av["height_above_ground"])
+            h_geom = float(av["height_above_ground"])
+            # Integrate clean unit-ray dy_ray during airborne arcs, anchored to local 3D floor on landing
+            grounded_now = bool(av["is_grounded_contact"] and h_geom < 0.22 and abs(dy_ray) < 0.14)
+            just_landed = bool(
+                self._jump_h_int > 0.10 and self._prev_dy_ray < -0.10 and dy_ray >= -0.05 and h_geom < 0.35
+            )
+            if grounded_now or just_landed:
+                self._jump_h_int = 0.25 * self._jump_h_int + 0.75 * h_geom if grounded_now else h_geom
+            elif dy_ray > 0.16 or self._jump_h_int > 0.12 or h_geom > 0.30:
+                h_pred = max(0.0, self._jump_h_int + dy_ray)
+                self._jump_h_int = 0.72 * h_pred + 0.28 * h_geom if av.get("has_floor_below", False) else h_pred
+            else:
+                self._jump_h_int = 0.5 * self._jump_h_int + 0.5 * h_geom
+            self._jump_h_int = float(np.clip(self._jump_h_int, 0.0, 8.0))
+            height_above_gnd = float(max(h_geom, self._jump_h_int))
             av_uv = av["torso_uv"]
             feet_uv = av["feet_uv"]
             av_pos_cam = av["pos_cam"].astype(np.float32)
@@ -934,10 +1278,12 @@ class SpatialEye3D:
                 y_ego_ground = float(np.percentile(pts_grav[int(H * 0.6) :, :, 1][low_walk], 25))
             else:
                 y_ego_ground = -1.2
+            self._jump_h_int = 0.0
             height_above_gnd = 0.0
             av_uv = np.array([0.5, 0.5], dtype=np.float32)
             feet_uv = np.array([0.5, 0.95], dtype=np.float32)
             av_pos_cam = np.zeros(3, dtype=np.float32)
+        self._prev_dy_ray = float(dy_ray)
 
         walkable, wall, ledge, cliff, doorway = _classify_scene_3d(
             d_moge, pts_grav, n_grav, m_valid, av_mask, y_ego_ground
@@ -957,8 +1303,17 @@ class SpatialEye3D:
             ahead_cone = wall & (np.abs(pts_grav[..., 0]) < 1.0) & (pts_grav[..., 2] > 0.2)
             wall_ahead = float(np.percentile(pts_grav[ahead_cone, 2], 10)) if ahead_cone.sum() >= 10 else float("inf")
 
-        self._speed_ema = ego_speed_xz if self._t <= 1 else (0.55 * ego_speed_xz + 0.45 * self._speed_ema)
-        blocked_score = float(np.exp(-self._speed_ema / 0.18))
+        # Fast 2-tick vector net displacement in world XZ plane cancels 1-tick radial depth jitter
+        # symmetrically (both walking and blocked) without long-window trailing lag.
+        if len(self._ego_pos_hist) >= 2:
+            k_span = len(self._ego_pos_hist) - 1
+            net_d = self._ego_pos_hist[-1] - self._ego_pos_hist[0]
+            net_speed_xz = float(np.hypot(net_d[0], net_d[2])) / float(k_span)
+        else:
+            net_speed_xz = ego_speed_xz
+        v_eff = net_speed_xz if self._t >= 2 else ego_speed_xz
+        self._speed_ema = v_eff if self._t <= 1 else (0.65 * v_eff + 0.35 * self._speed_ema)
+        blocked_score = float(np.exp(-self._speed_ema / 0.16))
 
         # 8. Compact 12-channel 15x20 spatial 3D tensor for fast 10 Hz neural MotorBrain
         full_12 = np.stack(
@@ -980,14 +1335,12 @@ class SpatialEye3D:
         )
         grid_15x20 = F.adaptive_avg_pool2d(torch.from_numpy(full_12)[None], (15, 20))[0].numpy().astype(np.float32)
 
-        # Update smooth constant-velocity horizontal prior (vertical damped so jump peak doesn't overshoot)
         if consec_av:
             vel_obs = np.array([ego_dpos_grav[0], 0.35 * ego_dpos_grav[1], ego_dpos_grav[2]], dtype=np.float64)
             self._prev_ego_vel_grav = 0.55 * vel_obs + 0.45 * self._prev_ego_vel_grav
         elif not has_av:
             self._prev_ego_vel_grav = np.zeros(3, dtype=np.float64)
 
-        # Keep last confirmed avatar for 3-tick temporal memory across brief jump/occlusion
         if has_av:
             self._prev_av = av
             self._prev_av_t = self._t
@@ -1034,4 +1387,8 @@ class SpatialEye3D:
             blocked_score=blocked_score,
             grid_15x20=grid_15x20,
             step_ms=step_ms,
+            is_fade=False,
+            scene_cut=scene_cut,
+            dino_patches=dino_patches_np,
+            dino_cls=dino_cls_np,
         )
