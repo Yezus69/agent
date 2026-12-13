@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from couch.brain.goal_attainment import GoalAttainmentDetector, GoalSpatialNet
+from couch.brain.goal_latch import LifeLatchedGoalTracker
 from couch.brain.outcome_bank import OutcomeBank, center_normalize_grid, trimmed_spatial_depth_sim
 from couch.brain.transition_bank import (
     NUM_CELLS,
@@ -165,3 +166,85 @@ def test_goal_attainment_strictly_causal_and_prefix_consistent():
     r_pre4 = det.score_rollout(rgb[:4], first[:4], enc, anchor_tick=3)
     assert np.array_equal(r_full["elig_anchor"], r_pre4["elig_anchor"])
     assert np.array_equal(r_full["state_hits"][:4], r_pre4["state_hits"])
+
+
+def test_life_latched_tracker_online_offline_identical_and_no_repeat():
+    m = 2
+    net = GoalSpatialNet(num_goals=m, cell_dim=8)
+    det = GoalAttainmentDetector(
+        goal_keys=["goal_00", "goal_01"],
+        cell_mean=torch.zeros(NUM_CELLS, 8),
+        spatial_state=net.state_dict(),
+        thresholds=torch.tensor([0.5, 0.5]),
+        pre_max_prob=0.35,
+        min_rise=0.25,
+        max_anchor_cos=0.65,
+        hold_frames=3,
+    )
+    enc = _DummyFineEncoder()
+
+    # 1. Verify online step() vs batched score_sequence() bit-identical & zero future peeking
+    rng = np.random.default_rng(99)
+    rgb = rng.integers(30, 220, size=(20, 3, 16, 16, 3), dtype=np.uint8)
+    first = np.zeros((20, 3), dtype=bool)
+    first[0] = True
+    t_off = LifeLatchedGoalTracker(det, enc, num_bodies=3, stride=2)
+    res_off = t_off.score_sequence(rgb, first, decision_tick=4, batch_size=6)
+
+    t_on = LifeLatchedGoalTracker(det, enc, num_bodies=3, stride=2)
+    on_fresh = []
+    elig_on = None
+    prev_t = 0
+    for si, t in enumerate(range(0, 20, 2)):
+        f_step = first[0] if si == 0 else first[prev_t + 1 : t + 1].any(axis=0)
+        prev_t = t
+        o = t_on.step(rgb[t], f_step, batch_size=6, tick_step=2)
+        on_fresh.append(o["fresh_latch"])
+        if elig_on is None and t >= 4:
+            elig_on = t_on.mark_decision()
+    assert np.array_equal(np.stack(on_fresh, axis=0), res_off["fresh_events"])
+    assert np.array_equal(elig_on, res_off["elig_decision"])
+    assert np.array_equal(t_on.latched_life, res_off["latched_life"])
+    assert np.array_equal(t_on.first_latch_tick, res_off["first_latch_tick"])
+    assert np.array_equal(t_on.latch_run_ticks, res_off["latch_run_ticks"])
+    assert np.array_equal(t_on.latch_run_open, res_off["latch_run_censored"])
+
+    # 2. Verify exact latch + continuous run_len + right-censoring semantics directly via _apply_step:
+    tr = LifeLatchedGoalTracker(det, enc, num_bodies=1, stride=1)  # uses frozen hold_frames=3
+    q_start = torch.zeros(1, NUM_CELLS * 8); q_start[0, 0] = 1.0
+    q_far = torch.zeros(1, NUM_CELLS * 8); q_far[0, 1] = 1.0  # orthogonal -> anc_cos=0.0 < 0.65
+    bad_f = np.array([False])
+    f_true = np.array([True])
+    f_false = np.array([False])
+
+    # t=0: power-on start (low prob)
+    tr._apply_step(np.array([[0.05, 0.05]], dtype=np.float32), q_start, bad_f, f_true, dt=1)
+    # t=1..2: 2 frames (< hold_frames=3) -> must NOT latch!
+    for _ in range(2):
+        o = tr._apply_step(np.array([[0.90, 0.05]], dtype=np.float32), q_far, bad_f, f_false, dt=1)
+        assert not o["latched_life"][0, 0]
+    # t=3: drop -> resets
+    tr._apply_step(np.array([[0.05, 0.05]], dtype=np.float32), q_start, bad_f, f_false, dt=1)
+    # t=4..9: 6 consecutive frames >= 0.5 -> latches ONCE at t=6 (run_ticks counts 1 at t=6, 4 by t=9, still open/censored!)
+    fresh_cnt = 0
+    for _ in range(6):
+        o = tr._apply_step(np.array([[0.95, 0.05]], dtype=np.float32), q_far, bad_f, f_false, dt=1)
+        fresh_cnt += int(o["fresh_latch"][0, 0])
+    assert fresh_cnt == 1 and tr.latched_life[0, 0] and tr.first_latch_tick[0, 0] == 6
+    assert tr.latch_run_ticks[0, 0] == 4 and tr.latch_run_open[0, 0]
+
+    # Drop below tau -> run closes (censored becomes False, run_ticks stays 4!)
+    tr._apply_step(np.array([[0.05, 0.05]], dtype=np.float32), q_start, bad_f, f_false, dt=1)
+    assert tr.latch_run_ticks[0, 0] == 4 and (not tr.latch_run_open[0, 0])
+
+    # Walk back & mark_decision -> must be ineligible AND crossing again must NEVER re-latch or change run_ticks!
+    elig_after = tr.mark_decision()
+    assert not elig_after[0, 0]
+    for _ in range(8):
+        o = tr._apply_step(np.array([[0.95, 0.05]], dtype=np.float32), q_far, bad_f, f_false, dt=1)
+        assert not o["fresh_latch"][0, 0]
+    assert tr.latch_run_ticks[0, 0] == 4
+
+    # New life (first=True) -> resets cleanly!
+    tr._apply_step(np.array([[0.05, 0.05]], dtype=np.float32), q_start, bad_f, f_true, dt=1)
+    assert not tr.latched_life[0, 0] and tr.first_latch_tick[0, 0] == -1 and tr.latch_run_ticks[0, 0] == 0
