@@ -1,3 +1,22 @@
+# Learning two physical interactions · R1121 and R1122 · December 12, 2026
+
+**Zero stars in this study.** One local player can approach pickups and elicit a character's message without a model server. It uses a previous visual player to enter the course. Asking for the pickups usually takes it below the path onward. The program cannot yet plan and finish the mission.
+
+The [movement model](../couch/brain/control.py) learned from the player's own exploration outside the castle. It predicts where the controlled body will move and estimates the position of a visual target in the same camera frame. The [local teacher](../scripts/ground_control.py) proposed causes for changes in two screen indicators. The [practice loop](../scripts/learn_control.py) tried variations of a recurrent controller and updated it from the observed counter. These are all frozen 10 Hz outcomes from blank saves.
+
+| Pickup task | At least one | At least three | Total coins |
+|---|---:|---:|---:|
+| Learned from outcomes | 28/40 | 27/40 | 122 |
+| Before reinforcement | 15/40 | 4/40 | 32 |
+| Permuted outcomes | 26/40 | 9/40 | 58 |
+| Copied neighboring commands | 19/40 | 17/40 | 75 |
+
+The first column was primary and did not establish improvement over permuted outcomes. The difference in quantity is a secondary finding. On [16 additional games](../runs/lab/Control/20261212/exam/reflected.json), horizontal reversal of the target reduced pickups from 14/16 to 1/16. The prior navigation goal was retained on 7/8 vs 7/8. [Matched clip](../runs/lab/Control/20261212/exam/spatial/game1.mp4) · [Training, controls and timing](../runs/lab/Control/20261212/ORIGIN.md) · [Run instructions](../runs/lab/Control/20261212/RUN.md)
+
+The local teacher then chose an unsolved interaction and proposed conditions for operating a button. The [new policy](../scripts/learn_contact.py) elicited the character's message in 17/24 games without a reward from the environment. Eight subsequent policy updates yielded 11/24, compared with 17/24 after permuting the timing credit. Additional reinforcement failed to improve this behavior. A separate comparison yielded 9/16 for the language-guided policy, 0/16 with the button disabled, 1/16 with the target reflected and 6/16 with copied commands. All three tested checkpoints still collected coins on 8/8 starts. [Interaction clip](../runs/lab/Control/20261212/novel/exam/bearing/trial1.mp4) · [Evidence and reproduction](../runs/lab/Control/20261212/novel/ORIGIN.md)
+
+The valid comparisons delivered all 740,000 scheduled inputs on time. Some input frames were older than 100 ms, up to 220.43 ms for a control. The first pickup run missed 64 decisions and was repeated on fresh seeds after warming the entire controller. The weights were unchanged. The experiments used earlier training experience in the same game. They do not establish generalization to other games or robotics.
+
 # Independent learning beyond the first bridge · R1116 · December 12, 2026
 
 **An unattended training cycle learned to reach the higher field on 18/36 fresh power-on games. The starting player reached it on 0/36, and a control receiving a neighboring player's requests reached it on 7/36. Zero stars.** The player often took damage and fell after arrival. It cannot yet handle the full mission.
