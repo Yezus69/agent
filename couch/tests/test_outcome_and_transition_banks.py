@@ -1,0 +1,129 @@
+"""Unit tests verifying strict causality (zero future peeking), reset handling, and schema contracts."""
+
+import numpy as np
+import torch
+
+from couch.brain.outcome_bank import OutcomeBank, center_normalize_grid, trimmed_spatial_depth_sim
+from couch.brain.transition_bank import (
+    NUM_CELLS,
+    TransitionBank,
+    TransitionVerifierNet,
+    center_norm_fine,
+    fine_spatial_depth_sim,
+)
+
+
+def test_outcome_bank_causal_zero_future_peeking_and_first_reset():
+    g, m, d = 3, 2, 16
+    bank = OutcomeBank(
+        keys=["g_00", "g_01", "g_02"],
+        proto_grid=torch.zeros(g, m, 12, d),
+        proto_depth=torch.zeros(g, m, 12),
+        proto_valid=torch.ones(g, m, dtype=torch.bool),
+        thresholds=torch.tensor([0.6, 0.7, 0.8]),
+        hold_frames=3,
+    )
+    rng = np.random.default_rng(0)
+    scores = rng.uniform(0.0, 1.0, size=(20, 4, g)).astype(np.float32)
+    fade = np.zeros((20, 4), dtype=bool)
+    first = np.zeros((20, 4), dtype=bool)
+    first[0] = True
+    first[10, 1] = True
+
+    hits_orig = bank.apply_causal_persistence(scores, fade, first)
+
+    # Mutate all future frames after t=8 -> hits[:9] MUST be bit-identical!
+    scores_mut = scores.copy()
+    scores_mut[9:] = rng.uniform(0.0, 1.0, size=(11, 4, g)).astype(np.float32)
+    fade_mut = fade.copy()
+    fade_mut[9:] = True
+    hits_mut = bank.apply_causal_persistence(scores_mut, fade_mut, first)
+    assert np.array_equal(hits_orig[:9], hits_mut[:9]), "Future mutation leaked into hits[:9]!"
+
+    # Episode boundary at t=10 for body 1 must reset persistence run (cannot hit at t=10 or t=11 with hold=3)
+    scores_hi = np.ones((20, 4, g), dtype=np.float32)
+    hits_hi = bank.apply_causal_persistence(scores_hi, fade, first)
+    assert not hits_hi[10, 1].any()
+    assert not hits_hi[11, 1].any()
+    assert hits_hi[12, 1].all()
+
+
+def test_joint_norm_emphasizes_distinctive_landmark_cells():
+    # Create a uniform mean cell + 29 zero-residual grass cells + 1 strong landmark cell
+    cell_mean = torch.zeros(NUM_CELLS, 8)
+    g1 = torch.zeros(1, NUM_CELLS, 8)
+    g2 = torch.zeros(1, NUM_CELLS, 8)
+    # 29 grass cells have tiny identical offset (0.01, 0, ...)
+    g1[:, :29, 0] = 0.01
+    g2[:, :29, 0] = 0.01
+    # 1 landmark cell is completely opposite (+1.0 vs -1.0)
+    g1[:, 29, 1] = 1.0
+    g2[:, 29, 1] = -1.0
+
+    # Per-cell normalization lets the 29 tiny grass cells dominate (~+0.93)
+    n1_cell = center_norm_fine(g1, cell_mean, joint_norm=False)
+    n2_cell = center_norm_fine(g2, cell_mean, joint_norm=False)
+    d_zero = torch.zeros(1, NUM_CELLS)
+    sim_per_cell = float(fine_spatial_depth_sim(n1_cell, d_zero, n2_cell, d_zero, depth_w=0.0, joint_norm=False).item())
+
+    # Joint-tensor normalization lets the strong landmark residual dominate (~-0.99)!
+    n1_joint = center_norm_fine(g1, cell_mean, joint_norm=True)
+    n2_joint = center_norm_fine(g2, cell_mean, joint_norm=True)
+    sim_joint = float(fine_spatial_depth_sim(n1_joint, d_zero, n2_joint, d_zero, depth_w=0.0, joint_norm=True).item())
+
+    assert sim_per_cell > 0.85
+    assert sim_joint < -0.90
+
+
+class _DummyFineEncoder:
+    def __init__(self):
+        self.device = torch.device("cpu")
+
+    def encode_batch(self, frames: np.ndarray) -> dict[str, torch.Tensor]:
+        b = len(frames)
+        # Deterministic pixel-derived features with zero cross-frame coupling
+        vals = torch.from_numpy(frames[:, :4, :4, :].mean(axis=(1, 2, 3)).astype(np.float32))
+        grid = torch.zeros(b, NUM_CELLS, 8, dtype=torch.float16)
+        grid[:, :, 0] = (vals / 255.0).unsqueeze(1).to(torch.float16)
+        grid[:, :, 1] = (1.0 - vals / 255.0).unsqueeze(1).to(torch.float16)
+        depth = torch.ones(b, NUM_CELLS, dtype=torch.float32) / np.sqrt(NUM_CELLS)
+        fade = torch.zeros(b, dtype=torch.bool)
+        occl = torch.zeros(b, dtype=torch.bool)
+        return {"grid": grid, "cls": torch.zeros(b, 8), "depth": depth, "fade": fade, "occl": occl}
+
+
+def test_transition_bank_score_rollout_strictly_causal():
+    v, m, k, z_dim = 4, 2, 2, 6
+    ver = TransitionVerifierNet(z_dim=z_dim, num_places=v, num_transitions=k)
+    bank = TransitionBank(
+        place_keys=[f"p_{i}" for i in range(v)],
+        trans_keys=[f"tr_{i}" for i in range(k)],
+        trans_pairs=[(0, 1), (2, 3)],
+        proto_grid=torch.randn(v, m, NUM_CELLS, 8).to(torch.float16),
+        proto_depth=torch.ones(v, m, NUM_CELLS) / np.sqrt(NUM_CELLS),
+        proto_valid=torch.ones(v, m, dtype=torch.bool),
+        place_taus=torch.full((v,), -1.0),
+        cell_mean=torch.zeros(NUM_CELLS, 8),
+        svd_basis=torch.randn(NUM_CELLS * 8 + NUM_CELLS, z_dim),
+        verifier_state=ver.state_dict(),
+        trans_taus=torch.full((k,), 0.2),
+        max_self_sim=2.0,
+        hold_frames=3,
+        joint_norm=True,
+    )
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(30, 220, size=(16, 3, 16, 16, 3), dtype=np.uint8)
+    first = np.zeros((16, 3), dtype=bool)
+    first[0] = True
+    enc = _DummyFineEncoder()
+
+    r1 = bank.score_rollout(rgb, first, enc, anchor_tick=3)
+    rgb_mut = rgb.copy()
+    rgb_mut[9:] = rng.integers(30, 220, size=(7, 3, 16, 16, 3), dtype=np.uint8)
+    r2 = bank.score_rollout(rgb_mut, first, enc, anchor_tick=3)
+
+    assert np.array_equal(r1["trans_hits"][:9], r2["trans_hits"][:9])
+    assert np.array_equal(r1["place_hits"][:9], r2["place_hits"][:9])
+    assert np.allclose(r1["trans_probs"][:9], r2["trans_probs"][:9], atol=1e-6)
+    # Never emits transition hits at or before anchor_tick
+    assert not r1["trans_hits"][:4].any()
