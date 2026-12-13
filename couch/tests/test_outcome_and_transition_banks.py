@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 
+from couch.brain.goal_attainment import GoalAttainmentDetector, GoalSpatialNet
 from couch.brain.outcome_bank import OutcomeBank, center_normalize_grid, trimmed_spatial_depth_sim
 from couch.brain.transition_bank import (
     NUM_CELLS,
@@ -127,3 +128,40 @@ def test_transition_bank_score_rollout_strictly_causal():
     assert np.allclose(r1["trans_probs"][:9], r2["trans_probs"][:9], atol=1e-6)
     # Never emits transition hits at or before anchor_tick
     assert not r1["trans_hits"][:4].any()
+
+
+def test_goal_attainment_strictly_causal_and_prefix_consistent():
+    m = 3
+    net = GoalSpatialNet(num_goals=m, cell_dim=8)
+    det = GoalAttainmentDetector(
+        goal_keys=[f"goal_{i:02d}" for i in range(m)],
+        cell_mean=torch.zeros(NUM_CELLS, 8),
+        spatial_state=net.state_dict(),
+        thresholds=torch.full((m,), 0.45),
+        pre_max_prob=0.95,
+        min_rise=0.0,
+        max_anchor_cos=2.0,
+        hold_frames=3,
+    )
+    rng = np.random.default_rng(13)
+    rgb = rng.integers(30, 220, size=(16, 4, 16, 16, 3), dtype=np.uint8)
+    first = np.zeros((16, 4), dtype=bool)
+    first[0] = True
+    enc = _DummyFineEncoder()
+
+    r_full = det.score_rollout(rgb, first, enc, anchor_tick=3)
+    rgb_mut = rgb.copy()
+    rgb_mut[9:] = rng.integers(30, 220, size=(7, 4, 16, 16, 3), dtype=np.uint8)
+    r_mut = det.score_rollout(rgb_mut, first, enc, anchor_tick=3)
+
+    # Mutating frames t >= 9 must leave everything t <= 8 bit-identical
+    assert np.array_equal(r_full["attain_hits"][:9], r_mut["attain_hits"][:9])
+    assert np.array_equal(r_full["state_hits"][:9], r_mut["state_hits"][:9])
+    assert np.array_equal(r_full["elig_anchor"], r_mut["elig_anchor"])
+    assert np.allclose(r_full["probs"][:9], r_mut["probs"][:9], atol=1e-6)
+    assert not r_full["attain_hits"][:4].any()
+
+    # Exact 4-frame prefix (t=0..3) must give identical elig_anchor & state_hits as full 16-frame rollout!
+    r_pre4 = det.score_rollout(rgb[:4], first[:4], enc, anchor_tick=3)
+    assert np.array_equal(r_full["elig_anchor"], r_pre4["elig_anchor"])
+    assert np.array_equal(r_full["state_hits"][:4], r_pre4["state_hits"])
