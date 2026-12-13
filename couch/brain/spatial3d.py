@@ -107,6 +107,34 @@ class SpatialState3D:
     scene_cut: bool = False  # True on first bright frame after fade or hard visual cut
     dino_patches: np.ndarray | None = None  # (15, 20, 768) float16 semantic patch tokens
     dino_cls: np.ndarray | None = None  # (768,) float16 global semantic token
+    K_norm: np.ndarray | None = None  # (3, 3) float32 normalized camera intrinsics
+    ego_feet_grav: np.ndarray | None = None  # (3,) float32 ego feet in current gravity-aligned cam frame (m)
+
+
+def world_to_grav(st: SpatialState3D, vec_world: np.ndarray) -> np.ndarray:
+    """Transform 3D vector(s) from integrated world frame into st's current gravity-aligned frame (right, up, fwd)."""
+    M = st.R_level.astype(np.float64) @ st.cam_R_world.astype(np.float64)
+    v = np.asarray(vec_world, dtype=np.float64)
+    return (v @ M.T).astype(np.float32)
+
+
+def grav_to_world(st: SpatialState3D, vec_grav: np.ndarray) -> np.ndarray:
+    """Transform 3D vector(s) from st's current gravity-aligned frame into integrated world frame."""
+    M = st.cam_R_world.astype(np.float64).T @ st.R_level.astype(np.float64).T
+    v = np.asarray(vec_grav, dtype=np.float64)
+    return (v @ M.T).astype(np.float32)
+
+
+def project_grav_to_uv(st: SpatialState3D, p_grav: np.ndarray) -> tuple[float, float, float]:
+    """Project a 3D point in st's gravity-aligned camera frame to normalized (u, v, z_cam)."""
+    p_cam = st.R_level.astype(np.float64).T @ np.asarray(p_grav, dtype=np.float64)
+    z = float(p_cam[2])
+    if z <= 1e-3 or st.K_norm is None:
+        return 0.5, 0.5, z
+    K = st.K_norm.astype(np.float64)
+    u = float(K[0, 2] + K[0, 0] * (p_cam[0] / z))
+    v = float(K[1, 2] + K[1, 1] * (p_cam[1] / z))
+    return u, v, z
 
 
 def _rel_yaw_pitch_deg(R_rel: np.ndarray) -> tuple[float, float]:
@@ -612,16 +640,23 @@ def _detect_avatar_3d(
 
     if is_grounded_contact:
         # Smoothly anchor grounded depth to local foot-floor depth to suppress silhouette-edge depth jitter
-        z_eff = 0.55 * d_torso_meas + 0.45 * d_below_feet
-    elif pred_z_m is not None and pred_z_m > 0.8:
-        if d_torso_meas > 1.25 * pred_z_m or not np.isfinite(d_below_feet):
-            z_eff = (
-                0.70 * pred_z_m + 0.30 * float(np.clip(z_size, 0.75 * pred_z_m, 1.25 * pred_z_m))
-                if z_size
-                else pred_z_m
-            )
+        z_cand = 0.55 * d_torso_meas + 0.45 * d_below_feet
+        if pred_z_m is not None and pred_z_m > 0.8:
+            dz_lim = max(0.85, 0.16 * pred_z_m)
+            z_eff = float(np.clip(z_cand, pred_z_m - dz_lim, pred_z_m + dz_lim))
         else:
-            z_eff = 0.50 * d_torso_meas + 0.50 * pred_z_m
+            z_eff = z_cand
+    elif pred_z_m is not None and pred_z_m > 0.8:
+        # Airborne/ungrounded: prevent silhouette sky/hill depth bleed by anchoring radial depth to
+        # camera-compensated prev_z and apparent body height z_size (clamped tightly to physical speed).
+        dz_lim = max(0.55, 0.10 * pred_z_m)
+        if z_size is not None and 0.65 * pred_z_m < z_size < 1.55 * pred_z_m:
+            z_target = 0.72 * pred_z_m + 0.28 * z_size
+        elif 0.80 * pred_z_m < d_torso_meas < 1.20 * pred_z_m and np.isfinite(d_below_feet):
+            z_target = 0.70 * pred_z_m + 0.30 * d_torso_meas
+        else:
+            z_target = pred_z_m
+        z_eff = float(np.clip(z_target, pred_z_m - dz_lim, pred_z_m + dz_lim))
     else:
         z_eff = d_torso_meas
 
@@ -807,6 +842,8 @@ def _zero_state(
         scene_cut=False,
         dino_patches=dino_patches,
         dino_cls=dino_cls,
+        K_norm=np.array([[0.9, 0.0, 0.5], [0.0, 1.2, 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+        ego_feet_grav=z3.copy(),
     )
 
 
@@ -887,6 +924,13 @@ class SpatialEye3D:
     def reset(self):
         """Full reset of all temporal, pose, and learned avatar appearance state."""
         self._reset_scene_state(keep_avatar_appearance=False)
+
+    def set_avatar_prototype(self, fg_dino: np.ndarray | torch.Tensor, bg_dino: np.ndarray | torch.Tensor):
+        """Lock/override DINOv3 semantic avatar prototype (e.g. from sensorimotor contingency discovery)."""
+        fg = torch.as_tensor(fg_dino, device=self.device, dtype=torch.float32)
+        bg = torch.as_tensor(bg_dino, device=self.device, dtype=torch.float32)
+        self._avatar_dino = F.normalize(fg, dim=-1)
+        self._bg_dino = F.normalize(bg, dim=-1)
 
     @torch.inference_mode()
     def _infer_backbones(self, fr_u8: np.ndarray):
@@ -1064,16 +1108,17 @@ class SpatialEye3D:
         n_grav = n_cam @ R_lvl_f
         n_grav /= np.maximum(np.linalg.norm(n_grav, axis=-1, keepdims=True), 1e-6)
 
+        prev_cam_R_world = self._cam_R_world.copy()
         if self._t == 0:
-            self._cam_R_world = R_level.copy()
+            self._cam_R_world = R_level.T.copy()
             self._cam_pos_world = np.zeros(3, dtype=np.float64)
             cam_dtrans_grav = np.zeros(3, dtype=np.float64)
         else:
             R_lvl_prev = self._prev_R_level
             cam_dtrans_grav = R_lvl_prev @ dC_metric_cam
-            dC_world = self._cam_R_world.T @ dC_metric_cam
+            dC_world = prev_cam_R_world.T @ dC_metric_cam
             self._cam_pos_world = self._cam_pos_world + dC_world
-            self._cam_R_world = R_rel @ self._cam_R_world
+            self._cam_R_world = R_rel @ prev_cam_R_world
 
         # 5. Predict avatar expected camera-frame (u, v, z) via horizontal constant-velocity kinematics
         had_av = self._prev_av is not None and self._prev_av["has_avatar"] and self._missed_av_ticks <= 3
@@ -1084,12 +1129,18 @@ class SpatialEye3D:
         if had_av:
             p_prev_cam = self._prev_av["pos_cam"]
             vel_h = np.array([self._prev_ego_vel_grav[0], 0.0, self._prev_ego_vel_grav[2]], dtype=np.float64)
+            vh_n = float(np.linalg.norm(vel_h))
+            if vh_n > 0.65:
+                vel_h = vel_h * (0.65 / vh_n)
             vel_prev_cam = self._prev_R_level.T @ vel_h
-            p_pred = R_rel @ (p_prev_cam + vel_prev_cam - dC_metric_cam)
-            if p_pred[2] > 1.2:
-                pred_z = float(p_pred[2])
-                pu = float(K_moge[0, 2] + K_moge[0, 0] * (p_pred[0] / p_pred[2]))
-                pv = float(K_moge[1, 2] + K_moge[1, 1] * (p_pred[1] / p_pred[2]))
+            # Predict UV with damped velocity, but anchor pred_z strictly to camera-compensated prev_z
+            # (zero radial velocity feedback -> eliminates monocular radial depth runaway during jumps!)
+            p_pred_uv = R_rel @ (p_prev_cam + vel_prev_cam - dC_metric_cam)
+            p_pred_z = R_rel @ (p_prev_cam - dC_metric_cam)
+            if p_pred_uv[2] > 1.2 and p_pred_z[2] > 1.2:
+                pred_z = float(p_pred_z[2])
+                pu = float(K_moge[0, 2] + K_moge[0, 0] * (p_pred_uv[0] / p_pred_uv[2]))
+                pv = float(K_moge[1, 2] + K_moge[1, 1] * (p_pred_uv[1] / p_pred_uv[2]))
                 pred_uv = np.array([np.clip(pu, 0.08, 0.92), np.clip(pv, 0.06, 0.94)], dtype=np.float32)
             else:
                 pred_uv = self._prev_av["torso_uv"]
@@ -1203,7 +1254,9 @@ class SpatialEye3D:
                     z1 = float(np.median(d_da3_curr[py1[t1], px1[t1]]))
                     r0 = self._prev_av["depth_med"] / max(z0 * s_metric, 1e-3)
                     r1 = av["depth_med"] / max(z1 * s_metric, 1e-3)
-                    if 0.60 < r0 < 1.65 and 0.60 < r1 < 1.65:
+                    dz_da3_m = abs(z1 - z0) * s_metric
+                    dz_da3_lim = max(0.95, 0.20 * min(z0, z1) * s_metric)
+                    if 0.65 < r0 < 1.55 and 0.65 < r1 < 1.55 and dz_da3_m <= dz_da3_lim:
                         x0_da3 = np.array(
                             [(u0 - K_prev[0, 2]) * z0 / K_prev[0, 0], (v0 - K_prev[1, 2]) * z0 / K_prev[1, 1], z0],
                             dtype=np.float64,
@@ -1235,11 +1288,12 @@ class SpatialEye3D:
             ego_dpos_grav = np.zeros(3, dtype=np.float64)
 
         norm_step = float(np.linalg.norm(ego_dpos_grav))
-        if norm_step > 4.5:
-            ego_dpos_grav = ego_dpos_grav * (4.5 / norm_step)
+        if norm_step > 1.8:
+            ego_dpos_grav = ego_dpos_grav * (1.8 / norm_step)
 
         if self._t > 0:
-            dpos_world = self._cam_R_world.T @ (R_level.T @ ego_dpos_grav)
+            R_lvl_prev = self._prev_R_level
+            dpos_world = prev_cam_R_world.T @ (R_lvl_prev.T @ ego_dpos_grav)
             self._ego_pos_world = self._ego_pos_world + dpos_world
 
         # Maintain short 3-tick world-frame ego position ring: 2-tick vector displacement cancels
@@ -1272,6 +1326,7 @@ class SpatialEye3D:
             av_uv = av["torso_uv"]
             feet_uv = av["feet_uv"]
             av_pos_cam = av["pos_cam"].astype(np.float32)
+            ego_feet_grav = av["feet_pos_grav"].astype(np.float32)
         else:
             low_walk = (n_grav[int(H * 0.6) :, :, 1] > 0.72) & m_valid[int(H * 0.6) :, :]
             if low_walk.sum() >= 30:
@@ -1283,6 +1338,7 @@ class SpatialEye3D:
             av_uv = np.array([0.5, 0.5], dtype=np.float32)
             feet_uv = np.array([0.5, 0.95], dtype=np.float32)
             av_pos_cam = np.zeros(3, dtype=np.float32)
+            ego_feet_grav = np.array([0.0, y_ego_ground, 0.0], dtype=np.float32)
         self._prev_dy_ray = float(dy_ray)
 
         walkable, wall, ledge, cliff, doorway = _classify_scene_3d(
@@ -1391,4 +1447,6 @@ class SpatialEye3D:
             scene_cut=scene_cut,
             dino_patches=dino_patches_np,
             dino_cls=dino_cls_np,
+            K_norm=K_moge.astype(np.float32),
+            ego_feet_grav=ego_feet_grav,
         )

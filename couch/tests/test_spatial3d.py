@@ -13,6 +13,10 @@ from couch.brain.spatial3d import (
     _gravity_level_matrix,
     _is_fade_frame,
     _rel_yaw_pitch_deg,
+    _zero_state,
+    grav_to_world,
+    project_grav_to_uv,
+    world_to_grav,
 )
 
 
@@ -106,6 +110,37 @@ def test_fade_detection_pure_pixels():
     assert _is_fade_frame(black) is True
     assert _is_fade_frame(white) is True
     assert _is_fade_frame(textured) is False
+
+
+def test_world_grav_projection_roundtrip():
+    """Verify exact inverse world_to_grav <-> grav_to_world and pixel projection under non-zero roll+pitch+yaw."""
+    g = np.array([0.18, -0.92, -0.34], dtype=np.float64)
+    g /= np.linalg.norm(g)
+    R_lvl = _gravity_level_matrix(g)
+    a = np.deg2rad(32.0)
+    R_yaw = np.array([[np.cos(a), 0, -np.sin(a)], [0, 1, 0], [np.sin(a), 0, np.cos(a)]], dtype=np.float64)
+    R_cw = R_yaw @ R_lvl.T
+    st = _zero_state(240, 320, 0.0, R_cw, np.zeros(3), np.zeros(3), is_fade=False)
+    st.R_level = R_lvl.astype(np.float32)
+
+    v = np.array([1.5, -0.7, 4.2], dtype=np.float32)
+    vw = grav_to_world(st, v)
+    v_back = world_to_grav(st, vw)
+    assert np.allclose(v, v_back, atol=1e-5)
+
+    # At yaw=0, world == grav_0 identically even with non-zero roll+pitch
+    st0 = _zero_state(240, 320, 0.0, R_lvl.T, np.zeros(3), np.zeros(3), is_fade=False)
+    st0.R_level = R_lvl.astype(np.float32)
+    assert np.allclose(grav_to_world(st0, v), v, atol=1e-5)
+    assert np.allclose(world_to_grav(st0, v), v, atol=1e-5)
+
+    # Pixel unproject -> grav -> project round-trip
+    u0, v0, z0 = 0.63, 0.41, 6.0
+    K = st0.K_norm.astype(np.float64)
+    p_cam = np.array([(u0 - K[0, 2]) * z0 / K[0, 0], (v0 - K[1, 2]) * z0 / K[1, 1], z0])
+    p_grav = (R_lvl @ p_cam).astype(np.float32)
+    u1, v1, z1 = project_grav_to_uv(st0, p_grav)
+    assert abs(u1 - u0) < 1e-5 and abs(v1 - v0) < 1e-5 and abs(z1 - z0) < 1e-4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SpatialEye3D")
