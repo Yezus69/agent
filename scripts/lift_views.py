@@ -23,9 +23,9 @@ def run(args):
     model.aggregator.to(torch.bfloat16)
     model.to(args.device).eval()
     frames = np.load(args.episode / args.images, mmap_mode="r")
-    records = []
-    for i in range(frames.shape[1]):
-        x = torch.from_numpy(frames[args.ticks, i]).to(args.device).permute(0, 3, 1, 2).float()/255
+
+    def reconstruct(sequence):
+        x = torch.from_numpy(sequence).to(args.device).permute(0, 3, 1, 2).float()/255
         hw = [28*((dim+27)//28) for dim in x.shape[-2:]]
         images = F.interpolate(x, hw, mode="bilinear")[None]
         # VGGT-SLAM also returns retrieval features after the patch index.
@@ -34,7 +34,29 @@ def run(args):
         depth, confidence = model.depth_head(tokens, images=images, patch_start_idx=index)
         pose = model.camera_head(tokens)[-1]
         extrinsic, intrinsic = pose_encoding_to_extri_intri(pose, hw)
-        records.append(dict(depth=depth[0, ..., 0], conf=confidence[0], K=intrinsic[0], ext=extrinsic[0]))
+        return dict(depth=depth[0, ..., 0], conf=confidence[0], K=intrinsic[0], ext=extrinsic[0])
+
+    if args.practice:
+        # Exploration archives are episode-major. Each short clip gets its own camera frame.
+        args.practice.mkdir(parents=True, exist_ok=True)
+        steps = np.asarray(args.ticks)
+        if len(steps) < 2 or steps[0] != 0 or (np.diff(steps) <= 0).any() or steps[-1] >= frames.shape[1]:
+            raise ValueError("need ascending offsets from zero fitting inside one trajectory")
+        ticks = np.arange(0, frames.shape[1]-steps[-1], steps[-1])[:, None] + steps
+        for i, episode in enumerate(frames):
+            dst = args.practice / f"move{i:03}.npz"
+            if dst.exists():
+                raise FileExistsError(dst)
+            records = []
+            for ts in ticks:
+                result = reconstruct(episode[ts])
+                low = F.avg_pool2d(result["depth"][:, None], 4)[:, 0]
+                result["K"][:, :2] /= 4
+                records.append(dict(depth=low.half(), K=result["K"], ext=result["ext"]))
+            np.savez(dst, ticks=ticks, **{k: torch.stack([r[k] for r in records]).cpu().numpy() for k in records[0]})
+        return
+
+    records = [reconstruct(frames[args.ticks, i]) for i in range(frames.shape[1])]
     np.savez(args.episode/"geometry.npz", **{
         k: torch.stack([row[k] for row in records]).float().cpu().numpy() for k in records[0]
     })
@@ -47,5 +69,6 @@ if __name__ == "__main__":
     p.add_argument("--episode", type=Path, required=True)
     p.add_argument("--images", default="rgb.npy")
     p.add_argument("--ticks", type=int, nargs="+", required=True)
+    p.add_argument("--practice", type=Path, help="reconstruct short clips of every exploratory episode")
     p.add_argument("--device", default="cuda:0")
     run(p.parse_args())

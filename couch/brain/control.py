@@ -174,8 +174,14 @@ class ControlArm(ContinuationArm):
 
     @torch.inference_mode()
     def warm(self, frames):
-        if self.request:
-            self.propose(frames)
+        """Exercise both branches before attaching the real-time clock."""
+        n = len(frames)
+        self.act(frames, np.ones(n, bool))
+        self.settle.fill(0)
+        self.arrived.fill(True)
+        self.observe(self.act(frames, np.zeros(n, bool)))
+        torch.cuda.synchronize(self.device)
+        self.reset(n)
 
     @torch.inference_mode()
     def act(self, frames, first):
