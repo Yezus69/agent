@@ -33,7 +33,8 @@ class Locator(nn.Module):
         y, u = torch.meshgrid(torch.arange(h, device=x.device), torch.arange(w, device=x.device), indexing="ij")
         centers = torch.stack((u.flatten(), y.flatten()), 1) + .5
         coords = centers.repeat(1, 3) + z[..., 1:]
-        return z[..., 0], coords / coords.new_tensor([w, h] * 3), centers
+        # Derive the normalization on device so the decoder can run in a CUDA graph.
+        return z[..., 0], coords / (centers[-1] + .5).repeat(3), centers
 
     def locate(self, x):
         prob, points, _ = self(x)
@@ -83,7 +84,8 @@ class Motion(nn.Module):
         size = (body[:, 2:4] - body[:, :2]).clamp_min(1/depth.shape[-1])
         z = sample(depth[:, None], torch.stack((center, contact), 1))[:, 0]
         tz = sample(depth[:, None], points)[:, 0]
-        aspect = body.new_tensor([depth.shape[2] / depth.shape[1], 1])
+        aspect = body.new_ones(2)
+        aspect[0].mul_(depth.shape[2] / depth.shape[1])
         delta = (points - contact[:, None]) * aspect / size[:, None, 1:2]
         ref = torch.cat((contact, size, z), 1)[:, None].expand(-1, points.shape[1], -1)
         return self.place(torch.cat((ref, points, tz[..., None], torch.asinh(delta), (tz - z[:, :1])[..., None]), 2))

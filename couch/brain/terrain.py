@@ -62,7 +62,10 @@ def correction(motion, past, rollout, points, space, scores):
 
 
 class TerrainArm(ContactArm):
+    recurrent = ("last_view", "history", "memory", "blocked", "loss", "phase", "scores", "confidence")
+
     def __init__(self, ckpt, buttons, allowed, device, seed=0):
+        self.compiled = None
         self.nav = None
         super().__init__(ckpt, buttons, allowed, device, seed)
         self.nav = torch.load(ckpt, weights_only=True, map_location=device)["navigation"]
@@ -71,7 +74,7 @@ class TerrainArm(ContactArm):
             net = Locator()
             net.load_state_dict(self.nav[k]["weights"])
             self.sensors[k] = net.to(device).eval()
-        self.output = [buttons.index(k)+1 for k in self.nav["buttons"]]
+        self.output = torch.tensor([buttons.index(k)+1 for k in self.nav["buttons"]], device=device)
         self.actions = {k: buttons.index(self.nav[k])+1 for k in ("hazard_button", "loss_button", "ack")}
         if not all(allowed[i-1] for i in self.actions.values()):
             raise ValueError("unavailable control")
@@ -85,7 +88,9 @@ class TerrainArm(ContactArm):
     def reset(self, n):
         super().reset(n)
         self.active = np.zeros(n, bool)
-        self.last_view = None
+        self.last_view = self.memory.new_zeros(n, self.nav["approach"]["mean"].numel())
+        if self.compiled is not None and len(self.compiled[2]) != n:
+            self.compiled = None
         self.phase = torch.zeros((n, 4), device=self.device, dtype=torch.bool)
         size = self.motion.memory
         self.history = self.memory.new_zeros(n, size, 30)
@@ -109,7 +114,8 @@ class TerrainArm(ContactArm):
         space = self.motion.lift(body, depth, self.points)
         raw, scores = support(grid, view["x_norm"], nav["surface"])
         probs = scores.softmax(1)
-        x = stall_features(body, visible, probs @ self.points[0], (probs[:, None] @ space)[:, 0], raw.amax(1))
+        self.material = raw.amax(1)
+        x = stall_features(body, visible, probs @ self.points[0], (probs[:, None] @ space)[:, 0], self.material)
         slowdown = logit(x, nav["reject"]).sigmoid()
         self.blocked = torch.roll(self.blocked, -1, 1)
         self.blocked[:, -1] = slowdown * self.phase[:, 0]
@@ -121,7 +127,7 @@ class TerrainArm(ContactArm):
 
     def react(self, pad, z, obs, first):
         risk = self.nav["risk"]
-        self.history[first] = obs[first, None]
+        self.history = torch.where(first[:, None, None], obs[:, None], self.history)
         self.history = torch.roll(self.history, -1, 1)
         self.history[:, -1] = obs
         state = torch.cat((obs, self.history.mean(1), obs - self.history[:, 0]), 1)
@@ -131,21 +137,19 @@ class TerrainArm(ContactArm):
         near = self.loss.amax(1) > 0
         prediction = classify(z, self.nav["phase"])
         apply = prediction[:, 0] - prediction[:, 2] >= self.nav["phase_cut"]
-        pad[danger & ~near, self.actions["hazard_button"]] = 1
-        pad[near & apply, self.actions["loss_button"]] = 1
+        pad[:, self.actions["hazard_button"]] = danger & ~near
+        pad[:, self.actions["loss_button"]] |= (near & apply).byte()
 
-    def navigate(self, frames, first):
+    def decode(self, view, first):
         nav = self.nav
-        view = self.vision.encode_static(frames)
         grid, depth = patches(view), view["depth_n"]
         z = image_code(view, grid)
-        if self.last_view is None:
-            self.last_view = z.clone()
-        self.last_view[first] = z[first]
-        self.phase[first] = False
-        self.blocked[first] = self.loss[first] = 0
-        self.scores[first] = 0
-        self.confidence[first] = 0
+        self.last_view = torch.where(first[:, None], z, self.last_view)
+        self.phase.masked_fill_(first[:, None], False)
+        self.blocked.masked_fill_(first[:, None], 0)
+        self.loss.masked_fill_(first[:, None], 0)
+        self.scores.masked_fill_(first[:, None], 0)
+        self.confidence.masked_fill_(first, 0)
         body, visible, app = self.body.track(grid)
         state = self.motion.state(body, app, depth, self.memory)
         rollout = self.motion.forecast(state, self.bank, self.horizon)[:, :, 1::2]
@@ -161,15 +165,53 @@ class TerrainArm(ContactArm):
         pad[:, self.output] = torch.where(self.phase[:, :1], pad[:, self.output], (cue @ approach["button"] > .5).byte())
         pad[:, 0] = (rollout - aim[:, None, None]).square().sum(3).mean(2).argmin(1).byte()
         self.phase[:, 2] |= self.phase[:, 0] & (classify(z, nav["site"]) >= nav["site"]["threshold"])
-        target, signal, relative = self.sense("target", grid, depth, body)
+        _, signal, relative = self.sense("target", grid, depth, body)
         self.phase[:, 3] |= self.phase[:, 2] & (signal >= 0)
         scores, conf = respond(self.params, rollout, relative, 1, signal, visible, self.scores, self.confidence)
         self.scores = torch.where(self.phase[:, 3:4], scores, 0.)
         self.confidence = torch.where(self.phase[:, 3], conf, 0.)
         reached = self.phase[:, 3] & (self.confidence >= 0)
-        pad[reached] = 0
-        pad[reached, 0] = self.scores[reached].argmax(1).byte()
+        return self.engage(pad, grid, z, first, reached)
+
+    def engage(self, pad, grid, z, first, reached):
+        pad[:, 1:].masked_fill_(reached[:, None], 0)
+        pad[:, 0] = torch.where(reached, self.scores.argmax(1).byte(), pad[:, 0])
         return pad
+
+    @torch.inference_mode()
+    def navigate(self, frames, first):
+        view = self.vision.encode_static(frames)
+        reset = torch.as_tensor(first, dtype=torch.bool, device=self.device)
+        if self.compiled is None:
+            return self.decode(view, reset)
+        graph, values, start, history, output = self.compiled
+        for key in values:
+            values[key].copy_(view[key])
+        start.copy_(reset)
+        for key in history:
+            history[key].copy_(getattr(self, key))
+        graph.replay()
+        for key in history:
+            setattr(self, key, history[key])
+        return output
+
+    @torch.inference_mode()
+    def capture(self, frames):
+        sample = self.vision.encode_static(frames)
+        view = {key: sample[key].clone() for key in ("cls", "p", "x_norm", "depth_n")}
+        reset = self.phase[:, 0].clone()
+        initial = {k: getattr(self, k).clone() for k in self.recurrent}
+        # Reset creates new buffers. Keep every fixed address referenced by the captured kernels alive.
+        self.persistent = (self.points, self.bank, self.params)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for key, tensor in initial.items():
+                setattr(self, key, tensor)
+            out = self.decode(view, reset)
+            for key, tensor in initial.items():
+                if tensor is not getattr(self, key):
+                    tensor.copy_(getattr(self, key))
+        self.compiled = graph, view, reset, initial, out
 
     @torch.inference_mode()
     def act(self, frames, first):
@@ -191,7 +233,9 @@ class TerrainArm(ContactArm):
         if self.navigating:
             self.active.fill(True)
             self.observe(self.act(frames, np.zeros(len(frames), bool)))
-            self.phase.fill_(True)
+            self.phase = torch.ones_like(self.phase)
             self.observe(self.act(frames, np.zeros(len(frames), bool)))
             torch.cuda.synchronize(self.device)
+            if self.compiled is None:
+                self.capture(frames)
             self.reset(len(frames))

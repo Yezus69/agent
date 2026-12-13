@@ -1,3 +1,13 @@
+# Learning to react to a moving target · R1123 and R1124 · December 13, 2026
+
+**Zero stars and zero verified throws in frozen play.** In [one of 16 games](../runs/lab/Control/20261212/memory/realtime/alpha/return.mp4) the agent initiated the summit conversation, was thrown off, and returned. The G11 baseline and the player copying a neighbor's commands each had zero encounters in 16 matched starts. The one return gives little evidence of a reliable improvement.
+
+The [interaction policy](../couch/brain/relative.py) uses relative position and orientation. Its local teacher read a condition from the game's dialogue. The learner fit a detector for a prolonged change in which body was visible between button presses. I designed the measurement after observing a promising training example. The code selected that interval from the pool. The learned response still failed to produce a successful throw in this evaluation.
+
+In R1123 the earlier player reached the conversation on 1/32 starts, against 2/32 when the steering payoffs were permuted, 0/32 for G11 and 0/32 copying a neighbor. The previous pickup task remained at 8/8 vs 8/8. The earlier character task scored 1/8 vs 0/8. R1124 did not repeat those retention checks. Across both rounds all 696,000 decisions met their deadlines. The R1124 player took 28.54 ms median, 31.41 ms at the 95th percentile and 64.87 ms maximum from frame to pad. The total inference load differed between the rounds.
+
+[Training and timing details](../runs/lab/Control/20261212/memory/ORIGIN.md) · [R1123 results](../runs/lab/Control/20261212/memory/rt/first_scores.json) · [R1124 results](../runs/lab/Control/20261212/memory/realtime/scores.json) · [Uncut game](../runs/lab/Control/20261212/memory/realtime/alpha/whole_game.mp4)
+
 # Learning two physical interactions · R1121 and R1122 · December 12, 2026
 
 **Zero stars in this study.** One local player can approach pickups and elicit a character's message without a model server. It uses a previous visual player to enter the course. Asking for the pickups usually takes it below the path onward. The program cannot yet plan and finish the mission.
