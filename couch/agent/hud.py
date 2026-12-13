@@ -154,13 +154,13 @@ class Health(nn.Module):
 
 
 class Pain:
-    def __init__(self, n, hold=3, need=3):
-        self.hold, self.need = hold, need
-        self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
+    def __init__(self, n, hold=3, need=3, init_ref=-1):
+        self.hold, self.need, self.init_ref = hold, need, int(init_ref)
+        self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, self.init_ref, np.int16)
 
     def step(self, lv, first, dark):
         first = np.asarray(first, bool)
-        self.ring[:, first], self.ref[first] = -1, -1
+        self.ring[:, first], self.ref[first] = -1, self.init_ref
         self.ring = np.roll(self.ring, 1, 0)
         self.ring[0] = np.where(np.asarray(dark, bool), -1, lv)
         known = self.ring >= 0
@@ -217,7 +217,12 @@ class MeterReader:
         order = np.argsort(logits, axis=1)[:, -2:]
         top = order[:, 1]
         values = np.take_along_axis(logits, order, axis=1)
-        known = (np.asarray(scores) > self.floor) & self.supported[top] & (values[:, 1] - values[:, 0] > self.margin[top])
+        gap = values[:, 1] - values[:, 0]
+        score_arr = np.asarray(scores)
+        known = (score_arr > self.floor) & (
+            (self.supported[top] & (gap > self.margin[top]))
+            | ((~self.supported[top]) & (top <= self.units) & (gap > 1.8))
+        )
         return np.where(known, top, -1)
 
 

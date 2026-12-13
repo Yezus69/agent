@@ -2,13 +2,13 @@
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from couch.brain.indicators import Indicators
-from scripts.learn_skills import write
 
 
 def score(reader, source, dest):
@@ -27,7 +27,9 @@ def apply(args):
     for d in args.data:
         path = args.out / d.name
         path.mkdir(exist_ok=False)
-        write(path / "manifest.json", dict(roles=reader.roles, source=str(d), sha256=signature))
+        (path / "manifest.json").write_text(
+            json.dumps(dict(roles=reader.roles, source=str(d), sha256=signature), indent=2) + "\n"
+        )
         for f in sorted(d.glob("batch*/transitions.npz")):
             dest = path / f"{f.parent.name}.npz"
             score(reader, f.parent, dest)

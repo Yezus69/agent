@@ -219,6 +219,8 @@ def run(a):
         stats = env.deadline_stats() if a.mode == "rt" else None
     finally:
         env.close()
+        if hasattr(arm, "close"):
+            arm.close()
     np.savez_compressed(out / "tape.npz", tel=tel, pad=pads, intended=intended, first=firsts, lat=lat, late=late, wall=wall, phase=phase, trial=trial)
     np.savez(out / "frames.npz", jpg=np.frombuffer(b"".join(chunks), np.uint8), off=np.cumsum([0] + [len(c) for c in chunks]),
              body=np.array([w[0] for w in where], np.int16), tick=np.array([w[1] for w in where], np.int32))
@@ -320,7 +322,7 @@ def state(game, tel):
         grp = act & 0x1C0
         parts = dict(no_mario=act == 0, cutscene=grp == 0x100, first_person=act == SM64_FIRST_PERSON, dead=(tel["flags"] & 2) != 0,
                      paused=((tel["flags"] & 1) != 0) if "timer" in tel.dtype.names else np.zeros(tel.shape, bool))
-        valid = np.isin(tel["level"], (16, 9, 6))
+        valid = tel["level"] > 0
         same = np.r_[np.ones((1, tel.shape[1]), bool), tel["level"][1:] == tel["level"][:-1]]
         slow = (act != 0) & (grp == 0xC0)
     else:

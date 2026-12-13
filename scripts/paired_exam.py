@@ -239,7 +239,14 @@ def run(args, live=None):
         meta = dict(ticks=ticks, wall_seconds=elapsed, frame_to_pad_ms=pct, rt=rt, restarts=int(first[1:, sl].sum()))
         write(d / "meta.json", meta)
         print(name, meta)
-    np.save(root / "frames.npy", video)
+    if getattr(args, "compress_frames", False):
+        import zstandard as zstd
+
+        with (root / "frames.npy.zst").open("xb") as file:
+            with zstd.ZstdCompressor(level=1, threads=3, write_checksum=True).stream_writer(file) as stream:
+                np.save(stream, video)
+    else:
+        np.save(root / "frames.npy", video)
 
 
 def digest(path):
@@ -271,6 +278,7 @@ if __name__ == "__main__":
     p.add_argument("--control-arm", help="additional control, defaults to the trained weights")
     p.add_argument("--control-checkpoint", type=Path, help="separate weights for the additional control")
     p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
+    p.add_argument("--compress-frames", action="store_true", help="write lossless frames.npy.zst after the last decision")
     p.add_argument("--cross-goals", action="store_true", help="rotate the tasks of a second copy of the trained arm")
     p.add_argument("--turn-degrees", type=float, nargs="+", help="balanced rotations of each requested stick direction")
     p.add_argument("--turn-ticks", type=int, default=0, help="length of rotation after movement begins")

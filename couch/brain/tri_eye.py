@@ -132,7 +132,7 @@ class TriEye:
         dep_med = dep_grid.flatten(1).median(dim=-1).values[:, None, None]
         dep_std = dep_grid.flatten(1).std(dim=-1).clamp_min(1e-3)[:, None, None]
         dep_n = ((dep_grid - dep_med) / dep_std).clamp(-4.0, 4.0)
-        return {"p": patches, "cls": cls, "depth_raw": dep_grid, "depth_n": dep_n, "x_norm": x_norm}
+        return {"p": patches, "cls": cls, "depth_raw": dep_grid, "depth_hi": dep_raw, "depth_n": dep_n, "x_norm": x_norm}
 
     @torch.no_grad()
     def step(self, frames: np.ndarray, first: np.ndarray | None = None) -> dict[str, torch.Tensor | np.ndarray]:
@@ -144,7 +144,7 @@ class TriEye:
         first_t = torch.as_tensor(first_np, device=self.device, dtype=torch.bool)
 
         st = self.encode_static(frames)
-        p, cls, d_raw, d_n, x_norm = st["p"], st["cls"], st["depth_raw"], st["depth_n"], st["x_norm"]
+        p, cls, d_raw, d_hi, d_n, x_norm = st["p"], st["cls"], st["depth_raw"], st["depth_hi"], st["depth_n"], st["x_norm"]
 
         # Depth spatial gradients (vertical edges = doorways/pillars/fences, horizontal edges = ledges/slopes/drops)
         gx = F.pad(d_n[:, :, 1:] - d_n[:, :, :-1], (0, 1))
@@ -240,17 +240,18 @@ class TriEye:
             vj_pool = torch.zeros(b, 1024, device=self.device, dtype=torch.float16)
             vj_dyn_norm = np.zeros(b, dtype=np.float32)
 
-        # Pure-pixel screen fade detection (solid dark or uniform bright-white transitions; preserves high-contrast white menus!)
+        # Pure-pixel screen fade detection (solid dark or uniform bright-white transitions; preserves high-contrast dark/white menus!)
         sub = frames[:, ::4, ::4].reshape(b, -1).astype(np.float32)
         lum = sub.mean(axis=1)
         fstd = sub.std(axis=1)
-        is_fade = (lum < 26.0) | ((lum > 235.0) & (fstd < 14.0))
+        is_fade = ((lum < 32.0) & (fstd < 18.0)) | ((lum > 232.0) & (fstd < 18.0))
 
         return {
             "p": p,                    # (B, 300, 768) fp16
             "dp": dp,                  # (B, 300, 768) fp16
             "cls": cls,                # (B, 768) fp16
             "depth_raw": d_raw,        # (B, 15, 20) fp32
+            "depth_hi": d_hi,          # (B, H_d, W_d) fp16/fp32 full-res Depth-Anything-V2
             "depth_map": depth_map,    # (B, 4, 15, 20) fp16
             "vj_grid": vj_mot_grid,    # (B, 1024, 8, 8) fp16
             "vj_pool": vj_pool,        # (B, 1024) fp16

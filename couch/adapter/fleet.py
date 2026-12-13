@@ -146,7 +146,7 @@ def _views(fb, tb, ab, db, wb, hb, n, hw):
 
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn, every=0):
     sm64_process.kill_children_with_parent()
-    sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 12) + (os.getpid() + j) % 1000 for j in range(1000)])
+    sm64_process.PORTS = itertools.cycle([20000 + 700 * ((k + os.getppid()) % 36) + (os.getpid() + j) % 700 for j in range(700)])
     frames, telem, acts, dones, want, hold = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
     prefix_cols = cols[:len(factors)]
@@ -154,6 +154,8 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
     full = np.zeros((m, 15), np.int64)
 
     def boot(restarts):
+        if restarts == 0 and k > 0:
+            time.sleep(0.15 * k)
         t0 = time.perf_counter()
         for attempt in range(6):
             try:

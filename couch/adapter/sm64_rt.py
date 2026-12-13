@@ -151,7 +151,15 @@ class RtGame:
         send_ns = time.perf_counter_ns()
         record = RECORD.pack(b"S64R", VERSION, 2, 32, self._seq + 1, stick_x, stick_y, buttons, send_ns)
         try:
-            sent = self.sock.send(record)
+            t_try = time.perf_counter()
+            while True:
+                try:
+                    sent = self.sock.send(record)
+                    break
+                except BlockingIOError:
+                    if time.perf_counter() - t_try > 0.006:
+                        raise
+                    time.sleep(0.0002)
             if sent != len(record):
                 raise Sm64BridgeError(f"partial real-time action send: {sent}/32 bytes")
         except OSError as error:

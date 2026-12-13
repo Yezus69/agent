@@ -84,6 +84,7 @@ brief: |
   - Boos (ghosts) turn see-through and cannot be hit while Mario faces them, and close in when he looks away.
   - Thwomps (stone blocks with faces) rise and slam down; Whomps (stone slabs with faces) fall flat onto Mario.
   - Piranha Plants sleep in place; noise wakes them and they bite and spit fire.
+  - Chain Chomps (giant black iron balls with sharp white teeth tethered to a wooden post by a chain) lunge at Mario from their post; they cannot be picked up — pass safely around the far side of their reach.
   - Bullets, fireballs, flames, rolling and falling objects, strong wind and electricity also hurt.
   - Big enemies and bosses take more than one hit, and some cannot be jumped on; how to beat each one is for the player to find out.
   - Friendly characters never hurt Mario: pink Bob-ombs, the Toads in the castle, and Lakitu, who films Mario as the camera.
@@ -92,7 +93,7 @@ counters:
   coins: progress
   lives: loss
   health: hurt
-action_buttons: [A, B, Z]
+action_buttons: [A, B, Z, C_LEFT, C_RIGHT, C_DOWN, R, START]
 meta_buttons: [START]
 senses:
   dir: runs/core/senses
