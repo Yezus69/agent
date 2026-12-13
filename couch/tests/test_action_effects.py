@@ -157,3 +157,16 @@ def test_tied_outcomes_carry_no_signal_and_lone_win_preserves_diversity():
     assert np.array_equal(result[0], mean) and np.array_equal(result[1], scale)
     revised, spread = update(mean, scale, options, np.arange(4) == 3)
     assert .25 < revised[1] < 1 and (spread > 0).all()
+
+
+def test_interaction_priors_do_not_read_other_columns_or_the_next_row():
+    from scripts.learn_contact import conditions
+
+    x = np.ones((4, 7, 9))
+    x[..., 1] = np.arange(28).reshape(4, 7)
+    logged = np.concatenate([x, np.full((4, 7, 2), -1e4)], axis=2)
+    rules = dict(stop=dict(feature="distance", prefer="low"),
+                 use=dict(feature="distance", prefer="low", actuation="press"))
+    rule = conditions(x, rules, 28, 11)
+    np.testing.assert_array_equal(rule, conditions(logged, rules, 28, 11))
+    assert (rule[:, :, 1] < 0).all() and (rule[:, 1, 7] < 0).all()
