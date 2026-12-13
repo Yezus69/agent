@@ -1,3 +1,19 @@
+# Learning when commands take effect · R1127 · December 13, 2026
+
+**No new star.** The frozen player started the next race 12 times in 16 games from its own one-star practice save. Its predecessor never started. The neighboring control tied it in ordinary starts.
+
+| Race starts at 10 Hz | With compensation | Previous | Copied inputs |
+|---|---:|---:|---:|
+| Ordinary | 8/8 | 0/8 | 8/8 |
+| Mixed initial turns | 4/8 | 0/8 | 0/8 |
+| Nonzero turns within the second group | 3/7 | 0/7 | 0/7 |
+
+[Watch the first nonzero turn that started a race](../runs/lab/Control/20261212/memory/continuity/reaction/turned.mp4) · [Uncut gameplay](../runs/lab/Control/20261212/memory/continuity/reaction/uninterrupted.mp4) · [All assignments](../runs/lab/Control/20261212/memory/continuity/reaction/natural_summary.json)
+
+In paired practice the learner observed the effect of applying a command one rendered frame later. The [new readout](../scripts/learn_response.py) learns to recover successful actions from the preceding image. The [player](../couch/brain/response.py) picks a readout from its first sustained movement and two visual changes. One or more frames intervened throughout timed movement, so always using the new readout might have worked equally well. The difference from copied inputs is inconclusive across both groups (four discordant pairs, two-sided p=0.125).
+
+All 120,000 scheduled decisions met their deadlines. Frame-to-pad median/p95/max for the player were 47.40/50.12/79.98 ms on ordinary starts and 46.31/47.47/111.28 ms with turns. The second group had 7 trained and 16 control observations with age above 100 ms. No teacher ran during play. [Separate retention from blank](../runs/lab/Control/20261212/memory/continuity/reaction/blank_summary.json) had 5/8 vs 3/8 course entries and zero summit conversations or stars for either player. The early policy on blank starts was unchanged. Small differences in frame timing preceded action differences. All 83,200 retention commands met their deadlines.
+
 # Reusing a skill when the game changes · R1126 · December 13, 2026
 
 **Zero new stars and zero course entries in 16 fresh 10 Hz starts per player** from the one-star file. The [transferred player](../couch/brain/transfer.py) got past the changed file selector and [stalled against a corner](../runs/lab/Control/20261212/memory/continuity/clock/natural/late.jpg). The previous player stalled at file selection. The reflected and copied controls also failed. All 160,000 inputs met their deadlines. The transferred player's median/p95/max frame-to-pad times were 44.61/45.67/79.11 ms in eight ordinary games and 44.72/45.80/77.30 ms in eight games with initial turns. One reflected control observation exceeded 100 ms.
