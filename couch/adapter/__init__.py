@@ -1,7 +1,7 @@
 import importlib
 
-GAMES = {"sm64": "couch.adapter.fleet", "doom": "couch.adapter.doom"}
-PLAY = {"sm64": "couch.adapter.sm64_senses", "doom": "couch.adapter.doom_senses"}
+GAMES = {"sm64": "couch.adapter.fleet"}
+PLAY = {"sm64": "couch.adapter.sm64_senses"}
 
 
 def make(game, n, run_dir, seed, **kw):

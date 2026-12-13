@@ -17,12 +17,12 @@ All experimental evidence, checkpoints, saves, films, and failure analyses remai
 
 | Component | Path | Purpose |
 |---|---|---|
-| Game adapters & fleets | [couch/adapter/](couch/adapter/) | Lockstep and real-time (`>= 10 Hz`) pixels-in / pad-out bridges for SM64 and ViZDoom (`H1`, `H4`, `H5`, `H6`) |
-| Game configs & manuals | [couch/configs/](couch/configs/) | Manual-style text briefs and control specs (`sm64.yaml`, `doom.yaml`) |
+| Game adapters & fleets | [couch/adapter/](couch/adapter/) | Lockstep and real-time (`>= 10 Hz`) pixels-in / pad-out bridges for SM64 (`H1`, `H4`, `H5`, `H6`) |
+| Game configs & manuals | [couch/configs/](couch/configs/) | Manual-style text brief and control spec (`sm64.yaml`) |
 | General visual backbone | [couch/brain/tri_eye.py](couch/brain/tri_eye.py), [couch/perception/encoder.py](couch/perception/encoder.py) | CUDA-graphed frozen `DINOv3-B/16` + `Depth-Anything-V2-Small` + optional `V-JEPA 2 ViT-L` (`< 5 ms/tick`, `H2`-clean) |
 | Self-discovered screen indicators | [couch/brain/indicators.py](couch/brain/indicators.py), [scripts/discover_indicators.py](scripts/discover_indicators.py), [scripts/read_indicators.py](scripts/read_indicators.py) | Pure-pixel, game-agnostic discovery and temporal ordering of HUD counters/health meters from raw video |
 | Fast GPU HUD senses | [couch/brain/hud_sense.py](couch/brain/hud_sense.py), [couch/agent/hud.py](couch/agent/hud.py) | Pure-pixel GPU HUD reader wrapper (`< 1.2 ms`) |
-| Frozen RT evaluation & diagnostics | [scripts/gate.py](scripts/gate.py), [scripts/paired_exam.py](scripts/paired_exam.py), [scripts/motion_challenge.py](scripts/motion_challenge.py), [scripts/summit.py](scripts/summit.py), [scripts/doom_eval.py](scripts/doom_eval.py), [scripts/film.py](scripts/film.py) | Sealed 10 Hz real-time exams, matched perturbations, save/star verification, and contact-sheet/video tools |
+| Frozen RT evaluation & diagnostics | [scripts/gate.py](scripts/gate.py), [scripts/paired_exam.py](scripts/paired_exam.py), [scripts/motion_challenge.py](scripts/motion_challenge.py), [scripts/summit.py](scripts/summit.py), [scripts/film.py](scripts/film.py) | Sealed 10 Hz real-time exams, matched perturbations, save/star verification, and contact-sheet/video tools |
 
 ## Tests
 

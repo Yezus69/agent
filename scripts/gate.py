@@ -30,8 +30,7 @@ Z80 = 2 * (1.959964 + 0.841621) ** 2
 # Evaluation-only reading of each game's telemetry. warmup: still ticks after the adapter hands over (R1068);
 # cell / blk / revisit: R1068's cell size and 5-tick blocked displacement, R1069's revisit radius.
 SM64_FIRST_PERSON, SM64_FALL_DAMAGE = 0x0C000227, 1150.0
-EVAL = {"sm64": dict(warmup=15, plane=("x", "z"), up="y", cell=250.0, blk=25.0, revisit=250.0),
-        "doom": dict(warmup=35, plane=("x", "y"), up="z", cell=128.0, blk=20.0, revisit=130.0)}
+EVAL = {"sm64": dict(warmup=15, plane=("x", "z"), up="y", cell=250.0, blk=25.0, revisit=250.0)}
 
 
 class Random:
@@ -87,14 +86,13 @@ def load_arm(spec, ckpt, buttons, allowed, device, seed):
 
 def make_fleet(game, n, sims, seed, rt, gpus, prefix):
     buttons = adapter.game(game).BUTTONS
-    if game == "sm64":
-        if rt:
-            from couch.adapter.sm64_rt import RtFleet
-            return RtFleet(n, sims, seed, gpus=gpus, buttons=buttons, prefix=prefix)
-        from couch.adapter.fleet import make
-        return make(n, sims, seed, shards=min(8, n), buttons=buttons, prefix=prefix, gpus=gpus)
-    from couch.adapter import doom_senses
-    return (doom_senses.DoomRtFleet if rt else doom_senses.DoomPlayFleet)(n, sims, seed, shards=min(8, n))
+    if game != "sm64":
+        raise SystemExit(f"unsupported game: {game}")
+    if rt:
+        from couch.adapter.sm64_rt import RtFleet
+        return RtFleet(n, sims, seed, gpus=gpus, buttons=buttons, prefix=prefix)
+    from couch.adapter.fleet import make
+    return make(n, sims, seed, shards=min(8, n), buttons=buttons, prefix=prefix, gpus=gpus)
 
 
 def allowed_buttons(game, buttons, mask, deny):
@@ -429,7 +427,7 @@ def per_body(meta, tape):
     dmg = tel["damage_taken"] if "damage_taken" in tel.dtype.names else None
     m["try1_onsets"], m["try2_revisits"], m["repeat_blocks"] = repeat_blocks(pad, pos, valid, blk, e["revisit"], dmg)
     m["try1_onsets_land"], m["try2_revisits_land"], m["repeat_blocks_land"] = repeat_blocks(pad, pos, valid, blk_l, e["revisit"], dmg)
-    m |= sm64_events(tel, st) if game == "sm64" else doom_events(tel, st)
+    m |= sm64_events(tel, st)
     return m
 
 
@@ -454,20 +452,6 @@ def sm64_events(tel, st):
                 health_loss=loss.sum(0), health_loss_dry=(loss & ~sub[1:] & ~sub[:-1]).sum(0), wedges_lost=np.where(loss, wedges[:-1] - wedges[1:], 0).sum(0),
                 deaths=(dead[1:] & ~dead[:-1]).sum(0), level_changes=change.sum(0), castle_entries=(change & (lv[1:] == 6)).sum(0),
                 stars=np.maximum(0, np.diff(tel["stars"].astype(np.int64), axis=0)).sum(0))
-
-
-def doom_events(tel, st):
-    same = st["same"]
-    alive = tel["dead"] == 0
-    life = same[1:] & alive[1:] & alive[:-1]
-    hp, ar, wp, am = (tel[k].astype(np.int64) for k in ("health", "armor", "weapon", "ammo"))
-    picked = life & ((hp[1:] > hp[:-1]) | (ar[1:] > ar[:-1]) | ((wp[1:] == wp[:-1]) & (am[1:] > am[:-1])))
-    match = np.r_[np.ones((1, tel.shape[1]), bool), tel["match"][1:] == tel["match"][:-1]]
-    frag = inc(tel["frags"], match)
-    dmg = np.maximum(0, inc(tel["damage_taken"], match))
-    return dict(damage_events=(dmg > 0).sum(0), damage_amount=dmg.sum(0), deaths=np.maximum(0, inc(tel["deaths"], match)).sum(0), pickups=picked.sum(0),
-                hits=np.maximum(0, inc(tel["hits"], match)).sum(0), hits_taken=np.maximum(0, inc(tel["hits_taken"], match)).sum(0),
-                frags=np.maximum(0, frag).sum(0), suicides=np.maximum(0, -frag).sum(0), kills=np.maximum(0, inc(tel["kills"], match)).sum(0))
 
 
 def homing(meta, tape, radii=(0.5, 1.0, 2.0), ts=(30, 60, 100), away=1.0):
