@@ -34,6 +34,34 @@ def locate(codes, xy, box, model, patch):
     return mean + model["offset"] * (variance + 1/(12*xy.shape[0]**2)).sqrt()
 
 
+def detectors(skill, device):
+    sensors = []
+    for name in ("self", "item"):
+        model = Locator()
+        model.load_state_dict(skill["references"][name]["net"])
+        sensors.append(model.to(device).eval())
+    return sensors
+
+
+def track(grid, rgb, skill, sensors, axes, available):
+    (body, vis), (item, score) = (net.locate(grid) for net in sensors)
+    refs = skill["references"]
+    visible = available & (vis >= refs["self"]["threshold"]) & (score >= refs["item"]["threshold"])
+    xy, codes = coordinates(rgb), color_code(rgb)
+    a, b = (locate(codes, xy, box, model, 1/grid.shape[2])
+            for box, model in zip((body, item), skill["colors"], strict=True))
+    scale = (body[:, 2:4] - body[:, :2]).norm(dim=-1, keepdim=True).clamp_min(1/max(grid.shape[1:3]))
+    return (b-a) * axes / scale, visible
+
+
+def steer(displacement, recent, directions, reflect=False):
+    speed = displacement.norm(dim=1, keepdim=True).clamp_max(1)
+    aim = F.normalize(displacement, dim=1) * speed * recent.amax(1, keepdim=True)
+    if reflect:
+        aim[:, 0] *= -1
+    return (aim[:, None] - directions[None, :, :2]).square().sum(-1).argmin(1)
+
+
 class PursuitArm(InteractionArm):
     recurrent = InteractionArm.recurrent + (
         "coupling", "tried", "opportunity", "pursuing", "displacement", "recent", "pressed",
@@ -42,11 +70,7 @@ class PursuitArm(InteractionArm):
     def __init__(self, ckpt, buttons, allowed, device, seed=0):
         super().__init__(ckpt, buttons, allowed, device, seed)
         self.transfer = self.nav["pursue"]
-        self.references = []
-        for name in ("self", "item"):
-            locator = Locator()
-            locator.load_state_dict(self.transfer["references"][name]["net"])
-            self.references.append(locator.to(device).eval())
+        self.references = detectors(self.transfer, device)
         self.contact = buttons.index(self.transfer["response"]) + 1
         if not allowed[self.contact-1]:
             raise ValueError("unavailable response")
@@ -84,25 +108,15 @@ class PursuitArm(InteractionArm):
         notify = transfer["notice"]
         arrived = classify(self.last_view, notify) >= notify["threshold"]
         self.opportunity = (self.opportunity & ~first) | (self.seen_message & arrived)
-        grid = patches(view)
-        (body, vis), (item, score) = (net.locate(grid) for net in self.references)
-        observed = (self.opportunity & (vis >= transfer["references"]["self"]["threshold"])
-                    & (score >= transfer["references"]["item"]["threshold"]))
         rgb = ((view["x_norm"] * self.vision.std + self.vision.mean)*255).round().clamp(0, 255).permute(0, 2, 3, 1)
-        xy, codes = coordinates(rgb), color_code(rgb)
-        a, b = (locate(codes, xy, box, model, 1/grid.shape[2])
-                for box, model in zip((body, item), transfer["colors"], strict=True))
-        scale = (body[:, 2:4] - body[:, :2]).norm(dim=-1, keepdim=True).clamp_min(1/max(grid.shape[1:3]))
-        delta = (b-a) * self.task["axes"] / scale
+        delta, observed = track(patches(view), rgb, transfer, self.references, self.task["axes"], self.opportunity)
         self.displacement = torch.where(observed[:, None], delta, self.displacement)
         self.recent.masked_fill_(first[:, None], 0)
         self.recent = torch.roll(self.recent, -1, 1)
         self.recent[:, -1] = observed.float()
         self.pursuing = (self.pursuing & ~first) | observed
         active = self.pursuing & (classify(self.last_view, self.nav["notice"]) < self.task["text"])
-        speed = self.displacement.norm(dim=-1, keepdim=True).clamp_max(1)
-        aim = F.normalize(self.displacement, dim=1) * speed * self.recent.amax(1, keepdim=True)
-        move = (aim[:, None] - self.motion.direction[None, :, :2]).square().sum(-1).argmin(1)
+        move = steer(self.displacement, self.recent, self.motion.direction)
         pad.masked_fill_(active[:, None], 0)
         pad[:, 0] = torch.where(active, move.byte(), pad[:, 0])
         close = active & observed & (delta.norm(dim=-1) <= transfer["radius"])

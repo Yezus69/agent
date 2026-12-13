@@ -76,7 +76,7 @@ def augment(images, marks, seed=8511):
 
 
 @torch.no_grad()
-def change(eye, images, outcomes):
+def change(eye, images, outcomes, *, require_support=False):
     codes = []
     for batch in torch.cat([images, images.flip(2)]).split(eye.bs):
         view = eye.encode_static(batch.numpy())
@@ -90,13 +90,11 @@ def change(eye, images, outcomes):
     high, low = value[y].min().item(), value[~y].max().item()
     if high <= low:
         raise ValueError("change of objective is ambiguous")
-    model["threshold"] = (high+low)/2
+    model["threshold"] = high if require_support else (high+low)/2
     return {k: v.cpu() if torch.is_tensor(v) else v for k, v in model.items()}
 
 
-def learn(eye, data, memory):
-    notice = change(eye, *data["cue"])
-    carry = calibrate(data["controls"], memory)
+def fit_contacts(eye, data, *, exclude_previous=False):
     references, colors = {}, []
     for name in ("self", "item"):
         rgb, marks = data[name]
@@ -106,11 +104,21 @@ def learn(eye, data, memory):
         with torch.no_grad():
             _, value = net.locate(features(eye, frames))
             hit = torch.tensor([bool(row) for row in marks], device=value.device)
-            threshold = (value[hit].median()+value[~hit].median())*.5 if not hit.all() else value.min()
+            threshold = value.min()
+            if not hit.all():
+                negative = value[~hit].max() if exclude_previous else value[~hit].median()
+                threshold = (value[hit].median()+negative)*.5
         references[name] = dict(net=net.cpu().state_dict(), threshold=float(threshold))
+    return dict(references=references, colors=colors)
+
+
+def learn(eye, data, memory):
+    notice = change(eye, *data["cue"])
+    carry = calibrate(data["controls"], memory)
+    contacts = fit_contacts(eye, data)
     distance = data["distances"].numpy()
     mixture = GaussianMixture(n_components=2, random_state=331).fit(np.log1p(distance[:, None]))
-    return dict(notice=notice, carry=carry, references=references, colors=colors,
+    return dict(notice=notice, carry=carry, **contacts,
                 radius=float(np.expm1(mixture.means_.mean())), **data["action"])
 
 

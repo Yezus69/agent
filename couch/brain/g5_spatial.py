@@ -126,10 +126,10 @@ def select_corridor_waypoint(p_t: torch.Tensor, wp_p: torch.Tensor, rejoin_thr: 
 class G5SpatialArm(PulseArm):
     """Frozen real-time visual-corridor DINOv3+Depth player compatible with paired_exam.py and g5_recover.py."""
 
-    def __init__(self, ckpt, buttons, allowed, device, seed=0):
+    def __init__(self, ckpt, buttons, allowed, device, seed=0, *, head="g5_spatial"):
         super().__init__(ckpt, buttons, allowed, device, seed)
         data = torch.load(ckpt, map_location="cpu", weights_only=True)
-        cfg = data["g5_spatial"]
+        cfg = data[head]
         self.seq_len = int(cfg.get("seq_len", 8))
         self.rejoin_thr = float(cfg.get("rejoin_thr", 0.68))
         self.commands = cfg["commands"].numpy()

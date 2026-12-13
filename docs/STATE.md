@@ -1,3 +1,11 @@
+# Reusing a skill when the game changes · R1126 · December 13, 2026
+
+**Zero new stars and zero course entries in 16 fresh 10 Hz starts per player** from the one-star file. The [transferred player](../couch/brain/transfer.py) got past the changed file selector and [stalled against a corner](../runs/lab/Control/20261212/memory/continuity/clock/natural/late.jpg). The previous player stalled at file selection. The reflected and copied controls also failed. All 160,000 inputs met their deadlines. The transferred player's median/p95/max frame-to-pad times were 44.61/45.67/79.11 ms in eight ordinary games and 44.72/45.80/77.30 ms in eight games with initial turns. One reflected control observation exceeded 100 ms.
+
+In practice, the [learner](../scripts/learn_transfer.py) tested when input started affecting the scene, recognized a new opportunity, and tested a teacher's proposed button against withholding it. Omitting it elicited the message earlier on average, with 11/12 successes in both arms. The new challenge started in unpaced practice. From blank power-on both players still entered the course 8/8, initiated a summit conversation and [threw the opponent](../runs/lab/Control/20261212/memory/continuity/clock/blank_retry/lift.jpg) in 1/8 and earned zero stars. The first blank group had restarts and late decisions. The prespecified retry had zero misses in 83,200 actions.
+
+[All matched outcomes](../runs/lab/Control/20261212/memory/continuity/clock/natural_summary.json) · [Retention](../runs/lab/Control/20261212/memory/continuity/clock/blank_retry_summary.json) · [Costs and refit](../runs/lab/Control/20261212/memory/ORIGIN.md)
+
 # Learning a pickup from a new visual event · R1125 · December 13, 2026
 
 **The saved practice star did not transfer to the primary 10 Hz comparison.**
