@@ -367,6 +367,32 @@ def _map_coach_win_tick(verdict: dict[str, Any], num_ticks: int) -> int:
     return f_win - 1
 
 
+def _apply_monotone_progress_rewards(
+    rewards: np.ndarray,
+    prog_curve: Sequence[float] | None,
+    cap_prog: float,
+    scale: float = 0.3,
+    min_prog: float = 0.15,
+) -> None:
+    t_len = len(rewards)
+    cap = float(np.clip(cap_prog, 0.0, 1.0))
+    if t_len == 0 or cap < min_prog:
+        return
+    if prog_curve is not None and len(prog_curve) > 1:
+        raw = np.clip(np.asarray(prog_curve[1 : t_len + 1], dtype=np.float32), 0.0, 1.0)
+        peak_raw = float(raw.max()) if raw.size else 0.0
+        if peak_raw > 1e-4:
+            scaled = np.minimum(cap, raw * (cap / peak_raw))
+            rmax = np.maximum.accumulate(scaled)
+            deltas = np.diff(rmax, prepend=0.0)
+            total_bonus = min(0.29, scale * cap)
+            s_del = float(deltas.sum())
+            if s_del > 1e-6:
+                rewards[: len(deltas)] += (deltas * (total_bonus / s_del)).astype(np.float32)
+                return
+    rewards[t_len - 1] += float(min(0.29, scale * cap))
+
+
 def build_episode_rewards(
     ep: EpisodeRecord,
     step_cost: float = 0.005,
@@ -380,6 +406,7 @@ def build_episode_rewards(
         ep.rewards, ep.done_eff, ep.active_len = rewards, done_eff, 0
         return rewards, done_eff, 0
 
+    prog_curve = ep.judge_net_score.get("prog_curve") if ep.judge_net_score is not None else None
     if ep.judge_verdict is not None:
         verdict = ep.judge_verdict
         if int(verdict.get("success", 0)) == 1:
@@ -391,8 +418,7 @@ def build_episode_rewards(
         else:
             rewards[:] = -float(step_cost)
             prog = float(np.clip(verdict.get("progress", 0.0), 0.0, 1.0))
-            if prog >= 0.15:
-                rewards[t_len - 1] += float(min(0.29, 0.3 * prog))
+            _apply_monotone_progress_rewards(rewards, prog_curve, prog, scale=0.3, min_prog=0.15)
             active_len = t_len
     elif ep.source == "ownplay" and ep.judge_net_score is not None:
         score = ep.judge_net_score
@@ -423,8 +449,7 @@ def build_episode_rewards(
         else:
             rewards[:] = -float(step_cost)
             max_prog = float(np.clip(score.get("max_prog", 0.0), 0.0, 1.0))
-            if max_prog >= 0.15:
-                rewards[t_len - 1] += float(0.25 * max_prog)
+            _apply_monotone_progress_rewards(rewards, prog_curve, max_prog, scale=0.25, min_prog=0.15)
             active_len = t_len
     else:
         rewards[:] = -float(step_cost)
