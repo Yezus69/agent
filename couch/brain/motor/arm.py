@@ -14,6 +14,7 @@ Supports three clean evaluation modes from the exact same frozen checkpoint:
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from couch.adapter.base import STICK
+from couch.brain.local_map3d import LocalSpatialMap3D, TraversabilityNet3D, load_traversability_net
 from couch.brain.motor.body_schema import stick_vec
 from couch.brain.motor.dynamics import ActionEffect3DNet
 from couch.brain.motor.policy import MotorPolicy3D
@@ -92,6 +94,9 @@ class Gate1MotorArm:
         prior_weight: float = 0.25,
         btn_thr: float = 0.48,
         eye: SpatialEye3D | None = None,
+        use_local_map: bool = False,
+        trav_ckpt: str | None = None,
+        enable_cam_align: bool = False,
     ):
         self.buttons = tuple(buttons)
         self.nb = len(self.buttons)
@@ -102,6 +107,8 @@ class Gate1MotorArm:
         self.planner_mode = str(planner_mode)
         self.prior_weight = float(prior_weight)
         self.btn_thr = float(btn_thr)
+        self.use_local_map = bool(use_local_map)
+        self.enable_cam_align = bool(enable_cam_align)
         self.rng = np.random.default_rng(self.seed + 313)
 
         # Shared SpatialEye3D backbones (1 instance of GPU weights; per-body temporal state swapped cleanly)
@@ -130,9 +137,23 @@ class Gate1MotorArm:
             self.ckpt_meta = {}
             self._init_avatar_proto = None
 
+        self.trav_net: TraversabilityNet3D | None = None
+        if self.use_local_map:
+            if trav_ckpt is None:
+                cand_t = (
+                    Path(__file__).resolve().parents[3]
+                    / "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt"
+                )
+                if cand_t.is_file():
+                    trav_ckpt = str(cand_t)
+            if trav_ckpt is not None and Path(trav_ckpt).is_file():
+                self.trav_net, _ = load_traversability_net(trav_ckpt, device=self.device)
+
         self.n = 1
         self._body_eye_states: list[dict] = []
         self._trackers: list[TargetTracker3D] = []
+        self._local_maps: list[LocalSpatialMap3D | None] = []
+        self._cam_align_cd: list[int] = []
         self._h: torch.Tensor | None = None
         self._prev_pad: np.ndarray | None = None
         self._last_states: list[SpatialState3D | None] = []
@@ -160,6 +181,10 @@ class Gate1MotorArm:
             self.eye.set_avatar_prototype(*self._init_avatar_proto)
         self._body_eye_states[i] = self._snapshot_eye()
         self._trackers[i].reset()
+        if self._local_maps and self._local_maps[i] is not None:
+            self._local_maps[i].reset()
+        if self._cam_align_cd:
+            self._cam_align_cd[i] = 0
         self._prev_pad[i] = 0
         self._prev_pad[i, 0] = STICK["center"]
         if self._h is not None:
@@ -172,6 +197,8 @@ class Gate1MotorArm:
         self.n = int(n)
         self._body_eye_states = [None] * self.n
         self._trackers = [TargetTracker3D() for _ in range(self.n)]
+        self._local_maps = [LocalSpatialMap3D() if self.use_local_map else None for _ in range(self.n)]
+        self._cam_align_cd = [0] * self.n
         self._h = torch.zeros((1, self.n, self.policy.hidden), device=self.device, dtype=torch.float32)
         self._prev_pad = np.zeros((self.n, 1 + self.nb), dtype=np.uint8)
         self._prev_pad[:, 0] = STICK["center"]
@@ -212,6 +239,8 @@ class Gate1MotorArm:
             hs = self.dynamics.encode_scene(g_t, d_dyn, e_t)
             a0 = torch.zeros((1, self.dynamics.horizon, self.dynamics.act_dim), device=self.device)
             self.dynamics.rollout(hs, a0)
+            if self.trav_net is not None:
+                self.trav_net.predict_probs(st0, self.device)
             self._models_warmed = True
         torch.cuda.synchronize(self.device)
 
@@ -230,8 +259,16 @@ class Gate1MotorArm:
             uv_i = None if uv is None else (uv[i] if np.asarray(uv).ndim == 2 else uv)
             r3_i = None if rel_3d is None else (rel_3d[i] if np.asarray(rel_3d).ndim == 2 else rel_3d)
             par_i = 0.0 if param is None else (float(param[i]) if np.ndim(param) > 0 else float(param))
-            tw_i = None if target_world is None else (target_world[i] if np.asarray(target_world).ndim == 2 else target_world)
-            tf_i = None if target_feat is None else (target_feat[i] if np.asarray(target_feat).ndim == 2 else target_feat)
+            tw_i = (
+                None
+                if target_world is None
+                else (target_world[i] if np.asarray(target_world).ndim == 2 else target_world)
+            )
+            tf_i = (
+                None
+                if target_feat is None
+                else (target_feat[i] if np.asarray(target_feat).ndim == 2 else target_feat)
+            )
             self._trackers[i].set_intent(
                 mode, uv=uv_i, rel_3d=r3_i, param=par_i, st=self._last_states[i], target_world=tw_i, target_feat=tf_i
             )
@@ -251,10 +288,16 @@ class Gate1MotorArm:
         interact_btn: int = -1,
         confirm_btn: int = -1,
         in_fluid: bool = False,
+        local_map: LocalSpatialMap3D | None = None,
+        enable_cam_align: bool | None = None,
     ) -> tuple[np.ndarray, dict]:
         """Compute 10 Hz motor pad for body i given an already-computed SpatialState3D (zero duplicate vision!)."""
         self._last_states[i] = st
-        intent = self._trackers[i].observe(st)
+        lmap = local_map if local_map is not None else (self._local_maps[i] if self._local_maps else None)
+        if local_map is None and lmap is not None:
+            p_haz, p_blk = self.trav_net.predict_probs(st, self.device) if self.trav_net is not None else (None, None)
+            lmap.update(st, trav_haz_15x20=p_haz, trav_blk_15x20=p_blk, prev_pad=self._prev_pad[i])
+        intent = self._trackers[i].observe(st, local_map=lmap)
         intent["mode"] = self._trackers[i].mode
         self._last_intents[i] = intent
 
@@ -327,6 +370,28 @@ class Gate1MotorArm:
                 )
             self._last_plan_info[i] = pinfo
 
+        # Gate 3 Active Camera Alignment: when navigating around a corner or toward an off-FOV geodesic
+        # sub-waypoint (|bearing| > 68 deg), gently pulse discovered camera yaw button on rising edge!
+        do_cam_align = self.enable_cam_align if enable_cam_align is None else bool(enable_cam_align)
+        if self._cam_align_cd[i] > 0:
+            self._cam_align_cd[i] -= 1
+        if (
+            do_cam_align
+            and not in_fluid
+            and intent["mode"] in ("goto", "enter", "interact")
+            and st.ego_airborne_prob < 0.35
+            and self._cam_align_cd[i] <= 0
+        ):
+            turn_deg = float(intent.get("turn_angle_deg", 0.0))
+            d_xz = math.hypot(float(intent["rel_grav"][0]), float(intent["rel_grav"][2]))
+            if d_xz > 2.6 and (not intent.get("in_view", True)) and abs(turn_deg) > 80.0:
+                cr = int(self.dynamics.disc_cam_right_btn.item())
+                cl = int(self.dynamics.disc_cam_left_btn.item())
+                cb = cr if turn_deg > 0 else cl
+                if 0 <= cb < self.nb and self.allowed[cb] and self._prev_pad[i, 1 + cb] == 0:
+                    chosen[1 + cb] = 1
+                    self._cam_align_cd[i] = 5
+
         chosen[1:] = (chosen[1:] & self.allowed.astype(np.uint8))
         self._prev_pad[i] = chosen
         return chosen, intent
@@ -374,4 +439,14 @@ class Gate1MpcArm(Gate1MotorArm):
 class Gate1HybridArm(Gate1MotorArm):
     def __init__(self, **kw):
         kw.setdefault("planner_mode", "hybrid")
+        super().__init__(**kw)
+
+
+class Gate2NavArm(Gate1MotorArm):
+    """Gate 2 + Gate 3 Embodied Arm: persistent LocalSpatialMap3D geodesic routing + active camera alignment."""
+
+    def __init__(self, **kw):
+        kw.setdefault("planner_mode", "hybrid")
+        kw.setdefault("use_local_map", True)
+        kw.setdefault("enable_cam_align", True)
         super().__init__(**kw)

@@ -158,7 +158,11 @@ def build_goal_tensors(
             dv = (_GRID_V - float(v_p)) / 0.13
             canvas[0] = np.exp(-0.5 * (du * du + dv * dv))
 
-    if pts_15x20 is not None and ego_feet_grav is not None and mode in ("goto", "orbit", "recover", "enter", "interact"):
+    if (
+        pts_15x20 is not None
+        and ego_feet_grav is not None
+        and mode in ("goto", "orbit", "recover", "enter", "interact")
+    ):
         p_tgt = ego_feet_grav.astype(np.float32) + g
         diff = pts_15x20 - p_tgt[:, None, None]  # (3, 15, 20)
         d2 = (diff * diff).sum(axis=0)
@@ -327,7 +331,7 @@ class TargetTracker3D:
                 self._prev_orbit_ang = math.atan2(float(st.ego_pos_world[0] - self.target_world[0]),
                                                   float(st.ego_pos_world[2] - self.target_world[2]))
 
-    def observe(self, st: SpatialState3D) -> dict:
+    def observe(self, st: SpatialState3D, local_map=None) -> dict:
         """Update 3D tracking on new SpatialState3D and emit standardized goal tensors & physical state."""
         if st.is_fade:
             canvas, gvec = build_goal_tensors(self.mode, np.zeros(3, dtype=np.float32))
@@ -344,6 +348,10 @@ class TargetTracker3D:
                 proj_uvz=(0.5, 0.5, -1.0),
                 in_view=False,
                 arrived=False,
+                needs_jump=False,
+                detour_ratio=1.0,
+                los_clear=True,
+                turn_angle_deg=0.0,
             )
 
         if self._pending is not None:
@@ -447,8 +455,8 @@ class TargetTracker3D:
                 arrived = (self.ticks_in_intent >= 15) and (st.blocked_score < 0.35)
             elif self.mode == "enter":
                 rel_grav = raw_rel
-                dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
-                arrived = bool(st.scene_cut) or (dist_xz < 0.75 and abs(float(rel_grav[1])) < 0.65 and self.ticks_in_intent >= 10)
+                # Never declare early arrival before an actual scene_cut when entering a door/portal/painting!
+                arrived = bool(st.scene_cut)
             elif self.mode == "interact":
                 rel_grav = raw_rel
                 dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
@@ -457,6 +465,49 @@ class TargetTracker3D:
                 rel_grav = raw_rel
                 dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
                 arrived = dist_xz < 1.0 and abs(float(rel_grav[1])) < 0.75
+
+            # Gate 2 Geodesic Obstacle Routing: when a persistent LocalSpatialMap3D detects a barrier,
+            # fence, tree, moat, or cliff along the straight ray, replace immediate motor target with the
+            # unobstructed 2.5-3.2m geodesic sub-waypoint curving cleanly around the obstacle!
+            needs_jump = False
+            detour_ratio = 1.0
+            los_clear = True
+            is_detour_wp = False
+            turn_angle_deg = 0.0
+            raw_dist_xz = math.hypot(float(raw_rel[0]), float(raw_rel[2]))
+            use_detour_map = (
+                local_map is not None
+                and self.target_world is not None
+                and (
+                    (self.mode in ("goto", "interact") and raw_dist_xz > 1.6)
+                    or (self.mode == "enter" and raw_dist_xz > 3.5)
+                )
+            )
+            if use_detour_map:
+                q = local_map.query_target(
+                    st,
+                    self.target_world,
+                    allow_wall_endpoint=(self.mode in ("enter", "interact")),
+                    lookahead_m=3.2,
+                )
+                needs_jump = bool(q["needs_jump"])
+                detour_ratio = float(q["detour_ratio"])
+                los_clear = bool(q["los_clear"])
+                turn_angle_deg = float(q["turn_angle_deg"])
+                if not los_clear or detour_ratio > 1.25:
+                    rel_grav = q["waypoint_rel_grav"]
+                    proj_uvz = project_grav_to_uv(st, feet + rel_grav)
+                    is_detour_wp = raw_dist_xz > 3.2
+            elif self.mode in ("goto", "enter", "interact"):
+                d_r = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
+                turn_angle_deg = math.degrees(math.atan2(float(rel_grav[0]), float(rel_grav[2]))) if d_r > 0.25 else 0.0
+
+        if self.mode in ("look", "confirm"):
+            needs_jump = False
+            detour_ratio = 1.0
+            los_clear = True
+            is_detour_wp = False
+            turn_angle_deg = 0.0
 
         canvas, goal_vec = build_goal_tensors(
             mode=self.mode,
@@ -483,4 +534,9 @@ class TargetTracker3D:
             proj_uvz=proj_uvz,
             in_view=in_view,
             arrived=arrived,
+            needs_jump=needs_jump,
+            detour_ratio=detour_ratio,
+            los_clear=los_clear,
+            is_detour_wp=is_detour_wp,
+            turn_angle_deg=turn_angle_deg,
         )

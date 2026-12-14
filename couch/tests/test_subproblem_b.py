@@ -125,7 +125,7 @@ def test_subgoal_brain_gradients_osband_epistemic_separation_and_roundtrip(tmp_p
     y_q = torch.tensor([[2.5, -1.0, -1.0, -1.0]])
     y_mode = torch.tensor([[1, 0, 0, 0]])
 
-    for step in range(80):
+    for step in range(120):
         out = net(g_in, d_in, c_in, cf_in, uv_in)
         loss = (
             F.binary_cross_entropy_with_logits(out["prog_logits"], y_prog[:, None, :].expand(-1, 5, -1))

@@ -5,6 +5,7 @@ from couch.brain.motor.arm import (
     Gate1MotorArm,
     Gate1MpcArm,
     Gate1PolicyArm,
+    Gate2NavArm,
     load_gate1_checkpoint,
     save_gate1_checkpoint,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "Gate1MotorArm",
     "Gate1MpcArm",
     "Gate1PolicyArm",
+    "Gate2NavArm",
     "HORIZON",
     "MotorPolicy3D",
     "SensorimotorAvatarDiscovery",

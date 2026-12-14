@@ -25,15 +25,15 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from couch.adapter.base import STICK
-from couch.adapter.fleet import make as make_fleet
-from couch.adapter.sm64_senses import ACTION_MASK, BUTTONS, META_MASK
-from couch.brain.motor.arm import load_gate1_checkpoint, save_gate1_checkpoint
-from couch.brain.motor.body_schema import discover_control_effects, stick_vecs_batch
-from couch.brain.motor.dynamics import HORIZON, ActionEffect3DNet
-from couch.brain.motor.policy import MotorPolicy3D
-from couch.brain.motor.tracker3d import EGO_DIM, GRID_H, GRID_W, extract_ego_vec
-from couch.brain.subgoal_brain import (
+from couch.adapter.base import STICK  # noqa: E402
+from couch.adapter.fleet import make as make_fleet  # noqa: E402
+from couch.adapter.sm64_senses import ACTION_MASK, BUTTONS, META_MASK  # noqa: E402
+from couch.brain.motor.arm import load_gate1_checkpoint, save_gate1_checkpoint  # noqa: E402
+from couch.brain.motor.body_schema import discover_control_effects, stick_vecs_batch  # noqa: E402
+from couch.brain.motor.dynamics import HORIZON, ActionEffect3DNet  # noqa: E402
+from couch.brain.motor.policy import MotorPolicy3D  # noqa: E402
+from couch.brain.motor.tracker3d import EGO_DIM, GRID_H, GRID_W, extract_ego_vec  # noqa: E402
+from couch.brain.subgoal_brain import (  # noqa: E402
     CAND_DIM,
     EXEC_MODE_IDX,
     EmbodiedBrainArm,
@@ -41,12 +41,11 @@ from couch.brain.subgoal_brain import (
     load_subgoal_brain,
     save_subgoal_brain,
 )
-from scripts.train_gate1 import (
+from scripts.train_gate1 import (  # noqa: E402
     build_hindsight_index,
     load_encoded_episodes,
     train_policy_model,
 )
-
 
 _REASON_REWARD_CANON = dict(
     objective_gain=4.0,
@@ -111,6 +110,7 @@ def _collect_worker(
     arm = EmbodiedBrainArm(
         motor_ckpt=args_d["motor_ckpt"],
         brain_ckpt=args_d["brain_ckpt"],
+        trav_ckpt=args_d.get("trav_ckpt"),
         buttons=BUTTONS,
         allowed=keep,
         device=device,
@@ -311,7 +311,7 @@ def _collect_worker(
 
 
 def build_edge_aware_dynamics_windows(eps: list[dict], ep_indices: list[int], H: int = HORIZON) -> dict:
-    """Pre-index H-tick windows with explicit rising-edge button features `btn_t * (1 - btn_{t-1})` and pure-pixel hazard."""
+    """Pre-index H-tick windows with rising-edge button features `btn_t * (1 - btn_{t-1})` and pure-pixel hazard."""
     idx_list, cum_dpos_list, cum_dyaw_list, cum_dpit_list = [], [], [], []
     ego_h_list, blk_list, spd_list, haz_list, haz_valid_list, is_haz_trans_list, act_seq_list = (
         [],
@@ -448,8 +448,12 @@ def train_subgoal_brain(
 
     if init_brain_ckpt and Path(init_brain_ckpt).is_file():
         net, _ = load_subgoal_brain(init_brain_ckpt, device=device)
+        if net.cand_dim != CAND_DIM:
+            net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM).to(device)
+            pca_d = np.load(pca_path)
+            net.copy_pca_from(torch.from_numpy(pca_d["pca_mean"]), torch.from_numpy(pca_d["pca_proj"]))
     else:
-        net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128).to(device)
+        net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM).to(device)
         pca_d = np.load(pca_path)
         net.copy_pca_from(torch.from_numpy(pca_d["pca_mean"]), torch.from_numpy(pca_d["pca_proj"]))
 
@@ -476,8 +480,12 @@ def train_subgoal_brain(
         y_q = np.zeros(B, dtype=np.float32)
         y_mode = np.zeros(B, dtype=np.int64)
         for bi, s in enumerate(samples):
-            nc = len(s["cand_feats"])
-            cf[bi, :nc] = s["cand_feats"]
+            c_arr = np.asarray(s["cand_feats"], dtype=np.float32)
+            nc = len(c_arr)
+            if c_arr.shape[-1] == 40 and CAND_DIM == 44:
+                pad4 = np.broadcast_to(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), (nc, 4))
+                c_arr = np.concatenate([c_arr[:, :18], pad4, c_arr[:, 18:]], axis=-1)
+            cf[bi, :nc, : c_arr.shape[-1]] = c_arr[:, :CAND_DIM]
             uv[bi, :nc] = s["cand_uv"]
             valid_c[bi, :nc] = True
             chosen[bi] = min(int(s["chosen_idx"]), nc - 1)
@@ -578,9 +586,11 @@ def train_subgoal_brain(
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
         if step % 400 == 0 or step == steps:
+            dt_s = time.perf_counter() - t0
             print(
                 f"  [Brain step {step:4d}/{steps}] loss={loss.item():.4f} val={best_val_loss:.4f}@{best_step} "
-                f"q={l_q.item():.4f} prog={l_prog.item():.4f} fail={l_fail.item():.4f} rank={l_rank.item():.4f} ({time.perf_counter() - t0:.1f}s)",
+                f"q={l_q.item():.4f} prog={l_prog.item():.4f} fail={l_fail.item():.4f} "
+                f"rank={l_rank.item():.4f} ({dt_s:.1f}s)",
                 flush=True,
             )
 
@@ -883,6 +893,7 @@ def main():
     p.add_argument("--motor-ckpt", required=True)
     p.add_argument("--pca-path", required=True)
     p.add_argument("--brain-ckpt", default=None)
+    p.add_argument("--trav-ckpt", default=None)
     p.add_argument("--extra-sg-dirs", default="")
     p.add_argument("--extra-enc-dirs", default="")
     p.add_argument("--episodes", type=int, default=8)

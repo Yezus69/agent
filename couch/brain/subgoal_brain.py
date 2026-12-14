@@ -34,13 +34,15 @@ from PIL import Image, ImageDraw, ImageFont
 
 from couch.adapter.base import STICK
 from couch.brain.dynamic_actors import DynamicActorTracker3D
+from couch.brain.local_map3d import LocalSpatialMap3D, TraversabilityNet3D, load_traversability_net
 from couch.brain.motor.arm import Gate1MotorArm
-from couch.brain.motor.tracker3d import EGO_DIM, GRID_H, GRID_W, extract_ego_vec
-from couch.brain.spatial3d import SpatialEye3D, SpatialState3D
+from couch.brain.motor.tracker3d import EGO_DIM, GRID_H, GRID_W, _lift_uv_to_grav, extract_ego_vec
+from couch.brain.spatial3d import SpatialEye3D, SpatialState3D, grav_to_world, world_to_grav
 from couch.brain.spatial_memory import (
     Candidate3D,
     ModalAndCausalMonitor,
     SpatialMemory3D,
+    _patch_at_uv,
     extract_3d_affordances,
     verify_subgoal_outcome,
 )
@@ -48,7 +50,7 @@ from couch.configs import load as load_cfg
 
 CTX_DIM = 8
 EGO_CTX_DIM = EGO_DIM + CTX_DIM  # 24
-CAND_DIM = 40
+CAND_DIM = 44
 EXEC_MODES = ("goto", "enter", "interact")
 EXEC_MODE_IDX = {m: i for i, m in enumerate(EXEC_MODES)}
 
@@ -88,12 +90,14 @@ class SubgoalBrainNet(nn.Module):
         k_ens: int = 5,
         prior_scale: float = 0.45,
         hidden: int = 128,
+        cand_dim: int = CAND_DIM,
     ):
         super().__init__()
         self.dino_dim = int(dino_dim)
         self.k_ens = int(k_ens)
         self.prior_scale = float(prior_scale)
         self.hidden = int(hidden)
+        self.cand_dim = int(cand_dim)
 
         self.register_buffer("pca_mean", torch.zeros(768))
         self.register_buffer("pca_proj", torch.zeros(768, self.dino_dim))
@@ -137,9 +141,9 @@ class SubgoalBrainNet(nn.Module):
             nn.Dropout(0.15),
         )
 
-        # Candidate joint embedding: global(128) + local_bilinear(48) + cand_feat(40) = 216
+        # Candidate joint embedding: global(128) + local_bilinear(48) + cand_feat(cand_dim)
         self.cand_proj = nn.Sequential(
-            nn.Linear(128 + 48 + CAND_DIM, self.hidden),
+            nn.Linear(128 + 48 + self.cand_dim, self.hidden),
             nn.LayerNorm(self.hidden),
             nn.SiLU(),
             nn.Dropout(0.15),
@@ -253,7 +257,14 @@ class SubgoalBrainNet(nn.Module):
             dtype=torch.float32,
         )
         fail_pen = torch.tensor(
-            [2.5 * c.fail_count + (1.8 if c.is_entry_portal else 0.0) for c in cands],
+            [
+                2.5 * c.fail_count
+                + (1.8 if c.is_entry_portal else 0.0)
+                + (1.35 if c.path_blocked else 0.0)
+                + 0.25 * max(0.0, float(c.detour_ratio) - 1.5)
+                - (0.30 if c.is_memory_frontier else 0.0)
+                for c in cands
+            ],
             device=q_mean.device,
             dtype=torch.float32,
         )
@@ -330,8 +341,9 @@ def save_subgoal_brain(path: str | Path, net: SubgoalBrainNet, meta: dict | None
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         dict(
-            version="subgoal_brain_v1",
+            version="subgoal_brain_v2",
             dino_dim=net.dino_dim,
+            cand_dim=net.cand_dim,
             k_ens=net.k_ens,
             prior_scale=net.prior_scale,
             hidden=net.hidden,
@@ -344,13 +356,17 @@ def save_subgoal_brain(path: str | Path, net: SubgoalBrainNet, meta: dict | None
 
 def load_subgoal_brain(path: str | Path, device: str | torch.device = "cuda:0") -> tuple[SubgoalBrainNet, dict]:
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+    sd = ckpt["state_dict"]
+    # Infer cand_dim cleanly from checkpoint weight shape for seamless v1 (40-d) & v2 (44-d) compatibility
+    inferred_cd = int(sd["cand_proj.0.weight"].shape[1] - 176) if "cand_proj.0.weight" in sd else 40
     net = SubgoalBrainNet(
         dino_dim=int(ckpt.get("dino_dim", 12)),
         k_ens=int(ckpt.get("k_ens", 5)),
         prior_scale=float(ckpt.get("prior_scale", 0.45)),
         hidden=int(ckpt.get("hidden", 128)),
+        cand_dim=int(ckpt.get("cand_dim", inferred_cd)),
     ).to(device)
-    net.load_state_dict(ckpt["state_dict"], strict=False)
+    net.load_state_dict(sd, strict=False)
     net.eval()
     return net, ckpt
 
@@ -424,6 +440,7 @@ class AsyncSystem2VLM:
         memory_text: str,
         modal_info: dict,
         scene_cut_seq: int,
+        st_ref: SpatialState3D | None = None,
     ) -> int | None:
         """Non-blocking dispatch (< 0.5 ms); drops cleanly if a request is already in flight."""
         if self._busy.is_set():
@@ -437,6 +454,7 @@ class AsyncSystem2VLM:
             frame_rgb=frame_rgb.copy(),
             spatial=spatial,
             all_cands=list(cands),
+            st_ref=st_ref,
             memory_text=memory_text,
             modal_info=dict(
                 is_menu=modal_info.get("is_menu", False),
@@ -471,6 +489,14 @@ class AsyncSystem2VLM:
                 tags.append(f"FAILED_BEFORE:{c.fail_reason}x{c.fail_count}")
             if c.success_count > 0:
                 tags.append(f"SUCCEEDED_BEFORE:x{c.success_count}")
+            if c.path_blocked:
+                tags.append("BEHIND_BARRIER")
+            elif not c.los_clear or c.detour_ratio > 1.25:
+                tags.append(f"DETOUR_{c.detour_ratio:.1f}x")
+            else:
+                tags.append("CLEAR_PATH")
+            if c.is_memory_frontier:
+                tags.append("REMEMBERED_FRONTIER")
             if c.novelty_m >= 3.5:
                 tags.append(f"UNEXPLORED+{c.novelty_m:.0f}m")
             tag_s = (" [" + ", ".join(tags) + "]") if tags else ""
@@ -494,17 +520,21 @@ EPISODIC 3D MEMORY: {memory_text}
 Rules:
 - Prioritize major landmarks and entrances (large buildings, bridges, main doors, paintings,
   paths climbing upward) over reading random outdoor signs or empty side corners!
+- DETOUR_x means our 3D local router found an obstacle-free detour around walls/fences/moats — SAFE to pick!
+- If a landmark is tagged BEHIND_BARRIER (no detour found yet), DO NOT walk straight into the barrier:
+  pick a CLEAR_PATH / REMEMBERED_FRONTIER leading laterally around the fence/moat onto a bridge or opening, OR point
+  directly to the bridge/opening entrance using "target":0 and "point":[u,v] (normalized 0..1)!
 - Never pick candidates tagged ENTRY_EXIT_DOOR_AVOID or FAILED_BEFORE unless no other option exists.
 - If inside a room facing the door you just entered, pick "back" or "look" to face INTO the room!
 - If inside a course (resource counter visible), explore forward/upward paths, bridges, ramps,
   and enemies — NOT hub doors.
-- To enter a doorway, painting on a wall, or portal, use action="enter" on its number.
+- To enter a doorway, painting on a wall, or portal, use action="enter" on its number (or point).
 - To talk to a character, read a sign, or grab/attack an object/enemy, use action="interact" on its number.
 - On a dialog box or selection menu, use action="confirm" with target=0.
 - If the path forward is off-screen, use action="look" with target=0 and param=-90 (left) or +90 (right).
 
 Reply with STRICT JSON only:
-{{"action":"goto|enter|interact|confirm|look|recover","target":1,"param":0,"reason":"short reason"}}"""
+{{"action":"goto|enter|interact|confirm|look|recover","target":1,"point":null,"param":0,"reason":"short reason"}}"""
 
     def _worker(self):
         while not self._stop.is_set():
@@ -555,13 +585,26 @@ Reply with STRICT JSON only:
                     self.parse_errors += 1
                     ans = {}
 
+                pt = ans.get("point")
+                point_uv = None
+                if (
+                    isinstance(pt, (list, tuple))
+                    and len(pt) == 2
+                    and all(isinstance(v, (int, float)) for v in pt)
+                    and 0.04 <= float(pt[0]) <= 0.96
+                    and 0.14 <= float(pt[1]) <= 0.88
+                ):
+                    point_uv = [float(pt[0]), float(pt[1])]
+
                 reply = dict(
                     req_id=job["req_id"],
                     body_idx=job["body_idx"],
                     scene_cut_seq=job["scene_cut_seq"],
                     all_cands=job["all_cands"],
+                    st_ref=job.get("st_ref"),
                     action=str(ans.get("action", "goto")).lower(),
                     target=int(ans.get("target", 0)) if str(ans.get("target", "0")).lstrip("-").isdigit() else 0,
+                    point_uv=point_uv,
                     param=float(ans.get("param", 0.0)) if isinstance(ans.get("param", 0), (int, float)) else 0.0,
                     reason=str(ans.get("reason", ""))[:160],
                     lat_ms=dt_ms,
@@ -629,6 +672,7 @@ class EmbodiedBrainArm:
         game: str = "sm64",
         motor_ckpt: str | None = None,
         brain_ckpt: str | None = None,
+        trav_ckpt: str | None = None,
         indicators_path: str | None = None,
         profile: str = "rt",
         planner_mode: str = "hybrid",
@@ -684,12 +728,25 @@ class EmbodiedBrainArm:
         self._pca_mean_np = self.brain.pca_mean.detach().cpu().numpy().astype(np.float32)
         self._pca_proj_np = self.brain.pca_proj.detach().cpu().numpy().astype(np.float32)
 
-        # Load self-discovered indicators automatically if available
+        # Load self-discovered indicators & self-supervised TraversabilityNet3D automatically if available
         if indicators_path is None:
             cand_ind = Path(__file__).resolve().parents[2] / "runs/lab/C3-observe/20261212/refit/indicators.pt"
             if cand_ind.is_file():
                 indicators_path = str(cand_ind)
         self._indicators_path = indicators_path
+
+        if trav_ckpt is None:
+            cand_tr = (
+                Path(__file__).resolve().parents[2]
+                / "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt"
+            )
+            if cand_tr.is_file():
+                trav_ckpt = str(cand_tr)
+        self.trav_net: TraversabilityNet3D | None = (
+            load_traversability_net(trav_ckpt, device=self.device)[0]
+            if (trav_ckpt is not None and Path(trav_ckpt).is_file())
+            else None
+        )
 
         brief = load_cfg(self.game)["brief"]
         self.s2 = (
@@ -700,11 +757,16 @@ class EmbodiedBrainArm:
 
         self.n = 1
         self._memories: list[SpatialMemory3D] = []
+        self._local_maps: list[LocalSpatialMap3D] = []
         self._monitors: list[ModalAndCausalMonitor] = []
         self._actors: list[DynamicActorTracker3D] = []
         self._last_mod: list[dict] = []
         self._last_st: list[SpatialState3D | None] = []
         self._fluid_phase: list[int] = []
+        self._was_in_fluid: list[bool] = []
+        self._post_fluid_cd: list[int] = []
+        self._just_cleared_modal: list[bool] = []
+        self._pre_modal_sg: list[tuple[Candidate3D, str, int] | None] = []
         self._active_sg: list[dict | None] = []
         self._s2_cd: list[int] = []
         self._consec_fails: list[int] = []
@@ -720,6 +782,7 @@ class EmbodiedBrainArm:
         cr_btn = int(self.motor.dynamics.disc_cam_right_btn.item())
         cl_btn = int(self.motor.dynamics.disc_cam_left_btn.item())
         self._memories = [SpatialMemory3D() for _ in range(self.n)]
+        self._local_maps = [LocalSpatialMap3D() for _ in range(self.n)]
         self._monitors = [
             ModalAndCausalMonitor(
                 self.nb,
@@ -736,18 +799,35 @@ class EmbodiedBrainArm:
         self._last_mod = [{} for _ in range(self.n)]
         self._last_st = [None] * self.n
         self._fluid_phase = [0] * self.n
+        self._was_in_fluid = [False] * self.n
+        self._post_fluid_cd = [0] * self.n
+        self._just_cleared_modal = [False] * self.n
+        self._pre_modal_sg = [None] * self.n
         self._active_sg = [None] * self.n
         self._s2_cd = [0] * self.n
         self._consec_fails = [0] * self.n
 
+    def _adapt_cand_feats(self, c_feats: np.ndarray) -> np.ndarray:
+        """Align candidate feature width with loaded SubgoalBrainNet (supports both v1 40-d & v2 44-d)."""
+        d = c_feats.shape[-1]
+        want = self.brain.cand_dim
+        if d == want:
+            return c_feats
+        if d == 44 and want == 40:
+            return np.concatenate([c_feats[..., :18], c_feats[..., 22:]], axis=-1)
+        if d == 40 and want == 44:
+            pad = np.broadcast_to(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), (*c_feats.shape[:-1], 4))
+            return np.concatenate([c_feats[..., :18], pad, c_feats[..., 18:]], axis=-1)
+        return c_feats[..., :want]
+
     def warm(self, frames: np.ndarray):
         self.motor.warm(frames)
-        # Warm SubgoalBrainNet, Indicators, and affordance extraction BEFORE RT clock starts (eliminates tick-0 late!)
+        # Warm SubgoalBrainNet, TraversabilityNet3D, Indicators, LocalSpatialMap3D & affordances BEFORE RT clock starts!
         if not getattr(self, "_brain_warmed", False):
             g = torch.zeros((1, 12, GRID_H, GRID_W), device=self.device)
             d = torch.zeros((1, self.brain.dino_dim, GRID_H, GRID_W), device=self.device)
             ec = torch.zeros((1, EGO_CTX_DIM), device=self.device)
-            cf = torch.zeros((1, 4, CAND_DIM), device=self.device)
+            cf = torch.zeros((1, 4, self.brain.cand_dim), device=self.device)
             uv = torch.full((1, 4, 2), 0.5, device=self.device)
             with torch.inference_mode():
                 self.brain(g, d, ec, cf, uv)
@@ -755,7 +835,13 @@ class EmbodiedBrainArm:
                 if self._monitors and self._monitors[0].indicators is not None:
                     self._monitors[0].indicators.measure(fr0[None])
                 if self.motor._last_states[0] is not None:
-                    extract_3d_affordances(self.motor._last_states[0], frame_rgb=fr0, memory=None, include_meta=True)
+                    st0 = self.motor._last_states[0]
+                    if self.trav_net is not None:
+                        self.trav_net.predict_probs(st0, self.device)
+                    tmp_map = LocalSpatialMap3D()
+                    tmp_map.update(st0)
+                    tmp_map.solve_geodesic()
+                    extract_3d_affordances(st0, frame_rgb=fr0, memory=None, local_map=tmp_map, include_meta=True)
             torch.cuda.synchronize(self.device)
             self._brain_warmed = True
 
@@ -801,6 +887,13 @@ class EmbodiedBrainArm:
                 reason=reason,
                 room_id=sg["start_room_id"],
             )
+        if not is_prog and reason in ("blocked", "slid_back", "hazard"):
+            self._local_maps[i].stamp_outcome(
+                cand.target_world if cand.is_spatial else st.ego_pos_world,
+                reason,
+            )
+        if sg["mode"] == "confirm" and reason == "no_modal_effect":
+            self._monitors[i].suppress_closeup(45)
         if is_prog:
             self._consec_fails[i] = 0
         else:
@@ -850,7 +943,7 @@ class EmbodiedBrainArm:
                 mask=np.arange(self.n) == i,
             )
 
-        max_ticks = dict(confirm=8, look=26, recover=28, interact=45, enter=48, goto=48).get(mode, 45)
+        max_ticks = dict(confirm=20, look=26, recover=28, interact=45, enter=52, goto=48).get(mode, 45)
         snapshot = None
         if self.record_experience and snap_tensors is not None:
             snapshot = dict(
@@ -896,18 +989,55 @@ class EmbodiedBrainArm:
         # Discard stale reply if a room cut happened while VLM was thinking!
         if reply["scene_cut_seq"] != mem.scene_cut_seq or reply["action"] == "error":
             return
-        all_cands: list[Candidate3D] = reply["all_cands"]
+        all_cands: list[Candidate3D] = list(reply["all_cands"])
         action = reply["action"]
         target = reply["target"]
+        point_uv = reply.get("point_uv")
+        st_ref: SpatialState3D | None = reply.get("st_ref")
         param = reply["param"]
 
         chosen_idx = -1
         mode = action if action in ("goto", "enter", "interact", "confirm", "look", "recover") else "goto"
         if mode in ("goto", "enter", "interact"):
-            for idx, c in enumerate(all_cands):
-                if c.is_spatial and c.cid == target:
-                    chosen_idx = idx
-                    break
+            if target > 0:
+                for idx, c in enumerate(all_cands):
+                    if c.is_spatial and c.cid == target:
+                        chosen_idx = idx
+                        break
+            if chosen_idx < 0 and point_uv is not None and st_ref is not None and not st_ref.is_fade:
+                # Direct System-2 pixel-pointing escape hatch: lift (u, v) to exact 3D world point!
+                u_p, v_p = float(point_uv[0]), float(point_uv[1])
+                feet_ref = st_ref.ego_feet_grav if st_ref.ego_feet_grav is not None else np.zeros(3, dtype=np.float32)
+                rg = _lift_uv_to_grav(st_ref, u_p, v_p) - feet_ref
+                d_xz = math.hypot(float(rg[0]), float(rg[2]))
+                if np.isfinite(rg).all() and d_xz >= 0.8:
+                    if d_xz > 10.5:
+                        sc_r = 10.5 / d_xz
+                        rg = np.array([rg[0] * sc_r, float(np.clip(rg[1] * sc_r, -2.5, 2.5)), rg[2] * sc_r], np.float32)
+                    tw = (st_ref.ego_pos_world + grav_to_world(st_ref, rg)).astype(np.float32)
+                    fc, fr = _patch_at_uv(st_ref, u_p, v_p)
+                    c_pt = Candidate3D(
+                        cid=len(all_cands) + 1,
+                        kind="opening" if mode == "enter" else ("object" if mode == "interact" else "path"),
+                        default_mode=mode,
+                        uv=np.array([u_p, v_p], dtype=np.float32),
+                        rel_grav=rg.astype(np.float32),
+                        target_world=tw,
+                        dist_m=round(d_xz, 1),
+                        dy_m=round(float(rg[1]), 1),
+                        dino_feat=fc,
+                        dino_raw=fr,
+                        salience=2.6,
+                        is_spatial=True,
+                    )
+                    mem.annotate_candidate(c_pt, st_ref)
+                    q = self._local_maps[i].query_target(st, tw, allow_wall_endpoint=(mode in ("enter", "interact")))
+                    c_pt.detour_ratio = float(q["detour_ratio"])
+                    c_pt.los_clear = bool(q["los_clear"])
+                    c_pt.path_blocked = bool(q["path_blocked"])
+                    c_pt.geodesic_cost = float(q["geodesic_cost"])
+                    all_cands.append(c_pt)
+                    chosen_idx = len(all_cands) - 1
             if chosen_idx < 0:
                 sp_idxs = [idx for idx, c in enumerate(all_cands) if c.is_spatial]
                 chosen_idx = sp_idxs[0] if sp_idxs else 0
@@ -976,9 +1106,14 @@ class EmbodiedBrainArm:
             if first_m[i]:
                 self.motor._reset_body(i)
                 self._memories[i].reset()
+                self._local_maps[i].reset()
                 self._monitors[i].reset_episode()
                 self._actors[i].reset()
                 self._fluid_phase[i] = 0
+                self._was_in_fluid[i] = False
+                self._post_fluid_cd[i] = 0
+                self._just_cleared_modal[i] = False
+                self._pre_modal_sg[i] = None
                 self._active_sg[i] = None
                 self._s2_cd[i] = 0
                 self._consec_fails[i] = 0
@@ -993,6 +1128,28 @@ class EmbodiedBrainArm:
             mod = self._monitors[i].step(frames[i], st, prev_pad=self.motor._prev_pad[i])
             self._last_mod[i] = mod
             self._actors[i].step(st)
+
+            # 2b. Gate 2 Persistent Local 3D Traversability Map update (< 0.7 ms total: TravNet + rolling 64x64 grid!)
+            # Skip map writes during modal/cutscene cameras so scripted camera flybys never corrupt ground memory.
+            if not mod["is_modal"]:
+                p_haz, p_blk = (
+                    self.trav_net.predict_probs(st, self.device) if self.trav_net is not None else (None, None)
+                )
+                self._local_maps[i].update(
+                    st,
+                    trav_haz_15x20=p_haz,
+                    trav_blk_15x20=p_blk,
+                    mod=mod,
+                    prev_pad=self.motor._prev_pad[i],
+                    actors=self._actors[i].tracks,
+                )
+
+            # Track fluid -> dry shoreline exit so we push safely inland away from water!
+            if self._was_in_fluid[i] and not mod["in_fluid"] and not st.is_fade:
+                self._post_fluid_cd[i] = 16
+            self._was_in_fluid[i] = bool(mod["in_fluid"])
+            if self._post_fluid_cd[i] > 0:
+                self._post_fluid_cd[i] -= 1
 
             # 3. 3D Metric-Topological Spatial Memory update
             act_feat = self._active_sg[i]["cand"].dino_feat if self._active_sg[i] is not None else None
@@ -1045,8 +1202,17 @@ class EmbodiedBrainArm:
                 )
                 cut_done = bool(mem_step["transition"])
                 modal_interrupt = bool(not settling_cut and mod["is_modal"] and sg["mode"] != "confirm")
+                confirm_live = bool(
+                    not settling_cut
+                    and sg["mode"] == "confirm"
+                    and (float(st.ego_airborne_prob) >= 0.35 or abs(float(st.ego_dy_world)) >= 0.12)
+                )
                 modal_done = bool(
-                    not settling_cut and sg["mode"] == "confirm" and not mod["is_modal"] and sg["ticks"] >= 2
+                    not settling_cut
+                    and sg["mode"] == "confirm"
+                    and not mod["is_modal"]
+                    and not confirm_live
+                    and sg["ticks"] >= 2
                 )
                 fluid_interrupt = bool(
                     not settling_cut and mod["in_fluid"] and sg["source"] != "fluid" and sg["ticks"] >= 6
@@ -1062,22 +1228,31 @@ class EmbodiedBrainArm:
                 if (
                     cut_done
                     or prev_arrived
+                    or confirm_live
                     or modal_done
                     or modal_interrupt
                     or fluid_interrupt
                     or stalled_out
                     or timeout_done
                 ):
-                    self._finish_subgoal(i, st, mem_step, arrived=prev_arrived or modal_done)
+                    if modal_interrupt and sg["cand"].is_spatial and sg["mode"] in ("goto", "enter"):
+                        self._pre_modal_sg[i] = (sg["cand"], sg["mode"], self._memories[i].scene_cut_seq)
+                    if confirm_live:
+                        self._monitors[i].suppress_closeup(45)
+                        mod["is_modal"] = False
+                        self._finish_subgoal(i, st, mem_step, arrived=False, forced_reason="no_modal_effect")
+                    else:
+                        self._finish_subgoal(i, st, mem_step, arrived=prev_arrived or modal_done)
                     if modal_done:
                         self._s2_cd[i] = 0
+                        self._just_cleared_modal[i] = True
                     need_new = True
 
             if self._s2_cd[i] > 0:
                 self._s2_cd[i] -= 1
 
-            # Wait 1-3 ticks if a post-dialog cutscene camera is actively whip-panning before anchoring a 3D subgoal
-            if need_new and mod["post_modal_cd"] >= 14 and abs(float(st.cam_dyaw_deg)) > 15.0:
+            # Wait 1-4 ticks if a post-dialog cutscene camera is actively whip-panning before anchoring a 3D subgoal
+            if need_new and mod["post_modal_cd"] >= 10 and abs(float(st.cam_dyaw_deg)) > 10.0:
                 pads[i, 0] = STICK["center"]
                 pads[i, 1:] = 0
                 self.motor._prev_pad[i] = pads[i]
@@ -1095,43 +1270,101 @@ class EmbodiedBrainArm:
                     st,
                     frame_rgb=frames[i],
                     memory=self._memories[i],
+                    local_map=self._local_maps[i],
                     include_meta=True,
                     allow_confirm=mod["is_modal"],
                 )
-                if mod["is_modal"]:
+                resumed_modal = False
+                if (
+                    not mod["is_modal"]
+                    and self._just_cleared_modal[i]
+                    and self._pre_modal_sg[i] is not None
+                    and self._pre_modal_sg[i][2] == self._memories[i].scene_cut_seq
+                    and not mod["in_fluid"]
+                ):
+                    # Re-anchor pre-cutscene goal visually first (immune to cutscene odometry drift!)
+                    prev_c, prev_m, _ = self._pre_modal_sg[i]
+                    self._pre_modal_sg[i] = None
+                    self._just_cleared_modal[i] = False
+                    best_vis_idx, best_cos = -1, 0.58
+                    if prev_c.dino_feat is not None:
+                        for idx, c in enumerate(cands):
+                            if not c.is_spatial or c.path_blocked or c.fail_reason == "hazard" or c.dino_feat is None:
+                                continue
+                            cs = float(np.dot(prev_c.dino_feat, c.dino_feat))
+                            if cs > best_cos:
+                                best_cos = cs
+                                best_vis_idx = idx
+                    if best_vis_idx >= 0:
+                        self._activate_candidate(i, st, cands, best_vis_idx, prev_m, source="s1")
+                        resumed_modal = True
+                    else:
+                        # Cutscenes often leave the camera facing 180 deg backward toward already-visited ground!
+                        # If forward candidates are mostly visited or pre-modal target is behind us, sweep camera
+                        # around first to re-acquire the forward corridor instead of backtracking off a bridge.
+                        fwd_sp = [c for c in cands if c.is_spatial and float(c.rel_grav[2]) > 2.0]
+                        fwd_vis_frac = (
+                            sum(1 for c in fwd_sp if self._local_maps[i].is_visited_world(c.target_world)) / len(fwd_sp)
+                            if fwd_sp
+                            else 0.0
+                        )
+                        q_prev = self._local_maps[i].query_target(st, prev_c.target_world)
+                        rel_r = world_to_grav(st, prev_c.target_world - st.ego_pos_world)
+                        if fwd_vis_frac >= 0.5 or float(rel_r[2]) < -1.0:
+                            look_i = next((idx for idx, c in enumerate(cands) if c.kind == "look_r"), -1)
+                            if look_i >= 0:
+                                cands[look_i].param = 135.0
+                                self._activate_candidate(i, st, cands, look_i, "look", source="s1")
+                                resumed_modal = True
+                        elif (
+                            not q_prev["path_blocked"]
+                            and q_prev["detour_ratio"] < 2.5
+                            and math.hypot(float(rel_r[0]), float(rel_r[2])) > 1.5
+                        ):
+                            prev_c.rel_grav = rel_r
+                            self._activate_candidate(i, st, [prev_c], 0, prev_m, source="s1")
+                            resumed_modal = True
+                else:
+                    self._just_cleared_modal[i] = False
+
+                if resumed_modal:
+                    pass
+                elif mod["is_modal"]:
                     # Immediate modal confirm without wasting 10 ticks waiting for VLM (and post-dialog cooldown!)
                     c_idx = next((idx for idx, c in enumerate(cands) if c.kind == "confirm"), len(cands) - 1)
                     self._activate_candidate(i, st, cands, c_idx, "confirm", source="s1")
                 elif mod["in_fluid"]:
-                    # Two-phase fluid escape: alternate rising to surface (causal fluid_escape_dir) and
-                    # climbing onto nearest elevated dry shore ledge (+ rhythmic jump/stroke pulses)!
+                    # Gate 2 Dry-Shore Fluid Escape: query LocalSpatialMap3D for the nearest remembered/visible
+                    # sloped dry walkable bank (NEVER sheer vertical stone walls!), alternating with lateral sweep.
                     ph = self._fluid_phase[i] % 3
                     self._fluid_phase[i] += 1
-                    elev = [idx for idx, c in enumerate(cands) if c.is_spatial and c.dy_m >= 0.35 and c.dist_m <= 12.0]
-                    if ph == 1 and elev:
-                        best_e = max(elev, key=lambda idx: (cands[idx].dy_m, -cands[idx].dist_m))
-                        rel_esc = cands[best_e].rel_grav.copy()
-                        rel_esc[1] = max(float(rel_esc[1]), 1.2)
+                    shore_w = self._local_maps[i].nearest_dry_shore(st)
+                    if shore_w is not None and ph != 2:
+                        tw_esc = shore_w
+                        rel_esc = world_to_grav(st, tw_esc - st.ego_pos_world)
+                        rel_esc[1] = max(float(rel_esc[1]), 1.0)
                     elif ph == 2:
-                        # Lateral forward sweep along the shoreline to find a climbable sloped bank
                         side = 3.8 if ((self._fluid_phase[i] // 3) % 2 == 0) else -3.8
                         rel_esc = np.array([side, 1.4, 3.2], dtype=np.float32)
+                        tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
                     elif mod.get("fluid_escape_dir", 0) == 0:
                         rel_esc = np.array([0.0, 1.5, -4.0], dtype=np.float32)
+                        tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
                     else:
                         rel_esc = np.array([0.0, 1.5, 4.0], dtype=np.float32)
+                        tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
                     c_esc = Candidate3D(
                         cid=0,
                         kind="recover",
                         default_mode="goto",
                         uv=np.array([0.5, 0.5], np.float32),
                         rel_grav=rel_esc,
-                        target_world=(st.ego_pos_world + rel_esc).astype(np.float32),
-                        dist_m=4.0,
-                        dy_m=1.5,
+                        target_world=tw_esc,
+                        dist_m=round(math.hypot(float(rel_esc[0]), float(rel_esc[2])), 1),
+                        dy_m=round(float(rel_esc[1]), 1),
                         is_spatial=False,
                     )
-                    self.motor.set_intent("goto", rel_3d=rel_esc, mask=np.arange(self.n) == i)
+                    self.motor.set_intent("goto", target_world=tw_esc, mask=np.arange(self.n) == i)
                     self.motor._last_intents[i] = None
                     self._active_sg[i] = dict(
                         cand=c_esc,
@@ -1152,23 +1385,63 @@ class EmbodiedBrainArm:
                         was_modal_start=False,
                         snapshot=None,
                     )
+                elif (
+                    self._post_fluid_cd[i] >= 12
+                    and (inland_w := self._local_maps[i].inland_away_from_hazard(st)) is not None
+                ):
+                    # Just climbed out of water/hazard: walk 3-4m safely inland away from shoreline before replanning!
+                    self._fluid_phase[i] = 0
+                    rel_in = world_to_grav(st, inland_w - st.ego_pos_world)
+                    c_in = Candidate3D(
+                        cid=0,
+                        kind="recover",
+                        default_mode="goto",
+                        uv=np.array([0.5, 0.5], np.float32),
+                        rel_grav=rel_in,
+                        target_world=inland_w,
+                        dist_m=round(math.hypot(float(rel_in[0]), float(rel_in[2])), 1),
+                        dy_m=round(float(rel_in[1]), 1),
+                        is_spatial=False,
+                    )
+                    self.motor.set_intent("goto", target_world=inland_w, mask=np.arange(self.n) == i)
+                    self.motor._last_intents[i] = None
+                    self._active_sg[i] = dict(
+                        cand=c_in,
+                        mode="goto",
+                        source="inland",
+                        start_pos_w=st.ego_pos_world.copy(),
+                        start_room_id=self._memories[i].current_room_id,
+                        start_room_depth=self._memories[i].current_room.depth,
+                        max_dist=0.0,
+                        ticks=0,
+                        max_ticks=14,
+                        blk_sum=0.0,
+                        had_hazard=False,
+                        had_resource=False,
+                        had_objective=False,
+                        cleared_modal=False,
+                        nov_gain=0.0,
+                        was_modal_start=False,
+                        snapshot=None,
+                    )
                 elif (threat := self._actors[i].incoming_threat(st, ttc_thr_s=1.1, dist_thr_m=4.5)) is not None and mod[
                     "resource_visible"
                 ]:
                     self._fluid_phase[i] = 0
                     d_vec = self._actors[i].dodge_vector_grav(st, threat)
+                    tw_dg = (st.ego_pos_world + grav_to_world(st, d_vec)).astype(np.float32)
                     c_dg = Candidate3D(
                         cid=0,
                         kind="recover",
                         default_mode="goto",
                         uv=np.array([0.5, 0.5], np.float32),
                         rel_grav=d_vec,
-                        target_world=(st.ego_pos_world + d_vec).astype(np.float32),
+                        target_world=tw_dg,
                         dist_m=3.5,
                         dy_m=0.0,
                         is_spatial=False,
                     )
-                    self.motor.set_intent("goto", rel_3d=d_vec, mask=np.arange(self.n) == i)
+                    self.motor.set_intent("goto", target_world=tw_dg, mask=np.arange(self.n) == i)
                     self.motor._last_intents[i] = None
                     self._active_sg[i] = dict(
                         cand=c_dg,
@@ -1207,7 +1480,7 @@ class EmbodiedBrainArm:
                     ctx_t = torch.from_numpy(ego_ctx[None]).to(self.device)
                     c_feats_np = np.stack([c.feature_vec(self._pca_mean_np, self._pca_proj_np) for c in cands], axis=0)
                     c_uv_np = np.stack([c.uv for c in cands], axis=0)
-                    cf_t = torch.from_numpy(c_feats_np[None]).to(self.device)
+                    cf_t = torch.from_numpy(self._adapt_cand_feats(c_feats_np)[None]).to(self.device)
                     uv_t = torch.from_numpy(c_uv_np[None]).to(self.device)
 
                     sc = self.brain.score_candidates(grid_t, dino_t, ctx_t, cf_t, uv_t, cands)
@@ -1246,7 +1519,9 @@ class EmbodiedBrainArm:
                                 or (self._consec_fails[i] >= 2)
                                 or bool(mem_step["transition"])
                                 or fresh_deep_room
+                                or self._just_cleared_modal[i]
                             )
+                    self._just_cleared_modal[i] = False
                     dispatched = False
                     if want_s2:
                         rid = self.s2.request(
@@ -1256,6 +1531,7 @@ class EmbodiedBrainArm:
                             memory_text=self._memories[i].summary_text(),
                             modal_info=mod,
                             scene_cut_seq=self._memories[i].scene_cut_seq,
+                            st_ref=st,
                         )
                         if rid is not None:
                             self._s2_cd[i] = 16
@@ -1288,6 +1564,8 @@ class EmbodiedBrainArm:
                     interact_btn=mod["interact_btn"],
                     confirm_btn=mod["confirm_btn"],
                     in_fluid=mod["in_fluid"],
+                    local_map=None if mod["in_fluid"] else self._local_maps[i],
+                    enable_cam_align=True,
                 )
                 pads[i] = chosen
 

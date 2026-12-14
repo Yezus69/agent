@@ -1098,6 +1098,9 @@ class SpatialEye3D:
                 alpha = 0.35 * g_conf
                 g_up = (1.0 - alpha) * g_pred + alpha * g_obs
                 g_up /= max(float(np.linalg.norm(g_up)), 1e-6)
+            elif g_obs is not None and g_conf >= 0.55:
+                # Gyro prediction diverged >60 deg (e.g. cutscene camera glitch): re-lock to observed floor normals!
+                g_up = g_obs
             else:
                 g_up = g_pred
         self._g_up_cam = g_up

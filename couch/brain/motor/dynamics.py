@@ -391,7 +391,7 @@ class ActionEffect3DNet(nn.Module):
                 # Release-and-rejump pulse in case previous tick already held jump
                 add_plan(np.full(H, STICK["forward"]), btn_idx=j_btn, btn_slice=slice(1, 4))
 
-        # 5. Discovered camera-yaw buttons with RISING-EDGE TAP PULSES (strictly in LOOK/ALL mode so GOTO/ORBIT never whip-pan mid-stride!)
+        # 5. Discovered camera-yaw buttons with RISING-EDGE TAP PULSES (strictly in LOOK/ALL mode)
         if mode in ("look", "all"):
             for cb in (cr_btn, cl_btn):
                 if cb >= 0:
@@ -458,7 +458,11 @@ class ActionEffect3DNet(nn.Module):
         if mode == "confirm":
             pad = np.zeros(1 + self.nb, dtype=np.uint8)
             pad[0] = STICK["center"]
-            c_btn = confirm_btn if (0 <= confirm_btn < self.nb and allow[confirm_btn]) else int(self.disc_jump_btn.item())
+            c_btn = (
+                confirm_btn
+                if (0 <= confirm_btn < self.nb and allow[confirm_btn])
+                else int(self.disc_jump_btn.item())
+            )
             if 0 <= c_btn < self.nb and allow[c_btn] and pbtn[c_btn] == 0:
                 pad[1 + c_btn] = 1
             return pad, dict(best_cost=0.0, mode="confirm", btn=c_btn)
@@ -532,9 +536,9 @@ class ActionEffect3DNet(nn.Module):
                 + 3.5 * mean_haz
                 + 0.08 * btn_energy
             )
-        elif mode == "enter":
+        elif mode == "enter" and not intent.get("is_detour_wp", False):
             # Portal / doorway / wall-painting entry: move directly INTO the target without shy wall-avoidance,
-            # and jump into elevated wall features (e.g. paintings / high windows / ledges) once within approach range!
+            # and jump into elevated wall features (paintings / high windows) ONLY when actually near the final goal!
             g = torch.tensor(intent["rel_grav"], device=dev, dtype=torch.float32)
             dist_xz_now = float(math.hypot(float(g[0]), float(g[2])))
             dist_xz_all = torch.hypot(cum_dpos[:, :, 0] - g[0], cum_dpos[:, :, 2] - g[2])
@@ -542,19 +546,19 @@ class ActionEffect3DNet(nn.Module):
             dist_min = dist_xz_all.min(dim=1).values
             g_dy = float(g[1])
             blk_w = 0.45 if dist_xz_now < 2.6 else 1.4
-            if g_dy > 0.24 and dist_xz_now < 3.4:
+            if g_dy > 0.30 and dist_xz_now < 2.8 and bool(intent.get("los_clear", True)):
                 dy_err = (cum_dpos[:, -1, 1] - g_dy).abs()
                 climb_gain = torch.maximum(cum_dpos[:, :, 1].max(dim=1).values, 0.85 * ego_h.max(dim=1).values)
                 elev_cost = 0.70 * dy_err - 0.95 * torch.clamp(climb_gain, 0.0, g_dy + 0.8)
             else:
-                elev_cost = 1.80 * F.relu(ego_h.max(dim=1).values - 0.30) if not in_fluid else 0.0
+                elev_cost = 2.20 * F.relu(ego_h.max(dim=1).values - 0.28) if not in_fluid else 0.0
                 j_btn = int(self.disc_jump_btn.item())
-                if not in_fluid and dist_xz_now >= 3.4 and 0 <= j_btn < self.nb:
+                if not in_fluid and 0 <= j_btn < self.nb:
                     elev_cost = elev_cost + 1.80 * act_seqs[:, :, 3 + j_btn].max(dim=1).values
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - 1.2).max(dim=1).values
             cost = (
                 0.60 * dist_end + 0.40 * dist_min + elev_cost
-                + blk_w * mean_blk + 1.0 * cliff_drop + 3.5 * mean_haz + 0.05 * btn_energy
+                + blk_w * mean_blk + 1.0 * cliff_drop + 4.2 * mean_haz + 0.05 * btn_energy
             )
         else:
             # GOTO / INTERACT (flat spot, elevated ledge, object approach, or swim-to-shore)
@@ -565,16 +569,19 @@ class ActionEffect3DNet(nn.Module):
             dist_min = dist_xz_all.min(dim=1).values
 
             g_dy = float(g[1])
+            needs_jump = bool(intent.get("needs_jump", False))
+            steep_ledge = g_dy > 0.52 and dist_xz_now < 2.6 and (g_dy / max(dist_xz_now, 0.7) > 0.32)
             if in_fluid:
                 # Encourage rhythmic jump/swim-stroke button pulses along commanded escape direction
                 # (do NOT rely on dry-land ego_h predictions underwater!)
                 j_btn = int(self.disc_jump_btn.item())
                 swim_bonus = -3.2 * act_seqs[:, :, 3 + j_btn].mean(dim=1) if (0 <= j_btn < self.nb) else 0.0
                 elev_cost = swim_bonus
-            elif g_dy > 0.32 and dist_xz_now < 3.6:
-                dy_err = (cum_dpos[:, -1, 1] - g_dy).abs()
+            elif needs_jump or steep_ledge:
+                target_h = max(g_dy, 0.55) if needs_jump else g_dy
+                dy_err = (cum_dpos[:, -1, 1] - target_h).abs()
                 climb_gain = torch.maximum(cum_dpos[:, :, 1].max(dim=1).values, 0.55 * ego_h.max(dim=1).values)
-                elev_cost = 0.85 * dy_err - 0.65 * torch.clamp(climb_gain, 0.0, g_dy + 0.5)
+                elev_cost = 0.85 * dy_err - 0.65 * torch.clamp(climb_gain, 0.0, target_h + 0.5)
             else:
                 # Stay cleanly grounded during long-range locomotion (prevents vaulting safety railings/fences!)
                 elev_cost = 2.40 * F.relu(ego_h.max(dim=1).values - 0.28)
@@ -596,7 +603,7 @@ class ActionEffect3DNet(nn.Module):
         best_i = int(torch.argmin(cost).item())
         chosen = first_pads[best_i].copy()
 
-        # In INTERACT mode, once within contact range of the foreground object, pulse the interact button on rising edge!
+        # In INTERACT mode, once within contact range of the foreground object, pulse interact on rising edge!
         if mode == "interact":
             g_np = intent["rel_grav"]
             dist_xz_now = float(math.hypot(float(g_np[0]), float(g_np[2])))

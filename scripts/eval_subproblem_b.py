@@ -27,12 +27,12 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from couch.adapter.base import CELLS, STICK, stick_dir
-from couch.adapter.sm64_rt import RtFleet
-from couch.adapter.sm64_senses import ACTION_MASK, BUTTONS, META_MASK
-from couch.brain.spatial3d import SpatialEye3D
-from couch.brain.subgoal_brain import EmbodiedBrainArm
-from scripts.gate import EVAL, blocked, longest, state
+from couch.adapter.base import CELLS, STICK, stick_dir  # noqa: E402
+from couch.adapter.sm64_rt import RtFleet  # noqa: E402
+from couch.adapter.sm64_senses import ACTION_MASK, BUTTONS, META_MASK  # noqa: E402
+from couch.brain.spatial3d import SpatialEye3D  # noqa: E402
+from couch.brain.subgoal_brain import EmbodiedBrainArm  # noqa: E402
+from scripts.gate import EVAL, blocked, longest, state  # noqa: E402
 
 UNIT = np.array([stick_dir(c)[:2] for c in range(CELLS)], dtype=np.float32)
 RING = np.array([stick_dir(c)[2] for c in range(CELLS)], dtype=np.float32)
@@ -83,7 +83,14 @@ def _score_episode(tel: np.ndarray, pads: np.ndarray) -> dict:
     )
 
 
-def _save_sheet(path: Path, frames: list[np.ndarray], pads: np.ndarray, tel: np.ndarray, cols: int = 16):
+def _save_sheet(
+    path: Path,
+    frames: list[np.ndarray],
+    pads: np.ndarray,
+    tel: np.ndarray,
+    cols: int = 16,
+    maps: list[np.ndarray] | None = None,
+):
     T = len(frames)
     idxs = np.unique(np.linspace(0, T - 1, cols).round().astype(int))
     W, H, top = 200, 150, 14
@@ -95,6 +102,10 @@ def _save_sheet(path: Path, frames: list[np.ndarray], pads: np.ndarray, tel: np.
         r, c = divmod(k, c_row)
         x0, y0 = c * W, r * (H + top)
         img.paste(Image.fromarray(frames[int(t)]).resize((W, H)), (x0, y0 + top))
+        if maps is not None and int(t) < len(maps):
+            m_im = Image.fromarray(maps[int(t)]).resize((48, 48), Image.Resampling.NEAREST)
+            img.paste(m_im, (x0 + W - 50, y0 + top + H - 50))
+            dr.rectangle([x0 + W - 51, y0 + top + H - 51, x0 + W - 2, y0 + top + H - 2], outline=(220, 220, 220))
         pad = pads[int(t)]
         ux, uy = UNIT[pad[0]]
         L = 26 * RING[pad[0]] / 2
@@ -111,6 +122,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--motor-ckpt", required=True)
     p.add_argument("--brain-ckpt", default=None)
+    p.add_argument("--trav-ckpt", default=None)
     p.add_argument("--modes", default="solo,epistemic", help="Comma-separated s2_modes: solo, epistemic, explore")
     p.add_argument("--seeds", default="9601,9602,9603,9604")
     p.add_argument("--ticks", type=int, default=1200)
@@ -156,6 +168,7 @@ def main():
         arm = EmbodiedBrainArm(
             motor_ckpt=args.motor_ckpt,
             brain_ckpt=args.brain_ckpt,
+            trav_ckpt=args.trav_ckpt,
             buttons=BUTTONS,
             allowed=keep,
             device=args.device,
@@ -197,6 +210,7 @@ def main():
                     tel = np.zeros(args.ticks, dtype=env.telem().dtype)
                     pads = np.zeros((args.ticks, 1 + nb), dtype=np.uint8)
                     rec_frames = []
+                    rec_maps = []
                     lats, lates = [], 0
                     for t in range(args.ticks):
                         tel[t] = env.telem()[0]
@@ -212,6 +226,7 @@ def main():
                         pads[t] = pad[0]
                         arm.observe(pad)
                         rec_frames.append(frames[0].copy())
+                        rec_maps.append(arm._local_maps[0].debug_rgb())
                         frames = env.recv().copy()
 
                     ep_m = _score_episode(tel, pads)
@@ -242,11 +257,12 @@ def main():
                         max_room_depth=max((r.depth for r in arm._memories[0].rooms.values()), default=0),
                     )
                     rows.append(ep_m)
-                    _save_sheet(sdir / "sheet.jpg", rec_frames, pads, tel, cols=16)
+                    _save_sheet(sdir / "sheet.jpg", rec_frames, pads, tel, cols=16, maps=rec_maps)
                     print(
                         f"  [{mode:9s} s{sd}] late={lates} p95={p95:.1f}ms s2={s2_used:2d} "
-                        f"L6={int(ep_m['castle_l6'])} hall={int(ep_m['castle_hall'])} paint={int(ep_m['painting_room'])} "
-                        f"L9={int(ep_m['bob_l9'])} bob_y={ep_m['bob_max_y']} minZ={ep_m['l16_min_z']} "
+                        f"L6={int(ep_m['castle_l6'])} hall={int(ep_m['castle_hall'])} "
+                        f"paint={int(ep_m['painting_room'])} L9={int(ep_m['bob_l9'])} "
+                        f"bob_y={ep_m['bob_max_y']} minZ={ep_m['l16_min_z']} "
                         f"water={ep_m['water_share']:.3f} cells={ep_m['unique_cells']}",
                         flush=True,
                     )
@@ -280,10 +296,8 @@ def main():
         )
         summary["modes"][mode] = agg
         (out_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(
-            f"\n=== SEALED 10 Hz RT SUMMARY [{mode}] ===\n{json.dumps({k: v for k, v in agg.items() if k != 'per_seed'}, indent=2)}\n",
-            flush=True,
-        )
+        agg_s = json.dumps({k: v for k, v in agg.items() if k != "per_seed"}, indent=2)
+        print(f"\n=== SEALED 10 Hz RT SUMMARY [{mode}] ===\n{agg_s}\n", flush=True)
 
     del shared_eye
     torch.cuda.empty_cache()

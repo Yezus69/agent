@@ -42,7 +42,7 @@ CAND_KINDS = (
     "recover",
 )
 CAND_KIND_IDX = {k: i for i, k in enumerate(CAND_KINDS)}
-CAND_BASE_DIM = 28  # geometric + kind one-hot + memory stats (before optional 12-d DINO PCA)
+CAND_BASE_DIM = 32  # geometric + geodesic reachability + kind one-hot + memory stats (before 12-d DINO PCA)
 
 
 @dataclass
@@ -65,9 +65,14 @@ class Candidate3D:
     is_entry_portal: bool = False
     success_count: int = 0
     is_spatial: bool = True
+    detour_ratio: float = 1.0
+    los_clear: bool = True
+    path_blocked: bool = False
+    geodesic_cost: float = 0.0
+    is_memory_frontier: bool = False
 
     def feature_vec(self, pca_mean: np.ndarray | None = None, pca_proj: np.ndarray | None = None) -> np.ndarray:
-        """Compact 40-d fixed feature vector (28 geometric/memory + 12 DINO PCA) for SubgoalBrainNet."""
+        """Compact 44-d fixed feature vector (32 geometric/geodesic/memory + 12 DINO PCA) for SubgoalBrainNet."""
         dx, dy, dz = float(self.rel_grav[0]), float(self.rel_grav[1]), float(self.rel_grav[2])
         d_xz = math.hypot(dx, dz)
         bearing = math.atan2(dx, dz) if d_xz > 0.08 else 0.0
@@ -93,15 +98,19 @@ class Candidate3D:
                 1.0 if self.fail_reason == "hazard" else 0.0,
                 1.0 if self.fail_reason in ("blocked", "slid_back") else 0.0,
                 float(np.clip(self.param / 90.0, -1.5, 1.5)),
+                math.tanh(max(0.0, float(self.detour_ratio) - 1.0) / 1.5),
+                1.0 if self.los_clear else 0.0,
+                1.0 if self.path_blocked else 0.0,
+                math.tanh(float(self.geodesic_cost) / 15.0),
             ],
             dtype=np.float32,
         )
-        vec = np.concatenate([base, k_oh], axis=0)  # 18 + 10 = 28
+        vec = np.concatenate([base, k_oh], axis=0)  # 22 + 10 = 32
         if self.dino_raw is not None and pca_mean is not None and pca_proj is not None:
             z12 = np.clip((self.dino_raw.astype(np.float32) - pca_mean) @ pca_proj, -4.0, 4.0).astype(np.float32)
         else:
             z12 = np.zeros(12, dtype=np.float32)
-        return np.concatenate([vec, z12], axis=0)  # 40-d
+        return np.concatenate([vec, z12], axis=0)  # 44-d
 
 
 @dataclass
@@ -526,6 +535,7 @@ def extract_3d_affordances(
     st: SpatialState3D,
     frame_rgb: np.ndarray | None = None,
     memory: SpatialMemory3D | None = None,
+    local_map=None,
     max_spatial: int = 8,
     include_meta: bool = True,
     allow_confirm: bool = False,
@@ -661,8 +671,8 @@ def extract_3d_affordances(
         rg = o["pos_grav"] - feet
         try_add("object", "interact", float(o["uv"][0]), float(o["uv"][1]), rg, 2.4 + o["prot"])
 
-    # 4. Elevated ledges / stairs / climbable slopes / bridges (up to 28m!)
-    lm = valid & st.ledge_mask & (dist_xz >= 1.2) & (dist_xz <= 28.0) & (rel[..., 1] >= 0.28)
+    # 4. Elevated climbable ledges / stairs / bridges (cap height <= 2.2m to reject floating treetops!)
+    lm = valid & st.ledge_mask & (dist_xz >= 1.2) & (dist_xz <= 24.0) & (rel[..., 1] >= 0.30) & (rel[..., 1] <= 2.20)
     if lm.sum() >= 25:
         cy, cx = np.nonzero(lm)
         for lo, hi in ((0.0, 0.38), (0.38, 0.62), (0.62, 1.0)):
@@ -671,7 +681,11 @@ def extract_3d_affordances(
                 u = float(np.median(cx[m]) + 0.5) / W
                 v = float(np.median(cy[m]) + 0.5) / H
                 rg = np.median(rel[cy[m], cx[m]], axis=0)
-                try_add("ledge", "goto", u, v, rg, 2.2 + float(rg[1]))
+                # Reject close, steep unreachable canopy tops (e.g. > 1.55m high at < 4m distance)
+                d_l = math.hypot(float(rg[0]), float(rg[2]))
+                if d_l < 4.2 and float(rg[1]) > 1.55:
+                    continue
+                try_add("ledge", "goto", u, v, rg, 2.2 + min(float(rg[1]), 1.5))
 
     # 5. Walkable ground frontiers across 4 azimuth sectors (reachable 2.5..14m dry paths, avoiding cliffs!)
     wm = valid & st.walkable_mask & (~st.cliff_mask) & (dist_xz >= 2.5) & (dist_xz <= 14.0)
@@ -685,6 +699,34 @@ def extract_3d_affordances(
                 k = int(np.argmin(np.abs(ds - target_d)))
                 u, v = (cx[k] + 0.5) / W, (cy[k] + 0.5) / H
                 try_add("path", "goto", u, v, rel[cy[k], cx[k]], 1.6 + float(ds[k]) / 10.0)
+
+    # 5b. Persistent reachable 3D geodesic frontiers from LocalSpatialMap3D (including out-of-FOV memory!)
+    if local_map is not None:
+        for fr in local_map.extract_reachable_frontiers(st, max_frontiers=2):
+            tw_f = fr["target_world"]
+            if any(float(np.linalg.norm(tw_f - c.target_world)) < 2.5 for c in cands):
+                continue
+            rg_f = fr["rel_grav"]
+            uv_f = fr["uv"]
+            feat_c, feat_r = _patch_at_uv(st, float(uv_f[0]), float(uv_f[1])) if fr["in_view"] else (None, None)
+            cand_f = Candidate3D(
+                cid=len(cands) + 1,
+                kind="path",
+                default_mode="goto",
+                uv=uv_f,
+                rel_grav=rg_f,
+                target_world=tw_f,
+                dist_m=round(float(fr["dist_m"]), 1),
+                dy_m=round(float(rg_f[1]), 1),
+                dino_feat=feat_c,
+                dino_raw=feat_r,
+                salience=2.3,
+                is_spatial=True,
+                is_memory_frontier=True,
+            )
+            if memory is not None:
+                memory.annotate_candidate(cand_f, st)
+            cands.append(cand_f)
 
     # 6. Always offer an explicit "walk toward camera / turn away" 3D spatial candidate when close to a wall
     #    or shortly after entering a new room (breaks foyer exit-door traps cleanly!)
@@ -711,6 +753,20 @@ def extract_3d_affordances(
         if memory is not None:
             memory.annotate_candidate(c_back, st)
         cands.append(c_back)
+
+    # Annotate every spatial candidate with exact 3D geodesic reachability & detour ratio from LocalSpatialMap3D
+    if local_map is not None:
+        for c in cands:
+            if c.is_spatial:
+                q = local_map.query_target(
+                    st, c.target_world, allow_wall_endpoint=(c.kind in ("opening", "wall_feature", "object"))
+                )
+                c.detour_ratio = float(q["detour_ratio"])
+                c.los_clear = bool(q["los_clear"])
+                c.path_blocked = bool(q["path_blocked"])
+                c.geodesic_cost = float(q["geodesic_cost"])
+                if local_map.is_visited_world(c.target_world):
+                    c.novelty_m = min(c.novelty_m, 0.5)
 
     cands = cands[:max_spatial]
     # Re-index cleanly 1..K
@@ -791,6 +847,7 @@ class ModalAndCausalMonitor:
         self._menu_streak = 0
         self._health_streak = 0
         self._post_modal_cooldown = 0
+        self._modal_suppress = 0
         self._fluid_probe_ticks = 0
         self._prev_modal = False
         self._last_modal_btn = -1
@@ -834,6 +891,12 @@ class ModalAndCausalMonitor:
             rates = [(self.interact_hits[b] + 0.2) / (self.interact_tries[b] + 1.0) for b in cands]
             return cands[int(np.argmax(rates))]
         return cands[self._interact_probe_idx % len(cands)]
+
+    def suppress_closeup(self, ticks: int = 45):
+        """Suppress false modal triggers after live body motion or ineffective confirm."""
+        self._modal_suppress = max(self._modal_suppress, int(ticks))
+        self._frozen_streak = 0
+        self._menu_streak = 0
 
     def step(self, frame_rgb: np.ndarray, st: SpatialState3D, prev_pad: np.ndarray | None = None) -> dict:
         """Update pure-pixel modal, HUD-indicator, fluid, and causal button discovery signals."""
@@ -915,21 +978,27 @@ class ModalAndCausalMonitor:
             stick_pushed = float(stick_vec(int(prev_pad[0]))[2]) >= 0.45
             pressed_btns = [b for b in range(self.nb) if prev_pad[1 + b] > 0]
 
-        is_menu = bool((not st.is_fade) and walk_frac < 0.045)
+        if self._modal_suppress > 0:
+            self._modal_suppress -= 1
+        live_vertical = bool(abs(float(st.ego_dy_world)) >= 0.08 or float(st.ego_airborne_prob) >= 0.35)
+        is_menu = bool((not st.is_fade) and walk_frac < 0.045 and (not live_vertical) and self._modal_suppress <= 0)
         if is_menu:
             self._menu_streak += 1
         else:
             self._menu_streak = 0
 
-        # World frozen despite stick command (dialog box, text prompt, or modal screen)
+        # World frozen despite stick command OR close-up NPC/dialog cutscene camera (walk_frac < 0.24).
+        # Vertical body motion / jumping immediately falsifies a frozen dialog/menu!
         world_frozen = bool(
             (not st.is_fade)
             and (not st.scene_cut)
-            and st.ego_speed_xz < 0.08
-            and abs(st.cam_dyaw_deg) < 1.5
-            and pdiff < 2.2
+            and st.ego_speed_xz < 0.07
+            and (not live_vertical)
+            and abs(st.cam_dyaw_deg) < 1.4
+            and pdiff < 3.8
         )
-        if world_frozen and (stick_pushed or self._frozen_streak > 0):
+        closeup_dialog = bool(world_frozen and walk_frac < 0.24 and self._modal_suppress <= 0)
+        if world_frozen and (stick_pushed or closeup_dialog or (self._frozen_streak > 0 and self._modal_suppress <= 0)):
             self._frozen_streak += 1
         else:
             self._frozen_streak = 0
