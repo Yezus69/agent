@@ -134,7 +134,7 @@ def make_contact_sheet(
     cols: int = 4,
     scale: float = 1,
 ) -> Path:
-    if not frames:
+    if len(frames) == 0:
         raise ValueError("frames must be non-empty")
     if len(labels) != len(frames):
         raise ValueError(f"labels length ({len(labels)}) must match frames ({len(frames)})")
@@ -674,7 +674,7 @@ class FrontierCoach:
         hz: float = 10.0,
         model: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        if not frames_recent:
+        if len(frames_recent) == 0:
             raise ValueError("frames_recent must be non-empty")
 
         t_s = tick / max(hz, 1e-6)
@@ -767,7 +767,7 @@ class FrontierCoach:
         domain: str | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
-        if not frames:
+        if len(frames) == 0:
             raise ValueError("frames must be non-empty")
         idxs = sample_episode_indices(len(frames), num_frames=num_frames)
         sel = [frames[i] for i in idxs]
