@@ -1,0 +1,18 @@
+brief: |
+  TASK: Real-time 7-DoF Articulated Robot Conveyor Sorting (Franka Emika Panda).
+  OBJECTIVE: Intercept the moving RED cube on the live conveyor belt and push, scoop, or carry it off the front edge of the belt into the GREEN recessed sorting bin before it reaches the red discard end of the belt. Do NOT push or drop the BLUE distractor cube into the green bin.
+  WORLD & PHYSICS:
+  - A white-and-black 7-DoF articulated Franka Emika Panda robot arm with a two-finger gripper sits behind a dark moving conveyor belt (yellow stripes mark belt flow from left to right).
+  - Both a RED target cube and a BLUE distractor cube ride continuously from left to right along the moving belt at randomized lanes and speeds. The belt never pauses.
+  - In front of the belt lies a GREEN walled sorting bin at a randomized horizontal position. At the far right end of the belt lies a red discard zone where un-intercepted cubes drop off.
+  - Because the cubes move continuously along the belt and the green bin sits off the front side of the belt, the robot must actively coordinate its 7 revolute joints in real time to lower the gripper, track the moving RED cube, and push, scoop, or grasp-and-place it forward into the GREEN bin while leaving the BLUE cube out of the green bin.
+  CONTROLS (8 continuous joint-velocity & gripper actuators in [-1, +1]; 0 buttons):
+  - j1_pan: rotates the robot base horizontally (sweeps the arm left/right across the belt).
+  - j2_shldr: pitches the shoulder joint forward/down toward the conveyor or back/up.
+  - j3_roll: rotates the upper arm axially.
+  - j4_elbow: bends/extends the elbow joint (reaches further out or pulls back).
+  - j5_farm: rotates the forearm axially.
+  - j6_wrist: pitches the wrist/gripper angle up or down.
+  - j7_rot: rotates the gripper fingers axially.
+  - grip: positive opens the two gripper fingers; negative closes them.
+  SUCCESS CRITERION: The RED cube rests cleanly inside the GREEN target bin while the BLUE distractor cube is NOT inside the green bin.
