@@ -71,19 +71,25 @@ def _write_mp4(path: Path, frames: np.ndarray, hz: float) -> Path:
 
 
 class _CoachEvalActor:
-    def __init__(self, coach: Any, spec: EnvSpec, seed: int) -> None:
+    def __init__(self, coach: Any, spec: EnvSpec, seed: int, motor_sheet_path: Path | None = None) -> None:
         self.coach = coach
         self.spec = spec
         self.seed = int(seed)
+        self.motor_sheet_path = motor_sheet_path
         self.queue: list[tuple[np.ndarray, np.ndarray]] = []
         self.recent: list[np.ndarray] = []
         self.session_id: str | None = None
         self.step_idx = 0
         self.tick = 0
+        self.done_claimed = False
+        self.hold_act: tuple[np.ndarray, np.ndarray] | None = None
         self.prev_action_str = "none (start of episode)"
 
     def __call__(self, frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         self.recent.append(frame.copy())
+        if self.done_claimed and self.hold_act is not None:
+            self.tick += 1
+            return self.hold_act[0].copy(), self.hold_act[1].copy()
         if not self.queue:
             directive, self.session_id = self.coach.plan_step(
                 frames_recent=self.recent,
@@ -92,7 +98,7 @@ class _CoachEvalActor:
                 cont_dim=self.spec.cont_dim,
                 btn_dim=self.spec.btn_dim,
                 action_labels=self.spec.action_labels,
-                motor_sheet_path=None,
+                motor_sheet_path=self.motor_sheet_path,
                 step_idx=self.step_idx,
                 max_ticks=self.spec.max_ticks,
                 tick=self.tick,
@@ -111,6 +117,9 @@ class _CoachEvalActor:
             n_hold = max(1, int(directive["ticks"]))
             for _ in range(n_hold):
                 self.queue.append((c_arr.copy(), b_arr.copy()))
+            if bool(directive.get("done_claim", False)) and self.tick >= min(8, self.spec.max_ticks):
+                self.done_claimed = True
+                self.hold_act = (c_arr.copy(), b_arr.copy())
             self.prev_action_str = (
                 f"cont={[round(float(x), 2) for x in c_arr]} btn={b_arr.tolist()} for {n_hold} ticks"
             )
@@ -135,6 +144,8 @@ def run_eval(
     max_ticks: int | None = None,
     hz: float = 10.0,
     coach_model: str = "sonnet",
+    coach_effort: str = "low",
+    motor_sheet: str | Path | None = None,
     init_seed: int = 0,
     tri_eye: Any | None = None,
     coach: Any | None = None,
@@ -192,6 +203,7 @@ def run_eval(
                     work_dir=out / "coach_eval",
                     model=coach_model,
                     domain=domain,
+                    effort=coach_effort,
                 )
 
         if vm_arm is not None:
@@ -236,7 +248,8 @@ def run_eval(
 
                 actor_fn: Callable[[np.ndarray], object] = _neural_actor
             else:
-                actor_fn = _CoachEvalActor(coach_inst, spec, seed_i)
+                ms = Path(motor_sheet).resolve() if motor_sheet is not None else None
+                actor_fn = _CoachEvalActor(coach_inst, spec, seed_i, motor_sheet_path=ms)
 
             res = run_realtime_episode(env, actor_fn, seed=seed_i, max_ticks=eval_max_ticks, hz=hz)
             frames = res["frames"]
@@ -339,6 +352,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-ticks", type=int, default=None)
     p.add_argument("--hz", type=float, default=10.0)
     p.add_argument("--coach-model", default="sonnet", choices=VALID_MODELS)
+    p.add_argument("--coach-effort", default="low")
+    p.add_argument("--motor-sheet", default=None, type=Path)
     p.add_argument("--seed", type=int, default=0)
     return p
 
@@ -359,6 +374,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         max_ticks=args.max_ticks,
         hz=float(args.hz),
         coach_model=args.coach_model,
+        coach_effort=args.coach_effort,
+        motor_sheet=args.motor_sheet,
         init_seed=int(args.seed),
     )
     compact = {k: v for k, v in summary.items() if k != "episodes"}
