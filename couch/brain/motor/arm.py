@@ -38,7 +38,8 @@ def save_gate1_checkpoint(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = dict(
-        version="gate1_v1",
+        version="gate1_v2" if dynamics.edge_aware else "gate1_v1",
+        edge_aware=bool(dynamics.edge_aware),
         buttons=list(buttons),
         dino_dim=int(policy.dino_dim),
         dyn_hidden=int(dynamics.hidden),
@@ -62,6 +63,7 @@ def load_gate1_checkpoint(
         dino_dim=int(ckpt.get("dino_dim", 12)),
         hidden=int(ckpt.get("dyn_hidden", 192)),
         horizon=int(ckpt.get("horizon", 15)),
+        edge_aware=bool(ckpt.get("edge_aware", False)),
     ).to(device)
     pol = MotorPolicy3D(
         nb=nb,
@@ -220,13 +222,19 @@ class Gate1MotorArm:
         rel_3d: np.ndarray | None = None,
         param: np.ndarray | float | None = None,
         mask: np.ndarray | None = None,
+        target_world: np.ndarray | None = None,
+        target_feat: np.ndarray | None = None,
     ):
         m = np.ones(self.n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
         for i in np.flatnonzero(m):
             uv_i = None if uv is None else (uv[i] if np.asarray(uv).ndim == 2 else uv)
             r3_i = None if rel_3d is None else (rel_3d[i] if np.asarray(rel_3d).ndim == 2 else rel_3d)
             par_i = 0.0 if param is None else (float(param[i]) if np.ndim(param) > 0 else float(param))
-            self._trackers[i].set_intent(mode, uv=uv_i, rel_3d=r3_i, param=par_i, st=self._last_states[i])
+            tw_i = None if target_world is None else (target_world[i] if np.asarray(target_world).ndim == 2 else target_world)
+            tf_i = None if target_feat is None else (target_feat[i] if np.asarray(target_feat).ndim == 2 else target_feat)
+            self._trackers[i].set_intent(
+                mode, uv=uv_i, rel_3d=r3_i, param=par_i, st=self._last_states[i], target_world=tw_i, target_feat=tf_i
+            )
             self._h[:, i, :].zero_()
 
     def observe(self, executed_pad: np.ndarray):
@@ -234,6 +242,94 @@ class Gate1MotorArm:
         if arr.ndim == 1:
             arr = arr[None]
         self._prev_pad[: len(arr)] = arr[: self.n]
+
+    @torch.inference_mode()
+    def act_on_state(
+        self,
+        i: int,
+        st: SpatialState3D,
+        interact_btn: int = -1,
+        confirm_btn: int = -1,
+        in_fluid: bool = False,
+    ) -> tuple[np.ndarray, dict]:
+        """Compute 10 Hz motor pad for body i given an already-computed SpatialState3D (zero duplicate vision!)."""
+        self._last_states[i] = st
+        intent = self._trackers[i].observe(st)
+        intent["mode"] = self._trackers[i].mode
+        self._last_intents[i] = intent
+
+        pad = np.zeros(1 + self.nb, dtype=np.uint8)
+        pad[0] = STICK["center"]
+        if st.is_fade:
+            self._last_plan_info[i] = dict(mode="fade")
+            return pad, intent
+
+        ego_v = extract_ego_vec(st)
+        prev_s = stick_vec(int(self._prev_pad[i, 0]))
+        prev_b = (self._prev_pad[i, 1:] > 0).astype(np.float32)
+        prop_v = np.concatenate([ego_v, intent["goal_vec"], prev_s, prev_b], axis=0)
+
+        grid_t = torch.from_numpy(st.grid_15x20[None]).to(self.device)
+        canvas_t = torch.from_numpy(intent["canvas"][None]).to(self.device)
+        prop_t = torch.from_numpy(prop_v[None]).to(self.device)
+        ego_t = torch.from_numpy(ego_v[None]).to(self.device)
+
+        if st.dino_patches is not None:
+            dp_t = torch.from_numpy(st.dino_patches[None]).to(self.device)
+            dino_pol = self.policy.project_dino(dp_t)
+            dino_dyn = self.dynamics.project_dino(dp_t)
+        else:
+            dino_pol = torch.zeros((1, self.policy.dino_dim, 15, 20), device=self.device)
+            dino_dyn = torch.zeros((1, self.dynamics.dino_dim, 15, 20), device=self.device)
+
+        h_i = self._h[:, i : i + 1, :].contiguous()
+        pol_out = self.policy(grid_t, canvas_t, dino_pol, prop_t, h=h_i)
+        self._h[:, i : i + 1, :] = pol_out["h"]
+
+        stick_logits = pol_out["stick_logits"][0]
+        stick_logp = F.log_softmax(stick_logits, dim=-1)
+        btn_probs = torch.sigmoid(pol_out["btn_logits"][0]).cpu().numpy()
+
+        pol_pad = np.zeros(1 + self.nb, dtype=np.uint8)
+        pol_pad[0] = int(torch.argmax(stick_logits).item())
+        pol_pad[1:] = ((btn_probs >= self.btn_thr) & self.allowed).astype(np.uint8)
+
+        if self.planner_mode == "policy" and intent["mode"] not in ("confirm", "interact", "enter") and not in_fluid:
+            chosen = pol_pad
+            self._last_plan_info[i] = dict(mode="policy")
+        else:
+            h_scene = self.dynamics.encode_scene(grid_t, dino_dyn, ego_t)
+            if self.planner_mode == "mpc":
+                chosen, pinfo = self.dynamics.plan_mpc(
+                    h_scene,
+                    intent,
+                    self.allowed,
+                    policy_pad=None,
+                    policy_stick_logp=None,
+                    prior_weight=0.0,
+                    prev_btn=self._prev_pad[i, 1:],
+                    interact_btn=interact_btn,
+                    confirm_btn=confirm_btn,
+                    in_fluid=in_fluid,
+                )
+            else:
+                chosen, pinfo = self.dynamics.plan_mpc(
+                    h_scene,
+                    intent,
+                    self.allowed,
+                    policy_pad=pol_pad,
+                    policy_stick_logp=stick_logp,
+                    prior_weight=self.prior_weight,
+                    prev_btn=self._prev_pad[i, 1:],
+                    interact_btn=interact_btn,
+                    confirm_btn=confirm_btn,
+                    in_fluid=in_fluid,
+                )
+            self._last_plan_info[i] = pinfo
+
+        chosen[1:] = (chosen[1:] & self.allowed.astype(np.uint8))
+        self._prev_pad[i] = chosen
+        return chosen, intent
 
     @torch.inference_mode()
     def act(self, frames: np.ndarray, first: np.ndarray | None = None) -> np.ndarray:
@@ -251,71 +347,9 @@ class Gate1MotorArm:
             self._restore_eye(self._body_eye_states[i])
             st = self.eye.step(frames[i], time_gpu=False)
             self._body_eye_states[i] = self._snapshot_eye()
-            self._last_states[i] = st
-
-            intent = self._trackers[i].observe(st)
-            intent["mode"] = self._trackers[i].mode
-            self._last_intents[i] = intent
-
-            if st.is_fade:
-                pads[i, 0] = STICK["center"]
-                continue
-
-            ego_v = extract_ego_vec(st)
-            prev_s = stick_vec(int(self._prev_pad[i, 0]))
-            prev_b = (self._prev_pad[i, 1:] > 0).astype(np.float32)
-            prop_v = np.concatenate([ego_v, intent["goal_vec"], prev_s, prev_b], axis=0)
-
-            grid_t = torch.from_numpy(st.grid_15x20[None]).to(self.device)
-            canvas_t = torch.from_numpy(intent["canvas"][None]).to(self.device)
-            prop_t = torch.from_numpy(prop_v[None]).to(self.device)
-            ego_t = torch.from_numpy(ego_v[None]).to(self.device)
-
-            if st.dino_patches is not None:
-                dp_t = torch.from_numpy(st.dino_patches[None]).to(self.device)
-                dino_pol = self.policy.project_dino(dp_t)
-                dino_dyn = self.dynamics.project_dino(dp_t)
-            else:
-                dino_pol = torch.zeros((1, self.policy.dino_dim, 15, 20), device=self.device)
-                dino_dyn = torch.zeros((1, self.dynamics.dino_dim, 15, 20), device=self.device)
-
-            # Fast 10 Hz neural policy forward pass (~0.8 ms)
-            h_i = self._h[:, i : i + 1, :].contiguous()
-            pol_out = self.policy(grid_t, canvas_t, dino_pol, prop_t, h=h_i)
-            self._h[:, i : i + 1, :] = pol_out["h"]
-
-            stick_logits = pol_out["stick_logits"][0]
-            stick_logp = F.log_softmax(stick_logits, dim=-1)
-            btn_probs = torch.sigmoid(pol_out["btn_logits"][0]).cpu().numpy()
-
-            pol_pad = np.zeros(1 + self.nb, dtype=np.uint8)
-            pol_pad[0] = int(torch.argmax(stick_logits).item())
-            pol_pad[1:] = ((btn_probs >= self.btn_thr) & self.allowed).astype(np.uint8)
-
-            if self.planner_mode == "policy":
-                chosen = pol_pad
-                self._last_plan_info[i] = dict(mode="policy")
-            else:
-                h_scene = self.dynamics.encode_scene(grid_t, dino_dyn, ego_t)
-                if self.planner_mode == "mpc":
-                    chosen, pinfo = self.dynamics.plan_mpc(
-                        h_scene, intent, self.allowed, policy_pad=None, policy_stick_logp=None, prior_weight=0.0
-                    )
-                else:
-                    chosen, pinfo = self.dynamics.plan_mpc(
-                        h_scene,
-                        intent,
-                        self.allowed,
-                        policy_pad=pol_pad,
-                        policy_stick_logp=stick_logp,
-                        prior_weight=self.prior_weight,
-                    )
-                self._last_plan_info[i] = pinfo
-
-            chosen[1:] = (chosen[1:] & self.allowed.astype(np.uint8))
+            chosen, _ = self.act_on_state(i, st)
             pads[i] = chosen
 
-        self._prev_pad = pads.copy()
         return pads
 
     def close(self):

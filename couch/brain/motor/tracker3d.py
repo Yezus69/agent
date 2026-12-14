@@ -27,8 +27,9 @@ TARGET_CH = 6
 GOAL_DIM = 16
 EGO_DIM = 16
 
-MODES = ("goto", "look", "orbit", "recover")
+MODES = ("goto", "look", "orbit", "recover", "enter", "interact", "confirm")
 MODE_IDX = {m: i for i, m in enumerate(MODES)}
+_CORE_MODE_IDX = {"goto": 0, "look": 1, "orbit": 2, "recover": 3, "enter": 0, "interact": 0, "confirm": 1}
 
 _YS = (np.arange(GRID_H, dtype=np.float32) + 0.5) / GRID_H
 _XS = (np.arange(GRID_W, dtype=np.float32) + 0.5) / GRID_W
@@ -123,7 +124,7 @@ def build_goal_tensors(
     bearing = math.atan2(dx, dz) if dist_xz > 0.08 else 0.0
 
     m_oh = np.zeros(4, dtype=np.float32)
-    m_oh[MODE_IDX.get(mode, 0)] = 1.0
+    m_oh[_CORE_MODE_IDX.get(mode, 0)] = 1.0
 
     goal_vec = np.array(
         [
@@ -157,7 +158,7 @@ def build_goal_tensors(
             dv = (_GRID_V - float(v_p)) / 0.13
             canvas[0] = np.exp(-0.5 * (du * du + dv * dv))
 
-    if pts_15x20 is not None and ego_feet_grav is not None and mode in ("goto", "orbit", "recover"):
+    if pts_15x20 is not None and ego_feet_grav is not None and mode in ("goto", "orbit", "recover", "enter", "interact"):
         p_tgt = ego_feet_grav.astype(np.float32) + g
         diff = pts_15x20 - p_tgt[:, None, None]  # (3, 15, 20)
         d2 = (diff * diff).sum(axis=0)
@@ -169,7 +170,7 @@ def build_goal_tensors(
         canvas[2] = np.clip(dino_sim_15x20, -1.0, 1.0)
 
     # Channel 4: directional azimuth alignment field across columns (active even when target is behind camera!)
-    if mode in ("goto", "orbit", "recover") and dist_xz > 0.15:
+    if mode in ("goto", "orbit", "recover", "enter", "interact") and dist_xz > 0.15:
         col_angle = (_GRID_U - 0.5) * 1.15  # approx horizontal angle in radians across FOV
         canvas[4] = np.cos(col_angle - bearing).astype(np.float32)
     elif mode == "look":
@@ -239,8 +240,10 @@ class TargetTracker3D:
         rel_3d: np.ndarray | None = None,
         param: float = 0.0,
         st: SpatialState3D | None = None,
+        target_world: np.ndarray | None = None,
+        target_feat: np.ndarray | None = None,
     ):
-        """Set a new motor intent (immediately anchored if `st` is provided, else anchored on next `step`)."""
+        """Set a new motor intent (immediately anchored if `st` or `target_world` is provided)."""
         m = str(mode).lower()
         if m == "ledge":
             m = "goto"
@@ -249,12 +252,26 @@ class TargetTracker3D:
         self.mode = m
         self.active = True
         self.ticks_in_intent = 0
-        self.target_world = None
-        self.target_feat = None
+        self.target_world = None if target_world is None else np.asarray(target_world, dtype=np.float32).copy()
+        self.target_feat = None if target_feat is None else np.asarray(target_feat, dtype=np.float32).copy()
         self.rem_yaw_deg = 0.0
         self.rem_pitch_deg = 0.0
         self.orbit_accum_deg = 0.0
         self._prev_orbit_ang = None
+        if self.target_world is not None and m in ("goto", "enter", "interact", "orbit"):
+            self._pending = None
+            if m == "orbit":
+                self.orbit_side = 1.0 if float(param) >= 0.0 else -1.0
+                self.orbit_target_deg = 180.0
+                if st is not None and not st.is_fade:
+                    d_w = self.target_world - st.ego_pos_world
+                    d0 = math.hypot(float(d_w[0]), float(d_w[2]))
+                    self.orbit_radius_m = float(np.clip(d0 * 0.72, 2.2, 4.4))
+                    self._prev_orbit_ang = math.atan2(
+                        float(st.ego_pos_world[0] - self.target_world[0]),
+                        float(st.ego_pos_world[2] - self.target_world[2]),
+                    )
+            return
         self._pending = dict(
             mode=m,
             uv=np.asarray(uv, dtype=np.float32).copy() if uv is not None else None,
@@ -280,10 +297,14 @@ class TargetTracker3D:
             self.rem_yaw_deg = deg
             self.rem_pitch_deg = 0.0
             self.target_world = st.ego_pos_world.copy()
+        elif m == "confirm":
+            self.rem_yaw_deg = 0.0
+            self.rem_pitch_deg = 0.0
+            self.target_world = st.ego_pos_world.copy()
         elif m == "recover":
             rel_g = pick_open_recovery_target(st)
             self.target_world = (st.ego_pos_world + grav_to_world(st, rel_g)).astype(np.float32)
-        elif m in ("goto", "orbit"):
+        elif m in ("goto", "orbit", "enter", "interact"):
             if p["rel_3d"] is not None:
                 rel_g = p["rel_3d"].astype(np.float32)
                 self.target_world = (st.ego_pos_world + grav_to_world(st, rel_g)).astype(np.float32)
@@ -346,6 +367,11 @@ class TargetTracker3D:
             obj_rel_grav = np.zeros(3, dtype=np.float32)
             proj_uvz = (0.5, 0.5, -1.0)
             arrived = abs(self.rem_yaw_deg) < 12.0
+        elif self.mode == "confirm":
+            rel_grav = np.zeros(3, dtype=np.float32)
+            obj_rel_grav = np.zeros(3, dtype=np.float32)
+            proj_uvz = (0.5, 0.5, -1.0)
+            arrived = self.ticks_in_intent >= 6
         else:
             if self.target_world is None:
                 self.target_world = (st.ego_pos_world + grav_to_world(st, np.array([0.0, 0.0, 4.0]))).astype(np.float32)
@@ -419,6 +445,14 @@ class TargetTracker3D:
                     proj_uvz = project_grav_to_uv(st, feet + raw_rel)
                 rel_grav = raw_rel
                 arrived = (self.ticks_in_intent >= 15) and (st.blocked_score < 0.35)
+            elif self.mode == "enter":
+                rel_grav = raw_rel
+                dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
+                arrived = bool(st.scene_cut) or (dist_xz < 0.75 and abs(float(rel_grav[1])) < 0.65 and self.ticks_in_intent >= 10)
+            elif self.mode == "interact":
+                rel_grav = raw_rel
+                dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))
+                arrived = dist_xz < 1.35 and self.ticks_in_intent >= 6
             else:
                 rel_grav = raw_rel
                 dist_xz = math.hypot(float(rel_grav[0]), float(rel_grav[2]))

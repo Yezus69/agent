@@ -75,13 +75,23 @@ class _ConvBlock(nn.Module):
 class ActionEffect3DNet(nn.Module):
     """Multi-horizon (1-15 tick) self-supervised 3D forward & inverse dynamics world model."""
 
-    def __init__(self, nb: int = 8, dino_dim: int = 12, hidden: int = 192, horizon: int = HORIZON):
+    def __init__(
+        self,
+        nb: int = 8,
+        dino_dim: int = 12,
+        hidden: int = 192,
+        horizon: int = HORIZON,
+        edge_aware: bool = False,
+    ):
         super().__init__()
         self.nb = int(nb)
         self.dino_dim = int(dino_dim)
         self.hidden = int(hidden)
         self.horizon = int(horizon)
-        self.act_dim = 3 + self.nb
+        self.edge_aware = bool(edge_aware)
+        self.act_dim = (3 + 2 * self.nb) if self.edge_aware else (3 + self.nb)
+        self.disc_interact_btn = -1
+        self.disc_confirm_btn = -1
 
         # Self-fitted PCA basis on own-play DINOv3 patches (zero telemetry)
         self.register_buffer("pca_mean", torch.zeros(768))
@@ -149,6 +159,16 @@ class ActionEffect3DNet(nn.Module):
             nn.SiLU(),
             nn.Linear(128, 8),
         )
+        # Optional self-supervised hazard imagination head (trained strictly from pure-pixel Indicators)
+        self.haz_head = (
+            nn.Sequential(
+                nn.Linear(self.hidden + 64, 64),
+                nn.SiLU(),
+                nn.Linear(64, 1),
+            )
+            if self.edge_aware
+            else None
+        )
 
         # Self-supervised Inverse 3D Dynamics head: (h_scene, desired 5-tick effect [dx, dy, dz, dyaw, max_h]) -> action
         self.inv_trunk = nn.Sequential(
@@ -193,14 +213,44 @@ class ActionEffect3DNet(nn.Module):
         e = self.ego_enc(ego_vec)
         return self.scene_proj(torch.cat([g, s, e], dim=-1))
 
-    def rollout(self, h_scene: torch.Tensor, action_seq: torch.Tensor) -> dict[str, torch.Tensor]:
+    def augment_action_edges(
+        self,
+        act_seq: torch.Tensor,
+        prev_btn: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Append rising-edge button features `btn_t * (1 - btn_{t-1})` when edge_aware=True."""
+        if not self.edge_aware:
+            return act_seq
+        if act_seq.shape[-1] == 3 + 2 * self.nb:
+            return act_seq
+        btns = act_seq[..., 3 : 3 + self.nb]
+        if prev_btn is None:
+            p0 = torch.zeros_like(btns[:, :1, :])
+        else:
+            p0 = prev_btn.to(device=btns.device, dtype=btns.dtype)
+            if p0.ndim == 1:
+                p0 = p0[None, None, :].expand(btns.shape[0], 1, self.nb)
+            elif p0.ndim == 2:
+                p0 = p0[:, None, :]
+        prev_seq = torch.cat([p0, btns[:, :-1, :]], dim=1)
+        rising = (btns > 0.5).float() * (1.0 - (prev_seq > 0.5).float())
+        return torch.cat([act_seq[..., : 3 + self.nb], rising], dim=-1)
+
+    def rollout(
+        self,
+        h_scene: torch.Tensor,
+        action_seq: torch.Tensor,
+        prev_btn: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Unroll action-conditioned 3D physics over H steps.
 
         Args:
             h_scene:    (B, hidden) encoded initial 3D scene latent at anchor tick t.
-            action_seq: (B, H, 3 + nb) continuous [ux, uy, mag, btns...].
+            action_seq: (B, H, 3 + nb) or (B, H, 3 + 2*nb) continuous action sequences.
+            prev_btn:   optional (B, nb) or (nb,) previous-tick button state for rising-edge dynamics.
         Returns dict of (B, H, ...) predictions in anchor-t gravity-aligned frame.
         """
+        action_seq = self.augment_action_edges(action_seq, prev_btn=prev_btn)
         B, H, _ = action_seq.shape
         h = h_scene
         a_emb = self.act_enc(action_seq)  # (B, H, 64)
@@ -211,23 +261,27 @@ class ActionEffect3DNet(nn.Module):
         heights = []
         blk_logits = []
         speeds = []
+        haz_logits = [] if self.haz_head is not None else None
 
         for k in range(H):
             ak = a_emb[:, k, :]
             h = self.step_ln(self.gru(ak, h))
-            out = self.dyn_head(torch.cat([h, ak], dim=-1))
+            hak = torch.cat([h, ak], dim=-1)
+            out = self.dyn_head(hak)
             step_dpos.append(out[:, 0:3])
             step_dyaw.append(out[:, 3])
             step_dpit.append(out[:, 4])
             heights.append(F.softplus(out[:, 5]))
             blk_logits.append(out[:, 6])
             speeds.append(F.softplus(out[:, 7]))
+            if haz_logits is not None:
+                haz_logits.append(self.haz_head(hak).squeeze(-1))
 
         step_dpos_t = torch.stack(step_dpos, dim=1)  # (B, H, 3)
         step_dyaw_t = torch.stack(step_dyaw, dim=1)  # (B, H)
         step_dpit_t = torch.stack(step_dpit, dim=1)  # (B, H)
 
-        return dict(
+        res = dict(
             step_dpos=step_dpos_t,
             cum_dpos=torch.cumsum(step_dpos_t, dim=1),  # (B, H, 3) meters
             step_dyaw=step_dyaw_t,
@@ -238,6 +292,9 @@ class ActionEffect3DNet(nn.Module):
             blocked_logit=torch.stack(blk_logits, dim=1),  # (B, H)
             speed_xz=torch.stack(speeds, dim=1),  # (B, H) m/tick
         )
+        if haz_logits is not None:
+            res["hazard_logit"] = torch.stack(haz_logits, dim=1)  # (B, H)
+        return res
 
     def predict_inverse(self, h_scene: torch.Tensor, target_eff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         z = self.inv_trunk(torch.cat([h_scene, target_eff], dim=-1))
@@ -254,9 +311,12 @@ class ActionEffect3DNet(nn.Module):
         allowed_mask: np.ndarray,
         policy_pad: np.ndarray | None = None,
         mode: str = "goto",
+        prev_btn: np.ndarray | None = None,
+        in_fluid: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build a compact, general, smooth H-tick candidate action library (zero game-specific button names).
 
+        Includes rising-edge tap/release pulses for edge-triggered actuators (camera snap, jump, swim, enter).
         Returns:
             first_pads: (M, 1 + nb) uint8 discrete first-tick pads
             act_seqs:   (M, H, 3 + nb) float32 continuous action sequences for batched rollout
@@ -264,6 +324,7 @@ class ActionEffect3DNet(nn.Module):
         H = self.horizon
         nb = self.nb
         allow = np.asarray(allowed_mask, dtype=bool)
+        pbtn = np.zeros(nb, dtype=np.float32) if prev_btn is None else (np.asarray(prev_btn) > 0).astype(np.float32)
         j_btn = int(self.disc_jump_btn.item())
         cr_btn = int(self.disc_cam_right_btn.item())
         cl_btn = int(self.disc_cam_left_btn.item())
@@ -277,7 +338,7 @@ class ActionEffect3DNet(nn.Module):
         plans_cell: list[np.ndarray] = []  # each (H,) int
         plans_btn: list[np.ndarray] = []  # each (H, nb) float32
 
-        def add_plan(cells_h: np.ndarray, btn_idx: int = -1, btn_slice: slice = slice(0, 0)):
+        def add_plan(cells_h: np.ndarray, btn_idx: int = -1, btn_slice: slice | list[int] = slice(0, 0)):
             b = np.zeros((H, nb), dtype=np.float32)
             if 0 <= btn_idx < nb and allow[btn_idx]:
                 b[btn_slice, btn_idx] = 1.0
@@ -312,31 +373,43 @@ class ActionEffect3DNet(nn.Module):
                 seq[:6] = c_start
                 add_plan(seq)
 
-        # 4. Discovered jump-button arcs (8 directions x early/mid jump press -> ledges & gaps!)
+        # 4. Discovered jump-button arcs (8 directions x early/mid/pulsed jump press -> ledges, portals, swim!)
         if j_btn >= 0:
+            pulse_phase = 1 if (in_fluid and pbtn[j_btn] > 0.5) else 0
+            pulse_ticks = [t for t in range(pulse_phase, H, 3)]
             for ang in np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False):
                 c = angle_to_stick_cell(float(ang))
-                add_plan(np.full(H, c), btn_idx=j_btn, btn_slice=slice(0, 3))
-            # Delayed jump after 4 ticks of approach run
+                if in_fluid:
+                    add_plan(np.full(H, c), btn_idx=j_btn, btn_slice=pulse_ticks)
+                else:
+                    add_plan(np.full(H, c), btn_idx=j_btn, btn_slice=slice(0, 3))
+            # Delayed jump after 4 ticks of approach run (or standing high jump for enter/ledge)
             for ang in (math.pi * 0.5, math.pi * 0.25, math.pi * 0.75, 0.0, math.pi):
                 c = angle_to_stick_cell(float(ang))
                 add_plan(np.full(H, c), btn_idx=j_btn, btn_slice=slice(4, 7))
+            if mode == "enter":
+                # Release-and-rejump pulse in case previous tick already held jump
+                add_plan(np.full(H, STICK["forward"]), btn_idx=j_btn, btn_slice=slice(1, 4))
 
-        # 5. Discovered camera-yaw buttons (stationary + gentle forward/side arcs for LOOK and ORBIT!)
-        for cb in (cr_btn, cl_btn):
-            if cb >= 0:
-                add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=slice(0, 2))
-                add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=slice(0, 5))
-                add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=slice(0, 10))
-                if mode != "look":
-                    for ang in (math.pi * 0.5, 0.0, math.pi, -math.pi * 0.5):
-                        add_plan(np.full(H, angle_to_stick_cell(ang)), btn_idx=cb, btn_slice=slice(0, 3))
+        # 5. Discovered camera-yaw buttons with RISING-EDGE TAP PULSES (strictly in LOOK/ALL mode so GOTO/ORBIT never whip-pan mid-stride!)
+        if mode in ("look", "all"):
+            for cb in (cr_btn, cl_btn):
+                if cb >= 0:
+                    if pbtn[cb] > 0.5:
+                        # Must release on tick 0 so next tick triggers a fresh rising edge!
+                        add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=[t for t in range(1, H, 3)])
+                        add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=[1, 2, 5, 6, 9, 10])
+                    else:
+                        add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=[0])
+                        add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=[t for t in range(0, H, 3)])
+                        add_plan(np.full(H, STICK["center"]), btn_idx=cb, btn_slice=[0, 1, 4, 5, 8, 9])
 
         # 6. Fallback button exploration for LOOK if camera buttons haven't been discovered yet
         if mode == "look" and cr_btn < 0 and cl_btn < 0:
             for bi in range(nb):
                 if allow[bi]:
-                    add_plan(np.full(H, STICK["center"]), btn_idx=bi, btn_slice=slice(0, 4))
+                    sl = [1, 2, 5, 6] if pbtn[bi] > 0.5 else [0, 1, 4, 5]
+                    add_plan(np.full(H, STICK["center"]), btn_idx=bi, btn_slice=sl)
 
         M = len(plans_cell)
         cells_arr = np.stack(plans_cell, axis=0)  # (M, H)
@@ -358,6 +431,10 @@ class ActionEffect3DNet(nn.Module):
         policy_pad: np.ndarray | None = None,
         policy_stick_logp: torch.Tensor | None = None,
         prior_weight: float = 0.0,
+        prev_btn: np.ndarray | None = None,
+        interact_btn: int = -1,
+        confirm_btn: int = -1,
+        in_fluid: bool = False,
     ) -> tuple[np.ndarray, dict]:
         """Score all candidate 15-tick plans inside the learned 3D world model (~1.5 ms on GPU).
 
@@ -368,14 +445,33 @@ class ActionEffect3DNet(nn.Module):
             policy_pad: optional (1+nb,) uint8 policy candidate to include
             policy_stick_logp: optional (CELLS,) log-probs from MotorPolicy3D for soft hybrid prior
             prior_weight: weight on policy stick log-prob (0.0 = pure MPC, >0 = policy-guided hybrid)
+            prev_btn: optional (nb,) previous tick button presses (for edge-triggered pulse control)
+            interact_btn: optional causally-discovered interact button index
+            confirm_btn: optional causally-discovered modal confirm button index
+            in_fluid: True when self-detected in water/viscous hazard (enables rhythmic swim strokes)
         """
         mode = intent.get("mode", "goto")
-        first_pads, act_seqs_np = self.build_candidate_plans(allowed_mask, policy_pad=policy_pad, mode=mode)
+        allow = np.asarray(allowed_mask, dtype=bool)
+        pbtn = np.zeros(self.nb, dtype=np.uint8) if prev_btn is None else (np.asarray(prev_btn) > 0).astype(np.uint8)
+
+        # Direct clean rising-edge pulse for modal CONFIRM (dialogs, star-select menus)
+        if mode == "confirm":
+            pad = np.zeros(1 + self.nb, dtype=np.uint8)
+            pad[0] = STICK["center"]
+            c_btn = confirm_btn if (0 <= confirm_btn < self.nb and allow[confirm_btn]) else int(self.disc_jump_btn.item())
+            if 0 <= c_btn < self.nb and allow[c_btn] and pbtn[c_btn] == 0:
+                pad[1 + c_btn] = 1
+            return pad, dict(best_cost=0.0, mode="confirm", btn=c_btn)
+
+        first_pads, act_seqs_np = self.build_candidate_plans(
+            allowed_mask, policy_pad=policy_pad, mode=mode, prev_btn=pbtn, in_fluid=in_fluid
+        )
         M = len(first_pads)
         dev = h_scene.device
         h_batch = h_scene.expand(M, -1)
         act_seqs = torch.from_numpy(act_seqs_np).to(dev)
-        pred = self.rollout(h_batch, act_seqs)
+        pbtn_t = torch.from_numpy(pbtn.astype(np.float32)).to(dev)
+        pred = self.rollout(h_batch, act_seqs, prev_btn=pbtn_t)
 
         cum_dpos = pred["cum_dpos"]  # (M, H, 3) meters
         cum_dyaw_deg = pred["cum_dyaw"] * 45.0  # (M, H) deg
@@ -383,6 +479,11 @@ class ActionEffect3DNet(nn.Module):
         blk_p = torch.sigmoid(pred["blocked_logit"])  # (M, H)
 
         mean_blk = blk_p.mean(dim=1)  # (M,)
+        mean_haz = (
+            torch.sigmoid(pred["hazard_logit"]).mean(dim=1)
+            if ("hazard_logit" in pred and not in_fluid)
+            else torch.zeros_like(mean_blk)
+        )
         btn_energy = act_seqs[:, :, 3:].mean(dim=(1, 2))  # gentle parsimony against gratuitous button spam
 
         if mode == "look":
@@ -397,12 +498,13 @@ class ActionEffect3DNet(nn.Module):
             net_disp = torch.hypot(cum_dpos[:, -1, 0], cum_dpos[:, -1, 2])
             mid_disp = torch.hypot(cum_dpos[:, 7, 0], cum_dpos[:, 7, 2])
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - 0.8).max(dim=1).values
-            unneeded_jump = 0.45 * F.relu(ego_h.max(dim=1).values - 0.45)
+            unneeded_jump = 0.0 if in_fluid else 0.45 * F.relu(ego_h.max(dim=1).values - 0.45)
             cost = (
                 -0.75 * net_disp
                 - 0.35 * mid_disp
                 + 2.4 * mean_blk
                 + 1.6 * cliff_drop
+                + 3.5 * mean_haz
                 + unneeded_jump
                 + 0.08 * btn_energy
             )
@@ -421,33 +523,89 @@ class ActionEffect3DNet(nn.Module):
             rad_pen = 0.90 * (rad - r_des).abs().mean(dim=1) + 2.8 * F.relu(1.5 - rad).max(dim=1).values
             unneeded_jump = 0.85 * F.relu(ego_h.max(dim=1).values - 0.35)
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - 0.8).max(dim=1).values
-            cost = -3.4 * signed_sweep + rad_pen + 2.0 * mean_blk + unneeded_jump + 1.4 * cliff_drop + 0.08 * btn_energy
+            cost = (
+                -3.4 * signed_sweep
+                + rad_pen
+                + 2.0 * mean_blk
+                + unneeded_jump
+                + 1.4 * cliff_drop
+                + 3.5 * mean_haz
+                + 0.08 * btn_energy
+            )
+        elif mode == "enter":
+            # Portal / doorway / wall-painting entry: move directly INTO the target without shy wall-avoidance,
+            # and jump into elevated wall features (e.g. paintings / high windows / ledges) once within approach range!
+            g = torch.tensor(intent["rel_grav"], device=dev, dtype=torch.float32)
+            dist_xz_now = float(math.hypot(float(g[0]), float(g[2])))
+            dist_xz_all = torch.hypot(cum_dpos[:, :, 0] - g[0], cum_dpos[:, :, 2] - g[2])
+            dist_end = dist_xz_all[:, -1]
+            dist_min = dist_xz_all.min(dim=1).values
+            g_dy = float(g[1])
+            blk_w = 0.45 if dist_xz_now < 2.6 else 1.4
+            if g_dy > 0.24 and dist_xz_now < 3.4:
+                dy_err = (cum_dpos[:, -1, 1] - g_dy).abs()
+                climb_gain = torch.maximum(cum_dpos[:, :, 1].max(dim=1).values, 0.85 * ego_h.max(dim=1).values)
+                elev_cost = 0.70 * dy_err - 0.95 * torch.clamp(climb_gain, 0.0, g_dy + 0.8)
+            else:
+                elev_cost = 1.80 * F.relu(ego_h.max(dim=1).values - 0.30) if not in_fluid else 0.0
+                j_btn = int(self.disc_jump_btn.item())
+                if not in_fluid and dist_xz_now >= 3.4 and 0 <= j_btn < self.nb:
+                    elev_cost = elev_cost + 1.80 * act_seqs[:, :, 3 + j_btn].max(dim=1).values
+            cliff_drop = F.relu(-cum_dpos[:, :, 1] - 1.2).max(dim=1).values
+            cost = (
+                0.60 * dist_end + 0.40 * dist_min + elev_cost
+                + blk_w * mean_blk + 1.0 * cliff_drop + 3.5 * mean_haz + 0.05 * btn_energy
+            )
         else:
-            # GOTO (flat spot, elevated ledge, or doorway)
+            # GOTO / INTERACT (flat spot, elevated ledge, object approach, or swim-to-shore)
             g = torch.tensor(intent["rel_grav"], device=dev, dtype=torch.float32)  # (3,)
+            dist_xz_now = float(math.hypot(float(g[0]), float(g[2])))
             dist_xz_all = torch.hypot(cum_dpos[:, :, 0] - g[0], cum_dpos[:, :, 2] - g[2])  # (M, H)
             dist_end = dist_xz_all[:, -1]
             dist_min = dist_xz_all.min(dim=1).values
 
-            # Elevation / Ledge physics: when target is elevated (g[1] > 0.28m), reward positive vertical climb
-            # & jump apex cleanly; on flat/downhill ground stay naturally grounded unless blocked!
             g_dy = float(g[1])
-            if g_dy > 0.28:
+            if in_fluid:
+                # Encourage rhythmic jump/swim-stroke button pulses along commanded escape direction
+                # (do NOT rely on dry-land ego_h predictions underwater!)
+                j_btn = int(self.disc_jump_btn.item())
+                swim_bonus = -3.2 * act_seqs[:, :, 3 + j_btn].mean(dim=1) if (0 <= j_btn < self.nb) else 0.0
+                elev_cost = swim_bonus
+            elif g_dy > 0.32 and dist_xz_now < 3.6:
                 dy_err = (cum_dpos[:, -1, 1] - g_dy).abs()
                 climb_gain = torch.maximum(cum_dpos[:, :, 1].max(dim=1).values, 0.55 * ego_h.max(dim=1).values)
                 elev_cost = 0.85 * dy_err - 0.65 * torch.clamp(climb_gain, 0.0, g_dy + 0.5)
             else:
-                elev_cost = 0.85 * F.relu(ego_h.max(dim=1).values - 0.35)
+                # Stay cleanly grounded during long-range locomotion (prevents vaulting safety railings/fences!)
+                elev_cost = 2.40 * F.relu(ego_h.max(dim=1).values - 0.28)
+                j_btn = int(self.disc_jump_btn.item())
+                if 0 <= j_btn < self.nb:
+                    elev_cost = elev_cost + 1.80 * act_seqs[:, :, 3 + j_btn].max(dim=1).values
 
+            blk_w = 0.8 if (mode == "interact" and dist_xz_now < 2.2) else 2.0
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - max(0.9, -g_dy + 0.5)).max(dim=1).values
-            cost = 0.65 * dist_end + 0.35 * dist_min + elev_cost + 2.0 * mean_blk + 1.3 * cliff_drop + 0.08 * btn_energy
+            cost = (
+                0.65 * dist_end + 0.35 * dist_min + elev_cost
+                + blk_w * mean_blk + 1.3 * cliff_drop + 4.5 * mean_haz + 0.08 * btn_energy
+            )
 
         if policy_stick_logp is not None and prior_weight > 0.0:
             c0 = torch.from_numpy(first_pads[:, 0].astype(np.int64)).to(dev)
             cost = cost - float(prior_weight) * policy_stick_logp[c0]
 
         best_i = int(torch.argmin(cost).item())
-        return first_pads[best_i].copy(), dict(
+        chosen = first_pads[best_i].copy()
+
+        # In INTERACT mode, once within contact range of the foreground object, pulse the interact button on rising edge!
+        if mode == "interact":
+            g_np = intent["rel_grav"]
+            dist_xz_now = float(math.hypot(float(g_np[0]), float(g_np[2])))
+            ib = interact_btn if (0 <= interact_btn < self.nb and allow[interact_btn]) else self.disc_interact_btn
+            if dist_xz_now < 2.1 and 0 <= ib < self.nb and allow[ib] and pbtn[ib] == 0:
+                chosen[1:] = 0
+                chosen[1 + ib] = 1
+
+        return chosen, dict(
             best_cost=float(cost[best_i].item()),
             pred_dpos_end=cum_dpos[best_i, -1].cpu().numpy().tolist(),
             pred_dyaw_end=float(cum_dyaw_deg[best_i, -1].item()),

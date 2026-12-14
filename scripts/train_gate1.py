@@ -1133,13 +1133,21 @@ def _sample_imagination_batch(
     """
     nb = dyn.nb
     if "act_seqs" not in cand_cache:
-        fp, aseq = dyn.build_candidate_plans(allow_mask, policy_pad=None, mode="goto")
+        fp, aseq = dyn.build_candidate_plans(allow_mask, policy_pad=None, mode="all")
         cand_cache["first_pads"] = fp  # (M, 1+nb) uint8
         cand_cache["act_seqs"] = torch.from_numpy(aseq).to(device)  # (M, H, 3+nb)
         cand_cache["btn_energy"] = cand_cache["act_seqs"][:, :, 3:].mean(dim=(1, 2))  # (M,)
+        cr, cl = int(dyn.disc_cam_right_btn.item()), int(dyn.disc_cam_left_btn.item())
+        cam_m = torch.zeros(len(fp), device=device, dtype=torch.bool)
+        if 0 <= cr < nb:
+            cam_m |= cand_cache["act_seqs"][:, :, 3 + cr].max(dim=1).values > 0.5
+        if 0 <= cl < nb:
+            cam_m |= cand_cache["act_seqs"][:, :, 3 + cl].max(dim=1).values > 0.5
+        cand_cache["is_cam_plan"] = cam_m
     first_pads = cand_cache["first_pads"]
     act_seqs = cand_cache["act_seqs"]
     btn_energy = cand_cache["btn_energy"]
+    is_cam_plan = cand_cache["is_cam_plan"]
     M, H, _ = act_seqs.shape
 
     grid_np = np.zeros((batch_size, 12, GRID_H, GRID_W), dtype=np.float32)
@@ -1246,6 +1254,11 @@ def _sample_imagination_batch(
     cum_dyaw = pred["cum_dyaw"].view(batch_size, M, H) * 45.0
     ego_h = pred["ego_height"].view(batch_size, M, H)
     mean_blk = torch.sigmoid(pred["blocked_logit"].view(batch_size, M, H)).mean(dim=2)  # (B, M)
+    mean_haz = (
+        torch.sigmoid(pred["hazard_logit"].view(batch_size, M, H)).mean(dim=2)
+        if "hazard_logit" in pred
+        else torch.zeros_like(mean_blk)
+    )
     max_h = ego_h.max(dim=2).values  # (B, M)
 
     tgt_s = np.zeros(batch_size, dtype=np.int64)
@@ -1255,6 +1268,7 @@ def _sample_imagination_batch(
         dp = cum_dpos[bi]  # (M, H, 3)
         dyw = cum_dyaw[bi]  # (M, H)
         mb = mean_blk[bi]  # (M,)
+        mhaz = mean_haz[bi]  # (M,)
         mh = max_h[bi]  # (M,)
 
         if mode == "look":
@@ -1267,7 +1281,8 @@ def _sample_imagination_batch(
             net_d = torch.hypot(dp[:, -1, 0], dp[:, -1, 2])
             mid_d = torch.hypot(dp[:, 7, 0], dp[:, 7, 2])
             cdrop = F.relu(-dp[:, :, 1] - 0.8).max(dim=1).values
-            cost = -0.75 * net_d - 0.35 * mid_d + 2.4 * mb + 1.6 * cdrop + 0.45 * F.relu(mh - 0.45) + 0.08 * btn_energy
+            cost = -0.75 * net_d - 0.35 * mid_d + 2.4 * mb + 1.6 * cdrop + 3.5 * mhaz + 0.45 * F.relu(mh - 0.45) + 0.08 * btn_energy
+            cost = cost.masked_fill(is_cam_plan, 1e6)
         elif mode == "orbit":
             ox, oz = float(obj_gs[bi, 0]), float(obj_gs[bi, 2])
             side, r_des = float(orb_sides[bi]), float(orb_rads[bi])
@@ -1279,18 +1294,21 @@ def _sample_imagination_batch(
             rad = torch.hypot(px[:, 1:], pz[:, 1:])
             rpen = 0.90 * (rad - r_des).abs().mean(dim=1) + 2.8 * F.relu(1.5 - rad).max(dim=1).values
             cdrop = F.relu(-dp[:, :, 1] - 0.8).max(dim=1).values
-            cost = -3.4 * sweep + rpen + 2.0 * mb + 0.85 * F.relu(mh - 0.35) + 1.4 * cdrop + 0.08 * btn_energy
+            cost = -3.4 * sweep + rpen + 2.0 * mb + 0.85 * F.relu(mh - 0.35) + 1.4 * cdrop + 3.5 * mhaz + 0.08 * btn_energy
+            cost = cost.masked_fill(is_cam_plan, 1e6)
         else:
             gx, gy, gz = float(rel_gs[bi, 0]), float(rel_gs[bi, 1]), float(rel_gs[bi, 2])
             dxz = torch.hypot(dp[:, :, 0] - gx, dp[:, :, 2] - gz)
-            if gy > 0.28:
+            dist_now = math.hypot(gx, gz)
+            if gy > 0.32 and dist_now < 3.6:
                 dy_err = (dp[:, -1, 1] - gy).abs()
                 climb = torch.maximum(dp[:, :, 1].max(dim=1).values, 0.55 * mh)
                 ecost = 0.85 * dy_err - 0.65 * torch.clamp(climb, 0.0, gy + 0.5)
             else:
-                ecost = 0.85 * F.relu(mh - 0.35)
+                ecost = 2.0 * F.relu(mh - 0.30)
             cdrop = F.relu(-dp[:, :, 1] - max(0.9, -gy + 0.5)).max(dim=1).values
-            cost = 0.65 * dxz[:, -1] + 0.35 * dxz.min(dim=1).values + ecost + 2.0 * mb + 1.3 * cdrop + 0.08 * btn_energy
+            cost = 0.65 * dxz[:, -1] + 0.35 * dxz.min(dim=1).values + ecost + 2.0 * mb + 1.3 * cdrop + 4.5 * mhaz + 0.08 * btn_energy
+            cost = cost.masked_fill(is_cam_plan, 1e6)
 
         best_i = int(torch.argmin(cost).item())
         tgt_s[bi] = int(first_pads[best_i, 0])
