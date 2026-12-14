@@ -127,8 +127,10 @@ def test_subgoal_brain_gradients_osband_epistemic_separation_and_roundtrip(tmp_p
 
     for step in range(120):
         out = net(g_in, d_in, c_in, cf_in, uv_in)
+        sem_tgt = torch.zeros(1, 5, dtype=torch.long)
         loss = (
-            F.binary_cross_entropy_with_logits(out["prog_logits"], y_prog[:, None, :].expand(-1, 5, -1))
+            F.cross_entropy(out["sem_logits"].reshape(-1, 4), sem_tgt.reshape(-1))
+            + F.binary_cross_entropy_with_logits(out["prog_logits"], y_prog[:, None, :].expand(-1, 5, -1))
             + F.binary_cross_entropy_with_logits(out["fail_logits"], y_fail[:, None, :].expand(-1, 5, -1))
             + F.smooth_l1_loss(out["q_vals"], y_q[:, None, :].expand(-1, 5, -1))
             + F.cross_entropy(out["mode_logits"].reshape(-1, 3), y_mode.reshape(-1))
@@ -160,8 +162,9 @@ def test_subgoal_brain_gradients_osband_epistemic_separation_and_roundtrip(tmp_p
     ]
     sc_in = net.score_candidates(g_in, d_in, c_in, cf_in, uv_in, cands)
     assert sc_in["best_idx"] == 0 and sc_in["is_confident"]
+    assert sc_in["evoi"] < 0.05 and sc_in["choice_bald"] < 0.05
 
-    # Out-of-distribution unseen scene must exhibit HIGHER ensemble Q-std than memorized in-distribution scene!
+    # Out-of-distribution unseen scene must exhibit HIGHER ensemble Q-std & decision uncertainty!
     sc_ood = net.score_candidates(
         torch.randn_like(g_in) * 2.5,
         torch.randn_like(d_in) * 2.5,
@@ -171,6 +174,7 @@ def test_subgoal_brain_gradients_osband_epistemic_separation_and_roundtrip(tmp_p
         cands,
     )
     assert float(sc_ood["q_std"].mean()) > float(sc_in["q_std"].mean()) * 1.5
+    assert sc_ood["evoi"] > sc_in["evoi"] or sc_ood["choice_bald"] > sc_in["choice_bald"]
 
     ckpt_p = tmp_path / "brain.pt"
     save_subgoal_brain(ckpt_p, net, meta={"test": 1})
@@ -204,6 +208,111 @@ def test_modal_causal_verifier():
     )
     assert mon.best_confirm_btn() == 0
     assert mon.best_interact_btn() == 1
+    # UCB1 confirm bandit must rotate cleanly across all non-cam buttons on zero-effect tries (never mod-N lock!)
+    seen_btns = set()
+    for _ in range(12):
+        b = mon.best_confirm_btn()
+        seen_btns.add(b)
+        mon.confirm_tries[b] += 1.0
+    assert len(seen_btns) >= 4, f"UCB1 must explore non-cam confirm buttons, only tried {seen_btns}"
+    # Once a button proves causal dialog advance (hits >= 0.45), UCB1 must exploit it instead of probing untried buttons
+    mon2 = ModalAndCausalMonitor(
+        nb=8, allowed=np.ones(8, bool), disc_jump_btn=0, disc_cam_right_btn=3, disc_cam_left_btn=4
+    )
+    mon2.confirm_tries[0] = 12.0
+    mon2.confirm_hits[0] = 1.35
+    assert mon2.best_confirm_btn() == 0, "Verified confirm button must stay selected on multi-page dialogs"
+    mon2.confirm_tries[0] = 24.0
+    assert mon2.best_confirm_btn() != 0, "Stalled confirm button must still yield to exploration if it stops working"
+
+    # Cutscene agency-loss detection: uncommanded camera pan while body is frozen triggers in_cutscene,
+    # while commanded camera button rotation does NOT!
+    R_lvl = _gravity_level_matrix(np.array([0.0, -1.0, 0.0]))
+    st_cut = _zero_state(240, 320, 0.0, R_lvl.T, np.zeros(3), np.zeros(3), is_fade=False)
+    st_cut.R_level = R_lvl.astype(np.float32)
+    st_cut.walkable_mask[:] = True
+    st_cut.valid_mask[:] = True
+    st_cut.cam_dyaw_deg = 8.5
+    st_cut.ego_speed_xz = 0.01
+    fr = np.full((240, 320, 3), 100, dtype=np.uint8)
+    pad_fwd = np.zeros(9, dtype=np.uint8)
+    pad_fwd[0] = 2  # outer forward stick
+    mon.step(fr, st_cut, prev_pad=pad_fwd)
+    out2 = mon.step(fr, st_cut, prev_pad=pad_fwd)
+    assert out2["in_cutscene"], "Uncommanded camera sweep with frozen body must trigger in_cutscene"
+    pad_cam = np.zeros(9, dtype=np.uint8)
+    pad_cam[0] = 12
+    pad_cam[1 + 3] = 1  # commanded cam_right button
+    out3 = mon.step(fr, st_cut, prev_pad=pad_cam)
+    assert not out3["in_cutscene"], "Commanded camera rotation must NOT trigger in_cutscene"
+
+    # Repeated modal trigger at same 3D doorway/sign flags locked_modal (first occurrence stays clean)
+    mem = SpatialMemory3D()
+    st_m = _zero_state(240, 320, 0.0, R_lvl.T, np.zeros(3), np.zeros(3), is_fade=False)
+    st_m.R_level = R_lvl.astype(np.float32)
+    st_m.walkable_mask[:] = True
+    st_m.valid_mask[:] = True
+    mem.step(st_m)
+    pos_d = np.array([0.0, 0.0, 4.0], dtype=np.float32)
+    assert not mem.record_modal_trigger(pos_d, None, "opening")
+    assert mem.record_modal_trigger(pos_d, None, "opening")
+    c_locked = Candidate3D(
+        cid=1, kind="opening", default_mode="enter", uv=np.array([0.5, 0.5], np.float32),
+        rel_grav=pos_d, target_world=pos_d, dist_m=4.0, dy_m=0.0,
+    )
+    mem.annotate_candidate(c_locked, st_m)
+    assert c_locked.fail_reason == "locked_modal" and c_locked.fail_count >= 2
+
+    # Completely static pixels under commanded camera-button input must trigger is_modal even with DA3 speed jitter!
+    mon_pf = ModalAndCausalMonitor(
+        nb=8, allowed=np.ones(8, bool), disc_jump_btn=0, disc_cam_right_btn=3, disc_cam_left_btn=4
+    )
+    fr_static = np.full((240, 320, 3), 80, dtype=np.uint8)
+    st_jit = _zero_state(240, 320, 0.0, R_lvl.T, np.zeros(3), np.zeros(3), is_fade=False)
+    st_jit.R_level = R_lvl.astype(np.float32)
+    st_jit.walkable_mask[:] = True
+    st_jit.valid_mask[:] = True
+    st_jit.ego_speed_xz = 0.18  # noisy depth jitter on checkered floor
+    pad_cam = np.zeros(9, dtype=np.uint8)
+    pad_cam[0] = 12
+    pad_cam[1 + 3] = 1
+    out_pf = None
+    for _ in range(6):
+        out_pf = mon_pf.step(fr_static, st_jit, prev_pad=pad_cam)
+    assert out_pf["is_modal"], "100%-static frame under commanded button input must trigger is_modal"
+    # Even after suppress_closeup, a genuinely frozen frame under commanded input must still trigger is_modal
+    mon_pf.suppress_closeup(45)
+    for _ in range(6):
+        out_pf2 = mon_pf.step(fr_static, st_jit, prev_pad=pad_cam)
+    assert out_pf2["is_modal"], "Multi-page frozen dialog must NOT stall for 45 ticks under suppress_closeup"
+
+    # Pre-cut portal view recording guarantees backtrack detection when exiting Room 1 back to Room 0
+    rng = np.random.default_rng(99)
+    s_grass = rng.normal(size=768).astype(np.float32)
+    s_grass /= np.linalg.norm(s_grass)
+    s_facade = rng.normal(size=768).astype(np.float32)
+    s_facade /= np.linalg.norm(s_facade)
+    s_inside = rng.normal(size=768).astype(np.float32)
+    s_inside /= np.linalg.norm(s_inside)
+    mem_bt = SpatialMemory3D(settle_ticks=2)
+
+    def _mk(s, cut=False):
+        st_x = _zero_state(240, 320, 0.0, R_lvl.T, np.zeros(3), np.zeros(3), is_fade=False)
+        st_x.R_level = R_lvl.astype(np.float32)
+        st_x.dino_cls = s.astype(np.float16)
+        st_x.walkable_mask[:] = True
+        st_x.valid_mask[:] = True
+        st_x.scene_cut = cut
+        return st_x
+
+    mem_bt.step(_mk(s_grass))
+    mem_bt.step(_mk(s_facade))  # approaches Castle facade right before cut (never sampled on % 12 tick!)
+    mem_bt.step(_mk(s_inside, cut=True))
+    r_in = mem_bt.step(_mk(s_inside))
+    assert r_in["room_depth"] == 1 and r_in["transition"] == "deeper"
+    mem_bt.step(_mk(s_facade, cut=True))
+    r_out = mem_bt.step(_mk(s_facade))
+    assert r_out["room_id"] == 0 and r_out["transition"] == "backtrack"
 
 
 def test_dynamic_actor_tracker_velocity_ttc_and_dodge():

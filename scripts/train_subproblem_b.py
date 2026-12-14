@@ -47,40 +47,54 @@ from scripts.train_gate1 import (  # noqa: E402
     train_policy_model,
 )
 
-_REASON_REWARD_CANON = dict(
+_STRUCT_REWARD = dict(
     objective_gain=4.0,
     room_deeper=3.0,
     backtrack=-1.8,
-    modal_cleared=0.9,
-    resource_gain=0.8,
+    modal_cleared=0.25,
+    resource_gain=1.0,
     hazard=-1.2,
-    looked=0.15,
-    look_incomplete=-0.2,
-    no_modal_effect=-0.35,
-    slid_back=-0.8,
-    frontier_advance=0.45,
-    arrived=0.25,
-    blocked=-0.8,
-    moved=0.15,
-    stalled=-0.4,
+    locked_modal=-0.8,
+    modal_interrupt=0.0,
+    looked=0.0,
+    look_incomplete=-0.1,
+    no_modal_effect=-0.25,
+    slid_back=-0.50,
+    frontier_advance=0.0,
+    arrived=0.0,
+    blocked=-0.45,
+    moved=0.0,
+    stalled=-0.25,
 )
+_BREAKTHROUGH_REASONS = frozenset({"objective_gain", "room_deeper", "resource_gain"})
+_FAIL_REASONS = frozenset({"backtrack", "hazard", "locked_modal", "slid_back", "blocked"})
 
 
-def _compute_episode_returns(exps: list[dict], gamma: float = 0.78) -> list[dict]:
-    """Backpropagate discounted causal subgoal returns G_t strictly within an episode (canonical scale)."""
+def _compute_episode_returns(exps: list[dict], gamma: float = 0.92) -> list[dict]:
+    """Backpropagate discounted STRUCTURAL returns G_t strictly within an episode (zero grass-wandering inflation)."""
     G = 0.0
     out = []
     for e in reversed(exps):
         rsn = str(e.get("reason", ""))
-        r = float(_REASON_REWARD_CANON.get(rsn, e["reward"]))
-        # Truncate return propagation on backtrack or severe hazard so negative exits don't borrow later luck
+        # Ignore legacy 6-9 tick provisional S1 bridges preempted by async S2 (not real stalls/blocks!)
+        if e.get("source") == "s1" and int(e.get("ticks_elapsed", 99)) < 12 and rsn in ("stalled", "blocked"):
+            r = 0.0
+            is_fail_e = False
+        else:
+            r = float(_STRUCT_REWARD.get(rsn, 0.0))
+            is_fail_e = bool(rsn in _FAIL_REASONS or r <= -0.45)
         if rsn in ("backtrack", "hazard"):
             G = r
+        elif r >= 1.0:
+            # Never let subsequent indoor exploration bumps erode a verified room_deeper / objective breakthrough!
+            G = r + gamma * max(0.0, G)
         else:
             G = r + gamma * G
         e = dict(e)
-        e["reward"] = r
-        e["mc_return"] = float(np.clip(G, -2.5, 5.0))
+        e["struct_reward"] = r
+        e["mc_return"] = float(np.clip(G, -2.5, 6.0))
+        e["is_fail"] = is_fail_e
+        e["is_breakthrough"] = bool(rsn in _BREAKTHROUGH_REASONS)
         out.append(e)
     out.reverse()
     return out
@@ -267,7 +281,7 @@ def _collect_worker(
                 if arm._active_sg[0] is not None and arm.motor._last_states[0] is not None:
                     arm._finish_subgoal(0, arm.motor._last_states[0], {"transition": ""}, arrived=False)
 
-                exps = _compute_episode_returns(arm.experience_log, gamma=0.88)
+                exps = _compute_episode_returns(arm.experience_log, gamma=0.92)
                 torch.save(exps, sg_dir / f"sg_{ep:04d}.pt")
                 if save_motor:
                     # Copy last state to slot T
@@ -399,73 +413,127 @@ def train_subgoal_brain(
     motor_ckpt: str,
     out_ckpt: Path,
     device: torch.device,
-    steps: int = 1600,
+    steps: int = 1800,
     batch_size: int = 48,
-    lr: float = 1.2e-3,
+    lr: float = 7.0e-4,
     init_brain_ckpt: str | None = None,
+    gamma: float = 0.92,
 ) -> dict:
-    """Compile causally verified multi-room subgoal experience into Osband-ensemble SubgoalBrainNet."""
+    """Compile causally verified multi-room subgoal experience into SubgoalBrainNet v3.
+
+    Combines three principled objectives:
+      1. Structural Conservative Ensemble Bellman Stitching (Polyak target net lower-confidence backup
+         blended with exact discounted structural MC returns — zero empty-grass reward aliasing).
+      2. Causal-Filtered ListNet Semantic Preference Distillation (compiles non-failed System-2 choices
+         and verified breakthroughs into < 1 ms System-1 weights while ignoring failed S2 suggestions).
+      3. Conformal Empirical-Bayes EVOI & Choice-BALD calibration on held-out episodes.
+    """
+    import copy
+
     ep_files = []
     for d in sg_dirs:
         ep_files.extend(sorted(d.glob("sg_*.pt")))
     if not ep_files:
         raise ValueError(f"No subgoal episodes found in {sg_dirs}")
 
-    all_eps = [_compute_episode_returns(torch.load(p, map_location="cpu", weights_only=False)) for p in ep_files]
-    # Episode-level train/val split (15% whole episodes held out!)
-    n_ep = len(all_eps)
+    all_eps = [
+        _compute_episode_returns(torch.load(p, map_location="cpu", weights_only=False), gamma=gamma)
+        for p in ep_files
+    ]
+    # Link each valid transition to its subsequent non-confirm transition for off-policy Bellman stitching!
+    linked_eps = []
+    for ep in all_eps:
+        valid_ep = []
+        look_run = 0
+        for e in ep:
+            if len(e["cand_feats"]) < 2 or e.get("chosen_kind") == "confirm":
+                continue
+            if (
+                e.get("source") == "s1"
+                and int(e.get("ticks_elapsed", 99)) < 12
+                and str(e.get("reason", "")) in ("stalled", "blocked")
+            ):
+                continue
+            if e.get("chosen_mode") == "look":
+                look_run += 1
+                if look_run >= 3:
+                    continue
+            else:
+                look_run = 0
+            valid_ep.append(e)
+        for t, e in enumerate(valid_ep):
+            e = dict(e)
+            rsn = str(e.get("reason", ""))
+            if t + 1 < len(valid_ep) and rsn not in ("backtrack", "hazard"):
+                e["next_exp"] = valid_ep[t + 1]
+                e["done_struct"] = False
+            else:
+                e["next_exp"] = None
+                e["done_struct"] = True
+            valid_ep[t] = e
+        if valid_ep:
+            linked_eps.append(valid_ep)
+
+    # Episode-level train/val split (15% whole episodes held out; guarantee at least 1 deeper ep in train!)
+    n_ep = len(linked_eps)
     val_mask = np.zeros(n_ep, dtype=bool)
     if n_ep >= 4:
         val_mask[np.linspace(1, n_ep - 1, max(1, int(round(0.15 * n_ep)))).round().astype(int)] = True
-    tr_exps = [
-        e
-        for i, ep in enumerate(all_eps)
-        if not val_mask[i]
-        for e in ep
-        if len(e["cand_feats"]) >= 2 and e.get("chosen_kind") != "confirm"
-    ]
-    va_exps = [
-        e
-        for i, ep in enumerate(all_eps)
-        if val_mask[i]
-        for e in ep
-        if len(e["cand_feats"]) >= 2 and e.get("chosen_kind") != "confirm"
-    ]
+    tr_exps = [e for i, ep in enumerate(linked_eps) if not val_mask[i] for e in ep]
+    va_exps = [e for i, ep in enumerate(linked_eps) if val_mask[i] for e in ep]
     if not va_exps:
         va_exps = tr_exps[-max(1, len(tr_exps) // 6) :]
 
-    # Room-depth x outcome stratified buckets (prevents catastrophic forgetting of early rooms!)
+    # Stratified buckets by (room_depth, class): 2=structural/high-value, 1=clean/s2, 0=fail
     buckets: dict[tuple[int, int], list[int]] = {}
     for idx, e in enumerate(tr_exps):
-        key = (min(int(e["room_depth"]), 3), 1 if e["is_progress"] else 0)
+        if e["is_breakthrough"] or e["mc_return"] >= 0.75:
+            cls = 2
+        elif e["is_fail"]:
+            cls = 0
+        else:
+            cls = 1
+        key = (min(int(e["room_depth"]), 3), cls)
         buckets.setdefault(key, []).append(idx)
     bucket_keys = sorted(buckets.keys())
+    # Tempered sqrt-stratified sampling: boosts rare deep/breakthrough buckets without cloning 1-sample buckets
+    bucket_probs = np.sqrt(np.array([len(buckets[k]) for k in bucket_keys], dtype=np.float64))
+    bucket_probs /= bucket_probs.sum()
+    n_s2_clean = sum(1 for e in tr_exps if (e.get("source") == "s2" and not e["is_fail"]) or e["is_breakthrough"])
     print(
-        f"SubgoalBrain dataset: {len(tr_exps)} train / {len(va_exps)} val across {n_ep} eps | "
-        f"buckets={ {str(k): len(v) for k, v in buckets.items()} }",
+        f"SubgoalBrain v3 dataset: {len(tr_exps)} train ({n_s2_clean} causal-clean S2/breakthrough) / "
+        f"{len(va_exps)} val across {n_ep} eps | buckets={ {str(k): len(v) for k, v in buckets.items()} }",
         flush=True,
     )
 
     if init_brain_ckpt and Path(init_brain_ckpt).is_file():
         net, _ = load_subgoal_brain(init_brain_ckpt, device=device)
-        if net.cand_dim != CAND_DIM:
-            net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM).to(device)
+        if net.cand_dim != CAND_DIM or net.out_dim != 4:
+            net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM, out_dim=4).to(
+                device
+            )
             pca_d = np.load(pca_path)
             net.copy_pca_from(torch.from_numpy(pca_d["pca_mean"]), torch.from_numpy(pca_d["pca_proj"]))
     else:
-        net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM).to(device)
+        net = SubgoalBrainNet(dino_dim=12, k_ens=5, prior_scale=0.45, hidden=128, cand_dim=CAND_DIM, out_dim=4).to(
+            device
+        )
         pca_d = np.load(pca_path)
         net.copy_pca_from(torch.from_numpy(pca_d["pca_mean"]), torch.from_numpy(pca_d["pca_proj"]))
 
-    opt = torch.optim.AdamW([p for p in net.parameters() if p.requires_grad], lr=lr, weight_decay=1e-3)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
+    target_net = copy.deepcopy(net).eval()
+    for p in target_net.parameters():
+        p.requires_grad_(False)
+
+    opt = torch.optim.AdamW([p for p in net.parameters() if p.requires_grad], lr=min(lr, 5e-4), weight_decay=1.5e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=5e-5)
     rng = np.random.default_rng(303)
     K_ens = net.k_ens
-    best_val_loss = float("inf")
+    best_val_score = -float("inf")
     best_state = None
     best_step = 0
 
-    def collate(samples: list[dict]):
+    def _pack_states(samples: list[dict]):
         B = len(samples)
         N_max = max(len(s["cand_feats"]) for s in samples)
         grid = np.stack([s["grid"].astype(np.float32) for s in samples], axis=0)
@@ -474,11 +542,6 @@ def train_subgoal_brain(
         cf = np.zeros((B, N_max, CAND_DIM), dtype=np.float32)
         uv = np.full((B, N_max, 2), 0.5, dtype=np.float32)
         valid_c = np.zeros((B, N_max), dtype=bool)
-        chosen = np.zeros(B, dtype=np.int64)
-        y_prog = np.zeros(B, dtype=np.float32)
-        y_fail = np.zeros(B, dtype=np.float32)
-        y_q = np.zeros(B, dtype=np.float32)
-        y_mode = np.zeros(B, dtype=np.int64)
         for bi, s in enumerate(samples):
             c_arr = np.asarray(s["cand_feats"], dtype=np.float32)
             nc = len(c_arr)
@@ -488,11 +551,6 @@ def train_subgoal_brain(
             cf[bi, :nc, : c_arr.shape[-1]] = c_arr[:, :CAND_DIM]
             uv[bi, :nc] = s["cand_uv"]
             valid_c[bi, :nc] = True
-            chosen[bi] = min(int(s["chosen_idx"]), nc - 1)
-            y_prog[bi] = 1.0 if s["is_progress"] else 0.0
-            y_fail[bi] = 1.0 if s["is_fail"] else 0.0
-            y_q[bi] = float(s["mc_return"])
-            y_mode[bi] = EXEC_MODE_IDX.get(s["chosen_mode"], 0)
         return (
             torch.from_numpy(grid).to(device),
             torch.from_numpy(dino).to(device),
@@ -500,28 +558,94 @@ def train_subgoal_brain(
             torch.from_numpy(cf).to(device),
             torch.from_numpy(uv).to(device),
             torch.from_numpy(valid_c).to(device),
+        )
+
+    def collate(samples: list[dict]):
+        grid, dino, ctx, cf, uv, valid_c = _pack_states(samples)
+        B = len(samples)
+        chosen = np.zeros(B, dtype=np.int64)
+        y_prog = np.zeros(B, dtype=np.float32)
+        y_fail = np.zeros(B, dtype=np.float32)
+        y_r = np.zeros(B, dtype=np.float32)
+        y_mc = np.zeros(B, dtype=np.float32)
+        y_done = np.zeros(B, dtype=np.float32)
+        y_sem_w = np.zeros(B, dtype=np.float32)
+        y_mode = np.zeros(B, dtype=np.int64)
+        next_samples = []
+        for bi, s in enumerate(samples):
+            nc = len(s["cand_feats"])
+            chosen[bi] = min(int(s["chosen_idx"]), nc - 1)
+            y_prog[bi] = 1.0 if s.get("is_progress", not s["is_fail"]) else 0.0
+            y_fail[bi] = 1.0 if s["is_fail"] else 0.0
+            y_r[bi] = float(s["struct_reward"])
+            y_mc[bi] = float(s["mc_return"])
+            y_done[bi] = 1.0 if s["done_struct"] else 0.0
+            if s["is_breakthrough"]:
+                y_sem_w[bi] = 2.5
+            elif s.get("source") == "s2" and not s["is_fail"]:
+                y_sem_w[bi] = 1.0
+            else:
+                y_sem_w[bi] = 0.0
+            y_mode[bi] = EXEC_MODE_IDX.get(s["chosen_mode"], 0)
+            next_samples.append(s["next_exp"] if s["next_exp"] is not None else s)
+        n_pack = _pack_states(next_samples)
+        return (
+            grid,
+            dino,
+            ctx,
+            cf,
+            uv,
+            valid_c,
             torch.from_numpy(chosen).to(device),
             torch.from_numpy(y_prog).to(device),
             torch.from_numpy(y_fail).to(device),
-            torch.from_numpy(y_q).to(device),
+            torch.from_numpy(y_r).to(device),
+            torch.from_numpy(y_mc).to(device),
+            torch.from_numpy(y_done).to(device),
+            torch.from_numpy(y_sem_w).to(device),
             torch.from_numpy(y_mode).to(device),
+            n_pack,
         )
+
+    def _roc_auc(y_t: np.ndarray, y_s: np.ndarray) -> float:
+        pos = y_t > 0.5
+        neg = ~pos
+        np_, nn_ = int(pos.sum()), int(neg.sum())
+        if np_ == 0 or nn_ == 0:
+            return 0.5
+        order = np.argsort(y_s, kind="mergesort")
+        ranks = np.empty_like(order, dtype=np.float64)
+        ranks[order] = np.arange(1, len(y_s) + 1, dtype=np.float64)
+        return float((ranks[pos].sum() - np_ * (np_ + 1) / 2.0) / (np_ * nn_))
 
     net.train()
     t0 = time.perf_counter()
     for step in range(1, steps + 1):
-        # Balanced sampling across (room_depth, outcome) buckets so early rooms are never evicted!
         picks = []
-        for _ in range(batch_size):
-            bk = bucket_keys[int(rng.integers(0, len(bucket_keys)))]
-            pool = buckets[bk]
+        b_choices = rng.choice(len(bucket_keys), size=batch_size, p=bucket_probs)
+        for bi_k in b_choices:
+            pool = buckets[bucket_keys[int(bi_k)]]
             picks.append(tr_exps[pool[int(rng.integers(0, len(pool)))]])
-        grid, dino, ctx, cf, uv, valid_c, chosen, y_prog, y_fail, y_q, y_mode = collate(picks)
+        grid, dino, ctx, cf, uv, valid_c, chosen, y_prog, y_fail, y_r, y_mc, y_done, y_sem_w, y_mode, n_pack = collate(
+            picks
+        )
         B = len(picks)
         b_idx = torch.arange(B, device=device)
 
+        # Conservative Ensemble Bellman target from Polyak target network (stitches across episodes!)
+        with torch.no_grad():
+            ng, nd, nc_ctx, ncf, nuv, n_valid = n_pack
+            nout = target_net(ng, nd, nc_ctx, ncf, nuv)
+            nq_k = nout["q_vals"]  # (B, K, N_next)
+            nq_lcb = nq_k.mean(dim=1) - 0.5 * nq_k.std(dim=1, unbiased=False)
+            nq_lcb = nq_lcb.masked_fill(~n_valid, -1e9)
+            v_next = nq_lcb.max(dim=-1).values.clamp(-1.0, 5.0)
+            y_bell = (y_r + gamma * (1.0 - y_done) * v_next).clamp(-2.5, 6.0)
+            # Ramp Bellman stitching weight smoothly from 0 -> 0.50 as target net stabilizes
+            bell_alpha = min(0.50, 0.50 * (step / 400.0))
+            y_q_tgt = (1.0 - bell_alpha) * y_mc + bell_alpha * y_bell
+
         out = net(grid, dino, ctx, cf, uv)
-        # Gather predictions at chosen candidate index for all K ensemble heads -> (B, K)
         p_log_ch = out["prog_logits"][b_idx, :, chosen]
         f_log_ch = out["fail_logits"][b_idx, :, chosen]
         q_ch = out["q_vals"][b_idx, :, chosen]
@@ -540,57 +664,96 @@ def train_subgoal_brain(
             F.binary_cross_entropy_with_logits(f_log_ch, y_fail_s[:, None].expand(-1, K_ens), reduction="none") * boot_m
         ).sum() / boot_den
         l_q = (
-            F.smooth_l1_loss(q_ch, y_q[:, None].expand(-1, K_ens), beta=0.5, reduction="none") * boot_m
+            F.smooth_l1_loss(q_ch, y_q_tgt[:, None].expand(-1, K_ens), beta=0.5, reduction="none") * boot_m
         ).sum() / boot_den
 
-        # Pairwise ranking contrast strictly on VERIFIED wins (prevents uniform-high-Q collapse!)
-        win_m = (y_prog > 0.5) & (y_q > 0.35)
-        if win_m.any():
-            q_all = out["q_vals"][win_m]  # (Bw, K, N)
-            ch_w = chosen[win_m]
-            vc_w = valid_c[win_m]
-            bw_idx = torch.arange(q_all.shape[0], device=device)
-            q_win = q_all[bw_idx, :, ch_w].unsqueeze(-1)  # (Bw, K, 1)
-            not_ch = vc_w.clone()
-            not_ch[bw_idx, ch_w] = False
-            margin = F.relu(0.45 - (q_win - q_all)) * not_ch[:, None, :].float()
-            l_rank = margin.sum() / not_ch.float().sum().clamp_min(1.0) / K_ens
-            l_mode = F.cross_entropy(m_log_ch[win_m], y_mode[win_m])
+        # Causal-Filtered ListNet Semantic Preference Distillation (compiles non-failed S2 + breakthroughs!)
+        sem_mask = y_sem_w > 0.0
+        if sem_mask.any():
+            sem_all = out["sem_logits"][sem_mask]  # (Bs, K, N)
+            vc_s = valid_c[sem_mask]
+            ch_s = chosen[sem_mask]
+            sw_s = y_sem_w[sem_mask]
+            bm_s = boot_m[sem_mask]
+            bs_idx = torch.arange(sem_all.shape[0], device=device)
+            sem_masked = sem_all.masked_fill(~vc_s[:, None, :], -1e9)
+            logp_s = F.log_softmax(sem_masked, dim=-1)
+            # Label smoothing (0.06) prevents overconfident ListNet overfitting on small multi-room pools!
+            n_val_c = vc_s.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+            uni_nll = -(logp_s.masked_fill(~vc_s[:, None, :], 0.0).sum(dim=-1) / n_val_c)
+            nll_s = (0.94 * (-logp_s[bs_idx, :, ch_s]) + 0.06 * uni_nll) * bm_s * sw_s[:, None]
+            l_sem = nll_s.sum() / (bm_s * sw_s[:, None]).sum().clamp_min(1.0)
+            l_mode = F.cross_entropy(m_log_ch[sem_mask], y_mode[sem_mask])
         else:
-            l_rank = torch.tensor(0.0, device=device)
+            l_sem = torch.tensor(0.0, device=device)
             l_mode = torch.tensor(0.0, device=device)
 
-        loss = 1.0 * l_q + 1.2 * l_prog + 1.2 * l_fail + 0.65 * l_rank + 0.35 * l_mode
+        # Structural ranking contrast STRICTLY on genuine structural winners (NEVER empty grass!)
+        struct_win = y_mc >= 0.70
+        if struct_win.any():
+            q_all = out["q_vals"][struct_win]
+            ch_w = chosen[struct_win]
+            vc_w = valid_c[struct_win]
+            bw_idx = torch.arange(q_all.shape[0], device=device)
+            q_win = q_all[bw_idx, :, ch_w].unsqueeze(-1)
+            not_ch = vc_w.clone()
+            not_ch[bw_idx, ch_w] = False
+            margin = F.relu(0.50 - (q_win - q_all)) * not_ch[:, None, :].float()
+            l_rank = margin.sum() / not_ch.float().sum().clamp_min(1.0) / K_ens
+        else:
+            l_rank = torch.tensor(0.0, device=device)
+
+        loss = 1.2 * l_q + 1.35 * l_sem + 1.2 * l_fail + 0.45 * l_prog + 0.55 * l_rank + 0.35 * l_mode
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
         opt.step()
         sched.step()
 
-        # Held-out validation early-selection every 100 steps (prevents memorizing small multi-room pools!)
+        # Polyak update of target network for stable conservative Bellman stitching
+        with torch.no_grad():
+            for p_t, p_s in zip(target_net.parameters(), net.parameters(), strict=True):
+                p_t.data.mul_(0.98).add_(p_s.data, alpha=0.02)
+
         if step % 100 == 0 or step == steps:
             net.eval()
             with torch.inference_mode():
-                vg, vd, vc, vcf, vuv, _, vch, vp, vf, vq, _ = collate(va_exps[:256])
-                vb = torch.arange(len(vq), device=device)
+                vg, vd, vc, vcf, vuv, vvalid, vch, vp, vf, _, vmc, _, vsw, _, _ = collate(va_exps[:256])
+                vb = torch.arange(len(vmc), device=device)
                 vout = net(vg, vd, vc, vcf, vuv)
-                v_loss = (
-                    F.smooth_l1_loss(vout["q_vals"].mean(dim=1)[vb, vch], vq, beta=0.5)
-                    + 1.2 * F.binary_cross_entropy_with_logits(vout["prog_logits"].mean(dim=1)[vb, vch], vp)
-                    + 1.2 * F.binary_cross_entropy_with_logits(vout["fail_logits"].mean(dim=1)[vb, vch], vf)
-                ).item()
+                v_q = F.smooth_l1_loss(vout["q_vals"].mean(dim=1)[vb, vch], vmc, beta=0.5)
+                vf_prob = torch.sigmoid(vout["fail_logits"]).mean(dim=1)[vb, vch]
+                v_f = F.binary_cross_entropy_with_logits(vout["fail_logits"].mean(dim=1)[vb, vch], vf)
+                v_f_auc = _roc_auc(vf.cpu().numpy(), vf_prob.cpu().numpy())
+                v_s_m = vsw > 0.0
+                if v_s_m.any():
+                    vs_all = vout["sem_logits"].mean(dim=1)[v_s_m].masked_fill(~vvalid[v_s_m], -1e9)
+                    v_sem = F.cross_entropy(vs_all, vch[v_s_m])
+                    v_sem_top1 = float((vs_all.argmax(dim=-1) == vch[v_s_m]).float().mean().item())
+                else:
+                    v_sem = torch.tensor(0.0, device=device)
+                    v_sem_top1 = 0.0
+                # Decision-aligned held-out score (rewards ranking + failure AUC without penalizing Bellman stitching)
+                v_score = (
+                    1.0 * v_sem_top1
+                    + 0.85 * v_f_auc
+                    - 0.25 * v_q.item()
+                    - 0.12 * v_sem.item()
+                    - 0.25 * v_f.item()
+                )
             net.train()
-            if v_loss < best_val_loss:
-                best_val_loss = v_loss
+            if step >= 300 and v_score > best_val_score:
+                best_val_score = v_score
                 best_step = step
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
-        if step % 400 == 0 or step == steps:
+        if step % 200 == 0 or step == steps:
             dt_s = time.perf_counter() - t0
             print(
-                f"  [Brain step {step:4d}/{steps}] loss={loss.item():.4f} val={best_val_loss:.4f}@{best_step} "
-                f"q={l_q.item():.4f} prog={l_prog.item():.4f} fail={l_fail.item():.4f} "
-                f"rank={l_rank.item():.4f} ({dt_s:.1f}s)",
+                f"  [Brain v3 step {step:4d}/{steps}] loss={loss.item():.4f} "
+                f"v_score={v_score:.3f} (best={best_val_score:.3f}@{best_step}) "
+                f"v_top1={v_sem_top1:.3f} v_fauc={v_f_auc:.3f} v_q={v_q.item():.3f} "
+                f"v_sem={v_sem.item():.3f} ({dt_s:.1f}s)",
                 flush=True,
             )
 
@@ -599,35 +762,67 @@ def train_subgoal_brain(
     net.trained_updates.add_(best_step if best_step > 0 else steps)
     net.eval()
 
-    # Held-out validation: progress AUC, Q RMSE, verified-win top-1 ranking accuracy, and OOD vs ID Q-std!
+    # Held-out validation: structural Q RMSE, fail AUC, S2 ListNet top-1 agreement, and EVOI / Choice-BALD calibration!
     with torch.inference_mode():
-        grid, dino, ctx, cf, uv, valid_c, chosen, y_prog, y_fail, y_q, _ = collate(va_exps[:256])
-        B = len(y_q)
+        grid, dino, ctx, cf, uv, valid_c, chosen, y_prog, y_fail, _, y_mc, _, y_sem_w, _, _ = collate(va_exps[:256])
+        B = len(y_mc)
         b_idx = torch.arange(B, device=device)
         out = net(grid, dino, ctx, cf, uv)
-        q_m = out["q_vals"].mean(dim=1)  # (B, N)
-        q_std = out["q_vals"].std(dim=1, unbiased=False)
-        p_prog = torch.sigmoid(out["prog_logits"]).mean(dim=1)[b_idx, chosen]
+        q_k = out["q_vals"]  # (B, K, N)
+        f_k = torch.sigmoid(out["fail_logits"])
+        sem_k = out["sem_logits"].masked_fill(~valid_c[:, None, :], -1e9)
+        sem_logp_k = F.log_softmax(sem_k, dim=-1)
+
+        q_m = q_k.mean(dim=1)
+        q_std = q_k.std(dim=1, unbiased=False)
+        p_fail_ch = f_k.mean(dim=1)[b_idx, chosen].cpu().numpy()
+        p_prog_ch = torch.sigmoid(out["prog_logits"]).mean(dim=1)[b_idx, chosen]
         q_ch = q_m[b_idx, chosen]
-        q_rmse = float(torch.sqrt(F.mse_loss(q_ch, y_q)).item())
-        prog_acc = float(((p_prog > 0.5).float() == y_prog).float().mean().item())
-        # Ranking accuracy on verified wins
-        q_masked = q_m.masked_fill(~valid_c, -1e9)
-        top1 = (q_masked.argmax(dim=-1) == chosen).float()
-        win_m = (y_prog > 0.5) & (y_q > 0.35)
-        win_top1 = float(top1[win_m].mean().item()) if win_m.any() else 0.0
+
+        q_rmse = float(torch.sqrt(F.mse_loss(q_ch, y_mc)).item())
+        fail_auc = _roc_auc(y_fail.cpu().numpy(), p_fail_ch)
+        prog_acc = float(((p_prog_ch > 0.5).float() == y_prog).float().mean().item())
+
+        # Composite ensemble decision utility on held-out episodes
+        util_k = (q_k + 0.90 * sem_logp_k - 2.0 * f_k).masked_fill(~valid_c[:, None, :], -1e9)
+        util_m = util_k.mean(dim=1)
+        pred_best = util_m.argmax(dim=-1)
+        sem_m = y_sem_w > 0.0
+        sem_top1 = float((pred_best[sem_m] == chosen[sem_m]).float().mean().item()) if sem_m.any() else 0.0
+        sem_top1_pure = (
+            float((sem_k.mean(dim=1).argmax(dim=-1)[sem_m] == chosen[sem_m]).float().mean().item())
+            if sem_m.any()
+            else 0.0
+        )
+
+        # Vectorized EVOI & Choice-BALD on held-out ID vs OOD scenes
+        def _batch_evoi_cbald(u_k: torch.Tensor, vc: torch.Tensor):
+            u_masked = u_k.masked_fill(~vc[:, None, :], -1e9)
+            u_mean = u_masked.mean(dim=1)
+            best_c = u_mean.argmax(dim=-1)
+            bi = torch.arange(u_k.shape[0], device=u_k.device)
+            evoi_v = (u_masked.max(dim=-1).values - u_masked[bi, :, best_c]).mean(dim=1).clamp_min(0.0)
+            pi_k = F.softmax(1.5 * u_masked, dim=-1).clamp(1e-6, 1.0)
+            pi_bar = pi_k.mean(dim=1).clamp(1e-6, 1.0)
+            h_bar = -(pi_bar * pi_bar.log()).sum(dim=-1)
+            h_k = -(pi_k * pi_k.log()).sum(dim=-1).mean(dim=1)
+            cbald_v = (h_bar - h_k).clamp_min(0.0)
+            return evoi_v, cbald_v
+
+        id_evoi_v, id_cbald_v = _batch_evoi_cbald(util_k, valid_c)
         id_std_vec = q_std[b_idx, chosen]
         id_std = float(id_std_vec.mean().item())
-        p_k = torch.sigmoid(out["prog_logits"])[b_idx, :, chosen].clamp(1e-5, 1.0 - 1e-5)
-        p_m = p_k.mean(dim=1).clamp(1e-5, 1.0 - 1e-5)
-        h_m = -(p_m * p_m.log() + (1.0 - p_m) * (1.0 - p_m).log())
-        h_k = -(p_k * p_k.log() + (1.0 - p_k) * (1.0 - p_k).log()).mean(dim=1)
-        id_bald_vec = (h_m - h_k).clamp_min(0.0)
-        # Conformal Empirical-Bayes calibration: wake System 2 when uncertainty exceeds 65th pct of ID val!
-        calib_q = float(torch.quantile(id_std_vec, 0.65).item()) if len(id_std_vec) >= 4 else max(id_std, 0.08)
-        calib_b = float(torch.quantile(id_bald_vec, 0.65).item()) if len(id_bald_vec) >= 4 else 0.02
-        net.calib_q_std.fill_(float(np.clip(calib_q, 0.04, 0.45)))
-        net.calib_bald.fill_(float(np.clip(calib_b, 0.005, 0.08)))
+        id_evoi = float(id_evoi_v.mean().item())
+        id_cbald = float(id_cbald_v.mean().item())
+
+        # Conformal Empirical-Bayes calibration (72nd pct of ID val!)
+        calib_q = float(torch.quantile(id_std_vec, 0.72).item()) if len(id_std_vec) >= 4 else max(id_std, 0.12)
+        calib_e = float(torch.quantile(id_evoi_v, 0.72).item()) if len(id_evoi_v) >= 4 else 0.12
+        calib_cb = float(torch.quantile(id_cbald_v, 0.72).item()) if len(id_cbald_v) >= 4 else 0.08
+        net.calib_q_std.fill_(float(np.clip(calib_q, 0.06, 0.45)))
+        net.calib_evoi.fill_(float(np.clip(calib_e, 0.04, 0.35)))
+        net.calib_choice_bald.fill_(float(np.clip(calib_cb, 0.03, 0.25)))
+
         ood_out = net(
             torch.randn_like(grid) * 2.0,
             torch.randn_like(dino) * 2.0,
@@ -635,26 +830,42 @@ def train_subgoal_brain(
             torch.randn_like(cf) * 2.0,
             uv,
         )
-        ood_std = float(ood_out["q_vals"].std(dim=1, unbiased=False)[b_idx, chosen].mean().item())
+        ood_q_k = ood_out["q_vals"]
+        ood_f_k = torch.sigmoid(ood_out["fail_logits"])
+        ood_sem_logp = F.log_softmax(ood_out["sem_logits"].masked_fill(~valid_c[:, None, :], -1e9), dim=-1)
+        ood_u_k = ood_q_k + 0.90 * ood_sem_logp - 2.0 * ood_f_k
+        ood_evoi_v, ood_cbald_v = _batch_evoi_cbald(ood_u_k, valid_c)
+        ood_std = float(ood_q_k.std(dim=1, unbiased=False)[b_idx, chosen].mean().item())
+        ood_evoi = float(ood_evoi_v.mean().item())
+        ood_cbald = float(ood_cbald_v.mean().item())
 
     val_metrics = dict(
         val_samples=int(B),
         val_q_rmse=round(q_rmse, 3),
+        val_fail_auc=round(fail_auc, 3),
         val_prog_acc=round(prog_acc, 3),
-        val_win_top1=round(win_top1, 3),
+        val_sem_top1=round(sem_top1, 3),
+        val_sem_pure_top1=round(sem_top1_pure, 3),
         id_q_std=round(id_std, 4),
         ood_q_std=round(ood_std, 4),
         ood_to_id_std_ratio=round(ood_std / max(id_std, 1e-4), 2),
+        id_evoi=round(id_evoi, 4),
+        ood_evoi=round(ood_evoi, 4),
+        ood_to_id_evoi_ratio=round(ood_evoi / max(id_evoi, 1e-4), 2),
+        id_choice_bald=round(id_cbald, 4),
+        ood_choice_bald=round(ood_cbald, 4),
         calib_q_std=round(float(net.calib_q_std.item()), 4),
-        calib_bald=round(float(net.calib_bald.item()), 4),
+        calib_evoi=round(float(net.calib_evoi.item()), 4),
+        calib_choice_bald=round(float(net.calib_choice_bald.item()), 4),
     )
-    print(f"SubgoalBrain HELD-OUT VAL: {json.dumps(val_metrics)}", flush=True)
+    print(f"SubgoalBrain v3 HELD-OUT VAL: {json.dumps(val_metrics)}", flush=True)
     save_subgoal_brain(
         out_ckpt,
         net,
         meta=dict(
             motor_ckpt=str(motor_ckpt),
             n_train_subgoals=len(tr_exps),
+            n_s2_clean=int(n_s2_clean),
             n_episodes=n_ep,
             val=val_metrics,
         ),

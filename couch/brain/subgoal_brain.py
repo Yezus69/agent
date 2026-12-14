@@ -82,7 +82,15 @@ class _EnsembleMLP(nn.Module):
 
 
 class SubgoalBrainNet(nn.Module):
-    """Fast (< 1 ms) Deep-Ensemble 3D Affordance Value & Causal Progress Brain with Osband Priors."""
+    """Fast (< 1 ms) Deep-Ensemble 3D Affordance Value, Semantic Preference & Causal Safety Brain (Osband Priors).
+
+    v3 (out_dim=4) factorizes local physics from structural task value & semantic preference:
+      - ch 0: sem_logit  (Causal-filtered ListNet S2/breakthrough preference)
+      - ch 1: fail_logit (Local physical blockage / hazard / backtrack / locked probability)
+      - ch 2: q_val      (Structural task value Q_task via conservative Bellman stitching + structural MC)
+      - ch 3: prog_logit (Local executability / reachability)
+    Legacy v1/v2 (out_dim=3) checkpoints remain loadable seamlessly.
+    """
 
     def __init__(
         self,
@@ -91,6 +99,7 @@ class SubgoalBrainNet(nn.Module):
         prior_scale: float = 0.45,
         hidden: int = 128,
         cand_dim: int = CAND_DIM,
+        out_dim: int = 4,
     ):
         super().__init__()
         self.dino_dim = int(dino_dim)
@@ -98,6 +107,7 @@ class SubgoalBrainNet(nn.Module):
         self.prior_scale = float(prior_scale)
         self.hidden = int(hidden)
         self.cand_dim = int(cand_dim)
+        self.out_dim = int(out_dim)
 
         self.register_buffer("pca_mean", torch.zeros(768))
         self.register_buffer("pca_proj", torch.zeros(768, self.dino_dim))
@@ -106,6 +116,8 @@ class SubgoalBrainNet(nn.Module):
         # Conformal / Empirical-Bayes epistemic calibration thresholds (auto-fit on held-out val during training!)
         self.register_buffer("calib_q_std", torch.tensor(0.32))
         self.register_buffer("calib_bald", torch.tensor(0.06))
+        self.register_buffer("calib_evoi", torch.tensor(0.14))
+        self.register_buffer("calib_choice_bald", torch.tensor(0.10))
 
         # 2D spatial encoder preserving 15x20 geometry for exact bilinear sampling at candidate (u, v)
         self.geo_enc = nn.Sequential(
@@ -149,9 +161,17 @@ class SubgoalBrainNet(nn.Module):
             nn.Dropout(0.15),
         )
 
-        # K-member trainable ensemble + frozen Osband randomized prior heads (3 outputs: prog_logit, fail_logit, q_val)
-        self.ens_head = _EnsembleMLP(self.k_ens, self.hidden, 96, 3)
-        self.prior_head = _EnsembleMLP(self.k_ens, self.hidden, 64, 3)
+        # True Osband et al. (2018) raw-input randomized prior: operates directly on non-collapsed raw
+        # [ego_ctx (24), local raw (grid_12 + dino_pca), cand_feats (cand_dim)] so OOD scenes CANNOT
+        # collapse through LayerNorm/shared trunk bottlenecks!
+        self.raw_prior_dim = EGO_CTX_DIM + 12 + self.dino_dim + self.cand_dim
+        self.use_raw_prior = bool(self.out_dim >= 4)
+        ens_in = (self.hidden + self.raw_prior_dim) if self.use_raw_prior else self.hidden
+        pr_in = self.raw_prior_dim if self.use_raw_prior else self.hidden
+
+        # K-member trainable ensemble + frozen Osband randomized prior heads
+        self.ens_head = _EnsembleMLP(self.k_ens, ens_in, 96, self.out_dim)
+        self.prior_head = _EnsembleMLP(self.k_ens, pr_in, 64, self.out_dim)
         for p in self.prior_head.parameters():
             p.requires_grad_(False)
 
@@ -206,12 +226,31 @@ class SubgoalBrainNet(nn.Module):
         z_exp = z_glob.unsqueeze(1).expand(B, N, -1)
         h_c = self.cand_proj(torch.cat([z_exp, f_loc, cand_feats], dim=-1))  # (B, N, hidden)
 
-        ens_raw = self.ens_head(h_c)  # (B, K, N, 3)
-        with torch.no_grad():
-            pr_raw = self.prior_head(h_c.detach())
+        if self.use_raw_prior:
+            raw_map = torch.cat([grid_15x20, dino_pca], dim=1)  # (B, 12 + dino_dim, 15, 20)
+            raw_loc = F.grid_sample(raw_map, uv_grid, mode="bilinear", padding_mode="border", align_corners=False)
+            raw_loc = raw_loc.squeeze(-1).transpose(1, 2)  # (B, N, 12 + dino_dim)
+            ctx_exp = ego_ctx.unsqueeze(1).expand(B, N, -1)
+            x_raw = torch.cat([ctx_exp, raw_loc, cand_feats], dim=-1)  # (B, N, raw_prior_dim)
+            ens_raw = self.ens_head(torch.cat([h_c, x_raw], dim=-1))
+            with torch.no_grad():
+                pr_raw = self.prior_head(x_raw)
+        else:
+            ens_raw = self.ens_head(h_c)  # (B, K, N, out_dim)
+            with torch.no_grad():
+                pr_raw = self.prior_head(h_c.detach())
         out = ens_raw + self.prior_scale * pr_raw
 
+        if self.out_dim >= 4:
+            return dict(
+                sem_logits=out[..., 0],  # (B, K, N)
+                fail_logits=out[..., 1],  # (B, K, N)
+                q_vals=out[..., 2],  # (B, K, N)
+                prog_logits=out[..., 3],  # (B, K, N)
+                mode_logits=self.mode_head(h_c),  # (B, N, 3)
+            )
         return dict(
+            sem_logits=None,
             prog_logits=out[..., 0],  # (B, K, N)
             fail_logits=out[..., 1],  # (B, K, N)
             q_vals=out[..., 2],  # (B, K, N)
@@ -229,12 +268,19 @@ class SubgoalBrainNet(nn.Module):
         cands: list[Candidate3D],
         q_std_thr: float | None = None,
         bald_thr: float | None = None,
+        evoi_thr: float | None = None,
+        choice_bald_thr: float | None = None,
     ) -> dict:
-        """Compute ensemble utility, BALD mutual information, and conformal epistemic confidence gate."""
+        """Compute decomposed ensemble utility, Choice-BALD I(C*; theta | s), EVOI, and conformal epistemic gate."""
         if q_std_thr is None:
             q_std_thr = float(self.calib_q_std.item())
         if bald_thr is None:
             bald_thr = float(self.calib_bald.item())
+        if evoi_thr is None:
+            evoi_thr = float(self.calib_evoi.item())
+        if choice_bald_thr is None:
+            choice_bald_thr = float(self.calib_choice_bald.item())
+
         out = self.forward(grid_15x20, dino_pca, ego_ctx, cand_feats, cand_uv)
         p_prog_k = torch.sigmoid(out["prog_logits"][0])  # (K, N)
         p_fail_k = torch.sigmoid(out["fail_logits"][0])  # (K, N)
@@ -245,14 +291,12 @@ class SubgoalBrainNet(nn.Module):
         p_fail = p_fail_k.mean(dim=0)  # (N,)
         q_mean = q_k.mean(dim=0)  # (N,)
         q_std = q_k.std(dim=0, unbiased=False)  # (N,)
-        # BALD Epistemic Mutual Information I(Y; theta | s, c) = H(E[p]) - E[H(p)]
         bald_mi = (_binary_entropy(p_prog) - _binary_entropy(p_prog_k).mean(dim=0)).clamp_min(0.0)
 
         is_trained = int(self.trained_updates.item()) >= 100
-        # Combine learned causal value with universal spatial-memory novelty & negative-failure suppression
         n = len(cands)
         nov_bonus = torch.tensor(
-            [min(c.novelty_m / 5.0, 1.2) if c.is_spatial else 0.15 for c in cands],
+            [min(c.novelty_m / 6.0, 1.0) if c.is_spatial else 0.0 for c in cands],
             device=q_mean.device,
             dtype=torch.float32,
         )
@@ -262,20 +306,18 @@ class SubgoalBrainNet(nn.Module):
                 + (1.8 if c.is_entry_portal else 0.0)
                 + (1.35 if c.path_blocked else 0.0)
                 + 0.25 * max(0.0, float(c.detour_ratio) - 1.5)
-                - (0.30 if c.is_memory_frontier else 0.0)
                 for c in cands
             ],
             device=q_mean.device,
             dtype=torch.float32,
         )
-        # Prior geometric preference when completely untrained (prefers openings/wall_features/ledges/novel paths!)
         kind_prior = torch.tensor(
             [
                 dict(
                     opening=0.85,
                     wall_feature=0.65,
                     ledge=0.55,
-                    path=0.45,
+                    path=0.40,
                     object=0.35,
                     back=0.20,
                     look_l=-0.10,
@@ -289,10 +331,25 @@ class SubgoalBrainNet(nn.Module):
             dtype=torch.float32,
         )
 
-        if is_trained:
-            util = q_mean + 1.2 * p_prog - 1.8 * p_fail + 0.35 * nov_bonus - fail_pen
+        has_sem = out["sem_logits"] is not None
+        if has_sem:
+            sem_k = out["sem_logits"][0]  # (K, N)
+            sem_logp_k = F.log_softmax(sem_k, dim=-1)
+            sem_prob = F.softmax(sem_k, dim=-1).mean(dim=0)  # (N,)
         else:
-            util = kind_prior + 0.45 * nov_bonus - fail_pen
+            sem_logp_k = torch.zeros_like(q_k)
+            sem_prob = torch.full((n,), 1.0 / max(n, 1), device=q_mean.device)
+
+        if is_trained:
+            if has_sem:
+                # Decomposed decision utility per ensemble head k: structural Q + semantic prior - failure risk
+                util_k = q_k + 0.90 * sem_logp_k - 2.0 * p_fail_k + 0.10 * nov_bonus[None, :] - fail_pen[None, :]
+            else:
+                util_k = q_k + 1.2 * p_prog_k - 1.8 * p_fail_k + 0.20 * nov_bonus[None, :] - fail_pen[None, :]
+            util = util_k.mean(dim=0)
+        else:
+            util = kind_prior + 0.35 * nov_bonus - fail_pen
+            util_k = util[None, :].expand(self.k_ens, -1)
 
         best_i = int(torch.argmax(util).item()) if n > 0 else 0
         best_q = float(q_mean[best_i].item())
@@ -300,16 +357,37 @@ class SubgoalBrainNet(nn.Module):
         best_bald = float(bald_mi[best_i].item())
         best_prog = float(p_prog[best_i].item())
         best_fail = float(p_fail[best_i].item())
+        best_sem_prob = float(sem_prob[best_i].item())
 
-        # Epistemic confidence: low ensemble Q-spread, low BALD MI, trained model, and clear positive expected value
-        is_confident = bool(
-            is_trained
-            and best_q_std < q_std_thr
-            and best_bald < bald_thr
-            and best_prog >= 0.45
-            and best_fail <= 0.38
-            and cands[best_i].fail_count == 0
-        )
+        # Exact Information-Theoretic Decision Epistemics across K ensemble heads:
+        # 1) Choice-BALD I(C*; theta | s) = H(E_k[pi_k]) - E_k[H(pi_k)]  (nats of info about optimal choice)
+        # 2) Howard EVOI(s) = E_k[max_c U_k(c) - U_k(c*)] >= 0            (expected decision regret of acting now)
+        pi_k = F.softmax(1.5 * util_k, dim=-1).clamp(1e-6, 1.0)  # (K, N)
+        pi_bar = pi_k.mean(dim=0).clamp(1e-6, 1.0)
+        h_bar = -(pi_bar * pi_bar.log()).sum()
+        h_k = -(pi_k * pi_k.log()).sum(dim=-1).mean()
+        choice_bald = float((h_bar - h_k).clamp_min(0.0).item())
+        evoi = float((util_k.max(dim=-1).values - util_k[:, best_i]).mean().clamp_min(0.0).item())
+
+        if has_sem:
+            is_confident = bool(
+                is_trained
+                and evoi <= evoi_thr
+                and choice_bald <= choice_bald_thr
+                and best_q_std < q_std_thr
+                and best_fail <= 0.35
+                and (best_sem_prob >= 0.28 or best_q >= 0.35)
+                and cands[best_i].fail_count == 0
+            )
+        else:
+            is_confident = bool(
+                is_trained
+                and best_q_std < q_std_thr
+                and best_bald < bald_thr
+                and best_prog >= 0.45
+                and best_fail <= 0.38
+                and cands[best_i].fail_count == 0
+            )
 
         best_mode = cands[best_i].default_mode
         if is_trained and cands[best_i].is_spatial:
@@ -325,12 +403,16 @@ class SubgoalBrainNet(nn.Module):
             q_std=q_std.cpu().numpy(),
             p_prog=p_prog.cpu().numpy(),
             p_fail=p_fail.cpu().numpy(),
+            sem_prob=sem_prob.cpu().numpy(),
             bald_mi=bald_mi.cpu().numpy(),
             best_q=best_q,
             best_q_std=best_q_std,
             best_bald=best_bald,
             best_prog=best_prog,
             best_fail=best_fail,
+            best_sem_prob=best_sem_prob,
+            evoi=evoi,
+            choice_bald=choice_bald,
             is_trained=is_trained,
             is_confident=is_confident,
         )
@@ -341,9 +423,10 @@ def save_subgoal_brain(path: str | Path, net: SubgoalBrainNet, meta: dict | None
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         dict(
-            version="subgoal_brain_v2",
+            version="subgoal_brain_v3" if net.out_dim >= 4 else "subgoal_brain_v2",
             dino_dim=net.dino_dim,
             cand_dim=net.cand_dim,
+            out_dim=net.out_dim,
             k_ens=net.k_ens,
             prior_scale=net.prior_scale,
             hidden=net.hidden,
@@ -357,14 +440,16 @@ def save_subgoal_brain(path: str | Path, net: SubgoalBrainNet, meta: dict | None
 def load_subgoal_brain(path: str | Path, device: str | torch.device = "cuda:0") -> tuple[SubgoalBrainNet, dict]:
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     sd = ckpt["state_dict"]
-    # Infer cand_dim cleanly from checkpoint weight shape for seamless v1 (40-d) & v2 (44-d) compatibility
+    # Infer cand_dim & out_dim cleanly from checkpoint weight shapes for seamless v1/v2/v3 compatibility
     inferred_cd = int(sd["cand_proj.0.weight"].shape[1] - 176) if "cand_proj.0.weight" in sd else 40
+    inferred_od = int(sd["ens_head.b2"].shape[-1]) if "ens_head.b2" in sd else 3
     net = SubgoalBrainNet(
         dino_dim=int(ckpt.get("dino_dim", 12)),
         k_ens=int(ckpt.get("k_ens", 5)),
         prior_scale=float(ckpt.get("prior_scale", 0.45)),
         hidden=int(ckpt.get("hidden", 128)),
         cand_dim=int(ckpt.get("cand_dim", inferred_cd)),
+        out_dim=int(ckpt.get("out_dim", inferred_od)),
     ).to(device)
     net.load_state_dict(sd, strict=False)
     net.eval()
@@ -372,7 +457,7 @@ def load_subgoal_brain(path: str | Path, device: str | torch.device = "cuda:0") 
 
 
 def render_som_image(frame_rgb: np.ndarray, spatial_cands: list[Candidate3D], scale: int = 2) -> Image.Image:
-    """Overlay crisp numbered 3D Set-of-Mark affordance circles on frame for System 2."""
+    """Overlay crisp numbered 3D Set-of-Mark affordance circles ONLY on genuinely in-view 3D targets."""
     H, W = frame_rgb.shape[:2]
     im = Image.fromarray(frame_rgb).resize((W * scale, H * scale), Image.Resampling.BILINEAR)
     dr = ImageDraw.Draw(im)
@@ -389,6 +474,8 @@ def render_som_image(frame_rgb: np.ndarray, spatial_cands: list[Candidate3D], sc
         "back": (255, 110, 110),
     }
     for c in spatial_cands:
+        if not getattr(c, "in_view", True):
+            continue
         x = int(np.clip(c.uv[0], 0.04, 0.96) * W * scale)
         y = int(np.clip(c.uv[1], 0.06, 0.94) * H * scale)
         col = (140, 140, 140) if c.fail_count > 0 else colors.get(c.kind, (255, 255, 255))
@@ -497,6 +584,14 @@ class AsyncSystem2VLM:
                 tags.append("CLEAR_PATH")
             if c.is_memory_frontier:
                 tags.append("REMEMBERED_FRONTIER")
+            if not getattr(c, "in_view", True):
+                ang = math.degrees(math.atan2(float(c.rel_grav[0]), float(c.rel_grav[2])))
+                if abs(ang) > 130.0:
+                    tags.append("OFF_SCREEN_BEHIND")
+                elif ang < 0.0:
+                    tags.append("OFF_SCREEN_LEFT")
+                else:
+                    tags.append("OFF_SCREEN_RIGHT")
             if c.novelty_m >= 3.5:
                 tags.append(f"UNEXPLORED+{c.novelty_m:.0f}m")
             tag_s = (" [" + ", ".join(tags) + "]") if tags else ""
@@ -528,7 +623,8 @@ Rules:
 - If inside a room facing the door you just entered, pick "back" or "look" to face INTO the room!
 - If inside a course (resource counter visible), explore forward/upward paths, bridges, ramps,
   and enemies — NOT hub doors.
-- To enter a doorway, painting on a wall, or portal, use action="enter" on its number (or point).
+- To enter a doorway, closed wooden door, painting on a wall, or portal, ALWAYS use action="enter" on its number
+  (or point) — closed doors and paintings require walking/jumping directly into them.
 - To talk to a character, read a sign, or grab/attack an object/enemy, use action="interact" on its number.
 - On a dialog box or selection menu, use action="confirm" with target=0.
 - If the path forward is off-screen, use action="look" with target=0 and param=-90 (left) or +90 (right).
@@ -736,12 +832,15 @@ class EmbodiedBrainArm:
         self._indicators_path = indicators_path
 
         if trav_ckpt is None:
-            cand_tr = (
-                Path(__file__).resolve().parents[2]
-                / "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt"
-            )
-            if cand_tr.is_file():
-                trav_ckpt = str(cand_tr)
+            for rel_tr in (
+                "runs/lab/G5-evoi/20261213/traversability_v5/traversability_net.pt",
+                "runs/lab/G2-nav/20261213/traversability_v4/traversability_net.pt",
+                "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt",
+            ):
+                cand_tr = Path(__file__).resolve().parents[2] / rel_tr
+                if cand_tr.is_file():
+                    trav_ckpt = str(cand_tr)
+                    break
         self.trav_net: TraversabilityNet3D | None = (
             load_traversability_net(trav_ckpt, device=self.device)[0]
             if (trav_ckpt is not None and Path(trav_ckpt).is_file())
@@ -763,6 +862,7 @@ class EmbodiedBrainArm:
         self._last_mod: list[dict] = []
         self._last_st: list[SpatialState3D | None] = []
         self._fluid_phase: list[int] = []
+        self._fluid_ticks: list[int] = []
         self._was_in_fluid: list[bool] = []
         self._post_fluid_cd: list[int] = []
         self._just_cleared_modal: list[bool] = []
@@ -799,6 +899,7 @@ class EmbodiedBrainArm:
         self._last_mod = [{} for _ in range(self.n)]
         self._last_st = [None] * self.n
         self._fluid_phase = [0] * self.n
+        self._fluid_ticks = [0] * self.n
         self._was_in_fluid = [False] * self.n
         self._post_fluid_cd = [0] * self.n
         self._just_cleared_modal = [False] * self.n
@@ -874,11 +975,20 @@ class EmbodiedBrainArm:
         )
         if forced_reason:
             reason = forced_reason
+            if forced_reason == "modal_interrupt":
+                is_prog = True
+                reward = 0.0
+            elif forced_reason == "locked_modal":
+                is_prog = False
+                reward = -0.8
+            elif forced_reason == "look_incomplete":
+                is_prog = False
+                reward = -0.2
 
         cand: Candidate3D = sg["cand"]
         # Clear stale previous-intent arrival flag so a newly activated subgoal NEVER terminates in 1 tick!
         self.motor._last_intents[i] = None
-        if cand.is_spatial:
+        if cand.is_spatial and reason != "modal_interrupt":
             mem.record_outcome(
                 cand.target_world,
                 cand.dino_feat,
@@ -892,7 +1002,8 @@ class EmbodiedBrainArm:
                 cand.target_world if cand.is_spatial else st.ego_pos_world,
                 reason,
             )
-        if sg["mode"] == "confirm" and reason == "no_modal_effect":
+        if sg["mode"] == "confirm" and reason == "no_modal_effect" and forced_reason == "no_modal_effect":
+            # Only suppress closeup when confirm_live proved movement (never between multi-page dialog pages)
             self._monitors[i].suppress_closeup(45)
         if is_prog:
             self._consec_fails[i] = 0
@@ -927,12 +1038,14 @@ class EmbodiedBrainArm:
         # Clear stale previous-intent arrival flag so a newly activated subgoal NEVER terminates in 1 tick!
         self.motor._last_intents[i] = None
         if cand.is_spatial:
+            elev_portal = bool(mode == "enter" and cand.kind == "wall_feature" and float(cand.dy_m) > 0.72)
             self.motor.set_intent(
                 mode,
                 target_world=cand.target_world,
                 target_feat=cand.dino_feat,
                 param=cand.param,
                 mask=np.arange(self.n) == i,
+                elevated_portal=elev_portal,
             )
             # Re-anchor immediately on current state if needed
             self.motor._trackers[i].mode = mode
@@ -1062,19 +1175,20 @@ class EmbodiedBrainArm:
             chosen_idx = 0
             mode = all_cands[0].default_mode
 
-        # Build snapshot from the candidates that existed at dispatch (latency-compensated via target_world!)
+        # Build snapshot aligned to the EXACT frame `st_ref` System 2 evaluated (zero async-latency misalignment!)
         snap = None
         if self.record_experience:
-            ego_ctx = build_ego_ctx(st, mem, {})
+            st_snap = st_ref if st_ref is not None else st
+            ego_ctx = build_ego_ctx(st_snap, mem, {})
             d_pca = (
-                self.brain.project_dino(torch.from_numpy(st.dino_patches[None]).to(self.device))[0].cpu().numpy()
-                if st.dino_patches is not None
+                self.brain.project_dino(torch.from_numpy(st_snap.dino_patches[None]).to(self.device))[0].cpu().numpy()
+                if st_snap.dino_patches is not None
                 else np.zeros((self.brain.dino_dim, GRID_H, GRID_W), dtype=np.float32)
             )
             c_feats = np.stack([c.feature_vec(self._pca_mean_np, self._pca_proj_np) for c in all_cands], axis=0)
             c_uvs = np.stack([c.uv for c in all_cands], axis=0)
             snap = dict(
-                grid=st.grid_15x20.astype(np.float16),
+                grid=st_snap.grid_15x20.astype(np.float16),
                 dino_pca=d_pca.astype(np.float16),
                 ego_ctx=ego_ctx.astype(np.float32),
                 cand_feats=c_feats.astype(np.float32),
@@ -1110,6 +1224,7 @@ class EmbodiedBrainArm:
                 self._monitors[i].reset_episode()
                 self._actors[i].reset()
                 self._fluid_phase[i] = 0
+                self._fluid_ticks[i] = 0
                 self._was_in_fluid[i] = False
                 self._post_fluid_cd[i] = 0
                 self._just_cleared_modal[i] = False
@@ -1130,8 +1245,9 @@ class EmbodiedBrainArm:
             self._actors[i].step(st)
 
             # 2b. Gate 2 Persistent Local 3D Traversability Map update (< 0.7 ms total: TravNet + rolling 64x64 grid!)
-            # Skip map writes during modal/cutscene cameras so scripted camera flybys never corrupt ground memory.
-            if not mod["is_modal"]:
+            # Skip map writes during modal dialogs or scripted cutscenes so camera flybys never corrupt ground memory.
+            in_cut = bool(mod.get("in_cutscene", False))
+            if not mod["is_modal"] and not in_cut:
                 p_haz, p_blk = (
                     self.trav_net.predict_probs(st, self.device) if self.trav_net is not None else (None, None)
                 )
@@ -1144,7 +1260,11 @@ class EmbodiedBrainArm:
                     actors=self._actors[i].tracks,
                 )
 
-            # Track fluid -> dry shoreline exit so we push safely inland away from water!
+            # Track fluid duration & fluid -> dry shoreline exit so we surface cleanly and push inland!
+            if mod["in_fluid"] and not st.is_fade:
+                self._fluid_ticks[i] += 1
+            elif not st.is_fade:
+                self._fluid_ticks[i] = 0
             if self._was_in_fluid[i] and not mod["in_fluid"] and not st.is_fade:
                 self._post_fluid_cd[i] = 16
             self._was_in_fluid[i] = bool(mod["in_fluid"])
@@ -1165,16 +1285,33 @@ class EmbodiedBrainArm:
                 if rep["body_idx"] == i:
                     if mod["is_modal"] or mod["in_fluid"] or mod["post_modal_cd"] >= 14:
                         continue
-                    if self._active_sg[i] is not None and self._active_sg[i]["ticks"] >= 6:
-                        self._finish_subgoal(i, st, mem_step, arrived=False)
+                    cur_sg = self._active_sg[i]
+                    if cur_sg is not None:
+                        # A short provisional S1 bridge (< 16 ticks) interrupted by async S2 is NOT a motor failure!
+                        # Only finalize & log if it ran substantially OR achieved a real causal event.
+                        has_real_evt = bool(
+                            cur_sg["had_hazard"]
+                            or cur_sg["had_resource"]
+                            or cur_sg["had_objective"]
+                            or mem_step.get("transition")
+                        )
+                        if cur_sg["ticks"] >= 16 or has_real_evt:
+                            self._finish_subgoal(i, st, mem_step, arrived=False)
+                        else:
+                            self._active_sg[i] = None
                     self._apply_s2_reply(rep, st)
 
             # Update active subgoal progress stats & check termination
             sg = self._active_sg[i]
             need_new = sg is None
             if sg is not None:
-                sg["ticks"] += 1
-                sg["blk_sum"] += float(st.blocked_score)
+                # Pause subgoal timer & blockage integration during scripted cutscenes (preserves landmark credit!)
+                if in_cut and sg["cand"].is_spatial and sg["mode"] in ("goto", "enter"):
+                    if self._pre_modal_sg[i] is None:
+                        self._pre_modal_sg[i] = (sg["cand"], sg["mode"], self._memories[i].scene_cut_seq)
+                else:
+                    sg["ticks"] += 1
+                    sg["blk_sum"] += float(st.blocked_score)
                 sg["nov_gain"] += float(mem_step["novelty_gain"])
                 d_s = math.hypot(
                     float(st.ego_pos_world[0] - sg["start_pos_w"][0]),
@@ -1235,12 +1372,59 @@ class EmbodiedBrainArm:
                     or stalled_out
                     or timeout_done
                 ):
+                    entry_freeze_int = bool(
+                        modal_interrupt and self._memories[i].ticks_in_room < 35 and sg["ticks"] < 14
+                    )
+                    is_rep_modal = False
                     if modal_interrupt and sg["cand"].is_spatial and sg["mode"] in ("goto", "enter"):
-                        self._pre_modal_sg[i] = (sg["cand"], sg["mode"], self._memories[i].scene_cut_seq)
+                        if entry_freeze_int:
+                            # Scripted room-entry freeze (e.g. boss laugh / intro): preserve goal, never stamp blocked!
+                            self._pre_modal_sg[i] = (sg["cand"], sg["mode"], self._memories[i].scene_cut_seq)
+                        else:
+                            is_rep_modal = self._memories[i].record_modal_trigger(
+                                sg["cand"].target_world,
+                                sg["cand"].dino_feat,
+                                sg["cand"].kind,
+                                room_id=sg["start_room_id"],
+                            )
+                            if is_rep_modal:
+                                # Repeated non-progressing modal at same spot -> locked door / already-read sign!
+                                self._local_maps[i].stamp_outcome(sg["cand"].target_world, "blocked")
+                                self._pre_modal_sg[i] = None
+                            else:
+                                self._pre_modal_sg[i] = (sg["cand"], sg["mode"], self._memories[i].scene_cut_seq)
+                    # Clean long-range approach timeout toward a major landmark -> allow immediate S2 re-grounding!
+                    if (
+                        timeout_done
+                        and sg["cand"].is_spatial
+                        and sg["cand"].dist_m > 12.0
+                        and sg["cand"].kind in ("opening", "wall_feature", "ledge")
+                        and sg["max_dist"] >= 4.5
+                        and (sg["blk_sum"] / max(1, sg["ticks"])) < 0.35
+                    ):
+                        self._s2_cd[i] = 0
                     if confirm_live:
                         self._monitors[i].suppress_closeup(45)
                         mod["is_modal"] = False
                         self._finish_subgoal(i, st, mem_step, arrived=False, forced_reason="no_modal_effect")
+                    elif entry_freeze_int:
+                        self.motor._last_intents[i] = None
+                        self._active_sg[i] = None
+                    elif modal_interrupt:
+                        self._finish_subgoal(
+                            i,
+                            st,
+                            mem_step,
+                            arrived=False,
+                            forced_reason="locked_modal" if is_rep_modal else "modal_interrupt",
+                        )
+                    elif (
+                        sg["mode"] == "look"
+                        and self.motor._last_intents[i]
+                        and self.motor._last_intents[i].get("look_saturated", False)
+                    ):
+                        # Camera yaw hit physical wall/dialog limit: exit as look_incomplete (never fake success!)
+                        self._finish_subgoal(i, st, mem_step, arrived=False, forced_reason="look_incomplete")
                     else:
                         self._finish_subgoal(i, st, mem_step, arrived=prev_arrived or modal_done)
                     if modal_done:
@@ -1299,31 +1483,34 @@ class EmbodiedBrainArm:
                         self._activate_candidate(i, st, cands, best_vis_idx, prev_m, source="s1")
                         resumed_modal = True
                     else:
-                        # Cutscenes often leave the camera facing 180 deg backward toward already-visited ground!
-                        # If forward candidates are mostly visited or pre-modal target is behind us, sweep camera
-                        # around first to re-acquire the forward corridor instead of backtracking off a bridge.
-                        fwd_sp = [c for c in cands if c.is_spatial and float(c.rel_grav[2]) > 2.0]
-                        fwd_vis_frac = (
-                            sum(1 for c in fwd_sp if self._local_maps[i].is_visited_world(c.target_world)) / len(fwd_sp)
-                            if fwd_sp
-                            else 0.0
-                        )
-                        q_prev = self._local_maps[i].query_target(st, prev_c.target_world)
+                        # Cutscenes (e.g. NPC flyby on a narrow bridge) often leave the camera rotated 90-180 deg!
+                        # Instead of stalling on a camera-buzz LOOK and forgetting the landmark, resume directly
+                        # toward the odometry-tracked 3D landmark (MotorPolicy3D + active cam alignment swing
+                        # the follow-camera back around while walking straight through the corridor!).
                         rel_r = world_to_grav(st, prev_c.target_world - st.ego_pos_world)
-                        if fwd_vis_frac >= 0.5 or float(rel_r[2]) < -1.0:
-                            look_i = next((idx for idx, c in enumerate(cands) if c.kind == "look_r"), -1)
-                            if look_i >= 0:
-                                cands[look_i].param = 135.0
-                                self._activate_candidate(i, st, cands, look_i, "look", source="s1")
-                                resumed_modal = True
-                        elif (
+                        d_r = math.hypot(float(rel_r[0]), float(rel_r[2]))
+                        q_prev = self._local_maps[i].query_target(
+                            st, prev_c.target_world, allow_wall_endpoint=(prev_m == "enter")
+                        )
+                        if (
                             not q_prev["path_blocked"]
-                            and q_prev["detour_ratio"] < 2.5
-                            and math.hypot(float(rel_r[0]), float(rel_r[2])) > 1.5
+                            and q_prev["detour_ratio"] < 3.0
+                            and 1.2 < d_r < 22.0
                         ):
                             prev_c.rel_grav = rel_r
                             self._activate_candidate(i, st, [prev_c], 0, prev_m, source="s1")
                             resumed_modal = True
+                        elif prev_m == "enter" and d_r <= 1.2:
+                            # Odometry drifted close during cutscene; push 4m past anchor to clear doorway
+                            fwd_w = prev_c.target_world - st.ego_pos_world
+                            fn = math.hypot(float(fwd_w[0]), float(fwd_w[2]))
+                            if fn > 0.2:
+                                prev_c.target_world = prev_c.target_world + np.array(
+                                    [4.0 * fwd_w[0] / fn, 0.0, 4.0 * fwd_w[2] / fn], dtype=np.float32
+                                )
+                                prev_c.rel_grav = world_to_grav(st, prev_c.target_world - st.ego_pos_world)
+                                self._activate_candidate(i, st, [prev_c], 0, prev_m, source="s1")
+                                resumed_modal = True
                 else:
                     self._just_cleared_modal[i] = False
 
@@ -1334,24 +1521,33 @@ class EmbodiedBrainArm:
                     c_idx = next((idx for idx, c in enumerate(cands) if c.kind == "confirm"), len(cands) - 1)
                     self._activate_candidate(i, st, cands, c_idx, "confirm", source="s1")
                 elif mod["in_fluid"]:
-                    # Gate 2 Dry-Shore Fluid Escape: query LocalSpatialMap3D for the nearest remembered/visible
-                    # sloped dry walkable bank (NEVER sheer vertical stone walls!), alternating with lateral sweep.
+                    # Gate 2 Dry-Shore Fluid Escape: while submerged (low walkable surface), ALWAYS include the
+                    # causally-discovered vertical rise direction (NEVER push into dive direction!) while steering
+                    # laterally toward the nearest wall-free sloped dry bank!
                     ph = self._fluid_phase[i] % 3
                     self._fluid_phase[i] += 1
                     shore_w = self._local_maps[i].nearest_dry_shore(st)
-                    if shore_w is not None and ph != 2:
+                    z_rise = -4.0 if mod.get("fluid_escape_dir", 0) == 0 else 4.0
+                    submerged = bool(self._fluid_ticks[i] <= 4 or mod["walk_frac"] < 0.38)
+                    if submerged:
+                        lat_x = 0.0
+                        if shore_w is not None:
+                            s_rel = world_to_grav(st, shore_w - st.ego_pos_world)
+                            lat_x = float(np.clip(s_rel[0], -2.4, 2.4))
+                        elif ph == 2:
+                            lat_x = 2.6 if ((self._fluid_phase[i] // 3) % 2 == 0) else -2.6
+                        rel_esc = np.array([lat_x, 1.8, z_rise], dtype=np.float32)
+                        tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
+                    elif shore_w is not None and ph != 2:
                         tw_esc = shore_w
                         rel_esc = world_to_grav(st, tw_esc - st.ego_pos_world)
                         rel_esc[1] = max(float(rel_esc[1]), 1.0)
                     elif ph == 2:
                         side = 3.8 if ((self._fluid_phase[i] // 3) % 2 == 0) else -3.8
-                        rel_esc = np.array([side, 1.4, 3.2], dtype=np.float32)
-                        tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
-                    elif mod.get("fluid_escape_dir", 0) == 0:
-                        rel_esc = np.array([0.0, 1.5, -4.0], dtype=np.float32)
+                        rel_esc = np.array([side, 1.5, 0.55 * z_rise], dtype=np.float32)
                         tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
                     else:
-                        rel_esc = np.array([0.0, 1.5, 4.0], dtype=np.float32)
+                        rel_esc = np.array([0.0, 1.5, z_rise], dtype=np.float32)
                         tw_esc = (st.ego_pos_world + grav_to_world(st, rel_esc)).astype(np.float32)
                     c_esc = Candidate3D(
                         cid=0,
@@ -1564,7 +1760,7 @@ class EmbodiedBrainArm:
                     interact_btn=mod["interact_btn"],
                     confirm_btn=mod["confirm_btn"],
                     in_fluid=mod["in_fluid"],
-                    local_map=None if mod["in_fluid"] else self._local_maps[i],
+                    local_map=self._local_maps[i],
                     enable_cam_align=True,
                 )
                 pads[i] = chosen

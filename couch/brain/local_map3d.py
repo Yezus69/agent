@@ -220,6 +220,9 @@ class LocalSpatialMap3D:
         self.dyn_cost = np.zeros(s, dtype=np.float32)
         self._online_haz_dino: np.ndarray | None = None
         self._cell_cost = np.full(s, 2.5, dtype=np.float32)
+        self._haz_grid_cache = np.zeros(s, dtype=np.float32)
+        self._haz_halo_cache = np.zeros(s, dtype=np.float32)
+        self._wall_eff_cache = np.zeros(s, dtype=np.float32)
         self._dist_map = np.full(self.size * self.size, np.inf, dtype=np.float64)
         self._pred_map = np.full(self.size * self.size, -9999, dtype=np.int32)
         self._geodesic_dirty = True
@@ -503,6 +506,9 @@ class LocalSpatialMap3D:
         trav_blk_act = np.clip((self.trav_blk - 0.45) / 0.55, 0.0, 1.0)
         haz_eff = np.maximum(trav_haz_act, self.online_haz)
         haz_halo = maximum_filter(haz_eff, size=3)
+        self._haz_grid_cache = haz_eff
+        self._haz_halo_cache = haz_halo
+        self._wall_eff_cache = wall_eff
         blk_eff = np.maximum(trav_blk_act, self.online_blk)
 
         cell_cost = (
@@ -815,16 +821,25 @@ class LocalSpatialMap3D:
         ex, ez = self._ego_cell
         wall_eff = np.clip(self.wall_conf - 0.75 * self.door_conf, 0.0, 1.0)
         wall_halo = maximum_filter(wall_eff, size=3)
-        haz_eff = np.maximum(self.trav_haz, self.online_haz)
+        haz_eff = np.maximum(np.clip((self.trav_haz - 0.25) / 0.75, 0.0, 1.0), self.online_haz)
 
         dry_m = (
             (self.seen > 0.25)
             & (self.ground_w > 0.15)
-            & (wall_eff < 0.22)
-            & (wall_halo < 0.45)
-            & (haz_eff < 0.22)
-            & ((self.ground_y - self._ego_y) <= 1.55)
+            & (wall_eff < 0.18)
+            & (wall_halo < 0.28)
+            & (haz_eff < 0.20)
+            & ((self.ground_y - self._ego_y) <= 1.25)
         )
+        if not dry_m.any():
+            dry_m = (
+                (self.seen > 0.25)
+                & (self.ground_w > 0.15)
+                & (wall_eff < 0.22)
+                & (wall_halo < 0.40)
+                & (haz_eff < 0.22)
+                & ((self.ground_y - self._ego_y) <= 1.55)
+            )
         if not dry_m.any():
             # Fallback: any previously visited dry cell even if slightly higher
             dry_m = (self.visited > 0.5) & (wall_eff < 0.30) & (haz_eff < 0.30)
@@ -887,6 +902,64 @@ class LocalSpatialMap3D:
         wx, wz = self._cell_to_world_xz(ix, iz)
         wy = float(self.ground_y[iz, ix]) if self.ground_w[iz, ix] > 0.2 else self._ego_y
         return np.array([wx, wy, wz], dtype=np.float32)
+
+    def score_trajectories(
+        self,
+        st: SpatialState3D,
+        cum_dpos_grav: np.ndarray,
+        include_haz: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized evaluation of (M, H, 3) imagined 3D trajectories against persistent LocalSpatialMap3D (< 0.1 ms).
+
+        Returns (haz_cost[M], wall_cost[M], cliff_cost[M]) float32 arrays fusing Day-0 geometry,
+        TraversabilityNet3D, online hazard/contact memory, and moving-actor halos.
+        """
+        M = int(cum_dpos_grav.shape[0])
+        zeros = np.zeros(M, dtype=np.float32)
+        if not self._initialized or st.is_fade:
+            return zeros, zeros.copy(), zeros.copy()
+
+        ego_w = st.ego_pos_world.astype(np.float32)
+        M_g2w = (st.cam_R_world.astype(np.float64).T @ st.R_level.astype(np.float64).T).astype(np.float32)
+        p_w = ego_w[None, None, :] + np.einsum("mhi,ji->mhj", cum_dpos_grav.astype(np.float32), M_g2w)
+
+        ix = np.floor(p_w[..., 0] / self.res).astype(np.int32) - self._ox
+        iz = np.floor(p_w[..., 2] / self.res).astype(np.int32) - self._oz
+        in_b = (ix >= 0) & (ix < self.size) & (iz >= 0) & (iz < self.size)
+        ix_c = np.clip(ix, 0, self.size - 1)
+        iz_c = np.clip(iz, 0, self.size - 1)
+
+        if self._geodesic_dirty:
+            self._wall_eff_cache = np.clip(self.wall_conf - 0.75 * self.door_conf, 0.0, 1.0)
+            trav_h = np.clip((self.trav_haz - 0.25) / 0.75, 0.0, 1.0)
+            self._haz_grid_cache = np.maximum(trav_h, self.online_haz)
+            self._haz_halo_cache = maximum_filter(self._haz_grid_cache, size=3)
+
+        seen_m = in_b & (self.seen[iz_c, ix_c] > 0.15)
+        wall_t = np.where(
+            seen_m, np.maximum(self._wall_eff_cache[iz_c, ix_c], 0.65 * self.online_blk[iz_c, ix_c]), 0.0
+        )
+        dyn_t = np.where(in_b, np.clip(self.dyn_cost[iz_c, ix_c] / 16.0, 0.0, 1.0), 0.0)
+        wall_tot = np.maximum(wall_t, dyn_t)
+
+        if include_haz:
+            haz_t = np.where(
+                seen_m, np.maximum(self._haz_grid_cache[iz_c, ix_c], 0.35 * self._haz_halo_cache[iz_c, ix_c]), 0.0
+            )
+            haz_cost = (0.55 * haz_t.max(axis=1) + 0.45 * haz_t.mean(axis=1)).astype(np.float32)
+        else:
+            haz_cost = zeros
+
+        drop_m = (
+            seen_m
+            & (self.ground_w[iz_c, ix_c] > 0.25)
+            & ((self.ground_y[iz_c, ix_c] - self._ego_y) < -self.max_safe_drop)
+        )
+        cliff_t = np.where(seen_m, np.maximum(self.cliff_conf[iz_c, ix_c], drop_m.astype(np.float32) * 0.85), 0.0)
+
+        wall_cost = (0.50 * wall_tot.max(axis=1) + 0.50 * wall_tot.mean(axis=1)).astype(np.float32)
+        cliff_cost = (0.55 * cliff_t.max(axis=1) + 0.45 * cliff_t.mean(axis=1)).astype(np.float32)
+        return haz_cost, wall_cost, cliff_cost
 
     def is_visited_world(self, pos_world: np.ndarray) -> bool:
         if not self._initialized:

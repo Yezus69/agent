@@ -192,3 +192,59 @@ def test_narrow_bridge_passable_and_airborne_never_modal():
         st_air.ego_dy_world = 0.25
         out = mon.step(fr, st_air)
         assert not out["is_menu"] and not out["is_modal"]
+
+
+def test_map_coupled_trajectory_scoring_penalizes_water_and_walls():
+    """Vectorized LocalSpatialMap3D.score_trajectories must penalize imagined paths into hazard/walls/cliffs."""
+    lm = LocalSpatialMap3D(size=64, res_m=0.5)
+    st = _mk_state((0.0, 0.0, 0.0))
+    lm.update(st)
+    lm.seen[:] = 1.0
+    lm.ground_w[:] = 1.0
+    lm.ground_y[:] = 0.0
+    # Paint water hazard on the right (+X) and wall straight ahead (+Z), leaving left (-X) dry & clear
+    for iz in range(lm.size):
+        for ix in range(lm.size):
+            wx, wz = lm._cell_to_world_xz(ix, iz)
+            if wx >= 1.5:
+                lm.online_haz[iz, ix] = 0.95
+            if wz >= 2.0:
+                lm.wall_conf[iz, ix] = 0.95
+    ts = np.linspace(0.3, 4.0, 15, dtype=np.float32)
+    trajs = np.zeros((3, 15, 3), dtype=np.float32)
+    trajs[0, :, 0] = -ts  # left (safe dry)
+    trajs[1, :, 0] = +ts  # right (water hazard)
+    trajs[2, :, 2] = +ts  # forward (wall)
+    mh, mw, _ = lm.score_trajectories(st, trajs, include_haz=True)
+    assert mh[0] < 0.05 and mw[0] < 0.05
+    assert mh[1] > 0.65, f"Hazard trajectory must be strongly penalized, got {mh}"
+    assert mw[2] > 0.50, f"Wall trajectory must be strongly penalized, got {mw}"
+    # With include_haz=False (in_fluid mode), haz cost zeroes out while wall penalty stays active!
+    mh_f, mw_f, _ = lm.score_trajectories(st, trajs, include_haz=False)
+    assert mh_f[1] == 0.0 and mw_f[2] > 0.50
+
+
+def test_grounded_enter_and_look_saturated_invariants():
+    """Floor doorways stay grounded (elevated_portal=False), while saturated camera LOOK exits cleanly."""
+    from couch.brain.motor.tracker3d import TargetTracker3D
+
+    trk = TargetTracker3D()
+    st = _mk_state((0.0, 0.0, 0.0))
+    trk.set_intent("enter", target_world=np.array([0.0, 0.55, 2.0], np.float32), st=st, elevated_portal=False)
+    it = trk.observe(st)
+    assert not it["elevated_portal"]
+    trk.set_intent("enter", target_world=np.array([0.0, 1.0, 2.0], np.float32), st=st, elevated_portal=True)
+    it_hi = trk.observe(st)
+    assert it_hi["elevated_portal"]
+
+    # Camera stuck at wall limit (|cam_dyaw_deg| < 2.5 deg for 6 ticks) must exit LOOK cleanly
+    trk.set_intent("look", param=135.0, st=st)
+    arrived = False
+    for _ in range(8):
+        st.cam_dyaw_deg = 0.2
+        out = trk.observe(st)
+        if out["arrived"]:
+            arrived = True
+            assert out["look_saturated"]
+            break
+    assert arrived, "Saturated LOOK must exit cleanly instead of stalling for 26 ticks"

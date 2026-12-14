@@ -435,6 +435,8 @@ class ActionEffect3DNet(nn.Module):
         interact_btn: int = -1,
         confirm_btn: int = -1,
         in_fluid: bool = False,
+        local_map=None,
+        st=None,
     ) -> tuple[np.ndarray, dict]:
         """Score all candidate 15-tick plans inside the learned 3D world model (~1.5 ms on GPU).
 
@@ -488,6 +490,19 @@ class ActionEffect3DNet(nn.Module):
             if ("hazard_logit" in pred and not in_fluid)
             else torch.zeros_like(mean_blk)
         )
+        # Map-coupled persistent 3D spatial field cost (< 0.1 ms): evaluates all M x 15 imagined
+        # trajectories directly against LocalSpatialMap3D (walls, cliffs, water/hazards, moving actors)
+        if local_map is not None and st is not None and mode != "look":
+            mh_np, mw_np, mc_np = local_map.score_trajectories(
+                st, cum_dpos.detach().cpu().numpy(), include_haz=(not in_fluid)
+            )
+            map_haz = torch.from_numpy(mh_np).to(dev)
+            map_wall = torch.from_numpy(mw_np).to(dev)
+            map_cliff = torch.from_numpy(mc_np).to(dev)
+        else:
+            map_haz = torch.zeros_like(mean_blk)
+            map_wall = torch.zeros_like(mean_blk)
+            map_cliff = torch.zeros_like(mean_blk)
         btn_energy = act_seqs[:, :, 3:].mean(dim=(1, 2))  # gentle parsimony against gratuitous button spam
 
         if mode == "look":
@@ -509,6 +524,9 @@ class ActionEffect3DNet(nn.Module):
                 + 2.4 * mean_blk
                 + 1.6 * cliff_drop
                 + 3.5 * mean_haz
+                + 5.2 * map_haz
+                + 2.6 * map_wall
+                + 2.2 * map_cliff
                 + unneeded_jump
                 + 0.08 * btn_energy
             )
@@ -534,6 +552,9 @@ class ActionEffect3DNet(nn.Module):
                 + unneeded_jump
                 + 1.4 * cliff_drop
                 + 3.5 * mean_haz
+                + 5.0 * map_haz
+                + 2.2 * map_wall
+                + 2.0 * map_cliff
                 + 0.08 * btn_energy
             )
         elif mode == "enter" and not intent.get("is_detour_wp", False):
@@ -546,7 +567,17 @@ class ActionEffect3DNet(nn.Module):
             dist_min = dist_xz_all.min(dim=1).values
             g_dy = float(g[1])
             blk_w = 0.45 if dist_xz_now < 2.6 else 1.4
-            if g_dy > 0.30 and dist_xz_now < 2.8 and bool(intent.get("los_clear", True)):
+            # Only jump into genuinely elevated wall portals (e.g. paintings hanging >0.72m up a vertical wall)!
+            # Floor-level doorways & ramps stay 100% grounded (prevents vaulting bridge parapets into moats!).
+            want_portal_jump = bool(
+                intent.get("elevated_portal", False)
+                and g_dy > 0.65
+                and dist_xz_now < 2.6
+                and bool(intent.get("los_clear", True))
+                and float(map_haz.min().item()) < 0.15
+                and float(map_cliff.min().item()) < 0.20
+            )
+            if want_portal_jump:
                 dy_err = (cum_dpos[:, -1, 1] - g_dy).abs()
                 climb_gain = torch.maximum(cum_dpos[:, :, 1].max(dim=1).values, 0.85 * ego_h.max(dim=1).values)
                 elev_cost = 0.70 * dy_err - 0.95 * torch.clamp(climb_gain, 0.0, g_dy + 0.8)
@@ -556,9 +587,15 @@ class ActionEffect3DNet(nn.Module):
                 if not in_fluid and 0 <= j_btn < self.nb:
                     elev_cost = elev_cost + 1.80 * act_seqs[:, :, 3 + j_btn].max(dim=1).values
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - 1.2).max(dim=1).values
+            # Disable map-wall repulsion when within 3.0m of a closed door / wall painting so we enter cleanly!
+            mw_w = 0.0 if dist_xz_now < 3.0 else 2.2
+            net_disp_e = torch.hypot(cum_dpos[:, -1, 0], cum_dpos[:, -1, 2])
+            park_pen = (2.2 * F.relu(0.40 - net_disp_e)) if dist_xz_now > 1.2 else 0.0
             cost = (
                 0.60 * dist_end + 0.40 * dist_min + elev_cost
-                + blk_w * mean_blk + 1.0 * cliff_drop + 4.2 * mean_haz + 0.05 * btn_energy
+                + blk_w * mean_blk + 1.0 * cliff_drop + 4.2 * mean_haz
+                + 5.5 * map_haz + mw_w * map_wall + 2.2 * map_cliff
+                + park_pen + 0.05 * btn_energy
             )
         else:
             # GOTO / INTERACT (flat spot, elevated ledge, object approach, or swim-to-shore)
@@ -570,7 +607,10 @@ class ActionEffect3DNet(nn.Module):
 
             g_dy = float(g[1])
             needs_jump = bool(intent.get("needs_jump", False))
-            steep_ledge = g_dy > 0.52 and dist_xz_now < 2.6 and (g_dy / max(dist_xz_now, 0.7) > 0.32)
+            safe_jump_zone = bool(float(map_haz.mean().item()) < 0.12 and float(map_cliff.mean().item()) < 0.15)
+            steep_ledge = bool(
+                safe_jump_zone and g_dy > 0.52 and dist_xz_now < 2.6 and (g_dy / max(dist_xz_now, 0.7) > 0.32)
+            )
             if in_fluid:
                 # Encourage rhythmic jump/swim-stroke button pulses along commanded escape direction
                 # (do NOT rely on dry-land ego_h predictions underwater!)
@@ -590,10 +630,17 @@ class ActionEffect3DNet(nn.Module):
                     elev_cost = elev_cost + 1.80 * act_seqs[:, :, 3 + j_btn].max(dim=1).values
 
             blk_w = 0.8 if (mode == "interact" and dist_xz_now < 2.2) else 2.0
+            mw_w = 0.8 if (mode == "interact" and dist_xz_now < 2.2) else 2.6
             cliff_drop = F.relu(-cum_dpos[:, :, 1] - max(0.9, -g_dy + 0.5)).max(dim=1).values
+            mc_w = 0.0 if in_fluid else 2.4
+            # Anti-parking penalty: never let STICK["center"] stand frozen near fences/moats when target is far!
+            net_disp_g = torch.hypot(cum_dpos[:, -1, 0], cum_dpos[:, -1, 2])
+            park_pen = (2.2 * F.relu(0.40 - net_disp_g)) if (dist_xz_now > 1.25 and not in_fluid) else 0.0
             cost = (
                 0.65 * dist_end + 0.35 * dist_min + elev_cost
-                + blk_w * mean_blk + 1.3 * cliff_drop + 4.5 * mean_haz + 0.08 * btn_energy
+                + blk_w * mean_blk + 1.3 * cliff_drop + 4.5 * mean_haz
+                + 5.5 * map_haz + mw_w * map_wall + mc_w * map_cliff
+                + park_pen + 0.08 * btn_energy
             )
 
         if policy_stick_logp is not None and prior_weight > 0.0:

@@ -70,6 +70,7 @@ class Candidate3D:
     path_blocked: bool = False
     geodesic_cost: float = 0.0
     is_memory_frontier: bool = False
+    in_view: bool = True
 
     def feature_vec(self, pca_mean: np.ndarray | None = None, pca_proj: np.ndarray | None = None) -> np.ndarray:
         """Compact 44-d fixed feature vector (32 geometric/geodesic/memory + 12 DINO PCA) for SubgoalBrainNet."""
@@ -132,6 +133,7 @@ class RoomNode:
     failures: list[_OutcomeMark] = field(default_factory=list)
     successes: list[_OutcomeMark] = field(default_factory=list)
     exit_backtracks: list[_OutcomeMark] = field(default_factory=list)
+    modal_marks: list[_OutcomeMark] = field(default_factory=list)
     entry_portal_pos: np.ndarray | None = None
     entry_portal_fwd: np.ndarray | None = None
     visits: int = 1
@@ -191,6 +193,7 @@ class SpatialMemory3D:
         self._room_edges: set[tuple[int, int]] = set()
         self._last_ego_pos: np.ndarray = np.zeros(3, dtype=np.float32)
         self._last_target_feat: np.ndarray | None = None
+        self._last_sig: np.ndarray | None = None
 
     @property
     def current_room(self) -> RoomNode:
@@ -225,7 +228,10 @@ class SpatialMemory3D:
                 c = float(np.dot(sig, vs))
                 if c > best_cos:
                     best_cos, best_rid = c, rid
-        if best_rid >= 0 and best_cos >= self.loop_cos_thr:
+        # Staying inside the exact same room across a scene cut requires high visual match (e.g. side-room fade),
+        # preventing borderline exterior-portal views from falsely trapping an exit inside prev_rid!
+        thr = max(self.loop_cos_thr, 0.92) if best_rid == prev_rid else self.loop_cos_thr
+        if best_rid >= 0 and best_cos >= thr:
             node = self.rooms[best_rid]
             node.visits += 1
             if best_rid != prev_rid:
@@ -288,6 +294,13 @@ class SpatialMemory3D:
             self._pre_cut_depth = self.current_room.depth
             self._pre_cut_pos = self._last_ego_pos.copy()
             self._pre_cut_feat = None if self._last_target_feat is None else self._last_target_feat.copy()
+            # Always record the exact pre-portal view in the origin room so exiting back out guarantees loop closure!
+            if self._last_sig is not None and self._pre_cut_room in self.rooms:
+                pre_node = self.rooms[self._pre_cut_room]
+                if not pre_node.view_sigs or max(float(np.dot(self._last_sig, vs)) for vs in pre_node.view_sigs) < 0.94:
+                    pre_node.view_sigs.append(self._last_sig.copy())
+                    if len(pre_node.view_sigs) > 64:
+                        pre_node.view_sigs.pop(0)
             self._pending_cut_settle = (
                 self.settle_ticks
             )  # wait ~0.5s after fade so HUD & lighting settle before loop closure
@@ -310,6 +323,9 @@ class SpatialMemory3D:
                     # Reset room-local metric waypoints because SpatialEye3D reset ego_pos_world to 0
                     self.current_room.visited_pts = [st.ego_pos_world.copy()]
                     self.current_room.max_y = float(st.ego_pos_world[1])
+                    # Anchor entry portal AFTER fade & entry-walk animation settle (not on dark tick-0 fade!)
+                    self._entry_spawn_world = st.ego_pos_world.copy()
+                    self._entry_fwd_world = _unit(grav_to_world(st, np.array([0.0, 0.0, 1.0], dtype=np.float32)))
                     if self.current_room.depth >= 1:
                         self.current_room.entry_portal_pos = self._entry_spawn_world.copy()
                         self.current_room.entry_portal_fwd = self._entry_fwd_world.copy()
@@ -370,11 +386,14 @@ class SpatialMemory3D:
         elif has_resource_hud and not node.has_resource_hud and self.ticks_in_room >= 5:
             node.has_resource_hud = True
 
-        # Add diverse multi-view DINOv3 signatures to current room (up to 16 distinct views)
+        # Add diverse multi-view DINOv3 signatures to current room (FIFO cap of 64 distinct views)
+        if sig is not None:
+            self._last_sig = sig.copy()
         if sig is not None and self.ticks_in_room >= 3 and self.ticks_in_room % 12 == 0:
             if not node.view_sigs or max(float(np.dot(sig, vs)) for vs in node.view_sigs) < 0.88:
-                if len(node.view_sigs) < 16:
-                    node.view_sigs.append(sig.copy())
+                node.view_sigs.append(sig.copy())
+                if len(node.view_sigs) > 64:
+                    node.view_sigs.pop(0)
 
         # Within-room metric 3D coverage (strictly 3D ego displacement — immune to camera rotation!)
         pos_w = st.ego_pos_world.astype(np.float32)
@@ -436,6 +455,37 @@ class SpatialMemory3D:
             if len(node.failures) > 64:
                 node.failures.pop(0)
 
+    def record_modal_trigger(
+        self,
+        pos_world: np.ndarray,
+        dino_feat: np.ndarray | None,
+        kind: str = "opening",
+        room_id: int | None = None,
+    ) -> bool:
+        """Track modal dialogs triggered by spatial interaction; flag repeated non-progressing triggers as locked!"""
+        rid = self.current_room_id if room_id is None else room_id
+        if rid not in self.rooms:
+            return False
+        node = self.rooms[rid]
+        pw = np.asarray(pos_world, dtype=np.float32).copy()
+        df = None if dino_feat is None else _unit(dino_feat)
+        is_repeat = False
+        for mk in node.modal_marks:
+            cos_m = float(np.dot(df, mk.dino_feat)) if (df is not None and mk.dino_feat is not None) else 0.0
+            d_m = float(np.linalg.norm(pw - mk.pos_world))
+            if d_m < 2.6 or cos_m > 0.72:
+                is_repeat = True
+                break
+        mark = _OutcomeMark(pos_world=pw, dino_feat=df, kind=kind, reason="locked_modal", tick=self.total_ticks)
+        node.modal_marks.append(mark)
+        if len(node.modal_marks) > 32:
+            node.modal_marks.pop(0)
+        if is_repeat:
+            node.failures.append(mark)
+            if len(node.failures) > 64:
+                node.failures.pop(0)
+        return is_repeat
+
     def annotate_candidate(self, cand: Candidate3D, st: SpatialState3D):
         """Attach novelty, prior causal failures, entry-portal warning, and prior successes."""
         if not cand.is_spatial:
@@ -493,8 +543,8 @@ class SpatialMemory3D:
             )
             d_m = float(np.linalg.norm(cand.target_world - mk.pos_world))
             if d_m < 2.0 or cos_m > 0.76:
-                fails += 1
-                if not reason:
+                fails += 2 if mk.reason == "locked_modal" else 1
+                if not reason or mk.reason == "locked_modal":
                     reason = mk.reason
         cand.fail_count = fails
         cand.fail_reason = reason
@@ -723,6 +773,7 @@ def extract_3d_affordances(
                 salience=2.3,
                 is_spatial=True,
                 is_memory_frontier=True,
+                in_view=bool(fr["in_view"]),
             )
             if memory is not None:
                 memory.annotate_candidate(cand_f, st)
@@ -749,6 +800,7 @@ def extract_3d_affordances(
             dy_m=0.0,
             salience=1.4,
             is_spatial=True,
+            in_view=False,
         )
         if memory is not None:
             memory.annotate_candidate(c_back, st)
@@ -844,6 +896,7 @@ class ModalAndCausalMonitor:
     def reset_episode(self):
         self._prev_frame: np.ndarray | None = None
         self._frozen_streak = 0
+        self._cutscene_streak = 0
         self._menu_streak = 0
         self._health_streak = 0
         self._post_modal_cooldown = 0
@@ -869,17 +922,22 @@ class ModalAndCausalMonitor:
                     self._objective_idx = j
 
     def best_confirm_btn(self) -> int:
-        """Select confirm button from empirical causal success (probing allowed non-cam buttons on cold start)."""
+        """UCB1 causal bandit over non-camera buttons (favors verified dialog/page advances, zero mod-N lockups)."""
         cands = [b for b in range(self.nb) if self.allowed[b] and b not in self.cam_btns]
         if not cands:
             return -1
-        # If any button has verified causal modal-dismiss hits, prefer highest hit rate (UCB-like)
-        if float(self.confirm_hits.max()) >= 1.0:
-            rates = [(self.confirm_hits[b] + 0.2) / (self.confirm_tries[b] + 1.0) for b in cands]
-            return cands[int(np.argmax(rates))]
-        # Cold-start: try discovered jump button first (common confirm/accept in games), then cycle non-cam buttons
-        ordered = ([self.jump_btn] if self.jump_btn in cands else []) + [b for b in cands if b != self.jump_btn]
-        return ordered[self._confirm_probe_idx % len(ordered)]
+        tot = float(sum(self.confirm_tries[b] for b in cands))
+        has_verified = any(float(self.confirm_hits[b]) >= 0.40 for b in cands)
+        # Exploit once a causal modal-dismiss/page-advance button is verified; keep full exploration until then
+        c_exp = 0.04 if has_verified else 0.55
+        scores = []
+        for b in cands:
+            tr = float(self.confirm_tries[b])
+            ht = float(self.confirm_hits[b])
+            prior = 0.25 if (b == self.jump_btn and tr < 3.0) else 0.0
+            ucb = (ht + 0.05) / (tr + 1.05) + c_exp * math.sqrt(math.log(tot + 2.0) / (tr + 1.0)) + prior
+            scores.append(ucb)
+        return cands[int(np.argmax(scores))]
 
     def best_interact_btn(self) -> int:
         """Select interact button from empirical causal success (excluding cam buttons & prioritizing non-jump)."""
@@ -896,12 +954,14 @@ class ModalAndCausalMonitor:
         """Suppress false modal triggers after live body motion or ineffective confirm."""
         self._modal_suppress = max(self._modal_suppress, int(ticks))
         self._frozen_streak = 0
+        self._cutscene_streak = 0
         self._menu_streak = 0
 
     def step(self, frame_rgb: np.ndarray, st: SpatialState3D, prev_pad: np.ndarray | None = None) -> dict:
         """Update pure-pixel modal, HUD-indicator, fluid, and causal button discovery signals."""
         pdiff = 0.0
-        if self._prev_frame is not None and not st.is_fade:
+        has_prev_frame = self._prev_frame is not None
+        if has_prev_frame and not st.is_fade:
             pdiff = float(
                 np.abs(frame_rgb[::4, ::4].astype(np.float32) - self._prev_frame[::4, ::4].astype(np.float32)).mean()
             )
@@ -987,37 +1047,66 @@ class ModalAndCausalMonitor:
         else:
             self._menu_streak = 0
 
-        # World frozen despite stick command OR close-up NPC/dialog cutscene camera (walk_frac < 0.24).
-        # Vertical body motion / jumping immediately falsifies a frozen dialog/menu!
-        world_frozen = bool(
-            (not st.is_fade)
+        # World frozen despite commanded stick/button input OR close-up NPC/dialog cutscene camera (walk_frac < 0.24).
+        # Completely static pixels (pdiff < 0.85) under commanded input override single-tick depth-estimation noise!
+        any_cmd = bool(stick_pushed or pressed_btns)
+        pixel_frozen = bool(
+            any_cmd
+            and (not st.is_fade)
             and (not st.scene_cut)
-            and st.ego_speed_xz < 0.07
             and (not live_vertical)
-            and abs(st.cam_dyaw_deg) < 1.4
-            and pdiff < 3.8
+            and has_prev_frame
+            and pdiff < 0.85
         )
+        world_frozen = bool(
+            pixel_frozen
+            or (
+                (not st.is_fade)
+                and (not st.scene_cut)
+                and st.ego_speed_xz < 0.07
+                and (not live_vertical)
+                and abs(st.cam_dyaw_deg) < 1.4
+                and pdiff < 3.8
+            )
+        )
+        # Agency-loss cutscene detector: body frozen while camera sweeps without any camera button pressed!
+        no_cam_btn = not any(b in self.cam_btns for b in pressed_btns)
+        uncommanded_cam = (abs(float(st.cam_dyaw_deg)) > 3.5 or abs(float(st.cam_dpitch_deg)) > 2.5) and no_cam_btn
+        body_frozen_cut = bool(
+            (not st.is_fade) and (not st.scene_cut) and st.ego_speed_xz < 0.06 and (not live_vertical)
+        )
+        if body_frozen_cut and uncommanded_cam and (stick_pushed or self._cutscene_streak > 0):
+            self._cutscene_streak += 1
+        else:
+            self._cutscene_streak = 0
+        in_cutscene = bool(self._cutscene_streak >= 2)
+
         closeup_dialog = bool(world_frozen and walk_frac < 0.24 and self._modal_suppress <= 0)
-        if world_frozen and (stick_pushed or closeup_dialog or (self._frozen_streak > 0 and self._modal_suppress <= 0)):
+        if world_frozen and (
+            stick_pushed or pixel_frozen or closeup_dialog or (self._frozen_streak > 0 and self._modal_suppress <= 0)
+        ):
             self._frozen_streak += 1
         else:
             self._frozen_streak = 0
 
         is_modal = bool(self._menu_streak >= 2 or self._frozen_streak >= 4)
 
-        # Credit causal button discovery when leaving modal state or triggering dialog/event via interact!
+        # Credit causal button discovery when leaving modal state or advancing a multi-page dialog!
         if self._prev_modal and (not is_modal or st.scene_cut or pdiff > 6.0):
             if 0 <= self._last_modal_btn < self.nb:
                 self.confirm_hits[self._last_modal_btn] += 1.0
             self._post_modal_cooldown = 14
             self._last_modal_btn = -1
-        elif is_modal and pressed_btns:
-            for b in pressed_btns:
-                if b not in self.cam_btns:
-                    self.confirm_tries[b] += 1.0
-                    self._last_modal_btn = b
-                    if self.confirm_tries[b] >= 3.0 and self.confirm_hits[b] < 1.0:
-                        self._confirm_probe_idx += 1
+        else:
+            if self._prev_modal and is_modal and pdiff > 1.6 and 0 <= self._last_modal_btn < self.nb:
+                # Multi-page dialog text advance: credit partial hit so true confirm button stays selected!
+                self.confirm_hits[self._last_modal_btn] += 0.45
+                self._last_modal_btn = -1
+            if is_modal and pressed_btns:
+                for b in pressed_btns:
+                    if b not in self.cam_btns:
+                        self.confirm_tries[b] += 1.0
+                        self._last_modal_btn = b
 
         if self._last_interact_age <= 5:
             if is_modal or resource_event or objective_event or st.scene_cut:
@@ -1044,6 +1133,7 @@ class ModalAndCausalMonitor:
             walk_frac=walk_frac,
             is_menu=is_menu,
             is_modal=is_modal,
+            in_cutscene=in_cutscene,
             post_modal_cd=self._post_modal_cooldown,
             health_alert=health_alert,
             health_event=health_event,

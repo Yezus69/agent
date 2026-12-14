@@ -140,12 +140,15 @@ class Gate1MotorArm:
         self.trav_net: TraversabilityNet3D | None = None
         if self.use_local_map:
             if trav_ckpt is None:
-                cand_t = (
-                    Path(__file__).resolve().parents[3]
-                    / "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt"
-                )
-                if cand_t.is_file():
-                    trav_ckpt = str(cand_t)
+                for rel_p in (
+                    "runs/lab/G5-evoi/20261213/traversability_v5/traversability_net.pt",
+                    "runs/lab/G2-nav/20261213/traversability_v4/traversability_net.pt",
+                    "runs/lab/G2-nav/20261213/traversability_v3/traversability_net.pt",
+                ):
+                    cand_t = Path(__file__).resolve().parents[3] / rel_p
+                    if cand_t.is_file():
+                        trav_ckpt = str(cand_t)
+                        break
             if trav_ckpt is not None and Path(trav_ckpt).is_file():
                 self.trav_net, _ = load_traversability_net(trav_ckpt, device=self.device)
 
@@ -253,6 +256,7 @@ class Gate1MotorArm:
         mask: np.ndarray | None = None,
         target_world: np.ndarray | None = None,
         target_feat: np.ndarray | None = None,
+        elevated_portal: bool = False,
     ):
         m = np.ones(self.n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
         for i in np.flatnonzero(m):
@@ -270,7 +274,14 @@ class Gate1MotorArm:
                 else (target_feat[i] if np.asarray(target_feat).ndim == 2 else target_feat)
             )
             self._trackers[i].set_intent(
-                mode, uv=uv_i, rel_3d=r3_i, param=par_i, st=self._last_states[i], target_world=tw_i, target_feat=tf_i
+                mode,
+                uv=uv_i,
+                rel_3d=r3_i,
+                param=par_i,
+                st=self._last_states[i],
+                target_world=tw_i,
+                target_feat=tf_i,
+                elevated_portal=elevated_portal,
             )
             self._h[:, i, :].zero_()
 
@@ -297,7 +308,7 @@ class Gate1MotorArm:
         if local_map is None and lmap is not None:
             p_haz, p_blk = self.trav_net.predict_probs(st, self.device) if self.trav_net is not None else (None, None)
             lmap.update(st, trav_haz_15x20=p_haz, trav_blk_15x20=p_blk, prev_pad=self._prev_pad[i])
-        intent = self._trackers[i].observe(st, local_map=lmap)
+        intent = self._trackers[i].observe(st, local_map=None if in_fluid else lmap)
         intent["mode"] = self._trackers[i].mode
         self._last_intents[i] = intent
 
@@ -354,6 +365,8 @@ class Gate1MotorArm:
                     interact_btn=interact_btn,
                     confirm_btn=confirm_btn,
                     in_fluid=in_fluid,
+                    local_map=lmap,
+                    st=st,
                 )
             else:
                 chosen, pinfo = self.dynamics.plan_mpc(
@@ -367,6 +380,8 @@ class Gate1MotorArm:
                     interact_btn=interact_btn,
                     confirm_btn=confirm_btn,
                     in_fluid=in_fluid,
+                    local_map=lmap,
+                    st=st,
                 )
             self._last_plan_info[i] = pinfo
 

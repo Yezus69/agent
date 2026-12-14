@@ -236,6 +236,8 @@ class TargetTracker3D:
         # Pending deferred initialization (when set_intent is called before first SpatialState3D arrives)
         self._pending: dict | None = None
         self.ticks_in_intent: int = 0
+        self._look_stuck_ticks: int = 0
+        self.elevated_portal: bool = False
 
     def set_intent(
         self,
@@ -246,6 +248,7 @@ class TargetTracker3D:
         st: SpatialState3D | None = None,
         target_world: np.ndarray | None = None,
         target_feat: np.ndarray | None = None,
+        elevated_portal: bool = False,
     ):
         """Set a new motor intent (immediately anchored if `st` or `target_world` is provided)."""
         m = str(mode).lower()
@@ -256,6 +259,8 @@ class TargetTracker3D:
         self.mode = m
         self.active = True
         self.ticks_in_intent = 0
+        self._look_stuck_ticks = 0
+        self.elevated_portal = bool(elevated_portal)
         self.target_world = None if target_world is None else np.asarray(target_world, dtype=np.float32).copy()
         self.target_feat = None if target_feat is None else np.asarray(target_feat, dtype=np.float32).copy()
         self.rem_yaw_deg = 0.0
@@ -352,6 +357,8 @@ class TargetTracker3D:
                 detour_ratio=1.0,
                 los_clear=True,
                 turn_angle_deg=0.0,
+                look_saturated=False,
+                elevated_portal=self.elevated_portal,
             )
 
         if self._pending is not None:
@@ -371,10 +378,15 @@ class TargetTracker3D:
             if self.ticks_in_intent > 0:
                 self.rem_yaw_deg -= float(st.cam_dyaw_deg)
                 self.rem_pitch_deg -= float(st.cam_dpitch_deg)
+                if abs(float(st.cam_dyaw_deg)) < 2.5:
+                    self._look_stuck_ticks += 1
+                else:
+                    self._look_stuck_ticks = 0
             rel_grav = np.zeros(3, dtype=np.float32)
             obj_rel_grav = np.zeros(3, dtype=np.float32)
             proj_uvz = (0.5, 0.5, -1.0)
-            arrived = abs(self.rem_yaw_deg) < 12.0
+            look_saturated = bool(self.ticks_in_intent >= 6 and self._look_stuck_ticks >= 6)
+            arrived = abs(self.rem_yaw_deg) < 12.0 or look_saturated
         elif self.mode == "confirm":
             rel_grav = np.zeros(3, dtype=np.float32)
             obj_rel_grav = np.zeros(3, dtype=np.float32)
@@ -508,6 +520,8 @@ class TargetTracker3D:
             los_clear = True
             is_detour_wp = False
             turn_angle_deg = 0.0
+        else:
+            look_saturated = False
 
         canvas, goal_vec = build_goal_tensors(
             mode=self.mode,
@@ -539,4 +553,6 @@ class TargetTracker3D:
             los_clear=los_clear,
             is_detour_wp=is_detour_wp,
             turn_angle_deg=turn_angle_deg,
+            look_saturated=bool(look_saturated) if self.mode == "look" else False,
+            elevated_portal=self.elevated_portal,
         )
