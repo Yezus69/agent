@@ -91,23 +91,31 @@ class _CoachEvalActor:
             self.tick += 1
             return self.hold_act[0].copy(), self.hold_act[1].copy()
         if not self.queue:
-            directive, self.session_id = self.coach.plan_step(
-                frames_recent=self.recent,
-                prev_action_str=self.prev_action_str,
-                brief=self.spec.brief,
-                cont_dim=self.spec.cont_dim,
-                btn_dim=self.spec.btn_dim,
-                action_labels=self.spec.action_labels,
-                motor_sheet_path=self.motor_sheet_path,
-                step_idx=self.step_idx,
-                max_ticks=self.spec.max_ticks,
-                tick=self.tick,
-                strategy_note="",
-                session_id=self.session_id,
-                episode_id=f"eval_s{self.seed}",
-                domain=self.spec.name,
-                hz=self.spec.hz,
-            )
+            try:
+                directive, self.session_id = self.coach.plan_step(
+                    frames_recent=self.recent,
+                    prev_action_str=self.prev_action_str,
+                    brief=self.spec.brief,
+                    cont_dim=self.spec.cont_dim,
+                    btn_dim=self.spec.btn_dim,
+                    action_labels=self.spec.action_labels,
+                    motor_sheet_path=self.motor_sheet_path,
+                    step_idx=self.step_idx,
+                    max_ticks=self.spec.max_ticks,
+                    tick=self.tick,
+                    strategy_note="",
+                    session_id=self.session_id,
+                    episode_id=f"eval_s{self.seed}",
+                    domain=self.spec.name,
+                    hz=self.spec.hz,
+                )
+            except Exception:
+                directive = {
+                    "cont": [0.0] * self.spec.cont_dim,
+                    "btn": [0] * self.spec.btn_dim,
+                    "ticks": 4,
+                    "done_claim": False,
+                }
             c_arr = np.asarray(directive["cont"], dtype=np.float32).reshape(self.spec.cont_dim)
             b_arr = (
                 np.asarray(directive["btn"], dtype=np.uint8).reshape(self.spec.btn_dim)
