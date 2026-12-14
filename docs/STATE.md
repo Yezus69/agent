@@ -1,3 +1,38 @@
+# Universal Continuous Visuomotor Brain on 3D MuJoCo Manipulation & SM64 · R1134 · December 14, 2026
+
+**Same 661-line navigation-free continuous visuomotor architecture ([visuomotor.py](../couch/brain/visuomotor.py), [trainer.py](../couch/brain/trainer.py), [coach.py](../couch/brain/coach.py)) tested on two completely different 3D domains strictly under `H1`–`H7` (zero SLAM, zero 2.5D grids, zero game-specific code, zero telemetry in training/selection, zero paid LLM at test time).**
+
+### Domain 1: 3D MuJoCo Barrier Pick-and-Place (`arm3d`, extreme sparse reward, randomized cube/tray/gripper, 7.2 cm wall)
+
+Sealed 10 Hz real-time evaluation on unseen held-out seeds (`2001..2016`, `N=16`; matched Coach Teacher on `2001..2010`, `N=10`):
+
+| Arm | Wins (`2001..2016`) | Wins (`2001..2010`) | Mean / Med Time | Grasp+Lift | `f2p` p50 / p95 / max | Late Ticks | Test Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Scratch (`0` LLM) | `0/16` (0.0%) | `0/10` (0.0%) | — | `0/16` | `4.84 / 5.39 / 6.07 ms` | `0/2,880` | `$0.00` |
+| Frontier Coach Teacher (`sonnet`, paused physics) | — | `10/10` (100%) | `11.39s / 9.75s` | `10/10` | `0.02 / 6609 / 12548 ms` | `217/1,800` | `$3.26` (`217` calls) |
+| Phase 1 Compiled (`18` Coach eps, `no-critic`, `0` LLM) | `11/16` (68.8%) | `7/10` (70.0%) | `10.56s / 9.60s` | `13/16` | `4.77 / 5.22 / 6.68 ms` | `0/2,880` | `$0.00` |
+| Phase 2 RL No-Imagination (`288` own-play eps, `use-critic`) | `10/16` (62.5%) | `6/10` (60.0%) | `10.17s / 8.70s` | `14/16` | `4.83 / 5.34 / 6.91 ms` | `0/2,880` | `$0.00` |
+| Phase 2 RL + Imagination (`288` own-play eps, `use-critic`) | `8/16` (50.0%) | `5/10` (50.0%) | `9.24s / 8.85s` | `11/16` | `4.83 / 5.36 / 6.86 ms` | `0/2,880` | `$0.00` |
+| **Phase 2 RL + Imagination (`no-critic`, `0` LLM)** | **`11/16` (68.8%)** | **`8/10` (80.0%)** | **`9.23s / 9.10s`** | **`13/16`** | **`4.76 / 5.19 / 5.93 ms`** | **`0/2,880`** | **`$0.00`** |
+
+- **Speed vs Teacher (matched `2001..2010`):** `Phase 2 RL + Imagination (no-critic)` beat the Frontier Coach Teacher in physical execution time on **7/8 matched wins** (mean `9.11s` vs `11.46s`, **`-2.35s` = `20.5%` faster**, up to `-6.0s` on `seed 2005`, fastest `7.1s` on [seed_2004.png](../runs/lab/U2-universal/20261214/rt_eval_arm3d/p2_full_nocritic/sheets/seed_2004.png)), while running **`1,270×` faster** at p95 decision latency (`5.19 ms` vs `6,609 ms`, `0` missed deadlines vs `217/1,800`).
+- **Training cost & decay (`H7`):** Phase 1 used `379` paid calls (`$5.61`, `18/18` wins, `18/18` Haiku judge agreement). Phase 2 (`288` own-play eps, `0` Coach steering calls) used only `14` active Haiku audits (`$0.136`), decaying to **`0` calls in rounds 10–11**; own-play win rate with imagination peaked at `22/24` (`91.7%`, r=4) and `21/24` (`87.5%`, r=7–8) vs `18/24` (`75.0%`) without imagination.
+- **Honest gap:** Frozen reliability (`8/10` on `2001..2010`, `11/16 = 68.8%` on `2001..2016`) still trailed the paused-physics Teacher (`10/10`), due to extreme back-corner spawns ([seed_2013.png](../runs/lab/U2-universal/20261214/rt_eval_arm3d/p2_full_nocritic/sheets/seed_2013.png)) and ~1 cm rim-miss JudgeNet false positives ([seed_2002.png](../runs/lab/U2-universal/20261214/rt_eval_arm3d/p2_full_nocritic/sheets/seed_2002.png)).
+
+### Domain 2: Super Mario 64 (`sm64`, exact same brain & trainer code, sealed `binaries/sm64.us.strict` live 10 Hz RT)
+
+Unseen held-out seeds `3001..3012` (`N=12`, `320` ticks = 32s; matched live RT Coach Teacher on `3001..3004`, `N=4`):
+
+| Arm | Castle Interior (`L6`) | Castle Doors (`minZ<=-3050`) | Water Share | `f2p` p50 / p95 / max | Late Ticks | Test Cost |
+|---|---:|---:|---:|---:|---:|---:|
+| Scratch (`0` LLM) | `0/12` (0.0%) | `0/12` | `0.0000` | `5.62 / 6.58 / 71.06 ms` | `0/3,840` | `$0.00` |
+| Frontier Coach Teacher (live 10 Hz RT, `3001..3004`) | `1/4` (25.0%) | `1/4` | `0.2789` | `33.14 / 5317 / 90190 ms` | `179/1,280` | `$3.67` (`176` calls) |
+| **Phase 1 Compiled (`10` Coach eps, `0` LLM)** | **`9/12` (75.0%)** | **`10/12` (83.3%)** | **`0.0000`** | **`5.38 / 37.65 / 72.25 ms`** | **`0/3,840`** | **`$0.00`** |
+| Phase 2 Full (`best.pt`, `0` LLM) | `8/12` (66.7%) | `11/12` (91.7%) | `0.0000` | `5.39 / 37.50 / 39.20 ms` | `0/3,840` | `$0.00` |
+
+- **Visual verification:** [seed_3001.png](../runs/lab/U2-universal/20261214/rt_eval_sm64/p1_compiled/sheets/seed_3001.png) and [seed_3003.png](../runs/lab/U2-universal/20261214/rt_eval_sm64/p1_compiled/sheets/seed_3003.png) show zero-LLM Mario navigating from random starts, dodging trees, clearing Lakitu dialogue, crossing the narrow stone bridge with `0.0000` water, opening Peach's Castle doors, turning away from the foyer double doors, crossing the checkered Main Lobby to interior doors, and climbing the red stairs — beating the live RT Teacher `3×` (`3/4` vs `1/4` on `3001..3004`, `9/12` overall) and outperforming the retired 12.2k-line Gate 0–5 SLAM tower (`0/10` solo / `2/14` epistemic) with 18× less code.
+- **Honest gap:** **`0` stars, `0` Bob-omb Battlefield (`L9`) entries**, and SM64 Phase 2 RL regressed after `r=0` (`11/16 → 1–5/16`) because the full-game 120-star brief yielded `success=0` on every 32s clip (compressed `0.10–0.20` scalar progress + `0` active Coach audits). Next bottleneck: autonomous verifiable binary sub-milestone decomposition by System 2.
+
 # Learning when commands take effect · R1127 · December 13, 2026
 
 **No new star.** The frozen player started the next race 12 times in 16 games from its own one-star practice save. Its predecessor never started. The neighboring control tied it in ordinary starts.
