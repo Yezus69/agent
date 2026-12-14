@@ -45,15 +45,15 @@ class TrainConfig:
     img_unc_lambda: float = 0.5
     img_unc_cap: float = 0.35
     img_loss_weight: float = 0.25
-    phase1_judge_steps: int = 200
+    phase1_judge_steps: int = 250
     phase1_wm_steps: int = 150
-    phase1_compile_steps: int = 350
-    phase2_rl_steps: int = 180
+    phase1_compile_steps: int = 1800
+    phase2_rl_steps: int = 250
     judge_audit_steps: int = 40
-    step_cost: float = 0.005
+    step_cost: float = 0.002
     judge_succ_thresh: float = 0.65
     judge_sustain: int = 2
-    anchor_w: float = 0.25
+    anchor_w: float = 0.20
     max_audits_per_round: int = 4
     audit_std_thresh: float = 0.15
     spot_check_start: float = 0.35
@@ -63,13 +63,13 @@ class TrainConfig:
     noise_end: float = 0.85
     explore_eps_start: float = 0.05
     explore_eps_end: float = 0.01
-    enc_lr: float = 3e-4
-    policy_lr: float = 3e-4
-    critic_lr: float = 3e-4
-    wm_lr: float = 3e-4
+    enc_lr: float = 5e-4
+    policy_lr: float = 5e-4
+    critic_lr: float = 4e-4
+    wm_lr: float = 4e-4
     judge_lr: float = 1e-3
     tau_ema: float = 0.005
-    grad_clip: float = 1.0
+    grad_clip: float = 2.0
 
 
 @dataclass
@@ -1342,35 +1342,30 @@ class UniversalTrainer:
         )
         self.brain.train()
         wm_ls, q_ls, v_ls, pol_ls = [], [], [], []
-        for _ in range(int(self.cfg.phase1_compile_steps)):
+        n_steps = max(1, int(self.cfg.phase1_compile_steps))
+        sched_enc = torch.optim.lr_scheduler.CosineAnnealingLR(self.opt_enc, T_max=n_steps, eta_min=5e-5)
+        sched_pol = torch.optim.lr_scheduler.CosineAnnealingLR(self.opt_policy, T_max=n_steps, eta_min=5e-5)
+        for _ in range(n_steps):
             self.opt_enc.zero_grad(set_to_none=True)
             self.opt_wm.zero_grad(set_to_none=True)
             self.opt_critic.zero_grad(set_to_none=True)
             self.opt_policy.zero_grad(set_to_none=True)
 
-            b_wm = self.replay.sample_transitions(
-                self.cfg.batch_size, self.device, self.rng, allow_tail=False, include_next_hist=False
-            )
-            z_seq, h_wm = self.brain.encode_sequence(
-                b_wm["dino_seq"], b_wm["dep_seq"], b_wm["prev_act"], b_wm.get("vj_seq")
-            )
-            with torch.no_grad():
-                z_next = self.brain.encode_obs(b_wm["next_dino_p"], b_wm["next_dep"], b_wm.get("next_vj"))
-            l_wm, _ = self.brain.world_model.loss(
-                h_wm, b_wm["chunk_flat"], z_seq[:, -1], z_next, b_wm["reward"], b_wm["done"], update_rms=True
-            )
-            (0.5 * l_wm).backward()
-
             b_cr = self.replay.sample_transitions(
                 self.cfg.batch_size, self.device, self.rng, allow_tail=False, include_next_hist=True
             )
-            _, h_cr = self.brain.encode_sequence(
-                b_cr["dino_seq"], b_cr["dep_seq"], b_cr["prev_act"], b_cr.get("vj_seq")
-            )
             with torch.no_grad():
+                z_seq_c, h_cr = self.brain.encode_sequence(
+                    b_cr["dino_seq"], b_cr["dep_seq"], b_cr["prev_act"], b_cr.get("vj_seq")
+                )
                 _, next_h_cr = self.brain.encode_sequence(
                     b_cr["next_dino_seq"], b_cr["next_dep_seq"], b_cr["next_prev_act"], b_cr.get("next_vj_seq")
                 )
+                z_next = self.brain.encode_obs(b_cr["next_dino_p"], b_cr["next_dep"], b_cr.get("next_vj"))
+            l_wm, _ = self.brain.world_model.loss(
+                h_cr, b_cr["chunk_flat"], z_seq_c[:, -1], z_next, b_cr["reward"], b_cr["done"], update_rms=True
+            )
+            (0.25 * l_wm).backward()
             l_q, l_v = self.brain.critic.iql_losses(h_cr, b_cr["chunk_flat"], b_cr["reward"], next_h_cr, b_cr["done"])
             (0.5 * (l_q + l_v)).backward()
 
@@ -1398,6 +1393,8 @@ class UniversalTrainer:
             self.opt_critic.step()
             self.opt_policy.step()
             self.opt_enc.step()
+            sched_enc.step()
+            sched_pol.step()
             self.brain.critic.soft_update(self.cfg.tau_ema)
 
             wm_ls.append(float(l_wm.detach()))
@@ -1630,6 +1627,11 @@ class UniversalTrainer:
                     frames_buf[i].append(obs[i].copy())
 
                 alive = np.ones(batch_n, dtype=bool)
+                use_cr = bool(round_idx >= 1)
+                act_gains = np.ones((batch_n, 1), dtype=np.float32)
+                if batch_n >= 2 and explore_eps > 0.0:
+                    half = batch_n // 2
+                    act_gains[half:, 0] = self.rng.uniform(1.05, 1.32, size=batch_n - half).astype(np.float32)
                 for t in range(spec.max_ticks):
                     first_mask = np.full(batch_n, t == 0, dtype=bool)
                     cont_np, btn_np, eye_out = arm.act_scheduled(
@@ -1638,11 +1640,12 @@ class UniversalTrainer:
                         temp=temp,
                         noise_scale=noise_scale,
                         explore_eps=explore_eps,
-                        use_critic=True,
+                        use_critic=use_cr,
                         use_wm_lookahead=self.cfg.use_wm_lookahead_explore,
                         stochastic_btn=True,
                         rng=self.rng,
                     )
+                    cont_np = np.clip(cont_np * act_gains, -1.0, 1.0).astype(np.float32)
                     p_cpu = eye_out["p"].detach().cpu().numpy().astype(np.float16, copy=True)
                     d_cpu = eye_out["depth_map"].detach().cpu().numpy().astype(np.float16, copy=True)
                     v_cpu = (
@@ -1809,15 +1812,15 @@ class UniversalTrainer:
             l_wm, _ = self.brain.world_model.loss(
                 h_wm, b_wm["chunk_flat"], z_seq[:, -1], z_next, b_wm["reward"], b_wm["done"], update_rms=True
             )
-            (0.5 * l_wm).backward()
+            (0.25 * l_wm).backward()
 
             b_cr = self.replay.sample_transitions(
                 self.cfg.batch_size, self.device, self.rng, ep_weights=ep_w_rl, allow_tail=False, include_next_hist=True
             )
-            _, h_cr = self.brain.encode_sequence(
-                b_cr["dino_seq"], b_cr["dep_seq"], b_cr["prev_act"], b_cr.get("vj_seq")
-            )
             with torch.no_grad():
+                _, h_cr = self.brain.encode_sequence(
+                    b_cr["dino_seq"], b_cr["dep_seq"], b_cr["prev_act"], b_cr.get("vj_seq")
+                )
                 _, next_h_cr = self.brain.encode_sequence(
                     b_cr["next_dino_seq"], b_cr["next_dep_seq"], b_cr["next_prev_act"], b_cr.get("next_vj_seq")
                 )

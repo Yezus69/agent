@@ -24,9 +24,10 @@ class BrainConfig:
     d_model: int = 256
     n_keypoints: int = 32
     use_vjepa: bool = False
+    use_prev_act: bool = False
     ode_steps: int = 6
     n_samples: int = 16
-    gamma: float = 0.985
+    gamma: float = 0.988
     iql_tau: float = 0.75
     awr_beta: float = 0.25
     wm_ens: int = 3
@@ -186,7 +187,8 @@ class CausalHistoryEncoder(nn.Module):
         super().__init__()
         self.hist_len = cfg.hist_len
         self.d_model = cfg.d_model
-        self.act_proj = nn.Linear(cfg.act_dim, cfg.d_model)
+        self.use_prev_act = bool(cfg.use_prev_act)
+        self.act_proj = nn.Linear(cfg.act_dim, cfg.d_model) if self.use_prev_act else None
         self.pos_emb = nn.Parameter(torch.randn(1, cfg.hist_len, cfg.d_model) * 0.02)
         scale = 1.0 / math.sqrt(2.0 * n_layers)
         self.blocks = nn.ModuleList([_CausalBlock(cfg.d_model, nhead, d_ff, scale) for _ in range(n_layers)])
@@ -196,7 +198,9 @@ class CausalHistoryEncoder(nn.Module):
         t = z_seq.shape[1]
         if t > self.hist_len:
             raise ValueError(f"Sequence length {t} exceeds hist_len {self.hist_len}")
-        x = z_seq + self.act_proj(prev_act_seq.to(z_seq.dtype)) + self.pos_emb[:, :t]
+        x = z_seq + self.pos_emb[:, :t]
+        if self.act_proj is not None:
+            x = x + self.act_proj(prev_act_seq.to(z_seq.dtype))
         for blk in self.blocks:
             x = blk(x)
         return self.ln_out(x[:, -1])

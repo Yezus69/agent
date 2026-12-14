@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Universal domain-agnostic 3-phase visuomotor trainer")
     p.add_argument("--domain", required=True, choices=("arm3d", "sm64"))
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--phase", default="all", choices=("all", "phase01", "phase2"))
+    p.add_argument("--phase", default="all", choices=("all", "phase01", "compile_only", "phase2"))
     p.add_argument("--resume-from", default=None, type=Path)
     p.add_argument("--coach-model", default="sonnet", choices=VALID_MODELS)
     p.add_argument("--judge-model", default="haiku", choices=VALID_MODELS)
@@ -55,10 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-vjepa", dest="use_vjepa", action="store_true", default=False)
     p.add_argument("--no-vjepa", "--no-use-vjepa", dest="use_vjepa", action="store_false")
     p.add_argument("--max-ticks", type=int, default=None)
-    p.add_argument("--phase1-judge-steps", type=int, default=200)
+    p.add_argument("--phase1-judge-steps", type=int, default=250)
     p.add_argument("--phase1-wm-steps", type=int, default=150)
-    p.add_argument("--phase1-compile-steps", type=int, default=350)
-    p.add_argument("--phase2-rl-steps", type=int, default=180)
+    p.add_argument("--phase1-compile-steps", type=int, default=1800)
+    p.add_argument("--phase2-rl-steps", type=int, default=250)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=0)
     return p
@@ -111,20 +111,35 @@ def main(argv: list[str] | None = None) -> dict:
     )
 
     resumed_eps = 0
-    if args.resume_from is not None:
-        resumed_eps = trainer.resume_from(args.resume_from)
-    elif args.phase == "phase2":
-        raise SystemExit("--phase phase2 requires --resume-from <dir_or_ckpt>")
-
-    trainer.save_config()
-
-    if args.phase == "phase01":
-        trainer.run_phase0_motor_probes()
-        ckpt = trainer.run_phase1_coach_compile()
-    elif args.phase == "phase2":
-        ckpt = trainer.run_phase2_ownplay_rl()
+    if args.phase == "compile_only":
+        if args.resume_from is None:
+            raise SystemExit("--phase compile_only requires --resume-from <dir>")
+        ep_root = args.resume_from.resolve()
+        if (ep_root / "episodes").is_dir():
+            ep_root = ep_root / "episodes"
+        resumed_eps = trainer.replay.load_episodes_from_dir(ep_root, trainer.eye)
+        trainer.save_config()
+        losses = trainer._compile_phase1_models()
+        ckpt = out_dir / "phase1_compiled.pt"
+        trainer.brain.save(ckpt)
+        trainer.brain.save(out_dir / "latest.pt")
+        trainer.brain.save(out_dir / "best.pt")
+        trainer._log({"phase": "compile_only", "resumed_episodes": resumed_eps, "losses": losses})
     else:
-        ckpt = trainer.run_all()
+        if args.resume_from is not None:
+            resumed_eps = trainer.resume_from(args.resume_from)
+        elif args.phase == "phase2":
+            raise SystemExit("--phase phase2 requires --resume-from <dir_or_ckpt>")
+
+        trainer.save_config()
+
+        if args.phase == "phase01":
+            trainer.run_phase0_motor_probes()
+            ckpt = trainer.run_phase1_coach_compile()
+        elif args.phase == "phase2":
+            ckpt = trainer.run_phase2_ownplay_rl()
+        else:
+            ckpt = trainer.run_all()
 
     summary = {
         "domain": args.domain,
