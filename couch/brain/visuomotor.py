@@ -633,7 +633,7 @@ class VisuoMotorArm:
             explore = mode == "explore"
             kw = dict(
                 M=self.cfg.n_samples, use_critic=use_critic, use_wm_lookahead=use_wm_lookahead,
-                temp=0.25 if explore else 0.0, stochastic_btn=explore,
+                temp=0.25 if explore else 0.0, stochastic_btn=True,
                 wm_bonus=0.25 if (explore and use_wm_lookahead) else 0.0,
             )
             if need_replan.all():
