@@ -388,6 +388,7 @@ class FrontierCoach:
         claude_bin: str = DEFAULT_CLAUDE_BIN,
         timeout_s: float = 90.0,
         max_retries: int = 1,
+        effort: str | None = "low",
         repo_root: Path | str | None = None,
     ) -> None:
         if model not in VALID_MODELS:
@@ -407,6 +408,7 @@ class FrontierCoach:
         self.claude_bin = claude_bin
         self.timeout_s = float(timeout_s)
         self.max_retries = max(0, int(max_retries))
+        self.effort = str(effort) if effort else None
         self.repo_root = Path(repo_root).resolve() if repo_root else REPO_ROOT
 
         self._lock = threading.Lock()
@@ -448,6 +450,8 @@ class FrontierCoach:
             "--system-prompt", system_prompt,
             "--output-format", "json",
         ]
+        if self.effort:
+            cmd.extend(["--effort", self.effort])
         if session_id:
             cmd.extend(["--resume", session_id])
         elif stateless:
