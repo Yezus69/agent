@@ -86,6 +86,7 @@ class EpisodeRecord:
     judge_net_score: dict[str, Any] | None = None
     rewards: np.ndarray | None = None
     done_eff: np.ndarray | None = None
+    returns: np.ndarray | None = None
     active_len: int = 0
     eval_only: dict[str, Any] | None = None
 
@@ -395,9 +396,10 @@ def _apply_monotone_progress_rewards(
 
 def build_episode_rewards(
     ep: EpisodeRecord,
-    step_cost: float = 0.005,
+    step_cost: float = 0.002,
     judge_succ_thresh: float = 0.65,
     judge_sustain: int = 2,
+    gamma: float = 0.988,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     t_len = ep.num_ticks
     rewards = np.zeros(t_len, dtype=np.float32)
@@ -458,6 +460,15 @@ def build_episode_rewards(
     ep.rewards = rewards
     ep.done_eff = done_eff
     ep.active_len = int(active_len)
+    ret = np.zeros(t_len, dtype=np.float32)
+    g_acc = 0.0
+    for ti in range(int(active_len) - 1, -1, -1):
+        if done_eff[ti] > 0.5:
+            g_acc = float(rewards[ti])
+        else:
+            g_acc = float(rewards[ti]) + float(gamma) * g_acc
+        ret[ti] = g_acc
+    ep.returns = ret
     return rewards, done_eff, int(active_len)
 
 
@@ -768,7 +779,9 @@ class UniversalReplay:
         tgt_btn = np.empty((b, c, self.cfg.btn_dim), dtype=np.float32)
         reward = np.empty(b, dtype=np.float32)
         done = np.empty(b, dtype=np.float32)
+        ret_to_go = np.empty(b, dtype=np.float32)
         is_verified_win = np.empty(b, dtype=np.float32)
+        is_pixel_win = np.empty(b, dtype=np.float32)
         sample_w = np.empty(b, dtype=np.float32)
 
         for i, ei in enumerate(ep_idxs):
@@ -796,6 +809,8 @@ class UniversalReplay:
                     next_vj_seq[i] = nvjs
 
             is_verified_win[i] = 1.0 if ep.is_coach_win else 0.0
+            is_pixel_win[i] = 1.0 if ep.pixel_win else 0.0
+            ret_to_go[i] = float(ep.returns[t]) if (ep.returns is not None and t < len(ep.returns)) else float(rc)
             sample_w[i] = 1.0 if ep.is_coach_win else (0.25 * ep.coach_progress if ep.is_coach_judged else 0.2)
 
         dev = torch.device(device)
@@ -810,9 +825,11 @@ class UniversalReplay:
             ).reshape(b, self.cfg.chunk_flat_dim).to(dev),
             "reward": torch.from_numpy(reward).to(dev),
             "done": torch.from_numpy(done).to(dev),
+            "ret_to_go": torch.from_numpy(ret_to_go).to(dev),
             "next_dino_p": torch.from_numpy(next_dino_p).to(dev),
             "next_dep": torch.from_numpy(next_dep).to(dev),
             "is_verified_win": torch.from_numpy(is_verified_win).to(dev),
+            "is_pixel_win": torch.from_numpy(is_pixel_win).to(dev),
             "sample_w": torch.from_numpy(sample_w).to(dev),
         }
         if vj_seq is not None and next_vj is not None:
@@ -1627,11 +1644,11 @@ class UniversalTrainer:
                     frames_buf[i].append(obs[i].copy())
 
                 alive = np.ones(batch_n, dtype=bool)
-                use_cr = bool(round_idx >= 1)
+                use_cr_all = bool(round_idx >= 2)
                 act_gains = np.ones((batch_n, 1), dtype=np.float32)
                 if batch_n >= 2 and explore_eps > 0.0:
                     half = batch_n // 2
-                    act_gains[half:, 0] = self.rng.uniform(1.05, 1.32, size=batch_n - half).astype(np.float32)
+                    act_gains[half:, 0] = self.rng.uniform(1.06, 1.35, size=batch_n - half).astype(np.float32)
                 for t in range(spec.max_ticks):
                     first_mask = np.full(batch_n, t == 0, dtype=bool)
                     cont_np, btn_np, eye_out = arm.act_scheduled(
@@ -1640,7 +1657,7 @@ class UniversalTrainer:
                         temp=temp,
                         noise_scale=noise_scale,
                         explore_eps=explore_eps,
-                        use_critic=use_cr,
+                        use_critic=use_cr_all,
                         use_wm_lookahead=self.cfg.use_wm_lookahead_explore,
                         stochastic_btn=True,
                         rng=self.rng,
@@ -1700,8 +1717,7 @@ class UniversalTrainer:
         return collected
 
     def _imagination_policy_loss(self) -> tuple[torch.Tensor, float]:
-        near_miss = [e for e in self.replay.episodes if not e.is_coach_win]
-        pool = near_miss if near_miss else list(self.replay.episodes)
+        pool = list(self.replay.episodes)
         b_img = min(int(self.cfg.img_batch_size), max(4, self.cfg.batch_size))
         batch = self.replay.sample_transitions(
             b_img, self.device, self.rng, pool=pool, allow_tail=True, include_next_hist=False
@@ -1791,8 +1807,23 @@ class UniversalTrainer:
         )
         wm_ls, q_ls, v_ls, pol_ls, img_ls, acc_rs = [], [], [], [], [], []
         ep_w_rl = np.array(
-            [1.5 if (e.is_coach_win or e.pixel_win) else (1.0 if e.source == "ownplay" else 0.7) for e in self.replay.episodes],
+            [
+                (2.0 + 1.5 * (1.0 - (e.pixel_win_tick or e.num_ticks) / max(1, self.spec.max_ticks)))
+                if (e.is_coach_win or e.pixel_win)
+                else (1.0 + e.pixel_progress if e.source == "ownplay" else 0.5)
+                for e in self.replay.episodes
+            ],
             dtype=np.float64,
+        )
+        has_any_win = any(e.pixel_win or e.is_coach_win for e in self.replay.episodes)
+        win_pool = [e for e in self.replay.episodes if e.pixel_win or e.is_coach_win]
+        win_ep_w = (
+            np.array(
+                [1.0 + 2.0 * (1.0 - (e.pixel_win_tick or e.num_ticks) / max(1, self.spec.max_ticks)) for e in win_pool],
+                dtype=np.float64,
+            )
+            if win_pool
+            else None
         )
 
         for _ in range(int(steps)):
@@ -1801,50 +1832,69 @@ class UniversalTrainer:
             self.opt_critic.zero_grad(set_to_none=True)
             self.opt_policy.zero_grad(set_to_none=True)
 
-            b_wm = self.replay.sample_transitions(
-                self.cfg.batch_size, self.device, self.rng, allow_tail=False, include_next_hist=False
-            )
-            z_seq, h_wm = self.brain.encode_sequence(
-                b_wm["dino_seq"], b_wm["dep_seq"], b_wm["prev_act"], b_wm.get("vj_seq")
-            )
-            with torch.no_grad():
-                z_next = self.brain.encode_obs(b_wm["next_dino_p"], b_wm["next_dep"], b_wm.get("next_vj"))
-            l_wm, _ = self.brain.world_model.loss(
-                h_wm, b_wm["chunk_flat"], z_seq[:, -1], z_next, b_wm["reward"], b_wm["done"], update_rms=True
-            )
-            (0.25 * l_wm).backward()
-
             b_cr = self.replay.sample_transitions(
                 self.cfg.batch_size, self.device, self.rng, ep_weights=ep_w_rl, allow_tail=False, include_next_hist=True
             )
             with torch.no_grad():
-                _, h_cr = self.brain.encode_sequence(
+                z_seq_c, h_cr = self.brain.encode_sequence(
                     b_cr["dino_seq"], b_cr["dep_seq"], b_cr["prev_act"], b_cr.get("vj_seq")
                 )
                 _, next_h_cr = self.brain.encode_sequence(
                     b_cr["next_dino_seq"], b_cr["next_dep_seq"], b_cr["next_prev_act"], b_cr.get("next_vj_seq")
                 )
-            l_q, l_v = self.brain.critic.iql_losses(h_cr, b_cr["chunk_flat"], b_cr["reward"], next_h_cr, b_cr["done"])
+                z_next = self.brain.encode_obs(b_cr["next_dino_p"], b_cr["next_dep"], b_cr.get("next_vj"))
+            l_wm, _ = self.brain.world_model.loss(
+                h_cr, b_cr["chunk_flat"], z_seq_c[:, -1], z_next, b_cr["reward"], b_cr["done"], update_rms=True
+            )
+            (0.25 * l_wm).backward()
+
+            # Mixed 50% IQL-TD + 50% pure-pixel Monte-Carlo return-to-go target for crisp long-horizon Q calibration
+            with torch.no_grad():
+                v_next = self.brain.critic.value(next_h_cr)
+                td_tgt = b_cr["reward"] + (1.0 - b_cr["done"]) * (float(self.brain_cfg.gamma) ** self.brain_cfg.chunk_len) * v_next
+                mixed_tgt = 0.5 * td_tgt + 0.5 * b_cr["ret_to_go"]
+                q_t = self.brain.critic.q_target_min(h_cr, b_cr["chunk_flat"])
+                v_tgt = 0.5 * q_t + 0.5 * b_cr["ret_to_go"]
+            q1, q2 = self.brain.critic.q_values(h_cr, b_cr["chunk_flat"])
+            l_q = F.smooth_l1_loss(q1, mixed_tgt) + F.smooth_l1_loss(q2, mixed_tgt)
+            v_cur = self.brain.critic.value(h_cr)
+            l_v = self.brain.critic.expectile_loss(v_tgt - v_cur, self.brain_cfg.iql_tau)
             (0.5 * (l_q + l_v)).backward()
 
-            b_pol = self.replay.sample_transitions(
-                self.cfg.batch_size, self.device, self.rng, ep_weights=ep_w_rl, allow_tail=True, include_next_hist=False
-            )
+            if has_any_win and win_pool:
+                b_pol = self.replay.sample_transitions(
+                    self.cfg.batch_size,
+                    self.device,
+                    self.rng,
+                    pool=win_pool,
+                    ep_weights=win_ep_w,
+                    allow_tail=True,
+                    include_next_hist=False,
+                )
+            else:
+                b_pol = self.replay.sample_transitions(
+                    self.cfg.batch_size,
+                    self.device,
+                    self.rng,
+                    ep_weights=ep_w_rl,
+                    allow_tail=True,
+                    include_next_hist=False,
+                )
             _, h_pol = self.brain.encode_sequence(
                 b_pol["dino_seq"], b_pol["dep_seq"], b_pol["prev_act"], b_pol.get("vj_seq")
             )
             with torch.no_grad():
                 h_det = h_pol.detach()
-                adv_raw = self.brain.critic.q_target_min(h_det, b_pol["chunk_flat"]) - self.brain.critic.value(h_det)
-                adv = adv_raw / adv_raw.std(unbiased=False).clamp_min(1e-4)
-                w_rl = torch.where(
-                    adv > 0.0,
-                    torch.exp((adv / float(self.brain_cfg.awr_beta)).clamp(-4.0, 2.5)),
-                    torch.zeros_like(adv),
-                )
-                w_tot = w_rl + float(self.cfg.anchor_w) * b_pol["is_verified_win"]
+                adv_real = b_pol["ret_to_go"] - self.brain.critic.value(h_det)
+                if has_any_win:
+                    w_rl = b_pol["is_pixel_win"] * torch.exp((adv_real / 0.15).clamp(-1.0, 2.5))
+                    w_tot = w_rl + float(self.cfg.anchor_w) * b_pol["is_verified_win"]
+                else:
+                    q60 = torch.quantile(b_pol["ret_to_go"], 0.60)
+                    elig = ((b_pol["ret_to_go"] >= q60) & (adv_real > -0.02)).float()
+                    w_tot = elig * torch.exp((adv_real / 0.15).clamp(-1.0, 2.0))
                 if bool((w_tot > 0).any()):
-                    w_tot = w_tot / w_tot.mean().clamp_min(1.0)
+                    w_tot = w_tot / w_tot.mean().clamp_min(1e-3)
 
             if bool((w_tot > 0).any()):
                 l_pol = self.brain.policy.flow_loss(h_pol, b_pol["tgt_cont"], weights=w_tot) + self.brain.policy.btn_loss(
@@ -1858,7 +1908,7 @@ class UniversalTrainer:
             if self.cfg.use_imagination:
                 l_img, acc_r = self._imagination_policy_loss()
                 if l_img.requires_grad:
-                    (float(self.cfg.img_loss_weight) * l_img).backward()
+                    (0.12 * l_img).backward()
                 img_ls.append(float(l_img.detach()))
                 acc_rs.append(acc_r)
 
@@ -1883,6 +1933,11 @@ class UniversalTrainer:
         }
 
     def run_phase2_ownplay_rl(self) -> Path:
+        # Gentle fine-tuning LR in Phase 2 so Spatial Softmax never scrambles while refining toward faster wins
+        for pg in self.opt_enc.param_groups:
+            pg["lr"] = min(pg["lr"], 1.0e-4)
+        for pg in self.opt_policy.param_groups:
+            pg["lr"] = min(pg["lr"], 1.5e-4)
         n_rounds = int(self.cfg.phase2_rounds)
         for r in range(n_rounds):
             frac = r / max(1, n_rounds - 1) if n_rounds > 1 else 1.0
