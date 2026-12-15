@@ -1286,3 +1286,84 @@ def test_multi_milestone_curriculum_handoff_stratified_replay_and_rt_eval(tmp_pa
     )
     assert summary["paid_calls"] == 0 and summary["paid_usd"] == 0.0 and summary["total_ticks"] == 5
 
+
+def test_v3_judge_gap_skip_audit_fallback_and_ref_anchor(tmp_path: Path):
+    from couch.brain.trainer import _coach_win_panel_gap, _map_coach_win_tick, select_audit_episodes
+
+    # 1) Contact-sheet quantization gap skip: pre-win negatives must stay strictly before f_win - gap
+    bcfg = BrainConfig(cont_dim=2, btn_dim=0, hist_len=4, chunk_len=4, exec_steps=1, d_model=32, n_keypoints=4)
+    rep = UniversalReplay(bcfg, max_episodes=16)
+    verdict = {"success": 1, "success_frame": 6, "progress": 1.0, "num_panels": 8}
+    ep_w = _make_dummy_episode(0, t_len=70, cont_dim=2, btn_dim=0, verdict=verdict)
+    # Encode frame index into dino_p[:, 0, 0] so we can inspect sampled indices directly
+    for fi in range(71):
+        ep_w.dino_p[fi] = float(fi)
+    ep_f = _make_dummy_episode(1, t_len=70, cont_dim=2, btn_dim=0, verdict={"success": 0, "progress": 0.1, "num_panels": 8})
+    ep_f.dino_p[:] = -1.0
+    rep.add(ep_w)
+    rep.add(ep_f)
+
+    gap = _coach_win_panel_gap(verdict, 70)
+    f_win = _map_coach_win_tick(verdict, 70) + 1
+    assert gap == 10 and f_win > gap
+    rng = np.random.default_rng(7)
+    p, _, _, _, ts, _, _, _, _, _ = rep.sample_judge_batch(512, "cpu", rng, milestone_idx=0)
+    pos_frac = float((ts > 0.5).float().mean())
+    assert 0.40 <= pos_frac <= 0.60, f"Expected ~50/50 positive ratio, got {pos_frac:.3f}"
+    # Winning episode's negative samples must never come from the ambiguous gap [f_win - gap, f_win)
+    neg_from_win = p[(ts < 0.5) & (p[:, 0, 0] >= 0.0), 0, 0].float().numpy()
+    assert len(neg_from_win) > 20
+    assert float(neg_from_win.max()) < float(f_win - gap), (
+        f"Poisoned negative frame sampled in gap: max={neg_from_win.max()} >= {f_win - gap}"
+    )
+
+    # 2) Top-candidate audit fallback prevents recall-collapse blindness when all max_p_succ < 0.50 & std < 0.15
+    ep_low1 = _make_dummy_episode(10, t_len=16, cont_dim=2, btn_dim=0)
+    ep_low1.judge_net_score = {"max_p_succ": 0.12, "max_p_std": 0.03, "max_prog": 0.20}
+    ep_low2 = _make_dummy_episode(11, t_len=16, cont_dim=2, btn_dim=0)
+    ep_low2.judge_net_score = {"max_p_succ": 0.34, "max_p_std": 0.04, "max_prog": 0.60}
+    chosen = select_audit_episodes([ep_low1, ep_low2], max_audits=2, std_thresh=0.15, spot_check_prob=0.10, rng=rng)
+    assert chosen == [1], f"Expected top-candidate fallback [1], got {chosen}"
+
+    # 3) Equal per-milestone stratified pool + frozen ref_anchor_loss zero at step 0 and finite with grads
+    eye = _StubTriEye(device="cpu")
+    tr = UniversalTrainer(
+        domain="synth_btn",
+        out_dir=tmp_path / "ref_anchor_test",
+        cfg=TrainConfig(seed=3, batch_size=8, ref_anchor_w=0.2, save_ownplay_frames=False),
+        brain_cfg=BrainConfig(cont_dim=2, btn_dim=2, hist_len=4, chunk_len=4, exec_steps=1, d_model=32, n_keypoints=4, n_milestones=3),
+        device="cpu",
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=16),
+        fleet_factory=lambda n: _SyntheticMultiBtnFleet(n, max_ticks=16),
+    )
+    for m_id, n_cnt in ((0, 1), (1, 5)):
+        for k in range(n_cnt):
+            e = _make_dummy_episode(100 + m_id * 10 + k, t_len=12, cont_dim=2, btn_dim=2, verdict={"success": 1, "success_frame": 7, "progress": 1.0, "num_panels": 8})
+            e.milestone_id = m_id
+            tr.replay.add(e)
+    pool, ws = tr._prior_milestone_pool(2)
+    assert pool is not None and ws is not None
+    w_m0 = float(ws[[e.milestone_id == 0 for e in pool]].sum())
+    w_m1 = float(ws[[e.milestone_id == 1 for e in pool]].sum())
+    assert abs(w_m0 - 0.5) < 1e-6 and abs(w_m1 - 0.5) < 1e-6, f"Expected equal milestone share, got {w_m0} vs {w_m1}"
+
+    tr._capture_ref_anchor()
+    l_ref = tr._ref_anchor_loss(2)
+    assert torch.isfinite(l_ref)
+    l_ref.backward()
+    assert any(par.grad is not None and torch.isfinite(par.grad).all() for par in tr.brain.policy.parameters())
+
+    # 4) Verify Phase-2 audit & frontier sheets slice to frontier segment after prior milestone
+    from couch.brain.trainer import _frontier_segment_offset
+
+    ep_multi = _make_dummy_episode(200, t_len=30, cont_dim=2, btn_dim=2)
+    ep_multi.milestone_scores = {1: {"sustained_win_tick": 12, "max_p_succ": 0.9, "max_p_std": 0.02, "max_prog": 1.0}}
+    assert _frontier_segment_offset(ep_multi, 0, 31) == 0
+    assert _frontier_segment_offset(ep_multi, 2, 31) == 12
+    assert _frontier_segment_offset(ep_multi, 2, 15) == 0  # boundary guard: needs >4 remaining frames
+    ep_multi.handoff_tick = 18
+    assert _frontier_segment_offset(ep_multi, 2, 31) == 18
+
+
+

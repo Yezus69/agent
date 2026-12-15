@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -46,11 +47,18 @@ class TrainConfig:
     use_imagination: bool = True
     use_vjepa: bool = False
     use_rgb_stem: bool = True
+    use_vel_delta: bool = True
+    exec_steps: int = 1
     critic_ens: int = 4
     critic_lcb_beta: float = 1.0
     spatial_judge: bool = True
     n_milestones: int = 1
+    use_critic_explore: bool = False
     use_wm_lookahead_explore: bool = False
+    save_ownplay_frames: bool = False
+    judge_focal_gamma: float = 2.0
+    judge_pos_weight: float = 1.5
+    ref_anchor_w: float = 0.15
     batch_size: int = 64
     img_batch_size: int = 32
     img_samples: int = 8
@@ -454,6 +462,19 @@ def score_episode_with_judge(
     return score
 
 
+def _frontier_segment_offset(ep: EpisodeRecord, milestone_idx: int, num_frames: int) -> int:
+    m_idx = int(milestone_idx)
+    if m_idx < 1 or num_frames <= 5:
+        return 0
+    if ep.handoff_tick is not None and 0 < int(ep.handoff_tick) < num_frames - 4:
+        return int(ep.handoff_tick)
+    prev_sc = ep.score_for_milestone(m_idx - 1)
+    prev_tw = prev_sc.get("sustained_win_tick") if prev_sc is not None else None
+    if prev_tw is not None and 0 < int(prev_tw) < num_frames - 4:
+        return int(prev_tw)
+    return 0
+
+
 def _map_coach_win_tick(verdict: dict[str, Any], num_ticks: int) -> int:
     if num_ticks <= 1:
         return 0
@@ -468,6 +489,13 @@ def _map_coach_win_tick(verdict: dict[str, Any], num_ticks: int) -> int:
     panel_i = max(0, min(len(idxs) - 1, int(sf) - 1))
     f_win = max(1, min(num_ticks, offset + int(idxs[panel_i])))
     return f_win - 1
+
+
+def _coach_win_panel_gap(verdict: dict[str, Any], num_ticks: int) -> int:
+    offset = max(0, min(max(0, num_ticks - 1), int(verdict.get("frame_offset", 0))))
+    seg_frames = max(1, min(num_ticks + 1 - offset, int(verdict.get("segment_len", num_ticks + 1 - offset))))
+    num_panels = max(2, int(verdict.get("num_panels", 8)))
+    return max(1, int(math.ceil(max(0, seg_frames - 1) / float(num_panels - 1))))
 
 
 def _milestone_win_info(
@@ -754,11 +782,14 @@ def select_audit_episodes(
         return []
     unc_cands: list[tuple[float, int]] = []
     spot_cands: list[tuple[float, int]] = []
+    top_cands: list[tuple[float, int]] = []
     for idx, ep in enumerate(episodes):
         if ep.is_coach_judged or ep.judge_net_score is None:
             continue
         p_std = float(ep.judge_net_score.get("max_p_std", 0.0))
         p_succ = float(ep.judge_net_score.get("max_p_succ", 0.0))
+        p_prog = float(ep.judge_net_score.get("max_prog", 0.0))
+        top_cands.append((p_succ + 0.5 * p_prog, idx))
         if p_std > float(std_thresh):
             unc_cands.append((p_std, idx))
         elif p_succ > 0.50 and float(rng.random()) < float(spot_check_prob):
@@ -769,6 +800,9 @@ def select_audit_episodes(
     for _, idx in spot_cands:
         if idx not in chosen:
             chosen.append(idx)
+    if (not chosen) and top_cands and int(max_audits) > 0 and float(spot_check_prob) > 0.0:
+        top_cands.sort(key=lambda x: x[0], reverse=True)
+        chosen.append(top_cands[0][1])
     return chosen[: int(max_audits)]
 
 
@@ -1172,23 +1206,35 @@ class UniversalReplay:
 
         for i in range(b):
             u = float(rng.random())
-            if wins and u < 0.42:
+            if wins and u < 0.50:
                 pool = prio_wins if (prio_wins and rng.random() < 0.45) else wins
                 ep = pool[int(rng.integers(0, len(pool)))]
                 v_ep = ep.verdict_for_milestone(m_idx) or {}
                 t_win = _map_coach_win_tick(v_ep, ep.num_ticks)
+                gap = _coach_win_panel_gap(v_ep, ep.num_ticks)
                 f_win = min(ep.num_ticks, t_win + 1)
-                f_hi = min(ep.num_ticks, f_win + 8)
+                f_hi = min(ep.num_ticks, f_win + max(8, gap // 2))
                 f_idx = int(rng.integers(f_win, f_hi + 1))
                 succ, prog = 1.0, 1.0
-            elif wins and u < 0.68:
+            elif wins and u < 0.70:
                 ep = wins[int(rng.integers(0, len(wins)))]
                 v_ep = ep.verdict_for_milestone(m_idx) or {}
                 t_win = _map_coach_win_tick(v_ep, ep.num_ticks)
+                gap = _coach_win_panel_gap(v_ep, ep.num_ticks)
                 f_win = max(1, min(ep.num_ticks, t_win + 1))
-                f_idx = int(rng.integers(0, f_win))
-                succ = 0.0
-                prog = float(0.8 * (f_idx / max(1, f_win)))
+                f_safe_neg = f_win - gap
+                if f_safe_neg >= 1:
+                    f_idx = int(rng.integers(0, f_safe_neg))
+                    succ = 0.0
+                    prog = float(0.75 * (f_idx / max(1, f_win)))
+                else:
+                    ep = neg_pool[int(rng.integers(0, len(neg_pool)))] if neg_pool else ep
+                    n_f = ep.num_ticks + 1
+                    f_idx = int(rng.integers(0, n_f))
+                    succ = 0.0
+                    v_neg = ep.verdict_for_milestone(m_idx)
+                    ep_prog = min(0.85, float(np.clip(v_neg.get("progress", 0.0), 0.0, 1.0))) if v_neg is not None else 0.0
+                    prog = float(ep_prog * (f_idx / max(1, ep.num_ticks)))
             else:
                 if prio_fails and rng.random() < 0.40:
                     pool = prio_fails
@@ -1377,8 +1423,10 @@ class UniversalTrainer:
         self.brain_cfg = brain_cfg or BrainConfig(
             cont_dim=self.spec.cont_dim,
             btn_dim=self.spec.btn_dim,
+            exec_steps=int(self.cfg.exec_steps),
             use_vjepa=bool(self.cfg.use_vjepa),
             use_rgb_stem=bool(self.cfg.use_rgb_stem),
+            use_vel_delta=bool(self.cfg.use_vel_delta),
             critic_ens=int(self.cfg.critic_ens),
             critic_lcb_beta=float(self.cfg.critic_lcb_beta),
             spatial_judge=bool(self.cfg.spatial_judge),
@@ -1417,7 +1465,83 @@ class UniversalTrainer:
         self._resumed_episodes_dir: Path | None = None
         self._resumed_sheets_dir: Path | None = None
         self._last_prefix_done: bool = False
+        self._ref_brain: VisuoMotorBrain | None = None
         self.t0 = time.perf_counter()
+
+    def _capture_ref_anchor(self) -> None:
+        if float(self.cfg.ref_anchor_w) <= 0.0:
+            self._ref_brain = None
+            return
+        ref = copy.deepcopy(self.brain).to(self.device).eval()
+        for p in ref.parameters():
+            p.requires_grad_(False)
+        self._ref_brain = ref
+
+    def _prior_milestone_pool(self, milestone_idx: int) -> tuple[list[EpisodeRecord], np.ndarray] | tuple[None, None]:
+        m_idx = int(milestone_idx)
+        if m_idx <= 0:
+            return None, None
+        by_m: dict[int, list[EpisodeRecord]] = {}
+        for e in self.replay.episodes:
+            if e.milestone_id < m_idx and (e.is_coach_win or e.pixel_win):
+                by_m.setdefault(int(e.milestone_id), []).append(e)
+        if not by_m:
+            return None, None
+        pool: list[EpisodeRecord] = []
+        weights: list[float] = []
+        share = 1.0 / float(len(by_m))
+        for m_k in sorted(by_m.keys()):
+            eps_m = by_m[m_k]
+            raw = np.array(
+                [1.0 + 0.5 * (1.0 - (e.pixel_win_tick or e.num_ticks) / max(1, self.spec.max_ticks)) for e in eps_m],
+                dtype=np.float64,
+            )
+            raw = share * (raw / max(float(raw.sum()), 1e-12))
+            pool.extend(eps_m)
+            weights.extend(raw.tolist())
+        return pool, np.asarray(weights, dtype=np.float64)
+
+    def _ref_anchor_loss(self, milestone_idx: int) -> torch.Tensor:
+        if self._ref_brain is None or float(self.cfg.ref_anchor_w) <= 0.0 or int(milestone_idx) <= 0:
+            return next(self.brain.parameters()).new_zeros(())
+        pool, ep_w = self._prior_milestone_pool(milestone_idx)
+        if not pool or ep_w is None:
+            return next(self.brain.parameters()).new_zeros(())
+        b_sz = min(32, int(self.cfg.batch_size))
+        b_ref = self.replay.sample_transitions(
+            b_sz, self.device, self.rng, pool=pool, ep_weights=ep_w, allow_tail=True, include_next_hist=False
+        )
+        with torch.no_grad():
+            _, h_ref = self._ref_brain.encode_sequence(
+                b_ref["dino_seq"],
+                b_ref["dep_seq"],
+                b_ref["prev_act"],
+                b_ref.get("vj_seq"),
+                rgb_small=b_ref.get("rgb_seq"),
+            )
+            tgt = b_ref["tgt_cont"].to(h_ref.dtype)
+            s = torch.rand(tgt.shape[0], device=self.device, dtype=h_ref.dtype)
+            x0 = torch.randn_like(tgt)
+            sv = s.view(-1, 1, 1)
+            x_s = (1.0 - sv) * x0 + sv * tgt
+            v_ref = self._ref_brain.policy.velocity(x_s, s, h_ref)
+            btn_ref = (
+                torch.sigmoid(self._ref_brain.policy.btn_logits(h_ref, tgt))
+                if self.brain_cfg.btn_dim > 0
+                else None
+            )
+        _, h_cur = self.brain.encode_sequence(
+            b_ref["dino_seq"],
+            b_ref["dep_seq"],
+            b_ref["prev_act"],
+            b_ref.get("vj_seq"),
+            rgb_small=b_ref.get("rgb_seq"),
+        )
+        v_cur = self.brain.policy.velocity(x_s, s, h_cur)
+        l_ref = (v_cur - v_ref).pow(2).mean()
+        if btn_ref is not None:
+            l_ref = l_ref + self.brain.policy.btn_loss(h_cur, tgt, btn_ref)
+        return l_ref
 
     def _init_optimizers(self) -> None:
         enc_params = list(self.brain.vis_enc.parameters()) + list(self.brain.hist_enc.parameters())
@@ -1533,6 +1657,10 @@ class UniversalTrainer:
         if not ckpt.is_file():
             raise FileNotFoundError(f"checkpoint not found under {src}")
         self.brain = VisuoMotorBrain.load(ckpt, device=self.device)
+        if bool(self.cfg.use_vel_delta) and (not bool(self.brain.cfg.use_vel_delta)):
+            self.brain.enable_vel_delta()
+        if 1 <= int(self.cfg.exec_steps) <= int(self.brain.cfg.chunk_len):
+            self.brain.cfg.exec_steps = int(self.cfg.exec_steps)
         self.brain_cfg = self.brain.cfg
         self.replay.cfg = self.brain_cfg
         self._resumed_episodes_dir = ep_root / "episodes" if (ep_root / "episodes").is_dir() else ep_root
@@ -1563,6 +1691,8 @@ class UniversalTrainer:
         for ep in self.replay.episodes:
             self._score_episode_all_milestones(ep, max_milestone_idx=top_m)
         self.replay.rebuild_all_rewards()
+        if self.active_milestone >= 1:
+            self._capture_ref_anchor()
         return loaded
 
     def run_phase0_motor_probes(self) -> Path:
@@ -1762,6 +1892,8 @@ class UniversalTrainer:
                 rgb_small_0=rgb_0,
                 rgb_small_prev=rgb_prev,
                 milestone_idx=m_step,
+                focal_gamma=float(self.cfg.judge_focal_gamma),
+                pos_weight=float(self.cfg.judge_pos_weight),
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.brain.judge.heads.parameters(), self.cfg.grad_clip)
@@ -1841,12 +1973,8 @@ class UniversalTrainer:
             cur_pool = cur_prog if cur_prog else [e for e in self.replay.episodes if e.milestone_id == m_idx]
         else:
             cur_pool = cur_wins
-        prev_wins = [e for e in self.replay.episodes if e.milestone_id < m_idx and (e.is_coach_win or e.pixel_win)]
-        if cur_pool and prev_wins:
-            w_prev = np.array(
-                [1.0 + 0.5 * (1.0 - (e.pixel_win_tick or e.num_ticks) / max(1, self.spec.max_ticks)) for e in prev_wins],
-                dtype=np.float64,
-            )
+        prev_pool, prev_w = self._prior_milestone_pool(m_idx)
+        if cur_pool and prev_pool and prev_w is not None:
             w_cur = np.array(
                 [
                     (1.0 + 0.5 * (1.0 - (e.pixel_win_tick or e.num_ticks) / max(1, self.spec.max_ticks)))
@@ -1856,9 +1984,9 @@ class UniversalTrainer:
                 ],
                 dtype=np.float64,
             )
-            w_prev = 0.30 * (w_prev / max(float(w_prev.sum()), 1e-12))
-            w_cur = 0.70 * (w_cur / max(float(w_cur.sum()), 1e-12))
-            return prev_wins + cur_pool, np.concatenate([w_prev, w_cur], axis=0)
+            w_prev = 0.45 * (prev_w / max(float(prev_w.sum()), 1e-12))
+            w_cur = 0.55 * (w_cur / max(float(w_cur.sum()), 1e-12))
+            return prev_pool + cur_pool, np.concatenate([w_prev, w_cur], axis=0)
         if cur_pool:
             w_cur = np.array(
                 [1.0 if (e.is_coach_win or e.pixel_win) else max(0.1, e.pixel_progress) for e in cur_pool],
@@ -1961,6 +2089,8 @@ class UniversalTrainer:
             l_pol = self.brain.policy.flow_loss(h_pol, b_pol["tgt_cont"], weights=w_p) + self.brain.policy.btn_loss(
                 h_pol, b_pol["tgt_cont"], b_pol["tgt_btn"], weights=w_p
             )
+            if m_idx >= 1 and self._ref_brain is not None and float(self.cfg.ref_anchor_w) > 0.0:
+                l_pol = l_pol + float(self.cfg.ref_anchor_w) * self._ref_anchor_loss(m_idx)
             l_pol.backward()
 
             torch.nn.utils.clip_grad_norm_(all_params, self.cfg.grad_clip)
@@ -2327,7 +2457,10 @@ class UniversalTrainer:
             if found is None:
                 frms = self._load_episode_frames(ep)
                 if frms is not None and len(frms) > 0:
-                    found = self._save_episode_sheet(ep.ep_id, frms, title_prefix=f"frontier_m{m_idx}")
+                    off = _frontier_segment_offset(ep, max(0, m_idx - 1), len(frms))
+                    found = self._save_episode_sheet(
+                        ep.ep_id, frms[off:], title_prefix=f"frontier_m{m_idx}"
+                    )
             if found is not None and found not in sheets:
                 sheets.append(found)
         if not sheets and self.motor_sheet_path is not None and self.motor_sheet_path.is_file():
@@ -2483,6 +2616,8 @@ class UniversalTrainer:
                 domain=self.spec.name,
             )
         m_clean = self.set_active_milestone(m_idx, milestone)
+        if m_idx >= 1:
+            self._capture_ref_anchor()
         brief_use, _ = self._active_brief_and_criteria(m_idx)
         self.strategy_note = ""
 
@@ -2635,7 +2770,7 @@ class UniversalTrainer:
                     frames_buf[i].append(obs[i].copy())
 
                 alive = np.ones(batch_n, dtype=bool)
-                use_cr_all = bool(round_idx >= 2)
+                use_cr_all = bool(self.cfg.use_critic_explore and round_idx >= 2)
                 act_gains = np.ones((batch_n, 1), dtype=np.float32)
                 if batch_n >= 2 and explore_eps > 0.0:
                     half = batch_n // 2
@@ -3010,6 +3145,8 @@ class UniversalTrainer:
                 l_pol = self.brain.policy.flow_loss(h_pol, b_pol["tgt_cont"], weights=w_tot) + self.brain.policy.btn_loss(
                     h_pol, b_pol["tgt_cont"], b_pol["tgt_btn"], weights=w_tot
                 )
+                if self.active_milestone >= 1 and self._ref_brain is not None and float(self.cfg.ref_anchor_w) > 0.0:
+                    l_pol = l_pol + float(self.cfg.ref_anchor_w) * self._ref_anchor_loss(self.active_milestone)
                 l_pol.backward()
                 pol_ls.append(float(l_pol.detach()))
             else:
@@ -3101,13 +3238,19 @@ class UniversalTrainer:
                     }
                     if criteria_use:
                         j_kw["success_criteria"] = criteria_use
+                    audit_offset = _frontier_segment_offset(ep, m_idx, len(frames_arr))
+                    seg_frames = frames_arr[audit_offset:]
+                    seg_ticks = list(range(audit_offset, len(frames_arr)))
                     verdict = self.coach.judge_episode(
-                        frames_arr,
-                        list(range(len(frames_arr))),
+                        seg_frames,
+                        seg_ticks,
                         brief_use,
                         **j_kw,
                     )
-                    verdict["num_panels"] = min(int(self.cfg.judge_num_frames), len(frames_arr))
+                    verdict["num_panels"] = min(int(self.cfg.judge_num_frames), len(seg_frames))
+                    if audit_offset > 0:
+                        verdict["frame_offset"] = int(audit_offset)
+                        verdict["segment_len"] = len(seg_frames)
                     ep.judge_verdict = verdict
                     if ep.milestone_verdicts is None:
                         ep.milestone_verdicts = {}
@@ -3120,7 +3263,11 @@ class UniversalTrainer:
                 build_episode_rewards(
                     ep, self.cfg.step_cost, self.cfg.judge_succ_thresh, self.cfg.judge_sustain, gamma=self.brain_cfg.gamma
                 )
-                save_episode_to_disk(self.episodes_dir, ep, frames=frames_arr)
+                keep_frames = bool(self.cfg.save_ownplay_frames) or (ep.ep_id in audited_ids) or ep.is_coach_win or ep.pixel_win
+                save_episode_to_disk(self.episodes_dir, ep, frames=(frames_arr if keep_frames else None))
+                if ep.ep_id in audited_ids or ep.pixel_win:
+                    off = _frontier_segment_offset(ep, m_idx, len(frames_arr))
+                    self._save_episode_sheet(ep.ep_id, frames_arr[off:], title_prefix=f"r{r}")
                 self.replay.add(ep)
 
             if round_eps:

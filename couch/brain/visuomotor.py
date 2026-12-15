@@ -22,11 +22,12 @@ class BrainConfig:
     btn_dim: int = 0
     hist_len: int = 8
     chunk_len: int = 8
-    exec_steps: int = 2
+    exec_steps: int = 1
     d_model: int = 256
     n_keypoints: int = 32
     use_vjepa: bool = False
     use_prev_act: bool = False
+    use_vel_delta: bool = True
     ode_steps: int = 6
     n_samples: int = 16
     gamma: float = 0.988
@@ -267,17 +268,38 @@ class CausalHistoryEncoder(nn.Module):
         self.hist_len = cfg.hist_len
         self.d_model = cfg.d_model
         self.use_prev_act = bool(cfg.use_prev_act)
+        self.use_vel_delta = bool(cfg.use_vel_delta)
         self.act_proj = nn.Linear(cfg.act_dim, cfg.d_model) if self.use_prev_act else None
+        if self.use_vel_delta:
+            self.vel_proj: nn.Linear | None = nn.Linear(cfg.d_model, cfg.d_model)
+            nn.init.zeros_(self.vel_proj.weight)
+            nn.init.zeros_(self.vel_proj.bias)
+        else:
+            self.vel_proj = None
         self.pos_emb = nn.Parameter(torch.randn(1, cfg.hist_len, cfg.d_model) * 0.02)
         scale = 1.0 / math.sqrt(2.0 * n_layers)
         self.blocks = nn.ModuleList([_CausalBlock(cfg.d_model, nhead, d_ff, scale) for _ in range(n_layers)])
         self.ln_out = nn.LayerNorm(cfg.d_model)
+
+    def enable_vel_delta(self) -> None:
+        if self.vel_proj is None:
+            dev = self.pos_emb.device
+            dtype = self.pos_emb.dtype
+            proj = nn.Linear(self.d_model, self.d_model, device=dev, dtype=dtype)
+            nn.init.zeros_(proj.weight)
+            nn.init.zeros_(proj.bias)
+            self.vel_proj = proj
+            self.use_vel_delta = True
 
     def forward(self, z_seq: torch.Tensor, prev_act_seq: torch.Tensor) -> torch.Tensor:
         t = z_seq.shape[1]
         if t > self.hist_len:
             raise ValueError(f"Sequence length {t} exceeds hist_len {self.hist_len}")
         x = z_seq + self.pos_emb[:, :t]
+        if self.vel_proj is not None and t > 1:
+            dz = torch.zeros_like(z_seq)
+            dz[:, 1:] = z_seq[:, 1:] - z_seq[:, :-1]
+            x = x + self.vel_proj(dz)
         if self.act_proj is not None:
             x = x + self.act_proj(prev_act_seq.to(z_seq.dtype))
         for blk in self.blocks:
@@ -738,16 +760,31 @@ class OutcomeJudgeNet(nn.Module):
         rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
         rgb_small_prev: torch.Tensor | None = None, milestone_idx: int | None = 0,
         milestone_mask: torch.Tensor | None = None,
+        focal_gamma: float = 0.0, pos_weight: float = 1.0,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         succ_logits, _, prog = self.predict_members(
             dino_p, depth_map, dino_p_0, depth_map_0,
             rgb_small=rgb_small, rgb_small_0=rgb_small_0, rgb_small_prev=rgb_small_prev,
             milestone_idx=milestone_idx,
         )
+
+        def _succ_bce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+            fg = float(focal_gamma)
+            pw = float(pos_weight)
+            if fg > 0.0 or pw != 1.0:
+                pt = torch.exp(-bce).clamp(1e-6, 1.0)
+                if fg > 0.0:
+                    bce = bce * (1.0 - pt).pow(fg)
+                if pw != 1.0:
+                    w_cls = torch.where(targets > 0.5, logits.new_full((), pw), logits.new_ones(()))
+                    bce = bce * w_cls
+            return bce
+
         if milestone_idx is not None:
             t_succ = target_succ.to(succ_logits.dtype).unsqueeze(1).expand_as(succ_logits)
             t_prog = target_prog.to(prog.dtype).unsqueeze(1).expand_as(prog)
-            l_succ = F.binary_cross_entropy_with_logits(succ_logits, t_succ, reduction="none")
+            l_succ = _succ_bce(succ_logits, t_succ)
             l_prog = F.mse_loss(prog, t_prog, reduction="none")
             if boot_mask is not None:
                 m = boot_mask.to(succ_logits.dtype)
@@ -761,7 +798,7 @@ class OutcomeJudgeNet(nn.Module):
         tp = target_prog.unsqueeze(-1) if target_prog.ndim == 1 else target_prog
         t_succ = ts.to(succ_logits.dtype).unsqueeze(1).expand_as(succ_logits)
         t_prog = tp.to(prog.dtype).unsqueeze(1).expand_as(prog)
-        l_succ = F.binary_cross_entropy_with_logits(succ_logits, t_succ, reduction="none")
+        l_succ = _succ_bce(succ_logits, t_succ)
         l_prog = F.mse_loss(prog, t_prog, reduction="none")
         w = None
         if boot_mask is not None:
@@ -828,6 +865,10 @@ class VisuoMotorBrain(nn.Module):
         self.cfg.n_milestones = n
         return n
 
+    def enable_vel_delta(self) -> None:
+        self.hist_enc.enable_vel_delta()
+        self.cfg.use_vel_delta = True
+
     def select_best_chunk(
         self, h_t: torch.Tensor, M: int | None = None, use_critic: bool = True, use_wm_lookahead: bool = False,
         temp: float = 0.0, ode_steps: int | None = None, noise_scale: float = 1.0, stochastic_btn: bool = False,
@@ -876,6 +917,7 @@ class VisuoMotorBrain(nn.Module):
         cfg_dict.setdefault("critic_ens", 2)
         cfg_dict.setdefault("spatial_judge", False)
         cfg_dict.setdefault("n_milestones", 1)
+        cfg_dict.setdefault("use_vel_delta", False)
         brain = cls(BrainConfig(**cfg_dict)).to(device)
         brain.load_state_dict(ckpt["state_dict"], strict=True)
         return brain

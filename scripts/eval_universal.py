@@ -151,6 +151,7 @@ def run_eval(
     use_wm_lookahead: bool = False,
     save_videos: bool = False,
     max_ticks: int | None = None,
+    exec_steps: int | None = None,
     hz: float = 10.0,
     coach_model: str = "sonnet",
     coach_effort: str = "low",
@@ -191,6 +192,7 @@ def run_eval(
                 batch_size=1,
                 tri_eye=tri_eye,
                 use_cudagraph=torch.device(device).type == "cuda",
+                exec_steps=exec_steps,
             )
         elif arm == "neural":
             assert ckpt is not None
@@ -201,6 +203,7 @@ def run_eval(
                 batch_size=1,
                 tri_eye=tri_eye,
                 use_cudagraph=torch.device(device).type == "cuda",
+                exec_steps=exec_steps,
             )
         else:
             if coach is not None:
@@ -359,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wm-lookahead", "--no-use-wm-lookahead", dest="use_wm_lookahead", action="store_false")
     p.add_argument("--save-videos", action="store_true", default=False)
     p.add_argument("--max-ticks", type=int, default=None)
+    p.add_argument("--exec-steps", type=int, default=None)
     p.add_argument("--hz", type=float, default=10.0)
     p.add_argument("--coach-model", default="sonnet", choices=VALID_MODELS)
     p.add_argument("--coach-effort", default="low")
@@ -381,6 +385,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         use_wm_lookahead=bool(args.use_wm_lookahead),
         save_videos=bool(args.save_videos),
         max_ticks=args.max_ticks,
+        exec_steps=args.exec_steps,
         hz=float(args.hz),
         coach_model=args.coach_model,
         coach_effort=args.coach_effort,

@@ -63,6 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-vjepa", "--no-use-vjepa", dest="use_vjepa", action="store_false")
     p.add_argument("--use-rgb-stem", dest="use_rgb_stem", action="store_true", default=True)
     p.add_argument("--no-rgb-stem", "--no-use-rgb-stem", dest="use_rgb_stem", action="store_false")
+    p.add_argument("--use-vel-delta", dest="use_vel_delta", action="store_true", default=True)
+    p.add_argument("--no-vel-delta", dest="use_vel_delta", action="store_false")
+    p.add_argument("--exec-steps", type=int, default=1)
+    p.add_argument("--use-critic-explore", dest="use_critic_explore", action="store_true", default=False)
+    p.add_argument("--save-ownplay-frames", dest="save_ownplay_frames", action="store_true", default=False)
+    p.add_argument("--judge-focal-gamma", type=float, default=2.0)
+    p.add_argument("--judge-pos-weight", type=float, default=1.5)
+    p.add_argument("--ref-anchor-w", type=float, default=0.15)
     p.add_argument("--critic-ens", type=int, default=4)
     p.add_argument("--critic-lcb-beta", type=float, default=1.0)
     p.add_argument("--spatial-judge", dest="spatial_judge", action="store_true", default=True)
@@ -116,6 +124,13 @@ def main(argv: list[str] | None = None) -> dict:
         use_imagination=bool(args.use_imagination),
         use_vjepa=bool(args.use_vjepa),
         use_rgb_stem=bool(args.use_rgb_stem),
+        use_vel_delta=bool(args.use_vel_delta),
+        exec_steps=int(args.exec_steps),
+        use_critic_explore=bool(args.use_critic_explore),
+        save_ownplay_frames=bool(args.save_ownplay_frames),
+        judge_focal_gamma=float(args.judge_focal_gamma),
+        judge_pos_weight=float(args.judge_pos_weight),
+        ref_anchor_w=float(args.ref_anchor_w),
         critic_ens=int(args.critic_ens),
         critic_lcb_beta=float(args.critic_lcb_beta),
         spatial_judge=bool(args.spatial_judge),

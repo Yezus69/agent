@@ -645,23 +645,25 @@ def test_v1_checkpoint_backwards_compatible_load(tmp_path):
     torch.manual_seed(321)
     v1_cfg = BrainConfig(
         cont_dim=2, btn_dim=7, use_vjepa=False,
-        use_rgb_stem=False, critic_ens=2, spatial_judge=False, n_milestones=1,
+        use_rgb_stem=False, use_vel_delta=False, critic_ens=2, spatial_judge=False, n_milestones=1,
     )
     brain = VisuoMotorBrain(v1_cfg).eval()
     v1_cfg_dict = {
         k: v
         for k, v in brain.cfg.__dict__.items()
-        if k not in {"use_rgb_stem", "critic_ens", "critic_lcb_beta", "spatial_judge", "n_milestones"}
+        if k not in {"use_rgb_stem", "use_vel_delta", "critic_ens", "critic_lcb_beta", "spatial_judge", "n_milestones"}
     }
     ckpt_path = tmp_path / "v1_brain.pt"
     torch.save({"cfg": v1_cfg_dict, "state_dict": brain.state_dict()}, ckpt_path)
 
     loaded = VisuoMotorBrain.load(ckpt_path, device="cpu").eval()
     assert loaded.cfg.use_rgb_stem is False
+    assert loaded.cfg.use_vel_delta is False
     assert loaded.cfg.critic_ens == 2
     assert loaded.cfg.spatial_judge is False
     assert loaded.cfg.n_milestones == 1
     assert loaded.vis_enc.rgb_stem is None
+    assert loaded.hist_enc.vel_proj is None
     assert len(loaded.critic.q_extra) == 0 and len(loaded.critic.q_extra_tgt) == 0
 
     sd1, sd2 = brain.state_dict(), loaded.state_dict()
@@ -675,3 +677,34 @@ def test_v1_checkpoint_backwards_compatible_load(tmp_path):
         assert torch.equal(brain.encode_obs(dino_p, dep), loaded.encode_obs(dino_p, dep))
         for a, b_ in zip(brain.judge(dino_p, dep, dino_p0, dep0), loaded.judge(dino_p, dep, dino_p0, dep0)):
             assert torch.equal(a, b_)
+
+
+def test_vel_delta_zero_init_upgrade_and_focal_judge_loss():
+    torch.manual_seed(77)
+    cfg = BrainConfig(cont_dim=4, btn_dim=0, use_vel_delta=False, d_model=64, n_keypoints=8, hist_len=4, chunk_len=4)
+    brain = VisuoMotorBrain(cfg).eval()
+    z_seq = torch.randn(3, 4, 64)
+    act_seq = torch.zeros(3, 4, 4)
+    with torch.no_grad():
+        h_before = brain.encode_history(z_seq, act_seq)
+    brain.enable_vel_delta()
+    assert brain.cfg.use_vel_delta is True and brain.hist_enc.vel_proj is not None
+    with torch.no_grad():
+        h_after_zero_init = brain.encode_history(z_seq, act_seq)
+    assert torch.allclose(h_before, h_after_zero_init, atol=1e-6), "Zero-init vel_proj must preserve step-0 outputs!"
+
+    with torch.no_grad():
+        brain.hist_enc.vel_proj.weight.fill_(0.1)
+        h_moving = brain.encode_history(z_seq, act_seq)
+        z_static = z_seq[:, -1:].expand_as(z_seq)
+        h_static = brain.encode_history(z_static, act_seq)
+    assert not torch.allclose(h_moving, h_static, atol=1e-4)
+
+    p, d, _ = _fake_obs(4, seed=1)
+    p0, d0, _ = _fake_obs(4, seed=2)
+    t_succ = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    t_prog = torch.tensor([1.0, 0.2, 1.0, 0.1])
+    loss_f, info_f = brain.judge.loss(p, d, p0, d0, t_succ, t_prog, focal_gamma=2.0, pos_weight=1.5)
+    assert torch.isfinite(loss_f) and float(info_f["succ"]) > 0.0
+    loss_f.backward()
+    assert any(par.grad is not None and torch.isfinite(par.grad).all() for par in brain.judge.heads.parameters())
