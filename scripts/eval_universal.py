@@ -49,8 +49,9 @@ def _make_eval_env(domain: str, out_dir: Path, device: str, max_ticks: int | Non
     kw: dict[str, Any] = {}
     if max_ticks is not None:
         kw["max_ticks"] = int(max_ticks)
-    if domain == "sm64":
+    if domain in ("sm64", "panda_dyn"):
         kw["realtime"] = True
+    if domain == "sm64":
         kw["gpu"] = _gpu_index(device)
         kw["run_dir"] = out_dir / "sm64_rt"
     return make_env(domain, **kw)
@@ -346,7 +347,7 @@ def run_eval(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Sealed 10 Hz real-time universal evaluator")
-    p.add_argument("--domain", required=True, choices=("arm3d", "sm64"))
+    p.add_argument("--domain", required=True, choices=("arm3d", "panda_dyn", "sm64"))
     p.add_argument("--arm", required=True, choices=("scratch", "coach", "neural"))
     p.add_argument("--ckpt", default=None, type=Path)
     p.add_argument("--seeds", required=True, help="e.g. 2001..2016 or 2001,2002")

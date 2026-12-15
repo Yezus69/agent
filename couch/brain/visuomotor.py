@@ -11,7 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 GRID_H, GRID_W = 15, 20
+RGB_H, RGB_W = 60, 80
 DINO_DIM, DEPTH_CH, VJEPA_DIM = 768, 4, 1024
+_JUDGE_FINE_CH = 2 * DEPTH_CH + 1 + 3 * 3 + 2 * 12
 
 
 @dataclass
@@ -32,6 +34,11 @@ class BrainConfig:
     awr_beta: float = 0.25
     wm_ens: int = 3
     judge_ens: int = 5
+    use_rgb_stem: bool = True
+    critic_ens: int = 4
+    critic_lcb_beta: float = 1.0
+    spatial_judge: bool = True
+    n_milestones: int = 1
 
     def __post_init__(self):
         if self.cont_dim < 1:
@@ -44,6 +51,10 @@ class BrainConfig:
             raise ValueError(f"exec_steps ({self.exec_steps}) must be in [1, {self.chunk_len}]")
         if self.wm_ens < 1 or self.judge_ens < 1:
             raise ValueError("wm_ens and judge_ens must be >= 1")
+        if self.critic_ens < 2:
+            raise ValueError(f"critic_ens must be >= 2, got {self.critic_ens}")
+        if self.n_milestones < 1:
+            raise ValueError(f"n_milestones must be >= 1, got {self.n_milestones}")
 
     @property
     def act_dim(self) -> int:
@@ -56,6 +67,53 @@ class BrainConfig:
     @property
     def chunk_flat_dim(self) -> int:
         return self.chunk_len * self.act_dim
+
+
+def extract_rgb_small(
+    frames_np_or_t: np.ndarray | torch.Tensor,
+    device: str | torch.device | None = None,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    x = frames_np_or_t if torch.is_tensor(frames_np_or_t) else torch.from_numpy(np.ascontiguousarray(frames_np_or_t))
+    if device is not None:
+        x = x.to(device, non_blocking=True)
+    if x.ndim == 3:
+        x = x.unsqueeze(0)
+    if x.ndim != 4:
+        raise ValueError(f"Expected 3D or 4D RGB frames, got shape {tuple(x.shape)}")
+    if x.shape[-1] == 3 and x.shape[1] != 3:
+        x = x.permute(0, 3, 1, 2)
+    elif x.shape[1] != 3:
+        raise ValueError(f"Expected channel dim of size 3 in shape {tuple(x.shape)}")
+    x = x.float() if x.is_floating_point() else x.float().div_(255.0)
+    if tuple(x.shape[-2:]) != (RGB_H, RGB_W):
+        if x.shape[-2] >= RGB_H and x.shape[-1] >= RGB_W:
+            x = F.interpolate(x, size=(RGB_H, RGB_W), mode="area")
+        else:
+            x = F.interpolate(x, size=(RGB_H, RGB_W), mode="bilinear", align_corners=False)
+    if dtype is not None and x.dtype != dtype:
+        x = x.to(dtype)
+    return x.contiguous()
+
+
+def _prep_rgb_small(rgb_small: torch.Tensor | None, b: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if rgb_small is None:
+        return torch.zeros(b, 3, RGB_H, RGB_W, device=device, dtype=dtype)
+    x = rgb_small
+    if x.ndim == 3:
+        x = x.unsqueeze(0)
+    if x.shape[-1] == 3 and x.shape[1] != 3:
+        x = x.permute(0, 3, 1, 2)
+    if x.is_floating_point():
+        x = x.to(device=device, dtype=dtype)
+    else:
+        x = x.to(device=device, non_blocking=True).float().div_(255.0).to(dtype)
+    if tuple(x.shape[-2:]) != (RGB_H, RGB_W):
+        if x.shape[-2] >= RGB_H and x.shape[-1] >= RGB_W:
+            x = F.interpolate(x, size=(RGB_H, RGB_W), mode="area")
+        else:
+            x = F.interpolate(x, size=(RGB_H, RGB_W), mode="bilinear", align_corners=False)
+    return x
 
 
 def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
@@ -136,6 +194,7 @@ class VisualSpatialEncoder(nn.Module):
         self.d_model = cfg.d_model
         self.n_keypoints = cfg.n_keypoints
         self.use_vjepa = bool(cfg.use_vjepa)
+        self.use_rgb_stem = bool(cfg.use_rgb_stem)
 
         self.dino_proj = nn.Sequential(nn.Linear(DINO_DIM, 96), nn.LayerNorm(96), nn.SiLU())
         self.vj_proj = (
@@ -143,7 +202,22 @@ class VisualSpatialEncoder(nn.Module):
             if self.use_vjepa
             else None
         )
-        c_in = 96 + DEPTH_CH + 2 + (32 if self.use_vjepa else 0)
+        self.rgb_stem = (
+            nn.Sequential(
+                nn.Conv2d(3, 24, 3, stride=2, padding=1, bias=False),
+                nn.GroupNorm(6, 24),
+                nn.SiLU(),
+                nn.Conv2d(24, 48, 3, stride=2, padding=1, bias=False),
+                nn.GroupNorm(8, 48),
+                nn.SiLU(),
+                nn.Conv2d(48, 48, 3, padding=1, bias=False),
+                nn.GroupNorm(8, 48),
+                nn.SiLU(),
+            )
+            if self.use_rgb_stem
+            else None
+        )
+        c_in = 96 + DEPTH_CH + 2 + (32 if self.use_vjepa else 0) + (48 if self.use_rgb_stem else 0)
         self.stem = nn.Sequential(nn.Conv2d(c_in, 128, 1, bias=False), nn.GroupNorm(8, 128), nn.SiLU())
         self.res1 = _ResConvBlock(128, groups=8)
         self.res2 = _ResConvBlock(128, groups=8)
@@ -158,7 +232,10 @@ class VisualSpatialEncoder(nn.Module):
         v = torch.linspace(-1.0, 1.0, GRID_H).view(1, 1, GRID_H, 1).expand(1, 1, GRID_H, GRID_W)
         self.register_buffer("coords", torch.cat([u, v], dim=1))
 
-    def forward(self, dino_p: torch.Tensor, depth_map: torch.Tensor, vj_grid: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, vj_grid: torch.Tensor | None = None,
+        rgb_small: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         b = dino_p.shape[0]
         dtype = self.dino_proj[0].weight.dtype
         p_map = self.dino_proj(dino_p.to(dtype)).view(b, GRID_H, GRID_W, 96).permute(0, 3, 1, 2).contiguous()
@@ -171,6 +248,8 @@ class VisualSpatialEncoder(nn.Module):
                 raise ValueError("vj_grid is required when use_vjepa=True")
             vj = F.interpolate(self.vj_proj(vj_grid.to(dtype)), size=(GRID_H, GRID_W), mode="bilinear", align_corners=False)
             parts.append(vj)
+        if self.use_rgb_stem:
+            parts.append(self.rgb_stem(_prep_rgb_small(rgb_small, b, dino_p.device, dtype)))
 
         feat = self.res2(self.res1(self.stem(torch.cat(parts, dim=1))))
         attn = F.softmax(self.kp_conv(feat).flatten(2), dim=-1)
@@ -297,25 +376,63 @@ class TwinQChunkCritic(nn.Module):
         self.gamma = float(cfg.gamma)
         self.chunk_len = int(cfg.chunk_len)
         self.iql_tau = float(cfg.iql_tau)
+        self.critic_ens = int(cfg.critic_ens)
+        self.lcb_beta = float(cfg.critic_lcb_beta)
         in_q, hidden = cfg.d_model + cfg.chunk_flat_dim, max(cfg.d_model, 256)
         self.q1 = _mlp(in_q, hidden, 1)
         self.q2 = _mlp(in_q, hidden, 1)
+        self.q_extra = nn.ModuleList([_mlp(in_q, hidden, 1) for _ in range(self.critic_ens - 2)])
         self.v = _mlp(cfg.d_model, hidden, 1)
         self.q1_tgt = copy.deepcopy(self.q1).requires_grad_(False)
         self.q2_tgt = copy.deepcopy(self.q2).requires_grad_(False)
+        self.q_extra_tgt = nn.ModuleList([copy.deepcopy(q).requires_grad_(False) for q in self.q_extra])
+
+    def _q_heads(self) -> list[nn.Module]:
+        return [self.q1, self.q2, *self.q_extra]
+
+    def _q_tgt_heads(self) -> list[nn.Module]:
+        return [self.q1_tgt, self.q2_tgt, *self.q_extra_tgt]
+
+    def all_q_values(self, h_t: torch.Tensor, chunk_flat: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([h_t, chunk_flat.to(h_t.dtype)], dim=-1)
+        return torch.stack([head(x).squeeze(-1) for head in self._q_heads()], dim=-1)
+
+    @torch.no_grad()
+    def all_q_target_values(self, h_t: torch.Tensor, chunk_flat: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([h_t, chunk_flat.to(h_t.dtype)], dim=-1)
+        return torch.stack([head(x).squeeze(-1) for head in self._q_tgt_heads()], dim=-1)
 
     def q_values(self, h_t: torch.Tensor, chunk_flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.cat([h_t, chunk_flat.to(h_t.dtype)], dim=-1)
         return self.q1(x).squeeze(-1), self.q2(x).squeeze(-1)
 
     def q_min(self, h_t: torch.Tensor, chunk_flat: torch.Tensor) -> torch.Tensor:
-        q1, q2 = self.q_values(h_t, chunk_flat)
-        return torch.minimum(q1, q2)
+        return self.all_q_values(h_t, chunk_flat).amin(dim=-1)
 
     @torch.no_grad()
     def q_target_min(self, h_t: torch.Tensor, chunk_flat: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([h_t, chunk_flat.to(h_t.dtype)], dim=-1)
-        return torch.minimum(self.q1_tgt(x).squeeze(-1), self.q2_tgt(x).squeeze(-1))
+        return self.all_q_target_values(h_t, chunk_flat).amin(dim=-1)
+
+    def q_lcb(self, h_t: torch.Tensor, chunk_flat: torch.Tensor, beta: float | None = None) -> torch.Tensor:
+        b = self.lcb_beta if beta is None else float(beta)
+        q_all = self.all_q_values(h_t, chunk_flat)
+        if self.critic_ens == 2 and b == 0.0:
+            return q_all.amin(dim=-1)
+        return q_all.mean(dim=-1) - b * q_all.std(dim=-1, unbiased=False)
+
+    def cql_ood_loss(
+        self, h_t: torch.Tensor, data_chunk_flat: torch.Tensor, ood_chunk_flat: torch.Tensor, margin: float = 0.1
+    ) -> torch.Tensor:
+        q_data = self.all_q_values(h_t, data_chunk_flat)
+        if ood_chunk_flat.ndim == data_chunk_flat.ndim + 1:
+            m = ood_chunk_flat.shape[-2]
+            h_ood = h_t.unsqueeze(-2).expand(*h_t.shape[:-1], m, h_t.shape[-1])
+            q_ood = self.all_q_values(h_ood, ood_chunk_flat)
+            q_ref = q_data.detach().unsqueeze(-2)
+        else:
+            q_ood = self.all_q_values(h_t, ood_chunk_flat)
+            q_ref = q_data.detach()
+        return F.relu(q_ood - q_ref + float(margin)).mean()
 
     def value(self, h_t: torch.Tensor) -> torch.Tensor:
         return self.v(h_t).squeeze(-1)
@@ -334,22 +451,21 @@ class TwinQChunkCritic(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         disc = (self.gamma ** self.chunk_len) if discount is None else float(discount)
         tau_val = self.iql_tau if tau is None else float(tau)
-        q1, q2 = self.q_values(h_t, chunk_flat)
+        q_all = self.all_q_values(h_t, chunk_flat)
         v = self.value(h_t)
         with torch.no_grad():
             q_tgt = self.q_target_min(h_t, chunk_flat)
             y = reward.to(h_t.dtype) + disc * (1.0 - done.to(h_t.dtype)) * self.value(next_h_t)
-        q_loss = 0.5 * (F.mse_loss(q1, y) + F.mse_loss(q2, y))
+        q_loss = F.mse_loss(q_all, y.unsqueeze(-1).expand_as(q_all))
         v_loss = self.expectile_loss(q_tgt - v, tau=tau_val)
         return q_loss, v_loss
 
     @torch.no_grad()
     def soft_update(self, tau_ema: float = 0.005):
         t = float(tau_ema)
-        for p, pt in zip(self.q1.parameters(), self.q1_tgt.parameters()):
-            pt.lerp_(p, t)
-        for p, pt in zip(self.q2.parameters(), self.q2_tgt.parameters()):
-            pt.lerp_(p, t)
+        for head, tgt in zip(self._q_heads(), self._q_tgt_heads()):
+            for p, pt in zip(head.parameters(), tgt.parameters()):
+                pt.lerp_(p, t)
 
 
 class LatentChunkWorldModel(nn.Module):
@@ -404,18 +520,120 @@ class LatentChunkWorldModel(nn.Module):
         return l_dz + l_r + l_done, {"dz": l_dz.detach(), "r": l_r.detach(), "done": l_done.detach()}
 
 
+class _SpatialJudgeMember(nn.Module):
+    def __init__(self, n_milestones: int = 1):
+        super().__init__()
+        self.dino_p = nn.Linear(DINO_DIM, 32)
+        self.dino_dp = nn.Linear(DINO_DIM, 32, bias=False)
+        self.fine_conv = nn.Conv2d(_JUDGE_FINE_CH, 32, 3, padding=1)
+        self.gn = nn.GroupNorm(8, 64)
+        self.conv_grid = nn.Conv2d(64, 32, 5, stride=4, padding=1)
+        self.fc = nn.Linear(32 * 4 * 5 + 64, 2 * int(n_milestones))
+
+    def forward(self, pf: torch.Tensor, p0f: torch.Tensor, fine_x: torch.Tensor) -> torch.Tensor:
+        b = pf.shape[0]
+        sem = F.linear(pf, self.dino_p.weight + self.dino_dp.weight, self.dino_p.bias) - F.linear(p0f, self.dino_dp.weight)
+        sem = sem.view(b, GRID_H, GRID_W, 32).permute(0, 3, 1, 2).contiguous()
+        fine = self.fine_conv(fine_x)
+        h15 = F.silu(self.gn(torch.cat([sem, fine], dim=1)))
+        hg = self.conv_grid(h15)
+        return self.fc(torch.cat([hg.flatten(1), h15.mean(dim=(2, 3))], dim=-1))
+
+
+def _run_spatial_members(
+    members: nn.ModuleList, pf: torch.Tensor, p0f: torch.Tensor, fine_x: torch.Tensor
+) -> torch.Tensor:
+    k, b = len(members), pf.shape[0]
+    wp = torch.cat([m.dino_p.weight for m in members], dim=0)
+    bp = torch.cat([m.dino_p.bias for m in members], dim=0)
+    wdp = torch.cat([m.dino_dp.weight for m in members], dim=0)
+    sem = F.linear(pf, wp + wdp, bp) - F.linear(p0f, wdp)
+    sem = sem.view(b, GRID_H, GRID_W, k, 32).permute(0, 3, 4, 1, 2).contiguous()
+    fine = F.conv2d(
+        fine_x,
+        torch.cat([m.fine_conv.weight for m in members], dim=0),
+        torch.cat([m.fine_conv.bias for m in members], dim=0),
+        padding=1,
+    ).view(b, k, 32, GRID_H, GRID_W)
+    h15 = torch.cat([sem, fine], dim=2).reshape(b, k * 64, GRID_H, GRID_W)
+    h15 = F.silu(
+        F.group_norm(
+            h15,
+            k * 8,
+            torch.cat([m.gn.weight for m in members], dim=0),
+            torch.cat([m.gn.bias for m in members], dim=0),
+        )
+    )
+    hg = F.conv2d(
+        h15,
+        torch.cat([m.conv_grid.weight for m in members], dim=0),
+        torch.cat([m.conv_grid.bias for m in members], dim=0),
+        stride=4,
+        padding=1,
+        groups=k,
+    )
+    vec = torch.cat([hg.view(b, k, 32 * 4 * 5), h15.view(b, k, 64, -1).mean(dim=-1)], dim=-1)
+    fc_w = torch.stack([m.fc.weight for m in members], dim=0)
+    fc_b = torch.stack([m.fc.bias for m in members], dim=0)
+    return torch.einsum("bki,koi->bko", vec, fc_w) + fc_b
+
+
+def _expand_linear_out(old: nn.Linear, new_out: int, frozen: bool = False) -> nn.Linear:
+    new_lin = nn.Linear(old.in_features, new_out, device=old.weight.device, dtype=old.weight.dtype)
+    with torch.no_grad():
+        new_lin.weight[: old.out_features].copy_(old.weight)
+        new_lin.bias[: old.out_features].copy_(old.bias)
+    if frozen:
+        new_lin.requires_grad_(False)
+    return new_lin
+
+
 class OutcomeJudgeNet(nn.Module):
     def __init__(self, cfg: BrainConfig, prior_scale: float = 1.0):
         super().__init__()
-        self.judge_ens = cfg.judge_ens
+        self.judge_ens = int(cfg.judge_ens)
+        self.spatial_judge = bool(cfg.spatial_judge)
+        self.n_milestones = int(cfg.n_milestones)
         self.prior_scale = float(prior_scale)
         self.raw_dim = 5 * DINO_DIM + 2 * (DEPTH_CH * 12) + 4
 
-        def _head() -> nn.Sequential:
-            return nn.Sequential(nn.Linear(self.raw_dim, 96), nn.LayerNorm(96), nn.SiLU(), nn.Linear(96, 2))
+        if self.spatial_judge:
+            self.heads = nn.ModuleList([_SpatialJudgeMember(self.n_milestones) for _ in range(self.judge_ens)])
+            self.priors = nn.ModuleList(
+                [_SpatialJudgeMember(self.n_milestones).requires_grad_(False) for _ in range(self.judge_ens)]
+            )
+        else:
+            def _head() -> nn.Sequential:
+                return nn.Sequential(
+                    nn.Linear(self.raw_dim, 96), nn.LayerNorm(96), nn.SiLU(), nn.Linear(96, 2 * self.n_milestones)
+                )
 
-        self.heads = nn.ModuleList([_head() for _ in range(cfg.judge_ens)])
-        self.priors = nn.ModuleList([_head().requires_grad_(False) for _ in range(cfg.judge_ens)])
+            self.heads = nn.ModuleList([_head() for _ in range(self.judge_ens)])
+            self.priors = nn.ModuleList([_head().requires_grad_(False) for _ in range(self.judge_ens)])
+
+    def ensure_milestones(self, n_milestones: int) -> int:
+        n = int(n_milestones)
+        if n < 1:
+            raise ValueError(f"n_milestones must be >= 1, got {n}")
+        if n <= self.n_milestones:
+            return self.n_milestones
+        new_out = 2 * n
+        for members, frozen in ((self.heads, False), (self.priors, True)):
+            for m in members:
+                if self.spatial_judge:
+                    m.fc = _expand_linear_out(m.fc, new_out, frozen=frozen)
+                else:
+                    m[-1] = _expand_linear_out(m[-1], new_out, frozen=frozen)
+        self.n_milestones = n
+        return self.n_milestones
+
+    def _check_milestone_idx(self, milestone_idx: int) -> int:
+        idx = int(milestone_idx)
+        if idx < 0:
+            idx += self.n_milestones
+        if not (0 <= idx < self.n_milestones):
+            raise IndexError(f"milestone_idx {milestone_idx} out of range for n_milestones={self.n_milestones}")
+        return idx
 
     def _raw_features(
         self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor
@@ -431,38 +649,132 @@ class OutcomeJudgeNet(nn.Module):
         cos_2x2 = F.adaptive_avg_pool2d(cos_map, (2, 2)).flatten(1)
         return torch.cat([p_cur_2x2, p_diff_mean, d_cur, d_diff, cos_2x2], dim=-1)
 
-    def predict_members(
-        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor
+    def _spatial_features(
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor,
+        rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
+        rgb_small_prev: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = self._raw_features(dino_p, depth_map, dino_p_0, depth_map_0)
-        outs = []
-        for head, prior in zip(self.heads, self.priors):
+        b, device = dino_p.shape[0], dino_p.device
+        dtype = self.heads[0].dino_p.weight.dtype
+        p, p0 = dino_p.to(dtype), dino_p_0.to(dtype)
+        dot = (p * p0).sum(dim=-1)
+        n1 = (p * p).sum(dim=-1).clamp_min(1e-12).sqrt()
+        n2 = (p0 * p0).sum(dim=-1).clamp_min(1e-12).sqrt()
+        cos_map = (dot / (n1 * n2)).view(b, 1, GRID_H, GRID_W)
+
+        d, d0 = depth_map.to(dtype), depth_map_0.to(dtype)
+        rgb = _prep_rgb_small(rgb_small, b, device, dtype)
+        rgb0 = _prep_rgb_small(rgb_small_0, b, device, dtype)
+        rgb_prev = _prep_rgb_small(rgb_small_prev, b, device, dtype)
+        rgb_30 = F.avg_pool2d(rgb, 2)
+        rgb0_30 = F.avg_pool2d(rgb0, 2)
+        rgb_15 = F.avg_pool2d(rgb_30, 2)
+        rgb0_15 = F.avg_pool2d(rgb0_30, 2)
+        rgb_prev_15 = F.avg_pool2d(rgb_prev, 4)
+        rgb_30_sub = F.pixel_unshuffle(rgb_30, 2)
+        rgb0_30_sub = F.pixel_unshuffle(rgb0_30, 2)
+        fine_x = torch.cat(
+            [d, d - d0, cos_map, rgb_15, rgb_15 - rgb0_15, rgb_15 - rgb_prev_15, rgb_30_sub, rgb_30_sub - rgb0_30_sub],
+            dim=1,
+        ).contiguous()
+        return p, p0, fine_x
+
+    def predict_members(
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor,
+        rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
+        rgb_small_prev: torch.Tensor | None = None, milestone_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = dino_p.shape[0]
+        if self.spatial_judge:
+            pf, p0f, fine_x = self._spatial_features(
+                dino_p, depth_map, dino_p_0, depth_map_0, rgb_small, rgb_small_0, rgb_small_prev
+            )
+            h_out = _run_spatial_members(self.heads, pf, p0f, fine_x)
             with torch.no_grad():
-                p_out = prior(x)
-            outs.append(head(x) + self.prior_scale * p_out)
-        stacked = torch.stack(outs, dim=1)
+                p_out = _run_spatial_members(self.priors, pf, p0f, fine_x)
+            stacked = (h_out + self.prior_scale * p_out).view(b, self.judge_ens, self.n_milestones, 2)
+        else:
+            x = self._raw_features(dino_p, depth_map, dino_p_0, depth_map_0)
+            outs = []
+            for head, prior in zip(self.heads, self.priors):
+                with torch.no_grad():
+                    p_out = prior(x)
+                outs.append(head(x) + self.prior_scale * p_out)
+            stacked = torch.stack(outs, dim=1).view(b, self.judge_ens, self.n_milestones, 2)
         succ_logits = stacked[..., 0]
-        return succ_logits, torch.sigmoid(succ_logits), stacked[..., 1]
+        prog = stacked[..., 1]
+        if milestone_idx is not None:
+            m = self._check_milestone_idx(milestone_idx)
+            succ_logits = succ_logits[:, :, m]
+            prog = prog[:, :, m]
+        return succ_logits, torch.sigmoid(succ_logits), prog
+
+    def predict_all_milestones(
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor,
+        rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
+        rgb_small_prev: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, p_succ, prog = self.predict_members(
+            dino_p, depth_map, dino_p_0, depth_map_0,
+            rgb_small=rgb_small, rgb_small_0=rgb_small_0, rgb_small_prev=rgb_small_prev,
+        )
+        return p_succ.mean(dim=1), p_succ.std(dim=1, unbiased=False), prog.mean(dim=1), prog.std(dim=1, unbiased=False)
 
     def forward(
-        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor,
+        rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
+        rgb_small_prev: torch.Tensor | None = None, milestone_idx: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        _, p_succ, prog = self.predict_members(dino_p, depth_map, dino_p_0, depth_map_0)
-        return p_succ.mean(dim=-1), p_succ.std(dim=-1, unbiased=False), prog.mean(dim=-1), prog.std(dim=-1, unbiased=False)
+        m = self._check_milestone_idx(milestone_idx)
+        p_sm, p_ss, prog_m, prog_s = self.predict_all_milestones(
+            dino_p, depth_map, dino_p_0, depth_map_0,
+            rgb_small=rgb_small, rgb_small_0=rgb_small_0, rgb_small_prev=rgb_small_prev,
+        )
+        return p_sm[:, m], p_ss[:, m], prog_m[:, m], prog_s[:, m]
 
     def loss(
         self, dino_p: torch.Tensor, depth_map: torch.Tensor, dino_p_0: torch.Tensor, depth_map_0: torch.Tensor,
         target_succ: torch.Tensor, target_prog: torch.Tensor, boot_mask: torch.Tensor | None = None,
+        rgb_small: torch.Tensor | None = None, rgb_small_0: torch.Tensor | None = None,
+        rgb_small_prev: torch.Tensor | None = None, milestone_idx: int | None = 0,
+        milestone_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        succ_logits, _, prog = self.predict_members(dino_p, depth_map, dino_p_0, depth_map_0)
-        t_succ = target_succ.to(succ_logits.dtype).unsqueeze(1).expand_as(succ_logits)
-        t_prog = target_prog.to(prog.dtype).unsqueeze(1).expand_as(prog)
+        succ_logits, _, prog = self.predict_members(
+            dino_p, depth_map, dino_p_0, depth_map_0,
+            rgb_small=rgb_small, rgb_small_0=rgb_small_0, rgb_small_prev=rgb_small_prev,
+            milestone_idx=milestone_idx,
+        )
+        if milestone_idx is not None:
+            t_succ = target_succ.to(succ_logits.dtype).unsqueeze(1).expand_as(succ_logits)
+            t_prog = target_prog.to(prog.dtype).unsqueeze(1).expand_as(prog)
+            l_succ = F.binary_cross_entropy_with_logits(succ_logits, t_succ, reduction="none")
+            l_prog = F.mse_loss(prog, t_prog, reduction="none")
+            if boot_mask is not None:
+                m = boot_mask.to(succ_logits.dtype)
+                denom = m.sum().clamp_min(1.0)
+                l_succ, l_prog = (l_succ * m).sum() / denom, (l_prog * m).sum() / denom
+            else:
+                l_succ, l_prog = l_succ.mean(), l_prog.mean()
+            return l_succ + l_prog, {"succ": l_succ.detach(), "prog": l_prog.detach()}
+
+        ts = target_succ.unsqueeze(-1) if target_succ.ndim == 1 else target_succ
+        tp = target_prog.unsqueeze(-1) if target_prog.ndim == 1 else target_prog
+        t_succ = ts.to(succ_logits.dtype).unsqueeze(1).expand_as(succ_logits)
+        t_prog = tp.to(prog.dtype).unsqueeze(1).expand_as(prog)
         l_succ = F.binary_cross_entropy_with_logits(succ_logits, t_succ, reduction="none")
         l_prog = F.mse_loss(prog, t_prog, reduction="none")
+        w = None
         if boot_mask is not None:
-            m = boot_mask.to(succ_logits.dtype)
-            denom = m.sum().clamp_min(1.0)
-            l_succ, l_prog = (l_succ * m).sum() / denom, (l_prog * m).sum() / denom
+            bm = boot_mask.to(succ_logits.dtype)
+            w = bm.unsqueeze(-1) if bm.ndim == 2 else bm
+        if milestone_mask is not None:
+            mm = milestone_mask.to(succ_logits.dtype)
+            mm = mm.view(1, 1, -1) if mm.ndim == 1 else mm.unsqueeze(1)
+            w = mm if w is None else (w * mm)
+        if w is not None:
+            w = w.expand_as(l_succ)
+            denom = w.sum().clamp_min(1.0)
+            l_succ, l_prog = (l_succ * w).sum() / denom, (l_prog * w).sum() / denom
         else:
             l_succ, l_prog = l_succ.mean(), l_prog.mean()
         return l_succ + l_prog, {"succ": l_succ.detach(), "prog": l_prog.detach()}
@@ -479,25 +791,42 @@ class VisuoMotorBrain(nn.Module):
         self.world_model = LatentChunkWorldModel(cfg)
         self.judge = OutcomeJudgeNet(cfg)
 
-    def encode_obs(self, dino_p: torch.Tensor, depth_map: torch.Tensor, vj_grid: torch.Tensor | None = None) -> torch.Tensor:
-        return self.vis_enc(dino_p, depth_map, vj_grid)
+    def encode_obs(
+        self, dino_p: torch.Tensor, depth_map: torch.Tensor, vj_grid: torch.Tensor | None = None,
+        rgb_small: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.vis_enc(dino_p, depth_map, vj_grid, rgb_small)
 
     def encode_history(self, z_seq: torch.Tensor, prev_act_seq: torch.Tensor) -> torch.Tensor:
         return self.hist_enc(z_seq, prev_act_seq)
 
     def encode_sequence(
         self, dino_p_seq: torch.Tensor, depth_map_seq: torch.Tensor, prev_act_seq: torch.Tensor,
-        vj_grid_seq: torch.Tensor | None = None,
+        vj_grid_seq: torch.Tensor | None = None, rgb_small: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         b, h = dino_p_seq.shape[:2]
         vj_flat = None if vj_grid_seq is None else vj_grid_seq.reshape(b * h, *vj_grid_seq.shape[2:])
+        if rgb_small is None:
+            rgb_flat = None
+        elif rgb_small.ndim == 5:
+            rgb_flat = rgb_small.reshape(b * h, *rgb_small.shape[2:])
+        elif rgb_small.ndim == 4:
+            rgb_flat = rgb_small.unsqueeze(1).expand(b, h, *rgb_small.shape[1:]).reshape(b * h, *rgb_small.shape[1:])
+        else:
+            raise ValueError(f"Expected 4D or 5D rgb_small, got shape {tuple(rgb_small.shape)}")
         z_flat = self.vis_enc(
             dino_p_seq.reshape(b * h, *dino_p_seq.shape[2:]),
             depth_map_seq.reshape(b * h, *depth_map_seq.shape[2:]),
             vj_flat,
+            rgb_flat,
         )
         z_seq = z_flat.view(b, h, self.cfg.d_model)
         return z_seq, self.hist_enc(z_seq, prev_act_seq)
+
+    def ensure_milestones(self, n_milestones: int) -> int:
+        n = self.judge.ensure_milestones(n_milestones)
+        self.cfg.n_milestones = n
+        return n
 
     def select_best_chunk(
         self, h_t: torch.Tensor, M: int | None = None, use_critic: bool = True, use_wm_lookahead: bool = False,
@@ -515,7 +844,7 @@ class VisuoMotorBrain(nn.Module):
 
         chunk_flat = torch.cat([cont_c, btn_b], dim=-1).reshape(b, n_cand, self.cfg.chunk_flat_dim)
         h_exp = h_t.unsqueeze(1).expand(b, n_cand, self.cfg.d_model)
-        q_score = self.critic.q_min(h_exp, chunk_flat) if use_critic else None
+        q_score = self.critic.q_lcb(h_exp, chunk_flat) if use_critic else None
         if use_wm_lookahead:
             z_exp = None if z_t is None else z_t.unsqueeze(1).expand(b, n_cand, self.cfg.d_model)
             z_next, r_mean, _, p_done, dz_std = self.world_model.predict(h_exp, chunk_flat, z_t=z_exp)
@@ -542,7 +871,12 @@ class VisuoMotorBrain(nn.Module):
     @classmethod
     def load(cls, path: str | Path, device: str | torch.device = "cpu") -> VisuoMotorBrain:
         ckpt = torch.load(path, map_location=device, weights_only=True)
-        brain = cls(BrainConfig(**ckpt["cfg"])).to(device)
+        cfg_dict = dict(ckpt["cfg"])
+        cfg_dict.setdefault("use_rgb_stem", False)
+        cfg_dict.setdefault("critic_ens", 2)
+        cfg_dict.setdefault("spatial_judge", False)
+        cfg_dict.setdefault("n_milestones", 1)
+        brain = cls(BrainConfig(**cfg_dict)).to(device)
         brain.load_state_dict(ckpt["state_dict"], strict=True)
         return brain
 
@@ -607,7 +941,10 @@ class VisuoMotorArm:
         is_first = first_np | (~self.initialized)
 
         eye_out = self.eye.step(frames, first=is_first)
-        z_t = self.brain.encode_obs(eye_out["p"], eye_out["depth_map"], eye_out["vj_grid"] if self.cfg.use_vjepa else None)
+        rgb_small = extract_rgb_small(frames, device=self.device, dtype=torch.float32) if self.cfg.use_rgb_stem else None
+        z_t = self.brain.encode_obs(
+            eye_out["p"], eye_out["depth_map"], eye_out["vj_grid"] if self.cfg.use_vjepa else None, rgb_small=rgb_small
+        )
         self.last_eye, self.last_z = eye_out, z_t
 
         if not is_first.all():

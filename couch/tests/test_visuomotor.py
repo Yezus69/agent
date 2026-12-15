@@ -9,12 +9,16 @@ from couch.brain.visuomotor import (
     DINO_DIM,
     GRID_H,
     GRID_W,
+    RGB_H,
+    RGB_W,
     VJEPA_DIM,
     BrainConfig,
     FlowChunkPolicy,
     TwinQChunkCritic,
     VisuoMotorArm,
     VisuoMotorBrain,
+    _run_spatial_members,
+    extract_rgb_small,
 )
 
 
@@ -143,6 +147,7 @@ def test_zero_grad_regression_all_submodules(cfg: BrainConfig):
     dino_seq = torch.randn(b, h, GRID_H * GRID_W, DINO_DIM).half()
     dep_seq = torch.randn(b, h, DEPTH_CH, GRID_H, GRID_W).half()
     vj_seq = torch.randn(b, h, VJEPA_DIM, 8, 8).half() if cfg.use_vjepa else None
+    rgb_seq = torch.rand(b, h, 3, RGB_H, RGB_W) if cfg.use_rgb_stem else None
     prev_act = torch.randn(b, h, cfg.act_dim)
     tgt_cont = torch.empty(b, c, cfg.cont_dim).uniform_(-1.0, 1.0)
     tgt_btn = torch.randint(0, 2, (b, c, cfg.btn_dim)).float()
@@ -155,7 +160,7 @@ def test_zero_grad_regression_all_submodules(cfg: BrainConfig):
 
     # 1. Policy step -> VisualSpatialEncoder + CausalHistoryEncoder + FlowChunkPolicy
     brain.zero_grad(set_to_none=True)
-    _, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq)
+    _, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq, rgb_small=rgb_seq)
     l_pol = brain.policy.flow_loss(h_t, tgt_cont, weights) + brain.policy.btn_loss(h_t, tgt_cont, tgt_btn, weights)
     l_pol.backward()
     covered |= _assert_all_grads_nonzero(brain.vis_enc, "policy->vis_enc")
@@ -164,7 +169,7 @@ def test_zero_grad_regression_all_submodules(cfg: BrainConfig):
 
     # 2. Critic step -> VisualSpatialEncoder + CausalHistoryEncoder + TwinQChunkCritic
     brain.zero_grad(set_to_none=True)
-    _, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq)
+    _, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq, rgb_small=rgb_seq)
     next_h_t = torch.randn(b, cfg.d_model)
     l_q, l_v = brain.critic.iql_losses(h_t, chunk_flat, reward, next_h_t, done)
     (l_q + l_v).backward()
@@ -173,10 +178,11 @@ def test_zero_grad_regression_all_submodules(cfg: BrainConfig):
     covered |= _assert_all_grads_nonzero(brain.critic, "critic->critic")
     assert all(p.grad is None for p in brain.critic.q1_tgt.parameters())
     assert all(p.grad is None for p in brain.critic.q2_tgt.parameters())
+    assert all(p.grad is None for p in brain.critic.q_extra_tgt.parameters())
 
     # 3. World Model step -> VisualSpatialEncoder + CausalHistoryEncoder + LatentChunkWorldModel
     brain.zero_grad(set_to_none=True)
-    z_seq, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq)
+    z_seq, h_t = brain.encode_sequence(dino_seq, dep_seq, prev_act, vj_seq, rgb_small=rgb_seq)
     z_next = torch.randn(b, cfg.d_model)
     l_wm, _ = brain.world_model.loss(h_t, chunk_flat, z_seq[:, -1], z_next, reward, done)
     l_wm.backward()
@@ -187,7 +193,14 @@ def test_zero_grad_regression_all_submodules(cfg: BrainConfig):
     # 4. OutcomeJudgeNet step -> judge.heads (priors stay frozen)
     brain.zero_grad(set_to_none=True)
     dino_p0, dep0, _ = _fake_obs(b, seed=99)
-    l_j, _ = brain.judge.loss(dino_seq[:, -1], dep_seq[:, -1], dino_p0, dep0, torch.tensor([0.0, 1.0, 0.5]), torch.tensor([0.1, 0.9, 0.4]))
+    rgb_cur = torch.rand(b, 3, RGB_H, RGB_W)
+    rgb_0 = torch.rand(b, 3, RGB_H, RGB_W)
+    rgb_prev = torch.rand(b, 3, RGB_H, RGB_W)
+    l_j, _ = brain.judge.loss(
+        dino_seq[:, -1], dep_seq[:, -1], dino_p0, dep0,
+        torch.tensor([0.0, 1.0, 0.5]), torch.tensor([0.1, 0.9, 0.4]),
+        rgb_small=rgb_cur, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev,
+    )
     l_j.backward()
     covered |= _assert_all_grads_nonzero(brain.judge, "judge->judge")
     assert all(p.grad is None for p in brain.judge.priors.parameters())
@@ -428,3 +441,237 @@ def test_real_gpu_tri_eye_visuomotor_arm_latency():
     assert p50 < 20.0, f"Median latency {p50:.2f}ms >= 20ms"
     assert p95 < 30.0, f"p95 latency {p95:.2f}ms >= 30ms"
     assert p50_e1 < 20.0 and p95_e1 < 30.0
+
+
+def test_v2_rgb_stem_ensemble_critic_and_multimilestone_judge():
+    with pytest.raises(ValueError):
+        BrainConfig(cont_dim=2, critic_ens=1)
+    with pytest.raises(ValueError):
+        BrainConfig(cont_dim=2, n_milestones=0)
+
+    # extract_rgb_small handles single HWC uint8, batched HWC uint8, CHW float, and upscaling
+    raw_u8 = np.full((240, 320, 3), 255, dtype=np.uint8)
+    s1 = extract_rgb_small(raw_u8)
+    assert s1.shape == (1, 3, RGB_H, RGB_W) and s1.dtype == torch.float32
+    assert torch.allclose(s1, torch.ones_like(s1))
+    sb = extract_rgb_small(np.zeros((4, 240, 320, 3), dtype=np.uint8))
+    assert sb.shape == (4, 3, RGB_H, RGB_W) and float(sb.abs().max()) == 0.0
+    sc = extract_rgb_small(torch.rand(3, 3, 30, 40))
+    assert sc.shape == (3, 3, RGB_H, RGB_W) and float(sc.min()) >= 0.0 and float(sc.max()) <= 1.0
+
+    torch.manual_seed(17)
+    cfg = BrainConfig(
+        cont_dim=4, btn_dim=3, use_rgb_stem=True, critic_ens=4, critic_lcb_beta=1.5, spatial_judge=True, n_milestones=3
+    )
+    brain = VisuoMotorBrain(cfg)
+    b, h, c, m = 3, cfg.hist_len, cfg.chunk_len, 5
+
+    dino_p, depth_map, _ = _fake_obs(b, seed=21)
+    rgb_u8 = torch.randint(0, 256, (b, 3, RGB_H, RGB_W), dtype=torch.uint8)
+    rgb_f = rgb_u8.float() / 255.0
+    with torch.no_grad():
+        z_u8 = brain.encode_obs(dino_p, depth_map, rgb_small=rgb_u8)
+        z_f = brain.encode_obs(dino_p, depth_map, rgb_small=rgb_f)
+        z_none = brain.encode_obs(dino_p, depth_map, rgb_small=None)
+    assert torch.allclose(z_u8, z_f, atol=1e-6)
+    assert not torch.allclose(z_f, z_none)
+
+    # Ensemble critic: shapes, LCB formula, K=2 beta=0 fallback, CQL OOD loss, and all-head EMA update
+    assert len(brain.critic.q_extra) == 2 and len(brain.critic.q_extra_tgt) == 2
+    h_t = torch.randn(b, cfg.d_model)
+    data_chunk = torch.randn(b, cfg.chunk_flat_dim)
+    ood_chunk = torch.randn(b, cfg.chunk_flat_dim)
+    ood_multi = torch.randn(b, m, cfg.chunk_flat_dim)
+    q_all = brain.critic.all_q_values(h_t, data_chunk)
+    q_tgt_all = brain.critic.all_q_target_values(h_t, data_chunk)
+    assert q_all.shape == (b, 4) and q_tgt_all.shape == (b, 4)
+    lcb = brain.critic.q_lcb(h_t, data_chunk)
+    expected_lcb = q_all.mean(dim=-1) - 1.5 * q_all.std(dim=-1, unbiased=False)
+    assert torch.allclose(lcb, expected_lcb, atol=1e-6)
+
+    c2 = TwinQChunkCritic(BrainConfig(cont_dim=4, btn_dim=3, critic_ens=2, critic_lcb_beta=0.0))
+    assert len(c2.q_extra) == 0 and len(c2.q_extra_tgt) == 0
+    assert torch.equal(c2.q_lcb(h_t, data_chunk), c2.q_min(h_t, data_chunk))
+
+    cql1 = brain.critic.cql_ood_loss(h_t, data_chunk, ood_chunk, margin=0.2)
+    cqlm = brain.critic.cql_ood_loss(h_t, data_chunk, ood_multi, margin=0.2)
+    assert float(cql1.detach()) >= 0.0 and float(cqlm.detach()) >= 0.0
+    # Verify CQL pushes OOD Q-values down relative to data Q-values
+    with torch.no_grad():
+        q_ood_before = brain.critic.all_q_values(h_t, ood_chunk).mean().item()
+    opt_c = torch.optim.Adam(brain.critic.parameters(), lr=5e-3)
+    for _ in range(15):
+        opt_c.zero_grad(set_to_none=True)
+        brain.critic.cql_ood_loss(h_t, data_chunk, ood_chunk, margin=0.5).backward()
+        opt_c.step()
+    with torch.no_grad():
+        q_ood_after = brain.critic.all_q_values(h_t, ood_chunk).mean().item()
+    assert q_ood_after < q_ood_before - 0.1
+
+    extra_before = [p.clone() for p in brain.critic.q_extra_tgt.parameters()]
+    brain.critic.soft_update(tau_ema=0.2)
+    assert all(not p.requires_grad for p in brain.critic.q_extra_tgt.parameters())
+    assert any(not torch.equal(a, b_) for a, b_ in zip(extra_before, brain.critic.q_extra_tgt.parameters()))
+
+    # Multi-milestone spatial judge shapes, batched==seq equivalence, and ensure_milestones preservation
+    dino_p0, dep0, _ = _fake_obs(b, seed=22)
+    rgb_0 = torch.rand(b, 3, RGB_H, RGB_W)
+    rgb_prev = torch.rand(b, 3, RGB_H, RGB_W)
+    with torch.no_grad():
+        pf, p0f, fx = brain.judge._spatial_features(dino_p, depth_map, dino_p0, dep0, rgb_f, rgb_0, rgb_prev)
+        batched = _run_spatial_members(brain.judge.heads, pf, p0f, fx)
+        seq = torch.stack([head(pf, p0f, fx) for head in brain.judge.heads], dim=1)
+        assert torch.allclose(batched, seq, atol=1e-4)
+
+        all_ps, all_pss, all_pm, all_pms = brain.judge.predict_all_milestones(
+            dino_p, depth_map, dino_p0, dep0, rgb_small=rgb_f, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev
+        )
+        assert all_ps.shape == (b, 3) and all_pss.shape == (b, 3) and all_pm.shape == (b, 3) and all_pms.shape == (b, 3)
+        for mi in range(3):
+            ps_i, pss_i, pm_i, pms_i = brain.judge(
+                dino_p, depth_map, dino_p0, dep0,
+                rgb_small=rgb_f, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev, milestone_idx=mi,
+            )
+            assert torch.equal(ps_i, all_ps[:, mi]) and torch.equal(pm_i, all_pm[:, mi])
+
+    # Full zero-grad check across ALL trainable submodules including all 4 critics & all 3 milestones
+    dino_seq = torch.randn(b, h, GRID_H * GRID_W, DINO_DIM).half()
+    dep_seq = torch.randn(b, h, DEPTH_CH, GRID_H, GRID_W).half()
+    rgb_seq = torch.rand(b, h, 3, RGB_H, RGB_W)
+    prev_act = torch.randn(b, h, cfg.act_dim)
+    tgt_cont = torch.empty(b, c, cfg.cont_dim).uniform_(-1.0, 1.0)
+    tgt_btn = torch.randint(0, 2, (b, c, cfg.btn_dim)).float()
+    chunk_flat = torch.cat([tgt_cont, tgt_btn], dim=-1).reshape(b, cfg.chunk_flat_dim)
+    reward = torch.randn(b)
+    done = torch.tensor([0.0, 1.0, 0.0])
+
+    covered: set[int] = set()
+    brain.zero_grad(set_to_none=True)
+    _, h_pol = brain.encode_sequence(dino_seq, dep_seq, prev_act, rgb_small=rgb_seq)
+    (brain.policy.flow_loss(h_pol, tgt_cont) + brain.policy.btn_loss(h_pol, tgt_cont, tgt_btn)).backward()
+    covered |= _assert_all_grads_nonzero(brain.vis_enc, "v2:policy->vis_enc")
+    covered |= _assert_all_grads_nonzero(brain.hist_enc, "v2:policy->hist_enc")
+    covered |= _assert_all_grads_nonzero(brain.policy, "v2:policy->policy")
+
+    brain.zero_grad(set_to_none=True)
+    _, h_cr = brain.encode_sequence(dino_seq, dep_seq, prev_act, rgb_small=rgb_seq)
+    l_q, l_v = brain.critic.iql_losses(h_cr, chunk_flat, reward, torch.randn(b, cfg.d_model), done)
+    (l_q + l_v + 0.1 * brain.critic.cql_ood_loss(h_cr, chunk_flat, ood_chunk)).backward()
+    covered |= _assert_all_grads_nonzero(brain.critic, "v2:critic->critic")
+
+    brain.zero_grad(set_to_none=True)
+    z_seq, h_wm = brain.encode_sequence(dino_seq, dep_seq, prev_act, rgb_small=rgb_seq)
+    l_wm, _ = brain.world_model.loss(h_wm, chunk_flat, z_seq[:, -1], torch.randn(b, cfg.d_model), reward, done)
+    l_wm.backward()
+    covered |= _assert_all_grads_nonzero(brain.world_model, "v2:wm->world_model")
+
+    brain.zero_grad(set_to_none=True)
+    t_succ_all = torch.tensor([[1.0, 0.0, 0.5], [0.0, 1.0, 1.0], [1.0, 1.0, 0.0]])
+    t_prog_all = torch.tensor([[0.9, 0.2, 0.5], [0.1, 0.8, 0.9], [0.8, 0.9, 0.3]])
+    m_mask = torch.ones(b, 3)
+    l_j, _ = brain.judge.loss(
+        dino_p, depth_map, dino_p0, dep0, t_succ_all, t_prog_all,
+        rgb_small=rgb_f, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev,
+        milestone_idx=None, milestone_mask=m_mask,
+    )
+    l_j.backward()
+    covered |= _assert_all_grads_nonzero(brain.judge, "v2:judge->judge")
+    assert all(p.grad is None for p in brain.judge.priors.parameters())
+    assert covered == {id(p) for p in brain.parameters() if p.requires_grad}
+
+    # ensure_milestones preserves existing milestones bit-exact and expands head cleanly
+    with torch.no_grad():
+        before_all = brain.judge.predict_all_milestones(
+            dino_p, depth_map, dino_p0, dep0, rgb_small=rgb_f, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev
+        )
+    brain.ensure_milestones(5)
+    assert brain.cfg.n_milestones == 5 and brain.judge.n_milestones == 5
+    assert all(not p.requires_grad for p in brain.judge.priors.parameters())
+    with torch.no_grad():
+        after_all = brain.judge.predict_all_milestones(
+            dino_p, depth_map, dino_p0, dep0, rgb_small=rgb_f, rgb_small_0=rgb_0, rgb_small_prev=rgb_prev
+        )
+    for prev_t, new_t in zip(before_all, after_all):
+        assert new_t.shape == (b, 5)
+        assert torch.allclose(new_t[:, :3], prev_t, atol=1e-6)
+
+
+def test_spatial_judge_localized_two_patch_shift_precision():
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    def _make_batch(n: int, gen: torch.Generator):
+        rgb0 = torch.full((n, 3, RGB_H, RGB_W), 0.2, device=device)
+        rgb = rgb0.clone()
+        p_t = torch.zeros(n, GRID_H * GRID_W, DINO_DIM, device=device, dtype=torch.float16)
+        p0 = torch.zeros_like(p_t)
+        d_t = torch.zeros(n, DEPTH_CH, GRID_H, GRID_W, device=device, dtype=torch.float16)
+        y = torch.randint(0, 2, (n,), generator=gen).to(device).float()
+        cys = torch.randint(12, 44, (n,), generator=gen).tolist()
+        cxs = torch.randint(12, 60, (n,), generator=gen).tolist()
+        for i in range(n):
+            cy, cx = cys[i], cxs[i]
+            rgb0[i, 2, cy - 4 : cy + 4, cx - 4 : cx + 4] = 0.9
+            rgb[i, 2, cy - 4 : cy + 4, cx - 4 : cx + 4] = 0.9
+            ox = 0 if float(y[i]) > 0.5 else 8  # 0px (inside) vs 8px = 2 patches (rim miss)
+            rgb[i, 0, cy - 2 : cy + 2, cx + ox - 2 : cx + ox + 2] = 0.95
+            p_t[i, (cy // 4) * GRID_W + (cx // 4), :32] = 1.0
+            p_t[i, (cy // 4) * GRID_W + ((cx + ox) // 4), 32:64] = 1.0
+        return p_t, d_t, p0, rgb, rgb0, y
+
+    def _train_and_eval(spatial: bool) -> float:
+        torch.manual_seed(0)
+        g_tr = torch.Generator().manual_seed(101)
+        g_ev = torch.Generator().manual_seed(202)
+        judge = VisuoMotorBrain(BrainConfig(cont_dim=4, btn_dim=0, spatial_judge=spatial)).judge.to(device)
+        opt = torch.optim.Adam(judge.heads.parameters(), lr=2e-3)
+        for _ in range(90):
+            pt, dt, p0, rgb, rgb0, y = _make_batch(32, g_tr)
+            opt.zero_grad(set_to_none=True)
+            loss, _ = judge.loss(pt, dt, p0, dt, y, y, rgb_small=rgb, rgb_small_0=rgb0, rgb_small_prev=rgb0)
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            pt, dt, p0, rgb, rgb0, y = _make_batch(256, g_ev)
+            p_succ, _, _, _ = judge(pt, dt, p0, dt, rgb_small=rgb, rgb_small_0=rgb0, rgb_small_prev=rgb0)
+            return float(((p_succ > 0.5).float() == y).float().mean())
+
+    spatial_acc = _train_and_eval(spatial=True)
+    legacy_acc = _train_and_eval(spatial=False)
+    assert spatial_acc > 0.95, f"Spatial judge failed 2-patch localized shift: acc={spatial_acc:.3f}"
+    assert spatial_acc > legacy_acc + 0.25, f"Spatial ({spatial_acc:.3f}) did not clearly beat legacy 2x2 pool ({legacy_acc:.3f})"
+
+
+def test_v1_checkpoint_backwards_compatible_load(tmp_path):
+    torch.manual_seed(321)
+    v1_cfg = BrainConfig(
+        cont_dim=2, btn_dim=7, use_vjepa=False,
+        use_rgb_stem=False, critic_ens=2, spatial_judge=False, n_milestones=1,
+    )
+    brain = VisuoMotorBrain(v1_cfg).eval()
+    v1_cfg_dict = {
+        k: v
+        for k, v in brain.cfg.__dict__.items()
+        if k not in {"use_rgb_stem", "critic_ens", "critic_lcb_beta", "spatial_judge", "n_milestones"}
+    }
+    ckpt_path = tmp_path / "v1_brain.pt"
+    torch.save({"cfg": v1_cfg_dict, "state_dict": brain.state_dict()}, ckpt_path)
+
+    loaded = VisuoMotorBrain.load(ckpt_path, device="cpu").eval()
+    assert loaded.cfg.use_rgb_stem is False
+    assert loaded.cfg.critic_ens == 2
+    assert loaded.cfg.spatial_judge is False
+    assert loaded.cfg.n_milestones == 1
+    assert loaded.vis_enc.rgb_stem is None
+    assert len(loaded.critic.q_extra) == 0 and len(loaded.critic.q_extra_tgt) == 0
+
+    sd1, sd2 = brain.state_dict(), loaded.state_dict()
+    assert sd1.keys() == sd2.keys()
+    for k in sd1:
+        assert torch.equal(sd1[k], sd2[k]), f"v1 state_dict mismatch at {k}"
+
+    dino_p, dep, _ = _fake_obs(2, seed=31)
+    dino_p0, dep0, _ = _fake_obs(2, seed=32)
+    with torch.no_grad():
+        assert torch.equal(brain.encode_obs(dino_p, dep), loaded.encode_obs(dino_p, dep))
+        for a, b_ in zip(brain.judge(dino_p, dep, dino_p0, dep0), loaded.judge(dino_p, dep, dino_p0, dep0)):
+            assert torch.equal(a, b_)

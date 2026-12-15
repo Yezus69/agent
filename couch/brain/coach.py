@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 DEFAULT_CLAUDE_BIN = "/home/yezus/.local/bin/claude"
 VALID_MODELS = ("sonnet", "haiku")
-VALID_KINDS = ("servo", "judge", "calibrate", "diagnose")
+VALID_KINDS = ("servo", "judge", "calibrate", "diagnose", "milestone")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _FONT_CANDIDATES = (
@@ -57,6 +57,20 @@ _DIAGNOSE_SYSTEM = (
     "in a 3D environment against a manual-style brief. Always inspect every referenced image "
     "with the Read tool first. Identify the primary visible physical cause of failure and give "
     "one concise, actionable strategy adjustment for the next attempt. "
+    "Reply ONLY with one valid raw JSON object matching the requested schema."
+)
+
+_MILESTONE_SYSTEM = (
+    "You are a curriculum planner proposing the single next visually verifiable milestone "
+    "for an embodied agent operating from raw RGB frames and a manual-style brief. "
+    "Always inspect every referenced frontier contact sheet with the Read tool first. "
+    "Compare what the agent currently sees and reaches at its frontier against the ultimate "
+    "objective in the brief and any already-completed milestones. "
+    "If the ultimate objective is directly achievable from the current frontier within one "
+    "short episode (~15-35 seconds), set is_final_goal=true; otherwise propose the single "
+    "next concrete, binary sub-milestone reachable within one short episode (is_final_goal=false). "
+    "Write strict visual success_criteria verifiable solely from a chronological contact sheet, "
+    "distinguishing genuine completion from partial approaches, stalls, or near-misses. "
     "Reply ONLY with one valid raw JSON object matching the requested schema."
 )
 
@@ -372,6 +386,46 @@ def sanitize_judgment(raw: dict[str, Any], num_panels: int) -> dict[str, Any]:
         "milestone": str(raw.get("milestone", "")).strip(),
         "reason": str(raw.get("reason", "")).strip(),
     }
+
+
+def sanitize_milestone(raw: dict[str, Any], fallback_brief: str = "") -> dict[str, Any]:
+    is_final_goal = _to_bool(raw.get("is_final_goal", False), False)
+    raw_name = "" if raw.get("name") is None else str(raw.get("name"))
+    name = re.sub(r"[^a-z0-9]+", "_", raw_name.strip().lower()).strip("_")[:64].strip("_")
+    if not name:
+        name = "final_goal" if is_final_goal else "milestone"
+
+    raw_obj = "" if raw.get("objective") is None else str(raw.get("objective"))
+    objective = raw_obj.strip() or fallback_brief.strip() or "Achieve the objective described in the brief."
+
+    raw_sc = "" if raw.get("success_criteria") is None else str(raw.get("success_criteria"))
+    success_criteria = raw_sc.strip() or (
+        f"Clear chronological visual confirmation that this objective is completed: {objective}"
+    )
+
+    raw_reason = "" if raw.get("reason") is None else str(raw.get("reason"))
+    reason = raw_reason.strip()
+
+    return {
+        "name": name,
+        "objective": objective,
+        "success_criteria": success_criteria,
+        "is_final_goal": is_final_goal,
+        "reason": reason,
+    }
+
+
+def format_milestone_brief(base_brief: str, milestone: dict[str, Any]) -> str:
+    m = sanitize_milestone(milestone, fallback_brief=base_brief)
+    header = "FINAL GOAL" if m["is_final_goal"] else "ACTIVE MILESTONE"
+    parts = [
+        f"{header} ({m['name']}):\n{m['objective']}",
+        f"SUCCESS CRITERIA:\n{m['success_criteria']}",
+    ]
+    manual = base_brief.strip()
+    if manual:
+        parts.append(f"MANUAL CONTEXT (controls, rules, and ultimate goal):\n{manual}")
+    return "\n\n".join(parts)
 
 
 def _slug(val: Any) -> str:
@@ -762,6 +816,7 @@ class FrontierCoach:
         ticks: Sequence[int],
         brief: str,
         num_frames: int = 8,
+        success_criteria: str = "",
         *,
         episode_id: int | str = 0,
         domain: str | None = None,
@@ -779,11 +834,21 @@ class FrontierCoach:
         sheet_path = self.io_dir / f"judge_ep{_slug(episode_id)}_{self._next_seq():04d}.png"
         make_contact_sheet(sel, labels, sheet_path, cols=min(4, len(sel)), scale=1)
 
+        criteria_block = ""
+        if success_criteria.strip():
+            criteria_block = (
+                "STRICT BINARY SUCCESS CRITERIA (require clear visual confirmation of every condition; "
+                "near-misses, edge slips, or partial approaches are success=0):\n"
+                f"{success_criteria.strip()}\n\n"
+            )
         prompt = (
             f"Brief:\n{brief.strip()}\n\n"
+            f"{criteria_block}"
             f"Inspect this chronological episode contact sheet (#1 is start, #{len(sel)} is end) "
             f"using Read: {sheet_path}\n"
-            "Evaluate purely from visible pixel evidence whether the goal in the brief was achieved.\n"
+            "Evaluate purely from visible pixel evidence whether the "
+            + ("strict success criteria above were" if criteria_block else "goal in the brief was")
+            + " achieved.\n"
             'Reply ONLY with JSON: {"success": 0|1, "success_frame": <int 1..'
             f"{len(sel)} or null>, "
             '"progress": <float 0.0..1.0>, "milestone": "short label", '
@@ -809,6 +874,7 @@ class FrontierCoach:
         brief: str,
         ticks: Sequence[int] | None = None,
         num_frames: int = 8,
+        success_criteria: str = "",
         *,
         episode_id: int | str = 0,
         domain: str | None = None,
@@ -825,6 +891,7 @@ class FrontierCoach:
             fwd_ticks,
             brief,
             num_frames=num_frames,
+            success_criteria=success_criteria,
             episode_id=f"{episode_id}_fwd",
             domain=domain,
             model=model,
@@ -834,6 +901,7 @@ class FrontierCoach:
             rev_ticks,
             brief,
             num_frames=num_frames,
+            success_criteria=success_criteria,
             episode_id=f"{episode_id}_rev",
             domain=domain,
             model=model,
@@ -914,6 +982,85 @@ class FrontierCoach:
         )
         strategy = str(parsed.get("strategy", "")).strip()
         return strategy or str(parsed.get("diagnosis", "")).strip()
+
+    def propose_milestone(
+        self,
+        brief: str,
+        frontier_sheets: Sequence[Path | str],
+        completed_milestones: Sequence[dict[str, Any]] = (),
+        *,
+        episode_id: int | str = 0,
+        domain: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(frontier_sheets, (str, Path)):
+            sheet_inputs: Sequence[Path | str] = [frontier_sheets] if str(frontier_sheets).strip() else []
+        else:
+            sheet_inputs = frontier_sheets
+        if not sheet_inputs:
+            raise ValueError("frontier_sheets must be non-empty")
+
+        resolved_sheets: list[Path] = []
+        for raw_path in sheet_inputs:
+            sheet = Path(raw_path).resolve()
+            if not sheet.is_file():
+                raise FileNotFoundError(f"frontier sheet not found: {sheet}")
+            resolved_sheets.append(sheet)
+
+        sections = [f"Brief:\n{brief.strip()}"]
+        if completed_milestones:
+            done_lines = ["Completed milestones already mastered (in order):"]
+            for idx, item in enumerate(completed_milestones, start=1):
+                if isinstance(item, dict):
+                    m_name = str(item.get("name") or f"milestone_{idx}").strip()
+                    m_obj = str(item.get("objective") or "").strip()
+                    entry = f"{m_name}: {m_obj}" if m_obj else m_name
+                else:
+                    entry = str(item).strip()
+                done_lines.append(f"{idx}. {entry}")
+            sections.append("\n".join(done_lines))
+        else:
+            sections.append("Completed milestones already mastered: none yet.")
+
+        sheet_lines = [
+            "Inspect these frontier contact sheets using Read "
+            "(showing what the agent currently sees and reaches at its frontier):"
+        ]
+        for idx, sheet in enumerate(resolved_sheets, start=1):
+            sheet_lines.append(f"- Frontier sheet {idx}: {sheet}")
+        sections.append("\n".join(sheet_lines))
+
+        sections.append(
+            "Decide the single next milestone from the current frontier:\n"
+            '- If the full ultimate objective in the brief is directly achievable from the current frontier '
+            'within one short episode (~15-35 seconds), set "is_final_goal": true and return a crisp '
+            "operational objective plus strict visual success criteria for it.\n"
+            "- Otherwise (if the ultimate objective requires multiple stages), propose the single next "
+            "concrete, visually verifiable binary sub-milestone reachable from the current frontier "
+            'within one short episode (~15-35 seconds), with "is_final_goal": false.\n'
+            "Reply ONLY with JSON: "
+            '{"name": "short_snake_slug", '
+            '"objective": "concise operational steering objective from the current frontier", '
+            '"success_criteria": "strict observable visual confirmation in a chronological contact sheet", '
+            '"is_final_goal": false, "reason": "1-sentence justification"}.'
+        )
+        prompt = "\n\n".join(sections)
+
+        parsed, _ = self._call_json(
+            prompt=prompt,
+            system_prompt=_MILESTONE_SYSTEM,
+            kind="milestone",
+            model=model or self.model,
+            stateless=True,
+            session_id=None,
+            domain=domain or self.domain,
+            episode_id=episode_id,
+            step_id=0,
+            summary_fn=lambda d: (
+                f"{d.get('name', '')} final={d.get('is_final_goal', False)}: {d.get('objective', '')}"
+            ),
+        )
+        return sanitize_milestone(parsed, fallback_brief=brief)
 
 
 Coach = FrontierCoach

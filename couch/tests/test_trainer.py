@@ -21,9 +21,20 @@ from couch.brain.trainer import (
     build_episode_rewards,
     compute_pure_pixel_round_score,
     encode_episode_frames,
+    frames_to_rgb_small_u8,
     select_audit_episodes,
 )
-from couch.brain.visuomotor import DEPTH_CH, DINO_DIM, GRID_H, GRID_W, BrainConfig, VisuoMotorBrain
+from couch.brain.visuomotor import (
+    DEPTH_CH,
+    DINO_DIM,
+    GRID_H,
+    GRID_W,
+    RGB_H,
+    RGB_W,
+    BrainConfig,
+    VisuoMotorBrain,
+    extract_rgb_small,
+)
 from scripts.eval_universal import parse_seeds, run_eval
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -66,12 +77,20 @@ class _StubTriEye:
 
 
 class _MockCoach:
-    def __init__(self, win_from_call: int = 3) -> None:
+    def __init__(
+        self,
+        win_from_call: int = 3,
+        milestone_proposals: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
         self.win_from_call = int(win_from_call)
+        self.milestone_proposals = list(milestone_proposals) if milestone_proposals is not None else []
         self.servo_calls = 0
         self.judge_calls = 0
         self.diagnose_calls = 0
+        self.milestone_calls = 0
         self.last_diag_items: list[Any] = []
+        self.seen_criteria: list[str] = []
+        self.seen_milestone_sheets: list[list[str]] = []
 
     def plan_step(
         self,
@@ -115,12 +134,15 @@ class _MockCoach:
         ticks: Sequence[int],
         brief: str,
         num_frames: int = 8,
+        success_criteria: str = "",
         *,
         episode_id: int | str = 0,
         domain: str | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
         self.judge_calls += 1
+        if success_criteria:
+            self.seen_criteria.append(success_criteria)
         win = 1 if self.judge_calls >= self.win_from_call else 0
         n_panels = min(int(num_frames), len(frames))
         return {
@@ -145,8 +167,32 @@ class _MockCoach:
         self.last_diag_items = list(episode_summaries_and_sheets)
         return "Adjust alignment carefully before final action."
 
+    def propose_milestone(
+        self,
+        brief: str,
+        frontier_sheets: Sequence[Path | str],
+        completed_milestones: Sequence[dict[str, Any]] = (),
+        *,
+        episode_id: int | str = 0,
+        domain: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        idx = self.milestone_calls
+        self.milestone_calls += 1
+        self.seen_milestone_sheets.append([str(p) for p in frontier_sheets])
+        if idx < len(self.milestone_proposals):
+            return dict(self.milestone_proposals[idx])
+        is_final = idx >= 1
+        return {
+            "name": f"stage_{idx}",
+            "objective": f"Complete stage {idx} visual objective.",
+            "success_criteria": f"Clear confirmation of stage {idx} completion.",
+            "is_final_goal": is_final,
+            "reason": f"Mock milestone proposal {idx}.",
+        }
+
     def stats(self) -> dict[str, Any]:
-        total = self.servo_calls + self.judge_calls + self.diagnose_calls
+        total = self.servo_calls + self.judge_calls + self.diagnose_calls + self.milestone_calls
         return {
             "total_calls": total,
             "total_usd": 0.0,
@@ -154,6 +200,7 @@ class _MockCoach:
                 "servo": self.servo_calls,
                 "judge": self.judge_calls,
                 "diagnose": self.diagnose_calls,
+                "milestone": self.milestone_calls,
             },
         }
 
@@ -251,7 +298,7 @@ def test_trainer_ast_and_source_purity():
         "gantry",
         "coin",
     )
-    trainer_only_forbidden = forbidden_game_tokens + ("arm3d", "sm64")
+    trainer_only_forbidden = forbidden_game_tokens + ("arm3d", "sm64", "panda", "conveyor", "bin")
 
     for tok in trainer_only_forbidden:
         pat = re.compile(rf"(?<![a-zA-Z0-9]){re.escape(tok)}(?![a-zA-Z0-9])", re.IGNORECASE)
@@ -265,22 +312,30 @@ def test_trainer_ast_and_source_purity():
     # AST H1 isolation audit: training/reward/replay/audit/promotion functions NEVER reference eval_only
     tree = ast.parse(trainer_src)
     strict_h1_funcs = {
+        "frames_to_rgb_small_u8",
         "build_episode_rewards",
         "_map_coach_win_tick",
+        "_milestone_win_info",
         "compute_pure_pixel_round_score",
         "select_audit_episodes",
+        "_select_failure_coach_seeds",
         "score_episode_with_judge",
         "add",
         "_evict_if_needed",
         "rebuild_all_rewards",
         "sample_transitions",
         "sample_judge_batch",
+        "_sample_ood_chunks",
         "_train_judge",
         "_train_wm_warmup",
         "_phase1_policy_pool",
+        "_stratified_policy_pool",
         "_compile_phase1_models",
         "_imagination_policy_loss",
         "_rl_update_round",
+        "set_active_milestone",
+        "rejudge_replay_for_milestone",
+        "_collect_frontier_sheets",
     }
     found_funcs: set[str] = set()
     for node in ast.walk(tree):
@@ -752,9 +807,47 @@ def test_cli_entrypoints_smoke(tmp_path: Path):
     )
     assert t_args_no.use_imagination is False
     t_args_yes = build_train_parser().parse_args(
-        ["--domain", "sm64", "--out", str(tmp_path / "y"), "--use-imagination"]
+        [
+            "--domain",
+            "panda_dyn",
+            "--out",
+            str(tmp_path / "y"),
+            "--phase",
+            "curriculum",
+            "--use-imagination",
+            "--active-coach-max",
+            "2",
+            "--active-coach-rounds",
+            "3",
+            "--active-coach-target-wr",
+            "0.85",
+            "--no-rgb-stem",
+            "--critic-ens",
+            "4",
+            "--critic-lcb-beta",
+            "1.5",
+            "--no-spatial-judge",
+            "--n-milestones",
+            "2",
+            "--max-milestones",
+            "3",
+            "--frontier-max-ticks",
+            "60",
+            "--prefix-max-ticks",
+            "40",
+        ]
     )
+    assert t_args_yes.domain == "panda_dyn"
+    assert t_args_yes.phase == "curriculum"
     assert t_args_yes.use_imagination is True
+    assert t_args_yes.active_coach_max == 2
+    assert t_args_yes.use_rgb_stem is False
+    assert t_args_yes.spatial_judge is False
+    assert t_args_yes.critic_ens == 4
+    assert t_args_yes.n_milestones == 2
+    assert t_args_yes.max_milestones == 3
+    assert t_args_yes.frontier_max_ticks == 60
+    assert t_args_yes.prefix_max_ticks == 40
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     out_dir = tmp_path / "cli_eval_scratch"
@@ -783,4 +876,413 @@ def test_cli_entrypoints_smoke(tmp_path: Path):
     assert proc.returncode == 0, f"eval_universal CLI failed: {proc.stderr}\n{proc.stdout}"
     data = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
     assert data["paid_calls"] == 0 and data["paid_usd"] == 0.0 and data["total_ticks"] == 4
+
+    out_panda = tmp_path / "cli_eval_panda_dyn"
+    proc_p = subprocess.run(
+        [
+            sys.executable,
+            str(EVAL_CLI_PATH),
+            "--domain",
+            "panda_dyn",
+            "--arm",
+            "scratch",
+            "--seeds",
+            "2001",
+            "--out",
+            str(out_panda),
+            "--device",
+            device,
+            "--no-critic",
+            "--max-ticks",
+            "4",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_p.returncode == 0, f"panda_dyn RT eval CLI failed: {proc_p.stderr}\n{proc_p.stdout}"
+    pdata = json.loads((out_panda / "eval_summary.json").read_text(encoding="utf-8"))
+    assert pdata["domain"] == "panda_dyn"
+    assert pdata["paid_calls"] == 0 and pdata["paid_usd"] == 0.0 and pdata["total_ticks"] == 4
+
+
+def test_v2_rgb_small_k4_cql_cem_spatial_judge_and_hard_negative_mining(tmp_path: Path):
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    eye = _StubTriEye(device=device)
+
+    # Exact rgb_small parity with extract_rgb_small and zero view leaks
+    raw_frames = np.random.default_rng(11).integers(0, 256, size=(5, 240, 320, 3), dtype=np.uint8)
+    u8_small = frames_to_rgb_small_u8(raw_frames)
+    f32_small = extract_rgb_small(raw_frames, dtype=torch.float32).cpu().numpy()
+    assert u8_small.shape == (5, 3, RGB_H, RGB_W) and u8_small.dtype == np.uint8
+    assert float(np.max(np.abs(u8_small.astype(np.float32) / 255.0 - f32_small))) <= (1.0 / 255.0 + 1e-5)
+
+    # Hard-negative mining boosts audited fails with max_p_succ > 0.40
+    bcfg = BrainConfig(
+        cont_dim=2,
+        btn_dim=7,
+        hist_len=4,
+        chunk_len=4,
+        exec_steps=2,
+        d_model=64,
+        n_keypoints=8,
+        ode_steps=3,
+        n_samples=4,
+        use_rgb_stem=True,
+        critic_ens=4,
+        critic_lcb_beta=1.0,
+        spatial_judge=True,
+        n_milestones=1,
+    )
+    rep = UniversalReplay(bcfg, max_episodes=16)
+    win_ep = _make_dummy_episode(
+        0, t_len=16, cont_dim=2, btn_dim=7, verdict={"success": 1, "success_frame": 6, "progress": 1.0, "num_panels": 8}
+    )
+    win_ep.rgb_small = np.full((17, 3, RGB_H, RGB_W), 200, dtype=np.uint8)
+    raw_rgb_ref = win_ep.rgb_small
+    rep.add(win_ep)
+    assert not np.shares_memory(rep.episodes[0].rgb_small, raw_rgb_ref), "rgb_small NumPy view leak!"
+
+    hard_fail = _make_dummy_episode(
+        1,
+        t_len=16,
+        cont_dim=2,
+        btn_dim=7,
+        source="ownplay",
+        verdict={"success": 0, "success_frame": None, "progress": 0.4, "num_panels": 8},
+        judge_score={
+            "max_p_succ": 0.85,
+            "max_p_std": 0.05,
+            "max_prog": 0.4,
+            "sustained_win_tick": None,
+            "p_succ_curve": [0.1] * 10 + [0.85] * 7,
+        },
+    )
+    hard_fail.rgb_small = np.full((17, 3, RGB_H, RGB_W), 111, dtype=np.uint8)
+    rep.add(hard_fail)
+    for fid in range(2, 10):
+        easy_fail = _make_dummy_episode(
+            fid,
+            t_len=16,
+            cont_dim=2,
+            btn_dim=7,
+            source="ownplay",
+            verdict={"success": 0, "success_frame": None, "progress": 0.05, "num_panels": 8},
+            judge_score={"max_p_succ": 0.05, "max_p_std": 0.02, "max_prog": 0.05, "sustained_win_tick": None},
+        )
+        easy_fail.rgb_small = np.full((17, 3, RGB_H, RGB_W), 22, dtype=np.uint8)
+        rep.add(easy_fail)
+
+    jb = rep.sample_judge_batch(256, device, np.random.default_rng(0))
+    assert len(jb) == 10
+    _, _, _, _, t_succ_b, _, _, rgb_cur_b, rgb_0_b, rgb_prev_b = jb
+    assert rgb_cur_b.shape == (256, 3, RGB_H, RGB_W) and rgb_cur_b.dtype == torch.uint8
+    assert rgb_0_b.shape == (256, 3, RGB_H, RGB_W) and rgb_prev_b.shape == (256, 3, RGB_H, RGB_W)
+    neg_rgb_means = rgb_cur_b[t_succ_b < 0.5].float().mean(dim=(1, 2, 3)).cpu().numpy()
+    hard_hits = int(np.sum(np.abs(neg_rgb_means - 111.0) < 1.0))
+    assert hard_hits >= 15, f"Expected hard-negative mining to upsample false-positive fail, got {hard_hits}"
+
+    # End-to-end v2 training with rgb_stem, K=4 CQL critic, H=2 CEM imagination, spatial_judge=True
+    coach = _MockCoach(win_from_call=1)
+    cfg = TrainConfig(
+        seed=5,
+        n_babble_eps=1,
+        probe_ticks=2,
+        n_coach_eps=2,
+        max_coach_steps=3,
+        phase2_rounds=1,
+        eps_per_round=2,
+        fleet_size=2,
+        batch_size=8,
+        img_batch_size=4,
+        img_samples=6,
+        img_horizon=2,
+        img_cem_iters=2,
+        img_unc_quantile=0.75,
+        img_margin=-1.0,
+        img_unc_cap=100.0,
+        cql_weight=0.05,
+        cql_margin=0.10,
+        phase1_judge_steps=5,
+        phase1_wm_steps=3,
+        phase1_compile_steps=5,
+        phase2_rl_steps=5,
+        max_audits_per_round=1,
+        audit_std_thresh=0.0,
+    )
+    tr = UniversalTrainer(
+        domain="synth_btn",
+        out_dir=tmp_path / "v2_run",
+        cfg=cfg,
+        brain_cfg=bcfg,
+        device=device,
+        coach=coach,
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=20),
+        fleet_factory=lambda n: _SyntheticMultiBtnFleet(n, max_ticks=20),
+    )
+    before_sd = {k: v.detach().clone() for k, v in tr.brain.state_dict().items()}
+    ckpt = tr.run_all()
+    assert ckpt.is_file()
+    after_sd = tr.brain.state_dict()
+
+    for prefix in (
+        "vis_enc.rgb_stem.",
+        "vis_enc.",
+        "hist_enc.",
+        "policy.",
+        "critic.q1.",
+        "critic.q2.",
+        "critic.q_extra.",
+        "critic.v.",
+        "critic.q1_tgt.",
+        "critic.q2_tgt.",
+        "critic.q_extra_tgt.",
+        "world_model.heads.",
+        "judge.heads.",
+    ):
+        keys = [k for k in before_sd if k.startswith(prefix) and before_sd[k].is_floating_point()]
+        assert keys, f"No keys found for {prefix}"
+        assert any(not torch.equal(before_sd[k], after_sd[k]) for k in keys), f"Submodule {prefix} never changed!"
+    for k in before_sd:
+        if k.startswith("judge.priors."):
+            assert torch.equal(before_sd[k], after_sd[k]), f"Frozen prior {k} mutated!"
+
+    logs = [json.loads(line) for line in (tmp_path / "v2_run" / "train_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    p2_row = [r for r in logs if r["phase"] == "phase2"][-1]
+    assert np.isfinite(p2_row["losses"]["cql"]) and np.isfinite(p2_row["losses"]["policy_img"])
+    assert p2_row["losses"]["img_accept_rate"] > 0.0
+    assert all(ep.rgb_small is not None and ep.rgb_small.shape[1:] == (3, RGB_H, RGB_W) for ep in tr.replay.episodes)
+
+
+def test_active_failure_coaching_gating(tmp_path: Path):
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    eye = _StubTriEye(device=device)
+    bcfg = BrainConfig(
+        cont_dim=2, btn_dim=7, hist_len=4, chunk_len=4, exec_steps=2, d_model=64, n_keypoints=8, ode_steps=3, n_samples=4
+    )
+
+    # Case 1: px_win_rate = 0.0 < target (0.90) -> fires active coaching (1 episode/round, servo_calls > 0)
+    coach_fail = _MockCoach(win_from_call=999)
+    cfg_low = TrainConfig(
+        seed=1,
+        n_babble_eps=1,
+        probe_ticks=2,
+        n_coach_eps=2,
+        max_coach_steps=2,
+        phase2_rounds=2,
+        eps_per_round=2,
+        fleet_size=2,
+        batch_size=8,
+        img_batch_size=4,
+        img_samples=4,
+        use_imagination=False,
+        phase1_judge_steps=3,
+        phase1_wm_steps=2,
+        phase1_compile_steps=3,
+        phase2_rl_steps=2,
+        judge_audit_steps=2,
+        max_audits_per_round=1,
+        audit_std_thresh=0.0,
+        active_coach_max_per_round=1,
+        active_coach_max_rounds=1,
+        active_coach_target_wr=0.90,
+    )
+    tr_low = UniversalTrainer(
+        domain="synth_btn",
+        out_dir=tmp_path / "active_low",
+        cfg=cfg_low,
+        brain_cfg=bcfg,
+        device=device,
+        coach=coach_fail,
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=16),
+        fleet_factory=lambda n: _SyntheticMultiBtnFleet(n, max_ticks=16),
+    )
+    tr_low.run_phase0_motor_probes()
+    tr_low.run_phase1_coach_compile()
+    servo_before_p2 = coach_fail.servo_calls
+    tr_low.run_phase2_ownplay_rl()
+    servo_during_p2 = coach_fail.servo_calls - servo_before_p2
+    assert servo_during_p2 > 0, "Expected active failure coaching to fire in round 0 when px_win_rate < target"
+    p2_logs = [
+        json.loads(line)
+        for line in (tmp_path / "active_low" / "train_log.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line)["phase"] == "phase2"
+    ]
+    assert p2_logs[0]["active_coach_eps_this_round"] == 1
+    assert p2_logs[1]["active_coach_eps_this_round"] == 0, "Active coaching must stop after active_coach_max_rounds"
+
+    # Case 2: px_win_rate >= target -> drops to 0 active coaching calls
+    coach_ok = _MockCoach(win_from_call=1)
+    cfg_hi = TrainConfig(**{**cfg_low.__dict__, "max_audits_per_round": 2, "active_coach_target_wr": 0.50})
+    tr_hi = UniversalTrainer(
+        domain="synth_btn",
+        out_dir=tmp_path / "active_hi",
+        cfg=cfg_hi,
+        brain_cfg=bcfg,
+        device=device,
+        coach=coach_ok,
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=16),
+        fleet_factory=lambda n: _SyntheticMultiBtnFleet(n, max_ticks=16),
+    )
+    tr_hi.run_phase0_motor_probes()
+    tr_hi.run_phase1_coach_compile()
+    servo_before_hi = coach_ok.servo_calls
+    tr_hi.run_phase2_ownplay_rl()
+    assert coach_ok.servo_calls == servo_before_hi, "Active coaching must make 0 servo calls when px_win_rate >= target!"
+    hi_logs = [
+        json.loads(line)
+        for line in (tmp_path / "active_hi" / "train_log.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line)["phase"] == "phase2"
+    ]
+    assert all(row["active_coach_eps_this_round"] == 0 for row in hi_logs)
+
+
+def test_multi_milestone_curriculum_handoff_stratified_replay_and_rt_eval(tmp_path: Path):
+    # 1. Staged pure-pixel rewards across M0 -> M1
+    ep_m = _make_dummy_episode(
+        0,
+        t_len=30,
+        cont_dim=2,
+        btn_dim=7,
+        source="ownplay",
+    )
+    ep_m.milestone_id = 1
+    ep_m.milestone_scores = {
+        0: {"sustained_win_tick": 8, "max_p_succ": 0.9, "max_prog": 1.0},
+        1: {"sustained_win_tick": 20, "max_p_succ": 0.9, "max_prog": 1.0},
+    }
+    rew, done_e, alen = build_episode_rewards(ep_m, step_cost=0.002)
+    assert alen == 21
+    assert rew[8] == pytest.approx(1.0 - 0.002, abs=1e-5)
+    assert rew[20] == pytest.approx(1.0 - 0.002, abs=1e-5)
+    assert done_e[8] == 0.0 and done_e[20] == 1.0 and float(done_e.sum()) == 1.0
+    assert float(rew[21:].sum()) == 0.0
+
+    # 2. Stratified replay protection across milestones (M1 flood NEVER evicts M0 wins)
+    bcfg = BrainConfig(
+        cont_dim=2, btn_dim=7, hist_len=4, chunk_len=4, exec_steps=2, d_model=64, n_keypoints=8, ode_steps=3, n_samples=4
+    )
+    rep = UniversalReplay(bcfg, max_episodes=10, protected_frac=0.60)
+    for mid0 in range(3):
+        e0 = _make_dummy_episode(
+            mid0,
+            t_len=16,
+            cont_dim=2,
+            btn_dim=7,
+            verdict={"success": 1, "success_frame": 6, "progress": 1.0, "num_panels": 8},
+        )
+        e0.milestone_id = 0
+        rep.add(e0)
+    for mid1 in range(3, 20):
+        e1 = _make_dummy_episode(
+            mid1,
+            t_len=16,
+            cont_dim=2,
+            btn_dim=7,
+            verdict={"success": 1, "success_frame": 6, "progress": 1.0, "num_panels": 8},
+        )
+        e1.milestone_id = 1
+        rep.add(e1)
+    assert len(rep) == 10
+    m0_kept = [e for e in rep.episodes if e.milestone_id == 0 and e.is_coach_win]
+    m1_kept = [e for e in rep.episodes if e.milestone_id == 1 and e.is_coach_win]
+    assert len(m0_kept) >= 2 and len(m1_kept) >= 2, f"Expected balanced retention across milestones, got m0={len(m0_kept)}, m1={len(m1_kept)}"
+
+    # 3. Full M0 -> M1 autonomous curriculum with zero-savestate neural handoff
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    eye = _StubTriEye(device=device)
+    proposals = [
+        {
+            "name": "reach_midway",
+            "objective": "Move indicator to the midway zone.",
+            "success_criteria": "Indicator clearly enters the midway zone.",
+            "is_final_goal": False,
+            "reason": "First intermediate milestone.",
+        },
+        {
+            "name": "reach_target",
+            "objective": "Continue from midway to final target zone.",
+            "success_criteria": "Indicator clearly reaches final target zone.",
+            "is_final_goal": True,
+            "reason": "Final goal reachable in one short stage.",
+        },
+    ]
+    coach = _MockCoach(win_from_call=1, milestone_proposals=proposals)
+    cfg = TrainConfig(
+        seed=9,
+        n_babble_eps=1,
+        probe_ticks=2,
+        n_coach_eps=2,
+        max_coach_steps=2,
+        phase2_rounds=1,
+        eps_per_round=2,
+        fleet_size=2,
+        max_episodes=20,
+        batch_size=8,
+        img_batch_size=4,
+        img_samples=4,
+        phase1_judge_steps=12,
+        phase1_wm_steps=2,
+        phase1_compile_steps=4,
+        phase2_rl_steps=3,
+        judge_audit_steps=3,
+        max_audits_per_round=1,
+        audit_std_thresh=0.0,
+        judge_succ_thresh=0.10,
+        judge_sustain=1,
+        prefix_max_ticks=8,
+        prefix_settle_ticks=1,
+    )
+    run_dir = tmp_path / "curr_run"
+    tr = UniversalTrainer(
+        domain="synth_btn",
+        out_dir=run_dir,
+        cfg=cfg,
+        brain_cfg=bcfg,
+        device=device,
+        coach=coach,
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=24),
+        fleet_factory=lambda n: _SyntheticMultiBtnFleet(n, max_ticks=24),
+    )
+    ckpt = tr.run_curriculum(max_milestones=3)
+    assert ckpt.is_file()
+    assert coach.milestone_calls == 2, "Curriculum must stop early once is_final_goal=True!"
+    assert tr.brain.judge.n_milestones == 2
+    assert tr.brain.cfg.n_milestones == 2
+    assert (run_dir / "curriculum_state.json").is_file()
+    assert (run_dir / "milestone_0_compiled.pt").is_file()
+    assert (run_dir / "milestone_1_compiled.pt").is_file()
+    assert len(coach.seen_criteria) >= 2
+
+    m0_eps = [e for e in tr.replay.episodes if e.milestone_id == 0 and e.is_coach_win]
+    m1_eps = [e for e in tr.replay.episodes if e.milestone_id == 1 and e.source == "coach"]
+    assert len(m0_eps) >= 1, "M0 wins must be retained in replay after M1 stage!"
+    assert len(m1_eps) >= 1 and any(e.handoff_tick is not None and e.handoff_tick > 0 for e in m1_eps), (
+        f"Expected M1 coach episodes with neural prefix handoff_tick > 0, got {[e.handoff_tick for e in m1_eps]}"
+    )
+
+    # Rejudge existing replay episodes against M0 cleanly
+    n_rj = tr.rejudge_replay_for_milestone(0, proposals[0], max_eps=2)
+    assert n_rj == 2
+
+    # Frozen 10 Hz real-time eval on trained multi-milestone checkpoint: strictly 0 paid calls!
+    eval_out = tmp_path / "curr_eval"
+    summary = run_eval(
+        domain="synth_btn",
+        arm="neural",
+        ckpt=ckpt,
+        seeds=[2001],
+        out_dir=eval_out,
+        device=device,
+        use_critic=True,
+        max_ticks=5,
+        hz=10.0,
+        tri_eye=eye,
+        env_factory=lambda: _SyntheticMultiBtnEnv(max_ticks=24),
+    )
+    assert summary["paid_calls"] == 0 and summary["paid_usd"] == 0.0 and summary["total_ticks"] == 5
 

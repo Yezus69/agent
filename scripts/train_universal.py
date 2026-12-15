@@ -36,9 +36,13 @@ def _adapter_kwargs(domain: str, out_dir: Path, device: str, max_ticks: int | No
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Universal domain-agnostic 3-phase visuomotor trainer")
-    p.add_argument("--domain", required=True, choices=("arm3d", "sm64"))
+    p.add_argument("--domain", required=True, choices=("arm3d", "panda_dyn", "sm64"))
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--phase", default="all", choices=("all", "phase01", "compile_only", "phase2"))
+    p.add_argument(
+        "--phase",
+        default="all",
+        choices=("all", "phase01", "compile_only", "phase2", "curriculum", "milestone_stage"),
+    )
     p.add_argument("--resume-from", default=None, type=Path)
     p.add_argument("--coach-model", default="sonnet", choices=VALID_MODELS)
     p.add_argument("--judge-model", default="haiku", choices=VALID_MODELS)
@@ -50,10 +54,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eps-per-round", type=int, default=16)
     p.add_argument("--fleet-size", type=int, default=8)
     p.add_argument("--max-audits-per-round", type=int, default=4)
+    p.add_argument("--active-coach-max", type=int, default=0)
+    p.add_argument("--active-coach-rounds", type=int, default=3)
+    p.add_argument("--active-coach-target-wr", type=float, default=0.90)
     p.add_argument("--use-imagination", dest="use_imagination", action="store_true", default=True)
     p.add_argument("--no-imagination", "--no-use-imagination", dest="use_imagination", action="store_false")
     p.add_argument("--use-vjepa", dest="use_vjepa", action="store_true", default=False)
     p.add_argument("--no-vjepa", "--no-use-vjepa", dest="use_vjepa", action="store_false")
+    p.add_argument("--use-rgb-stem", dest="use_rgb_stem", action="store_true", default=True)
+    p.add_argument("--no-rgb-stem", "--no-use-rgb-stem", dest="use_rgb_stem", action="store_false")
+    p.add_argument("--critic-ens", type=int, default=4)
+    p.add_argument("--critic-lcb-beta", type=float, default=1.0)
+    p.add_argument("--spatial-judge", dest="spatial_judge", action="store_true", default=True)
+    p.add_argument("--no-spatial-judge", dest="spatial_judge", action="store_false")
+    p.add_argument("--n-milestones", type=int, default=1)
+    p.add_argument("--milestone-idx", type=int, default=0)
+    p.add_argument("--max-milestones", type=int, default=2)
+    p.add_argument("--milestone-brief-json", default=None, type=Path)
+    p.add_argument("--frontier-max-ticks", type=int, default=None)
+    p.add_argument("--prefix-max-ticks", type=int, default=None)
     p.add_argument("--max-ticks", type=int, default=None)
     p.add_argument("--phase1-judge-steps", type=int, default=250)
     p.add_argument("--phase1-wm-steps", type=int, default=150)
@@ -69,7 +88,11 @@ def main(argv: list[str] | None = None) -> dict:
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    need_coach = (args.phase in ("all", "phase01")) or (args.max_audits_per_round > 0)
+    need_coach = (
+        args.phase in ("all", "phase01", "curriculum", "milestone_stage")
+        or args.max_audits_per_round > 0
+        or args.active_coach_max > 0
+    )
     coach = (
         FrontierCoach(
             work_dir=out_dir,
@@ -92,7 +115,17 @@ def main(argv: list[str] | None = None) -> dict:
         fleet_size=int(args.fleet_size),
         use_imagination=bool(args.use_imagination),
         use_vjepa=bool(args.use_vjepa),
+        use_rgb_stem=bool(args.use_rgb_stem),
+        critic_ens=int(args.critic_ens),
+        critic_lcb_beta=float(args.critic_lcb_beta),
+        spatial_judge=bool(args.spatial_judge),
+        n_milestones=max(1, int(args.n_milestones), int(args.milestone_idx) + 1 if args.phase == "milestone_stage" else 1),
         max_audits_per_round=int(args.max_audits_per_round),
+        active_coach_max_per_round=int(args.active_coach_max),
+        active_coach_max_rounds=int(args.active_coach_rounds),
+        active_coach_target_wr=float(args.active_coach_target_wr),
+        prefix_max_ticks=int(args.prefix_max_ticks or 0),
+        frontier_max_ticks=int(args.frontier_max_ticks or 0),
         phase1_judge_steps=int(args.phase1_judge_steps),
         phase1_wm_steps=int(args.phase1_wm_steps),
         phase1_compile_steps=int(args.phase1_compile_steps),
@@ -138,6 +171,26 @@ def main(argv: list[str] | None = None) -> dict:
             ckpt = trainer.run_phase1_coach_compile()
         elif args.phase == "phase2":
             ckpt = trainer.run_phase2_ownplay_rl()
+        elif args.phase == "curriculum":
+            ckpt = trainer.run_curriculum(
+                max_milestones=int(args.max_milestones),
+                n_coach_eps=int(args.n_coach_eps),
+                phase2_rounds=int(args.phase2_rounds),
+                frontier_max_ticks=args.frontier_max_ticks,
+            )
+        elif args.phase == "milestone_stage":
+            milestone_obj = (
+                json.loads(args.milestone_brief_json.resolve().read_text(encoding="utf-8"))
+                if args.milestone_brief_json is not None
+                else None
+            )
+            ckpt = trainer.run_milestone_stage(
+                int(args.milestone_idx),
+                milestone=milestone_obj,
+                n_coach_eps=int(args.n_coach_eps),
+                phase2_rounds=int(args.phase2_rounds),
+                frontier_max_ticks=args.frontier_max_ticks,
+            )
         else:
             ckpt = trainer.run_all()
 
@@ -149,6 +202,8 @@ def main(argv: list[str] | None = None) -> dict:
         "replay_episodes": len(trainer.replay),
         "checkpoint": str(ckpt),
         "use_imagination": bool(args.use_imagination),
+        "active_milestone": int(trainer.active_milestone),
+        "n_milestones": int(trainer.brain.judge.n_milestones),
         "coach_stats": trainer._coach_stats(),
     }
     print(json.dumps(summary, indent=2))

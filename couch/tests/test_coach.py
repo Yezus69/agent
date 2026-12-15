@@ -12,13 +12,16 @@ import pytest
 
 from couch.brain.coach import (
     REPO_ROOT,
+    VALID_KINDS,
     FrontierCoach,
     build_motor_effect_sheet,
     extract_json,
+    format_milestone_brief,
     make_contact_sheet,
     sample_episode_indices,
     sanitize_directive,
     sanitize_judgment,
+    sanitize_milestone,
 )
 
 
@@ -433,6 +436,183 @@ def test_diagnose_attempts_and_calibrate_motor(tmp_path: Path) -> None:
     assert cal["actuators"]["axis_0 +1"] == "shifts foreground right"
     assert "--no-session-persistence" in cmds[0] and "--no-session-persistence" in cmds[1]
     assert coach.stats()["calls_by_kind"] == {"diagnose": 1, "calibrate": 1}
+
+
+def test_sanitize_milestone_and_format_milestone_brief() -> None:
+    assert "milestone" in VALID_KINDS
+
+    m = sanitize_milestone(
+        {
+            "name": "  Climb Upper-Platform!! (Stage 2) ",
+            "objective": "  Reach the upper ledge ahead.  ",
+            "success_criteria": "  Agent stands stably atop the upper ledge in the final frames. ",
+            "is_final_goal": "false",
+            "reason": "  Ultimate goal lies beyond the ledge. ",
+        },
+        fallback_brief="Reach the distant beacon.",
+    )
+    assert m == {
+        "name": "climb_upper_platform_stage_2",
+        "objective": "Reach the upper ledge ahead.",
+        "success_criteria": "Agent stands stably atop the upper ledge in the final frames.",
+        "is_final_goal": False,
+        "reason": "Ultimate goal lies beyond the ledge.",
+    }
+
+    m_fallback = sanitize_milestone({"name": "___", "objective": None, "success_criteria": ""}, fallback_brief="Reach beacon.")
+    assert m_fallback["name"] == "milestone"
+    assert m_fallback["objective"] == "Reach beacon."
+    assert m_fallback["success_criteria"] and "Reach beacon." in m_fallback["success_criteria"]
+    assert m_fallback["is_final_goal"] is False
+    assert m_fallback["reason"] == ""
+
+    m_final = sanitize_milestone({"name": "", "is_final_goal": True, "reason": None})
+    assert m_final["name"] == "final_goal"
+    assert m_final["is_final_goal"] is True
+    assert m_final["objective"]
+    assert m_final["success_criteria"]
+
+    m_long = sanitize_milestone({"name": "stage_" * 20, "objective": "Go", "success_criteria": "Arrived"})
+    assert len(m_long["name"]) <= 64
+    assert not m_long["name"].startswith("_") and not m_long["name"].endswith("_")
+
+    base_brief = "Ultimate Goal: Reach the beacon.\nControls: move_x, move_y, jump."
+    combined = format_milestone_brief(base_brief, m)
+    assert "ACTIVE MILESTONE (climb_upper_platform_stage_2):" in combined
+    assert combined.index(m["objective"]) < combined.index(m["success_criteria"]) < combined.index(base_brief)
+
+    combined_final = format_milestone_brief(base_brief, {**m, "is_final_goal": True})
+    assert "FINAL GOAL (climb_upper_platform_stage_2):" in combined_final
+    assert base_brief in combined_final
+
+
+def test_propose_milestone_stateless_ledger_and_stats(tmp_path: Path) -> None:
+    coach = FrontierCoach(work_dir=tmp_path / "ms_run", model="sonnet", judge_model="haiku", domain="sim3d")
+    f0 = _shifted_box_frame(80, 120)
+    f1 = _shifted_box_frame(140, 120)
+    s1 = make_contact_sheet([f0, f1], ["#1", "#2"], coach.io_dir / "frontier_1.png", cols=2)
+    s2 = make_contact_sheet([f1, _shifted_box_frame(180, 100)], ["#1", "#2"], coach.io_dir / "frontier_2.png", cols=2)
+
+    cmds: list[list[str]] = []
+    replies = [
+        _fake_cli_proc(
+            json.dumps({
+                "name": "Cross Narrow Bridge!",
+                "objective": "Move across the narrow span to the far landing.",
+                "success_criteria": "Agent stands on the far landing past the span in the ending frames.",
+                "is_final_goal": False,
+                "reason": "The beacon is still two platforms further.",
+            }),
+            session_id="ms-1",
+            total_cost_usd=0.0042,
+        ),
+        _fake_cli_proc(
+            json.dumps({
+                "name": "touch_beacon",
+                "objective": "Approach and touch the glowing beacon straight ahead.",
+                "success_criteria": "Beacon contact flash or overlap clearly visible in final frames.",
+                "is_final_goal": True,
+                "reason": "Beacon is directly reachable from this landing.",
+            }),
+            session_id="ms-2",
+            total_cost_usd=0.0013,
+        ),
+    ]
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(cmd)
+        return replies[len(cmds) - 1]
+
+    with patch("couch.brain.coach.subprocess.run", side_effect=fake_run):
+        m1 = coach.propose_milestone(
+            brief="Reach the glowing beacon at the summit.",
+            frontier_sheets=[s1, s2],
+            completed_milestones=[{"name": "leave_start", "objective": "Exit the starting alcove."}],
+            episode_id=12,
+        )
+        m2 = coach.propose_milestone(
+            brief="Reach the glowing beacon at the summit.",
+            frontier_sheets=[s2],
+            completed_milestones=[m1],
+            episode_id=19,
+            model="haiku",
+        )
+
+    assert m1["name"] == "cross_narrow_bridge"
+    assert m1["is_final_goal"] is False
+    assert m1["objective"] == "Move across the narrow span to the far landing."
+    assert m1["success_criteria"] == "Agent stands on the far landing past the span in the ending frames."
+    assert m2["name"] == "touch_beacon"
+    assert m2["is_final_goal"] is True
+
+    assert len(cmds) == 2
+    for cmd in cmds:
+        assert "--no-session-persistence" in cmd
+        assert "--resume" not in cmd
+    assert cmds[0][cmds[0].index("--model") + 1] == "sonnet"
+    assert cmds[1][cmds[1].index("--model") + 1] == "haiku"
+    assert str(s1.resolve()) in cmds[0][-1] and str(s2.resolve()) in cmds[0][-1]
+    assert "leave_start: Exit the starting alcove." in cmds[0][-1]
+    assert "cross_narrow_bridge" in cmds[1][-1]
+
+    lines = [json.loads(line) for line in coach.ledger_path.read_text().splitlines()]
+    assert len(lines) == 2
+    assert lines[0]["kind"] == "milestone" and lines[0]["resumed"] is False
+    assert lines[0]["episode_id"] == 12 and lines[0]["domain"] == "sim3d" and lines[0]["ok"] is True
+    assert lines[1]["kind"] == "milestone" and lines[1]["model"] == "haiku"
+
+    st = coach.stats()
+    assert st["calls_by_kind"] == {"milestone": 2}
+    assert st["usd_by_kind"]["milestone"] == pytest.approx(0.0055)
+    assert st["total_usd"] == pytest.approx(0.0055)
+
+    with pytest.raises(ValueError):
+        coach.propose_milestone("Brief.", [])
+    with pytest.raises(FileNotFoundError):
+        coach.propose_milestone("Brief.", [tmp_path / "missing_sheet.png"])
+
+
+def test_judge_episode_with_success_criteria(tmp_path: Path) -> None:
+    coach = FrontierCoach(work_dir=tmp_path / "judge_sc", model="sonnet", judge_model="haiku")
+    frames = [_shifted_box_frame(80 + 25 * i, 120) for i in range(4)]
+    ticks = [0, 5, 10, 15]
+    criteria = "Agent rests squarely atop the target pad with no drop-off in the final two panels."
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(cmd)
+        return _fake_cli_proc(
+            json.dumps({"success": 0, "success_frame": None, "progress": 0.6, "milestone": "edge", "reason": "slipped off rim"}),
+            session_id=f"jsc-{len(cmds)}",
+            total_cost_usd=0.0007,
+        )
+
+    with patch("couch.brain.coach.subprocess.run", side_effect=fake_run):
+        j_plain = coach.judge_episode(frames, ticks, "Land on the target pad.", num_frames=4, episode_id=1)
+        j_strict = coach.judge_episode(
+            frames,
+            ticks,
+            "Land on the target pad.",
+            num_frames=4,
+            success_criteria=criteria,
+            episode_id=2,
+        )
+        coach.reversal_sanity_check(frames, "Land on the target pad.", ticks=ticks, num_frames=4, success_criteria=criteria)
+
+    assert j_plain["success"] == 0 and j_strict["success"] == 0
+    assert "STRICT BINARY SUCCESS CRITERIA" not in cmds[0][-1]
+    assert "goal in the brief was achieved" in cmds[0][-1]
+
+    strict_prompt = cmds[1][-1]
+    assert "STRICT BINARY SUCCESS CRITERIA" in strict_prompt
+    assert criteria in strict_prompt
+    assert strict_prompt.index(criteria) < strict_prompt.index("using Read:")
+    assert "strict success criteria above were achieved" in strict_prompt
+    assert "--no-session-persistence" in cmds[1]
+    assert cmds[1][cmds[1].index("--model") + 1] == "haiku"
+
+    assert criteria in cmds[2][-1] and criteria in cmds[3][-1]
 
 
 def test_validation_and_permission_denial(tmp_path: Path) -> None:
