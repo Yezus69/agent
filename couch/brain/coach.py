@@ -1036,8 +1036,11 @@ class FrontierCoach:
             'within one short episode (~15-35 seconds), set "is_final_goal": true and return a crisp '
             "operational objective plus strict visual success criteria for it.\n"
             "- Otherwise (if the ultimate objective requires multiple stages), propose the single next "
-            "concrete, visually verifiable binary sub-milestone reachable from the current frontier "
-            'within one short episode (~15-35 seconds), with "is_final_goal": false.\n'
+            "DURABLE, unmistakable binary state-transition milestone reachable from the current frontier "
+            "within one episode (~15-35 seconds) — such as entering a new interior/room/zone/level, "
+            "completing a distinct physical sub-task, or triggering a persistent HUD/world state change. "
+            "NEVER choose a transient mid-walk waypoint that the agent immediately walks past (and never "
+            'fail episodes that progress past the milestone into a further valid state). Set "is_final_goal": false.\n'
             "Reply ONLY with JSON: "
             '{"name": "short_snake_slug", '
             '"objective": "concise operational steering objective from the current frontier", '
