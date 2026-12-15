@@ -2029,9 +2029,9 @@ class UniversalTrainer:
                 temp=0.0,
                 noise_scale=1.0,
                 explore_eps=0.0,
-                use_critic=True,
+                use_critic=False,
                 use_wm_lookahead=False,
-                stochastic_btn=False,
+                stochastic_btn=True,
                 rng=self.rng,
             )
             if t == 0:
@@ -2297,7 +2297,8 @@ class UniversalTrainer:
             ep, self.cfg.step_cost, self.cfg.judge_succ_thresh, self.cfg.judge_sustain, gamma=self.brain_cfg.gamma
         )
         save_episode_to_disk(self.episodes_dir, ep, frames=frames_arr)
-        sheet = self._save_episode_sheet(ep_id, frames, title_prefix=f"s={verdict['success']}")
+        sheet_frames = frames[handoff_tick:] if (m_idx >= 1 and handoff_tick < len(frames)) else frames
+        sheet = self._save_episode_sheet(ep_id, sheet_frames, title_prefix=f"s={verdict['success']}")
         return ep, frames_arr, sheet, reached_prefix
 
     def _collect_frontier_sheets(self, milestone_idx: int, max_sheets: int = 3) -> list[Path]:
@@ -2511,7 +2512,7 @@ class UniversalTrainer:
                     eval_summaries.append(ep.eval_only)
 
                 n_wins = sum(1 for e in stage_eps if e.is_coach_win)
-                if (not diagnosed) and (c_idx + 1 >= diag_trigger) and n_wins == 0 and (c_idx + 1 < n_eps):
+                if (not diagnosed) and (c_idx + 1 >= diag_trigger) and (n_wins < c_idx + 1) and (c_idx + 1 < n_eps):
                     diag_items = [
                         {
                             "sheet_path": str(sh),
