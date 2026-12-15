@@ -1364,6 +1364,7 @@ def test_v3_judge_gap_skip_audit_fallback_and_ref_anchor(tmp_path: Path):
     assert _frontier_segment_offset(ep_multi, 2, 15) == 0  # boundary guard: needs >4 remaining frames
     ep_multi.handoff_tick = 18
     assert _frontier_segment_offset(ep_multi, 2, 31) == 18
+    assert TrainConfig().judge_pos_weight == 1.0
 
 
 

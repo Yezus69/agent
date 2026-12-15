@@ -57,7 +57,7 @@ class TrainConfig:
     use_wm_lookahead_explore: bool = False
     save_ownplay_frames: bool = False
     judge_focal_gamma: float = 2.0
-    judge_pos_weight: float = 1.5
+    judge_pos_weight: float = 1.0
     ref_anchor_w: float = 0.15
     batch_size: int = 64
     img_batch_size: int = 32
@@ -2426,7 +2426,7 @@ class UniversalTrainer:
         build_episode_rewards(
             ep, self.cfg.step_cost, self.cfg.judge_succ_thresh, self.cfg.judge_sustain, gamma=self.brain_cfg.gamma
         )
-        save_episode_to_disk(self.episodes_dir, ep, frames=frames_arr)
+        save_episode_to_disk(self.episodes_dir, ep, frames=(frames_arr if reached_prefix else None))
         sheet_frames = frames[handoff_tick:] if (m_idx >= 1 and handoff_tick < len(frames)) else frames
         sheet = self._save_episode_sheet(ep_id, sheet_frames, title_prefix=f"s={verdict['success']}")
         return ep, frames_arr, sheet, reached_prefix
@@ -2623,11 +2623,12 @@ class UniversalTrainer:
 
         n_eps = int(self.cfg.n_coach_eps if n_coach_eps is None else n_coach_eps)
         stage_eps: list[EpisodeRecord] = []
-        stage_sheets: list[tuple[EpisodeRecord, Path]] = []
+        reached_sheets: list[tuple[EpisodeRecord, Path]] = []
         eval_summaries: list[dict[str, Any]] = []
         prefix_reached = 0
-        diag_trigger = max(2, n_eps // 4)
+        diag_trigger = max(2, n_eps // 4) if m_idx == 0 else 1
         diagnosed = False
+        diag_count = 0
 
         with self._make_env() as env:
             for c_idx in range(n_eps):
@@ -2640,14 +2641,20 @@ class UniversalTrainer:
                 )
                 if reached:
                     prefix_reached += 1
+                    reached_sheets.append((ep, sheet))
                 self.replay.add(ep)
                 stage_eps.append(ep)
-                stage_sheets.append((ep, sheet))
                 if ep.eval_only is not None:
                     eval_summaries.append(ep.eval_only)
 
                 n_wins = sum(1 for e in stage_eps if e.is_coach_win)
-                if (not diagnosed) and (c_idx + 1 >= diag_trigger) and (n_wins < c_idx + 1) and (c_idx + 1 < n_eps):
+                need_reached = diag_trigger if diag_count == 0 else (diag_trigger + 2 * diag_count)
+                if (
+                    diag_count < 2
+                    and len(reached_sheets) >= need_reached
+                    and n_wins == 0
+                    and (c_idx + 1 < n_eps)
+                ):
                     diag_items = [
                         {
                             "sheet_path": str(sh),
@@ -2657,7 +2664,7 @@ class UniversalTrainer:
                                 f"reason={e.judge_verdict.get('reason', '') if e.judge_verdict else ''}"
                             ),
                         }
-                        for e, sh in stage_sheets[-3:]
+                        for e, sh in reached_sheets[-3:]
                     ]
                     self.strategy_note = self.coach.diagnose_attempts(
                         diag_items,
@@ -2670,6 +2677,7 @@ class UniversalTrainer:
                         self.strategy_note, encoding="utf-8"
                     )
                     diagnosed = True
+                    diag_count += 1
 
         losses = self._compile_phase1_models(milestone_idx=m_idx)
         compiled_ckpt = self.out_dir / f"milestone_{m_idx}_compiled.pt"

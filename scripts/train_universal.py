@@ -69,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-critic-explore", dest="use_critic_explore", action="store_true", default=False)
     p.add_argument("--save-ownplay-frames", dest="save_ownplay_frames", action="store_true", default=False)
     p.add_argument("--judge-focal-gamma", type=float, default=2.0)
-    p.add_argument("--judge-pos-weight", type=float, default=1.5)
+    p.add_argument("--judge-pos-weight", type=float, default=1.0)
     p.add_argument("--ref-anchor-w", type=float, default=0.15)
     p.add_argument("--critic-ens", type=int, default=4)
     p.add_argument("--critic-lcb-beta", type=float, default=1.0)
