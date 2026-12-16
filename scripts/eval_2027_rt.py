@@ -43,7 +43,7 @@ def _write_mp4(path: Path, frames: np.ndarray, hz: float) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Sealed Real-Time Evaluator for 2027 Dual-Rate Embodied Agent (H1-H7 strict)")
-    ap.add_argument("--mode", choices=("s1_only", "dual_async", "s2_only"), default="dual_async")
+    ap.add_argument("--mode", choices=("s1_only", "dual_async", "dual_fused", "s2_only"), default="dual_async")
     ap.add_argument("--adapter-ckpt", type=Path, default=None, help="Trained NitroGen-S1 RECAP/ReinFlow adapter checkpoint")
     ap.add_argument("--seeds", default="3001..3012")
     ap.add_argument("--max-ticks", type=int, default=740)
@@ -67,13 +67,13 @@ def main() -> None:
     seeds = parse_seeds(args.seeds)
     ckpt_sha = _sha256(args.adapter_ckpt) if args.adapter_ckpt and args.adapter_ckpt.exists() else "pretrained_zero_shot"
 
-    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "s2_only") else None
+    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "dual_fused", "s2_only") else None
     if s2_client is not None:
         s2_client.health()
 
     s1_model = None
     goal_enc = None
-    if args.mode in ("s1_only", "dual_async"):
+    if args.mode in ("s1_only", "dual_async", "dual_fused"):
         s1_model = ConditionedNitroGenS1(device=f"cuda:{args.gpu}")
         if args.adapter_ckpt is not None:
             s1_model.load_adapter(args.adapter_ckpt)
@@ -134,6 +134,8 @@ def main() -> None:
                         ep = run_realtime_episode(env, agent, seed=seed, max_ticks=args.max_ticks, hz=args.hz)
                     finally:
                         s2_updates = agent.s2_updates
+                        s2_pad_hits = agent.s2_pad_hits
+                        s1_fallback_ticks = agent.s1_fallback_ticks
                         agent.stop_episode()
                     frames = ep["frames"]
                     telem = summarize_sm64_eval(ep["eval_info"], hz=args.hz)
@@ -148,6 +150,8 @@ def main() -> None:
                         "late_ticks": ep["late_ticks"],
                         "frame_to_action_ms": ep["frame_to_action_ms"],
                         "s2_updates": s2_updates,
+                        "s2_pad_hits": s2_pad_hits,
+                        "s1_fallback_ticks": s1_fallback_ticks,
                         "hud": {k: v for k, v in hud.items() if k != "rewards"},
                         "eval_only_telem": telem,
                         "sheet": str(sheet),
@@ -156,7 +160,8 @@ def main() -> None:
                     print(
                         f"[{args.mode} seed={seed}] levels={telem['level_names']} castle={telem['entered_castle']} "
                         f"bob={telem['entered_bob']} stars={telem['max_stars']} water={telem['water_rate']:.3f} "
-                        f"f2p_p50={ep['frame_to_action_ms']['median']:.2f}ms late={ep['late_ticks']}/{ep['total_ticks']} s2={s2_updates}",
+                        f"f2p_p50={ep['frame_to_action_ms']['median']:.2f}ms late={ep['late_ticks']}/{ep['total_ticks']} "
+                        f"s2={s2_updates} hits={s2_pad_hits} s1_fb={s1_fallback_ticks}",
                         flush=True,
                     )
     finally:
