@@ -11,7 +11,8 @@ import torch
 
 from couch.adapter.env_proto import DomainFleet, make_env, run_realtime_episode
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
-from couch.brain.dual_agent import DualRateAgent
+from couch.brain.dual_agent import DualRateAgent, FamiliarityGate
+from couch.brain.episodic_memory import VisualEpisodicMemory, extract_frontier_failure_clip
 from couch.brain.frontier_oracle import FrontierOracle, OracleBudget
 from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor, TacticalDirector
 from couch.brain.nitrogen_s1 import (
@@ -21,9 +22,10 @@ from couch.brain.nitrogen_s1 import (
     pack_pad_to_nitrogen_action,
     unpack_nitrogen_chunk_to_pad,
 )
-from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer
+from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer, label_bank_hindsight_subgoals
 from couch.brain.reinflow_rl import ReinFlowConfig, ReinFlowPolicyOptimizer
 from couch.brain.value_critic import DenseProgressScorer, DistributionalValueNet, PixelOutcomeSense
+from couch.brain.vjepa_wm import EnsembleLatentWorldModel, WorldModelTrainConfig, train_vjepa_ensemble
 from scripts.gate_a_nitrogen_audit import summarize_sm64_eval
 
 
@@ -163,7 +165,11 @@ def main() -> None:
     ap.add_argument("--rescore-loaded", action="store_true", help="Re-score loaded bank episodes with current GVL scorer")
     ap.add_argument("--no-freeze-unstick", action="store_true", help="Disable Stage-A universal frozen-screen confirm probe")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
-    ap.add_argument("--explore-mode", choices=("s2_only", "dual_fused"), default="s2_only", help="Stage-A explorer (dual_fused uses learned S1 + live S2 + Director from blank power-on)")
+    ap.add_argument("--explore-mode", choices=("s2_only", "dual_fused", "dual_gated", "dual_async"), default="dual_gated", help="Stage-A explorer (dual_gated runs compiled S1 on mastered terrain and wakes S2+EpisodicMemory on frontiers)")
+    ap.add_argument("--fam-thresh", type=float, default=None, help="Optional override for dual_gated familiarity threshold (default: auto-calibrated)")
+    ap.add_argument("--hindsight-max-eps", type=int, default=24, help="Max episodes to auto-label with 5s hindsight subgoals ($0 local Qwen4)")
+    ap.add_argument("--imagination-batch", type=int, default=32, help="Offline V-JEPA 2 ensemble LCB frontier imagination batch size per ReinFlow round (0=disabled)")
+    ap.add_argument("--episodic-mem", type=Path, default=None, help="Optional prior episodic_memory.json to resume Timescale-1 memory")
     args = ap.parse_args()
 
     out = args.out.resolve()
@@ -188,8 +194,13 @@ def main() -> None:
     reflector = EpisodicReflector(qwen_url=args.qwen_url, test_mode=False)
 
     s1 = ConditionedNitroGenS1(device=f"cuda:{args.gpu}")
+    resume_meta: dict[str, Any] = {}
     if args.resume_adapter and args.resume_adapter.exists():
-        s1.load_adapter(args.resume_adapter)
+        resume_meta = s1.load_adapter(args.resume_adapter)
+    ep_mem = VisualEpisodicMemory(test_mode=False)
+    if args.episodic_mem and args.episodic_mem.exists():
+        n_mem = ep_mem.load(args.episodic_mem)
+        print(f"[MEM] Loaded {n_mem} visual episodic frontier entries from {args.episodic_mem}", flush=True)
     goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
     vnet = DistributionalValueNet().to(s1.device_obj)
     best_ref_sheet: Path | None = None
@@ -259,18 +270,31 @@ def main() -> None:
             f.write(json.dumps(rec) + "\n")
 
     try:
-        # ---- Stage A: Streaming System-2 / Dual-Fused Exploration + Cross-Life Reflection ----
+        # ---- Stage A: Streaming System-2 / Dual-Gated Exploration + Timescale-1 Visual Episodic Memory ----
         if args.s2_episodes > 0:
             s2_ticks = int(args.s2_max_ticks) if int(args.s2_max_ticks) > 0 else int(args.max_ticks)
             s2_client = LumineS2Client(base_url=args.lumine_url)
             s2_client.health()
             try:
-                use_dual = args.explore_mode == "dual_fused"
+                use_dual = args.explore_mode in ("dual_fused", "dual_gated", "dual_async")
                 with make_env("sm64", gpu=args.gpu, max_ticks=s2_ticks, realtime=use_dual) as env:
                     director = None if args.no_director else TacticalDirector(qwen_url=args.qwen_url)
                     if use_dual:
                         goal_enc_cpu = GoalTextEncoder(device="cpu")
                         s1.eval()
+                        fam_gate = None
+                        if args.explore_mode == "dual_gated":
+                            fam_pack = resume_meta.get("familiarity_pack")
+                            if not isinstance(fam_pack, dict) or len(fam_pack.get("protos", [])) == 0:
+                                if bank.episodes:
+                                    recap.train_value_critic(bank, steps=80)
+                                    recap.relabel_advantages(bank)
+                                    fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
+                                else:
+                                    fam_pack = {"protos": np.zeros((0, 1024), dtype=np.float16), "mu": np.zeros(1024, dtype=np.float32), "thresh": 0.50}
+                            eff_thresh = fam_pack.get("thresh", 0.50) if args.fam_thresh is None else args.fam_thresh
+                            fam_gate = FamiliarityGate(fam_pack.get("protos"), mu=fam_pack.get("mu"), thresh=eff_thresh, device=s1.device_obj)
+                            print(f"[GATE] dual_gated initialized with {len(fam_pack.get('protos', []))} centered prototypes (auto_thresh={eff_thresh:.3f})", flush=True)
                         dual_actor = DualRateAgent(
                             env.spec,
                             s1,
@@ -278,8 +302,10 @@ def main() -> None:
                             objective=args.objective,
                             s2_client=s2_client,
                             director=director,
-                            mode="dual_fused",
+                            mode=args.explore_mode,
                             explore_freeze_unstick=not args.no_freeze_unstick,
+                            episodic_memory=ep_mem,
+                            familiarity_gate=fam_gate,
                         )
                         actor: Any = dual_actor
                     else:
@@ -290,7 +316,7 @@ def main() -> None:
                             ticks_per_query=2,
                             explore_freeze_unstick=not args.no_freeze_unstick,
                             director=director,
-                            director_interval_ticks=20,
+                            director_interval_ticks=30,
                         )
                     btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
                     for i in range(args.s2_episodes):
@@ -319,7 +345,7 @@ def main() -> None:
                         ).astype(np.float16) if actor.tick_intents else None
 
                         rec = bank.make_record_from_rollout(
-                            source="dual_explore" if use_dual else "s2_explore",
+                            source=args.explore_mode if use_dual else "s2_explore",
                             seed=seed,
                             goal_text=args.objective,
                             goal_emb=goal_emb_np,
@@ -347,6 +373,43 @@ def main() -> None:
                         lesson = reflector.reflect_on_sheet(
                             str(sheet), args.objective, env.spec.brief, [t for _, t in actor.thoughts], hud_str
                         )
+                        # Timescale-1 Frontier Failure-Clip Diagnosis -> VisualEpisodicMemory (H7: training only!)
+                        frontier_diag = None
+                        peak_p = float(prog_curve.max()) if len(prog_curve) else 0.0
+                        if (
+                            oracle is not None
+                            and rec.success == 0
+                            and peak_p >= 0.22
+                            and oracle.budget.debrief_calls < oracle.budget.max_debrief_calls
+                        ):
+                            try:
+                                clip_sheet, key_emb, t_pk, _ = extract_frontier_failure_clip(
+                                    frames,
+                                    rec.vis_pooled,
+                                    prog_curve,
+                                    sheets_dir / f"frontier_ep{i:03d}_s{seed}.png",
+                                )
+                                prior_f = ep_mem.all_prior_failures(key_emb)
+                                frontier_diag = oracle.diagnose_frontier_clip(
+                                    clip_sheet,
+                                    args.objective,
+                                    env.spec.brief,
+                                    prior_failures=prior_f,
+                                    hud_summary=hud_str,
+                                )
+                                ep_mem.record(
+                                    key_emb,
+                                    scene_summary=frontier_diag["scene_summary"],
+                                    what_failed=frontier_diag["what_failed"],
+                                    next_tactic=frontier_diag["next_tactic"],
+                                    subgoals=frontier_diag["subgoals"],
+                                    peak_progress=peak_p,
+                                )
+                                ep_mem.save(out / "episodic_memory.json")
+                                print(f"[T1-MEM ep={i} t_pk={t_pk}] {frontier_diag['scene_summary']} -> {frontier_diag['next_tactic']}", flush=True)
+                            except Exception:
+                                pass
+
                         debrief_res = None
                         if oracle is not None and len(failed_sheets_streak) >= 4 and oracle.budget.debrief_calls < oracle.budget.max_debrief_calls:
                             try:
@@ -362,7 +425,7 @@ def main() -> None:
 
                         telem = summarize_sm64_eval(infos, hz=10.0)
                         row = {
-                            "stage": "dual_explore" if use_dual else "s2_explore",
+                            "stage": args.explore_mode if use_dual else "s2_explore",
                             "ep": i,
                             "seed": seed,
                             "gvl_prog": round(gvl.terminal_progress, 3),
@@ -370,31 +433,57 @@ def main() -> None:
                             "audited": gvl.audited_by_oracle,
                             "hud_obj": hud["objective_up"],
                             "lesson": lesson,
+                            "frontier_diag": frontier_diag,
                             "debrief": debrief_res,
                             "eval_only_telem": telem,
                         }
                         _log(row)
-                        print(f"[{'DUAL' if use_dual else 'S2'} ep={i} s={seed}] gvl={gvl.terminal_progress:.2f} rho={gvl.gvl_spearman:.2f} levels={telem['level_names']} stars={telem['max_stars']} max_y={telem['max_y']:.0f}", flush=True)
+                        print(f"[{args.explore_mode.upper()} ep={i} s={seed}] gvl={gvl.terminal_progress:.2f} rho={gvl.gvl_spearman:.2f} levels={telem['level_names']} stars={telem['max_stars']} max_y={telem['max_y']:.0f}", flush=True)
             finally:
                 s2_client.close()
 
-        # ---- Stage B: pi*0.6 RECAP Compilation into 62 Hz NitroGen-S1 ----
+        # ---- Stage B: Hindsight Subgoal Labeling ($0 local Qwen4) + pi*0.6 RECAP Compilation ----
+        if args.hindsight_max_eps > 0 and bank.episodes:
+            her_stats = label_bank_hindsight_subgoals(
+                bank, goal_enc, qwen_url=args.qwen_url, max_episodes=args.hindsight_max_eps
+            )
+            print(f"[HER] Labeled {her_stats['segments_labeled']} 5s subgoal segments across {her_stats['episodes_labeled']} episodes ($0)", flush=True)
         bank.save(out / "bank.pt")
+        fam_pack: dict[str, Any] = {"protos": np.zeros((0, 1024), dtype=np.float16), "mu": np.zeros(1024, dtype=np.float32), "thresh": 0.50}
         if args.recap_policy_steps > 0:
             v_stats = recap.train_value_critic(bank)
             adv_stats = recap.relabel_advantages(bank)
+            fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
             p_stats = recap.train_policy_recap(bank)
-            recap_ckpt = s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats})
+            recap_ckpt = s1.save_adapter(
+                out / "recap_s1.pt",
+                meta={"objective": args.objective, "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "familiarity_pack": fam_pack},
+            )
             torch.save(vnet.state_dict(), out / "vnet.pt")
-            _log({"stage": "recap_compile", "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "ckpt": str(recap_ckpt)})
-            print(f"[RECAP] v_loss={v_stats['value_loss']:.4f} fm_loss={p_stats['recap_loss']:.4f} gate={p_stats['cond_gate']:.3f} opt_frac={adv_stats.get('frac_opt',0):.2f}", flush=True)
+            _log({"stage": "recap_compile", "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "n_protos": int(len(fam_pack["protos"])), "fam_thresh": fam_pack["thresh"], "ckpt": str(recap_ckpt)})
+            print(f"[RECAP] v_loss={v_stats['value_loss']:.4f} fm_loss={p_stats['recap_loss']:.4f} gate={p_stats['cond_gate']:.3f} opt_frac={adv_stats.get('frac_opt',0):.2f} protos={len(fam_pack['protos'])} fam_thr={fam_pack['thresh']:.3f}", flush=True)
         else:
             v_stats = recap.train_value_critic(bank, steps=max(100, args.recap_value_steps))
+            recap.relabel_advantages(bank)
+            fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
             torch.save(vnet.state_dict(), out / "vnet.pt")
-            s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "skipped_policy": True})
+            s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "familiarity_pack": fam_pack, "skipped_policy": True})
 
-        # ---- Stage C: ReinFlow Online Flow-SDE PPO/GRPO Self-Improvement ----
+        # ---- Stage C: ReinFlow Online Flow-SDE PPO/GRPO + Offline V-JEPA 2 Frontier Imagination ----
         if args.reinflow_rounds > 0:
+            ens_wm: EnsembleLatentWorldModel | None = None
+            if args.imagination_batch > 0 and len(bank.episodes) >= 6:
+                ens_wm = EnsembleLatentWorldModel(k_members=3, horizon_ticks=4).to(s1.device_obj)
+                wm_st = train_vjepa_ensemble(
+                    bank,
+                    ens_wm,
+                    cfg=WorldModelTrainConfig(steps=900, vjepa_samples=512, horizon_ticks=4),
+                    use_vjepa_teacher=True,
+                    device=s1.device_obj,
+                )
+                ens_wm.save(out / "vjepa_ens_wm.pt", meta=wm_st)
+                print(f"[WM-ENS] V-JEPA2 K=3 ensemble trained: vis_cos={wm_st['vis_cos']:.3f} vjepa_cos={wm_st['vjepa_cos']:.3f} adv_mse={wm_st['adv_mse']:.4f}", flush=True)
+
             reinflow = ReinFlowPolicyOptimizer(s1, ReinFlowConfig())
             best_rf_metric = -1.0
             with DomainFleet("sm64", args.fleet_size, gpus=(args.gpu,), max_ticks=args.max_ticks) as fleet:
@@ -497,19 +586,54 @@ def main() -> None:
                     else:
                         rf_stats = {"pg_loss": 0.0, "kl_anchor": 0.0, "entropy": 0.0, "clip_frac": 0.0, "skipped_low_signal": 1.0}
 
+                    # Timescale-3 Offline V-JEPA 2 Frontier Imagination from remembered bank moments (H3/H4 strict!)
+                    imag_stats: dict[str, float] = {}
+                    if ens_wm is not None and args.imagination_batch > 0:
+                        import cv2
+                        f_pool = [
+                            (ep, t)
+                            for ep in bank.episodes
+                            if ep.frames_jpg and ep.num_ticks > 8 and ep.terminal_progress >= 0.25
+                            for t in range(4, ep.num_ticks - 4, 25)
+                            if float(ep.dense_progress[t]) >= 0.20
+                        ]
+                        if len(f_pool) >= 8:
+                            rng_im = np.random.default_rng(args.seed + r * 31)
+                            b_im = min(args.imagination_batch, len(f_pool))
+                            idxs_im = rng_im.choice(len(f_pool), size=b_im, replace=False)
+                            jpg_im, vh_im, dz_im, pa_im = [], [], [], []
+                            for k_i in idxs_im:
+                                ep_i, t_i = f_pool[int(k_i)]
+                                bgr = cv2.imdecode(np.frombuffer(ep_i.frames_jpg[t_i], dtype=np.uint8), cv2.IMREAD_COLOR)
+                                jpg_im.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                                h_idx = [max(0, t_i - 3 + d) for d in range(4)]
+                                vh_im.append(ep_i.vis_pooled[h_idx].astype(np.float32))
+                                dz_im.append(ep_i.vis_pooled[t_i].astype(np.float32) - ep_i.vis_pooled[t_i - 1].astype(np.float32))
+                                pa_im.append(ep_i.actions_ng[t_i - 1])
+                            vis_im = s1.encode_frame_siglip(np.stack(jpg_im, axis=0)).to(dtype=torch.bfloat16)
+                            vh_im_t = torch.from_numpy(np.stack(vh_im)).to(s1.device_obj)
+                            dz_im_t = torch.from_numpy(np.stack(dz_im)).to(s1.device_obj)
+                            pa_im_t = torch.from_numpy(np.stack(pa_im)).to(s1.device_obj)
+                            g_im_t = goal_emb_t.unsqueeze(0).expand(b_im, -1)
+                            m_im_t = batch["mask"].unsqueeze(0).expand(b_im, -1).to(s1.device_obj)
+                            imag_stats = reinflow.imagine_frontier_update(
+                                ens_wm, vnet, vis_im, vh_im_t, g_im_t, m_im_t, vis_deltas=dz_im_t, prev_actions=pa_im_t
+                            )
+
                     # Keep critic fresh; NEVER overwrite ReinFlow with high-LR RECAP — only gentle 3e-5 replay on breakthroughs!
                     v_r = recap.train_value_critic(bank, steps=40)
                     recap.relabel_advantages(bank)
+                    fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
                     if ep_max >= 0.25:
                         p_r = recap.train_policy_recap(bank, steps=40, lr=3e-5)
                     else:
                         p_r = {"recap_loss": 0.0}
 
                     round_metric = float(ep_scores.mean()) if ep_scores.size else 0.0
-                    s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric})
+                    s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "imag_stats": imag_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric, "familiarity_pack": fam_pack})
                     if round_metric > best_rf_metric and ep_max >= 0.20:
                         best_rf_metric = round_metric
-                        s1.save_adapter(out / "best_rf_s1.pt", meta={"round": r, "rf_stats": rf_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric})
+                        s1.save_adapter(out / "best_rf_s1.pt", meta={"round": r, "rf_stats": rf_stats, "imag_stats": imag_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric, "familiarity_pack": fam_pack})
                         reinflow.refresh_kl_anchor()
                     torch.save(vnet.state_dict(), out / "vnet.pt")
                     _log({
@@ -521,12 +645,14 @@ def main() -> None:
                         "eval_only_castle": f"{round_castle}/{n}",
                         "eval_only_bob": f"{round_bob}/{n}",
                         "rf_stats": rf_stats,
+                        "imag_stats": imag_stats,
                         "v_loss": v_r["value_loss"],
                         "recap_loss": p_r["recap_loss"],
                     })
                     print(
                         f"[ReinFlow r={r}] prog={np.mean(round_progs):.3f} spd={round_metric:.3f} castle={round_castle}/{n} bob={round_bob}/{n} "
-                        f"max_stars={max(round_stars)} pg={rf_stats['pg_loss']:.4f} kl={rf_stats['kl_anchor']:.4f} clip={rf_stats['clip_frac']:.2f}",
+                        f"max_stars={max(round_stars)} pg={rf_stats['pg_loss']:.4f} kl={rf_stats['kl_anchor']:.4f} clip={rf_stats['clip_frac']:.2f} "
+                        f"im_pg={imag_stats.get('imag_pg_loss',0.0):.4f} im_std={imag_stats.get('imag_ep_std',0.0):.3f}",
                         flush=True,
                     )
             # Persist Stage-C online breakthroughs back to bank.pt for continual accumulation!

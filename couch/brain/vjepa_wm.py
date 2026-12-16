@@ -347,3 +347,96 @@ def train_vjepa_world_model(
         "adv_mse": float(np.mean(adv_mses)) if adv_mses else 0.0,
         "vjepa_clips": float(len(vjepa_targets)),
     }
+
+
+class EnsembleLatentWorldModel(nn.Module):
+    """K-member V-JEPA 2 aligned LatentWorldModel ensemble with exact epistemic uncertainty for offline LCB imagination."""
+
+    def __init__(self, k_members: int = 3, **wm_kwargs: Any) -> None:
+        super().__init__()
+        self.k_members = max(2, int(k_members))
+        self.wm_kwargs = dict(wm_kwargs)
+        self.members = nn.ModuleList([LatentWorldModel(**wm_kwargs) for _ in range(self.k_members)])
+
+    def predict_with_uncertainty(
+        self,
+        vis_hist: torch.Tensor,
+        action_chunk: torch.Tensor,
+        goal_emb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (mean_next_vis (B, 1024), epistemic_std (B,), mean_pred_adv (B,))."""
+        nvs, advs = [], []
+        for m in self.members:
+            nv, _, pa = m(vis_hist, action_chunk, goal_emb)
+            nvs.append(nv)
+            advs.append(pa)
+        nv_stack = torch.stack(nvs, dim=0)  # (K, B, 1024)
+        adv_stack = torch.stack(advs, dim=0)  # (K, B)
+        mean_nv = nv_stack.mean(dim=0)
+        # RMS disagreement across ensemble members in latent space + advantage disagreement
+        vis_std = nv_stack.std(dim=0, unbiased=False).pow(2).mean(dim=-1).sqrt()
+        adv_std = adv_stack.std(dim=0, unbiased=False)
+        ep_std = vis_std + adv_std
+        return mean_nv, ep_std, adv_stack.mean(dim=0)
+
+    def save(self, path: str | Path, meta: dict[str, Any] | None = None) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "k_members": self.k_members,
+                "wm_kwargs": self.wm_kwargs,
+                "state_dict": self.state_dict(),
+                "meta": meta or {},
+            },
+            p,
+        )
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path, device: str | torch.device = "cuda:0") -> "EnsembleLatentWorldModel":
+        ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+        ens = cls(k_members=ckpt["k_members"], **ckpt["wm_kwargs"]).to(device)
+        ens.load_state_dict(ckpt["state_dict"])
+        ens.eval()
+        return ens
+
+
+def train_vjepa_ensemble(
+    bank: Any,
+    ens: EnsembleLatentWorldModel,
+    *,
+    cfg: WorldModelTrainConfig | None = None,
+    use_vjepa_teacher: bool = True,
+    device: str | torch.device = "cuda:0",
+) -> dict[str, float]:
+    """Train K=3 bootstrap LatentWorldModel members sharing one frozen V-JEPA 2 physics teacher pass."""
+    cfg = cfg or WorldModelTrainConfig()
+    stats_list: list[dict[str, float]] = []
+    for k_i, member in enumerate(ens.members):
+        sub_cfg = WorldModelTrainConfig(
+            steps=max(200, cfg.steps // 2) if k_i > 0 else cfg.steps,
+            batch_size=cfg.batch_size,
+            lr=cfg.lr,
+            horizon_ticks=cfg.horizon_ticks,
+            vjepa_samples=cfg.vjepa_samples if k_i == 0 else min(256, cfg.vjepa_samples),
+            vjepa_weight=cfg.vjepa_weight,
+            adv_weight=cfg.adv_weight,
+            grad_clip=cfg.grad_clip,
+        )
+        st = train_vjepa_world_model(
+            bank,
+            member,
+            cfg=sub_cfg,
+            use_vjepa_teacher=use_vjepa_teacher and (k_i == 0),
+            device=device,
+        )
+        stats_list.append(st)
+    ens.eval()
+    return {
+        "wm_loss": float(np.mean([s["wm_loss"] for s in stats_list])),
+        "vis_cos": float(np.mean([s["vis_cos"] for s in stats_list])),
+        "vjepa_cos": float(stats_list[0].get("vjepa_cos", 0.0)),
+        "adv_mse": float(np.mean([s["adv_mse"] for s in stats_list])),
+        "k_members": float(ens.k_members),
+    }

@@ -13,11 +13,10 @@ import numpy as np
 from couch.adapter.env_proto import run_realtime_episode
 from couch.adapter.sm64_unified import Sm64RealtimeEnv
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
-from couch.brain.dual_agent import DualRateAgent
+from couch.brain.dual_agent import DualRateAgent, FamiliarityGate
 from couch.brain.lumine_s2 import LumineS2Client, LumineStreamingActor, TacticalDirector
 from couch.brain.nitrogen_s1 import ConditionedNitroGenS1, GoalTextEncoder
-from couch.brain.value_critic import DistributionalValueNet, PixelOutcomeSense
-from couch.brain.vjepa_wm import LatentWorldModel
+from couch.brain.value_critic import PixelOutcomeSense
 from scripts.gate_a_nitrogen_audit import parse_seeds, summarize_sm64_eval
 
 
@@ -44,7 +43,7 @@ def _write_mp4(path: Path, frames: np.ndarray, hz: float) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Sealed Real-Time Evaluator for 2027 Dual-Rate Embodied Agent (H1-H7 strict)")
-    ap.add_argument("--mode", choices=("s1_only", "dual_async", "dual_fused", "s2_only"), default="dual_async")
+    ap.add_argument("--mode", choices=("s1_only", "dual_async", "dual_gated", "dual_fused", "s2_only"), default="dual_async")
     ap.add_argument("--adapter-ckpt", type=Path, default=None, help="Trained NitroGen-S1 RECAP/ReinFlow adapter checkpoint")
     ap.add_argument("--seeds", default="3001..3012")
     ap.add_argument("--max-ticks", type=int, default=740)
@@ -56,9 +55,7 @@ def main() -> None:
     ap.add_argument("--lumine-url", default="http://127.0.0.1:8793")
     ap.add_argument("--qwen-url", default="http://127.0.0.1:8792/v1/chat/completions")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
-    ap.add_argument("--wm-ckpt", type=Path, default=None, help="Optional V-JEPA 2 LatentWorldModel checkpoint for best-of-M latent MPC")
-    ap.add_argument("--vnet-ckpt", type=Path, default=None, help="Optional DistributionalValueNet checkpoint paired with --wm-ckpt")
-    ap.add_argument("--wm-candidates", type=int, default=1, help="Number of batched S1 candidates scored by LatentWorldModel (1=disabled)")
+    ap.add_argument("--fam-thresh", type=float, default=None, help="Optional override for dual_gated familiarity threshold (default: auto-calibrated from checkpoint)")
     ap.add_argument("--objective", default="Enter Princess Peach's Castle, enter Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -73,19 +70,21 @@ def main() -> None:
     seeds = parse_seeds(args.seeds)
     ckpt_sha = _sha256(args.adapter_ckpt) if args.adapter_ckpt and args.adapter_ckpt.exists() else "pretrained_zero_shot"
 
-    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "dual_fused", "s2_only") else None
+    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "dual_gated", "dual_fused", "s2_only") else None
     if s2_client is not None:
         s2_client.health()
 
     s1_model = None
     goal_enc = None
-    if args.mode in ("s1_only", "dual_async", "dual_fused"):
+    adapter_meta: dict[str, Any] = {}
+    if args.mode in ("s1_only", "dual_async", "dual_gated", "dual_fused"):
         s1_model = ConditionedNitroGenS1(device=f"cuda:{args.gpu}")
         if args.adapter_ckpt is not None:
-            s1_model.load_adapter(args.adapter_ckpt)
+            adapter_meta = s1_model.load_adapter(args.adapter_ckpt)
+            s1_model.merge_lora_for_eval()
         s1_model.eval()
         # Keep GoalTextEncoder on CPU when background async threads run so GPU 0 is 100% uncontended for fast S1
-        goal_enc = GoalTextEncoder(device="cpu" if args.mode in ("dual_async", "dual_fused") else f"cuda:{args.gpu}")
+        goal_enc = GoalTextEncoder(device="cpu" if args.mode in ("dual_async", "dual_gated", "dual_fused") else f"cuda:{args.gpu}")
 
     hud_sense = PixelOutcomeSense("sm64", device=f"cuda:{args.gpu}")
     episodes: list[dict[str, Any]] = []
@@ -118,13 +117,22 @@ def main() -> None:
             else:
                 assert s1_model is not None and goal_enc is not None
                 director = None if (args.no_director or args.mode == "s1_only") else TacticalDirector(qwen_url=args.qwen_url)
-                wm_model = LatentWorldModel.load(args.wm_ckpt, device=f"cuda:{args.gpu}") if args.wm_ckpt and args.wm_ckpt.exists() else None
-                vnet_model = None
-                if wm_model is not None and args.vnet_ckpt and args.vnet_ckpt.exists():
-                    import torch
-                    vnet_model = DistributionalValueNet().to(f"cuda:{args.gpu}")
-                    vnet_model.load_state_dict(torch.load(args.vnet_ckpt, map_location=f"cuda:{args.gpu}", weights_only=True))
-                    vnet_model.eval()
+                fam_gate = None
+                if args.mode == "dual_gated":
+                    fam_pack = adapter_meta.get("familiarity_pack")
+                    if isinstance(fam_pack, dict):
+                        fam_gate = FamiliarityGate(
+                            fam_pack.get("protos"),
+                            mu=fam_pack.get("mu"),
+                            thresh=fam_pack.get("thresh") if args.fam_thresh is None else args.fam_thresh,
+                            device=f"cuda:{args.gpu}",
+                        )
+                    else:
+                        fam_gate = FamiliarityGate(
+                            adapter_meta.get("familiarity_protos"),
+                            thresh=args.fam_thresh,
+                            device=f"cuda:{args.gpu}",
+                        )
                 agent = DualRateAgent(
                     env.spec,
                     s1_model,
@@ -136,9 +144,7 @@ def main() -> None:
                     cfg_scale=args.cfg_scale,
                     steps_per_tick=args.steps_per_tick,
                     exec_steps=args.exec_steps,
-                    world_model=wm_model,
-                    value_net=vnet_model,
-                    wm_candidates=args.wm_candidates,
+                    familiarity_gate=fam_gate,
                 )
                 # Warmup GPU kernels before sealed timing
                 dummy = np.zeros((240, 320, 3), dtype=np.uint8)

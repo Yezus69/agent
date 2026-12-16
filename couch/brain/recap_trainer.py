@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+import base64
 import cv2
 import numpy as np
+import requests
 import torch
 import torch.nn.functional as F
 
@@ -42,6 +45,7 @@ class TrajectoryRecord:
     advantages: np.ndarray | None = None
     adv_ids: np.ndarray | None = None
     subgoal_embs: np.ndarray | None = None  # optional (T, 1024) float16 live S2/Director intent embeddings
+    hindsight_embs: np.ndarray | None = None  # optional (T, 1024) float16 hindsight achieved 5s subgoal embeddings (HER)
     frames_jpg: list[bytes] | None = None  # compact 256x256 JPEG bytes (~8 KB/frame, 800x smaller than vis_tokens!)
 
     @property
@@ -162,6 +166,7 @@ class ExperienceBank:
                 "terminal_progress": e.terminal_progress,
                 "gvl_spearman": e.gvl_spearman,
                 "subgoal_embs": e.subgoal_embs,
+                "hindsight_embs": e.hindsight_embs,
                 "frames_jpg": e.frames_jpg,
             }
             for e in self.episodes
@@ -190,6 +195,7 @@ class ExperienceBank:
                     terminal_progress=float(d.get("terminal_progress", 0.0)),
                     gvl_spearman=float(d.get("gvl_spearman", 0.0)),
                     subgoal_embs=None if d.get("subgoal_embs") is None else np.asarray(d["subgoal_embs"], dtype=np.float16),
+                    hindsight_embs=None if d.get("hindsight_embs") is None else np.asarray(d["hindsight_embs"], dtype=np.float16),
                     frames_jpg=d.get("frames_jpg"),
                 )
             )
@@ -479,15 +485,33 @@ class RecapTrainer:
                     w_b.append(0.75)
                 else:
                     a_id = int(ep.adv_ids[t])
-                    use_sub = (ep.subgoal_embs is not None) and (float(rng.random()) < 0.50)
-                    goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
-                    adv_b.append(a_id)
-                    base_w = (1.5 + 2.5 * max(0.0, ep.terminal_progress)) if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.50)
-                    if a_id == ADV_OPT and float(ep.dense_progress[t]) >= 0.32:
-                        base_w *= 1.6
-                    if a_id == ADV_OPT and btn_active:
-                        base_w *= 2.2
-                    w_b.append(base_w)
+                    has_her = ep.hindsight_embs is not None and float(np.linalg.norm(ep.hindsight_embs[t])) > 0.1
+                    r_g = float(rng.random())
+                    if a_id == ADV_OPT:
+                        # Mix global objective + hindsight achieved subgoal + live S2 subgoal so S1 both masters & obeys!
+                        if has_her and r_g < 0.35:
+                            goal_b.append(ep.hindsight_embs[t].astype(np.float32))
+                        elif ep.subgoal_embs is not None and r_g < 0.55:
+                            goal_b.append(ep.subgoal_embs[t].astype(np.float32))
+                        else:
+                            goal_b.append(ep.goal_emb)
+                        adv_b.append(ADV_OPT)
+                        base_w = 1.5 + 2.5 * max(0.0, ep.terminal_progress)
+                        if float(ep.dense_progress[t]) >= 0.32:
+                            base_w *= 1.6
+                        if btn_active:
+                            base_w *= 2.2
+                        w_b.append(base_w)
+                    elif has_her and r_g < 0.25:
+                        # Hindsight Experience Replay (HER): even non-frontier clips teach steerable 5s skills!
+                        goal_b.append(ep.hindsight_embs[t].astype(np.float32))
+                        adv_b.append(ADV_OPT)
+                        w_b.append(0.90)
+                    else:
+                        use_sub = (ep.subgoal_embs is not None) and (r_g < 0.40)
+                        goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
+                        adv_b.append(a_id)
+                        w_b.append(1.0 if a_id == ADV_POS else 0.50)
             if not act_b:
                 continue
 
@@ -527,3 +551,98 @@ class RecapTrainer:
             "recap_loss": float(np.mean(losses)) if losses else 0.0,
             "cond_gate": float(torch.tanh(self.s1.cond_gate).item()),
         }
+
+
+def label_bank_hindsight_subgoals(
+    bank: ExperienceBank,
+    goal_encoder: Any,
+    *,
+    qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions",
+    qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8",
+    window_ticks: int = 50,
+    max_episodes: int = 24,
+    workers: int = 4,
+) -> dict[str, int]:
+    """Universal Hindsight Subgoal Labeling ($0 local Qwen4-35B, H1/H6 strict).
+
+    Auto-captions actually achieved 5s visual-motor transitions across own-play episodes so
+    ConditionedNitroGenS1 learns to obey diverse short-horizon sub-intents from System 2.
+    """
+    import json
+    import re
+
+    # Prioritize highest-progress + newest episodes that don't yet have cached hindsight_embs
+    unlabeled = [ep for ep in bank.episodes if ep.hindsight_embs is None and ep.frames_jpg and ep.num_ticks >= window_ticks]
+    unlabeled.sort(key=lambda e: (e.success, round(e.terminal_progress, 2), e.ep_id), reverse=True)
+    targets = unlabeled[: max(0, int(max_episodes))]
+    if not targets:
+        return {"episodes_labeled": 0, "segments_labeled": 0}
+
+    jobs: list[tuple[TrajectoryRecord, int, int, bytes]] = []
+    for ep in targets:
+        t_len = ep.num_ticks
+        ep.hindsight_embs = np.zeros((t_len, 1024), dtype=np.float16)
+        vp = ep.vis_pooled.astype(np.float32)
+        for t0 in range(0, t_len - window_ticks + 1, window_ticks):
+            t1 = min(t_len - 1, t0 + window_ticks - 1)
+            # Skip static/stuck windows
+            if float(np.linalg.norm(vp[t1] - vp[t0])) < 0.25:
+                continue
+            f_idxs = [t0, t0 + window_ticks // 3, t0 + (2 * window_ticks) // 3, t1]
+            imgs = []
+            for idx in f_idxs:
+                raw = np.frombuffer(ep.frames_jpg[idx], dtype=np.uint8)  # type: ignore[index]
+                im = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+                imgs.append(cv2.resize(im, (256, 256), interpolation=cv2.INTER_AREA))
+            grid = np.concatenate([np.concatenate([imgs[0], imgs[1]], axis=1), np.concatenate([imgs[2], imgs[3]], axis=1)], axis=0)
+            ok, buf = cv2.imencode(".jpg", grid, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if ok:
+                jobs.append((ep, t0, t1, buf.tobytes()))
+
+    def _caption(item: tuple[TrajectoryRecord, int, int, bytes]) -> tuple[TrajectoryRecord, int, int, str]:
+        ep, t0, t1, jpg_bytes = item
+        b64 = base64.b64encode(jpg_bytes).decode("ascii")
+        payload = {
+            "model": qwen_model,
+            "messages": [
+                {"role": "system", "content": "Output raw JSON only. Be concise, concrete, and visually factual."},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "These 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right) "
+                                "show a 5-second clip of an agent moving in a 3D world. Describe in ONE short 4-9 word "
+                                "imperative spatial command what the agent actually achieved (e.g. 'run straight across stone bridge', "
+                                "'climb stairs upward', 'jump into large painting', 'turn left up grassy slope', 'advance dialogue text'). "
+                                'Return JSON only: {"subgoal": str}'
+                            ),
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                },
+            ],
+            "max_tokens": 48,
+            "temperature": 0.1,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = requests.post(qwen_url, json=payload, timeout=20.0)
+            r.raise_for_status()
+            txt = r.json()["choices"][0]["message"]["content"]
+            m = re.search(r"\{[\s\S]*\}", txt)
+            sub = str(json.loads(m.group(0) if m else txt).get("subgoal", "")).strip()[:100]
+            return ep, t0, t1, sub
+        except Exception:
+            return ep, t0, t1, ""
+
+    seg_ok = 0
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for ep, t0, t1, caption in ex.map(_caption, jobs):
+            if caption and ep.hindsight_embs is not None:
+                emb = goal_encoder.encode(caption).detach().cpu().numpy().astype(np.float16)
+                ep.hindsight_embs[t0 : t1 + 1] = emb
+                seg_ok += 1
+    return {"episodes_labeled": len(targets), "segments_labeled": seg_ok}

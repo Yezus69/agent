@@ -538,6 +538,20 @@ class ConditionedNitroGenS1(nn.Module):
                 actions = actions + dt * vel
         return actions.float()
 
+    def merge_lora_for_eval(self) -> int:
+        """Fold ZeroInitLoRALinear weights into base linear layers in-place for ~17-18 ms (>55 Hz) frozen eval."""
+        merged = 0
+        for name, mod in list(self.base.named_modules()):
+            if isinstance(mod, ZeroInitLoRALinear):
+                with torch.no_grad():
+                    delta_w = (mod.lora_b.weight.float() @ mod.lora_a.weight.float()) * mod.scale
+                    mod.base.weight.add_(delta_w.to(mod.base.weight.dtype))
+                parent_name, _, leaf = name.rpartition(".")
+                parent = self.base.get_submodule(parent_name) if parent_name else self.base
+                setattr(parent, leaf, mod.base)
+                merged += 1
+        return merged
+
     def save_adapter(self, path: Path | str, meta: dict[str, Any] | None = None) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)

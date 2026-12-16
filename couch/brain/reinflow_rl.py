@@ -313,3 +313,73 @@ class ReinFlowPolicyOptimizer:
             "clip_frac": float(np.mean(clips)) if clips else 0.0,
             "early_stopped": 1.0 if early_stopped else 0.0,
         }
+
+    def imagine_frontier_update(
+        self,
+        ens_wm: nn.Module,
+        vnet: nn.Module,
+        vis_tokens: torch.Tensor,
+        vis_hists: torch.Tensor,
+        goal_embs: torch.Tensor,
+        action_masks: torch.Tensor,
+        *,
+        vis_deltas: torch.Tensor | None = None,
+        prev_actions: torch.Tensor | None = None,
+        lcb_beta: float = 1.5,
+    ) -> dict[str, float]:
+        """Timescale-3 offline imagination inside V-JEPA 2 Ensemble WM from remembered frontier states (H3/H4 strict).
+
+        Rolls Flow-SDE candidates from real remembered frontier states, penalizes epistemic disagreement
+        with LCB (preventing OOD critic exploitation), and runs 1 tight KL-anchored PPO step.
+        """
+        n = int(vis_tokens.shape[0])
+        if n < 4:
+            return {"imag_pg_loss": 0.0, "imag_ep_std": 0.0, "imag_clip_frac": 0.0}
+        ens_wm.eval()
+        vnet.eval()
+        sample = self.sample_sde(
+            vis_tokens,
+            goal_embs,
+            action_masks,
+            vis_delta=vis_deltas,
+            prev_action=prev_actions,
+            vis_hist=vis_hists,
+        )
+        with torch.inference_mode():
+            v_cur = vnet.expected_value(vis_hists.float(), goal_embs.float())
+            pred_nv, ep_std, pred_adv = ens_wm.predict_with_uncertainty(
+                vis_hists.float(), sample.chain[:, -1].float(), goal_embs.float()
+            )
+            next_hist = torch.cat([vis_hists[:, 1:].float(), pred_nv.unsqueeze(1)], dim=1)
+            v_next = vnet.expected_value(next_hist, goal_embs.float())
+            # Epistemic LCB imagined advantage: penalizes uncertain OOD actions so RL stays on grounded physics
+            imag_adv = (v_next - v_cur) + 0.35 * pred_adv - float(lcb_beta) * ep_std
+
+        saved_epochs = self.cfg.ppo_epochs
+        saved_kl_beta = self.cfg.kl_beta
+        saved_clip = self.cfg.target_clip
+        try:
+            self.cfg.ppo_epochs = 1
+            self.cfg.kl_beta = max(self.cfg.kl_beta, 0.15)
+            self.cfg.target_clip = min(self.cfg.target_clip, 0.08)
+            st = self.update(
+                sample.chain,
+                sample.log_prob,
+                imag_adv,
+                vis_tokens,
+                goal_embs,
+                action_masks,
+                vis_deltas=vis_deltas,
+                prev_actions=prev_actions,
+                vis_hists=vis_hists,
+            )
+        finally:
+            self.cfg.ppo_epochs = saved_epochs
+            self.cfg.kl_beta = saved_kl_beta
+            self.cfg.target_clip = saved_clip
+        return {
+            "imag_pg_loss": st["pg_loss"],
+            "imag_ep_std": float(ep_std.mean().item()),
+            "imag_adv_mean": float(imag_adv.mean().item()),
+            "imag_clip_frac": st["clip_frac"],
+        }

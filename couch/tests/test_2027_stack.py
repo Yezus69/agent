@@ -35,6 +35,7 @@ BRAIN_MODULES = (
     REPO_ROOT / "couch/brain/dual_agent.py",
     REPO_ROOT / "couch/brain/reinflow_rl.py",
     REPO_ROOT / "couch/brain/vjepa_wm.py",
+    REPO_ROOT / "couch/brain/episodic_memory.py",
 )
 
 
@@ -434,3 +435,71 @@ def test_vjepa_latent_world_model_train_and_score(tmp_path: Path) -> None:
     vnet = DistributionalValueNet(vis_dim=1024, goal_dim=1024, d_model=64, n_bins=11)
     scores = wm2.score_candidates(torch.randn(1, 4, 1024), torch.randn(4, ACTION_HORIZON, ACTION_DIM), torch.randn(1, 1024), vnet=vnet)
     assert scores.shape == (4,) and torch.isfinite(scores).all()
+
+
+def test_visual_episodic_memory_and_familiarity_gate(tmp_path: Path) -> None:
+    from couch.brain.dual_agent import FamiliarityGate
+    from couch.brain.episodic_memory import VisualEpisodicMemory
+
+    # H7 lockout under test_mode=True
+    mem_test = VisualEpisodicMemory(test_mode=True)
+    with pytest.raises(RuntimeError, match="test_mode"):
+        mem_test.record(np.ones(1024, dtype=np.float32), scene_summary="bridge", what_failed="fell", next_tactic="stay left")
+    assert mem_test.format_for_scene(np.ones(1024, dtype=np.float32)) == []
+
+    # Visual-keyed separation: scene A and scene B never overwrite or pollute each other
+    rng = np.random.default_rng(19)
+    k_a = rng.normal(0, 1, size=1024).astype(np.float32)
+    k_b = rng.normal(0, 1, size=1024).astype(np.float32)
+    mem = VisualEpisodicMemory(test_mode=False)
+    mem.record(k_a, scene_summary="bridge", what_failed="fell right", next_tactic="stay left", subgoals=["hug left", "cross"])
+    mem.record(k_b, scene_summary="summit", what_failed="hit front", next_tactic="flank behind")
+    hits_a = mem.format_for_scene(k_a)
+    hits_b = mem.format_for_scene(k_b)
+    assert len(hits_a) == 1 and "stay left" in hits_a[0] and "flank behind" not in hits_a[0]
+    assert len(hits_b) == 1 and "flank behind" in hits_b[0]
+    p = mem.save(tmp_path / "mem.json")
+    mem2 = VisualEpisodicMemory(test_mode=False)
+    assert mem2.load(p) == 2
+
+    # FamiliarityGate: familiar vector stays in S1 (wake=False), novel vector wakes S2 (wake=True)
+    gate = FamiliarityGate(np.stack([k_a], axis=0), thresh=0.80, device="cpu")
+    wake_a, sim_a, _ = gate.should_wake_s2(torch.from_numpy(k_a))
+    assert (not wake_a) and sim_a > 0.99
+    gate.reset()
+    wake_b, sim_b, _ = gate.should_wake_s2(torch.from_numpy(k_b))
+    assert wake_b and sim_b < 0.30
+
+
+def test_vjepa_ensemble_lcb_offline_imagination() -> None:
+    from couch.brain.recap_trainer import ExperienceBank, TrajectoryRecord
+    from couch.brain.vjepa_wm import EnsembleLatentWorldModel, WorldModelTrainConfig, train_vjepa_ensemble
+
+    rng = np.random.default_rng(23)
+    bank = ExperienceBank(max_episodes=4)
+    t_len = 20
+    for s in range(2):
+        bank.add(
+            TrajectoryRecord(
+                ep_id=-1,
+                source="s1_reinflow",
+                seed=s,
+                goal_text="goal",
+                goal_emb=rng.normal(0, 1, size=1024).astype(np.float32),
+                vis_tokens=None,
+                vis_pooled=rng.normal(0, 0.3, size=(t_len, 1024)).astype(np.float16),
+                actions_ng=rng.uniform(0, 1, size=(t_len, ACTION_DIM)).astype(np.float32),
+                action_mask=np.ones(ACTION_DIM, dtype=np.float32),
+                hud_rewards=np.zeros(t_len, dtype=np.float32),
+                dense_progress=np.linspace(0.0, 0.5, t_len, dtype=np.float32),
+                success=0,
+                terminal_progress=0.5,
+            )
+        )
+    ens = EnsembleLatentWorldModel(k_members=3, d_model=64, horizon_ticks=3)
+    st = train_vjepa_ensemble(
+        bank, ens, cfg=WorldModelTrainConfig(steps=6, batch_size=8, horizon_ticks=3, vjepa_samples=0), use_vjepa_teacher=False, device="cpu"
+    )
+    assert np.isfinite(st["wm_loss"]) and st["k_members"] == 3.0
+    nv, ep_std, pa = ens.predict_with_uncertainty(torch.randn(4, 4, 1024), torch.randn(4, ACTION_HORIZON, ACTION_DIM), torch.randn(4, 1024))
+    assert nv.shape == (4, 1024) and ep_std.shape == (4,) and float(ep_std.min().item()) >= 0.0 and pa.shape == (4,)

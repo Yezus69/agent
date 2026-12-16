@@ -364,6 +364,74 @@ class DenseProgressScorer:
             except Exception:
                 pass
 
+        # Pass 2 (Frontier Zoom, H1/H6 universal): if episode entered a deeper frontier (>=0.35) with >=180 ticks left,
+        # sample 8 dense shuffled frames inside [t_front, T-1] for high-resolution within-stage progress!
+        if (not reward_hack) and success == 0 and len(ordered_prog) >= 4:
+            front_positions = [p_i for p_i, val in enumerate(ordered_prog) if val >= 0.35]
+            if front_positions:
+                f_pos0 = front_positions[0]
+                t_front = int(idxs[f_pos0])
+                rem_len = len(frames_rgb) - t_front
+                if rem_len >= 180:
+                    z_rel = sample_episode_indices(rem_len, num_frames=8)
+                    z_idxs = [t_front + int(k) for k in z_rel]
+                    z_perm = list(range(len(z_idxs)))
+                    rng.shuffle(z_perm)
+                    z_frames, z_labels, z_letters = [], [], []
+                    z_l2p: dict[str, int] = {}
+                    for j, p_i in enumerate(z_perm):
+                        let = chr(ord("A") + j)
+                        z_letters.append(let)
+                        z_l2p[let] = p_i
+                        z_frames.append(frames_rgb[z_idxs[p_i]])
+                        z_labels.append(f"Frame {let}")
+                    zoom_sheet = self.work_dir / f"gvl_zoom_{self._call_idx:05d}.png"
+                    make_contact_sheet(z_frames, z_labels, zoom_sheet, cols=4, scale=1.0)
+                    z_sys = (
+                        "You are scoring fine-grained WITHIN-STAGE visual progress on 8 SHUFFLED frames from inside an active "
+                        "stage/course/boss area (0 = stage entry point, trapped in pit/water/canyon, or knocked back; "
+                        "30 = crossed first obstacle/bridge; 60 = climbed significantly higher or advanced deep toward target/boss; "
+                        "85 = reached summit/boss arena or engaging boss; 100 = clearly completed the final objective). "
+                        "Output one raw JSON object only."
+                    )
+                    z_prompt = (
+                        f"Objective: {objective}\nManual excerpt:\n{brief[:900]}\n\n"
+                        f"Evaluate all shuffled within-stage frames {z_letters}. "
+                        "List in hazard_frames any frame trapped in water, pit, canyon bottom, pause menu, or death. "
+                        'Return JSON: {"hazard_frames": [...], "scores": {"A": int 0..100, ...}, "success": 0|1}'
+                    )
+                    try:
+                        z_raw = self._call_qwen_vision([zoom_sheet], z_sys, z_prompt)
+                        z_scores = z_raw.get("scores", {}) if isinstance(z_raw.get("scores"), dict) else {}
+                        z_haz: set[int] = set()
+                        for item in z_raw.get("hazard_frames", []) if isinstance(z_raw.get("hazard_frames"), list) else []:
+                            s_let = str(item).strip().replace("Frame ", "").strip().upper()
+                            if s_let in z_l2p:
+                                z_haz.add(z_l2p[s_let])
+                        base_p = max(0.40, float(ordered_prog[f_pos0]))
+                        z_ordered = [base_p] * len(z_idxs)
+                        for let, p_i in z_l2p.items():
+                            try:
+                                fv = float(z_scores.get(let, 0.0)) / 100.0
+                            except Exception:
+                                fv = 0.0
+                            fv = float(np.clip(fv, 0.0, 1.0))
+                            z_ordered[p_i] = min(base_p * 0.5, 0.20) if p_i in z_haz else float(base_p + (0.98 - base_p) * fv)
+                        if bool(z_raw.get("success", 0)):
+                            success = 1
+                            z_ordered[-1] = 1.0
+                        # Merge coarse pre-frontier frames with high-res within-frontier frames
+                        merged = [(idxs[i], ordered_prog[i]) for i in range(f_pos0)] + list(zip(z_idxs, z_ordered))
+                        merged.sort(key=lambda pair: pair[0])
+                        idxs = [p[0] for p in merged]
+                        ordered_prog = [p[1] for p in merged]
+                        z_rho = _spearman_corr(list(range(len(z_ordered))), z_ordered)
+                        term_prog = float(max(z_ordered[-2:])) if z_rho >= -0.25 else float(z_ordered[-1])
+                        if success == 1:
+                            term_prog = 1.0
+                    except Exception:
+                        pass
+
         return DenseScoreResult(
             frame_indices=idxs,
             frame_progress=ordered_prog,

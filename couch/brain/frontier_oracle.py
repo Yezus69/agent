@@ -208,3 +208,47 @@ class FrontierOracle:
         self.budget.debrief_calls += 1
         self._log("debrief", dt, cost, out)
         return out
+
+    def diagnose_frontier_clip(
+        self,
+        frontier_sheet: Path | str,
+        objective: str,
+        brief: str,
+        *,
+        prior_failures: Sequence[str] = (),
+        hud_summary: str = "",
+    ) -> dict[str, Any]:
+        """Timescale-1 crisp ~13s frontier failure-clip diagnosis (H7 strict: training only)."""
+        self._guard("debrief")
+        system = (
+            "You are a world-class embodied-AI spatial strategist analyzing a crisp 12-frame (~13 second) "
+            "chronological clip from the furthest frontier an autonomous player reached before failing or stalling. "
+            "Identify the exact spatial/physical cause in these frames and propose ONE concrete, DIFFERENT tactical "
+            "approach for the next attempt — grounded strictly in the visible geometry and game manual. "
+            "Never suggest button scripts or coordinates. Output one raw JSON object only."
+        )
+        prior_txt = "\n".join(f"- {f}" for f in prior_failures[-5:]) or "(none yet)"
+        prompt = (
+            f"Objective: {objective}\nManual brief:\n{brief[:1400]}\n"
+            f"HUD summary: {hud_summary or 'none'}\n"
+            f"Approaches that ALREADY FAILED at this exact visual frontier (DO NOT repeat these):\n{prior_txt}\n\n"
+            "Inspect the 12 chronological frames (#1 -> #12) and return JSON with exact keys:\n"
+            '{"scene_summary": str (<=10 words describing this landmark), '
+            '"what_failed": str (<=25 words concrete cause in this clip), '
+            '"next_tactic": str (<=30 words concrete different spatial tactic to try next life), '
+            '"subgoals": [str, ...] (2 to 3 short sequential 4-8 word visual-motor subgoals)}'
+        )
+        text, dt, cost = self._invoke(prompt, [Path(frontier_sheet)], system)
+        data = extract_json(text)
+        subs = data.get("subgoals", [])
+        if not isinstance(subs, list):
+            subs = []
+        out = {
+            "scene_summary": str(data.get("scene_summary", ""))[:120],
+            "what_failed": str(data.get("what_failed", ""))[:200],
+            "next_tactic": str(data.get("next_tactic", ""))[:240],
+            "subgoals": [str(s).strip()[:100] for s in subs if str(s).strip()][:4],
+        }
+        self.budget.debrief_calls += 1
+        self._log("frontier_clip", dt, cost, out)
+        return out
