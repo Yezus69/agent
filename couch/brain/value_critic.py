@@ -279,6 +279,10 @@ class DenseProgressScorer:
         if ((k_len - 1) in hazard_pos or tail_hazards >= 2) and success == 0:
             reward_hack = True
             reason = f"[TERMINAL_HAZARD tail={tail_hazards}] {reason}"[:240]
+        # 2b) Majority-hazard episode (>=50% of sampled frames in water/pit/dialogue) cannot claim high frontier
+        if (not reward_hack) and len(hazard_pos) >= max(3, k_len // 2) and success == 0:
+            ordered_prog = [min(p, 0.15) for p in ordered_prog]
+            end_prog = min(end_prog, 0.15)
         # 3) Reversed / retreating trajectory: strongly negative temporal ordering
         if rho < -0.40 or (rho < -0.20 and net_delta < -0.15):
             reward_hack = True

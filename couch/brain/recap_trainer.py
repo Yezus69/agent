@@ -343,7 +343,8 @@ class RecapTrainer:
             return {"adv_mean": 0.0, "opt_thresh": 0.0}
         arr = np.asarray(all_adv, dtype=np.float32)
         best_p = max((ep.terminal_progress for ep in bank.episodes), default=0.0)
-        frontier_thresh = max(0.18, 0.60 * best_p)
+        # Keep frontier_thresh bounded in [0.20, 0.35] so one outlier never starves real Castle/BoB breakthroughs
+        frontier_thresh = max(0.20, min(0.35, 0.50 * best_p))
         has_frontier = any(
             (ep.success > 0 or ep.terminal_progress >= frontier_thresh)
             for ep in bank.episodes
@@ -462,7 +463,7 @@ class RecapTrainer:
                     use_sub = (ep.subgoal_embs is not None) and (float(rng.random()) < 0.50)
                     goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
                     adv_b.append(a_id)
-                    base_w = 2.0 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.55)
+                    base_w = (1.5 + 2.5 * max(0.0, ep.terminal_progress)) if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.50)
                     if a_id == ADV_OPT and btn_active:
                         base_w *= 2.2
                     w_b.append(base_w)

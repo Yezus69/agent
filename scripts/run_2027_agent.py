@@ -208,12 +208,18 @@ def main() -> None:
                         [cv2.cvtColor(cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB) for b in ep.frames_jpg],
                         axis=0,
                     )
-                    gvl = scorer.score_trajectory_gvl(frms, ep.goal_text, _brief_rescore, seed=ep.seed)
+                    gvl = scorer.score_trajectory_gvl(frms, ep.goal_text, _brief_rescore, seed=ep.seed, reference_sheet=best_ref_sheet)
                     ep.dense_progress = scorer.interpolate_per_tick_progress(ep.num_ticks, gvl.frame_indices, gvl.frame_progress)
                     ep.terminal_progress = float(gvl.terminal_progress)
                     ep.gvl_spearman = float(gvl.gvl_spearman)
                     ep.success = max(ep.success, int(gvl.success))
                     ep.returns = compute_episode_returns(ep.hud_rewards, ep.dense_progress, ep.success, terminal_progress=ep.terminal_progress)
+                    if (not gvl.reward_hack_flag) and gvl.terminal_progress > best_prog:
+                        best_prog = gvl.terminal_progress
+                        rsheet = sheets_dir / f"rescore_ep{ep.ep_id:03d}_s{ep.seed}.png"
+                        s_idxs = sample_episode_indices(len(frms), num_frames=16)
+                        make_contact_sheet([frms[k] for k in s_idxs], [f"#{j+1} t={k}" for j, k in enumerate(s_idxs)], rsheet, cols=4)
+                        best_ref_sheet = rsheet
                     print(f"[RESCORE ep={ep.ep_id} s={ep.seed}] gvl={ep.terminal_progress:.2f} rho={ep.gvl_spearman:.2f}", flush=True)
     recap = RecapTrainer(
         s1,
