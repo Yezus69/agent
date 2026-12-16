@@ -182,11 +182,16 @@ def main() -> None:
         s1.load_adapter(args.resume_adapter)
     goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
     vnet = DistributionalValueNet().to(s1.device_obj)
-    bank = ExperienceBank(max_episodes=200)
+    bank = ExperienceBank(max_episodes=60)
     recap = RecapTrainer(
         s1,
         vnet,
-        RecapConfig(value_steps=args.recap_value_steps, policy_steps=args.recap_policy_steps),
+        RecapConfig(
+            value_steps=args.recap_value_steps,
+            policy_steps=args.recap_policy_steps,
+            batch_size=16,
+            policy_lr=1.5e-4,
+        ),
     )
 
     best_ref_sheet: Path | None = None
@@ -336,9 +341,17 @@ def main() -> None:
                             make_contact_sheet([ep_frames[j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], sheet, cols=4)
                             best_ref_sheet = sheet
 
-                    # Subsample up to 256 transitions for fast ReinFlow PPO epoch on RTX 4090
+                    # Hybrid advantage: 50% dense per-step V_phi advantage + 50% group-relative (GRPO) episode return
+                    ep_scores = np.asarray(round_progs, dtype=np.float32)
+                    ep_std = float(ep_scores.std())
+                    if ep_std > 1e-4:
+                        grpo_ep = (ep_scores - float(ep_scores.mean())) / ep_std
+                        for j in range(n):
+                            adv_mat[:, j] = 0.5 * adv_mat[:, j] + 0.5 * grpo_ep[j]
+
+                    # Subsample up to 384 transitions for fast ReinFlow PPO/GRPO epoch on RTX 4090
                     flat_n = t_len * n
-                    keep_n = min(flat_n, 256)
+                    keep_n = min(flat_n, 384)
                     sel = torch.randperm(flat_n)[:keep_n]
                     chains_f = batch["chains"].reshape(flat_n, *batch["chains"].shape[2:])[sel].to(s1.device_obj)
                     lp_f = batch["logprobs"].reshape(flat_n)[sel].to(s1.device_obj)

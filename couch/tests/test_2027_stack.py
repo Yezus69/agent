@@ -81,7 +81,7 @@ def test_lumine_parser_and_kbm_mapper():
     assert len(pads) == 2
     assert pads[0][0][1] > 0.5  # forward W
     assert pads[0][1][0] == 1  # Space -> A
-    assert pads[0][1][4] == 1  # dx=+9 >= thresh -> C_RIGHT
+    assert pads[0][1][3] == 1  # dx=+18 with invert_cam_x=True pans right via C_LEFT
     assert pads[1][1][1] == 1  # LB -> B
     assert pads[1][1][2] == 1  # Ctrl -> Z
     prompt = build_lumine_system_prompt(spec, "Reach the summit", episodic_notes=["Avoid the moat"])

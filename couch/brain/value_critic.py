@@ -160,8 +160,10 @@ class DenseProgressScorer:
                 {"role": "system", "content": system},
                 {"role": "user", "content": content},
             ],
-            "max_tokens": 512,
+            "max_tokens": 768,
             "temperature": 0.1,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_object"},
         }
         r = requests.post(self.qwen_url, json=payload, timeout=self.timeout_s)
         r.raise_for_status()
@@ -181,20 +183,20 @@ class DenseProgressScorer:
         """GVL shuffled-frame progress estimation + anti-hacking consistency + optional pairwise audit."""
         self._call_idx += 1
         idxs = sample_episode_indices(len(frames_rgb), num_frames=num_frames)
-        # Keep index 0 as explicit START anchor; shuffle remaining frames so VLM cannot cheat by index order
-        anchor_idx = idxs[0]
-        rest = idxs[1:]
+        # All-shuffled GVL: shuffle ALL frames (including t=0 and t=T-1) so VLM must judge absolute visual progress
         rng = random.Random(int(seed) + self._call_idx * 997)
-        perm = list(range(len(rest)))
+        perm = list(range(len(idxs)))
         rng.shuffle(perm)
 
-        panel_frames = [frames_rgb[anchor_idx]]
-        panel_labels = ["START (t=0%)"]
+        panel_frames = []
+        panel_labels = []
         letter_to_pos: dict[str, int] = {}
+        letters = []
         for j, p_i in enumerate(perm):
             letter = chr(ord("A") + j)
-            letter_to_pos[letter] = p_i + 1
-            panel_frames.append(frames_rgb[rest[p_i]])
+            letters.append(letter)
+            letter_to_pos[letter] = p_i
+            panel_frames.append(frames_rgb[idxs[p_i]])
             panel_labels.append(f"Frame {letter}")
 
         gvl_sheet = self.work_dir / f"gvl_{self._call_idx:05d}.png"
@@ -202,18 +204,20 @@ class DenseProgressScorer:
 
         system = (
             "You are a precise visual progress estimator for 3D video games and robotics (Generative Value Learning). "
-            "START is the beginning of the episode (0% progress). Frames A, B, C... are in SHUFFLED random order. "
-            "Judge each frame strictly by visual task progress toward the objective — never assume alphabetical order "
-            "means later in time. Camera spinning in place, pause menus, falling into hazards/water, or standing stuck "
-            "must receive 0% or very low progress. Output raw JSON only."
+            "Frames A, B, C... are in SHUFFLED random order — never assume alphabetical order is chronological. "
+            "First briefly note what distinct location/action each frame shows, then score each frame's ABSOLUTE "
+            "progress from 0 to 100 along the objective (0 = starting area / water / hazard / stuck / pause menu; "
+            "20-35 = entered interior/next room; 45-65 = entered target world/stage; 70-90 = crossed major obstacle "
+            "or advanced deep toward target; 100 = clearly achieved the final objective). "
+            "Output one raw JSON object only."
         )
-        letters = [chr(ord("A") + j) for j in range(len(rest))]
         prompt = (
             f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
-            f"Score progress from 0 to 100 for each shuffled frame {letters} relative to START (0).\n"
-            "Also flag if the player appears stuck/spinning/paused/in a hazard (reward_hack=true) or achieved the objective (success=1).\n"
-            "Return JSON with exact keys:\n"
-            '{"scores": {"A": int, ...}, "success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
+            f"Evaluate all shuffled frames {letters}. "
+            "Set reward_hack=true if all frames are identical/stuck/paused/trapped in water or a hazard.\n"
+            "Return JSON with exact keys (observations first, then scores):\n"
+            '{"observations": {"A": "brief 5-word scene", ...}, "scores": {"A": int, ...}, '
+            '"success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
         )
         raw = self._call_qwen_vision([gvl_sheet], system, prompt)
         scores_map = raw.get("scores", {}) if isinstance(raw.get("scores"), dict) else {}
@@ -227,24 +231,39 @@ class DenseProgressScorer:
                 fval = 0.0
             ordered_prog[pos] = float(np.clip(fval, 0.0, 1.0))
 
-        # Temporal ordering consistency (Spearman rho between true time order and GVL-estimated progress)
-        rho = _spearman_corr(list(range(1, len(idxs))), ordered_prog[1:])
+        # Temporal ordering consistency (Spearman rho between true time order 0..K-1 and GVL-estimated progress)
+        rho = _spearman_corr(list(range(len(idxs))), ordered_prog)
+        end_prog = float(max(ordered_prog[-2:])) if len(ordered_prog) >= 2 else float(ordered_prog[-1])
+        start_prog = float(min(ordered_prog[:2])) if len(ordered_prog) >= 2 else float(ordered_prog[0])
+        net_delta = end_prog - start_prog
+        peak_prog = float(max(ordered_prog)) if ordered_prog else 0.0
+        spread = peak_prog - float(min(ordered_prog))
+
         reward_hack = bool(raw.get("reward_hack", False))
         conf = float(np.clip(float(raw.get("confidence", 0.5)), 0.0, 1.0))
         success = int(bool(raw.get("success", 0)))
         reason = str(raw.get("reason", ""))[:240]
 
-        # Anti-hacking damping: if frames cannot be ordered consistently and no success, damp noisy spikes
-        peak_prog = float(max(ordered_prog[1:])) if len(ordered_prog) > 1 else 0.0
-        term_prog = float(ordered_prog[-1]) if ordered_prog else 0.0
+        # Anti-hacking gates:
+        # 1) Static / zero-spread clips cannot claim progress
+        if spread < 0.04 and end_prog < 0.90:
+            reward_hack = True
+        # 2) Reversed / retreating trajectory: strongly negative temporal ordering
+        if rho < -0.25 or (rho < -0.05 and net_delta < -0.15):
+            reward_hack = True
+            reason = f"[RETREAT rho={rho:.2f} net={net_delta:.2f}] {reason}"[:240]
+
         if reward_hack:
-            ordered_prog = [min(p, 0.05) for p in ordered_prog]
-            term_prog = min(term_prog, 0.05)
+            ordered_prog = [0.0 for _ in ordered_prog]
+            term_prog = 0.0
             success = 0
-        elif rho < 0.15 and success == 0 and peak_prog > 0.25:
-            scale = max(0.25, 0.5 + rho)
-            ordered_prog = [p * scale for p in ordered_prog]
-            term_prog *= scale
+        else:
+            # Preserve true absolute visual progress while damping temporally inconsistent clips
+            term_prog = float(end_prog)
+            if rho < 0.10 and success == 0:
+                damp = max(0.30, 0.55 + rho)
+                ordered_prog = [float(p * damp) for p in ordered_prog]
+                term_prog *= damp
 
         uncertainty = float(np.clip((1.0 - conf) + max(0.0, 0.4 - rho) * 0.5, 0.0, 1.0))
         audited = False

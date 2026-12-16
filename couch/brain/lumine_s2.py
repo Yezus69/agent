@@ -218,14 +218,24 @@ class KbmToPadMapper:
         spec: EnvSpec,
         bindings: dict[str, tuple[str, ...]] | None = None,
         mouse_dx_thresh: int = 8,
-        mouse_dy_thresh: int = 12,
+        mouse_dy_thresh: int = 16,
+        invert_cam_x: bool = True,
     ) -> None:
         self.spec = spec
         self.bindings = bindings or default_kbm_bindings_for_spec(spec)
         self.btn_labels = tuple(spec.action_labels[spec.cont_dim :])
         self.mouse_dx_thresh = int(mouse_dx_thresh)
         self.mouse_dy_thresh = int(mouse_dy_thresh)
+        self.invert_cam_x = bool(invert_cam_x)
         self._btn_index = {name.upper(): i for i, name in enumerate(self.btn_labels)}
+        self._dx_accum = 0.0
+        self._dy_accum = 0.0
+        self._cam_cooldown = 0
+
+    def reset(self) -> None:
+        self._dx_accum = 0.0
+        self._dy_accum = 0.0
+        self._cam_cooldown = 0
 
     def slices_to_pads(
         self,
@@ -275,12 +285,26 @@ class KbmToPadMapper:
                 mapped = self.bindings.get(name, ())
                 if any(k in keys_union for k in mapped):
                     btn[idx] = 1
-            if "C_LEFT" in self._btn_index and dx_sum <= -self.mouse_dx_thresh:
-                btn[self._btn_index["C_LEFT"]] = 1
-            if "C_RIGHT" in self._btn_index and dx_sum >= self.mouse_dx_thresh:
-                btn[self._btn_index["C_RIGHT"]] = 1
-            if "C_DOWN" in self._btn_index and dy_sum >= self.mouse_dy_thresh:
-                btn[self._btn_index["C_DOWN"]] = 1
+            # Rising-edge pulse accumulator for discrete camera buttons so continuous mouse sweeps rotate smoothly
+            self._dx_accum = float(np.clip(self._dx_accum * 0.6 + dx_sum, -80.0, 80.0))
+            self._dy_accum = float(np.clip(self._dy_accum * 0.6 + dy_sum, -80.0, 80.0))
+            if self._cam_cooldown > 0:
+                self._cam_cooldown -= 1
+            else:
+                right_pan_btn = "C_LEFT" if self.invert_cam_x else "C_RIGHT"
+                left_pan_btn = "C_RIGHT" if self.invert_cam_x else "C_LEFT"
+                if self._dx_accum >= self.mouse_dx_thresh and right_pan_btn in self._btn_index:
+                    btn[self._btn_index[right_pan_btn]] = 1
+                    self._dx_accum = 0.0
+                    self._cam_cooldown = 1
+                elif self._dx_accum <= -self.mouse_dx_thresh and left_pan_btn in self._btn_index:
+                    btn[self._btn_index[left_pan_btn]] = 1
+                    self._dx_accum = 0.0
+                    self._cam_cooldown = 1
+                elif self._dy_accum >= self.mouse_dy_thresh and "C_DOWN" in self._btn_index:
+                    btn[self._btn_index["C_DOWN"]] = 1
+                    self._dy_accum = 0.0
+                    self._cam_cooldown = 1
             out.append((cont, btn))
         return out
 
@@ -294,7 +318,7 @@ class LumineS2Client:
         model: str = "Lumine2",
         max_tokens: int = 384,
         timeout: float = 30.0,
-        target_hw: tuple[int, int] = (360, 640),
+        target_hw: tuple[int, int] = (480, 640),
         jpeg_quality: int = 85,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -435,6 +459,7 @@ class LumineStreamingActor:
                 bindings=self.mapper.bindings,
             )
         self.client.reset()
+        self.mapper.reset()
         self._queue.clear()
         self.thoughts.clear()
         self.latencies_ms.clear()
@@ -503,8 +528,10 @@ class EpisodicReflector:
                     ],
                 },
             ],
-            "max_tokens": 256,
+            "max_tokens": 384,
             "temperature": 0.2,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_object"},
         }
         r = requests.post(self.qwen_url, json=payload, timeout=60.0)
         r.raise_for_status()
