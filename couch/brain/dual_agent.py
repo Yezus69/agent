@@ -76,6 +76,11 @@ class DualRateAgent:
         self._latest_frame: np.ndarray | None = None
         self._dir_frames: list[np.ndarray] = []
         self._dir_tick: int = 0
+        self._dir_in_fade: bool = False
+        self._dir_urgent: bool = False
+        self._dir_trans_count: int = 0
+        self._dir_post_trans: int = 0
+        self._s2_query_idx: int = 0
         self._pending_directive: str = ""
         self._active_directive: str = ""
         self._current_goal_text: str = self.objective
@@ -99,16 +104,28 @@ class DualRateAgent:
             if not self._frame_event.wait(timeout=0.10):
                 continue
             now = time.perf_counter()
-            if now - last_run < self.director_interval_s:
-                continue
             with self._lock:
+                urgent = self._dir_urgent
+                if urgent:
+                    self._dir_urgent = False
+                just_tr = urgent or (self._dir_post_trans > 0)
+                tr_cnt = self._dir_trans_count
                 snaps = [f.copy() for f in self._dir_frames]
                 prev_d = self._active_directive
+            if (not urgent) and (now - last_run < self.director_interval_s):
+                continue
             if not snaps or self.director is None:
                 continue
             last_run = time.perf_counter()
             try:
-                d = self.director.direct(snaps, self.objective, self.spec.brief, prev_directive=prev_d)
+                d = self.director.direct(
+                    snaps,
+                    self.objective,
+                    self.spec.brief,
+                    prev_directive=prev_d,
+                    just_transitioned=just_tr,
+                    transition_count=tr_cnt,
+                )
                 if d:
                     emb = self.goal_encoder.encode(d)
                     with self._lock:
@@ -131,8 +148,9 @@ class DualRateAgent:
                 continue
             with self._lock:
                 frame = None if self._latest_frame is None else self._latest_frame.copy()
-                dir_msg = self._pending_directive
+                dir_msg = self._pending_directive or (self._active_directive if (self._s2_query_idx % 3) == 0 else "")
                 self._pending_directive = ""
+                self._s2_query_idx += 1
             if frame is None:
                 continue
             last_run = time.perf_counter()
@@ -177,6 +195,11 @@ class DualRateAgent:
             self._latest_frame = None
             self._dir_frames.clear()
             self._dir_tick = 0
+            self._dir_in_fade = False
+            self._dir_urgent = False
+            self._dir_trans_count = 0
+            self._dir_post_trans = 0
+            self._s2_query_idx = 0
             self._pending_directive = ""
             self._active_directive = ""
             self._current_goal_text = self.objective
@@ -218,9 +241,20 @@ class DualRateAgent:
         t0 = time.perf_counter()
         s2_ready_pad: tuple[np.ndarray, np.ndarray] | None = None
         if self.mode in ("dual_async", "dual_fused"):
+            luma = float(frame_rgb.mean())
             with self._lock:
                 self._latest_frame = frame_rgb
-                if (self._dir_tick % 6) == 0:
+                if luma < 22.0:
+                    self._dir_in_fade = True
+                elif self._dir_in_fade and luma >= 35.0:
+                    self._dir_in_fade = False
+                    self._dir_urgent = True
+                    self._dir_trans_count += 1
+                    self._dir_post_trans = 60
+                    self._dir_frames = self._dir_frames[-2:] + [frame_rgb]
+                if self._dir_post_trans > 0:
+                    self._dir_post_trans -= 1
+                if (self._dir_tick % 6) == 0 and luma >= 25.0:
                     self._dir_frames.append(frame_rgb)
                     if len(self._dir_frames) > 4:
                         self._dir_frames.pop(0)

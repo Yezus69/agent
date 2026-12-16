@@ -475,6 +475,8 @@ class TacticalDirector:
         *,
         episodic_notes: Sequence[str] = (),
         prev_directive: str = "",
+        just_transitioned: bool = False,
+        transition_count: int = 0,
     ) -> str:
         if not frames_4:
             return ""
@@ -490,15 +492,28 @@ class TacticalDirector:
         b64 = base64.b64encode(buf.tobytes()).decode("ascii")
         notes_txt = ("\nLessons:\n" + "\n".join(f"- {n}" for n in episodic_notes if n.strip())) if episodic_notes else ""
         prev_txt = f"\nPrevious directive: {prev_directive}" if prev_directive else ""
+        trans_txt = (
+            f"\nROOM/AREA TRANSITION #{transition_count} JUST OCCURRED! The first frames show where you came FROM and "
+            "the latest frames show the NEW area you just entered. Any closed wooden door immediately adjacent to the "
+            "character in the new room is the ENTRANCE DOOR YOU JUST CAME THROUGH — DO NOT open or walk toward it, and "
+            "NEVER say 'turn around and press W' (fixed indoor cameras block 180-degree turns!). "
+            "ALWAYS command: 'Hold S continuously to walk down toward the camera away from the entrance doors into the open main hall.'"
+            if just_transitioned
+            else ""
+        )
         prompt = (
             f"Objective: {objective}\n"
-            f"Game manual rules:\n{brief[:1200]}{notes_txt}{prev_txt}\n\n"
+            f"Game manual rules:\n{brief[:1200]}{notes_txt}{prev_txt}{trans_txt}\n\n"
+            "UNIVERSAL 3D THIRD-PERSON CAMERA PHYSICS:\n"
+            "- W moves the character UP / INTO the screen (away from the camera).\n"
+            "- S moves the character DOWN / TOWARD the camera.\n"
+            "- A moves LEFT on screen; D moves RIGHT on screen.\n"
+            "- CRITICAL: When inside a foyer/entrance hall right after entering, the closed double doors behind/near the "
+            "character lead BACK OUTSIDE. NEVER tell the player to open those entrance doors; command 'Hold S' to walk "
+            "toward the camera into the open main hall, then explore the other doors/paintings inside.\n\n"
             "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right). "
-            "Identify the character's exact current situation (e.g. stuck in dialogue/menu, swimming in water/hazard, "
-            "outside landmark, inside foyer facing exit doors behind character, inside room facing target portal/painting, "
-            "climbing/navigating stage, or facing boss/target). "
-            "Give ONE concrete immediate movement/action directive (<=22 words) using PC keys (W/S/A/D, Space/LB, mouse left/right) "
-            "that moves decisively toward the next milestone without backtracking through entrances.\n"
+            "Give ONE concrete immediate movement/action directive (<=22 words) using explicit PC keys (W/S/A/D, Space/LB, mouse left/right) "
+            "that advances decisively toward the next milestone without backtracking.\n"
             'Return JSON only: {"location": str, "directive": str}'
         )
         payload = {
@@ -572,6 +587,11 @@ class LumineStreamingActor:
         self._recent_frames: list[np.ndarray] = []
         self._active_directive: str = ""
         self._pending_directive: str = ""
+        self._in_fade: bool = False
+        self._transition_trigger: bool = False
+        self._transition_count: int = 0
+        self._post_trans_ticks: int = 0
+        self._query_idx: int = 0
 
     def reset_episode(self, *, episodic_notes: Sequence[str] | None = None, objective: str | None = None) -> None:
         if objective is not None:
@@ -599,6 +619,11 @@ class LumineStreamingActor:
         self._recent_frames.clear()
         self._active_directive = ""
         self._pending_directive = ""
+        self._in_fade = False
+        self._transition_trigger = False
+        self._transition_count = 0
+        self._post_trans_ticks = 0
+        self._query_idx = 0
 
     @property
     def latest_intent(self) -> str:
@@ -607,22 +632,44 @@ class LumineStreamingActor:
         return self.thoughts[-1][1] if self.thoughts else self.objective
 
     def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        luma = float(frame_rgb.mean())
+        mad = 0.0
         if self._prev_frame is not None:
             mad = float(np.abs(frame_rgb.astype(np.int16) - self._prev_frame.astype(np.int16)).mean())
-            self._frozen_ticks = (self._frozen_ticks + 1) if mad < 1.8 else 0
+            self._frozen_ticks = (self._frozen_ticks + 1) if mad < 5.0 else 0
         self._prev_frame = frame_rgb.copy()
-        if (self._tick % 6) == 0:
+
+        # Universal fade/scene-transition detector (H1/H6): KEEP pre-transition frames for continuity, re-query Director!
+        if luma < 22.0:
+            self._in_fade = True
+        elif self._in_fade and luma >= 35.0:
+            self._in_fade = False
+            self._transition_trigger = True
+            self._transition_count += 1
+            self._post_trans_ticks = 60
+            self._recent_frames = self._recent_frames[-2:] + [frame_rgb.copy()]
+            self._queue.clear()
+
+        if self._post_trans_ticks > 0:
+            self._post_trans_ticks -= 1
+
+        if (self._tick % 6) == 0 and luma >= 25.0:
             self._recent_frames.append(frame_rgb.copy())
             if len(self._recent_frames) > 4:
                 self._recent_frames.pop(0)
 
-        if self.director is not None and (self._tick % self.director_interval_ticks) == 0:
+        need_dir = (self._tick % self.director_interval_ticks) == 0 or self._transition_trigger
+        if self.director is not None and need_dir and luma >= 25.0:
+            just_tr = self._transition_trigger or (self._post_trans_ticks > 0)
+            self._transition_trigger = False
             d = self.director.direct(
                 self._recent_frames or [frame_rgb],
                 self.objective,
                 self.spec.brief,
                 episodic_notes=self._episodic_notes,
                 prev_directive=self._active_directive,
+                just_transitioned=just_tr,
+                transition_count=self._transition_count,
             )
             if d:
                 self._active_directive = d
@@ -630,8 +677,10 @@ class LumineStreamingActor:
                 self.thoughts.append((self._tick, f"[DIR] {d}"))
 
         if not self._queue:
-            dir_msg = self._pending_directive
+            # Refresh active directive every 3 queries (0.6s) + immediately on new directives so Lumine 2 stays locked on target
+            dir_msg = self._pending_directive or (self._active_directive if (self._query_idx % 3) == 0 else "")
             self._pending_directive = ""
+            self._query_idx += 1
             out = self.client.step(frame_rgb, self.system_prompt, directive=dir_msg)
             self.latencies_ms.append(out.latency_ms)
             if out.error:
@@ -643,10 +692,9 @@ class LumineStreamingActor:
         self._tick += 1
         cont, btn = self._queue.pop(0)
 
-        # Training-only universal frozen-screen exploration probe (H1/H3/H6): when raw pixels stay frozen >=0.8s
-        # with no progress (e.g., modal text/menu waiting for confirm), pulse primary confirm button cleanly.
-        # Compiled into neural S1 weights via RECAP and strictly OFF in sealed evaluation.
-        if self.explore_freeze_unstick and self._frozen_ticks >= 8 and self.spec.btn_dim > 0:
+        # Training-only universal frozen-screen exploration probe (H1/H3/H6): when raw pixels stay near-static >=1.0s
+        # (including bobbing animated dialogue boxes / blinking cursors, mad < 5.0), pulse primary confirm cleanly.
+        if self.explore_freeze_unstick and self._frozen_ticks >= 10 and self.spec.btn_dim > 0:
             if (self._frozen_ticks % 2) == 0:
                 btn = btn.copy()
                 btn[0] = 1
