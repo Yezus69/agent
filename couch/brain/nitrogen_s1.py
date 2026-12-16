@@ -196,27 +196,28 @@ def unpack_nitrogen_chunk_to_pad(
 
     rx = float(np.clip(jr[:, 0].mean(), -1.0, 1.0))
     ry = float(np.clip(y_sign * jr[:, 1].mean(), -1.0, 1.0))
-    b_max = bt.max(axis=0) > 0.5
+    b_on = bt.mean(axis=0) > 0.5
 
+    # Strict 1-to-1 bijection with pack_pad_to_nitrogen_action so untrained channels never leak
     btn = np.zeros(len(btn_labels), dtype=np.uint8)
     for i, name in enumerate(btn_labels):
         up = name.upper()
         if up == "A":
-            btn[i] = int(b_max[BTN_IDX["SOUTH"]])
+            btn[i] = int(b_on[BTN_IDX["SOUTH"]])
         elif up == "B":
-            btn[i] = int(b_max[BTN_IDX["WEST"]] or b_max[BTN_IDX["EAST"]])
+            btn[i] = int(b_on[BTN_IDX["WEST"]])
         elif up == "Z":
-            btn[i] = int(b_max[BTN_IDX["LEFT_TRIGGER"]] or b_max[BTN_IDX["LEFT_SHOULDER"]])
+            btn[i] = int(b_on[BTN_IDX["LEFT_TRIGGER"]])
         elif up == "C_LEFT":
-            btn[i] = int((rx < -stick_thresh) or b_max[BTN_IDX["RIGHT_LEFT"]])
+            btn[i] = int(rx < -stick_thresh)
         elif up == "C_RIGHT":
-            btn[i] = int((rx > stick_thresh) or b_max[BTN_IDX["RIGHT_RIGHT"]])
+            btn[i] = int(rx > stick_thresh)
         elif up == "C_DOWN":
-            btn[i] = int((ry < -stick_thresh) or b_max[BTN_IDX["RIGHT_BOTTOM"]])
+            btn[i] = int(ry < -stick_thresh)
         elif up == "R":
-            btn[i] = int(b_max[BTN_IDX["RIGHT_SHOULDER"]] or b_max[BTN_IDX["RIGHT_TRIGGER"]])
+            btn[i] = int(b_on[BTN_IDX["RIGHT_SHOULDER"]])
         elif up == "START":
-            btn[i] = int(b_max[BTN_IDX["START"]])
+            btn[i] = int(b_on[BTN_IDX["START"]])
     return cont, btn
 
 

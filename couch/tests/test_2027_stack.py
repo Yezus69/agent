@@ -228,3 +228,69 @@ def test_nitrogen_s1_step0_parity_recap_reinflow_and_nonblocking_dual_agent(tmp_
         agent.stop_episode()
     # 5 calls must finish well under 300 ms even while S2 is blocked sleeping 1500 ms!
     assert elapsed_ms < 300.0, f"H5 violation: DualRateAgent blocked on slow S2 ({elapsed_ms:.1f} ms for 5 ticks)"
+
+
+def test_nitrogen_pack_unpack_no_ghost_buttons() -> None:
+    from couch.brain.nitrogen_s1 import BTN_IDX, unpack_nitrogen_chunk_to_pad
+
+    labels = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R")
+    chunk = np.zeros((18, 25), dtype=np.float32)
+    chunk[:, 0:4] = 0.5
+    # Activate ONLY unmasked/untrained secondary Xbox buttons — MUST NOT leak into B, Z, R, or C_*
+    for ghost in ("EAST", "LEFT_SHOULDER", "RIGHT_TRIGGER", "RIGHT_LEFT", "RIGHT_RIGHT", "RIGHT_BOTTOM"):
+        chunk[:, 4 + BTN_IDX[ghost]] = 1.0
+    _, btn = unpack_nitrogen_chunk_to_pad(chunk, labels, cont_dim=2, steps_per_tick=3)
+    assert btn.sum() == 0, f"untrained ghost buttons leaked into pad: {btn}"
+
+
+def test_kbm_mapper_preserves_tap_edges_and_idle_hold_pulses() -> None:
+    from couch.adapter.env_proto import EnvSpec
+    from couch.brain.lumine_s2 import ActionSlice, KbmToPadMapper
+
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief="manual",
+        max_ticks=20,
+    )
+    mapper = KbmToPadMapper(spec)
+    # Rapid 30 Hz tap-release [space, "", space, "", space, ""] MUST produce alternating [1, 0, 1, 0] edges, not [1, 1, 1, 1]
+    rapid_tap = [
+        ActionSlice(0, 0, 0, ("space",)),
+        ActionSlice(0, 0, 0, ()),
+        ActionSlice(0, 0, 0, ("space",)),
+        ActionSlice(0, 0, 0, ()),
+        ActionSlice(0, 0, 0, ("space",)),
+        ActionSlice(0, 0, 0, ()),
+    ]
+    a_seq = [int(b[0]) for _, b in mapper.slices_to_pads(rapid_tap, n_ticks=2)]
+    a_seq += [int(b[0]) for _, b in mapper.slices_to_pads(rapid_tap, n_ticks=2)]
+    assert a_seq == [1, 0, 1, 0], f"Nyquist tap aliasing regression: {a_seq}"
+
+    # Continuous stationary hold while stick is idle must emit a release edge by tick 4 (advances modal dialogues)
+    mapper.reset()
+    solid_hold = [ActionSlice(0, 0, 0, ("space",)) for _ in range(6)]
+    hold_seq = []
+    for _ in range(3):
+        hold_seq.extend(int(b[0]) for _, b in mapper.slices_to_pads(solid_hold, n_ticks=2))
+    assert 0 in hold_seq and 1 in hold_seq, f"stationary hold never released for dialogue edge: {hold_seq}"
+
+
+def test_recap_long_horizon_credit_propagation() -> None:
+    from couch.brain.recap_trainer import compute_episode_returns
+
+    t_len = 1000
+    hud = np.zeros(t_len, dtype=np.float32)
+    prog_win = np.zeros(t_len, dtype=np.float32)
+    prog_win[700:] = 0.25
+    ret_win = compute_episode_returns(hud, prog_win, success=0, terminal_progress=0.25)
+
+    prog_fail = np.zeros(t_len, dtype=np.float32)
+    ret_fail = compute_episode_returns(hud, prog_fail, success=0, terminal_progress=0.0)
+
+    # Early t=0..200 navigation leading to a late milestone MUST strongly beat a zero-progress episode!
+    assert float(ret_win[:200].mean()) > float(ret_fail[:200].mean()) + 0.10, (
+        f"Early credit vanished: win={ret_win[:200].mean():.4f} vs fail={ret_fail[:200].mean():.4f}"
+    )

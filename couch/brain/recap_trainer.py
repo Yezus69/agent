@@ -40,6 +40,7 @@ class TrajectoryRecord:
     returns: np.ndarray | None = None
     advantages: np.ndarray | None = None
     adv_ids: np.ndarray | None = None
+    subgoal_embs: np.ndarray | None = None  # optional (T, 1024) float16 live S2 intent embeddings
 
     @property
     def num_ticks(self) -> int:
@@ -72,11 +73,12 @@ def compute_episode_returns(
     dense_progress: np.ndarray,
     success: int,
     *,
-    gamma: float = 0.99,
+    terminal_progress: float | None = None,
+    gamma: float = 0.997,
     progress_scale: float = 0.8,
-    step_cost: float = 0.001,
+    step_cost: float = 0.0004,
 ) -> np.ndarray:
-    """Combine universal HUD outcomes + dense progress deltas into discounted returns in [-1, 1]."""
+    """Multi-horizon pi*0.6 RECAP returns in [-1, 1] giving full credit to early navigation leading to milestones."""
     t_len = len(hud_rewards)
     if t_len == 0:
         return np.zeros(0, dtype=np.float32)
@@ -87,12 +89,22 @@ def compute_episode_returns(
     r = np.asarray(hud_rewards, dtype=np.float32) + progress_scale * dp - step_cost
     if success > 0:
         r[-1] += 1.0
-    ret = np.zeros(t_len, dtype=np.float32)
+    disc_ret = np.zeros(t_len, dtype=np.float32)
     g = 0.0
     for i in range(t_len - 1, -1, -1):
         g = float(r[i]) + gamma * g
-        ret[i] = g
-    return np.clip(ret, -1.0, 1.0)
+        disc_ret[i] = g
+
+    # Undiscounted remaining-progress anchor (pi*0.6 RECAP style) so early ticks leading to a milestone get credit
+    term_p = float(prog[-1]) if terminal_progress is None else float(terminal_progress)
+    future_peak = np.maximum.accumulate(prog[::-1])[::-1]
+    effective_target = np.minimum(future_peak, max(term_p, float(success)))
+    rem_prog = np.maximum(0.0, effective_target - prog)
+    speed_bonus = 1.0 - 0.25 * (np.arange(t_len, dtype=np.float32) / max(1.0, float(t_len)))
+    anchor = (effective_target * 0.65 + rem_prog * 0.35) * speed_bonus - 0.10 * (1.0 - np.clip(term_p * 5.0, 0.0, 1.0))
+
+    ret = 0.45 * disc_ret + 0.55 * anchor
+    return np.clip(ret, -1.0, 1.0).astype(np.float32)
 
 
 class ExperienceBank:
@@ -106,7 +118,12 @@ class ExperienceBank:
     def add(self, rec: TrajectoryRecord) -> TrajectoryRecord:
         rec.ep_id = self._next_id
         self._next_id += 1
-        rec.returns = compute_episode_returns(rec.hud_rewards, rec.dense_progress, rec.success)
+        rec.returns = compute_episode_returns(
+            rec.hud_rewards,
+            rec.dense_progress,
+            rec.success,
+            terminal_progress=rec.terminal_progress,
+        )
         self.episodes.append(rec)
         if len(self.episodes) > self.max_episodes:
             # Protect wins and top-progress frontiers; drop oldest low-progress duplicates
@@ -135,6 +152,7 @@ class ExperienceBank:
         gvl_spearman: float,
         s1_model: ConditionedNitroGenS1,
         encode_batch: int = 32,
+        subgoal_embs: np.ndarray | None = None,
     ) -> TrajectoryRecord:
         t_len = len(actions)
         obs_frames = frames_rgb[:t_len]
@@ -169,6 +187,7 @@ class ExperienceBank:
             success=int(success),
             terminal_progress=float(terminal_progress),
             gvl_spearman=float(gvl_spearman),
+            subgoal_embs=None if subgoal_embs is None else np.asarray(subgoal_embs[:t_len], dtype=np.float16),
         )
 
 
@@ -274,6 +293,14 @@ class RecapTrainer:
             ids[ep.advantages >= opt_thresh] = ADV_OPT
             if ep.success > 0:
                 ids[ep.advantages >= 0.0] = ADV_OPT
+            # Never label stagnant frozen no-op frames (e.g. stuck dialogue / wall-stare) as ADV_OPT
+            if ep.num_ticks > 1:
+                vp = ep.vis_pooled.astype(np.float32)
+                dv = np.linalg.norm(vp[1:] - vp[:-1], axis=-1)
+                da = np.abs(ep.actions_ng[1:] - ep.actions_ng[:-1]).sum(axis=-1)
+                stagnant = np.zeros(ep.num_ticks, dtype=bool)
+                stagnant[1:] = (dv < 0.08) & (da < 0.02)
+                ids[stagnant & (ids == ADV_OPT)] = ADV_NEG
             ep.adv_ids = ids
             opt_cnt += int((ids == ADV_OPT).sum())
             pos_cnt += int((ids == ADV_POS).sum())
@@ -345,7 +372,8 @@ class RecapTrainer:
                     w_b.append(0.75)
                 else:
                     a_id = int(ep.adv_ids[t])
-                    goal_b.append(ep.goal_emb)
+                    use_sub = (ep.subgoal_embs is not None) and (float(rng.random()) < 0.50)
+                    goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
                     adv_b.append(a_id)
                     w_b.append(1.8 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.6))
             if not act_b:

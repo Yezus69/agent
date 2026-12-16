@@ -205,8 +205,10 @@ class DenseProgressScorer:
         system = (
             "You are a precise visual progress estimator for 3D video games and robotics (Generative Value Learning). "
             "Frames A, B, C... are in SHUFFLED random order — never assume alphabetical order is chronological. "
-            "First briefly note what distinct location/action each frame shows, then score each frame's ABSOLUTE "
-            "progress from 0 to 100 along the objective (0 = starting area / water / hazard / stuck / pause menu; "
+            "First briefly note what distinct location/action each frame shows, identify any frames in hazard/water/stuck "
+            "and any frames clearly inside a new interior/room/stage beyond the starting outdoor area, then score each frame's "
+            "ABSOLUTE progress from 0 to 100 along the objective (0 = starting area / swimming in water / pit / hazard / "
+            "oxygen-or-health drain / stuck / pause menu; 5-15 = approaching entrance/bridge in starting area; "
             "20-35 = entered interior/next room; 45-65 = entered target world/stage; 70-90 = crossed major obstacle "
             "or advanced deep toward target; 100 = clearly achieved the final objective). "
             "Output one raw JSON object only."
@@ -214,13 +216,30 @@ class DenseProgressScorer:
         prompt = (
             f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
             f"Evaluate all shuffled frames {letters}. "
+            "List in hazard_frames EVERY frame letter showing the character swimming in water, in a pit/hazard, "
+            "dead, paused, or stuck in dialogue/against a wall. "
+            "List in new_zone_frames ONLY frame letters clearly inside an interior room, building, or new stage "
+            "after leaving the starting outdoor area.\n"
             "Set reward_hack=true if all frames are identical/stuck/paused/trapped in water or a hazard.\n"
-            "Return JSON with exact keys (observations first, then scores):\n"
-            '{"observations": {"A": "brief 5-word scene", ...}, "scores": {"A": int, ...}, '
-            '"success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
+            "Return JSON with exact keys (observations first, then lists, then scores):\n"
+            '{"observations": {"A": "brief 5-word scene", ...}, "hazard_frames": ["..."], "new_zone_frames": ["..."], '
+            '"scores": {"A": int, ...}, "success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
         )
         raw = self._call_qwen_vision([gvl_sheet], system, prompt)
         scores_map = raw.get("scores", {}) if isinstance(raw.get("scores"), dict) else {}
+
+        def _parse_frame_letters(key: str) -> set[int]:
+            vals = raw.get(key, [])
+            out_pos: set[int] = set()
+            if isinstance(vals, list):
+                for item in vals:
+                    s = str(item).strip().replace("Frame ", "").strip().upper()
+                    if s in letter_to_pos:
+                        out_pos.add(letter_to_pos[s])
+            return out_pos
+
+        hazard_pos = _parse_frame_letters("hazard_frames")
+        new_zone_pos = _parse_frame_letters("new_zone_frames")
 
         ordered_prog = [0.0] * len(idxs)
         for letter, pos in letter_to_pos.items():
@@ -229,12 +248,19 @@ class DenseProgressScorer:
                 fval = float(val) / 100.0
             except Exception:
                 fval = 0.0
-            ordered_prog[pos] = float(np.clip(fval, 0.0, 1.0))
+            fval = float(np.clip(fval, 0.0, 1.0))
+            if pos in hazard_pos:
+                fval = 0.0
+            elif pos not in new_zone_pos and fval < 0.90:
+                # Starting-zone frames cannot claim interior/new-stage progress
+                fval = min(fval, 0.15)
+            ordered_prog[pos] = fval
 
         # Temporal ordering consistency (Spearman rho between true time order 0..K-1 and GVL-estimated progress)
-        rho = _spearman_corr(list(range(len(idxs))), ordered_prog)
-        end_prog = float(max(ordered_prog[-2:])) if len(ordered_prog) >= 2 else float(ordered_prog[-1])
-        start_prog = float(min(ordered_prog[:2])) if len(ordered_prog) >= 2 else float(ordered_prog[0])
+        k_len = len(idxs)
+        rho = _spearman_corr(list(range(k_len)), ordered_prog)
+        end_prog = float(max(ordered_prog[-2:])) if k_len >= 2 else float(ordered_prog[-1])
+        start_prog = float(min(ordered_prog[:2])) if k_len >= 2 else float(ordered_prog[0])
         net_delta = end_prog - start_prog
         peak_prog = float(max(ordered_prog)) if ordered_prog else 0.0
         spread = peak_prog - float(min(ordered_prog))
@@ -248,7 +274,12 @@ class DenseProgressScorer:
         # 1) Static / zero-spread clips cannot claim progress
         if spread < 0.04 and end_prog < 0.90:
             reward_hack = True
-        # 2) Reversed / retreating trajectory: strongly negative temporal ordering
+        # 2) Terminal hazard/water/stall trap: ended in hazard or >=2 of last 3 frames in hazard
+        tail_hazards = sum(1 for p in range(max(0, k_len - 3), k_len) if p in hazard_pos)
+        if ((k_len - 1) in hazard_pos or tail_hazards >= 2) and success == 0:
+            reward_hack = True
+            reason = f"[TERMINAL_HAZARD tail={tail_hazards}] {reason}"[:240]
+        # 3) Reversed / retreating trajectory: strongly negative temporal ordering
         if rho < -0.25 or (rho < -0.05 and net_delta < -0.15):
             reward_hack = True
             reason = f"[RETREAT rho={rho:.2f} net={net_delta:.2f}] {reason}"[:240]
@@ -268,18 +299,51 @@ class DenseProgressScorer:
         uncertainty = float(np.clip((1.0 - conf) + max(0.0, 0.4 - rho) * 0.5, 0.0, 1.0))
         audited = False
 
-        # Active FrontierOracle audit ONLY on non-trivial frontier progress / breakthroughs (never obvious stalls)
-        if (
-            self.oracle is not None
-            and not self.oracle.test_mode
-            and reference_sheet is not None
-            and (peak_prog >= 0.15 or term_prog >= 0.15 or success == 1)
-            and (uncertainty >= self.uncertainty_audit_thresh or success == 1 or term_prog >= 0.65)
-            and self.oracle.budget.audit_calls < self.oracle.budget.max_audit_calls
-        ):
+        # $0 local pairwise verification against best_ref_sheet before claiming new frontier or spending oracle calls
+        chrono_sheet: Path | None = None
+        if not reward_hack and reference_sheet is not None and term_prog >= 0.18:
             chrono_sheet = self.work_dir / f"chrono_{self._call_idx:05d}.png"
             chrono_labels = [f"#{k+1} t={idx}" for k, idx in enumerate(idxs)]
             make_contact_sheet([frames_rgb[i] for i in idxs], chrono_labels, chrono_sheet, cols=4, scale=1.0)
+            try:
+                pair = self._call_qwen_vision(
+                    [chrono_sheet, reference_sheet],
+                    "You compare two chronological gameplay contact sheets A (image 1) and B (image 2). Output raw JSON only.",
+                    (
+                        f"Objective: {objective}\n"
+                        "Compare trajectory A (image 1) vs trajectory B (image 2). "
+                        "Water/moat/hazard or staying in the starting outdoor area is <= 0.10 progress. "
+                        "Entering a new interior is ~0.20-0.30; entering target stage is ~0.45-0.65; completing objective is 1.0. "
+                        'Return JSON: {"winner": "A"|"B"|"tie", "progress_a": float 0..1, "reward_hack_a": bool, "reason": str}'
+                    ),
+                )
+                pa = float(np.clip(float(pair.get("progress_a", term_prog)), 0.0, 1.0))
+                if bool(pair.get("reward_hack_a", False)):
+                    reward_hack = True
+                    ordered_prog = [0.0 for _ in ordered_prog]
+                    term_prog = 0.0
+                    success = 0
+                elif str(pair.get("winner", "")).upper() == "B" and pa < term_prog:
+                    ratio = pa / max(1e-4, term_prog)
+                    ordered_prog = [float(np.clip(p * ratio, 0.0, 1.0)) for p in ordered_prog]
+                    term_prog = pa
+            except Exception:
+                pass
+
+        # Active FrontierOracle audit ONLY on verified non-trivial breakthroughs (>=0.20 after local check)
+        if (
+            self.oracle is not None
+            and not self.oracle.test_mode
+            and not reward_hack
+            and reference_sheet is not None
+            and (term_prog >= 0.20 or success == 1)
+            and (uncertainty >= self.uncertainty_audit_thresh or success == 1 or term_prog >= 0.35)
+            and self.oracle.budget.audit_calls < self.oracle.budget.max_audit_calls
+        ):
+            if chrono_sheet is None:
+                chrono_sheet = self.work_dir / f"chrono_{self._call_idx:05d}.png"
+                chrono_labels = [f"#{k+1} t={idx}" for k, idx in enumerate(idxs)]
+                make_contact_sheet([frames_rgb[i] for i in idxs], chrono_labels, chrono_sheet, cols=4, scale=1.0)
             try:
                 verdict = self.oracle.audit_progress_pair(chrono_sheet, reference_sheet, objective, brief)
                 audited = True

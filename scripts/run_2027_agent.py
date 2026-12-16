@@ -141,8 +141,9 @@ def main() -> None:
     ap.add_argument("--objective", default="Enter Princess Peach's Castle, enter Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.")
     ap.add_argument("--s2-episodes", type=int, default=8)
     ap.add_argument("--max-ticks", type=int, default=600)
-    ap.add_argument("--recap-value-steps", type=int, default=200)
-    ap.add_argument("--recap-policy-steps", type=int, default=400)
+    ap.add_argument("--s2-max-ticks", type=int, default=0, help="Optional override for Stage A S2 ticks (0 = use --max-ticks)")
+    ap.add_argument("--recap-value-steps", type=int, default=300)
+    ap.add_argument("--recap-policy-steps", type=int, default=1800)
     ap.add_argument("--reinflow-rounds", type=int, default=4)
     ap.add_argument("--fleet-size", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1001)
@@ -208,15 +209,16 @@ def main() -> None:
     try:
         # ---- Stage A: Streaming System-2 Exploration + Cross-Life SASH Reflection ----
         if args.s2_episodes > 0:
+            s2_ticks = int(args.s2_max_ticks) if int(args.s2_max_ticks) > 0 else int(args.max_ticks)
             s2_client = LumineS2Client(base_url=args.lumine_url)
             s2_client.health()
             try:
-                with make_env("sm64", gpu=args.gpu, max_ticks=args.max_ticks) as env:
+                with make_env("sm64", gpu=args.gpu, max_ticks=s2_ticks) as env:
                     actor = LumineStreamingActor(s2_client, env.spec, args.objective, ticks_per_query=2)
                     btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
                     for i in range(args.s2_episodes):
                         seed = args.seed + i
-                        frames, actions, infos = _collect_s2_episode(env, actor, seed, args.max_ticks, list(reflector.notes))
+                        frames, actions, infos = _collect_s2_episode(env, actor, seed, s2_ticks, list(reflector.notes))
                         hud = hud_sense.score_episode(frames)
                         gvl = scorer.score_trajectory_gvl(
                             frames, args.objective, env.spec.brief, seed=seed, reference_sheet=best_ref_sheet
@@ -225,6 +227,11 @@ def main() -> None:
                         sheet = sheets_dir / f"s2_ep{i:03d}_s{seed}.png"
                         s_idxs = sample_episode_indices(len(frames), num_frames=16)
                         make_contact_sheet([frames[k] for k in s_idxs], [f"#{j+1} t={k}" for j, k in enumerate(s_idxs)], sheet, cols=4)
+
+                        sub_embs = np.stack(
+                            [goal_enc.encode(txt).cpu().numpy() for txt in actor.tick_intents[: len(actions)]],
+                            axis=0,
+                        ).astype(np.float16) if actor.tick_intents else None
 
                         rec = bank.make_record_from_rollout(
                             source="s2_explore",
@@ -240,10 +247,11 @@ def main() -> None:
                             terminal_progress=gvl.terminal_progress,
                             gvl_spearman=gvl.gvl_spearman,
                             s1_model=s1,
+                            subgoal_embs=sub_embs,
                         )
                         bank.add(rec)
 
-                        if gvl.terminal_progress > best_prog:
+                        if (not gvl.reward_hack_flag) and gvl.terminal_progress > best_prog:
                             best_prog = gvl.terminal_progress
                             best_ref_sheet = sheet
                             failed_sheets_streak.clear()
@@ -335,12 +343,20 @@ def main() -> None:
                         telem = summarize_sm64_eval(ep_infos[j], hz=10.0)
                         round_stars.append(telem["max_stars"])
 
-                        if gvl.terminal_progress > best_prog:
+                        if (not gvl.reward_hack_flag) and gvl.terminal_progress > best_prog:
                             best_prog = gvl.terminal_progress
                             sheet = sheets_dir / f"rf_r{r:02d}_b{j}_s{r_seeds[j]}.png"
                             s_idxs = sample_episode_indices(len(ep_frames[j]), num_frames=16)
                             make_contact_sheet([ep_frames[j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], sheet, cols=4)
                             best_ref_sheet = sheet
+
+                    # Always save the top-scoring body's contact sheet each ReinFlow round for visual inspection
+                    if round_progs:
+                        best_j = int(np.argmax(round_progs))
+                        r_sheet = sheets_dir / f"rf_r{r:02d}_top_b{best_j}_s{r_seeds[best_j]}.png"
+                        if not r_sheet.exists():
+                            s_idxs = sample_episode_indices(len(ep_frames[best_j]), num_frames=16)
+                            make_contact_sheet([ep_frames[best_j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], r_sheet, cols=4)
 
                     # Gate ReinFlow PPO/GRPO strictly on real progress differentiation so sandpit noise never collapses policy
                     ep_scores = np.asarray(round_progs, dtype=np.float32)

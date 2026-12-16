@@ -235,11 +235,15 @@ class KbmToPadMapper:
         self._dx_accum = 0.0
         self._dy_accum = 0.0
         self._cam_cooldown = 0
+        self._prev_btn = np.zeros(self.spec.btn_dim, dtype=np.uint8)
+        self._btn_hold = np.zeros(self.spec.btn_dim, dtype=np.int32)
 
     def reset(self) -> None:
         self._dx_accum = 0.0
         self._dy_accum = 0.0
         self._cam_cooldown = 0
+        self._prev_btn.fill(0)
+        self._btn_hold.fill(0)
 
     def slices_to_pads(
         self,
@@ -285,10 +289,25 @@ class KbmToPadMapper:
                 cont[3] = float(np.clip(dy_sum / max(1.0, self.mouse_dy_thresh * 4.0), -1.0, 1.0))
 
             btn = np.zeros(self.spec.btn_dim, dtype=np.uint8)
+            stick_idle = (abs(float(cont[0])) + abs(float(cont[1]))) < 0.05 if self.spec.cont_dim >= 2 else True
             for idx, name in enumerate(self.btn_labels):
                 mapped = self.bindings.get(name, ())
-                if any(k in keys_union for k in mapped):
-                    btn[idx] = 1
+                hits = sum(1 for s in sub if any(k in s.keys for k in mapped))
+                if hits == 0:
+                    btn[idx] = 0
+                    self._btn_hold[idx] = 0
+                elif hits < len(sub):
+                    # Preserve 30 Hz -> 10 Hz tap-release edges against Nyquist aliasing
+                    btn[idx] = 0 if self._prev_btn[idx] else 1
+                    self._btn_hold[idx] = int(btn[idx])
+                else:
+                    # Continuous hold: pulse a 1-tick release every 4 ticks when stick is idle (modal dialogues/menus)
+                    if stick_idle and self._btn_hold[idx] >= 3:
+                        btn[idx] = 0
+                        self._btn_hold[idx] = 0
+                    else:
+                        btn[idx] = 1
+                        self._btn_hold[idx] += 1
             # Rising-edge pulse accumulator for discrete camera buttons so continuous mouse sweeps rotate smoothly
             self._dx_accum = float(np.clip(self._dx_accum * 0.6 + dx_sum, -80.0, 80.0))
             self._dy_accum = float(np.clip(self._dy_accum * 0.6 + dy_sum, -80.0, 80.0))
@@ -309,6 +328,7 @@ class KbmToPadMapper:
                     btn[self._btn_index["C_DOWN"]] = 1
                     self._dy_accum = 0.0
                     self._cam_cooldown = 1
+            self._prev_btn[:] = btn
             out.append((cont, btn))
         return out
 
@@ -447,6 +467,7 @@ class LumineStreamingActor:
         )
         self._queue: list[tuple[np.ndarray, np.ndarray]] = []
         self.thoughts: list[tuple[int, str]] = []
+        self.tick_intents: list[str] = []
         self.latencies_ms: list[float] = []
         self.errors: list[str] = []
         self._tick = 0
@@ -466,6 +487,7 @@ class LumineStreamingActor:
         self.mapper.reset()
         self._queue.clear()
         self.thoughts.clear()
+        self.tick_intents.clear()
         self.latencies_ms.clear()
         self.errors.clear()
         self._tick = 0
@@ -483,6 +505,7 @@ class LumineStreamingActor:
             if out.thought:
                 self.thoughts.append((self._tick, out.thought))
             self._queue.extend(self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query))
+        self.tick_intents.append(self.latest_intent)
         self._tick += 1
         return self._queue.pop(0)
 
