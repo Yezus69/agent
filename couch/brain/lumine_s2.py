@@ -511,6 +511,14 @@ class TacticalDirector:
             "- CRITICAL: When inside a foyer/entrance hall right after entering, the closed double doors behind/near the "
             "character lead BACK OUTSIDE. NEVER tell the player to open those entrance doors; command 'Hold S' to walk "
             "toward the camera into the open main hall, then explore the other doors/paintings inside.\n"
+            "- PORTAL / PAINTING ENTRY: When standing directly in front of a target doorway, warp portal, or large framed "
+            "painting on a wall, command 'Hold W and tap Space to jump straight into the center of the painting/portal.'\n"
+            "- HIGH-GROUND & BRIDGE DISCIPLINE: Stay centered on narrow bridges, planks, ramps, and mountain trails; keep "
+            "climbing upward toward higher ledges, peaks, and boss arenas. If you fall into water, a trench, or a low canyon "
+            "beneath a bridge, DO NOT walk against vertical cliffs — immediately climb the nearest sloped bank or green ramp "
+            "back up onto higher ground.\n"
+            "- BOSS / LARGE ENEMY RULE: Against large enemies/bosses that resist frontal hits, circle behind them to grab or "
+            "attack from behind (LB/Space) rather than running head-on into them.\n"
             "- ANTI-STALL RULE: If the 4 frames show the character still facing the same locked/star door, railing, wall, "
             "moat water, or dead-end trench despite your previous directive, NEVER repeat the same direction — command a "
             "sharp turn/escape (e.g. walk away onto open higher ground or try a different unmarked door)!\n\n"
@@ -561,7 +569,7 @@ class LumineStreamingActor:
         bindings: dict[str, tuple[str, ...]] | None = None,
         explore_freeze_unstick: bool = False,
         director: TacticalDirector | None = None,
-        director_interval_ticks: int = 30,
+        director_interval_ticks: int = 20,
     ) -> None:
         self.client = client
         self.spec = spec

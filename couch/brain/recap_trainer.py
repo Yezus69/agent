@@ -85,9 +85,14 @@ def compute_episode_returns(
     if t_len == 0:
         return np.zeros(0, dtype=np.float32)
     prog = np.asarray(dense_progress, dtype=np.float32)
+    running_max = np.maximum.accumulate(prog)
+    retreat = np.maximum(0.0, running_max - prog)
     dp = np.zeros(t_len, dtype=np.float32)
     if t_len > 1:
-        dp[:-1] = prog[1:] - prog[:-1]
+        # Credit only NEW frontier gains (running_max increases) and penalize regressions — prevents exit/re-enter farming
+        frontier_gain = np.maximum(0.0, running_max[1:] - running_max[:-1])
+        prog_drop = np.maximum(0.0, prog[:-1] - prog[1:])
+        dp[:-1] = frontier_gain - 1.0 * prog_drop
     r = np.asarray(hud_rewards, dtype=np.float32) + progress_scale * dp - step_cost
     if success > 0:
         r[-1] += 1.0
@@ -97,15 +102,17 @@ def compute_episode_returns(
         g = float(r[i]) + gamma * g
         disc_ret[i] = g
 
-    # Undiscounted remaining-progress anchor (pi*0.6 RECAP style) so early ticks leading to a milestone get credit
+    # Monotonic progress anchor + retreat penalty (pi*0.6 RECAP): credit early forward play, penalize re-exits/backtracking
     term_p = float(prog[-1]) if terminal_progress is None else float(terminal_progress)
     future_peak = np.maximum.accumulate(prog[::-1])[::-1]
     effective_target = np.minimum(future_peak, max(term_p, float(success)))
-    rem_prog = np.maximum(0.0, effective_target - prog)
     speed_bonus = 1.0 - 0.25 * (np.arange(t_len, dtype=np.float32) / max(1.0, float(t_len)))
-    anchor = (effective_target * 0.65 + rem_prog * 0.35) * speed_bonus - 0.10 * (1.0 - np.clip(term_p * 5.0, 0.0, 1.0))
+    anchor = (
+        (effective_target * 0.55 + prog * 0.45) * speed_bonus
+        - 0.10 * (1.0 - np.clip(term_p * 5.0, 0.0, 1.0))
+    )
 
-    ret = 0.45 * disc_ret + 0.55 * anchor
+    ret = 0.45 * disc_ret + 0.55 * anchor - 0.75 * retreat
     return np.clip(ret, -1.0, 1.0).astype(np.float32)
 
 
@@ -373,14 +380,19 @@ class RecapTrainer:
                 ids[ep.advantages >= opt_thresh] = ADV_OPT
                 if ep.success > 0:
                     ids[ep.advantages >= 0.0] = ADV_OPT
-            # Never label stagnant frozen no-op frames (e.g. stuck dialogue / wall-stare) as ADV_OPT
+            # Never label stagnant frozen no-op frames OR backtracking/pre-exit retreat valleys as ADV_OPT
             if ep.num_ticks > 1:
                 vp = ep.vis_pooled.astype(np.float32)
                 dv = np.linalg.norm(vp[1:] - vp[:-1], axis=-1)
                 da = np.abs(ep.actions_ng[1:] - ep.actions_ng[:-1]).sum(axis=-1)
                 stagnant = np.zeros(ep.num_ticks, dtype=bool)
                 stagnant[1:] = (dv < 0.08) & (da < 0.02)
-                ids[stagnant & (ids == ADV_OPT)] = ADV_NEG
+                prog = np.asarray(ep.dense_progress, dtype=np.float32)
+                running_max = np.maximum.accumulate(prog)
+                look = min(40, max(4, ep.num_ticks // 20))
+                future_prog = np.concatenate([prog[look:], np.full(look, prog[-1], dtype=np.float32)])
+                retreating = (prog < running_max - 0.04) | (future_prog < prog - 0.04)
+                ids[(stagnant | retreating) & (ids == ADV_OPT)] = ADV_NEG
             ep.adv_ids = ids
             opt_cnt += int((ids == ADV_OPT).sum())
             pos_cnt += int((ids == ADV_POS).sum())
@@ -394,10 +406,13 @@ class RecapTrainer:
             "frac_neg": neg_cnt / tot,
         }
 
-    def train_policy_recap(self, bank: ExperienceBank, steps: int | None = None) -> dict[str, float]:
+    def train_policy_recap(self, bank: ExperienceBank, steps: int | None = None, *, lr: float | None = None) -> dict[str, float]:
         if not bank.episodes:
             return {"recap_loss": 0.0}
         n_steps = int(steps or self.cfg.policy_steps)
+        base_lr = float(self.cfg.policy_lr if lr is None else lr)
+        for pg in self.p_opt.param_groups:
+            pg["lr"] = base_lr
         rng = np.random.default_rng()
 
         # Precompute action chunks + stratified OPT index pool so failures never drown breakthroughs
@@ -421,7 +436,7 @@ class RecapTrainer:
         self.s1.train()
         self.s1.base.eval()
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.p_opt, T_max=max(1, n_steps), eta_min=self.cfg.policy_lr * 0.1
+            self.p_opt, T_max=max(1, n_steps), eta_min=base_lr * 0.1
         )
 
         losses: list[float] = []

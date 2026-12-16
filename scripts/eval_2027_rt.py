@@ -80,7 +80,8 @@ def main() -> None:
         if args.adapter_ckpt is not None:
             s1_model.load_adapter(args.adapter_ckpt)
         s1_model.eval()
-        goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
+        # Keep GoalTextEncoder on CPU when background async threads run so GPU 0 is 100% uncontended for fast S1
+        goal_enc = GoalTextEncoder(device="cpu" if args.mode in ("dual_async", "dual_fused") else f"cuda:{args.gpu}")
 
     hud_sense = PixelOutcomeSense("sm64", device=f"cuda:{args.gpu}")
     episodes: list[dict[str, Any]] = []
@@ -138,6 +139,7 @@ def main() -> None:
                         ep = run_realtime_episode(env, agent, seed=seed, max_ticks=args.max_ticks, hz=args.hz)
                     finally:
                         s2_updates = agent.s2_updates
+                        dir_updates = agent.dir_updates
                         s2_pad_hits = agent.s2_pad_hits
                         s1_fallback_ticks = agent.s1_fallback_ticks
                         agent.stop_episode()
@@ -154,6 +156,7 @@ def main() -> None:
                         "late_ticks": ep["late_ticks"],
                         "frame_to_action_ms": ep["frame_to_action_ms"],
                         "s2_updates": s2_updates,
+                        "dir_updates": dir_updates,
                         "s2_pad_hits": s2_pad_hits,
                         "s1_fallback_ticks": s1_fallback_ticks,
                         "hud": {k: v for k, v in hud.items() if k != "rewards"},
@@ -165,7 +168,7 @@ def main() -> None:
                         f"[{args.mode} seed={seed}] levels={telem['level_names']} castle={telem['entered_castle']} "
                         f"bob={telem['entered_bob']} stars={telem['max_stars']} water={telem['water_rate']:.3f} "
                         f"f2p_p50={ep['frame_to_action_ms']['median']:.2f}ms late={ep['late_ticks']}/{ep['total_ticks']} "
-                        f"s2={s2_updates} hits={s2_pad_hits} s1_fb={s1_fallback_ticks}",
+                        f"dir={dir_updates} s2={s2_updates} hits={s2_pad_hits} s1_fb={s1_fallback_ticks}",
                         flush=True,
                     )
     finally:

@@ -342,3 +342,56 @@ def test_recap_frontier_only_adv_opt_and_strategist_reset() -> None:
     for ep in bank.episodes[:-1]:
         assert ep.adv_ids is not None and int((ep.adv_ids == ADV_OPT).sum()) == 0
     assert bank.episodes[-1].adv_ids is not None and int((bank.episodes[-1].adv_ids == ADV_OPT).sum()) > 0
+
+
+def test_recap_penalizes_retreat_and_masks_exit_valleys() -> None:
+    from couch.brain.nitrogen_s1 import ADV_NEG, ADV_OPT
+    from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer, TrajectoryRecord, compute_episode_returns
+    from couch.brain.value_critic import DistributionalValueNet
+
+    # Simulate entering a room (0.30), retreating back out (0.10), then re-entering and reaching 0.50
+    t_len = 200
+    prog = np.zeros(t_len, dtype=np.float32)
+    prog[40:70] = 0.30
+    prog[70:110] = 0.10  # retreat valley!
+    prog[110:150] = 0.30
+    prog[150:] = 0.50
+    ret = compute_episode_returns(np.zeros(t_len, dtype=np.float32), prog, success=0, terminal_progress=0.50)
+    assert float(ret[75:105].mean()) < float(ret[45:60].mean()) - 0.10, (
+        f"Retreat valley got higher return than forward entry: valley={ret[75:105].mean():.3f} vs forward={ret[45:60].mean():.3f}"
+    )
+
+    class _StubS1:
+        device_obj = torch.device("cpu")
+        def trainable_parameters(self):
+            return [torch.nn.Parameter(torch.zeros(1))]
+
+    rng = np.random.default_rng(11)
+    bank = ExperienceBank(max_episodes=5)
+    vp = np.cumsum(rng.normal(0, 0.5, size=(t_len, 1024)).astype(np.float32), axis=0).astype(np.float16)
+    bank.add(
+        TrajectoryRecord(
+            ep_id=-1,
+            source="s2_explore",
+            seed=1,
+            goal_text="goal",
+            goal_emb=np.ones(1024, dtype=np.float32),
+            vis_tokens=np.zeros((t_len, 2, 1024), dtype=np.float16),
+            vis_pooled=vp,
+            actions_ng=rng.uniform(0, 1, size=(t_len, 25)).astype(np.float32),
+            action_mask=np.ones(25, dtype=np.float32),
+            hud_rewards=np.zeros(t_len, dtype=np.float32),
+            dense_progress=prog,
+            success=0,
+            terminal_progress=0.50,
+            gvl_spearman=0.7,
+        )
+    )
+    vnet = DistributionalValueNet(vis_dim=1024, goal_dim=1024, d_model=64, n_bins=11)
+    trainer = RecapTrainer(_StubS1(), vnet, RecapConfig(value_steps=5, batch_size=8))  # type: ignore[arg-type]
+    trainer.relabel_advantages(bank)
+    ids = bank.episodes[0].adv_ids
+    assert ids is not None
+    # Every tick inside the retreat valley [70:110] MUST NOT be ADV_OPT!
+    assert int((ids[70:110] == ADV_OPT).sum()) == 0
+    assert int((ids[150:] == ADV_OPT).sum()) > 0 or int((ids[70:110] == ADV_NEG).sum()) > 0

@@ -5,6 +5,7 @@ import io
 import math
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import cv2
@@ -96,22 +97,24 @@ class GoalTextEncoder:
             self.text_model = SiglipTextModel.from_pretrained(model_name).to(self.device).eval()
         self.text_model.requires_grad_(False)
         self._cache: dict[str, torch.Tensor] = {}
+        self._lock = threading.Lock()
 
     @torch.inference_mode()
     def encode(self, text: str) -> torch.Tensor:
         key = str(text).strip()
-        if key in self._cache:
-            return self._cache[key]
-        if not key:
-            emb = torch.zeros(1024, device=self.device, dtype=torch.float32)
-            self._cache[key] = emb
-            return emb
-        toks = self.tokenizer([key], padding="max_length", truncation=True, max_length=64, return_tensors="pt").to(self.device)
-        out = self.text_model(**toks).pooler_output[0].float()
-        out = F.normalize(out, dim=-1)
-        if len(self._cache) < 2048:
-            self._cache[key] = out
-        return out
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+            if not key:
+                emb = torch.zeros(1024, device=self.device, dtype=torch.float32)
+                self._cache[key] = emb
+                return emb
+            toks = self.tokenizer([key], padding="max_length", truncation=True, max_length=64, return_tensors="pt").to(self.device)
+            out = self.text_model(**toks).pooler_output[0].float()
+            out = F.normalize(out, dim=-1)
+            if len(self._cache) < 2048:
+                self._cache[key] = out
+            return out
 
 
 def pack_pad_to_nitrogen_action(
