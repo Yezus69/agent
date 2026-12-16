@@ -226,6 +226,19 @@ def main() -> None:
                         make_contact_sheet([frms[k] for k in s_idxs], [f"#{j+1} t={k}" for j, k in enumerate(s_idxs)], rsheet, cols=4)
                         best_ref_sheet = rsheet
                     print(f"[RESCORE ep={ep.ep_id} s={ep.seed}] gvl={ep.terminal_progress:.2f} rho={ep.gvl_spearman:.2f}", flush=True)
+        elif bank.episodes:
+            top_ep = max(bank.episodes, key=lambda e: (e.success, e.terminal_progress))
+            if top_ep.terminal_progress > best_prog and top_ep.frames_jpg:
+                best_prog = float(top_ep.terminal_progress)
+                frms = np.stack(
+                    [cv2.cvtColor(cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB) for b in top_ep.frames_jpg],
+                    axis=0,
+                )
+                rsheet = sheets_dir / f"loaded_best_ep{top_ep.ep_id:03d}_s{top_ep.seed}.png"
+                s_idxs = sample_episode_indices(len(frms), num_frames=16)
+                make_contact_sheet([frms[k] for k in s_idxs], [f"#{j+1} t={k}" for j, k in enumerate(s_idxs)], rsheet, cols=4)
+                best_ref_sheet = rsheet
+                print(f"[BANK] Initialized best_ref_sheet={rsheet.name} (best_prog={best_prog:.2f})", flush=True)
     recap = RecapTrainer(
         s1,
         vnet,
