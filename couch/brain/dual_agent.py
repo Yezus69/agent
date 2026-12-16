@@ -50,7 +50,10 @@ class FamiliarityGate:
             t = torch.as_tensor(protos, device=self.device, dtype=torch.float32)
             self._protos = torch.nn.functional.normalize(t, dim=-1)
         self._recent_z: list[torch.Tensor] = []
+        self._long_z: list[torch.Tensor] = []
         self._stall_count: int = 0
+        self._loop_count: int = 0
+        self._wake_hold: int = 0
         self._ema_sim: float | None = None
         self.last_sim: float = 0.0
 
@@ -60,24 +63,42 @@ class FamiliarityGate:
 
     def reset(self) -> None:
         self._recent_z.clear()
+        self._long_z.clear()
         self._stall_count = 0
+        self._loop_count = 0
+        self._wake_hold = 0
         self._ema_sim = None
         self.last_sim = 0.0
 
     @torch.inference_mode()
     def should_wake_s2(self, vis_pooled: torch.Tensor) -> tuple[bool, float, bool]:
-        """Returns (wake_s2, ema_centered_cos_sim, is_stalled)."""
+        """Returns (wake_s2, ema_centered_cos_sim, is_stalled_or_looping)."""
         raw_z = vis_pooled.to(self.device, dtype=torch.float32).reshape(-1)
         z_cent = raw_z - self._mu if self._mu is not None else raw_z
         z = torch.nn.functional.normalize(z_cent, dim=-1)
         self._recent_z.append(z)
         if len(self._recent_z) > 31:
             self._recent_z.pop(0)
+        self._long_z.append(z)
+        if len(self._long_z) > 151:
+            self._long_z.pop(0)
         stalled = False
         if len(self._recent_z) >= 25:
             disp = float((z - self._recent_z[0]).norm().item())
             self._stall_count = (self._stall_count + 1) if disp < self.stall_disp else 0
-            stalled = self._stall_count >= self.stall_ticks
+            if self._stall_count >= self.stall_ticks:
+                stalled = True
+        # 15-second room-loop detector (universal H1/H6): circling in the same room without advancing wakes S2!
+        if len(self._long_z) >= 150:
+            loop_sim = float(torch.dot(z, self._long_z[0]).item())
+            self._loop_count = (self._loop_count + 1) if loop_sim > 0.65 else 0
+            if self._loop_count >= 25:
+                stalled = True
+        if stalled:
+            self._wake_hold = 60  # Hold S2 awake for 6s to complete escape/action cleanly (no 1-tick chatter)
+        elif self._wake_hold > 0:
+            self._wake_hold -= 1
+            stalled = True
         if not self.has_prototypes:
             self.last_sim = 0.0
             return True, 0.0, stalled

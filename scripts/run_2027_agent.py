@@ -344,6 +344,8 @@ def main() -> None:
                             axis=0,
                         ).astype(np.float16) if actor.tick_intents else None
 
+                        # Guard against any unverified false-positive success=1 without pixel HUD objective increase
+                        verified_success = int(hud["objective_up"] > 0) or (int(gvl.success) if gvl.audited_by_oracle else 0)
                         rec = bank.make_record_from_rollout(
                             source=args.explore_mode if use_dual else "s2_explore",
                             seed=seed,
@@ -354,7 +356,7 @@ def main() -> None:
                             btn_labels=btn_labels,
                             hud_rewards=hud["rewards"],
                             dense_progress=prog_curve,
-                            success=max(gvl.success, int(hud["objective_up"] > 0)),
+                            success=verified_success,
                             terminal_progress=gvl.terminal_progress,
                             gvl_spearman=gvl.gvl_spearman,
                             s1_model=s1,
@@ -514,7 +516,7 @@ def main() -> None:
                             btn_labels=btn_labels,
                             hud_rewards=hud["rewards"],
                             dense_progress=prog_curve,
-                            success=max(gvl.success, int(hud["objective_up"] > 0)),
+                            success=int(hud["objective_up"] > 0) or (int(gvl.success) if gvl.audited_by_oracle else 0),
                             terminal_progress=gvl.terminal_progress,
                             gvl_spearman=gvl.gvl_spearman,
                             s1_model=s1,
