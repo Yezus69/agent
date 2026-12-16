@@ -467,7 +467,7 @@ class TacticalDirector:
     qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8"
     timeout_s: float = 20.0
 
-    def direct(
+    def direct_dual(
         self,
         frames_4: Sequence[np.ndarray],
         objective: str,
@@ -477,9 +477,10 @@ class TacticalDirector:
         prev_directive: str = "",
         just_transitioned: bool = False,
         transition_count: int = 0,
-    ) -> str:
+    ) -> tuple[str, str]:
+        """Return (s1_subgoal, s2_directive): short HER-aligned spatial intent for S1 + tactical directive for S2."""
         if not frames_4:
-            return ""
+            return "", ""
         imgs = [cv2.resize(np.asarray(f, dtype=np.uint8), (320, 240), interpolation=cv2.INTER_AREA) for f in frames_4[-4:]]
         while len(imgs) < 4:
             imgs.insert(0, imgs[0])
@@ -488,7 +489,7 @@ class TacticalDirector:
         grid = np.concatenate([top, bot], axis=0)
         ok, buf = cv2.imencode(".jpg", cv2.cvtColor(grid, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
-            return ""
+            return "", ""
         b64 = base64.b64encode(buf.tobytes()).decode("ascii")
         notes_txt = ("\nLessons:\n" + "\n".join(f"- {n}" for n in episodic_notes if n.strip())) if episodic_notes else ""
         prev_txt = f"\nPrevious directive: {prev_directive}" if prev_directive else ""
@@ -507,9 +508,12 @@ class TacticalDirector:
             "- Commit to clear paths, bridges, ledges, and portals toward the objective; avoid stepping off edges into hazards.\n"
             "- If the 4 frames show the character stalled against the same barrier, hazard, or dead end despite the previous directive, "
             "change direction decisively toward open navigable terrain.\n\n"
-            "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right). "
-            "Give ONE concrete immediate spatial intent (<=18 words) that advances decisively toward the objective without backtracking.\n"
-            'Return JSON only: {"location": str, "directive": str}'
+            "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right).\n"
+            "Return JSON only with:\n"
+            '- "location": brief current scene\n'
+            '- "subgoal": ONE short 4-8 word pure visual-spatial command with NO keyboard letters '
+            '(e.g. "run forward across bridge", "jump straight forward into portal", "turn left away from wall", "climb stairs upward")\n'
+            '- "directive": concrete immediate tactical instruction (<=18 words) advancing decisively toward the objective.'
         )
         payload = {
             "model": self.qwen_model,
@@ -523,7 +527,7 @@ class TacticalDirector:
                     ],
                 },
             ],
-            "max_tokens": 128,
+            "max_tokens": 160,
             "temperature": 0.1,
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {"type": "json_object"},
@@ -534,9 +538,33 @@ class TacticalDirector:
             content = r.json()["choices"][0]["message"]["content"]
             m = re.search(r"\{[\s\S]*\}", content)
             obj = json.loads(m.group(0) if m else content)
-            return str(obj.get("directive", "")).strip()[:200]
+            sub = str(obj.get("subgoal", "")).strip()[:100]
+            dr = str(obj.get("directive", "")).strip()[:200]
+            return (sub or dr[:100]), (dr or sub)
         except Exception:
-            return ""
+            return "", ""
+
+    def direct(
+        self,
+        frames_4: Sequence[np.ndarray],
+        objective: str,
+        brief: str,
+        *,
+        episodic_notes: Sequence[str] = (),
+        prev_directive: str = "",
+        just_transitioned: bool = False,
+        transition_count: int = 0,
+    ) -> str:
+        _, dr = self.direct_dual(
+            frames_4,
+            objective,
+            brief,
+            episodic_notes=episodic_notes,
+            prev_directive=prev_directive,
+            just_transitioned=just_transitioned,
+            transition_count=transition_count,
+        )
+        return dr
 
 
 class LumineStreamingActor:

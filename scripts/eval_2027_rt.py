@@ -13,7 +13,7 @@ import numpy as np
 from couch.adapter.env_proto import run_realtime_episode
 from couch.adapter.sm64_unified import Sm64RealtimeEnv
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
-from couch.brain.dual_agent import DualRateAgent, FamiliarityGate
+from couch.brain.dual_agent import DualRateAgent
 from couch.brain.lumine_s2 import LumineS2Client, LumineStreamingActor, TacticalDirector
 from couch.brain.nitrogen_s1 import ConditionedNitroGenS1, GoalTextEncoder
 from couch.brain.value_critic import PixelOutcomeSense
@@ -43,19 +43,18 @@ def _write_mp4(path: Path, frames: np.ndarray, hz: float) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Sealed Real-Time Evaluator for 2027 Dual-Rate Embodied Agent (H1-H7 strict)")
-    ap.add_argument("--mode", choices=("s1_only", "dual_async", "dual_gated", "dual_fused", "s2_only"), default="dual_async")
+    ap.add_argument("--mode", choices=("s1_only", "dual_async", "dual_fused", "s2_only"), default="dual_async")
     ap.add_argument("--adapter-ckpt", type=Path, default=None, help="Trained NitroGen-S1 RECAP/ReinFlow adapter checkpoint")
     ap.add_argument("--seeds", default="3001..3012")
     ap.add_argument("--max-ticks", type=int, default=740)
     ap.add_argument("--hz", type=float, default=10.0)
     ap.add_argument("--gpu", type=int, default=0)
-    ap.add_argument("--cfg-scale", type=float, default=1.5)
+    ap.add_argument("--cfg-scale", type=float, default=1.0)
     ap.add_argument("--exec-steps", type=int, default=1)
     ap.add_argument("--steps-per-tick", type=int, default=3)
     ap.add_argument("--lumine-url", default="http://127.0.0.1:8793")
     ap.add_argument("--qwen-url", default="http://127.0.0.1:8792/v1/chat/completions")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
-    ap.add_argument("--fam-thresh", type=float, default=None, help="Optional override for dual_gated familiarity threshold (default: auto-calibrated from checkpoint)")
     ap.add_argument("--objective", default="Enter Princess Peach's Castle, enter Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -70,21 +69,27 @@ def main() -> None:
     seeds = parse_seeds(args.seeds)
     ckpt_sha = _sha256(args.adapter_ckpt) if args.adapter_ckpt and args.adapter_ckpt.exists() else "pretrained_zero_shot"
 
-    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "dual_gated", "dual_fused", "s2_only") else None
+    s2_client = LumineS2Client(base_url=args.lumine_url) if args.mode in ("dual_async", "dual_fused", "s2_only") else None
     if s2_client is not None:
         s2_client.health()
 
     s1_model = None
     goal_enc = None
-    adapter_meta: dict[str, Any] = {}
-    if args.mode in ("s1_only", "dual_async", "dual_gated", "dual_fused"):
+    if args.mode in ("s1_only", "dual_async", "dual_fused"):
         s1_model = ConditionedNitroGenS1(device=f"cuda:{args.gpu}")
         if args.adapter_ckpt is not None:
-            adapter_meta = s1_model.load_adapter(args.adapter_ckpt)
+            s1_model.load_adapter(args.adapter_ckpt)
             s1_model.merge_lora_for_eval()
         s1_model.eval()
-        # Keep GoalTextEncoder on CPU when background async threads run so GPU 0 is 100% uncontended for fast S1
-        goal_enc = GoalTextEncoder(device="cpu" if args.mode in ("dual_async", "dual_gated", "dual_fused") else f"cuda:{args.gpu}")
+        # Put GoalTextEncoder on an alternate CUDA GPU (e.g. cuda:1, ~0.7 GB bf16, ~1.5 ms) in async modes so
+        # GPU 0 is 100% uncontended AND CPU OpenMP threads never starve the real-time S1 loop (H5 strict).
+        import torch as _torch
+        if args.mode in ("dual_async", "dual_fused") and _torch.cuda.device_count() > 1:
+            alt_gpu = 1 if args.gpu != 1 else 0
+            goal_dev = f"cuda:{alt_gpu}"
+        else:
+            goal_dev = f"cuda:{args.gpu}"
+        goal_enc = GoalTextEncoder(device=goal_dev)
 
     hud_sense = PixelOutcomeSense("sm64", device=f"cuda:{args.gpu}")
     episodes: list[dict[str, Any]] = []
@@ -117,22 +122,6 @@ def main() -> None:
             else:
                 assert s1_model is not None and goal_enc is not None
                 director = None if (args.no_director or args.mode == "s1_only") else TacticalDirector(qwen_url=args.qwen_url)
-                fam_gate = None
-                if args.mode == "dual_gated":
-                    fam_pack = adapter_meta.get("familiarity_pack")
-                    if isinstance(fam_pack, dict):
-                        fam_gate = FamiliarityGate(
-                            fam_pack.get("protos"),
-                            mu=fam_pack.get("mu"),
-                            thresh=fam_pack.get("thresh") if args.fam_thresh is None else args.fam_thresh,
-                            device=f"cuda:{args.gpu}",
-                        )
-                    else:
-                        fam_gate = FamiliarityGate(
-                            adapter_meta.get("familiarity_protos"),
-                            thresh=args.fam_thresh,
-                            device=f"cuda:{args.gpu}",
-                        )
                 agent = DualRateAgent(
                     env.spec,
                     s1_model,
@@ -144,7 +133,6 @@ def main() -> None:
                     cfg_scale=args.cfg_scale,
                     steps_per_tick=args.steps_per_tick,
                     exec_steps=args.exec_steps,
-                    familiarity_gate=fam_gate,
                 )
                 # Warmup GPU kernels before sealed timing
                 dummy = np.zeros((240, 320, 3), dtype=np.uint8)

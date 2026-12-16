@@ -326,52 +326,74 @@ class ReinFlowPolicyOptimizer:
         vis_deltas: torch.Tensor | None = None,
         prev_actions: torch.Tensor | None = None,
         lcb_beta: float = 1.5,
+        group_size: int = 4,
     ) -> dict[str, float]:
-        """Timescale-3 offline imagination inside V-JEPA 2 Ensemble WM from remembered frontier states (H3/H4 strict).
+        """Timescale-3 Within-State Group-Relative (GRPO) offline imagination inside V-JEPA 2 Ensemble WM (H3/H4 strict).
 
-        Rolls Flow-SDE candidates from real remembered frontier states, penalizes epistemic disagreement
-        with LCB (preventing OOD critic exploitation), and runs 1 tight KL-anchored PPO step.
+        Samples G candidate Flow-SDE actions per remembered frontier state s_i so state-baseline uncertainty
+        cancels out exactly and only genuinely superior actions at the SAME state receive positive advantage.
         """
-        n = int(vis_tokens.shape[0])
-        if n < 4:
-            return {"imag_pg_loss": 0.0, "imag_ep_std": 0.0, "imag_clip_frac": 0.0}
+        n_states = int(vis_tokens.shape[0])
+        g = max(2, int(group_size))
+        if n_states < 2:
+            return {"imag_pg_loss": 0.0, "imag_ep_std": 0.0, "imag_group_std": 0.0, "imag_clip_frac": 0.0}
         ens_wm.eval()
         vnet.eval()
+
+        vt_rep = vis_tokens.repeat_interleave(g, dim=0)
+        vh_rep = vis_hists.repeat_interleave(g, dim=0)
+        ge_rep = goal_embs.repeat_interleave(g, dim=0)
+        am_rep = action_masks.repeat_interleave(g, dim=0)
+        vd_rep = None if vis_deltas is None else vis_deltas.repeat_interleave(g, dim=0)
+        pa_rep = None if prev_actions is None else prev_actions.repeat_interleave(g, dim=0)
+
         sample = self.sample_sde(
-            vis_tokens,
-            goal_embs,
-            action_masks,
-            vis_delta=vis_deltas,
-            prev_action=prev_actions,
-            vis_hist=vis_hists,
+            vt_rep,
+            ge_rep,
+            am_rep,
+            vis_delta=vd_rep,
+            prev_action=pa_rep,
+            vis_hist=vh_rep,
         )
         with torch.inference_mode():
-            v_cur = vnet.expected_value(vis_hists.float(), goal_embs.float())
+            v_cur = vnet.expected_value(vh_rep.float(), ge_rep.float())
             pred_nv, ep_std, pred_adv = ens_wm.predict_with_uncertainty(
-                vis_hists.float(), sample.chain[:, -1].float(), goal_embs.float()
+                vh_rep.float(), sample.chain[:, -1].float(), ge_rep.float()
             )
-            next_hist = torch.cat([vis_hists[:, 1:].float(), pred_nv.unsqueeze(1)], dim=1)
-            v_next = vnet.expected_value(next_hist, goal_embs.float())
-            # Epistemic LCB imagined advantage: penalizes uncertain OOD actions so RL stays on grounded physics
-            imag_adv = (v_next - v_cur) + 0.35 * pred_adv - float(lcb_beta) * ep_std
+            next_hist = torch.cat([vh_rep[:, 1:].float(), pred_nv.unsqueeze(1)], dim=1)
+            v_next = vnet.expected_value(next_hist, ge_rep.float())
+            raw_score = ((v_next - v_cur) + 0.35 * pred_adv - float(lcb_beta) * ep_std).view(n_states, g)
+            grp_mean = raw_score.mean(dim=1, keepdim=True)
+            grp_std = raw_score.std(dim=1, keepdim=True)
+            mean_grp_std = float(grp_std.mean().item())
+            if mean_grp_std < 0.01:
+                return {
+                    "imag_pg_loss": 0.0,
+                    "imag_ep_std": float(ep_std.mean().item()),
+                    "imag_group_std": mean_grp_std,
+                    "imag_clip_frac": 0.0,
+                    "imag_skipped": 1.0,
+                }
+            # Within-state GRPO advantage: cancels state-baseline V(s) and ep_std(s) cleanly!
+            imag_adv = ((raw_score - grp_mean) / (grp_std + 0.05)).reshape(n_states * g)
 
         saved_epochs = self.cfg.ppo_epochs
         saved_kl_beta = self.cfg.kl_beta
         saved_clip = self.cfg.target_clip
         try:
             self.cfg.ppo_epochs = 1
-            self.cfg.kl_beta = max(self.cfg.kl_beta, 0.15)
+            self.cfg.kl_beta = max(self.cfg.kl_beta, 0.20)
             self.cfg.target_clip = min(self.cfg.target_clip, 0.08)
             st = self.update(
                 sample.chain,
                 sample.log_prob,
                 imag_adv,
-                vis_tokens,
-                goal_embs,
-                action_masks,
-                vis_deltas=vis_deltas,
-                prev_actions=prev_actions,
-                vis_hists=vis_hists,
+                vt_rep,
+                ge_rep,
+                am_rep,
+                vis_deltas=vd_rep,
+                prev_actions=pa_rep,
+                vis_hists=vh_rep,
             )
         finally:
             self.cfg.ppo_epochs = saved_epochs
@@ -380,6 +402,7 @@ class ReinFlowPolicyOptimizer:
         return {
             "imag_pg_loss": st["pg_loss"],
             "imag_ep_std": float(ep_std.mean().item()),
-            "imag_adv_mean": float(imag_adv.mean().item()),
+            "imag_group_std": mean_grp_std,
+            "imag_adv_mean": float(raw_score.mean().item()),
             "imag_clip_frac": st["clip_frac"],
         }

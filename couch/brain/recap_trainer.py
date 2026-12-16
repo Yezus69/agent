@@ -356,7 +356,7 @@ class RecapTrainer:
             return {"adv_mean": 0.0, "opt_thresh": 0.0}
         arr = np.asarray(all_adv, dtype=np.float32)
         best_p = max((ep.terminal_progress for ep in bank.episodes), default=0.0)
-        # Keep frontier_thresh bounded in [0.20, 0.35] so one outlier never starves real Castle/BoB breakthroughs
+        # Keep frontier_thresh bounded in [0.20, 0.35] so one outlier never starves real mid-game breakthroughs
         frontier_thresh = max(0.20, min(0.35, 0.50 * best_p))
         has_frontier = any(
             (ep.success > 0 or ep.terminal_progress >= frontier_thresh)
@@ -474,7 +474,11 @@ class RecapTrainer:
                 vh_b.append(self._sample_hist(ep, t))
                 prev_t = max(0, t - 1)
                 dz_b.append(ep.vis_pooled[t].astype(np.float32) - ep.vis_pooled[prev_t].astype(np.float32))
-                pa_b.append(ep.actions_ng[prev_t])
+                # 30% prev_action dropout keeps smooth locomotion while reducing wall-lock causal confusion
+                if float(rng.random()) < 0.30:
+                    pa_b.append(np.zeros(ACTION_DIM, dtype=np.float32))
+                else:
+                    pa_b.append(ep.actions_ng[prev_t])
                 act_b.append(chunks_cache[ep.ep_id][t])
                 mask_b.append(ep.action_mask)
                 btn_active = bool(ep.actions_ng[t, 4:].max() > 0.5)
@@ -488,10 +492,10 @@ class RecapTrainer:
                     has_her = ep.hindsight_embs is not None and float(np.linalg.norm(ep.hindsight_embs[t])) > 0.1
                     r_g = float(rng.random())
                     if a_id == ADV_OPT:
-                        # Mix global objective + hindsight achieved subgoal + live S2 subgoal so S1 both masters & obeys!
-                        if has_her and r_g < 0.35:
+                        # Mix global objective + HER subgoals ONLY on genuinely optimal ADV_OPT ticks (never promote water fails!)
+                        if has_her and r_g < 0.30:
                             goal_b.append(ep.hindsight_embs[t].astype(np.float32))
-                        elif ep.subgoal_embs is not None and r_g < 0.55:
+                        elif ep.subgoal_embs is not None and r_g < 0.45:
                             goal_b.append(ep.subgoal_embs[t].astype(np.float32))
                         else:
                             goal_b.append(ep.goal_emb)
@@ -502,13 +506,8 @@ class RecapTrainer:
                         if btn_active:
                             base_w *= 2.2
                         w_b.append(base_w)
-                    elif has_her and r_g < 0.25:
-                        # Hindsight Experience Replay (HER): even non-frontier clips teach steerable 5s skills!
-                        goal_b.append(ep.hindsight_embs[t].astype(np.float32))
-                        adv_b.append(ADV_OPT)
-                        w_b.append(0.90)
                     else:
-                        use_sub = (ep.subgoal_embs is not None) and (r_g < 0.40)
+                        use_sub = (ep.subgoal_embs is not None) and (r_g < 0.35)
                         goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
                         adv_b.append(a_id)
                         w_b.append(1.0 if a_id == ADV_POS else 0.50)
@@ -559,20 +558,25 @@ def label_bank_hindsight_subgoals(
     *,
     qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions",
     qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8",
-    window_ticks: int = 50,
-    max_episodes: int = 24,
-    workers: int = 4,
+    window_ticks: int = 20,
+    max_episodes: int = 40,
+    workers: int = 8,
+    force_relabel: bool = False,
 ) -> dict[str, int]:
-    """Universal Hindsight Subgoal Labeling ($0 local Qwen4-35B, H1/H6 strict).
+    """Universal Short-Horizon (2s) Hindsight Subgoal Labeling ($0 local Qwen4-35B, H1/H6 strict).
 
-    Auto-captions actually achieved 5s visual-motor transitions across own-play episodes so
+    Auto-captions actually achieved 2s visual-motor transitions across own-play episodes so
     ConditionedNitroGenS1 learns to obey diverse short-horizon sub-intents from System 2.
     """
     import json
     import re
 
-    # Prioritize highest-progress + newest episodes that don't yet have cached hindsight_embs
-    unlabeled = [ep for ep in bank.episodes if ep.hindsight_embs is None and ep.frames_jpg and ep.num_ticks >= window_ticks]
+    # Prioritize highest-progress + newest episodes that need crisp 2s hindsight_embs
+    unlabeled = [
+        ep
+        for ep in bank.episodes
+        if (force_relabel or ep.hindsight_embs is None) and ep.frames_jpg and ep.num_ticks >= window_ticks
+    ]
     unlabeled.sort(key=lambda e: (e.success, round(e.terminal_progress, 2), e.ep_id), reverse=True)
     targets = unlabeled[: max(0, int(max_episodes))]
     if not targets:
@@ -586,7 +590,7 @@ def label_bank_hindsight_subgoals(
         for t0 in range(0, t_len - window_ticks + 1, window_ticks):
             t1 = min(t_len - 1, t0 + window_ticks - 1)
             # Skip static/stuck windows
-            if float(np.linalg.norm(vp[t1] - vp[t0])) < 0.25:
+            if float(np.linalg.norm(vp[t1] - vp[t0])) < 0.22:
                 continue
             f_idxs = [t0, t0 + window_ticks // 3, t0 + (2 * window_ticks) // 3, t1]
             imgs = []
@@ -613,9 +617,10 @@ def label_bank_hindsight_subgoals(
                             "type": "text",
                             "text": (
                                 "These 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right) "
-                                "show a 5-second clip of an agent moving in a 3D world. Describe in ONE short 4-9 word "
-                                "imperative spatial command what the agent actually achieved (e.g. 'run straight across stone bridge', "
-                                "'climb stairs upward', 'jump into large painting', 'turn left up grassy slope', 'advance dialogue text'). "
+                                "show a 2-second clip of an agent moving in a 3D world. Describe in ONE short 4-8 word "
+                                "imperative spatial command with NO keyboard letters what the agent actually did "
+                                "(e.g. 'run straight across bridge', 'climb stairs upward', 'jump forward into portal', "
+                                "'turn left away from wall', 'advance dialogue text'). "
                                 'Return JSON only: {"subgoal": str}'
                             ),
                         },

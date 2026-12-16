@@ -37,12 +37,30 @@ class VisualEpisodicMemory:
     Strictly empty and disabled under test_mode=True (H7).
     """
 
-    def __init__(self, *, merge_sim: float = 0.84, max_entries: int = 32, test_mode: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        merge_sim: float = 0.65,
+        max_entries: int = 32,
+        test_mode: bool = False,
+        ref_mu: np.ndarray | None = None,
+    ) -> None:
         self.merge_sim = float(merge_sim)
         self.max_entries = int(max_entries)
         self.test_mode = bool(test_mode)
+        self.ref_mu: np.ndarray | None = None if ref_mu is None else np.asarray(ref_mu, dtype=np.float32).reshape(-1)
         self.entries: list[EpisodicEntry] = []
         self._next_id = 0
+
+    def set_ref_mu(self, mu: np.ndarray | None) -> None:
+        if mu is not None and len(mu) > 0:
+            self.ref_mu = np.asarray(mu, dtype=np.float32).reshape(-1)
+
+    def _embed_key(self, v: np.ndarray) -> np.ndarray:
+        arr = np.asarray(v, dtype=np.float32).reshape(-1)
+        if self.ref_mu is not None and self.ref_mu.shape == arr.shape:
+            arr = arr - self.ref_mu
+        return _l2_norm(arr)
 
     def record(
         self,
@@ -56,7 +74,8 @@ class VisualEpisodicMemory:
     ) -> EpisodicEntry:
         if self.test_mode:
             raise RuntimeError("VisualEpisodicMemory.record is forbidden in test_mode (H7)")
-        k = _l2_norm(key_emb)
+        raw_k = np.asarray(key_emb, dtype=np.float32).reshape(-1)
+        k_cent = self._embed_key(raw_k)
         clean_fail = str(what_failed).strip()[:180]
         clean_tactic = str(next_tactic).strip()[:220]
         clean_scene = str(scene_summary).strip()[:120]
@@ -65,14 +84,14 @@ class VisualEpisodicMemory:
         best_e: EpisodicEntry | None = None
         best_sim = -1.0
         for e in self.entries:
-            sim = float(np.dot(k, e.key_emb))
+            sim = float(np.dot(k_cent, self._embed_key(e.key_emb)))
             if sim > best_sim:
                 best_sim = sim
                 best_e = e
 
         if best_e is not None and best_sim >= self.merge_sim:
-            # Update existing visual landmark memory in-place (EMA key + append failed attempt)
-            best_e.key_emb = _l2_norm(0.75 * best_e.key_emb + 0.25 * k)
+            # Update existing visual landmark memory in-place (EMA raw key + append failed attempt)
+            best_e.key_emb = (0.75 * best_e.key_emb + 0.25 * raw_k).astype(np.float32)
             best_e.visits += 1
             best_e.peak_progress = max(best_e.peak_progress, float(peak_progress))
             if clean_scene:
@@ -88,7 +107,7 @@ class VisualEpisodicMemory:
 
         entry = EpisodicEntry(
             entry_id=self._next_id,
-            key_emb=k,
+            key_emb=raw_k,
             scene_summary=clean_scene,
             next_tactic=clean_tactic,
             subgoals=clean_subs,
@@ -107,17 +126,17 @@ class VisualEpisodicMemory:
         vis_emb: np.ndarray,
         *,
         top_k: int = 2,
-        min_sim: float = 0.72,
+        min_sim: float = 0.45,
     ) -> list[tuple[float, EpisodicEntry]]:
         if self.test_mode or not self.entries:
             return []
-        q = _l2_norm(vis_emb)
-        scored = [(float(np.dot(q, e.key_emb)), e) for e in self.entries]
+        q = self._embed_key(vis_emb)
+        scored = [(float(np.dot(q, self._embed_key(e.key_emb))), e) for e in self.entries]
         scored = [(s, e) for s, e in scored if s >= min_sim]
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored[: max(1, int(top_k))]
 
-    def format_for_scene(self, vis_emb: np.ndarray, *, top_k: int = 2, min_sim: float = 0.72) -> list[str]:
+    def format_for_scene(self, vis_emb: np.ndarray, *, top_k: int = 2, min_sim: float = 0.45) -> list[str]:
         hits = self.retrieve(vis_emb, top_k=top_k, min_sim=min_sim)
         lines: list[str] = []
         for _, e in hits:
@@ -127,7 +146,7 @@ class VisualEpisodicMemory:
             lines.append(f"[{e.scene_summary or 'Frontier'}] Try: {e.next_tactic}.{sub_txt}{fail_txt}")
         return lines
 
-    def all_prior_failures(self, vis_emb: np.ndarray, *, min_sim: float = 0.78) -> list[str]:
+    def all_prior_failures(self, vis_emb: np.ndarray, *, min_sim: float = 0.55) -> list[str]:
         hits = self.retrieve(vis_emb, top_k=2, min_sim=min_sim)
         out: list[str] = []
         for _, e in hits:
@@ -150,7 +169,10 @@ class VisualEpisodicMemory:
             }
             for e in self.entries
         ]
-        p.write_text(json.dumps({"entries": payload}, indent=2) + "\n", encoding="utf-8")
+        doc: dict[str, Any] = {"entries": payload}
+        if self.ref_mu is not None:
+            doc["ref_mu"] = self.ref_mu.tolist()
+        p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         return p
 
     def load(self, path: str | Path) -> int:
@@ -160,11 +182,13 @@ class VisualEpisodicMemory:
         if not p.exists():
             return 0
         data = json.loads(p.read_text(encoding="utf-8"))
+        if data.get("ref_mu") is not None:
+            self.ref_mu = np.asarray(data["ref_mu"], dtype=np.float32).reshape(-1)
         self.entries.clear()
         for d in data.get("entries", []):
             e = EpisodicEntry(
                 entry_id=int(d.get("entry_id", self._next_id)),
-                key_emb=_l2_norm(np.asarray(d["key_emb"], dtype=np.float32)),
+                key_emb=np.asarray(d["key_emb"], dtype=np.float32).reshape(-1),
                 scene_summary=str(d.get("scene_summary", "")),
                 next_tactic=str(d.get("next_tactic", "")),
                 subgoals=list(d.get("subgoals", [])),
@@ -191,9 +215,15 @@ def extract_frontier_failure_clip(
     t_len = min(len(frames_rgb), len(vis_pooled), len(dense_progress))
     prog = np.asarray(dense_progress[:t_len], dtype=np.float32)
     peak_val = float(prog.max()) if t_len > 0 else 0.0
-    # Locate the first tick reaching >= 95% of peak visual progress so we see the approach + exact failure moment
+    # Locate the latest sustained frontier peak (>= 92% of peak) so noisy early spikes never hide the real frontier
     if peak_val > 0.05:
-        t_peak = int(np.argmax(prog >= peak_val * 0.95))
+        pk_idxs = np.flatnonzero(prog >= peak_val * 0.92)
+        t_peak = int(pk_idxs[-1]) if len(pk_idxs) > 0 else int(np.argmax(prog))
+        # Pull back slightly only if peak sits at the final 3s so we capture approach + stall/failure
+        if len(pk_idxs) > 1 and t_peak > t_len - 30:
+            mid_candidates = pk_idxs[pk_idxs <= max(0, t_len - 40)]
+            if len(mid_candidates) > 0:
+                t_peak = int(mid_candidates[-1])
     else:
         t_peak = max(0, t_len // 2)
     t0 = max(0, t_peak - int(pre_ticks))
@@ -209,5 +239,5 @@ def extract_frontier_failure_clip(
         cols=4,
     )
     key_slice = vis_pooled[max(0, t_peak - 10) : min(len(vis_pooled), t_peak + 20)].astype(np.float32)
-    key_emb = _l2_norm(key_slice.mean(axis=0))
+    key_emb = key_slice.mean(axis=0).astype(np.float32)
     return sheet, key_emb, t_peak, peak_val

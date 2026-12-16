@@ -437,9 +437,8 @@ def test_vjepa_latent_world_model_train_and_score(tmp_path: Path) -> None:
     assert scores.shape == (4,) and torch.isfinite(scores).all()
 
 
-def test_visual_episodic_memory_and_familiarity_gate(tmp_path: Path) -> None:
-    from couch.brain.dual_agent import FamiliarityGate
-    from couch.brain.episodic_memory import VisualEpisodicMemory
+def test_visual_episodic_memory_and_frontier_clip(tmp_path: Path) -> None:
+    from couch.brain.episodic_memory import VisualEpisodicMemory, extract_frontier_failure_clip
 
     # H7 lockout under test_mode=True
     mem_test = VisualEpisodicMemory(test_mode=True)
@@ -447,28 +446,32 @@ def test_visual_episodic_memory_and_familiarity_gate(tmp_path: Path) -> None:
         mem_test.record(np.ones(1024, dtype=np.float32), scene_summary="bridge", what_failed="fell", next_tactic="stay left")
     assert mem_test.format_for_scene(np.ones(1024, dtype=np.float32)) == []
 
-    # Visual-keyed separation: scene A and scene B never overwrite or pollute each other
+    # Visual-keyed separation WITH high-cosine shared mean shift (simulating real SigLIP2 narrow cone!)
     rng = np.random.default_rng(19)
-    k_a = rng.normal(0, 1, size=1024).astype(np.float32)
-    k_b = rng.normal(0, 1, size=1024).astype(np.float32)
-    mem = VisualEpisodicMemory(test_mode=False)
+    shared_mu = np.ones(1024, dtype=np.float32) * 5.0
+    k_a = shared_mu + rng.normal(0, 1, size=1024).astype(np.float32)
+    k_b = shared_mu + rng.normal(0, 1, size=1024).astype(np.float32)
+    mem = VisualEpisodicMemory(test_mode=False, ref_mu=shared_mu)
     mem.record(k_a, scene_summary="bridge", what_failed="fell right", next_tactic="stay left", subgoals=["hug left", "cross"])
     mem.record(k_b, scene_summary="summit", what_failed="hit front", next_tactic="flank behind")
+    assert len(mem.entries) == 2, "Mean-centered memory must keep distinct scenes separate even in narrow cosine cone!"
     hits_a = mem.format_for_scene(k_a)
     hits_b = mem.format_for_scene(k_b)
     assert len(hits_a) == 1 and "stay left" in hits_a[0] and "flank behind" not in hits_a[0]
     assert len(hits_b) == 1 and "flank behind" in hits_b[0]
     p = mem.save(tmp_path / "mem.json")
     mem2 = VisualEpisodicMemory(test_mode=False)
-    assert mem2.load(p) == 2
+    assert mem2.load(p) == 2 and mem2.ref_mu is not None
+    assert len(mem2.format_for_scene(k_a)) == 1 and "stay left" in mem2.format_for_scene(k_a)[0]
 
-    # FamiliarityGate: familiar vector stays in S1 (wake=False), novel vector wakes S2 (wake=True)
-    gate = FamiliarityGate(np.stack([k_a], axis=0), thresh=0.80, device="cpu")
-    wake_a, sim_a, _ = gate.should_wake_s2(torch.from_numpy(k_a))
-    assert (not wake_a) and sim_a > 0.99
-    gate.reset()
-    wake_b, sim_b, _ = gate.should_wake_s2(torch.from_numpy(k_b))
-    assert wake_b and sim_b < 0.30
+    # extract_frontier_failure_clip must pick the latest real frontier peak, never an early noisy spike
+    frms = np.zeros((200, 64, 64, 3), dtype=np.uint8)
+    vp = np.ones((200, 1024), dtype=np.float16)
+    prog = np.zeros(200, dtype=np.float32)
+    prog[20] = 0.30  # noisy early spike
+    prog[120:160] = 0.30  # real late frontier
+    _, _, t_pk, _ = extract_frontier_failure_clip(frms, vp, prog, tmp_path / "fclip.png")
+    assert t_pk >= 120, f"Picked early noise spike t={t_pk} instead of real late frontier!"
 
 
 def test_vjepa_ensemble_lcb_offline_imagination() -> None:

@@ -11,7 +11,7 @@ import torch
 
 from couch.adapter.env_proto import DomainFleet, make_env, run_realtime_episode
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
-from couch.brain.dual_agent import DualRateAgent, FamiliarityGate
+from couch.brain.dual_agent import DualRateAgent
 from couch.brain.episodic_memory import VisualEpisodicMemory, extract_frontier_failure_clip
 from couch.brain.frontier_oracle import FrontierOracle, OracleBudget
 from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor, TacticalDirector
@@ -165,10 +165,10 @@ def main() -> None:
     ap.add_argument("--rescore-loaded", action="store_true", help="Re-score loaded bank episodes with current GVL scorer")
     ap.add_argument("--no-freeze-unstick", action="store_true", help="Disable Stage-A universal frozen-screen confirm probe")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
-    ap.add_argument("--explore-mode", choices=("s2_only", "dual_fused", "dual_gated", "dual_async"), default="dual_gated", help="Stage-A explorer (dual_gated runs compiled S1 on mastered terrain and wakes S2+EpisodicMemory on frontiers)")
-    ap.add_argument("--fam-thresh", type=float, default=None, help="Optional override for dual_gated familiarity threshold (default: auto-calibrated)")
-    ap.add_argument("--hindsight-max-eps", type=int, default=24, help="Max episodes to auto-label with 5s hindsight subgoals ($0 local Qwen4)")
-    ap.add_argument("--imagination-batch", type=int, default=32, help="Offline V-JEPA 2 ensemble LCB frontier imagination batch size per ReinFlow round (0=disabled)")
+    ap.add_argument("--explore-mode", choices=("s2_only", "dual_fused", "dual_async"), default="dual_fused", help="Stage-A continuous explorer (no brittle cosine hard-switches)")
+    ap.add_argument("--hindsight-max-eps", type=int, default=40, help="Max episodes to auto-label with 2s hindsight subgoals ($0 local Qwen4)")
+    ap.add_argument("--force-relabel-her", action="store_true", help="Re-label existing bank episodes with fresh 2s HER subgoals")
+    ap.add_argument("--imagination-batch", type=int, default=12, help="Offline V-JEPA 2 ensemble G=4 GRPO frontier states per ReinFlow round (0=disabled)")
     ap.add_argument("--episodic-mem", type=Path, default=None, help="Optional prior episodic_memory.json to resume Timescale-1 memory")
     args = ap.parse_args()
 
@@ -270,42 +270,33 @@ def main() -> None:
             f.write(json.dumps(rec) + "\n")
 
     try:
-        # ---- Stage A: Streaming System-2 / Dual-Gated Exploration + Timescale-1 Visual Episodic Memory ----
+        # ---- Stage A: Streaming System-2 / Dual-Rate Exploration + Timescale-1 Visual Episodic Memory ----
         if args.s2_episodes > 0:
             s2_ticks = int(args.s2_max_ticks) if int(args.s2_max_ticks) > 0 else int(args.max_ticks)
             s2_client = LumineS2Client(base_url=args.lumine_url)
             s2_client.health()
             try:
-                use_dual = args.explore_mode in ("dual_fused", "dual_gated", "dual_async")
+                use_dual = args.explore_mode in ("dual_fused", "dual_async")
                 with make_env("sm64", gpu=args.gpu, max_ticks=s2_ticks, realtime=use_dual) as env:
                     director = None if args.no_director else TacticalDirector(qwen_url=args.qwen_url)
+                    if ep_mem.ref_mu is None and bank.episodes:
+                        mu_pool = [e.vis_pooled[::20].astype(np.float32) for e in bank.episodes if e.num_ticks >= 2]
+                        if mu_pool:
+                            ep_mem.set_ref_mu(np.concatenate(mu_pool, axis=0).mean(axis=0))
                     if use_dual:
-                        goal_enc_cpu = GoalTextEncoder(device="cpu")
+                        alt_dev = f"cuda:{1 if args.gpu != 1 else 0}" if torch.cuda.device_count() > 1 else "cpu"
+                        goal_enc_async = GoalTextEncoder(device=alt_dev)
                         s1.eval()
-                        fam_gate = None
-                        if args.explore_mode == "dual_gated":
-                            fam_pack = resume_meta.get("familiarity_pack")
-                            if not isinstance(fam_pack, dict) or len(fam_pack.get("protos", [])) == 0:
-                                if bank.episodes:
-                                    recap.train_value_critic(bank, steps=80)
-                                    recap.relabel_advantages(bank)
-                                    fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
-                                else:
-                                    fam_pack = {"protos": np.zeros((0, 1024), dtype=np.float16), "mu": np.zeros(1024, dtype=np.float32), "thresh": 0.50}
-                            eff_thresh = fam_pack.get("thresh", 0.50) if args.fam_thresh is None else args.fam_thresh
-                            fam_gate = FamiliarityGate(fam_pack.get("protos"), mu=fam_pack.get("mu"), thresh=eff_thresh, device=s1.device_obj)
-                            print(f"[GATE] dual_gated initialized with {len(fam_pack.get('protos', []))} centered prototypes (auto_thresh={eff_thresh:.3f})", flush=True)
                         dual_actor = DualRateAgent(
                             env.spec,
                             s1,
-                            goal_enc_cpu,
+                            goal_enc_async,
                             objective=args.objective,
                             s2_client=s2_client,
                             director=director,
                             mode=args.explore_mode,
                             explore_freeze_unstick=not args.no_freeze_unstick,
                             episodic_memory=ep_mem,
-                            familiarity_gate=fam_gate,
                         )
                         actor: Any = dual_actor
                     else:
@@ -447,29 +438,30 @@ def main() -> None:
         # ---- Stage B: Hindsight Subgoal Labeling ($0 local Qwen4) + pi*0.6 RECAP Compilation ----
         if args.hindsight_max_eps > 0 and bank.episodes:
             her_stats = label_bank_hindsight_subgoals(
-                bank, goal_enc, qwen_url=args.qwen_url, max_episodes=args.hindsight_max_eps
+                bank,
+                goal_enc,
+                qwen_url=args.qwen_url,
+                max_episodes=args.hindsight_max_eps,
+                force_relabel=args.force_relabel_her,
             )
-            print(f"[HER] Labeled {her_stats['segments_labeled']} 5s subgoal segments across {her_stats['episodes_labeled']} episodes ($0)", flush=True)
+            print(f"[HER] Labeled {her_stats['segments_labeled']} 2s subgoal segments across {her_stats['episodes_labeled']} episodes ($0)", flush=True)
         bank.save(out / "bank.pt")
-        fam_pack: dict[str, Any] = {"protos": np.zeros((0, 1024), dtype=np.float16), "mu": np.zeros(1024, dtype=np.float32), "thresh": 0.50}
         if args.recap_policy_steps > 0:
             v_stats = recap.train_value_critic(bank)
             adv_stats = recap.relabel_advantages(bank)
-            fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
             p_stats = recap.train_policy_recap(bank)
             recap_ckpt = s1.save_adapter(
                 out / "recap_s1.pt",
-                meta={"objective": args.objective, "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "familiarity_pack": fam_pack},
+                meta={"objective": args.objective, "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats},
             )
             torch.save(vnet.state_dict(), out / "vnet.pt")
-            _log({"stage": "recap_compile", "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "n_protos": int(len(fam_pack["protos"])), "fam_thresh": fam_pack["thresh"], "ckpt": str(recap_ckpt)})
-            print(f"[RECAP] v_loss={v_stats['value_loss']:.4f} fm_loss={p_stats['recap_loss']:.4f} gate={p_stats['cond_gate']:.3f} opt_frac={adv_stats.get('frac_opt',0):.2f} protos={len(fam_pack['protos'])} fam_thr={fam_pack['thresh']:.3f}", flush=True)
+            _log({"stage": "recap_compile", "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "ckpt": str(recap_ckpt)})
+            print(f"[RECAP] v_loss={v_stats['value_loss']:.4f} fm_loss={p_stats['recap_loss']:.4f} gate={p_stats['cond_gate']:.3f} opt_frac={adv_stats.get('frac_opt',0):.2f}", flush=True)
         else:
             v_stats = recap.train_value_critic(bank, steps=max(100, args.recap_value_steps))
             recap.relabel_advantages(bank)
-            fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
             torch.save(vnet.state_dict(), out / "vnet.pt")
-            s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "familiarity_pack": fam_pack, "skipped_policy": True})
+            s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "skipped_policy": True})
 
         # ---- Stage C: ReinFlow Online Flow-SDE PPO/GRPO + Offline V-JEPA 2 Frontier Imagination ----
         if args.reinflow_rounds > 0:
@@ -488,6 +480,7 @@ def main() -> None:
 
             reinflow = ReinFlowPolicyOptimizer(s1, ReinFlowConfig())
             best_rf_metric = -1.0
+            degrade_streak = 0
             with DomainFleet("sm64", args.fleet_size, gpus=(args.gpu,), max_ticks=args.max_ticks) as fleet:
                 btn_labels = tuple(fleet.spec.action_labels[fleet.spec.cont_dim :])
                 for r in range(args.reinflow_rounds):
@@ -549,6 +542,12 @@ def main() -> None:
                             s_idxs = sample_episode_indices(len(ep_frames[best_j]), num_frames=16)
                             make_contact_sheet([ep_frames[best_j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], r_sheet, cols=4)
 
+                    # Snapshot exact evaluated pre-step weights BEFORE updating so best_rf_s1.pt ALWAYS saves the proven policy!
+                    pre_step_adapter = {
+                        k: v.detach().cpu().clone()
+                        for k, v in s1.named_parameters()
+                        if v.requires_grad
+                    }
                     # Gate ReinFlow PPO/GRPO strictly on real progress differentiation (pure pixel GVL)
                     ep_scores = np.asarray(round_speed_scores, dtype=np.float32)
                     ep_raw = np.asarray(round_progs, dtype=np.float32)
@@ -588,7 +587,7 @@ def main() -> None:
                     else:
                         rf_stats = {"pg_loss": 0.0, "kl_anchor": 0.0, "entropy": 0.0, "clip_frac": 0.0, "skipped_low_signal": 1.0}
 
-                    # Timescale-3 Offline V-JEPA 2 Frontier Imagination from remembered bank moments (H3/H4 strict!)
+                    # Timescale-3 Within-State G=4 GRPO Offline V-JEPA 2 Frontier Imagination (H3/H4 strict!)
                     imag_stats: dict[str, float] = {}
                     if ens_wm is not None and args.imagination_batch > 0:
                         import cv2
@@ -599,7 +598,7 @@ def main() -> None:
                             for t in range(4, ep.num_ticks - 4, 25)
                             if float(ep.dense_progress[t]) >= 0.20
                         ]
-                        if len(f_pool) >= 8:
+                        if len(f_pool) >= 4:
                             rng_im = np.random.default_rng(args.seed + r * 31)
                             b_im = min(args.imagination_batch, len(f_pool))
                             idxs_im = rng_im.choice(len(f_pool), size=b_im, replace=False)
@@ -619,24 +618,46 @@ def main() -> None:
                             g_im_t = goal_emb_t.unsqueeze(0).expand(b_im, -1)
                             m_im_t = batch["mask"].unsqueeze(0).expand(b_im, -1).to(s1.device_obj)
                             imag_stats = reinflow.imagine_frontier_update(
-                                ens_wm, vnet, vis_im, vh_im_t, g_im_t, m_im_t, vis_deltas=dz_im_t, prev_actions=pa_im_t
+                                ens_wm, vnet, vis_im, vh_im_t, g_im_t, m_im_t, vis_deltas=dz_im_t, prev_actions=pa_im_t, group_size=4
                             )
 
                     # Keep critic fresh; NEVER overwrite ReinFlow with high-LR RECAP — only gentle 3e-5 replay on breakthroughs!
                     v_r = recap.train_value_critic(bank, steps=40)
                     recap.relabel_advantages(bank)
-                    fam_pack = FamiliarityGate.build_prototypes_from_bank(bank)
                     if ep_max >= 0.25:
                         p_r = recap.train_policy_recap(bank, steps=40, lr=3e-5)
                     else:
                         p_r = {"recap_loss": 0.0}
 
                     round_metric = float(ep_scores.mean()) if ep_scores.size else 0.0
-                    s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "imag_stats": imag_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric, "familiarity_pack": fam_pack})
+                    s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "imag_stats": imag_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric})
                     if round_metric > best_rf_metric and ep_max >= 0.20:
                         best_rf_metric = round_metric
-                        s1.save_adapter(out / "best_rf_s1.pt", meta={"round": r, "rf_stats": rf_stats, "imag_stats": imag_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric, "familiarity_pack": fam_pack})
+                        degrade_streak = 0
+                        torch.save(
+                            {
+                                "adapter_params": pre_step_adapter,
+                                "meta": {
+                                    "round": r,
+                                    "evaluated_pre_step": True,
+                                    "rf_stats": rf_stats,
+                                    "imag_stats": imag_stats,
+                                    "mean_prog": float(np.mean(round_progs)),
+                                    "speed_metric": round_metric,
+                                },
+                            },
+                            out / "best_rf_s1.pt",
+                        )
                         reinflow.refresh_kl_anchor()
+                    elif best_rf_metric > 0.08 and round_metric < 0.45 * best_rf_metric:
+                        degrade_streak += 1
+                        if degrade_streak >= 2 and (out / "best_rf_s1.pt").exists():
+                            s1.load_adapter(out / "best_rf_s1.pt")
+                            reinflow.refresh_kl_anchor()
+                            degrade_streak = 0
+                            print(f"[ReinFlow r={r}] Trust-region rollback to best_rf_s1.pt (metric={round_metric:.3f} < 0.45*{best_rf_metric:.3f})", flush=True)
+                    else:
+                        degrade_streak = 0
                     torch.save(vnet.state_dict(), out / "vnet.pt")
                     _log({
                         "stage": "reinflow",

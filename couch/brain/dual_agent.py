@@ -20,158 +20,13 @@ from couch.brain.nitrogen_s1 import (
 )
 
 
-class FamiliarityGate:
-    """Mean-centered pure-pixel SigLIP2 prototype familiarity detector (H1/H6 strict, <0.15 ms on GPU).
-
-    Auto-calibrates its familiarity threshold from the prototype bank's own leave-one-out similarity
-    distribution (zero magic constants). Mastered terrain stays in fast S1; unfamiliar frontiers or
-    stalls wake System 2 + VisualEpisodicMemory cleanly.
-    """
-
-    def __init__(
-        self,
-        protos: np.ndarray | torch.Tensor | None = None,
-        *,
-        mu: np.ndarray | torch.Tensor | None = None,
-        thresh: float | None = None,
-        stall_ticks: int = 35,
-        stall_disp: float = 0.30,
-        device: str | torch.device = "cuda:0",
-    ) -> None:
-        self.thresh = 0.50 if thresh is None else float(thresh)
-        self.stall_ticks = int(stall_ticks)
-        self.stall_disp = float(stall_disp)
-        self.device = torch.device(device)
-        self._mu: torch.Tensor | None = None
-        if mu is not None and len(mu) > 0:
-            self._mu = torch.as_tensor(mu, device=self.device, dtype=torch.float32).reshape(-1)
-        self._protos: torch.Tensor | None = None
-        if protos is not None and len(protos) > 0:
-            t = torch.as_tensor(protos, device=self.device, dtype=torch.float32)
-            self._protos = torch.nn.functional.normalize(t, dim=-1)
-        self._recent_z: list[torch.Tensor] = []
-        self._long_z: list[torch.Tensor] = []
-        self._stall_count: int = 0
-        self._loop_count: int = 0
-        self._wake_hold: int = 0
-        self._ema_sim: float | None = None
-        self.last_sim: float = 0.0
-
-    @property
-    def has_prototypes(self) -> bool:
-        return self._protos is not None and self._protos.shape[0] > 0
-
-    def reset(self) -> None:
-        self._recent_z.clear()
-        self._long_z.clear()
-        self._stall_count = 0
-        self._loop_count = 0
-        self._wake_hold = 0
-        self._ema_sim = None
-        self.last_sim = 0.0
-
-    @torch.inference_mode()
-    def should_wake_s2(self, vis_pooled: torch.Tensor) -> tuple[bool, float, bool]:
-        """Returns (wake_s2, ema_centered_cos_sim, is_stalled_or_looping)."""
-        raw_z = vis_pooled.to(self.device, dtype=torch.float32).reshape(-1)
-        z_cent = raw_z - self._mu if self._mu is not None else raw_z
-        z = torch.nn.functional.normalize(z_cent, dim=-1)
-        self._recent_z.append(z)
-        if len(self._recent_z) > 31:
-            self._recent_z.pop(0)
-        self._long_z.append(z)
-        if len(self._long_z) > 151:
-            self._long_z.pop(0)
-        stalled = False
-        if len(self._recent_z) >= 25:
-            disp = float((z - self._recent_z[0]).norm().item())
-            self._stall_count = (self._stall_count + 1) if disp < self.stall_disp else 0
-            if self._stall_count >= self.stall_ticks:
-                stalled = True
-        # 15-second room-loop detector (universal H1/H6): circling in the same room without advancing wakes S2!
-        if len(self._long_z) >= 150:
-            loop_sim = float(torch.dot(z, self._long_z[0]).item())
-            self._loop_count = (self._loop_count + 1) if loop_sim > 0.65 else 0
-            if self._loop_count >= 25:
-                stalled = True
-        if stalled:
-            self._wake_hold = 60  # Hold S2 awake for 6s to complete escape/action cleanly (no 1-tick chatter)
-        elif self._wake_hold > 0:
-            self._wake_hold -= 1
-            stalled = True
-        if not self.has_prototypes:
-            self.last_sim = 0.0
-            return True, 0.0, stalled
-        assert self._protos is not None
-        sim = float(torch.matmul(self._protos, z).max().item())
-        self._ema_sim = sim if self._ema_sim is None else (0.70 * self._ema_sim + 0.30 * sim)
-        self.last_sim = float(self._ema_sim)
-        return (self.last_sim < self.thresh) or stalled, self.last_sim, stalled
-
-    @staticmethod
-    def build_prototypes_from_bank(bank: object, max_protos: int = 256) -> dict[str, Any]:
-        """Build mean-centered SigLIP2 prototypes + auto-calibrated threshold from well-mastered ADV_OPT states."""
-        from couch.brain.nitrogen_s1 import ADV_OPT
-
-        pool: list[np.ndarray] = []
-        ep_ids_pool: list[int] = []
-        for ep in getattr(bank, "episodes", []):
-            if ep.adv_ids is None or ep.num_ticks < 2:
-                continue
-            opt_idx = np.flatnonzero(ep.adv_ids == ADV_OPT)
-            if len(opt_idx) == 0:
-                continue
-            step = max(1, len(opt_idx) // 40)
-            for idx in opt_idx[::step]:
-                # Keep early/repeatedly mastered transitions (exclude rare 1-visit deep frontier tails so S2 wakes there!)
-                if float(ep.dense_progress[int(idx)]) <= 0.35 or ep.source == "s1_reinflow":
-                    pool.append(ep.vis_pooled[int(idx)].astype(np.float32))
-                    ep_ids_pool.append(int(ep.ep_id))
-        if len(pool) < 4:
-            return {"protos": np.zeros((0, 1024), dtype=np.float16), "mu": np.zeros(1024, dtype=np.float32), "thresh": 0.50}
-        arr = np.stack(pool, axis=0)
-        mu = arr.mean(axis=0).astype(np.float32)
-        centered = arr - mu
-        centered = centered / np.maximum(np.linalg.norm(centered, axis=-1, keepdims=True), 1e-6)
-        # Keep only prototypes supported by >=2 distinct episodes when enough episodes exist (true mastery, not 1-off)
-        uniq_eps = set(ep_ids_pool)
-        if len(uniq_eps) >= 3 and len(centered) > 16:
-            sim_mat = centered @ centered.T
-            ep_arr = np.asarray(ep_ids_pool)
-            cross_max = np.array([
-                float(sim_mat[i, ep_arr != ep_arr[i]].max()) if np.any(ep_arr != ep_arr[i]) else 0.0
-                for i in range(len(centered))
-            ])
-            keep = cross_max >= float(np.percentile(cross_max, 20))
-            if int(keep.sum()) >= 8:
-                centered = centered[keep]
-                cross_max = cross_max[keep]
-            auto_thresh = float(np.clip(np.percentile(cross_max, 15), 0.35, 0.75))
-        else:
-            auto_thresh = 0.50
-
-        if len(centered) <= max_protos:
-            protos = centered.astype(np.float16)
-        else:
-            chosen = [0]
-            min_d = np.full(len(centered), np.inf, dtype=np.float32)
-            for _ in range(1, max_protos):
-                d = 1.0 - centered @ centered[chosen[-1]]
-                min_d = np.minimum(min_d, d)
-                chosen.append(int(np.argmax(min_d)))
-            protos = centered[chosen].astype(np.float16)
-        return {"protos": protos, "mu": mu, "thresh": auto_thresh}
-
-
 class DualRateAgent:
     """Lock-Free Async Dual-Rate Embodied Agent (strict H5 >=10-60 Hz & H7 $0 API at test time).
 
     Modes:
-      - s1_only: Pure fast ConditionedNitroGenS1 (<15-29 ms, 0 late ticks, zero S2).
+      - s1_only: Pure fast ConditionedNitroGenS1 (~18.5 ms / 54 Hz, 0 late ticks, zero S2).
       - dual_async: Pure fast S1 motor execution continuously conditioned on async System-2 sub-intent latents.
-      - dual_gated: Familiarity-gated handoff — compiled S1 runs untouched on mastered terrain; System 2 +
-        VisualEpisodicMemory wake fresh strictly on unfamiliar frontiers or stalls.
-      - dual_fused: Unconditional async S2 pad fusion with fast S1 fallback during thinking pauses.
+      - dual_fused: Continuous async S2 streaming fusion with fast S1 fallback during thinking pauses.
     """
 
     def __init__(
@@ -185,8 +40,8 @@ class DualRateAgent:
         s2_intent_fn: Callable[[np.ndarray], str] | None = None,
         director: TacticalDirector | None = None,
         director_interval_s: float = 3.0,
-        mode: str = "dual_async",  # "dual_async" | "dual_gated" | "dual_fused" | "s1_only"
-        cfg_scale: float = 1.5,
+        mode: str = "dual_async",  # "dual_async" | "dual_fused" | "s1_only"
+        cfg_scale: float = 1.0,
         steps_per_tick: int = 3,
         exec_steps: int = 1,
         s2_min_interval_s: float = 0.20,
@@ -195,9 +50,8 @@ class DualRateAgent:
         explore_freeze_unstick: bool = False,
         episodic_notes: tuple[str, ...] = (),
         episodic_memory: VisualEpisodicMemory | None = None,
-        familiarity_gate: FamiliarityGate | None = None,
     ) -> None:
-        if mode not in ("dual_async", "dual_gated", "dual_fused", "s1_only"):
+        if mode not in ("dual_async", "dual_fused", "s1_only"):
             raise ValueError(f"unsupported mode: {mode}")
         self.spec = spec
         self.s1 = s1_model
@@ -217,7 +71,6 @@ class DualRateAgent:
         self.explore_freeze_unstick = bool(explore_freeze_unstick)
         self._episodic_notes: list[str] = list(episodic_notes)
         self.episodic_memory = episodic_memory
-        self.familiarity_gate = familiarity_gate
         self.btn_labels = tuple(spec.action_labels[spec.cont_dim :])
         self._s2_mapper = KbmToPadMapper(spec)
 
@@ -230,7 +83,6 @@ class DualRateAgent:
 
         self._latest_frame: np.ndarray | None = None
         self._latest_vis_pooled: np.ndarray | None = None
-        self._s2_active_gate: bool = (mode != "dual_gated")
         self._dir_frames: list[np.ndarray] = []
         self._dir_pre_trans: list[np.ndarray] = []
         self._dir_tick: int = 0
@@ -242,7 +94,8 @@ class DualRateAgent:
         self._pending_directive: str = ""
         self._active_directive: str = ""
         self._current_goal_text: str = self.objective
-        self._current_goal_emb: torch.Tensor = self.goal_encoder.encode(self.objective)
+        self._objective_emb: torch.Tensor = self.goal_encoder.encode(self.objective)
+        self._current_goal_emb: torch.Tensor = self._objective_emb
         self._s2_pad_queue: list[tuple[np.ndarray, np.ndarray]] = []
         self._s2_pad_ts: float = 0.0
         self._prev_vis_pooled: torch.Tensor | None = None
@@ -279,7 +132,7 @@ class DualRateAgent:
                         self._dir_frames[-1].copy(),
                     ]
                 elif self._dir_frames:
-                    # Short 3s window (every 5 ticks = 0.5s) avoids stale false-stall moat turns on approach paths
+                    # Short 3s window (every 5 ticks = 0.5s) avoids stale false-stall turns on narrow approach paths
                     nf = len(self._dir_frames)
                     idxs = [max(0, nf - 7), max(0, nf - 5), max(0, nf - 3), nf - 1]
                     snaps = [self._dir_frames[i].copy() for i in idxs]
@@ -289,9 +142,6 @@ class DualRateAgent:
                 cur_tick = self._dir_tick
                 notes = list(self._episodic_notes)
                 z_np = None if self._latest_vis_pooled is None else self._latest_vis_pooled.copy()
-                gate_on = self._s2_active_gate
-            if self.mode == "dual_gated" and not gate_on:
-                continue
             if (not urgent) and (now - last_run < self.director_interval_s):
                 continue
             if not snaps or self.director is None:
@@ -302,24 +152,36 @@ class DualRateAgent:
                     notes = mem_notes + notes[:1]
             last_run = time.perf_counter()
             try:
-                d = self.director.direct(
-                    snaps,
-                    self.objective,
-                    self.spec.brief,
-                    episodic_notes=notes,
-                    prev_directive=prev_d,
-                    just_transitioned=just_tr,
-                    transition_count=tr_cnt,
-                )
-                if d:
-                    emb = self.goal_encoder.encode(d)
+                if hasattr(self.director, "direct_dual"):
+                    s1_sub, d = self.director.direct_dual(
+                        snaps,
+                        self.objective,
+                        self.spec.brief,
+                        episodic_notes=notes,
+                        prev_directive=prev_d,
+                        just_transitioned=just_tr,
+                        transition_count=tr_cnt,
+                    )
+                else:
+                    d = self.director.direct(
+                        snaps,
+                        self.objective,
+                        self.spec.brief,
+                        episodic_notes=notes,
+                        prev_directive=prev_d,
+                        just_transitioned=just_tr,
+                        transition_count=tr_cnt,
+                    )
+                    s1_sub = d
+                if d or s1_sub:
+                    emb = self.goal_encoder.encode(s1_sub or d)
                     with self._lock:
-                        self._active_directive = d
-                        self._pending_directive = d
-                        self._current_goal_text = d
+                        self._active_directive = d or s1_sub
+                        self._pending_directive = d or s1_sub
+                        self._current_goal_text = s1_sub or d
                         self._current_goal_emb = emb
                         self.dir_updates += 1
-                        self.thoughts.append((cur_tick, f"[DIR] {d}"))
+                        self.thoughts.append((cur_tick, f"[DIR] {s1_sub} | {d}"))
             except Exception:
                 continue
 
@@ -339,9 +201,6 @@ class DualRateAgent:
                 self._s2_query_idx += 1
                 cur_tick = self._dir_tick
                 has_dir = self.director is not None and bool(self._active_directive)
-                gate_on = self._s2_active_gate
-            if self.mode == "dual_gated" and not gate_on:
-                continue
             if frame is None:
                 continue
             last_run = time.perf_counter()
@@ -354,9 +213,9 @@ class DualRateAgent:
                     out = self.s2_client.step(frame, self._s2_system_prompt, directive=dir_msg)
                     if out.thought:
                         intent = out.thought.strip()
-                    if self.mode in ("dual_fused", "dual_gated") and not out.error and out.slices:
+                    if self.mode == "dual_fused" and not out.error and out.slices:
                         s2_pads = self._s2_mapper.slices_to_pads(out.slices, n_ticks=self.s2_ticks_per_query)
-                # Keep TacticalDirector as the authoritative spatial goal embedding when active (zero GPU-0 spam)
+                # Keep TacticalDirector as the authoritative spatial goal embedding when active
                 emb = self.goal_encoder.encode(intent) if (intent and not has_dir) else None
                 if emb is not None or s2_pads is not None or intent:
                     ts_done = time.perf_counter()
@@ -382,18 +241,15 @@ class DualRateAgent:
             self._episodic_notes = list(episodic_notes)
         if objective is not None or episodic_notes is not None:
             self._s2_system_prompt = build_lumine_system_prompt(self.spec, self.objective, episodic_notes=self._episodic_notes)
-        if self.s2_client is not None and self.mode in ("dual_async", "dual_gated", "dual_fused"):
+        if self.s2_client is not None and self.mode in ("dual_async", "dual_fused"):
             try:
                 self.s2_client.reset()
             except Exception:
                 pass
         self._s2_mapper.reset()
-        if self.familiarity_gate is not None:
-            self.familiarity_gate.reset()
         with self._lock:
             self._latest_frame = None
             self._latest_vis_pooled = None
-            self._s2_active_gate = (self.mode != "dual_gated")
             self._dir_frames.clear()
             self._dir_pre_trans.clear()
             self._dir_tick = 0
@@ -405,7 +261,8 @@ class DualRateAgent:
             self._pending_directive = ""
             self._active_directive = ""
             self._current_goal_text = self.objective
-            self._current_goal_emb = self.goal_encoder.encode(self.objective)
+            self._objective_emb = self.goal_encoder.encode(self.objective)
+            self._current_goal_emb = self._objective_emb
             self._s2_pad_queue.clear()
             self._s2_pad_ts = 0.0
             self.thoughts.clear()
@@ -424,10 +281,10 @@ class DualRateAgent:
         self._stop.clear()
         self._frame_event.clear()
         self._dir_event.clear()
-        if self.mode in ("dual_async", "dual_gated", "dual_fused") and (self.s2_client is not None or self.s2_intent_fn is not None):
+        if self.mode in ("dual_async", "dual_fused") and (self.s2_client is not None or self.s2_intent_fn is not None):
             self._worker = threading.Thread(target=self._s2_loop, daemon=True)
             self._worker.start()
-        if self.mode in ("dual_async", "dual_gated", "dual_fused") and self.director is not None:
+        if self.mode in ("dual_async", "dual_fused") and self.director is not None:
             self._dir_worker = threading.Thread(target=self._director_loop, daemon=True)
             self._dir_worker.start()
 
@@ -448,24 +305,11 @@ class DualRateAgent:
     def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         t0 = time.perf_counter()
         s2_ready_pad: tuple[np.ndarray, np.ndarray] | None = None
-        vis_cached: torch.Tensor | None = None
-        pooled_cached: torch.Tensor | None = None
-        gate_wake = self.mode != "dual_gated"
-        if self.mode == "dual_gated" and self.familiarity_gate is not None:
-            vis_cached = self.s1.encode_frame_siglip(frame_rgb)
-            pooled_cached = vis_cached.float().mean(dim=1)
-            gate_wake, _, _ = self.familiarity_gate.should_wake_s2(pooled_cached[0])
 
-        if self.mode in ("dual_async", "dual_gated", "dual_fused"):
+        if self.mode in ("dual_async", "dual_fused"):
             luma = float(frame_rgb.mean())
             with self._lock:
                 self._latest_frame = frame_rgb
-                if pooled_cached is not None:
-                    self._latest_vis_pooled = pooled_cached[0].detach().cpu().numpy()
-                prev_gate = self._s2_active_gate
-                self._s2_active_gate = gate_wake
-                if gate_wake and not prev_gate:
-                    self._dir_urgent = True
                 if luma < 22.0:
                     self._dir_in_fade = True
                 elif self._dir_in_fade and luma >= 35.0:
@@ -482,19 +326,17 @@ class DualRateAgent:
                     if len(self._dir_frames) > 30:
                         self._dir_frames.pop(0)
                 self._dir_tick += 1
-                goal_emb = self._current_goal_emb if gate_wake or self.mode == "dual_async" else self.goal_encoder.encode(self.objective)
-                goal_txt = self._current_goal_text if gate_wake or self.mode == "dual_async" else self.objective
-                allow_s2_pad = (self.mode == "dual_fused") or (self.mode == "dual_gated" and gate_wake)
+                goal_emb = self._current_goal_emb
+                goal_txt = self._current_goal_text
                 if (
-                    allow_s2_pad
+                    self.mode == "dual_fused"
                     and self._s2_pad_queue
                     and (t0 - self._s2_pad_ts) <= self.s2_proposal_ttl_s
                 ):
                     s2_ready_pad = self._s2_pad_queue.pop(0)
                     self.s2_pad_hits += 1
-            if gate_wake or self.mode != "dual_gated":
-                self._frame_event.set()
-                self._dir_event.set()
+            self._frame_event.set()
+            self._dir_event.set()
         else:
             goal_emb = self._current_goal_emb
             goal_txt = self._current_goal_text
@@ -509,11 +351,20 @@ class DualRateAgent:
         if s2_ready_pad is not None:
             cont, btn = s2_ready_pad
             self._queue.clear()
+            if self.episodic_memory is not None and (self._dir_tick % 5) == 0:
+                vis_m = self.s1.encode_frame_siglip(frame_rgb)
+                pooled_m = vis_m.float().mean(dim=1)[0].detach().cpu().numpy()
+                with self._lock:
+                    self._latest_vis_pooled = pooled_m
         else:
             self.s1_fallback_ticks += 1
             if not self._queue:
-                vis = vis_cached if vis_cached is not None else self.s1.encode_frame_siglip(frame_rgb)  # (1, 256, 1024)
-                pooled = pooled_cached if pooled_cached is not None else vis.float().mean(dim=1)  # (1, 1024)
+                vis = self.s1.encode_frame_siglip(frame_rgb)  # (1, 256, 1024)
+                pooled = vis.float().mean(dim=1)  # (1, 1024)
+                if self.episodic_memory is not None and (self._dir_tick % 5) == 0:
+                    pooled_np = pooled[0].detach().cpu().numpy()
+                    with self._lock:
+                        self._latest_vis_pooled = pooled_np
                 dz = torch.zeros_like(pooled) if self._prev_vis_pooled is None else (pooled - self._prev_vis_pooled)
                 self._prev_vis_pooled = pooled
                 self._vis_hist.append(pooled[0])

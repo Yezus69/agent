@@ -89,12 +89,13 @@ class GoalTextEncoder:
 
     def __init__(self, model_name: str = "google/siglip2-large-patch16-256", device: str | torch.device = "cuda:0") -> None:
         self.device = torch.device(device)
+        dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=True)
-            self.text_model = SiglipTextModel.from_pretrained(model_name, local_files_only=True).to(self.device).eval()
+            self.text_model = SiglipTextModel.from_pretrained(model_name, local_files_only=True).to(device=self.device, dtype=dtype).eval()
         except Exception:
             self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-            self.text_model = SiglipTextModel.from_pretrained(model_name).to(self.device).eval()
+            self.text_model = SiglipTextModel.from_pretrained(model_name).to(device=self.device, dtype=dtype).eval()
         self.text_model.requires_grad_(False)
         self._cache: dict[str, torch.Tensor] = {}
         self._lock = threading.Lock()

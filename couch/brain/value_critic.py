@@ -216,7 +216,7 @@ class DenseProgressScorer:
         prompt = (
             f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
             f"Evaluate all shuffled frames {letters}. "
-            "List in hazard_frames EVERY frame letter showing the character actively swimming underwater/in a moat, "
+            "List in hazard_frames EVERY frame letter showing the character actively swimming underwater/in deep water, "
             "falling into a pit/lava, dead, paused, or stuck in a text box (do NOT mark normal dry-land movement inside "
             "a course/stage as hazard just because a health gauge or coin counter is visible!). "
             "List in starting_area_frames ONLY frame letters still in the INITIAL starting outdoor area before entering "
@@ -389,7 +389,7 @@ class DenseProgressScorer:
                     (
                         f"Objective: {objective}\n"
                         "Compare trajectory A (image 1) vs trajectory B (image 2). "
-                        "Water/moat/hazard or staying in the starting outdoor area is <= 0.10 progress. "
+                        "Deep water/pit/hazard or staying in the starting outdoor area is <= 0.10 progress. "
                         "Entering a new interior is ~0.20-0.30; entering target stage is ~0.45-0.65; completing objective is 1.0. "
                         'Return JSON: {"winner": "A"|"B"|"tie", "progress_a": float 0..1, "reward_hack_a": bool, "reason": str}'
                     ),
