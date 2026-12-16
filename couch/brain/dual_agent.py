@@ -48,6 +48,9 @@ class DualRateAgent:
         s2_proposal_ttl_s: float = 0.35,
         explore_freeze_unstick: bool = False,
         episodic_notes: tuple[str, ...] = (),
+        world_model: torch.nn.Module | None = None,
+        value_net: torch.nn.Module | None = None,
+        wm_candidates: int = 1,
     ) -> None:
         if mode not in ("dual_async", "dual_fused", "s1_only"):
             raise ValueError(f"unsupported mode: {mode}")
@@ -68,6 +71,9 @@ class DualRateAgent:
         self.s2_proposal_ttl_s = float(s2_proposal_ttl_s)
         self.explore_freeze_unstick = bool(explore_freeze_unstick)
         self._episodic_notes: list[str] = list(episodic_notes)
+        self.world_model = world_model
+        self.value_net = value_net
+        self.wm_candidates = max(1, int(wm_candidates))
         self.btn_labels = tuple(spec.action_labels[spec.cont_dim :])
         self._s2_mapper = KbmToPadMapper(spec)
 
@@ -341,15 +347,32 @@ class DualRateAgent:
                 low_motion = float(dz.norm().item()) < 0.25
                 g_dev = goal_emb.to(self.s1.device_obj, non_blocking=True)
 
-                chunk = self.s1.sample_chunk(
-                    vis,
-                    goal_emb=g_dev.unsqueeze(0),
-                    adv_id=ADV_OPT,
-                    vis_delta=dz,
-                    prev_action=self._prev_action_ng,
-                    vis_hist=vh_t,
-                    cfg_scale=self.cfg_scale,
-                )[0].cpu().numpy()
+                if self.world_model is not None and self.wm_candidates > 1:
+                    m = self.wm_candidates
+                    cand_chunks = self.s1.sample_chunk(
+                        vis.expand(m, -1, -1),
+                        goal_emb=g_dev.unsqueeze(0).expand(m, -1),
+                        adv_id=ADV_OPT,
+                        vis_delta=dz.expand(m, -1),
+                        prev_action=self._prev_action_ng.expand(m, -1),
+                        vis_hist=vh_t.expand(m, -1, -1),
+                        cfg_scale=self.cfg_scale,
+                    )  # (M, 18, 25)
+                    scores = self.world_model.score_candidates(
+                        vh_t, cand_chunks, g_dev.unsqueeze(0), vnet=self.value_net
+                    )
+                    best_m = int(torch.argmax(scores).item())
+                    chunk = cand_chunks[best_m].cpu().numpy()
+                else:
+                    chunk = self.s1.sample_chunk(
+                        vis,
+                        goal_emb=g_dev.unsqueeze(0),
+                        adv_id=ADV_OPT,
+                        vis_delta=dz,
+                        prev_action=self._prev_action_ng,
+                        vis_hist=vh_t,
+                        cfg_scale=self.cfg_scale,
+                    )[0].cpu().numpy()
 
                 for k in range(self.exec_steps):
                     s0 = k * self.steps_per_tick

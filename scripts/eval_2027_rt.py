@@ -16,7 +16,8 @@ from couch.brain.coach import make_contact_sheet, sample_episode_indices
 from couch.brain.dual_agent import DualRateAgent
 from couch.brain.lumine_s2 import LumineS2Client, LumineStreamingActor, TacticalDirector
 from couch.brain.nitrogen_s1 import ConditionedNitroGenS1, GoalTextEncoder
-from couch.brain.value_critic import PixelOutcomeSense
+from couch.brain.value_critic import DistributionalValueNet, PixelOutcomeSense
+from couch.brain.vjepa_wm import LatentWorldModel
 from scripts.gate_a_nitrogen_audit import parse_seeds, summarize_sm64_eval
 
 
@@ -55,6 +56,9 @@ def main() -> None:
     ap.add_argument("--lumine-url", default="http://127.0.0.1:8793")
     ap.add_argument("--qwen-url", default="http://127.0.0.1:8792/v1/chat/completions")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
+    ap.add_argument("--wm-ckpt", type=Path, default=None, help="Optional V-JEPA 2 LatentWorldModel checkpoint for best-of-M latent MPC")
+    ap.add_argument("--vnet-ckpt", type=Path, default=None, help="Optional DistributionalValueNet checkpoint paired with --wm-ckpt")
+    ap.add_argument("--wm-candidates", type=int, default=1, help="Number of batched S1 candidates scored by LatentWorldModel (1=disabled)")
     ap.add_argument("--objective", default="Enter Princess Peach's Castle, enter Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -114,6 +118,13 @@ def main() -> None:
             else:
                 assert s1_model is not None and goal_enc is not None
                 director = None if (args.no_director or args.mode == "s1_only") else TacticalDirector(qwen_url=args.qwen_url)
+                wm_model = LatentWorldModel.load(args.wm_ckpt, device=f"cuda:{args.gpu}") if args.wm_ckpt and args.wm_ckpt.exists() else None
+                vnet_model = None
+                if wm_model is not None and args.vnet_ckpt and args.vnet_ckpt.exists():
+                    import torch
+                    vnet_model = DistributionalValueNet().to(f"cuda:{args.gpu}")
+                    vnet_model.load_state_dict(torch.load(args.vnet_ckpt, map_location=f"cuda:{args.gpu}", weights_only=True))
+                    vnet_model.eval()
                 agent = DualRateAgent(
                     env.spec,
                     s1_model,
@@ -125,6 +136,9 @@ def main() -> None:
                     cfg_scale=args.cfg_scale,
                     steps_per_tick=args.steps_per_tick,
                     exec_steps=args.exec_steps,
+                    world_model=wm_model,
+                    value_net=vnet_model,
+                    wm_candidates=args.wm_candidates,
                 )
                 # Warmup GPU kernels before sealed timing
                 dummy = np.zeros((240, 320, 3), dtype=np.uint8)

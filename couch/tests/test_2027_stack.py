@@ -34,6 +34,7 @@ BRAIN_MODULES = (
     REPO_ROOT / "couch/brain/recap_trainer.py",
     REPO_ROOT / "couch/brain/dual_agent.py",
     REPO_ROOT / "couch/brain/reinflow_rl.py",
+    REPO_ROOT / "couch/brain/vjepa_wm.py",
 )
 
 
@@ -395,3 +396,41 @@ def test_recap_penalizes_retreat_and_masks_exit_valleys() -> None:
     # Every tick inside the retreat valley [70:110] MUST NOT be ADV_OPT!
     assert int((ids[70:110] == ADV_OPT).sum()) == 0
     assert int((ids[150:] == ADV_OPT).sum()) > 0 or int((ids[70:110] == ADV_NEG).sum()) > 0
+
+
+def test_vjepa_latent_world_model_train_and_score(tmp_path: Path) -> None:
+    from couch.brain.recap_trainer import ExperienceBank, TrajectoryRecord
+    from couch.brain.value_critic import DistributionalValueNet
+    from couch.brain.vjepa_wm import LatentWorldModel, WorldModelTrainConfig, train_vjepa_world_model
+
+    rng = np.random.default_rng(17)
+    bank = ExperienceBank(max_episodes=5)
+    t_len = 24
+    for s in range(2):
+        bank.add(
+            TrajectoryRecord(
+                ep_id=-1,
+                source="s1_reinflow",
+                seed=s,
+                goal_text="goal",
+                goal_emb=rng.normal(0, 1, size=1024).astype(np.float32),
+                vis_tokens=None,
+                vis_pooled=rng.normal(0, 0.3, size=(t_len, 1024)).astype(np.float16),
+                actions_ng=rng.uniform(0, 1, size=(t_len, ACTION_DIM)).astype(np.float32),
+                action_mask=np.ones(ACTION_DIM, dtype=np.float32),
+                hud_rewards=np.zeros(t_len, dtype=np.float32),
+                dense_progress=np.linspace(0.0, 0.4 * (s + 1), t_len, dtype=np.float32),
+                success=0,
+                terminal_progress=0.4 * (s + 1),
+            )
+        )
+    wm = LatentWorldModel(d_model=64, horizon_ticks=3)
+    stats = train_vjepa_world_model(
+        bank, wm, cfg=WorldModelTrainConfig(steps=6, batch_size=8, horizon_ticks=3, vjepa_samples=0), use_vjepa_teacher=False, device="cpu"
+    )
+    assert np.isfinite(stats["wm_loss"]) and stats["vis_cos"] > -1.0
+    ckpt = wm.save(tmp_path / "wm.pt", meta={"ok": True})
+    wm2 = LatentWorldModel.load(ckpt, device="cpu")
+    vnet = DistributionalValueNet(vis_dim=1024, goal_dim=1024, d_model=64, n_bins=11)
+    scores = wm2.score_candidates(torch.randn(1, 4, 1024), torch.randn(4, ACTION_HORIZON, ACTION_DIM), torch.randn(1, 1024), vnet=vnet)
+    assert scores.shape == (4,) and torch.isfinite(scores).all()
