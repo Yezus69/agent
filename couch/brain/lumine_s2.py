@@ -1,0 +1,523 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import json
+import re
+import threading
+import time
+from typing import Any, Sequence
+
+import cv2
+import numpy as np
+import requests
+
+from couch.adapter.env_proto import EnvSpec
+
+_ACTION_START = "<|action_start|>"
+_ACTION_SEP = "<|action_sep|>"
+_ACTION_END = "<|action_end|>"
+_THOUGHT_START = "<|thought_start|>"
+_THOUGHT_END = "<|thought_end|>"
+
+_CANONICAL_KEYS: dict[str, str] = {
+    "lb": "lmb",
+    "lmb": "lmb",
+    "rb": "rmb",
+    "rmb": "rmb",
+    "mb": "mmb",
+    "mmb": "mmb",
+    "ctrl": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "rctrl",
+    "shift": "shift",
+    "lshift": "shift",
+    "rshift": "rshift",
+    "alt": "alt",
+    "lalt": "alt",
+    "ralt": "ralt",
+    "space": "space",
+    "enter": "enter",
+    "esc": "esc",
+    "escape": "esc",
+    "tab": "tab",
+    "left": "left",
+    "right": "right",
+    "up": "up",
+    "down": "down",
+}
+for _ch in "abcdefghijklmnopqrstuvwxyz":
+    _CANONICAL_KEYS[_ch] = _ch
+
+_VALID_KEY_PROMPT = """**Valid key names**
+- Mouse buttons: LB RB MB
+- Number keys: Zero One Two Three Four Five Six Seven Eight Nine
+- Letter keys: A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
+- Function keys: F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12
+- Control keys: Caps Esc Alt Ctrl Shift RAlt RCtrl RShift Space Tab Backspace Enter
+- Navigation keys: Home End PageUp PageDown Left Up Right Down"""
+
+
+@dataclass(frozen=True)
+class ActionSlice:
+    dx: int
+    dy: int
+    wheel: int
+    keys: tuple[str, ...]
+
+
+@dataclass
+class LumineStepOutput:
+    raw: str
+    thought: str
+    slices: list[ActionSlice]
+    latency_ms: float
+    error: str | None = None
+    reasoning_emitted: bool = False
+
+
+def _split_evenly(total: int, n: int) -> list[int]:
+    base, rem = divmod(abs(total), n)
+    sign = 1 if total >= 0 else -1
+    return [sign * (base + (i < rem)) for i in range(n)]
+
+
+def parse_lumine_output(raw: str, num_chunks: int = 6) -> tuple[str, list[ActionSlice]]:
+    if not isinstance(raw, str) or raw.count(_ACTION_START) != 1 or raw.count(_ACTION_END) != 1:
+        raise ValueError(f"malformed action output: {raw!r:.160}")
+    prefix, _, rest = raw.partition(_ACTION_START)
+    body, _, _ = rest.partition(_ACTION_END)
+
+    thought = ""
+    m = re.search(re.escape(_THOUGHT_START) + r"([\s\S]*?)" + re.escape(_THOUGHT_END), prefix)
+    if m:
+        thought = m.group(1).strip()
+    elif prefix.strip():
+        clean = re.sub(r"<think>[\s\S]*?</think>", "", prefix).strip()
+        thought = clean
+
+    parts = body.split(_ACTION_SEP)
+    if len(parts) < 2:
+        raise ValueError(f"expected mouse + key slices, got: {body!r:.160}")
+    mouse_toks = parts[0].strip().split()
+    if len(mouse_toks) != 3:
+        raise ValueError(f"expected 'dx dy wheel', got: {parts[0]!r}")
+    dx, dy, wheel = (int(mouse_toks[0]), int(mouse_toks[1]), int(mouse_toks[2]))
+    dx_s = _split_evenly(dx, num_chunks)
+    dy_s = _split_evenly(dy, num_chunks)
+    wh_s = _split_evenly(wheel, num_chunks)
+
+    key_parts = parts[1 : 1 + num_chunks]
+    while len(key_parts) < num_chunks:
+        key_parts.append("")
+
+    slices: list[ActionSlice] = []
+    for i in range(num_chunks):
+        keys: list[str] = []
+        for tok in key_parts[i].strip().split():
+            k = _CANONICAL_KEYS.get(tok.casefold(), tok.casefold())
+            keys.append(k)
+        slices.append(ActionSlice(dx=dx_s[i], dy=dy_s[i], wheel=wh_s[i], keys=tuple(keys)))
+    return thought, slices
+
+
+def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
+    """Generic manual-derived PC keyboard/mouse bindings for any EnvSpec action_labels."""
+    labels = tuple(spec.action_labels[spec.cont_dim :])
+    mapping: dict[str, tuple[str, ...]] = {}
+    generic_defaults = {
+        "A": ("space", "enter"),
+        "B": ("lmb", "f", "e", "j"),
+        "Z": ("ctrl", "c", "lshift"),
+        "C_LEFT": ("left", "q"),
+        "C_RIGHT": ("right", "e"),
+        "C_DOWN": ("down", "v"),
+        "C_UP": ("up",),
+        "R": ("r", "tab", "rmb"),
+        "START": ("esc",),
+    }
+    for idx, name in enumerate(labels):
+        up = name.upper()
+        if up in generic_defaults:
+            mapping[name] = generic_defaults[up]
+        else:
+            fallback = ("space", "lmb", "ctrl", "e", "r", "f", "q", "tab")[idx % 8]
+            mapping[name] = (fallback,)
+    return mapping
+
+
+def format_keybind_guide(spec: EnvSpec, bindings: dict[str, tuple[str, ...]] | None = None) -> str:
+    bmap = bindings or default_kbm_bindings_for_spec(spec)
+    lines = [
+        "Movement:",
+        "- Move forward: W",
+        "- Move backward: S",
+        "- Move left: A",
+        "- Move right: D",
+        "- Walk slowly / tiptoe (hold): Shift",
+        "- Rotate camera left / right: move mouse left (dx<0) / right (dx>0), or Left / Right arrow keys",
+        "- Pull camera back: move mouse down (dy>0) or Down arrow key",
+        "Actions:",
+    ]
+    for name in spec.action_labels[spec.cont_dim :]:
+        keys = ", ".join(k.upper() if len(k) == 1 else k.title() for k in bmap.get(name, ()))
+        lines.append(f"- {name}: {keys}")
+    return "\n".join(lines)
+
+
+def build_lumine_system_prompt(
+    spec: EnvSpec,
+    objective: str,
+    *,
+    reasoning_rounds: int = 15,
+    episodic_notes: Sequence[str] = (),
+    bindings: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    guide = format_keybind_guide(spec, bindings)
+    notes_block = ""
+    if episodic_notes:
+        joined = "\n".join(f"- {n.strip()}" for n in episodic_notes if n.strip())
+        if joined:
+            notes_block = f"\n\n**Lessons from recent attempts (apply immediately)**\n{joined}"
+
+    return (
+        "You are an experienced PC gamer with advanced keyboard and mouse skills. "
+        "You understand 3D game mechanics and timing, quickly identify relevant information "
+        "in real-time gameplay images, and make precise decisions based on the current objective.\n\n"
+        "You receive consecutive historical images sampled at 200 ms intervals, along with their "
+        "corresponding executed actions. Use the historical images, historical actions, current "
+        "image, and current objective to plan the next 200 ms of input. Each action contains 6 "
+        "time slices spaced 33 ms apart; the input for each slice remains active for 33 ms until "
+        "the next slice begins.\n\n"
+        "You are in Adaptive Thinking mode:\n"
+        "- Output actions only by default.\n"
+        "- Output reasoning inside <|thought_start|>...<|thought_end|> only when the situation "
+        "changes significantly, you get stuck, a hazard appears, or you need to adjust tactics.\n"
+        "- Whenever you output reasoning, you must also output actions.\n\n"
+        "**Output format**\n"
+        "<|action_start|>dx dy wheel<|action_sep|> k1<|action_sep|> k2<|action_sep|> k3<|action_sep|> k4<|action_sep|> k5<|action_sep|> k6<|action_end|>\n"
+        "or with reasoning:\n"
+        "<|thought_start|>brief tactical reasoning<|thought_end|><|action_start|>dx dy wheel<|action_sep|> ...<|action_end|>\n\n"
+        f"{_VALID_KEY_PROMPT}\n\n"
+        f"**Game Manual Brief**\n{spec.brief.strip()}\n\n"
+        f"**Basic controls for the current game**\n{guide}\n\n"
+        "**Operating mode**\nAdaptive Thinking\n\n"
+        f"**Overall objective**\n{objective.strip()}{notes_block}\n\n"
+        "**Reasoning history**\n"
+        f"Up to {int(reasoning_rounds)} previous reasoning rounds follow in chronological order. "
+        "The most recent reasoning round represents the current plan; continue following it unless "
+        "the latest image shows progress is stalled or the situation changed."
+    )
+
+
+class KbmToPadMapper:
+    """Universal PC KBM+mouse slice -> continuous stick + button pad converter (zero game heuristics)."""
+
+    def __init__(
+        self,
+        spec: EnvSpec,
+        bindings: dict[str, tuple[str, ...]] | None = None,
+        mouse_dx_thresh: int = 8,
+        mouse_dy_thresh: int = 12,
+    ) -> None:
+        self.spec = spec
+        self.bindings = bindings or default_kbm_bindings_for_spec(spec)
+        self.btn_labels = tuple(spec.action_labels[spec.cont_dim :])
+        self.mouse_dx_thresh = int(mouse_dx_thresh)
+        self.mouse_dy_thresh = int(mouse_dy_thresh)
+        self._btn_index = {name.upper(): i for i, name in enumerate(self.btn_labels)}
+
+    def slices_to_pads(
+        self,
+        slices: Sequence[ActionSlice],
+        n_ticks: int = 2,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Group 6 x 33ms slices into n_ticks control ticks (default 2 ticks @ 10 Hz = 200 ms)."""
+        if not slices:
+            return [
+                (
+                    np.zeros(self.spec.cont_dim, dtype=np.float32),
+                    np.zeros(self.spec.btn_dim, dtype=np.uint8),
+                )
+                for _ in range(n_ticks)
+            ]
+        groups = np.array_split(np.arange(len(slices)), max(1, int(n_ticks)))
+        out: list[tuple[np.ndarray, np.ndarray]] = []
+        for grp in groups:
+            sub = [slices[int(i)] for i in grp]
+            sx_acc, sy_acc, count = 0.0, 0.0, 0
+            dx_sum = sum(s.dx for s in sub)
+            dy_sum = sum(s.dy for s in sub)
+            keys_union: set[str] = set()
+            for s in sub:
+                kset = set(s.keys)
+                keys_union.update(kset)
+                vx = float(("d" in kset) - ("a" in kset))
+                vy = float(("w" in kset) - ("s" in kset))
+                norm = (vx * vx + vy * vy) ** 0.5
+                if norm > 1e-6:
+                    scale = 0.5 if "shift" in kset else 1.0
+                    vx = (vx / norm) * scale
+                    vy = (vy / norm) * scale
+                sx_acc += vx
+                sy_acc += vy
+                count += 1
+            cont = np.zeros(self.spec.cont_dim, dtype=np.float32)
+            if self.spec.cont_dim >= 2 and count > 0:
+                cont[0] = float(np.clip(sx_acc / count, -1.0, 1.0))
+                cont[1] = float(np.clip(sy_acc / count, -1.0, 1.0))
+            if self.spec.cont_dim >= 4:
+                cont[2] = float(np.clip(dx_sum / max(1.0, self.mouse_dx_thresh * 4.0), -1.0, 1.0))
+                cont[3] = float(np.clip(dy_sum / max(1.0, self.mouse_dy_thresh * 4.0), -1.0, 1.0))
+
+            btn = np.zeros(self.spec.btn_dim, dtype=np.uint8)
+            for idx, name in enumerate(self.btn_labels):
+                mapped = self.bindings.get(name, ())
+                if any(k in keys_union for k in mapped):
+                    btn[idx] = 1
+            if "C_LEFT" in self._btn_index and dx_sum <= -self.mouse_dx_thresh:
+                btn[self._btn_index["C_LEFT"]] = 1
+            if "C_RIGHT" in self._btn_index and dx_sum >= self.mouse_dx_thresh:
+                btn[self._btn_index["C_RIGHT"]] = 1
+            if "C_DOWN" in self._btn_index and dy_sum >= self.mouse_dy_thresh:
+                btn[self._btn_index["C_DOWN"]] = 1
+            out.append((cont, btn))
+        return out
+
+
+class LumineS2Client:
+    """HTTP client for local Lumine 2 SASH streaming VLM-VLA server (127.0.0.1:8793, $0)."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8793",
+        model: str = "Lumine2",
+        max_tokens: int = 384,
+        timeout: float = 30.0,
+        target_hw: tuple[int, int] = (360, 640),
+        jpeg_quality: int = 85,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.max_tokens = int(max_tokens)
+        self.timeout = float(timeout)
+        self.target_hw = (int(target_hw[0]), int(target_hw[1]))
+        self.jpeg_quality = int(jpeg_quality)
+        self._session = requests.Session()
+        self._lock = threading.Lock()
+        self._obs_idx = 0
+        self.server_reasoning = True
+        self.reasoning_rounds = 15
+
+    def close(self) -> None:
+        self._session.close()
+
+    def health(self) -> dict[str, Any]:
+        r = self._session.get(f"{self.base_url}/health", timeout=min(10.0, self.timeout))
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict):
+            if isinstance(data.get("reasoning"), bool):
+                self.server_reasoning = data["reasoning"]
+            if isinstance(data.get("reasoning_history_rounds"), int):
+                self.reasoning_rounds = int(data["reasoning_history_rounds"])
+        return data
+
+    def reset(self) -> None:
+        with self._lock:
+            self._obs_idx = 0
+            r = self._session.post(f"{self.base_url}/reset", timeout=min(10.0, self.timeout))
+            r.raise_for_status()
+
+    def encode_frame_b64(self, frame_rgb: np.ndarray) -> str:
+        arr = np.asarray(frame_rgb, dtype=np.uint8)
+        th, tw = self.target_hw
+        if arr.shape[0] != th or arr.shape[1] != tw:
+            arr = cv2.resize(arr, (tw, th), interpolation=cv2.INTER_LINEAR)
+        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+        if not ok:
+            raise RuntimeError("JPEG encoding failed")
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    def step(self, frame_rgb: np.ndarray, system_prompt: str) -> LumineStepOutput:
+        t0 = time.perf_counter()
+        b64 = self.encode_frame_b64(frame_rgb)
+        with self._lock:
+            obs_i = self._obs_idx
+            self._obs_idx += 1
+            user_msg: dict[str, Any] = {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": f"data:image/jpeg;base64,{b64}"}],
+            }
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "messages": [{"role": "system", "content": system_prompt}, user_msg],
+                "max_tokens": self.max_tokens,
+                "stream": False,
+            }
+            if self.server_reasoning:
+                payload["include_reasoning_context"] = True
+                user_msg["observation_index"] = obs_i
+            else:
+                payload["action_only"] = True
+            try:
+                resp = self._session.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                raw = body["choices"][0]["message"]["content"]
+                if isinstance(raw, list):
+                    raw = "".join(p.get("text", "") for p in raw if isinstance(p, dict))
+                thought, slices = parse_lumine_output(raw)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                return LumineStepOutput(
+                    raw=raw,
+                    thought=thought,
+                    slices=slices,
+                    latency_ms=dt_ms,
+                    reasoning_emitted=bool(thought) or (_THOUGHT_START in raw),
+                )
+            except Exception as exc:
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                return LumineStepOutput(
+                    raw="",
+                    thought="",
+                    slices=[ActionSlice(0, 0, 0, ()) for _ in range(6)],
+                    latency_ms=dt_ms,
+                    error=str(exc),
+                )
+
+
+class LumineStreamingActor:
+    """Real-time callable adapter wrapping LumineS2Client + KbmToPadMapper for 10 Hz / 30 Hz envs."""
+
+    def __init__(
+        self,
+        client: LumineS2Client,
+        spec: EnvSpec,
+        objective: str,
+        *,
+        ticks_per_query: int = 2,
+        episodic_notes: Sequence[str] = (),
+        bindings: dict[str, tuple[str, ...]] | None = None,
+    ) -> None:
+        self.client = client
+        self.spec = spec
+        self.objective = objective
+        self.ticks_per_query = max(1, int(ticks_per_query))
+        self.mapper = KbmToPadMapper(spec, bindings=bindings)
+        self.system_prompt = build_lumine_system_prompt(
+            spec,
+            objective,
+            reasoning_rounds=client.reasoning_rounds,
+            episodic_notes=episodic_notes,
+            bindings=bindings,
+        )
+        self._queue: list[tuple[np.ndarray, np.ndarray]] = []
+        self.thoughts: list[tuple[int, str]] = []
+        self.latencies_ms: list[float] = []
+        self.errors: list[str] = []
+        self._tick = 0
+
+    def reset_episode(self, *, episodic_notes: Sequence[str] | None = None, objective: str | None = None) -> None:
+        if objective is not None:
+            self.objective = objective
+        if episodic_notes is not None or objective is not None:
+            self.system_prompt = build_lumine_system_prompt(
+                self.spec,
+                self.objective,
+                reasoning_rounds=self.client.reasoning_rounds,
+                episodic_notes=episodic_notes or (),
+                bindings=self.mapper.bindings,
+            )
+        self.client.reset()
+        self._queue.clear()
+        self.thoughts.clear()
+        self.latencies_ms.clear()
+        self.errors.clear()
+        self._tick = 0
+
+    @property
+    def latest_intent(self) -> str:
+        return self.thoughts[-1][1] if self.thoughts else self.objective
+
+    def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if not self._queue:
+            out = self.client.step(frame_rgb, self.system_prompt)
+            self.latencies_ms.append(out.latency_ms)
+            if out.error:
+                self.errors.append(out.error)
+            if out.thought:
+                self.thoughts.append((self._tick, out.thought))
+            self._queue.extend(self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query))
+        self._tick += 1
+        return self._queue.pop(0)
+
+
+@dataclass
+class EpisodicReflector:
+    """Timescale-1 cross-life reflection via local Qwen4-35B ($0, training only, disabled in test_mode)."""
+
+    qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions"
+    qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8"
+    max_notes: int = 5
+    test_mode: bool = False
+    notes: list[str] = field(default_factory=list)
+
+    def reflect_on_sheet(
+        self,
+        sheet_path: str,
+        objective: str,
+        brief: str,
+        recent_thoughts: Sequence[str] = (),
+        hud_summary: str = "",
+    ) -> str:
+        if self.test_mode:
+            raise RuntimeError("EpisodicReflector is forbidden in test_mode (H7)")
+        with open(sheet_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        thoughts_txt = "\n".join(f"- {t[:180]}" for t in recent_thoughts[-6:]) or "(none)"
+        prompt = (
+            "You are analyzing a chronological gameplay contact sheet from one attempt.\n"
+            f"Objective: {objective}\n"
+            f"HUD/outcome summary: {hud_summary or 'none'}\n"
+            f"Agent thoughts during attempt:\n{thoughts_txt}\n"
+            f"Prior lessons:\n{chr(10).join('- ' + n for n in self.notes) or '(none)'}\n\n"
+            "Look carefully at where the agent succeeded, stalled, fell, or died in the frames. "
+            "Respond with JSON only: {\"lesson\": \"one concise actionable spatial/tactical adjustment for the next attempt (<=30 words)\", "
+            "\"next_subgoal\": \"short concrete next visual subgoal (<=15 words)\"}."
+        )
+        payload = {
+            "model": self.qwen_model,
+            "messages": [
+                {"role": "system", "content": "Be factual, concise, grounded strictly in the visible frames. Output raw JSON only."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                },
+            ],
+            "max_tokens": 256,
+            "temperature": 0.2,
+        }
+        r = requests.post(self.qwen_url, json=payload, timeout=60.0)
+        r.raise_for_status()
+        content = r.json()["choices"][0]["message"]["content"]
+        lesson = ""
+        try:
+            m = re.search(r"\{[\s\S]*\}", content)
+            obj = json.loads(m.group(0) if m else content)
+            lesson = str(obj.get("lesson", "")).strip()
+        except Exception:
+            lesson = content.strip().splitlines()[0][:180]
+        if lesson:
+            self.notes.append(lesson)
+            if len(self.notes) > self.max_notes:
+                self.notes = self.notes[-self.max_notes :]
+        return lesson

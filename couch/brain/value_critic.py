@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import random
+import re
+from typing import Any, Sequence
+
+import numpy as np
+import requests
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from couch.brain.coach import extract_json, make_contact_sheet, sample_episode_indices
+from couch.brain.frontier_oracle import FrontierOracle
+
+
+def _spearman_corr(x: Sequence[float], y: Sequence[float]) -> float:
+    ax = np.asarray(x, dtype=np.float64)
+    ay = np.asarray(y, dtype=np.float64)
+    if ax.size < 3 or np.std(ax) < 1e-8 or np.std(ay) < 1e-8:
+        return 0.0
+    rx = np.argsort(np.argsort(ax)).astype(np.float64)
+    ry = np.argsort(np.argsort(ay)).astype(np.float64)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.linalg.norm(rx) * np.linalg.norm(ry))
+    return float(np.dot(rx, ry) / denom) if denom > 1e-12 else 0.0
+
+
+class PixelOutcomeSense:
+    """Pure-pixel universal HUD/event reward anchor (H1/H6 strict; wraps FastGpuHud when available)."""
+
+    def __init__(
+        self,
+        game: str,
+        device: str | torch.device = "cuda:0",
+        *,
+        w_objective: float = 1.0,
+        w_progress: float = 0.05,
+        w_hurt: float = -0.15,
+        w_death: float = -0.50,
+    ) -> None:
+        self.game = str(game)
+        self.device = torch.device(device)
+        self.w_objective = float(w_objective)
+        self.w_progress = float(w_progress)
+        self.w_hurt = float(w_hurt)
+        self.w_death = float(w_death)
+        self._hud = None
+        if self.game == "sm64":
+            try:
+                from couch.brain.hud_sense import FastGpuHud
+                self._hud = FastGpuHud("sm64", n=1, device=self.device, hud_stride=1, meter_stride=4, lite=False)
+            except Exception:
+                self._hud = None
+
+    def close(self) -> None:
+        if self._hud is not None:
+            self._hud.close()
+
+    def score_episode(self, frames_rgb: np.ndarray) -> dict[str, Any]:
+        t_len = int(len(frames_rgb))
+        rewards = np.zeros(max(0, t_len - 1), dtype=np.float32)
+        obj_events = 0.0
+        prog_events = 0.0
+        hurt_events = 0.0
+        death_events = 0.0
+        if self._hud is None or t_len < 2:
+            return {
+                "rewards": rewards,
+                "objective_up": obj_events,
+                "progress_up": prog_events,
+                "hurt": hurt_events,
+                "deaths": death_events,
+                "text_box_frac": 0.0,
+            }
+
+        self._hud.reset()
+        text_boxes = 0
+        for i in range(t_len):
+            frm = frames_rgb[i : i + 1]
+            is_fade = np.array([float(frm.mean()) < 10.0], dtype=bool)
+            first = np.array([i == 0], dtype=bool)
+            gpu_t = torch.from_numpy(np.ascontiguousarray(frm)).to(self.device, non_blocking=True)
+            out = self._hud.step(frm, gpu_t, first=first, is_fade=is_fade)
+            if bool(out["text_box"][0]):
+                text_boxes += 1
+            if i > 0:
+                op = float(out["obj_pos"][0])
+                pp = float(out["prog_pos"][0])
+                ht = float(out["hurt"][0])
+                dd = 1.0 if bool(out["dead"][0]) else 0.0
+                obj_events += op
+                prog_events += pp
+                hurt_events += ht
+                death_events += dd
+                rewards[i - 1] = (
+                    self.w_objective * op
+                    + self.w_progress * pp
+                    + self.w_hurt * ht
+                    + self.w_death * dd
+                )
+        return {
+            "rewards": rewards,
+            "objective_up": obj_events,
+            "progress_up": prog_events,
+            "hurt": hurt_events,
+            "deaths": death_events,
+            "text_box_frac": text_boxes / max(1, t_len),
+        }
+
+
+@dataclass
+class DenseScoreResult:
+    frame_indices: list[int]
+    frame_progress: list[float]
+    gvl_spearman: float
+    terminal_progress: float
+    success: int
+    reward_hack_flag: bool
+    uncertainty: float
+    audited_by_oracle: bool = False
+    reason: str = ""
+
+
+class DenseProgressScorer:
+    """Local Qwen4-35B GVL temporal ordering + pairwise Robo-Dopamine scorer with active FrontierOracle audits."""
+
+    def __init__(
+        self,
+        work_dir: Path | str,
+        *,
+        qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions",
+        qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8",
+        oracle: FrontierOracle | None = None,
+        uncertainty_audit_thresh: float = 0.25,
+        timeout_s: float = 90.0,
+    ) -> None:
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.qwen_url = str(qwen_url)
+        self.qwen_model = str(qwen_model)
+        self.oracle = oracle
+        self.uncertainty_audit_thresh = float(uncertainty_audit_thresh)
+        self.timeout_s = float(timeout_s)
+        self._call_idx = 0
+
+    def _call_qwen_vision(self, image_paths: Sequence[Path], system: str, prompt: str) -> dict[str, Any]:
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for p in image_paths:
+            b64 = base64.b64encode(Path(p).read_bytes()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+        payload = {
+            "model": self.qwen_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
+            ],
+            "max_tokens": 512,
+            "temperature": 0.1,
+        }
+        r = requests.post(self.qwen_url, json=payload, timeout=self.timeout_s)
+        r.raise_for_status()
+        txt = r.json()["choices"][0]["message"]["content"]
+        return extract_json(txt)
+
+    def score_trajectory_gvl(
+        self,
+        frames_rgb: np.ndarray,
+        objective: str,
+        brief: str,
+        *,
+        num_frames: int = 8,
+        seed: int = 0,
+        reference_sheet: Path | None = None,
+    ) -> DenseScoreResult:
+        """GVL shuffled-frame progress estimation + anti-hacking consistency + optional pairwise audit."""
+        self._call_idx += 1
+        idxs = sample_episode_indices(len(frames_rgb), num_frames=num_frames)
+        # Keep index 0 as explicit START anchor; shuffle remaining frames so VLM cannot cheat by index order
+        anchor_idx = idxs[0]
+        rest = idxs[1:]
+        rng = random.Random(int(seed) + self._call_idx * 997)
+        perm = list(range(len(rest)))
+        rng.shuffle(perm)
+
+        panel_frames = [frames_rgb[anchor_idx]]
+        panel_labels = ["START (t=0%)"]
+        letter_to_pos: dict[str, int] = {}
+        for j, p_i in enumerate(perm):
+            letter = chr(ord("A") + j)
+            letter_to_pos[letter] = p_i + 1
+            panel_frames.append(frames_rgb[rest[p_i]])
+            panel_labels.append(f"Frame {letter}")
+
+        gvl_sheet = self.work_dir / f"gvl_{self._call_idx:05d}.png"
+        make_contact_sheet(panel_frames, panel_labels, gvl_sheet, cols=4, scale=1.0)
+
+        system = (
+            "You are a precise visual progress estimator for 3D video games and robotics (Generative Value Learning). "
+            "START is the beginning of the episode (0% progress). Frames A, B, C... are in SHUFFLED random order. "
+            "Judge each frame strictly by visual task progress toward the objective — never assume alphabetical order "
+            "means later in time. Camera spinning in place, pause menus, falling into hazards/water, or standing stuck "
+            "must receive 0% or very low progress. Output raw JSON only."
+        )
+        letters = [chr(ord("A") + j) for j in range(len(rest))]
+        prompt = (
+            f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
+            f"Score progress from 0 to 100 for each shuffled frame {letters} relative to START (0).\n"
+            "Also flag if the player appears stuck/spinning/paused/in a hazard (reward_hack=true) or achieved the objective (success=1).\n"
+            "Return JSON with exact keys:\n"
+            '{"scores": {"A": int, ...}, "success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
+        )
+        raw = self._call_qwen_vision([gvl_sheet], system, prompt)
+        scores_map = raw.get("scores", {}) if isinstance(raw.get("scores"), dict) else {}
+
+        ordered_prog = [0.0] * len(idxs)
+        for letter, pos in letter_to_pos.items():
+            val = scores_map.get(letter, scores_map.get(f"Frame {letter}", 0.0))
+            try:
+                fval = float(val) / 100.0
+            except Exception:
+                fval = 0.0
+            ordered_prog[pos] = float(np.clip(fval, 0.0, 1.0))
+
+        # Temporal ordering consistency (Spearman rho between true time order and GVL-estimated progress)
+        rho = _spearman_corr(list(range(1, len(idxs))), ordered_prog[1:])
+        reward_hack = bool(raw.get("reward_hack", False))
+        conf = float(np.clip(float(raw.get("confidence", 0.5)), 0.0, 1.0))
+        success = int(bool(raw.get("success", 0)))
+        reason = str(raw.get("reason", ""))[:240]
+
+        # Anti-hacking damping: if frames cannot be ordered consistently and no success, damp noisy spikes
+        peak_prog = float(max(ordered_prog[1:])) if len(ordered_prog) > 1 else 0.0
+        term_prog = float(ordered_prog[-1]) if ordered_prog else 0.0
+        if reward_hack:
+            ordered_prog = [min(p, 0.05) for p in ordered_prog]
+            term_prog = min(term_prog, 0.05)
+            success = 0
+        elif rho < 0.15 and success == 0 and peak_prog > 0.25:
+            scale = max(0.25, 0.5 + rho)
+            ordered_prog = [p * scale for p in ordered_prog]
+            term_prog *= scale
+
+        uncertainty = float(np.clip((1.0 - conf) + max(0.0, 0.4 - rho) * 0.5, 0.0, 1.0))
+        audited = False
+
+        # Active FrontierOracle audit ONLY on uncertain / breakthrough / reference-disputed clips
+        if (
+            self.oracle is not None
+            and not self.oracle.test_mode
+            and reference_sheet is not None
+            and (uncertainty >= self.uncertainty_audit_thresh or success == 1 or term_prog >= 0.70)
+            and self.oracle.budget.audit_calls < self.oracle.budget.max_audit_calls
+        ):
+            chrono_sheet = self.work_dir / f"chrono_{self._call_idx:05d}.png"
+            chrono_labels = [f"#{k+1} t={idx}" for k, idx in enumerate(idxs)]
+            make_contact_sheet([frames_rgb[i] for i in idxs], chrono_labels, chrono_sheet, cols=4, scale=1.0)
+            try:
+                verdict = self.oracle.audit_progress_pair(chrono_sheet, reference_sheet, objective, brief)
+                audited = True
+                term_prog = float(verdict["progress_a"])
+                success = int(verdict["success_a"])
+                reward_hack = bool(verdict["reward_hack_a"])
+                reason = f"[ORACLE] {verdict['reason']}"
+                if ordered_prog[-1] > 1e-4:
+                    ratio = term_prog / ordered_prog[-1]
+                    ordered_prog = [float(np.clip(p * ratio, 0.0, 1.0)) for p in ordered_prog]
+                else:
+                    ordered_prog = list(np.linspace(0.0, term_prog, len(ordered_prog)))
+                uncertainty = 0.05
+            except Exception:
+                pass
+
+        return DenseScoreResult(
+            frame_indices=idxs,
+            frame_progress=ordered_prog,
+            gvl_spearman=float(rho),
+            terminal_progress=float(term_prog),
+            success=success,
+            reward_hack_flag=reward_hack,
+            uncertainty=uncertainty,
+            audited_by_oracle=audited,
+            reason=reason,
+        )
+
+    @staticmethod
+    def interpolate_per_tick_progress(num_ticks: int, frame_indices: Sequence[int], frame_progress: Sequence[float]) -> np.ndarray:
+        if num_ticks <= 0:
+            return np.zeros(0, dtype=np.float32)
+        if not frame_indices:
+            return np.zeros(num_ticks, dtype=np.float32)
+        xp = np.asarray(frame_indices, dtype=np.float32)
+        fp = np.asarray(frame_progress, dtype=np.float32)
+        x = np.arange(num_ticks, dtype=np.float32)
+        return np.interp(x, xp, fp).astype(np.float32)
+
+
+class DistributionalValueNet(nn.Module):
+    """pi*0.6 RECAP Binned Distributional Value Network V_phi(o_t, g) over B=51 categorical support bins."""
+
+    def __init__(
+        self,
+        vis_dim: int = 1024,
+        goal_dim: int = 1024,
+        d_model: int = 384,
+        n_bins: int = 51,
+        v_min: float = -1.0,
+        v_max: float = 1.0,
+        hist_len: int = 4,
+    ) -> None:
+        super().__init__()
+        self.vis_dim = int(vis_dim)
+        self.goal_dim = int(goal_dim)
+        self.n_bins = int(n_bins)
+        self.v_min = float(v_min)
+        self.v_max = float(v_max)
+        self.hist_len = int(hist_len)
+
+        self.register_buffer("support", torch.linspace(self.v_min, self.v_max, self.n_bins))
+        self.vis_proj = nn.Sequential(nn.LayerNorm(vis_dim * 2), nn.Linear(vis_dim * 2, d_model), nn.SiLU())
+        self.goal_proj = nn.Sequential(nn.LayerNorm(goal_dim), nn.Linear(goal_dim, d_model), nn.SiLU())
+        self.pos_emb = nn.Parameter(torch.randn(1, hist_len + 1, d_model) * 0.02)
+        nhead = 8 if d_model % 8 == 0 else (4 if d_model % 4 == 0 else 2)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=nhead, dim_feedforward=d_model * 4, dropout=0.1, activation="gelu", batch_first=True
+        )
+        self.temporal = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.head = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, self.n_bins),
+        )
+
+    def forward(self, vis_hist: torch.Tensor, goal_emb: torch.Tensor) -> torch.Tensor:
+        """
+        vis_hist: (B, H, vis_dim) pooled SigLIP2 features
+        goal_emb: (B, goal_dim) goal text embedding
+        returns: logits (B, n_bins)
+        """
+        b, h, _ = vis_hist.shape
+        dz = torch.zeros_like(vis_hist)
+        if h > 1:
+            dz[:, 1:] = vis_hist[:, 1:] - vis_hist[:, :-1]
+        v_tok = self.vis_proj(torch.cat([vis_hist, dz], dim=-1))
+        g_tok = self.goal_proj(goal_emb).unsqueeze(1)
+        seq = torch.cat([g_tok, v_tok], dim=1)
+        seq = seq + self.pos_emb[:, : seq.shape[1]]
+        out = self.temporal(seq)
+        return self.head(out[:, -1])
+
+    def expected_value(self, vis_hist: torch.Tensor, goal_emb: torch.Tensor) -> torch.Tensor:
+        logits = self.forward(vis_hist, goal_emb)
+        probs = F.softmax(logits.float(), dim=-1)
+        return (probs * self.support.float()).sum(dim=-1)
+
+    def two_hot_target(self, returns: torch.Tensor) -> torch.Tensor:
+        r = returns.float().clamp(self.v_min, self.v_max)
+        delta = (self.v_max - self.v_min) / (self.n_bins - 1)
+        pos = (r - self.v_min) / delta
+        lo = pos.floor().long().clamp(0, self.n_bins - 1)
+        hi = (lo + 1).clamp(0, self.n_bins - 1)
+        w_hi = (pos - lo.float()).clamp(0.0, 1.0)
+        w_lo = 1.0 - w_hi
+        target = torch.zeros(r.shape[0], self.n_bins, device=r.device, dtype=torch.float32)
+        target.scatter_add_(1, lo.unsqueeze(1), w_lo.unsqueeze(1))
+        target.scatter_add_(1, hi.unsqueeze(1), w_hi.unsqueeze(1))
+        return target
+
+    def recap_loss(self, vis_hist: torch.Tensor, goal_emb: torch.Tensor, returns: torch.Tensor) -> torch.Tensor:
+        logits = self.forward(vis_hist, goal_emb).float()
+        target = self.two_hot_target(returns)
+        log_probs = F.log_softmax(logits, dim=-1)
+        return -(target * log_probs).sum(dim=-1).mean()

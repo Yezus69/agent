@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import time
+
+import numpy as np
+import pytest
+import torch
+
+from couch.adapter.env_proto import EnvSpec
+from couch.brain.dual_agent import DualRateAgent
+from couch.brain.frontier_oracle import FrontierOracle, OracleBudget
+from couch.brain.lumine_s2 import KbmToPadMapper, build_lumine_system_prompt, parse_lumine_output
+from couch.brain.nitrogen_s1 import (
+    ACTION_DIM,
+    ACTION_HORIZON,
+    ADV_OPT,
+    ConditionedNitroGenS1,
+    GoalTextEncoder,
+    pack_pad_to_nitrogen_action,
+    unpack_nitrogen_chunk_to_pad,
+)
+from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer, TrajectoryRecord, compute_episode_returns
+from couch.brain.reinflow_rl import FlowNoiseHead, ReinFlowConfig, ReinFlowPolicyOptimizer
+from couch.brain.value_critic import DistributionalValueNet, _spearman_corr
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BRAIN_MODULES = (
+    REPO_ROOT / "couch/brain/lumine_s2.py",
+    REPO_ROOT / "couch/brain/frontier_oracle.py",
+    REPO_ROOT / "couch/brain/value_critic.py",
+    REPO_ROOT / "couch/brain/nitrogen_s1.py",
+    REPO_ROOT / "couch/brain/recap_trainer.py",
+    REPO_ROOT / "couch/brain/dual_agent.py",
+    REPO_ROOT / "couch/brain/reinflow_rl.py",
+)
+
+
+def test_h1_h6_ast_strict_on_2027_brain_modules():
+    """H1/H6: Zero game-telemetry reads and zero SM64 level/coord hardcoding in brain modules."""
+    forbidden_tokens = ("telem", "cam_yaw", "face_yaw", "judge_flags", "star_count", "king_bob", "bob-omb", "castle_grounds")
+    for path in BRAIN_MODULES:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        lowered = src.lower()
+        for tok in forbidden_tokens:
+            assert tok not in lowered, f"Forbidden token {tok!r} found in {path.name}"
+        # Verify eval script never imports FrontierOracle (H7)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and "sm64" in node.module:
+                raise AssertionError(f"Brain module {path.name} imports SM64 module {node.module}")
+
+    eval_src = (REPO_ROOT / "scripts/eval_2027_rt.py").read_text(encoding="utf-8")
+    assert "FrontierOracle" not in eval_src, "H7 violation: eval_2027_rt.py must never import FrontierOracle"
+
+
+def test_lumine_parser_and_kbm_mapper():
+    raw = (
+        "<|thought_start|>Cross the wooden bridge ahead.<|thought_end|>"
+        "<|action_start|>18 0 0<|action_sep|> W Space<|action_sep|> W<|action_sep|> W D"
+        "<|action_sep|> W<|action_sep|> W LB<|action_sep|> Ctrl<|action_end|>"
+    )
+    thought, slices = parse_lumine_output(raw)
+    assert "wooden bridge" in thought
+    assert len(slices) == 6
+    assert sum(s.dx for s in slices) == 18
+    assert "w" in slices[0].keys and "space" in slices[0].keys
+    assert "lmb" in slices[4].keys
+
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief="Generic 3D manual",
+        max_ticks=100,
+    )
+    mapper = KbmToPadMapper(spec)
+    pads = mapper.slices_to_pads(slices, n_ticks=2)
+    assert len(pads) == 2
+    assert pads[0][0][1] > 0.5  # forward W
+    assert pads[0][1][0] == 1  # Space -> A
+    assert pads[0][1][4] == 1  # dx=+9 >= thresh -> C_RIGHT
+    assert pads[1][1][1] == 1  # LB -> B
+    assert pads[1][1][2] == 1  # Ctrl -> Z
+    prompt = build_lumine_system_prompt(spec, "Reach the summit", episodic_notes=["Avoid the moat"])
+    assert "Avoid the moat" in prompt and "Reach the summit" in prompt
+
+
+def test_h7_frontier_oracle_hard_lockout(tmp_path: Path):
+    oracle = FrontierOracle(tmp_path, provider="claude", test_mode=True)
+    with pytest.raises(RuntimeError, match="test_mode"):
+        oracle.audit_progress_pair(tmp_path / "a.png", tmp_path / "b.png", "goal", "brief")
+    with pytest.raises(RuntimeError, match="test_mode"):
+        oracle.macro_debrief([tmp_path / "a.png"], "goal", "brief")
+
+    budgeted = FrontierOracle(tmp_path, provider="claude", test_mode=False, budget=OracleBudget(max_audit_calls=0))
+    with pytest.raises(RuntimeError, match="budget exhausted"):
+        budgeted.audit_progress_pair(tmp_path / "a.png", tmp_path / "b.png", "goal", "brief")
+
+
+def test_distributional_value_net_recap_loss_and_spearman():
+    assert _spearman_corr([1, 2, 3, 4, 5], [0.1, 0.2, 0.4, 0.7, 0.9]) > 0.99
+    assert _spearman_corr([1, 2, 3, 4, 5], [0.9, 0.7, 0.4, 0.2, 0.1]) < -0.99
+
+    vnet = DistributionalValueNet(vis_dim=32, goal_dim=32, d_model=64, n_bins=51)
+    opt = torch.optim.AdamW(vnet.parameters(), lr=3e-3)
+    vis = torch.randn(16, 4, 32)
+    goal = torch.randn(16, 32)
+    rets = torch.linspace(-0.8, 0.9, 16)
+    l0 = float(vnet.recap_loss(vis, goal, rets).item())
+    for _ in range(40):
+        loss = vnet.recap_loss(vis, goal, rets)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    l1 = float(vnet.recap_loss(vis, goal, rets).item())
+    assert l1 < l0 * 0.5
+    preds = vnet.expected_value(vis, goal)
+    assert torch.isfinite(preds).all()
+
+
+def test_action_pack_unpack_roundtrip():
+    labels = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R")
+    cont = np.array([0.6, -0.4], dtype=np.float32)
+    btn = np.array([1, 0, 1, 0, 1, 0, 1], dtype=np.uint8)
+    act, mask = pack_pad_to_nitrogen_action(cont, btn, labels)
+    assert act.shape == (ACTION_DIM,)
+    assert mask.sum() >= 8.0
+    chunk = np.repeat(act[None, :], ACTION_HORIZON, axis=0)
+    c2, b2 = unpack_nitrogen_chunk_to_pad(chunk, labels, cont_dim=2, steps_per_tick=3)
+    assert np.allclose(c2, cont, atol=1e-4)
+    assert np.array_equal(b2, btn)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_nitrogen_s1_step0_parity_recap_reinflow_and_nonblocking_dual_agent(tmp_path: Path):
+    """End-to-end GPU test: exact step-0 parity with NitroGen, RECAP, ReinFlow exact logprob, & H5 non-blocking."""
+    s1 = ConditionedNitroGenS1(device="cuda:0", lora_rank=8, ode_steps=4)
+    s1.eval()
+    frame = np.random.randint(0, 255, size=(240, 320, 3), dtype=np.uint8)
+    vis = s1.encode_frame_siglip(frame)  # (1, 256, 1024)
+    noise = torch.randn((1, ACTION_HORIZON, ACTION_DIM), device="cuda:0")
+
+    # 1. Exact step-0 parity: zero-init cond_gate + zero-init LoRA => identical to unconditional base NitroGen
+    out_uncond = s1.sample_chunk(vis, goal_emb=None, initial_noise=noise)
+    out_cond0 = s1.sample_chunk(vis, goal_emb=torch.randn(1, 1024, device="cuda:0"), adv_id=ADV_OPT, cfg_scale=2.0, initial_noise=noise)
+    assert float((out_uncond - out_cond0).abs().max().item()) < 1e-5
+
+    # 2. RECAP compilation smoke step
+    vnet = DistributionalValueNet(vis_dim=1024, goal_dim=1024, d_model=128).to("cuda:0")
+    bank = ExperienceBank()
+    goal_np = np.random.randn(1024).astype(np.float32)
+    for ep_i in range(2):
+        t_len = 8
+        rec = TrajectoryRecord(
+            ep_id=-1,
+            source="s2_explore",
+            seed=ep_i,
+            goal_text="cross bridge",
+            goal_emb=goal_np,
+            vis_tokens=vis.repeat(t_len, 1, 1).to(torch.float16).cpu().numpy(),
+            vis_pooled=vis.float().mean(dim=1).repeat(t_len, 1).to(torch.float16).cpu().numpy(),
+            actions_ng=np.full((t_len, ACTION_DIM), 0.5, dtype=np.float32),
+            action_mask=np.ones(ACTION_DIM, dtype=np.float32),
+            hud_rewards=np.zeros(t_len, dtype=np.float32),
+            dense_progress=np.linspace(0.0, 0.8 if ep_i == 1 else 0.1, t_len, dtype=np.float32),
+            success=ep_i,
+            terminal_progress=0.8 if ep_i == 1 else 0.1,
+        )
+        bank.add(rec)
+    trainer = RecapTrainer(s1, vnet, RecapConfig(value_steps=5, policy_steps=4, batch_size=4))
+    vs = trainer.train_value_critic(bank)
+    advs = trainer.relabel_advantages(bank)
+    ps = trainer.train_policy_recap(bank)
+    assert np.isfinite(vs["value_loss"]) and np.isfinite(ps["recap_loss"]) and advs["frac_opt"] > 0.0
+
+    # Save & reload adapter cleanly
+    ckpt = s1.save_adapter(tmp_path / "adapter.pt", meta={"test": True})
+    meta = s1.load_adapter(ckpt)
+    assert meta["test"] is True
+
+    # 3. ReinFlow exact log-prob consistency + PPO update gradient flow
+    rf = ReinFlowPolicyOptimizer(s1, ReinFlowConfig(ode_steps=4, ppo_epochs=1, minibatch_size=2))
+    goal_t = torch.from_numpy(goal_np).to("cuda:0").unsqueeze(0).expand(2, -1)
+    vis2 = vis.repeat(2, 1, 1)
+    mask2 = torch.ones((2, ACTION_DIM), device="cuda:0")
+    sample = rf.sample_sde(vis2, goal_t, mask2)
+    lp_eval, ent_eval = rf.evaluate_chain_logprob(sample.chain, vis2, goal_t, mask2)
+    assert float((sample.log_prob - lp_eval).abs().max().item()) < 1e-2
+    rf_stats = rf.update(
+        sample.chain,
+        sample.log_prob,
+        torch.tensor([1.0, -1.0], device="cuda:0"),
+        vis2,
+        goal_t,
+        mask2,
+    )
+    assert np.isfinite(rf_stats["pg_loss"]) and np.isfinite(rf_stats["kl_anchor"])
+
+    # 4. H5 non-blocking DualRateAgent guarantee: slow S2 sleeping 1.5s MUST NOT stall fast S1!
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief="manual",
+        max_ticks=20,
+    )
+    genc = GoalTextEncoder(device="cuda:0")
+
+    def slow_s2(_frame: np.ndarray) -> str:
+        time.sleep(1.5)
+        return "climb to summit"
+
+    agent = DualRateAgent(spec, s1, genc, objective="explore", s2_intent_fn=slow_s2, mode="dual_async", s2_min_interval_s=0.01)
+    agent.start_episode()
+    try:
+        # Warmup
+        agent(frame)
+        t0 = time.perf_counter()
+        for _ in range(5):
+            c, b = agent(frame)
+            assert c.shape == (2,) and b.shape == (7,)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        agent.stop_episode()
+    # 5 calls must finish well under 300 ms even while S2 is blocked sleeping 1500 ms!
+    assert elapsed_ms < 300.0, f"H5 violation: DualRateAgent blocked on slow S2 ({elapsed_ms:.1f} ms for 5 ticks)"

@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+
+from couch.adapter.env_proto import DomainFleet, make_env
+from couch.brain.coach import make_contact_sheet, sample_episode_indices
+from couch.brain.frontier_oracle import FrontierOracle, OracleBudget
+from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor
+from couch.brain.nitrogen_s1 import (
+    ACTION_DIM,
+    ConditionedNitroGenS1,
+    GoalTextEncoder,
+    pack_pad_to_nitrogen_action,
+    unpack_nitrogen_chunk_to_pad,
+)
+from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer
+from couch.brain.reinflow_rl import ReinFlowConfig, ReinFlowPolicyOptimizer
+from couch.brain.value_critic import DenseProgressScorer, DistributionalValueNet, PixelOutcomeSense
+from scripts.gate_a_nitrogen_audit import summarize_sm64_eval
+
+
+def _collect_s2_episode(
+    env,
+    actor: LumineStreamingActor,
+    seed: int,
+    max_ticks: int,
+    notes: list[str],
+) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]], list[dict[str, Any]]]:
+    actor.reset_episode(episodic_notes=notes)
+    frame = env.reset(seed)
+    frames = [frame.copy()]
+    actions: list[tuple[np.ndarray, np.ndarray]] = []
+    infos: list[dict[str, Any]] = []
+    for _ in range(max_ticks):
+        cont, btn = actor(frame)
+        frame, done, info = env.step(cont, btn)
+        actions.append((cont.copy(), btn.copy()))
+        infos.append(info)
+        frames.append(frame.copy())
+        if done:
+            break
+    return np.stack(frames, axis=0), actions, infos
+
+
+def _collect_reinflow_batch(
+    fleet: DomainFleet,
+    s1: ConditionedNitroGenS1,
+    reinflow: ReinFlowPolicyOptimizer,
+    vnet: DistributionalValueNet,
+    goal_emb: torch.Tensor,
+    seeds: list[int],
+    max_ticks: int,
+    steps_per_tick: int = 3,
+) -> tuple[list[np.ndarray], list[list[tuple[np.ndarray, np.ndarray]]], list[list[dict[str, Any]]], dict[str, torch.Tensor]]:
+    n = fleet.n
+    btn_labels = tuple(fleet.spec.action_labels[fleet.spec.cont_dim :])
+    _, mask_np = pack_pad_to_nitrogen_action(
+        np.zeros(fleet.spec.cont_dim, dtype=np.float32),
+        np.zeros(fleet.spec.btn_dim, dtype=np.uint8),
+        btn_labels,
+    )
+    mask_t = torch.from_numpy(mask_np).to(s1.device_obj).unsqueeze(0).expand(n, -1)
+    goal_b = goal_emb.unsqueeze(0).expand(n, -1)
+
+    obs = fleet.reset(seeds)
+    ep_frames = [[obs[i].copy()] for i in range(n)]
+    ep_actions: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(n)]
+    ep_infos: list[list[dict[str, Any]]] = [[] for _ in range(n)]
+
+    chains_list, logp_list, vis_list, dz_list, pa_list, v_pred_list = [], [], [], [], [], []
+    prev_pooled = None
+    prev_act_t = torch.zeros((n, ACTION_DIM), device=s1.device_obj, dtype=torch.float32)
+    hist_buf: list[torch.Tensor] = []
+
+    for _ in range(max_ticks):
+        vis = s1.encode_frame_siglip(obs)  # (N, 256, 1024)
+        pooled = vis.float().mean(dim=1)  # (N, 1024)
+        dz = torch.zeros_like(pooled) if prev_pooled is None else (pooled - prev_pooled)
+        prev_pooled = pooled
+
+        hist_buf.append(pooled)
+        if len(hist_buf) > vnet.hist_len:
+            hist_buf.pop(0)
+        pad_hist = [hist_buf[0]] * (vnet.hist_len - len(hist_buf)) + hist_buf
+        vh_t = torch.stack(pad_hist, dim=1)  # (N, H, 1024)
+        with torch.inference_mode():
+            v_cur = vnet.expected_value(vh_t, goal_b)  # (N,)
+
+        sample = reinflow.sample_sde(vis, goal_b, mask_t, vis_delta=dz, prev_action=prev_act_t)
+        final_chunks = sample.chain[:, -1].cpu().numpy()  # (N, 18, 25)
+
+        cont_b = np.zeros((n, fleet.spec.cont_dim), dtype=np.float32)
+        btn_b = np.zeros((n, fleet.spec.btn_dim), dtype=np.uint8)
+        next_pa = np.zeros((n, ACTION_DIM), dtype=np.float32)
+        for i in range(n):
+            c, b = unpack_nitrogen_chunk_to_pad(
+                final_chunks[i], btn_labels, cont_dim=fleet.spec.cont_dim, steps_per_tick=steps_per_tick
+            )
+            cont_b[i] = c
+            btn_b[i] = b
+            ep_actions[i].append((c.copy(), b.copy()))
+            next_pa[i], _ = pack_pad_to_nitrogen_action(c, b, btn_labels)
+
+        chains_list.append(sample.chain.cpu())
+        logp_list.append(sample.log_prob.cpu())
+        vis_list.append(vis.to(torch.float16).cpu())
+        dz_list.append(dz.cpu())
+        pa_list.append(prev_act_t.cpu())
+        v_pred_list.append(v_cur.cpu())
+
+        prev_act_t = torch.from_numpy(next_pa).to(s1.device_obj)
+        obs, dones, infos = fleet.step(cont_b, btn_b)
+        for i in range(n):
+            ep_frames[i].append(obs[i].copy())
+            ep_infos[i].append(infos[i])
+        if bool(np.all(dones)):
+            break
+
+    batch_data = {
+        "chains": torch.stack(chains_list, dim=0),  # (T, N, K+1, 18, 25)
+        "logprobs": torch.stack(logp_list, dim=0),  # (T, N)
+        "vis_tokens": torch.stack(vis_list, dim=0),  # (T, N, 256, 1024)
+        "vis_deltas": torch.stack(dz_list, dim=0),  # (T, N, 1024)
+        "prev_actions": torch.stack(pa_list, dim=0),  # (T, N, 25)
+        "v_preds": torch.stack(v_pred_list, dim=0),  # (T, N)
+        "mask": mask_t[0].cpu(),  # (25,)
+    }
+    return [np.stack(f, axis=0) for f in ep_frames], ep_actions, ep_infos, batch_data
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="2027 Continual Dual-Rate Self-Improvement Runner (S2 -> GVL/V_phi -> RECAP -> ReinFlow)")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--objective", default="Enter Princess Peach's Castle, enter Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.")
+    ap.add_argument("--s2-episodes", type=int, default=8)
+    ap.add_argument("--max-ticks", type=int, default=600)
+    ap.add_argument("--recap-value-steps", type=int, default=200)
+    ap.add_argument("--recap-policy-steps", type=int, default=400)
+    ap.add_argument("--reinflow-rounds", type=int, default=4)
+    ap.add_argument("--fleet-size", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=1001)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--lumine-url", default="http://127.0.0.1:8793")
+    ap.add_argument("--qwen-url", default="http://127.0.0.1:8792/v1/chat/completions")
+    ap.add_argument("--oracle-provider", choices=("none", "claude", "codex"), default="claude")
+    ap.add_argument("--oracle-model", default="sonnet")
+    ap.add_argument("--max-audits", type=int, default=20)
+    ap.add_argument("--max-debriefs", type=int, default=4)
+    ap.add_argument("--resume-adapter", type=Path, default=None)
+    args = ap.parse_args()
+
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    sheets_dir = out / "sheets"
+    sheets_dir.mkdir(exist_ok=True)
+    log_path = out / "train_log.jsonl"
+
+    oracle = (
+        FrontierOracle(
+            out / "oracle",
+            provider=args.oracle_provider,
+            model=args.oracle_model,
+            test_mode=False,
+            budget=OracleBudget(max_audit_calls=args.max_audits, max_debrief_calls=args.max_debriefs),
+        )
+        if args.oracle_provider != "none"
+        else None
+    )
+    scorer = DenseProgressScorer(out / "gvl", qwen_url=args.qwen_url, oracle=oracle)
+    hud_sense = PixelOutcomeSense("sm64", device=f"cuda:{args.gpu}")
+    reflector = EpisodicReflector(qwen_url=args.qwen_url, test_mode=False)
+
+    s1 = ConditionedNitroGenS1(device=f"cuda:{args.gpu}")
+    if args.resume_adapter and args.resume_adapter.exists():
+        s1.load_adapter(args.resume_adapter)
+    goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
+    vnet = DistributionalValueNet().to(s1.device_obj)
+    bank = ExperienceBank(max_episodes=200)
+    recap = RecapTrainer(
+        s1,
+        vnet,
+        RecapConfig(value_steps=args.recap_value_steps, policy_steps=args.recap_policy_steps),
+    )
+
+    best_ref_sheet: Path | None = None
+    best_prog = -1.0
+    failed_sheets_streak: list[Path] = []
+    goal_emb_t = goal_enc.encode(args.objective)
+    goal_emb_np = goal_emb_t.cpu().numpy()
+
+    def _log(rec: dict[str, Any]) -> None:
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    try:
+        # ---- Stage A: Streaming System-2 Exploration + Cross-Life SASH Reflection ----
+        if args.s2_episodes > 0:
+            s2_client = LumineS2Client(base_url=args.lumine_url)
+            s2_client.health()
+            try:
+                with make_env("sm64", gpu=args.gpu, max_ticks=args.max_ticks) as env:
+                    actor = LumineStreamingActor(s2_client, env.spec, args.objective, ticks_per_query=2)
+                    btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
+                    for i in range(args.s2_episodes):
+                        seed = args.seed + i
+                        frames, actions, infos = _collect_s2_episode(env, actor, seed, args.max_ticks, list(reflector.notes))
+                        hud = hud_sense.score_episode(frames)
+                        gvl = scorer.score_trajectory_gvl(
+                            frames, args.objective, env.spec.brief, seed=seed, reference_sheet=best_ref_sheet
+                        )
+                        prog_curve = scorer.interpolate_per_tick_progress(len(actions), gvl.frame_indices, gvl.frame_progress)
+                        sheet = sheets_dir / f"s2_ep{i:03d}_s{seed}.png"
+                        s_idxs = sample_episode_indices(len(frames), num_frames=16)
+                        make_contact_sheet([frames[k] for k in s_idxs], [f"#{j+1} t={k}" for j, k in enumerate(s_idxs)], sheet, cols=4)
+
+                        rec = bank.make_record_from_rollout(
+                            source="s2_explore",
+                            seed=seed,
+                            goal_text=args.objective,
+                            goal_emb=goal_emb_np,
+                            frames_rgb=frames,
+                            actions=actions,
+                            btn_labels=btn_labels,
+                            hud_rewards=hud["rewards"],
+                            dense_progress=prog_curve,
+                            success=max(gvl.success, int(hud["objective_up"] > 0)),
+                            terminal_progress=gvl.terminal_progress,
+                            gvl_spearman=gvl.gvl_spearman,
+                            s1_model=s1,
+                        )
+                        bank.add(rec)
+
+                        if gvl.terminal_progress > best_prog:
+                            best_prog = gvl.terminal_progress
+                            best_ref_sheet = sheet
+                            failed_sheets_streak.clear()
+                        else:
+                            failed_sheets_streak.append(sheet)
+
+                        hud_str = f"stars+={hud['objective_up']:.0f}, coins+={hud['progress_up']:.0f}, hurt={hud['hurt']:.0f}, deaths={hud['deaths']:.0f}"
+                        lesson = reflector.reflect_on_sheet(
+                            str(sheet), args.objective, env.spec.brief, [t for _, t in actor.thoughts], hud_str
+                        )
+                        debrief_res = None
+                        if oracle is not None and len(failed_sheets_streak) >= 4 and oracle.budget.debrief_calls < oracle.budget.max_debrief_calls:
+                            try:
+                                debrief_res = oracle.macro_debrief(failed_sheets_streak[-3:], args.objective, env.spec.brief, reflector.notes)
+                                if debrief_res.get("hypothesis"):
+                                    reflector.notes.append(f"[STRATEGIST] {debrief_res['hypothesis']}")
+                                failed_sheets_streak.clear()
+                            except Exception:
+                                pass
+
+                        telem = summarize_sm64_eval(infos, hz=10.0)
+                        row = {
+                            "stage": "s2_explore",
+                            "ep": i,
+                            "seed": seed,
+                            "gvl_prog": round(gvl.terminal_progress, 3),
+                            "gvl_rho": round(gvl.gvl_spearman, 3),
+                            "audited": gvl.audited_by_oracle,
+                            "hud_obj": hud["objective_up"],
+                            "lesson": lesson,
+                            "debrief": debrief_res,
+                            "eval_only_telem": telem,
+                        }
+                        _log(row)
+                        print(f"[S2 ep={i} s={seed}] gvl={gvl.terminal_progress:.2f} rho={gvl.gvl_spearman:.2f} levels={telem['level_names']} stars={telem['max_stars']}", flush=True)
+            finally:
+                s2_client.close()
+
+        # ---- Stage B: pi*0.6 RECAP Compilation into 62 Hz NitroGen-S1 ----
+        v_stats = recap.train_value_critic(bank)
+        adv_stats = recap.relabel_advantages(bank)
+        p_stats = recap.train_policy_recap(bank)
+        recap_ckpt = s1.save_adapter(out / "recap_s1.pt", meta={"objective": args.objective, "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats})
+        torch.save(vnet.state_dict(), out / "vnet.pt")
+        _log({"stage": "recap_compile", "v_stats": v_stats, "adv_stats": adv_stats, "p_stats": p_stats, "ckpt": str(recap_ckpt)})
+        print(f"[RECAP] v_loss={v_stats['value_loss']:.4f} fm_loss={p_stats['recap_loss']:.4f} gate={p_stats['cond_gate']:.3f} opt_frac={adv_stats.get('frac_opt',0):.2f}", flush=True)
+
+        # ---- Stage C: ReinFlow Online Flow-SDE PPO/GRPO Self-Improvement ----
+        if args.reinflow_rounds > 0:
+            reinflow = ReinFlowPolicyOptimizer(s1, ReinFlowConfig())
+            with DomainFleet("sm64", args.fleet_size, gpu=args.gpu, max_ticks=args.max_ticks) as fleet:
+                btn_labels = tuple(fleet.spec.action_labels[fleet.spec.cont_dim :])
+                for r in range(args.reinflow_rounds):
+                    r_seeds = [args.seed + 500 + r * args.fleet_size + j for j in range(args.fleet_size)]
+                    ep_frames, ep_actions, ep_infos, batch = _collect_reinflow_batch(
+                        fleet, s1, reinflow, vnet, goal_emb_t, r_seeds, args.max_ticks
+                    )
+                    t_len = batch["chains"].shape[0]
+                    n = args.fleet_size
+                    adv_mat = np.zeros((t_len, n), dtype=np.float32)
+                    round_progs, round_stars = [], []
+
+                    for j in range(n):
+                        hud = hud_sense.score_episode(ep_frames[j])
+                        gvl = scorer.score_trajectory_gvl(
+                            ep_frames[j], args.objective, fleet.spec.brief, seed=r_seeds[j], reference_sheet=best_ref_sheet
+                        )
+                        prog_curve = scorer.interpolate_per_tick_progress(len(ep_actions[j]), gvl.frame_indices, gvl.frame_progress)
+                        rec = bank.make_record_from_rollout(
+                            source="s1_reinflow",
+                            seed=r_seeds[j],
+                            goal_text=args.objective,
+                            goal_emb=goal_emb_np,
+                            frames_rgb=ep_frames[j],
+                            actions=ep_actions[j],
+                            btn_labels=btn_labels,
+                            hud_rewards=hud["rewards"],
+                            dense_progress=prog_curve,
+                            success=max(gvl.success, int(hud["objective_up"] > 0)),
+                            terminal_progress=gvl.terminal_progress,
+                            gvl_spearman=gvl.gvl_spearman,
+                            s1_model=s1,
+                        )
+                        bank.add(rec)
+                        assert rec.returns is not None
+                        v_j = batch["v_preds"][:, j].numpy()
+                        adv_mat[:, j] = rec.returns[:t_len] - v_j[:t_len]
+                        round_progs.append(gvl.terminal_progress)
+                        telem = summarize_sm64_eval(ep_infos[j], hz=10.0)
+                        round_stars.append(telem["max_stars"])
+
+                        if gvl.terminal_progress > best_prog:
+                            best_prog = gvl.terminal_progress
+                            sheet = sheets_dir / f"rf_r{r:02d}_b{j}_s{r_seeds[j]}.png"
+                            s_idxs = sample_episode_indices(len(ep_frames[j]), num_frames=16)
+                            make_contact_sheet([ep_frames[j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], sheet, cols=4)
+                            best_ref_sheet = sheet
+
+                    # Subsample up to 256 transitions for fast ReinFlow PPO epoch on RTX 4090
+                    flat_n = t_len * n
+                    keep_n = min(flat_n, 256)
+                    sel = torch.randperm(flat_n)[:keep_n]
+                    chains_f = batch["chains"].reshape(flat_n, *batch["chains"].shape[2:])[sel].to(s1.device_obj)
+                    lp_f = batch["logprobs"].reshape(flat_n)[sel].to(s1.device_obj)
+                    vis_f = batch["vis_tokens"].reshape(flat_n, 256, 1024)[sel].to(device=s1.device_obj, dtype=torch.bfloat16)
+                    dz_f = batch["vis_deltas"].reshape(flat_n, 1024)[sel].to(s1.device_obj)
+                    pa_f = batch["prev_actions"].reshape(flat_n, ACTION_DIM)[sel].to(s1.device_obj)
+                    adv_f = torch.from_numpy(adv_mat.reshape(flat_n))[sel].to(s1.device_obj)
+                    g_f = goal_emb_t.unsqueeze(0).expand(keep_n, -1)
+                    m_f = batch["mask"].unsqueeze(0).expand(keep_n, -1).to(s1.device_obj)
+
+                    rf_stats = reinflow.update(chains_f, lp_f, adv_f, vis_f, g_f, m_f, vis_deltas=dz_f, prev_actions=pa_f)
+                    # Keep value critic & RECAP bank fresh alongside ReinFlow
+                    v_r = recap.train_value_critic(bank, steps=60)
+                    recap.relabel_advantages(bank)
+                    p_r = recap.train_policy_recap(bank, steps=60)
+                    s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "mean_prog": float(np.mean(round_progs))})
+                    torch.save(vnet.state_dict(), out / "vnet.pt")
+                    _log({
+                        "stage": "reinflow",
+                        "round": r,
+                        "mean_prog": float(np.mean(round_progs)),
+                        "max_stars": int(max(round_stars)) if round_stars else 0,
+                        "rf_stats": rf_stats,
+                        "v_loss": v_r["value_loss"],
+                        "recap_loss": p_r["recap_loss"],
+                    })
+                    print(
+                        f"[ReinFlow r={r}] prog={np.mean(round_progs):.3f} max_stars={max(round_stars)} "
+                        f"pg={rf_stats['pg_loss']:.4f} kl={rf_stats['kl_anchor']:.4f} clip={rf_stats['clip_frac']:.2f}",
+                        flush=True,
+                    )
+    finally:
+        hud_sense.close()
+
+
+if __name__ == "__main__":
+    main()
