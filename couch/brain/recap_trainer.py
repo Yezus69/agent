@@ -429,6 +429,10 @@ class RecapTrainer:
                 all_pool.append((ei, t))
                 if int(ep.adv_ids[t]) == ADV_OPT:
                     opt_pool.append((ei, t))
+                    # Oversample deeper-stage frontier ticks (pure visual GVL >= 0.32) so early zones don't drown later skills
+                    if float(ep.dense_progress[t]) >= 0.32:
+                        opt_pool.append((ei, t))
+                        opt_pool.append((ei, t))
         if not all_pool:
             return {"recap_loss": 0.0, "cond_gate": float(torch.tanh(self.s1.cond_gate).item())}
 
@@ -479,6 +483,8 @@ class RecapTrainer:
                     goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
                     adv_b.append(a_id)
                     base_w = (1.5 + 2.5 * max(0.0, ep.terminal_progress)) if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.50)
+                    if a_id == ADV_OPT and float(ep.dense_progress[t]) >= 0.32:
+                        base_w *= 1.6
                     if a_id == ADV_OPT and btn_active:
                         base_w *= 2.2
                     w_b.append(base_w)

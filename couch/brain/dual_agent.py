@@ -43,9 +43,9 @@ class DualRateAgent:
         cfg_scale: float = 1.5,
         steps_per_tick: int = 3,
         exec_steps: int = 1,
-        s2_min_interval_s: float = 0.10,
-        s2_ticks_per_query: int = 3,
-        s2_proposal_ttl_s: float = 0.40,
+        s2_min_interval_s: float = 0.20,
+        s2_ticks_per_query: int = 2,
+        s2_proposal_ttl_s: float = 0.35,
         explore_freeze_unstick: bool = False,
         episodic_notes: tuple[str, ...] = (),
     ) -> None:
