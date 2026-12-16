@@ -190,6 +190,9 @@ def main() -> None:
         s1.load_adapter(args.resume_adapter)
     goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
     vnet = DistributionalValueNet().to(s1.device_obj)
+    best_ref_sheet: Path | None = None
+    best_prog = -1.0
+    failed_sheets_streak: list[Path] = []
     bank = ExperienceBank(max_episodes=80)
     if args.load_bank:
         import cv2
@@ -233,9 +236,6 @@ def main() -> None:
         ),
     )
 
-    best_ref_sheet: Path | None = None
-    best_prog = -1.0
-    failed_sheets_streak: list[Path] = []
     goal_emb_t = goal_enc.encode(args.objective)
     goal_emb_np = goal_emb_t.cpu().numpy()
 
