@@ -12,7 +12,7 @@ import torch
 from couch.adapter.env_proto import DomainFleet, make_env
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
 from couch.brain.frontier_oracle import FrontierOracle, OracleBudget
-from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor
+from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor, TacticalDirector
 from couch.brain.nitrogen_s1 import (
     ACTION_DIM,
     ConditionedNitroGenS1,
@@ -160,6 +160,7 @@ def main() -> None:
     ap.add_argument("--resume-adapter", type=Path, default=None)
     ap.add_argument("--load-bank", type=str, default="", help="Comma-separated prior bank.pt paths to continue accumulating")
     ap.add_argument("--no-freeze-unstick", action="store_true", help="Disable Stage-A universal frozen-screen confirm probe")
+    ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
     args = ap.parse_args()
 
     out = args.out.resolve()
@@ -225,12 +226,15 @@ def main() -> None:
             s2_client.health()
             try:
                 with make_env("sm64", gpu=args.gpu, max_ticks=s2_ticks) as env:
+                    director = None if args.no_director else TacticalDirector(qwen_url=args.qwen_url)
                     actor = LumineStreamingActor(
                         s2_client,
                         env.spec,
                         args.objective,
                         ticks_per_query=2,
                         explore_freeze_unstick=not args.no_freeze_unstick,
+                        director=director,
+                        director_interval_ticks=30,
                     )
                     btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
                     for i in range(args.s2_episodes):

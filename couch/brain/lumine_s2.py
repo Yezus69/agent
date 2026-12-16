@@ -398,15 +398,20 @@ class LumineS2Client:
             raise RuntimeError("JPEG encoding failed")
         return base64.b64encode(buf.tobytes()).decode("ascii")
 
-    def step(self, frame_rgb: np.ndarray, system_prompt: str) -> LumineStepOutput:
+    def step(self, frame_rgb: np.ndarray, system_prompt: str, *, directive: str = "") -> LumineStepOutput:
         t0 = time.perf_counter()
         b64 = self.encode_frame_b64(frame_rgb)
         with self._lock:
             obs_i = self._obs_idx
             self._obs_idx += 1
+            user_content: list[dict[str, Any]] = [
+                {"type": "image_url", "image_url": f"data:image/jpeg;base64,{b64}"}
+            ]
+            if directive and directive.strip():
+                user_content.append({"type": "text", "text": f"Tactical directive: {directive.strip()}"})
             user_msg: dict[str, Any] = {
                 "role": "user",
-                "content": [{"type": "image_url", "image_url": f"data:image/jpeg;base64,{b64}"}],
+                "content": user_content,
             }
             payload: dict[str, Any] = {
                 "model": self.model,
@@ -450,8 +455,82 @@ class LumineS2Client:
                 )
 
 
+@dataclass
+class TacticalDirector:
+    """Timescale-2 local 35B visual-spatial navigator (GPU 2, $0 marginal cost, ~300 ms, H1/H6/H7 strict).
+
+    Inspects a 4-frame chronological strip + game manual brief + objective and emits one crisp
+    tactical spatial directive every few seconds to steer Lumine 2 (GPU 1) and NitroGen-S1 (GPU 0).
+    """
+
+    qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions"
+    qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8"
+    timeout_s: float = 20.0
+
+    def direct(
+        self,
+        frames_4: Sequence[np.ndarray],
+        objective: str,
+        brief: str,
+        *,
+        episodic_notes: Sequence[str] = (),
+        prev_directive: str = "",
+    ) -> str:
+        if not frames_4:
+            return ""
+        imgs = [cv2.resize(np.asarray(f, dtype=np.uint8), (320, 240), interpolation=cv2.INTER_AREA) for f in frames_4[-4:]]
+        while len(imgs) < 4:
+            imgs.insert(0, imgs[0])
+        top = np.concatenate([imgs[0], imgs[1]], axis=1)
+        bot = np.concatenate([imgs[2], imgs[3]], axis=1)
+        grid = np.concatenate([top, bot], axis=0)
+        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(grid, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return ""
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        notes_txt = ("\nLessons:\n" + "\n".join(f"- {n}" for n in episodic_notes if n.strip())) if episodic_notes else ""
+        prev_txt = f"\nPrevious directive: {prev_directive}" if prev_directive else ""
+        prompt = (
+            f"Objective: {objective}\n"
+            f"Game manual rules:\n{brief[:1200]}{notes_txt}{prev_txt}\n\n"
+            "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right). "
+            "Identify the character's exact current situation (e.g. stuck in dialogue/menu, swimming in water/hazard, "
+            "outside landmark, inside foyer facing exit doors behind character, inside room facing target portal/painting, "
+            "climbing/navigating stage, or facing boss/target). "
+            "Give ONE concrete immediate movement/action directive (<=22 words) using PC keys (W/S/A/D, Space/LB, mouse left/right) "
+            "that moves decisively toward the next milestone without backtracking through entrances.\n"
+            'Return JSON only: {"location": str, "directive": str}'
+        )
+        payload = {
+            "model": self.qwen_model,
+            "messages": [
+                {"role": "system", "content": "Be visually grounded, concrete, and concise. Output raw JSON only."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                },
+            ],
+            "max_tokens": 128,
+            "temperature": 0.1,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = requests.post(self.qwen_url, json=payload, timeout=self.timeout_s)
+            r.raise_for_status()
+            content = r.json()["choices"][0]["message"]["content"]
+            m = re.search(r"\{[\s\S]*\}", content)
+            obj = json.loads(m.group(0) if m else content)
+            return str(obj.get("directive", "")).strip()[:200]
+        except Exception:
+            return ""
+
+
 class LumineStreamingActor:
-    """Real-time callable adapter wrapping LumineS2Client + KbmToPadMapper for 10 Hz / 30 Hz envs."""
+    """Real-time callable adapter wrapping LumineS2Client + KbmToPadMapper (+ optional Qwen4 TacticalDirector)."""
 
     def __init__(
         self,
@@ -463,12 +542,17 @@ class LumineStreamingActor:
         episodic_notes: Sequence[str] = (),
         bindings: dict[str, tuple[str, ...]] | None = None,
         explore_freeze_unstick: bool = False,
+        director: TacticalDirector | None = None,
+        director_interval_ticks: int = 30,
     ) -> None:
         self.client = client
         self.spec = spec
         self.objective = objective
         self.ticks_per_query = max(1, int(ticks_per_query))
         self.explore_freeze_unstick = bool(explore_freeze_unstick)
+        self.director = director
+        self.director_interval_ticks = max(6, int(director_interval_ticks))
+        self._episodic_notes: list[str] = list(episodic_notes)
         self.mapper = KbmToPadMapper(spec, bindings=bindings)
         self.system_prompt = build_lumine_system_prompt(
             spec,
@@ -485,16 +569,21 @@ class LumineStreamingActor:
         self._tick = 0
         self._prev_frame: np.ndarray | None = None
         self._frozen_ticks = 0
+        self._recent_frames: list[np.ndarray] = []
+        self._active_directive: str = ""
+        self._pending_directive: str = ""
 
     def reset_episode(self, *, episodic_notes: Sequence[str] | None = None, objective: str | None = None) -> None:
         if objective is not None:
             self.objective = objective
+        if episodic_notes is not None:
+            self._episodic_notes = list(episodic_notes)
         if episodic_notes is not None or objective is not None:
             self.system_prompt = build_lumine_system_prompt(
                 self.spec,
                 self.objective,
                 reasoning_rounds=self.client.reasoning_rounds,
-                episodic_notes=episodic_notes or (),
+                episodic_notes=self._episodic_notes,
                 bindings=self.mapper.bindings,
             )
         self.client.reset()
@@ -507,9 +596,14 @@ class LumineStreamingActor:
         self._tick = 0
         self._prev_frame = None
         self._frozen_ticks = 0
+        self._recent_frames.clear()
+        self._active_directive = ""
+        self._pending_directive = ""
 
     @property
     def latest_intent(self) -> str:
+        if self._active_directive:
+            return self._active_directive
         return self.thoughts[-1][1] if self.thoughts else self.objective
 
     def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -517,9 +611,28 @@ class LumineStreamingActor:
             mad = float(np.abs(frame_rgb.astype(np.int16) - self._prev_frame.astype(np.int16)).mean())
             self._frozen_ticks = (self._frozen_ticks + 1) if mad < 1.8 else 0
         self._prev_frame = frame_rgb.copy()
+        if (self._tick % 6) == 0:
+            self._recent_frames.append(frame_rgb.copy())
+            if len(self._recent_frames) > 4:
+                self._recent_frames.pop(0)
+
+        if self.director is not None and (self._tick % self.director_interval_ticks) == 0:
+            d = self.director.direct(
+                self._recent_frames or [frame_rgb],
+                self.objective,
+                self.spec.brief,
+                episodic_notes=self._episodic_notes,
+                prev_directive=self._active_directive,
+            )
+            if d:
+                self._active_directive = d
+                self._pending_directive = d
+                self.thoughts.append((self._tick, f"[DIR] {d}"))
 
         if not self._queue:
-            out = self.client.step(frame_rgb, self.system_prompt)
+            dir_msg = self._pending_directive
+            self._pending_directive = ""
+            out = self.client.step(frame_rgb, self.system_prompt, directive=dir_msg)
             self.latencies_ms.append(out.latency_ms)
             if out.error:
                 self.errors.append(out.error)

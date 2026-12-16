@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from couch.adapter.env_proto import EnvSpec
-from couch.brain.lumine_s2 import KbmToPadMapper, LumineS2Client, build_lumine_system_prompt
+from couch.brain.lumine_s2 import KbmToPadMapper, LumineS2Client, TacticalDirector, build_lumine_system_prompt
 from couch.brain.nitrogen_s1 import (
     ACTION_DIM,
     ADV_OPT,
@@ -37,6 +37,8 @@ class DualRateAgent:
         objective: str,
         s2_client: LumineS2Client | None = None,
         s2_intent_fn: Callable[[np.ndarray], str] | None = None,
+        director: TacticalDirector | None = None,
+        director_interval_s: float = 3.0,
         mode: str = "dual_async",  # "dual_async" | "dual_fused" | "s1_only"
         cfg_scale: float = 1.5,
         steps_per_tick: int = 3,
@@ -53,6 +55,8 @@ class DualRateAgent:
         self.objective = str(objective)
         self.s2_client = s2_client
         self.s2_intent_fn = s2_intent_fn
+        self.director = director
+        self.director_interval_s = float(director_interval_s)
         self.mode = mode
         self.cfg_scale = float(cfg_scale)
         self.steps_per_tick = max(1, int(steps_per_tick))
@@ -67,8 +71,13 @@ class DualRateAgent:
         self._stop = threading.Event()
         self._frame_event = threading.Event()
         self._worker: threading.Thread | None = None
+        self._dir_worker: threading.Thread | None = None
 
         self._latest_frame: np.ndarray | None = None
+        self._dir_frames: list[np.ndarray] = []
+        self._dir_tick: int = 0
+        self._pending_directive: str = ""
+        self._active_directive: str = ""
         self._current_goal_text: str = self.objective
         self._current_goal_emb: torch.Tensor = self.goal_encoder.encode(self.objective)
         self._s2_pad_queue: list[tuple[np.ndarray, np.ndarray]] = []
@@ -79,9 +88,37 @@ class DualRateAgent:
         self._queue: list[tuple[np.ndarray, np.ndarray]] = []
         self._s2_system_prompt = build_lumine_system_prompt(spec, self.objective)
         self.s2_updates: int = 0
+        self.dir_updates: int = 0
         self.s2_pad_hits: int = 0
         self.s1_fallback_ticks: int = 0
         self.s1_latencies_ms: list[float] = []
+
+    def _director_loop(self) -> None:
+        last_run = 0.0
+        while not self._stop.is_set():
+            if not self._frame_event.wait(timeout=0.10):
+                continue
+            now = time.perf_counter()
+            if now - last_run < self.director_interval_s:
+                continue
+            with self._lock:
+                snaps = [f.copy() for f in self._dir_frames]
+                prev_d = self._active_directive
+            if not snaps or self.director is None:
+                continue
+            last_run = time.perf_counter()
+            try:
+                d = self.director.direct(snaps, self.objective, self.spec.brief, prev_directive=prev_d)
+                if d:
+                    emb = self.goal_encoder.encode(d)
+                    with self._lock:
+                        self._active_directive = d
+                        self._pending_directive = d
+                        self._current_goal_text = d
+                        self._current_goal_emb = emb
+                        self.dir_updates += 1
+            except Exception:
+                continue
 
     def _s2_loop(self) -> None:
         last_run = 0.0
@@ -94,6 +131,8 @@ class DualRateAgent:
                 continue
             with self._lock:
                 frame = None if self._latest_frame is None else self._latest_frame.copy()
+                dir_msg = self._pending_directive
+                self._pending_directive = ""
             if frame is None:
                 continue
             last_run = time.perf_counter()
@@ -103,7 +142,7 @@ class DualRateAgent:
                 if self.s2_intent_fn is not None:
                     intent = str(self.s2_intent_fn(frame)).strip()
                 elif self.s2_client is not None:
-                    out = self.s2_client.step(frame, self._s2_system_prompt)
+                    out = self.s2_client.step(frame, self._s2_system_prompt, directive=dir_msg)
                     if out.thought:
                         intent = out.thought.strip()
                     if self.mode == "dual_fused" and not out.error and out.slices:
@@ -136,11 +175,16 @@ class DualRateAgent:
         self._s2_mapper.reset()
         with self._lock:
             self._latest_frame = None
+            self._dir_frames.clear()
+            self._dir_tick = 0
+            self._pending_directive = ""
+            self._active_directive = ""
             self._current_goal_text = self.objective
             self._current_goal_emb = self.goal_encoder.encode(self.objective)
             self._s2_pad_queue.clear()
             self._s2_pad_ts = 0.0
             self.s2_updates = 0
+            self.dir_updates = 0
             self.s2_pad_hits = 0
             self.s1_fallback_ticks = 0
         self._prev_vis_pooled = None
@@ -153,6 +197,9 @@ class DualRateAgent:
         if self.mode in ("dual_async", "dual_fused") and (self.s2_client is not None or self.s2_intent_fn is not None):
             self._worker = threading.Thread(target=self._s2_loop, daemon=True)
             self._worker.start()
+        if self.mode in ("dual_async", "dual_fused") and self.director is not None:
+            self._dir_worker = threading.Thread(target=self._director_loop, daemon=True)
+            self._dir_worker.start()
 
     def stop_episode(self) -> None:
         self._stop.set()
@@ -160,6 +207,9 @@ class DualRateAgent:
         if self._worker is not None:
             self._worker.join(timeout=1.5)
             self._worker = None
+        if self._dir_worker is not None:
+            self._dir_worker.join(timeout=1.5)
+            self._dir_worker = None
 
     def close(self) -> None:
         self.stop_episode()
@@ -170,6 +220,11 @@ class DualRateAgent:
         if self.mode in ("dual_async", "dual_fused"):
             with self._lock:
                 self._latest_frame = frame_rgb
+                if (self._dir_tick % 6) == 0:
+                    self._dir_frames.append(frame_rgb)
+                    if len(self._dir_frames) > 4:
+                        self._dir_frames.pop(0)
+                self._dir_tick += 1
                 goal_emb = self._current_goal_emb
                 if (
                     self.mode == "dual_fused"

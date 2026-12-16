@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -28,7 +29,7 @@ class TrajectoryRecord:
     seed: int
     goal_text: str
     goal_emb: np.ndarray  # (1024,) float32
-    vis_tokens: np.ndarray  # (T, 256, 1024) float16 (frozen SigLIP2 tokens)
+    vis_tokens: np.ndarray | None  # optional cached (T, 256, 1024) float16 (for synthetic tests)
     vis_pooled: np.ndarray  # (T, 1024) float16 (mean-pooled SigLIP2 per tick)
     actions_ng: np.ndarray  # (T, 25) float32 (packed NitroGen action per tick)
     action_mask: np.ndarray  # (25,) float32
@@ -40,7 +41,8 @@ class TrajectoryRecord:
     returns: np.ndarray | None = None
     advantages: np.ndarray | None = None
     adv_ids: np.ndarray | None = None
-    subgoal_embs: np.ndarray | None = None  # optional (T, 1024) float16 live S2 intent embeddings
+    subgoal_embs: np.ndarray | None = None  # optional (T, 1024) float16 live S2/Director intent embeddings
+    frames_jpg: list[bytes] | None = None  # compact 256x256 JPEG bytes (~8 KB/frame, 800x smaller than vis_tokens!)
 
     @property
     def num_ticks(self) -> int:
@@ -144,7 +146,6 @@ class ExperienceBank:
                 "seed": e.seed,
                 "goal_text": e.goal_text,
                 "goal_emb": e.goal_emb,
-                "vis_tokens": e.vis_tokens,
                 "vis_pooled": e.vis_pooled,
                 "actions_ng": e.actions_ng,
                 "action_mask": e.action_mask,
@@ -154,6 +155,7 @@ class ExperienceBank:
                 "terminal_progress": e.terminal_progress,
                 "gvl_spearman": e.gvl_spearman,
                 "subgoal_embs": e.subgoal_embs,
+                "frames_jpg": e.frames_jpg,
             }
             for e in self.episodes
         ]
@@ -171,7 +173,7 @@ class ExperienceBank:
                     seed=int(d["seed"]),
                     goal_text=str(d["goal_text"]),
                     goal_emb=np.asarray(d["goal_emb"], dtype=np.float32),
-                    vis_tokens=np.asarray(d["vis_tokens"], dtype=np.float16),
+                    vis_tokens=None if d.get("vis_tokens") is None else np.asarray(d["vis_tokens"], dtype=np.float16),
                     vis_pooled=np.asarray(d["vis_pooled"], dtype=np.float16),
                     actions_ng=np.asarray(d["actions_ng"], dtype=np.float32),
                     action_mask=np.asarray(d["action_mask"], dtype=np.float32),
@@ -181,6 +183,7 @@ class ExperienceBank:
                     terminal_progress=float(d.get("terminal_progress", 0.0)),
                     gvl_spearman=float(d.get("gvl_spearman", 0.0)),
                     subgoal_embs=None if d.get("subgoal_embs") is None else np.asarray(d["subgoal_embs"], dtype=np.float16),
+                    frames_jpg=d.get("frames_jpg"),
                 )
             )
             n_loaded += 1
@@ -207,14 +210,18 @@ class ExperienceBank:
     ) -> TrajectoryRecord:
         t_len = len(actions)
         obs_frames = frames_rgb[:t_len]
-        tok_chunks: list[np.ndarray] = []
         pool_chunks: list[np.ndarray] = []
         for i in range(0, t_len, encode_batch):
             feats = s1_model.encode_frame_siglip(obs_frames[i : i + encode_batch])  # (B, 256, 1024)
-            tok_chunks.append(feats.to(torch.float16).cpu().numpy())
             pool_chunks.append(feats.float().mean(dim=1).to(torch.float16).cpu().numpy())
-        vis_tokens = np.concatenate(tok_chunks, axis=0)
         vis_pooled = np.concatenate(pool_chunks, axis=0)
+
+        # Store ultra-compact 256x256 JPEG bytes (~8 KB/frame -> ~12 MB/ep vs 1 GB vis_tokens)
+        frames_jpg: list[bytes] = []
+        for i in range(t_len):
+            im = cv2.resize(np.asarray(obs_frames[i], dtype=np.uint8), (256, 256), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(im, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            frames_jpg.append(buf.tobytes() if ok else b"")
 
         acts = np.zeros((t_len, ACTION_DIM), dtype=np.float32)
         mask = np.zeros(ACTION_DIM, dtype=np.float32)
@@ -229,7 +236,7 @@ class ExperienceBank:
             seed=int(seed),
             goal_text=str(goal_text),
             goal_emb=np.asarray(goal_emb, dtype=np.float32).reshape(1024),
-            vis_tokens=vis_tokens,
+            vis_tokens=None,
             vis_pooled=vis_pooled,
             actions_ng=acts,
             action_mask=mask,
@@ -239,6 +246,7 @@ class ExperienceBank:
             terminal_progress=float(terminal_progress),
             gvl_spearman=float(gvl_spearman),
             subgoal_embs=None if subgoal_embs is None else np.asarray(subgoal_embs[:t_len], dtype=np.float16),
+            frames_jpg=frames_jpg,
         )
 
 
@@ -427,10 +435,16 @@ class RecapTrainer:
                 a_idx = rng.integers(0, len(all_pool), size=n_all_batch)
                 chosen.extend(all_pool[int(k)] for k in a_idx)
 
-            vis_b, vh_b, dz_b, pa_b, act_b, mask_b, goal_b, adv_b, w_b = [], [], [], [], [], [], [], [], []
+            vis_b, jpg_b, vh_b, dz_b, pa_b, act_b, mask_b, goal_b, adv_b, w_b = [], [], [], [], [], [], [], [], [], []
             for ei, t in chosen:
                 ep = bank.episodes[ei]
-                vis_b.append(ep.vis_tokens[t])
+                if ep.frames_jpg is not None:
+                    raw_j = np.frombuffer(ep.frames_jpg[t], dtype=np.uint8)
+                    bgr = cv2.imdecode(raw_j, cv2.IMREAD_COLOR)
+                    jpg_b.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                else:
+                    assert ep.vis_tokens is not None
+                    vis_b.append(ep.vis_tokens[t])
                 vh_b.append(self._sample_hist(ep, t))
                 prev_t = max(0, t - 1)
                 dz_b.append(ep.vis_pooled[t].astype(np.float32) - ep.vis_pooled[prev_t].astype(np.float32))
@@ -455,7 +469,10 @@ class RecapTrainer:
             if not act_b:
                 continue
 
-            vis_t = torch.from_numpy(np.stack(vis_b)).to(device=self.device, dtype=torch.bfloat16)
+            if jpg_b:
+                vis_t = self.s1.encode_frame_siglip(np.stack(jpg_b, axis=0)).to(dtype=torch.bfloat16)
+            else:
+                vis_t = torch.from_numpy(np.stack(vis_b)).to(device=self.device, dtype=torch.bfloat16)
             vh_t = torch.from_numpy(np.stack(vh_b)).to(self.device)
             dz_t = torch.from_numpy(np.stack(dz_b)).to(self.device)
             pa_t = torch.from_numpy(np.stack(pa_b)).to(self.device)
