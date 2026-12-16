@@ -127,10 +127,10 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
     mapping: dict[str, tuple[str, ...]] = {}
     generic_defaults = {
         "A": ("space", "enter"),
-        "B": ("lmb", "f", "e", "j"),
-        "Z": ("ctrl", "c", "lshift"),
+        "B": ("lmb", "f", "e"),
+        "Z": ("ctrl", "c"),
         "C_LEFT": ("left", "q"),
-        "C_RIGHT": ("right", "e"),
+        "C_RIGHT": ("right",),
         "C_DOWN": ("down", "v"),
         "C_UP": ("up",),
         "R": ("r", "tab", "rmb"),
@@ -149,6 +149,10 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
 def format_keybind_guide(spec: EnvSpec, bindings: dict[str, tuple[str, ...]] | None = None) -> str:
     bmap = bindings or default_kbm_bindings_for_spec(spec)
     lines = [
+        "IMPORTANT KEYBOARD-TO-GAMEPAD NOTE:",
+        "- Whenever on-screen prompts say 'Press A' or 'Press B', NEVER press keyboard letter A (which strafes left) or B.",
+        "- Use Space or Enter for gamepad A (jump, confirm menus, advance dialogue — release and tap again for each page).",
+        "- Use LB, E, or F for gamepad B (punch/attack, grab/throw, read signs, advance dialogue).",
         "Movement:",
         "- Move forward: W",
         "- Move backward: S",

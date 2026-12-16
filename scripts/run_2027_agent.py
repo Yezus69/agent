@@ -293,7 +293,7 @@ def main() -> None:
         # ---- Stage C: ReinFlow Online Flow-SDE PPO/GRPO Self-Improvement ----
         if args.reinflow_rounds > 0:
             reinflow = ReinFlowPolicyOptimizer(s1, ReinFlowConfig())
-            with DomainFleet("sm64", args.fleet_size, gpu=args.gpu, max_ticks=args.max_ticks) as fleet:
+            with DomainFleet("sm64", args.fleet_size, gpus=(args.gpu,), max_ticks=args.max_ticks) as fleet:
                 btn_labels = tuple(fleet.spec.action_labels[fleet.spec.cont_dim :])
                 for r in range(args.reinflow_rounds):
                     r_seeds = [args.seed + 500 + r * args.fleet_size + j for j in range(args.fleet_size)]

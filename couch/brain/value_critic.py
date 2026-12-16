@@ -268,12 +268,13 @@ class DenseProgressScorer:
         uncertainty = float(np.clip((1.0 - conf) + max(0.0, 0.4 - rho) * 0.5, 0.0, 1.0))
         audited = False
 
-        # Active FrontierOracle audit ONLY on uncertain / breakthrough / reference-disputed clips
+        # Active FrontierOracle audit ONLY on non-trivial frontier progress / breakthroughs (never obvious stalls)
         if (
             self.oracle is not None
             and not self.oracle.test_mode
             and reference_sheet is not None
-            and (uncertainty >= self.uncertainty_audit_thresh or success == 1 or term_prog >= 0.70)
+            and (peak_prog >= 0.15 or term_prog >= 0.15 or success == 1)
+            and (uncertainty >= self.uncertainty_audit_thresh or success == 1 or term_prog >= 0.65)
             and self.oracle.budget.audit_calls < self.oracle.budget.max_audit_calls
         ):
             chrono_sheet = self.work_dir / f"chrono_{self._call_idx:05d}.png"
