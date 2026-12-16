@@ -267,7 +267,10 @@ def main() -> None:
                             try:
                                 debrief_res = oracle.macro_debrief(failed_sheets_streak[-3:], args.objective, env.spec.brief, reflector.notes)
                                 if debrief_res.get("hypothesis"):
-                                    reflector.notes.append(f"[STRATEGIST] {debrief_res['hypothesis']}")
+                                    reflector.replace_with_strategist(
+                                        str(debrief_res.get("hypothesis", "")),
+                                        str(debrief_res.get("next_subgoal", "")),
+                                    )
                                 failed_sheets_streak.clear()
                             except Exception:
                                 pass
@@ -312,7 +315,7 @@ def main() -> None:
                     t_len = batch["chains"].shape[0]
                     n = args.fleet_size
                     adv_mat = np.zeros((t_len, n), dtype=np.float32)
-                    round_progs, round_stars = [], []
+                    round_progs, round_stars, round_castle, round_bob = [], [], 0, 0
 
                     for j in range(n):
                         hud = hud_sense.score_episode(ep_frames[j])
@@ -342,6 +345,8 @@ def main() -> None:
                         round_progs.append(gvl.terminal_progress)
                         telem = summarize_sm64_eval(ep_infos[j], hz=10.0)
                         round_stars.append(telem["max_stars"])
+                        round_castle += int(bool(telem["entered_castle"]))
+                        round_bob += int(bool(telem["entered_bob"]))
 
                         if (not gvl.reward_hack_flag) and gvl.terminal_progress > best_prog:
                             best_prog = gvl.terminal_progress
@@ -393,13 +398,15 @@ def main() -> None:
                         "round": r,
                         "mean_prog": float(np.mean(round_progs)),
                         "max_stars": int(max(round_stars)) if round_stars else 0,
+                        "eval_only_castle": f"{round_castle}/{n}",
+                        "eval_only_bob": f"{round_bob}/{n}",
                         "rf_stats": rf_stats,
                         "v_loss": v_r["value_loss"],
                         "recap_loss": p_r["recap_loss"],
                     })
                     print(
-                        f"[ReinFlow r={r}] prog={np.mean(round_progs):.3f} max_stars={max(round_stars)} "
-                        f"pg={rf_stats['pg_loss']:.4f} kl={rf_stats['kl_anchor']:.4f} clip={rf_stats['clip_frac']:.2f}",
+                        f"[ReinFlow r={r}] prog={np.mean(round_progs):.3f} castle={round_castle}/{n} bob={round_bob}/{n} "
+                        f"max_stars={max(round_stars)} pg={rf_stats['pg_loss']:.4f} kl={rf_stats['kl_anchor']:.4f} clip={rf_stats['clip_frac']:.2f}",
                         flush=True,
                     )
     finally:

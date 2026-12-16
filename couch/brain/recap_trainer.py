@@ -283,16 +283,36 @@ class RecapTrainer:
         if not all_adv:
             return {"adv_mean": 0.0, "opt_thresh": 0.0}
         arr = np.asarray(all_adv, dtype=np.float32)
-        opt_thresh = float(np.quantile(arr, self.cfg.opt_quantile))
+        best_p = max((ep.terminal_progress for ep in bank.episodes), default=0.0)
+        frontier_thresh = max(0.18, 0.60 * best_p)
+        has_frontier = any(
+            (ep.success > 0 or ep.terminal_progress >= frontier_thresh)
+            for ep in bank.episodes
+            if ep.advantages is not None
+        )
+        if has_frontier:
+            f_adv = np.concatenate(
+                [
+                    ep.advantages
+                    for ep in bank.episodes
+                    if ep.advantages is not None and (ep.success > 0 or ep.terminal_progress >= frontier_thresh)
+                ]
+            )
+            opt_thresh = float(max(0.0, np.quantile(f_adv, 0.35)))
+        else:
+            opt_thresh = float(np.quantile(arr, self.cfg.opt_quantile))
+
         opt_cnt, pos_cnt, neg_cnt = 0, 0, 0
         for ep in bank.episodes:
             if ep.advantages is None:
                 continue
+            is_frontier = (not has_frontier) or (ep.success > 0) or (ep.terminal_progress >= frontier_thresh)
             ids = np.full(ep.num_ticks, ADV_NEG, dtype=np.int64)
             ids[ep.advantages > 0.0] = ADV_POS
-            ids[ep.advantages >= opt_thresh] = ADV_OPT
-            if ep.success > 0:
-                ids[ep.advantages >= 0.0] = ADV_OPT
+            if is_frontier:
+                ids[ep.advantages >= opt_thresh] = ADV_OPT
+                if ep.success > 0:
+                    ids[ep.advantages >= 0.0] = ADV_OPT
             # Never label stagnant frozen no-op frames (e.g. stuck dialogue / wall-stare) as ADV_OPT
             if ep.num_ticks > 1:
                 vp = ep.vis_pooled.astype(np.float32)

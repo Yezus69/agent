@@ -516,9 +516,15 @@ class EpisodicReflector:
 
     qwen_url: str = "http://127.0.0.1:8792/v1/chat/completions"
     qwen_model: str = "Qwen/Qwen4-35B-A3B-FP8"
-    max_notes: int = 5
+    max_notes: int = 3
     test_mode: bool = False
     notes: list[str] = field(default_factory=list)
+
+    def replace_with_strategist(self, hypothesis: str, next_subgoal: str = "") -> None:
+        """Replace stale failed notes with a verified macro debrief directive."""
+        parts = [p.strip() for p in (next_subgoal, hypothesis) if p and p.strip()]
+        if parts:
+            self.notes = [f"[STRATEGIST] {' — '.join(parts)[:280]}"]
 
     def reflect_on_sheet(
         self,
@@ -541,6 +547,9 @@ class EpisodicReflector:
             f"Agent thoughts during attempt:\n{thoughts_txt}\n"
             f"Prior lessons:\n{chr(10).join('- ' + n for n in self.notes) or '(none)'}\n\n"
             "Look carefully at where the agent succeeded, stalled, backtracked through an entrance, fell, or died. "
+            "CRITICAL: Never advise waiting passively for a dialogue box, cutscene text, or menu to auto-timeout — "
+            "if consecutive frames show the same text box unchanged, advise actively tapping the confirm key (Space/Enter) "
+            "with releases between taps until the text box disappears. "
             "Respond with JSON only: {\"lesson\": \"one concise actionable spatial/tactical adjustment grounded in the manual (<=30 words)\", "
             "\"next_subgoal\": \"short concrete next visual subgoal (<=15 words)\"}."
         )
@@ -572,7 +581,12 @@ class EpisodicReflector:
         except Exception:
             lesson = content.strip().splitlines()[0][:180]
         if lesson:
-            self.notes.append(lesson)
-            if len(self.notes) > self.max_notes:
-                self.notes = self.notes[-self.max_notes :]
+            low = lesson.lower()
+            # Guard against repeating identical notes or hallucinated passive-wait stalls
+            if "wait for" in low and ("dialogue" in low or "cutscene" in low or "text box" in low):
+                return ""
+            if not any(lesson.lower() == prev.lower() for prev in self.notes):
+                self.notes.append(lesson)
+                if len(self.notes) > self.max_notes:
+                    self.notes = self.notes[-self.max_notes :]
         return lesson

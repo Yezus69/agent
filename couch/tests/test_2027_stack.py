@@ -294,3 +294,51 @@ def test_recap_long_horizon_credit_propagation() -> None:
     assert float(ret_win[:200].mean()) > float(ret_fail[:200].mean()) + 0.10, (
         f"Early credit vanished: win={ret_win[:200].mean():.4f} vs fail={ret_fail[:200].mean():.4f}"
     )
+
+
+def test_recap_frontier_only_adv_opt_and_strategist_reset() -> None:
+    from couch.brain.lumine_s2 import EpisodicReflector
+    from couch.brain.nitrogen_s1 import ADV_OPT
+    from couch.brain.recap_trainer import ExperienceBank, RecapConfig, RecapTrainer, TrajectoryRecord
+    from couch.brain.value_critic import DistributionalValueNet
+
+    ref = EpisodicReflector(notes=["stale note 1", "stale note 2"])
+    ref.replace_with_strategist("Dialogue requires fresh confirm taps", "Clear dialogue and enter doors")
+    assert len(ref.notes) == 1 and "[STRATEGIST]" in ref.notes[0]
+
+    # Verify failed episodes NEVER receive ADV_OPT when a frontier breakthrough exists in bank
+    class _StubS1:
+        device_obj = torch.device("cpu")
+        def trainable_parameters(self):
+            return [torch.nn.Parameter(torch.zeros(1))]
+
+    rng = np.random.default_rng(7)
+    bank = ExperienceBank(max_episodes=10)
+    for idx, tp in enumerate([0.0, 0.0, 0.0, 0.30]):
+        t = 20
+        vp = np.cumsum(rng.normal(0, 0.5, size=(t, 1024)).astype(np.float32), axis=0).astype(np.float16)
+        rec = TrajectoryRecord(
+            ep_id=-1,
+            source="s2_explore",
+            seed=idx,
+            goal_text="goal",
+            goal_emb=np.ones(1024, dtype=np.float32),
+            vis_tokens=np.zeros((t, 2, 1024), dtype=np.float16),
+            vis_pooled=vp,
+            actions_ng=rng.uniform(0, 1, size=(t, 25)).astype(np.float32),
+            action_mask=np.ones(25, dtype=np.float32),
+            hud_rewards=np.zeros(t, dtype=np.float32),
+            dense_progress=np.linspace(0.0, tp, t, dtype=np.float32),
+            success=0,
+            terminal_progress=tp,
+            gvl_spearman=0.8 if tp > 0 else 0.0,
+        )
+        bank.add(rec)
+
+    vnet = DistributionalValueNet(vis_dim=1024, goal_dim=1024, d_model=64, n_bins=11)
+    trainer = RecapTrainer(_StubS1(), vnet, RecapConfig(value_steps=10, batch_size=8))  # type: ignore[arg-type]
+    trainer.train_value_critic(bank)
+    trainer.relabel_advantages(bank)
+    for ep in bank.episodes[:-1]:
+        assert ep.adv_ids is not None and int((ep.adv_ids == ADV_OPT).sum()) == 0
+    assert bank.episodes[-1].adv_ids is not None and int((bank.episodes[-1].adv_ids == ADV_OPT).sum()) > 0
