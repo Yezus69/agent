@@ -74,6 +74,7 @@ class DualRateAgent:
         self._s2_pad_queue: list[tuple[np.ndarray, np.ndarray]] = []
         self._s2_pad_ts: float = 0.0
         self._prev_vis_pooled: torch.Tensor | None = None
+        self._vis_hist: list[torch.Tensor] = []
         self._prev_action_ng: torch.Tensor = torch.zeros(1, ACTION_DIM, device=s1_model.device_obj, dtype=torch.float32)
         self._queue: list[tuple[np.ndarray, np.ndarray]] = []
         self._s2_system_prompt = build_lumine_system_prompt(spec, self.objective)
@@ -143,6 +144,7 @@ class DualRateAgent:
             self.s2_pad_hits = 0
             self.s1_fallback_ticks = 0
         self._prev_vis_pooled = None
+        self._vis_hist.clear()
         self._prev_action_ng.zero_()
         self._queue.clear()
         self.s1_latencies_ms.clear()
@@ -190,6 +192,12 @@ class DualRateAgent:
                 pooled = vis.float().mean(dim=1)  # (1, 1024)
                 dz = torch.zeros_like(pooled) if self._prev_vis_pooled is None else (pooled - self._prev_vis_pooled)
                 self._prev_vis_pooled = pooled
+                self._vis_hist.append(pooled[0])
+                if len(self._vis_hist) > self.s1.hist_len:
+                    self._vis_hist.pop(0)
+                pad_h = [self._vis_hist[0]] * (self.s1.hist_len - len(self._vis_hist)) + self._vis_hist
+                vh_t = torch.stack(pad_h, dim=0).unsqueeze(0)  # (1, 4, 1024)
+                low_motion = float(dz.norm().item()) < 0.25
 
                 chunk = self.s1.sample_chunk(
                     vis,
@@ -197,6 +205,7 @@ class DualRateAgent:
                     adv_id=ADV_OPT,
                     vis_delta=dz,
                     prev_action=self._prev_action_ng,
+                    vis_hist=vh_t,
                     cfg_scale=self.cfg_scale,
                 )[0].cpu().numpy()
 
@@ -210,6 +219,7 @@ class DualRateAgent:
                         self.btn_labels,
                         cont_dim=self.spec.cont_dim,
                         steps_per_tick=len(sub),
+                        stochastic_low_motion=low_motion,
                     )
                     self._queue.append((cont_k, btn_k))
             cont, btn = self._queue.pop(0)

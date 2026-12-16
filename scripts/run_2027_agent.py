@@ -74,7 +74,7 @@ def _collect_reinflow_batch(
     ep_actions: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(n)]
     ep_infos: list[list[dict[str, Any]]] = [[] for _ in range(n)]
 
-    chains_list, logp_list, vis_list, dz_list, pa_list, v_pred_list = [], [], [], [], [], []
+    chains_list, logp_list, vis_list, vh_list, dz_list, pa_list, v_pred_list = [], [], [], [], [], [], []
     prev_pooled = None
     prev_act_t = torch.zeros((n, ACTION_DIM), device=s1.device_obj, dtype=torch.float32)
     hist_buf: list[torch.Tensor] = []
@@ -93,15 +93,16 @@ def _collect_reinflow_batch(
         with torch.inference_mode():
             v_cur = vnet.expected_value(vh_t, goal_b)  # (N,)
 
-        sample = reinflow.sample_sde(vis, goal_b, mask_t, vis_delta=dz, prev_action=prev_act_t)
+        sample = reinflow.sample_sde(vis, goal_b, mask_t, vis_delta=dz, prev_action=prev_act_t, vis_hist=vh_t)
         final_chunks = sample.chain[:, -1].cpu().numpy()  # (N, 18, 25)
 
         cont_b = np.zeros((n, fleet.spec.cont_dim), dtype=np.float32)
         btn_b = np.zeros((n, fleet.spec.btn_dim), dtype=np.uint8)
         next_pa = np.zeros((n, ACTION_DIM), dtype=np.float32)
         for i in range(n):
+            low_m = float(dz[i].norm().item()) < 0.25
             c, b = unpack_nitrogen_chunk_to_pad(
-                final_chunks[i], btn_labels, cont_dim=fleet.spec.cont_dim, steps_per_tick=steps_per_tick
+                final_chunks[i], btn_labels, cont_dim=fleet.spec.cont_dim, steps_per_tick=steps_per_tick, stochastic_low_motion=low_m
             )
             cont_b[i] = c
             btn_b[i] = b
@@ -111,6 +112,7 @@ def _collect_reinflow_batch(
         chains_list.append(sample.chain.cpu())
         logp_list.append(sample.log_prob.cpu())
         vis_list.append(vis.to(torch.float16).cpu())
+        vh_list.append(vh_t.to(torch.float16).cpu())
         dz_list.append(dz.cpu())
         pa_list.append(prev_act_t.cpu())
         v_pred_list.append(v_cur.cpu())
@@ -127,6 +129,7 @@ def _collect_reinflow_batch(
         "chains": torch.stack(chains_list, dim=0),  # (T, N, K+1, 18, 25)
         "logprobs": torch.stack(logp_list, dim=0),  # (T, N)
         "vis_tokens": torch.stack(vis_list, dim=0),  # (T, N, 256, 1024)
+        "vis_hists": torch.stack(vh_list, dim=0),  # (T, N, 4, 1024)
         "vis_deltas": torch.stack(dz_list, dim=0),  # (T, N, 1024)
         "prev_actions": torch.stack(pa_list, dim=0),  # (T, N, 25)
         "v_preds": torch.stack(v_pred_list, dim=0),  # (T, N)
@@ -155,6 +158,8 @@ def main() -> None:
     ap.add_argument("--max-audits", type=int, default=20)
     ap.add_argument("--max-debriefs", type=int, default=4)
     ap.add_argument("--resume-adapter", type=Path, default=None)
+    ap.add_argument("--load-bank", type=str, default="", help="Comma-separated prior bank.pt paths to continue accumulating")
+    ap.add_argument("--no-freeze-unstick", action="store_true", help="Disable Stage-A universal frozen-screen confirm probe")
     args = ap.parse_args()
 
     out = args.out.resolve()
@@ -183,7 +188,13 @@ def main() -> None:
         s1.load_adapter(args.resume_adapter)
     goal_enc = GoalTextEncoder(device=f"cuda:{args.gpu}")
     vnet = DistributionalValueNet().to(s1.device_obj)
-    bank = ExperienceBank(max_episodes=60)
+    bank = ExperienceBank(max_episodes=80)
+    if args.load_bank:
+        for bp in [x.strip() for x in args.load_bank.split(",") if x.strip()]:
+            p = Path(bp)
+            if p.exists():
+                n_l = bank.load(p)
+                print(f"[BANK] Loaded {n_l} prior episodes from {p}", flush=True)
     recap = RecapTrainer(
         s1,
         vnet,
@@ -214,7 +225,13 @@ def main() -> None:
             s2_client.health()
             try:
                 with make_env("sm64", gpu=args.gpu, max_ticks=s2_ticks) as env:
-                    actor = LumineStreamingActor(s2_client, env.spec, args.objective, ticks_per_query=2)
+                    actor = LumineStreamingActor(
+                        s2_client,
+                        env.spec,
+                        args.objective,
+                        ticks_per_query=2,
+                        explore_freeze_unstick=not args.no_freeze_unstick,
+                    )
                     btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
                     for i in range(args.s2_episodes):
                         seed = args.seed + i
@@ -294,6 +311,7 @@ def main() -> None:
                 s2_client.close()
 
         # ---- Stage B: pi*0.6 RECAP Compilation into 62 Hz NitroGen-S1 ----
+        bank.save(out / "bank.pt")
         v_stats = recap.train_value_critic(bank)
         adv_stats = recap.relabel_advantages(bank)
         p_stats = recap.train_policy_recap(bank)
@@ -378,13 +396,16 @@ def main() -> None:
                         chains_f = batch["chains"].reshape(flat_n, *batch["chains"].shape[2:])[sel].to(s1.device_obj)
                         lp_f = batch["logprobs"].reshape(flat_n)[sel].to(s1.device_obj)
                         vis_f = batch["vis_tokens"].reshape(flat_n, 256, 1024)[sel].to(device=s1.device_obj, dtype=torch.bfloat16)
+                        vh_f = batch["vis_hists"].reshape(flat_n, 4, 1024)[sel].to(device=s1.device_obj, dtype=torch.float32)
                         dz_f = batch["vis_deltas"].reshape(flat_n, 1024)[sel].to(s1.device_obj)
                         pa_f = batch["prev_actions"].reshape(flat_n, ACTION_DIM)[sel].to(s1.device_obj)
                         adv_f = torch.from_numpy(adv_mat.reshape(flat_n))[sel].to(s1.device_obj)
                         g_f = goal_emb_t.unsqueeze(0).expand(keep_n, -1)
                         m_f = batch["mask"].unsqueeze(0).expand(keep_n, -1).to(s1.device_obj)
 
-                        rf_stats = reinflow.update(chains_f, lp_f, adv_f, vis_f, g_f, m_f, vis_deltas=dz_f, prev_actions=pa_f)
+                        rf_stats = reinflow.update(
+                            chains_f, lp_f, adv_f, vis_f, g_f, m_f, vis_deltas=dz_f, prev_actions=pa_f, vis_hists=vh_f
+                        )
                     else:
                         rf_stats = {"pg_loss": 0.0, "kl_anchor": 0.0, "entropy": 0.0, "clip_frac": 0.0, "skipped_low_signal": 1.0}
                     # Keep value critic & stratified RECAP fresh alongside ReinFlow

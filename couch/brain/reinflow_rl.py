@@ -139,6 +139,7 @@ class ReinFlowPolicyOptimizer:
         action_mask: torch.Tensor,
         vis_delta: torch.Tensor | None = None,
         prev_action: torch.Tensor | None = None,
+        vis_hist: torch.Tensor | None = None,
     ) -> ReinFlowStepSample:
         """Roll out K-step stochastic Flow-SDE and return full chain a_0..a_K + exact log-prob."""
         b = vis_tokens.shape[0]
@@ -150,6 +151,7 @@ class ReinFlowPolicyOptimizer:
 
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
             vl_ctx = self.s1.build_vl_context(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action)
+            cond_vec = self.s1.build_cond_vec(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
 
         a = torch.randn((b, ACTION_HORIZON, ACTION_DIM), device=device, dtype=torch.float32)
         chain = [a.clone()]
@@ -161,7 +163,7 @@ class ReinFlowPolicyOptimizer:
             t_norm = torch.full((b,), t_val, device=device, dtype=torch.float32)
             t_disc = torch.full((b,), int(t_val * self.s1.base.num_timestep_buckets), device=device, dtype=torch.long)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                vel, hidden = self.s1.predict_velocity(a.to(torch.bfloat16), t_disc, vl_ctx, return_hidden=True)
+                vel, hidden = self.s1.predict_velocity(a.to(torch.bfloat16), t_disc, vl_ctx, cond_vec=cond_vec, return_hidden=True)
             mean = a + dt * vel.float()
             sigma = self.noise_head(hidden.float(), t_norm)
             eps = torch.randn_like(a)
@@ -185,6 +187,7 @@ class ReinFlowPolicyOptimizer:
         action_mask: torch.Tensor,
         vis_delta: torch.Tensor | None = None,
         prev_action: torch.Tensor | None = None,
+        vis_hist: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact differentiable log pi(a_0..a_K | o, g) + entropy for PPO ratio computation."""
         b = chain.shape[0]
@@ -196,6 +199,7 @@ class ReinFlowPolicyOptimizer:
 
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
             vl_ctx = self.s1.build_vl_context(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action)
+            cond_vec = self.s1.build_cond_vec(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
 
         a0 = chain[:, 0]
         logp = _gaussian_logprob_masked(a0, torch.zeros_like(a0), torch.ones_like(a0), mask3)
@@ -208,7 +212,7 @@ class ReinFlowPolicyOptimizer:
             a_k = chain[:, k]
             a_next = chain[:, k + 1]
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                vel, hidden = self.s1.predict_velocity(a_k.to(torch.bfloat16), t_disc, vl_ctx, return_hidden=True)
+                vel, hidden = self.s1.predict_velocity(a_k.to(torch.bfloat16), t_disc, vl_ctx, cond_vec=cond_vec, return_hidden=True)
             mean = a_k + dt * vel.float()
             sigma = self.noise_head(hidden.float(), t_norm)
             logp = logp + _gaussian_logprob_masked(a_next, mean, sigma, mask3)
@@ -233,6 +237,7 @@ class ReinFlowPolicyOptimizer:
         action_masks: torch.Tensor,
         vis_deltas: torch.Tensor | None = None,
         prev_actions: torch.Tensor | None = None,
+        vis_hists: torch.Tensor | None = None,
     ) -> dict[str, float]:
         """Run clipped ReinFlow PPO/GRPO epochs with KL/L2 trust-region anchor to RECAP prior."""
         n = int(chains.shape[0])
@@ -258,6 +263,7 @@ class ReinFlowPolicyOptimizer:
                     action_masks[idx],
                     vis_delta=None if vis_deltas is None else vis_deltas[idx],
                     prev_action=None if prev_actions is None else prev_actions[idx],
+                    vis_hist=None if vis_hists is None else vis_hists[idx],
                 )
                 # Normalize log-ratio by active dims*K so PPO clip threshold is invariant to action dimensionality
                 denom = (action_masks[idx].sum(dim=-1).clamp(min=1.0) * ACTION_HORIZON * self.cfg.ode_steps).float()

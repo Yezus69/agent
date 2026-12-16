@@ -135,6 +135,57 @@ class ExperienceBank:
             self.episodes = [e for e in self.episodes if e.ep_id != drop.ep_id]
         return rec
 
+    def save(self, path: Path | str) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "source": e.source,
+                "seed": e.seed,
+                "goal_text": e.goal_text,
+                "goal_emb": e.goal_emb,
+                "vis_tokens": e.vis_tokens,
+                "vis_pooled": e.vis_pooled,
+                "actions_ng": e.actions_ng,
+                "action_mask": e.action_mask,
+                "hud_rewards": e.hud_rewards,
+                "dense_progress": e.dense_progress,
+                "success": e.success,
+                "terminal_progress": e.terminal_progress,
+                "gvl_spearman": e.gvl_spearman,
+                "subgoal_embs": e.subgoal_embs,
+            }
+            for e in self.episodes
+        ]
+        torch.save({"episodes": payload}, p)
+        return p
+
+    def load(self, path: Path | str) -> int:
+        data = torch.load(Path(path), map_location="cpu", weights_only=False)
+        n_loaded = 0
+        for d in data.get("episodes", []):
+            self.add(
+                TrajectoryRecord(
+                    ep_id=-1,
+                    source=str(d["source"]),
+                    seed=int(d["seed"]),
+                    goal_text=str(d["goal_text"]),
+                    goal_emb=np.asarray(d["goal_emb"], dtype=np.float32),
+                    vis_tokens=np.asarray(d["vis_tokens"], dtype=np.float16),
+                    vis_pooled=np.asarray(d["vis_pooled"], dtype=np.float16),
+                    actions_ng=np.asarray(d["actions_ng"], dtype=np.float32),
+                    action_mask=np.asarray(d["action_mask"], dtype=np.float32),
+                    hud_rewards=np.asarray(d["hud_rewards"], dtype=np.float32),
+                    dense_progress=np.asarray(d["dense_progress"], dtype=np.float32),
+                    success=int(d.get("success", 0)),
+                    terminal_progress=float(d.get("terminal_progress", 0.0)),
+                    gvl_spearman=float(d.get("gvl_spearman", 0.0)),
+                    subgoal_embs=None if d.get("subgoal_embs") is None else np.asarray(d["subgoal_embs"], dtype=np.float16),
+                )
+            )
+            n_loaded += 1
+        return n_loaded
+
     def make_record_from_rollout(
         self,
         *,
@@ -376,15 +427,17 @@ class RecapTrainer:
                 a_idx = rng.integers(0, len(all_pool), size=n_all_batch)
                 chosen.extend(all_pool[int(k)] for k in a_idx)
 
-            vis_b, dz_b, pa_b, act_b, mask_b, goal_b, adv_b, w_b = [], [], [], [], [], [], [], []
+            vis_b, vh_b, dz_b, pa_b, act_b, mask_b, goal_b, adv_b, w_b = [], [], [], [], [], [], [], [], []
             for ei, t in chosen:
                 ep = bank.episodes[ei]
                 vis_b.append(ep.vis_tokens[t])
+                vh_b.append(self._sample_hist(ep, t))
                 prev_t = max(0, t - 1)
                 dz_b.append(ep.vis_pooled[t].astype(np.float32) - ep.vis_pooled[prev_t].astype(np.float32))
                 pa_b.append(ep.actions_ng[prev_t])
                 act_b.append(chunks_cache[ep.ep_id][t])
                 mask_b.append(ep.action_mask)
+                btn_active = bool(ep.actions_ng[t, 4:].max() > 0.5)
 
                 if float(rng.random()) < self.cfg.uncond_drop_prob:
                     goal_b.append(np.zeros(1024, dtype=np.float32))
@@ -395,11 +448,15 @@ class RecapTrainer:
                     use_sub = (ep.subgoal_embs is not None) and (float(rng.random()) < 0.50)
                     goal_b.append(ep.subgoal_embs[t].astype(np.float32) if use_sub else ep.goal_emb)
                     adv_b.append(a_id)
-                    w_b.append(1.8 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.6))
+                    base_w = 2.0 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.55)
+                    if a_id == ADV_OPT and btn_active:
+                        base_w *= 2.2
+                    w_b.append(base_w)
             if not act_b:
                 continue
 
             vis_t = torch.from_numpy(np.stack(vis_b)).to(device=self.device, dtype=torch.bfloat16)
+            vh_t = torch.from_numpy(np.stack(vh_b)).to(self.device)
             dz_t = torch.from_numpy(np.stack(dz_b)).to(self.device)
             pa_t = torch.from_numpy(np.stack(pa_b)).to(self.device)
             act_t = torch.from_numpy(np.stack(act_b)).to(self.device)
@@ -416,6 +473,7 @@ class RecapTrainer:
                 adv_id=adv_t,
                 vis_delta=dz_t,
                 prev_action=pa_t,
+                vis_hist=vh_t,
                 sample_weights=w_t,
             )
             self.p_opt.zero_grad(set_to_none=True)

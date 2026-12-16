@@ -59,7 +59,8 @@ class ZeroInitLoRALinear(nn.Module):
 
 def inject_nitrogen_lora(model: nn.Module, rank: int = 16, alpha: float = 16.0) -> list[str]:
     replaced: list[str] = []
-    targets = ("to_q", "to_k", "to_v", "0")
+    attn_targets = ("to_q", "to_k", "to_v", "0")
+    ff_targets = ("proj", "2", "proj_out_1", "proj_out_2")
     for container_name in ("vl_self_attention_model", "model"):
         container = getattr(model, container_name, None)
         if container is None:
@@ -68,11 +69,14 @@ def inject_nitrogen_lora(model: nn.Module, rank: int = 16, alpha: float = 16.0) 
             if not mod_name:
                 continue
             parent_name, _, leaf = mod_name.rpartition(".")
-            if leaf not in targets:
-                continue
-            if leaf == "0" and not parent_name.endswith("to_out"):
-                continue
-            if isinstance(mod, nn.Linear) and not isinstance(mod, ZeroInitLoRALinear):
+            keep = False
+            if leaf in attn_targets:
+                if leaf != "0" or parent_name.endswith("to_out"):
+                    keep = True
+            elif container_name == "model" and leaf in ff_targets:
+                if leaf in ("proj_out_1", "proj_out_2") or "ff.net" in mod_name:
+                    keep = True
+            if keep and isinstance(mod, nn.Linear) and not isinstance(mod, ZeroInitLoRALinear):
                 parent = container.get_submodule(parent_name) if parent_name else container
                 setattr(parent, leaf, ZeroInitLoRALinear(mod, rank=rank, alpha=alpha))
                 replaced.append(f"{container_name}.{mod_name}")
@@ -178,6 +182,7 @@ def unpack_nitrogen_chunk_to_pad(
     steps_per_tick: int = 3,
     stick_thresh: float = 0.45,
     invert_y: bool = True,
+    stochastic_low_motion: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Decode first steps_per_tick slice of (18, 25) NitroGen tensor into (cont, btn)."""
     w = action_chunk[: max(1, int(steps_per_tick))]
@@ -196,7 +201,11 @@ def unpack_nitrogen_chunk_to_pad(
 
     rx = float(np.clip(jr[:, 0].mean(), -1.0, 1.0))
     ry = float(np.clip(y_sign * jr[:, 1].mean(), -1.0, 1.0))
-    b_on = bt.mean(axis=0) > 0.5
+    b_prob = bt.max(axis=0)
+    if stochastic_low_motion:
+        b_on = (b_prob > 0.50) | ((b_prob > 0.22) & (np.random.random(b_prob.shape) < b_prob))
+    else:
+        b_on = b_prob > 0.50
 
     # Strict 1-to-1 bijection with pack_pad_to_nitrogen_action so untrained channels never leak
     btn = np.zeros(len(btn_labels), dtype=np.uint8)
@@ -262,20 +271,51 @@ class ConditionedNitroGenS1(nn.Module):
 
         d = int(self.base.hidden_size)  # 1024
         self.d_model = d
+        self.hist_len = 4
         # Zero-init output projections -> bit-identical step-0 NitroGen parity with full-strength gradients!
         self.goal_proj = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d * n_goal_tokens))
         self.adv_embed = nn.Embedding(4, d)
+        self.adv_vl_proj = nn.Linear(d, d)
         self.vel_proj = nn.Sequential(nn.LayerNorm(d + ACTION_DIM), nn.Linear(d + ACTION_DIM, d), nn.SiLU(), nn.Linear(d, d * 2))
-        nn.init.zeros_(self.goal_proj[-1].weight)
-        nn.init.zeros_(self.goal_proj[-1].bias)
-        nn.init.zeros_(self.adv_embed.weight)
-        nn.init.zeros_(self.vel_proj[-1].weight)
-        nn.init.zeros_(self.vel_proj[-1].bias)
+
+        # Direct DiT AdaLN / FiLM conditioning + 4-frame temporal history + residual action head
+        # Non-zero input embeddings + zero-init FINAL projections -> zero saddle points & exact step-0 parity!
+        self.hist_proj = nn.Sequential(
+            nn.LayerNorm(d * 3 + ACTION_DIM),
+            nn.Linear(d * 3 + ACTION_DIM, d),
+            nn.SiLU(),
+            nn.Linear(d, d),
+        )
+        self.goal_cond_mlp = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
+        self.sa_film = nn.Sequential(nn.LayerNorm(d), nn.SiLU(), nn.Linear(d, d * 2))
+        self.out_film = nn.Sequential(nn.LayerNorm(d), nn.SiLU(), nn.Linear(d, d * 2))
+        self.action_res_head = nn.Sequential(nn.LayerNorm(d * 2), nn.Linear(d * 2, d // 2), nn.SiLU(), nn.Linear(d // 2, ACTION_DIM))
+
+        nn.init.normal_(self.adv_embed.weight, mean=0.0, std=0.2)
+        for zero_lin in (
+            self.goal_proj[-1],
+            self.adv_vl_proj,
+            self.vel_proj[-1],
+            self.sa_film[-1],
+            self.out_film[-1],
+            self.action_res_head[-1],
+        ):
+            nn.init.zeros_(zero_lin.weight)
+            nn.init.zeros_(zero_lin.bias)
         self.cond_gate = nn.Parameter(torch.ones(1))
 
-        self.goal_proj.to(self.device_obj)
-        self.adv_embed.to(self.device_obj)
-        self.vel_proj.to(self.device_obj)
+        for mod in (
+            self.goal_proj,
+            self.adv_embed,
+            self.adv_vl_proj,
+            self.vel_proj,
+            self.hist_proj,
+            self.goal_cond_mlp,
+            self.sa_film,
+            self.out_film,
+            self.action_res_head,
+        ):
+            mod.to(self.device_obj)
         self.cond_gate.data = self.cond_gate.data.to(self.device_obj)
 
         self.register_buffer("_emb_id_zero", torch.zeros(1, dtype=torch.long, device=self.device_obj), persistent=False)
@@ -297,6 +337,49 @@ class ConditionedNitroGenS1(nn.Module):
             feats = self.base.vision_encoder(px)["last_hidden_state"]  # (B, 256, 1024)
         return feats
 
+    def _adapter_is_active(self) -> bool:
+        return (
+            float(self.goal_proj[-1].weight.detach().abs().max().item())
+            + float(self.adv_vl_proj.weight.detach().abs().max().item())
+            + float(self.vel_proj[-1].weight.detach().abs().max().item())
+            + float(self.sa_film[-1].weight.detach().abs().max().item())
+            + float(self.out_film[-1].weight.detach().abs().max().item())
+            + float(self.action_res_head[-1].weight.detach().abs().max().item())
+        ) > 1e-7
+
+    def build_cond_vec(
+        self,
+        vis_tokens: torch.Tensor,
+        goal_emb: torch.Tensor | None = None,
+        adv_id: torch.Tensor | None = None,
+        vis_delta: torch.Tensor | None = None,
+        prev_action: torch.Tensor | None = None,
+        vis_hist: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Build 1024-d FiLM/AdaLN conditioning vector from goal, RECAP advantage, 4-frame history & prev action."""
+        if goal_emb is None and adv_id is None and vis_delta is None and vis_hist is None:
+            return None
+        if not self.training and not self._adapter_is_active():
+            return None
+        b = vis_tokens.shape[0]
+        device = vis_tokens.device
+        g = torch.zeros(b, self.d_model, device=device, dtype=torch.float32) if goal_emb is None else goal_emb.float()
+        a_idx = torch.zeros(b, device=device, dtype=torch.long) if adv_id is None else adv_id.long()
+        cur_pool = vis_tokens.float().mean(dim=1)
+        dz = torch.zeros(b, self.d_model, device=device, dtype=torch.float32) if vis_delta is None else vis_delta.float()
+        pa = torch.zeros(b, ACTION_DIM, device=device, dtype=torch.float32) if prev_action is None else prev_action.float()
+        if vis_hist is not None and vis_hist.ndim == 3 and vis_hist.shape[1] >= 2:
+            vh = vis_hist.float()
+            h_mean = vh.mean(dim=1)
+            h_trend = vh[:, -1] - vh[:, 0]
+        else:
+            h_mean = cur_pool
+            h_trend = dz
+        h_feat = self.hist_proj(torch.cat([h_mean, h_trend, dz, pa], dim=-1))
+        g_feat = self.goal_cond_mlp(g)
+        a_feat = self.adv_embed(a_idx)
+        return (g_feat + a_feat + h_feat) * torch.tanh(self.cond_gate).float()
+
     def build_vl_context(
         self,
         vis_tokens: torch.Tensor,
@@ -309,18 +392,11 @@ class ConditionedNitroGenS1(nn.Module):
         b = vis_tokens.shape[0]
         device = vis_tokens.device
         dtype = vis_tokens.dtype
-        # When conditioning projections are all strictly zero (step 0), pass exact 256 tokens for bit-identical NitroGen parity
         gate = torch.tanh(self.cond_gate)
         if goal_emb is None and adv_id is None and vis_delta is None:
             return self.base.vl_self_attention_model(vis_tokens)
-        if not self.training:
-            cond_norm = (
-                float(self.goal_proj[-1].weight.detach().abs().max().item())
-                + float(self.adv_embed.weight.detach().abs().max().item())
-                + float(self.vel_proj[-1].weight.detach().abs().max().item())
-            )
-            if cond_norm == 0.0:
-                return self.base.vl_self_attention_model(vis_tokens)
+        if not self.training and not self._adapter_is_active():
+            return self.base.vl_self_attention_model(vis_tokens)
 
         g = torch.zeros(b, self.d_model, device=device, dtype=torch.float32) if goal_emb is None else goal_emb.float()
         a_idx = torch.zeros(b, device=device, dtype=torch.long) if adv_id is None else adv_id.long()
@@ -328,7 +404,7 @@ class ConditionedNitroGenS1(nn.Module):
         pa = torch.zeros(b, ACTION_DIM, device=device, dtype=torch.float32) if prev_action is None else prev_action.float()
 
         g_tok = self.goal_proj(g).view(b, self.n_goal_tokens, self.d_model)
-        a_tok = self.adv_embed(a_idx).unsqueeze(1)
+        a_tok = self.adv_vl_proj(self.adv_embed(a_idx)).unsqueeze(1)
         v_tok = self.vel_proj(torch.cat([dz, pa], dim=-1)).view(b, 2, self.d_model)
         cond_toks = torch.cat([g_tok, a_tok, v_tok], dim=1) * gate.float()
         full_vl = torch.cat([vis_tokens, cond_toks.to(dtype=dtype)], dim=1)
@@ -340,6 +416,7 @@ class ConditionedNitroGenS1(nn.Module):
         t_discretized: torch.Tensor,
         vl_ctx: torch.Tensor,
         *,
+        cond_vec: torch.Tensor | None = None,
         return_hidden: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         b = noisy_actions.shape[0]
@@ -348,13 +425,25 @@ class ConditionedNitroGenS1(nn.Module):
         if self.base.config.add_pos_embed:
             pos = self.base.position_embedding(self._pos_ids_act).unsqueeze(0).expand(b, -1, -1).to(dtype=sa_embs.dtype)
             sa_embs = sa_embs + pos
+        if cond_vec is not None:
+            sc_in, sh_in = self.sa_film(cond_vec.float()).chunk(2, dim=-1)
+            sa_embs = (sa_embs.float() * (1.0 + sc_in.unsqueeze(1)) + sh_in.unsqueeze(1)).to(dtype=sa_embs.dtype)
         hidden = self.base.model(
             hidden_states=sa_embs,
             encoder_hidden_states=vl_ctx,
             encoder_attention_mask=None,
             timestep=t_discretized,
         )
+        if cond_vec is not None:
+            sc_out, sh_out = self.out_film(cond_vec.float()).chunk(2, dim=-1)
+            hidden = (hidden.float() * (1.0 + sc_out.unsqueeze(1)) + sh_out.unsqueeze(1)).to(dtype=hidden.dtype)
         vel = self.base.action_decoder(hidden, emb_id)
+        if cond_vec is not None:
+            cv_exp = cond_vec.float().unsqueeze(1).expand(-1, hidden.shape[1], -1)
+            vel = vel + self.action_res_head(torch.cat([hidden.float(), cv_exp], dim=-1)).to(dtype=vel.dtype)
+        elif self.training:
+            zeros_cv = torch.zeros_like(hidden.float())
+            vel = vel + self.action_res_head(torch.cat([hidden.float(), zeros_cv], dim=-1)).to(dtype=vel.dtype)
         if return_hidden:
             return vel, hidden
         return vel
@@ -368,19 +457,21 @@ class ConditionedNitroGenS1(nn.Module):
         adv_id: torch.Tensor,
         vis_delta: torch.Tensor | None = None,
         prev_action: torch.Tensor | None = None,
+        vis_hist: torch.Tensor | None = None,
         sample_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b = target_actions.shape[0]
         device = target_actions.device
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
             vl_ctx = self.build_vl_context(vis_tokens, goal_emb=goal_emb, adv_id=adv_id, vis_delta=vis_delta, prev_action=prev_action)
+            cond_vec = self.build_cond_vec(vis_tokens, goal_emb=goal_emb, adv_id=adv_id, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
             noise = torch.randn_like(target_actions)
             t = self.base.sample_time(b, device=device, dtype=target_actions.dtype)
             t_b = t[:, None, None]
             noisy = (1.0 - t_b) * noise + t_b * target_actions
             vel_target = target_actions - noise
             t_disc = (t * self.base.num_timestep_buckets).long()
-            pred_vel = self.predict_velocity(noisy, t_disc, vl_ctx)
+            pred_vel = self.predict_velocity(noisy, t_disc, vl_ctx, cond_vec=cond_vec)
 
         err = F.mse_loss(pred_vel.float(), vel_target.float(), reduction="none") * action_mask.float()
         per_sample = err.sum(dim=(1, 2)) / action_mask.float().sum(dim=(1, 2)).clamp(min=1.0)
@@ -398,21 +489,18 @@ class ConditionedNitroGenS1(nn.Module):
         adv_id: int = ADV_OPT,
         vis_delta: torch.Tensor | None = None,
         prev_action: torch.Tensor | None = None,
+        vis_hist: torch.Tensor | None = None,
         cfg_scale: float = 1.5,
         ode_steps: int | None = None,
         initial_noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Fast VL-hoisted 4-step Flow ODE sampling with optional Classifier-Free Advantage & Goal Guidance."""
+        """Fast VL-hoisted 4-step Flow ODE sampling with direct FiLM + Classifier-Free Advantage & Goal Guidance."""
         b = vis_tokens.shape[0]
         device = vis_tokens.device
         steps = int(ode_steps or self.ode_steps)
         dt = 1.0 / float(steps)
 
-        cond_active = (
-            float(self.goal_proj[-1].weight.detach().abs().max().item())
-            + float(self.adv_embed.weight.detach().abs().max().item())
-            + float(self.vel_proj[-1].weight.detach().abs().max().item())
-        ) > 1e-6
+        cond_active = self._adapter_is_active()
         use_cfg = (goal_emb is not None) and (cfg_scale > 1.0) and cond_active
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
             if use_cfg:
@@ -421,9 +509,13 @@ class ConditionedNitroGenS1(nn.Module):
                 vl_cond = self.build_vl_context(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action)
                 vl_uncond = self.build_vl_context(vis_tokens, goal_emb=torch.zeros_like(goal_emb), adv_id=adv_u, vis_delta=vis_delta, prev_action=prev_action)
                 vl_cat = torch.cat([vl_uncond, vl_cond], dim=0)
+                cv_cond = self.build_cond_vec(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
+                cv_uncond = self.build_cond_vec(vis_tokens, goal_emb=torch.zeros_like(goal_emb), adv_id=adv_u, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
+                cv_cat = None if (cv_cond is None or cv_uncond is None) else torch.cat([cv_uncond, cv_cond], dim=0)
             else:
                 adv_t = torch.full((b,), int(adv_id), device=device, dtype=torch.long) if goal_emb is not None else None
                 vl_single = self.build_vl_context(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action)
+                cv_single = self.build_cond_vec(vis_tokens, goal_emb=goal_emb, adv_id=adv_t, vis_delta=vis_delta, prev_action=prev_action, vis_hist=vis_hist)
 
             actions = (
                 initial_noise.to(device=device, dtype=torch.bfloat16).clone()
@@ -434,12 +526,12 @@ class ConditionedNitroGenS1(nn.Module):
                 t_disc_val = int((i / float(steps)) * self.base.num_timestep_buckets)
                 if use_cfg:
                     t_disc = torch.full((2 * b,), t_disc_val, device=device, dtype=torch.long)
-                    vel_both = self.predict_velocity(torch.cat([actions, actions], dim=0), t_disc, vl_cat)
+                    vel_both = self.predict_velocity(torch.cat([actions, actions], dim=0), t_disc, vl_cat, cond_vec=cv_cat)
                     v_u, v_c = vel_both.chunk(2, dim=0)
                     vel = v_u + cfg_scale * (v_c - v_u)
                 else:
                     t_disc = torch.full((b,), t_disc_val, device=device, dtype=torch.long)
-                    vel = self.predict_velocity(actions, t_disc, vl_single)
+                    vel = self.predict_velocity(actions, t_disc, vl_single, cond_vec=cv_single)
                 actions = actions + dt * vel
         return actions.float()
 

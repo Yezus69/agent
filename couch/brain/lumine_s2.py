@@ -133,7 +133,7 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
         "C_RIGHT": ("right",),
         "C_DOWN": ("down", "v"),
         "C_UP": ("up",),
-        "R": ("r", "tab", "rmb"),
+        "R": ("r",),
         "START": ("esc",),
     }
     for idx, name in enumerate(labels):
@@ -148,24 +148,34 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
 
 def format_keybind_guide(spec: EnvSpec, bindings: dict[str, tuple[str, ...]] | None = None) -> str:
     bmap = bindings or default_kbm_bindings_for_spec(spec)
+    semantic_names = {
+        "A": "Jump / Confirm / Advance Text Box",
+        "B": "Attack / Grab / Throw / Interact / Skip Text",
+        "Z": "Crouch / Ground-Pound / Secondary Trigger",
+        "C_LEFT": "Camera Turn Left",
+        "C_RIGHT": "Camera Turn Right",
+        "C_DOWN": "Camera Pull Back",
+        "C_UP": "Camera Look / First-Person",
+        "R": "Toggle Camera Zoom (avoid unless stuck)",
+        "START": "Pause Menu",
+    }
     lines = [
-        "IMPORTANT KEYBOARD-TO-GAMEPAD NOTE:",
-        "- Whenever on-screen prompts say 'Press A' or 'Press B', NEVER press keyboard letter A (which strafes left) or B.",
-        "- Use Space or Enter for gamepad A (jump, confirm menus, advance dialogue — release and tap again for each page).",
-        "- Use LB, E, or F for gamepad B (punch/attack, grab/throw, read signs, advance dialogue).",
-        "Movement:",
+        "STRICT PC KEYBOARD & MOUSE CONTROLS (NEVER press keyboard letter A to confirm — letter A only strafes left!):",
         "- Move forward: W",
         "- Move backward: S",
-        "- Move left: A",
-        "- Move right: D",
+        "- Strafe left: A",
+        "- Strafe right: D",
         "- Walk slowly / tiptoe (hold): Shift",
         "- Rotate camera left / right: move mouse left (dx<0) / right (dx>0), or Left / Right arrow keys",
         "- Pull camera back: move mouse down (dy>0) or Down arrow key",
+        "CRITICAL DIALOGUE RULE: Text boxes NEVER auto-advance. Whenever a text box or menu prompt is on screen, "
+        "immediately tap Space or LB (release between taps) every turn until it disappears.",
         "Actions:",
     ]
     for name in spec.action_labels[spec.cont_dim :]:
         keys = ", ".join(k.upper() if len(k) == 1 else k.title() for k in bmap.get(name, ()))
-        lines.append(f"- {name}: {keys}")
+        desc = semantic_names.get(name.upper(), name)
+        lines.append(f"- {desc}: {keys}")
     return "\n".join(lines)
 
 
@@ -452,11 +462,13 @@ class LumineStreamingActor:
         ticks_per_query: int = 2,
         episodic_notes: Sequence[str] = (),
         bindings: dict[str, tuple[str, ...]] | None = None,
+        explore_freeze_unstick: bool = False,
     ) -> None:
         self.client = client
         self.spec = spec
         self.objective = objective
         self.ticks_per_query = max(1, int(ticks_per_query))
+        self.explore_freeze_unstick = bool(explore_freeze_unstick)
         self.mapper = KbmToPadMapper(spec, bindings=bindings)
         self.system_prompt = build_lumine_system_prompt(
             spec,
@@ -471,6 +483,8 @@ class LumineStreamingActor:
         self.latencies_ms: list[float] = []
         self.errors: list[str] = []
         self._tick = 0
+        self._prev_frame: np.ndarray | None = None
+        self._frozen_ticks = 0
 
     def reset_episode(self, *, episodic_notes: Sequence[str] | None = None, objective: str | None = None) -> None:
         if objective is not None:
@@ -491,12 +505,19 @@ class LumineStreamingActor:
         self.latencies_ms.clear()
         self.errors.clear()
         self._tick = 0
+        self._prev_frame = None
+        self._frozen_ticks = 0
 
     @property
     def latest_intent(self) -> str:
         return self.thoughts[-1][1] if self.thoughts else self.objective
 
     def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._prev_frame is not None:
+            mad = float(np.abs(frame_rgb.astype(np.int16) - self._prev_frame.astype(np.int16)).mean())
+            self._frozen_ticks = (self._frozen_ticks + 1) if mad < 1.8 else 0
+        self._prev_frame = frame_rgb.copy()
+
         if not self._queue:
             out = self.client.step(frame_rgb, self.system_prompt)
             self.latencies_ms.append(out.latency_ms)
@@ -507,7 +528,19 @@ class LumineStreamingActor:
             self._queue.extend(self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query))
         self.tick_intents.append(self.latest_intent)
         self._tick += 1
-        return self._queue.pop(0)
+        cont, btn = self._queue.pop(0)
+
+        # Training-only universal frozen-screen exploration probe (H1/H3/H6): when raw pixels stay frozen >=0.8s
+        # with no progress (e.g., modal text/menu waiting for confirm), pulse primary confirm button cleanly.
+        # Compiled into neural S1 weights via RECAP and strictly OFF in sealed evaluation.
+        if self.explore_freeze_unstick and self._frozen_ticks >= 8 and self.spec.btn_dim > 0:
+            if (self._frozen_ticks % 2) == 0:
+                btn = btn.copy()
+                btn[0] = 1
+            else:
+                btn = btn.copy()
+                btn[0] = 0
+        return cont, btn
 
 
 @dataclass
