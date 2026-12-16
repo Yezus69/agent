@@ -522,9 +522,7 @@ class TacticalDirector:
             "- ANTI-STALL RULE: If the 4 frames show the character still facing the same locked/star door, railing, wall, "
             "moat water, or dead-end trench despite your previous directive, NEVER repeat the same direction — command a "
             "sharp turn/escape (e.g. walk away onto open higher ground or try a different unmarked door)!\n\n"
-            "Look at these 4 chronological frames spanning the last ~12 seconds (top-left: ~12s ago -> top-right: ~5s ago -> "
-            "bottom-left: ~1.5s ago -> bottom-right: NOW). If the character has made no real forward/upward progress over 12 seconds, "
-            "immediately abandon the stuck wall/pit/path and command a decisive new escape direction! "
+            "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right). "
             "Give ONE concrete immediate movement/action directive (<=22 words) using explicit PC keys (W/S/A/D, Space/LB, mouse left/right) "
             "that advances decisively toward the next milestone without backtracking.\n"
             'Return JSON only: {"location": str, "directive": str}'
@@ -571,7 +569,7 @@ class LumineStreamingActor:
         bindings: dict[str, tuple[str, ...]] | None = None,
         explore_freeze_unstick: bool = False,
         director: TacticalDirector | None = None,
-        director_interval_ticks: int = 20,
+        director_interval_ticks: int = 30,
     ) -> None:
         self.client = client
         self.spec = spec
@@ -685,7 +683,7 @@ class LumineStreamingActor:
                 ]
             elif self._recent_frames:
                 nf = len(self._recent_frames)
-                dir_snaps = [self._recent_frames[i] for i in (max(0, nf - 25), max(0, nf - 11), max(0, nf - 4), nf - 1)]
+                dir_snaps = [self._recent_frames[i] for i in (max(0, nf - 7), max(0, nf - 5), max(0, nf - 3), nf - 1)]
             else:
                 dir_snaps = [frame_rgb]
             d = self.director.direct(

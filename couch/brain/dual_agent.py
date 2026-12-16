@@ -38,7 +38,7 @@ class DualRateAgent:
         s2_client: LumineS2Client | None = None,
         s2_intent_fn: Callable[[np.ndarray], str] | None = None,
         director: TacticalDirector | None = None,
-        director_interval_s: float = 2.0,
+        director_interval_s: float = 3.0,
         mode: str = "dual_async",  # "dual_async" | "dual_fused" | "s1_only"
         cfg_scale: float = 1.5,
         steps_per_tick: int = 3,
@@ -133,9 +133,9 @@ class DualRateAgent:
                         self._dir_frames[-1].copy(),
                     ]
                 elif self._dir_frames:
-                    # Multi-scale chronological context: ~12s ago, ~5s ago, ~1.5s ago, NOW (sampled every 5 ticks = 0.5s)
+                    # Short 3s window (every 5 ticks = 0.5s) avoids stale false-stall moat turns on approach paths
                     nf = len(self._dir_frames)
-                    idxs = [max(0, nf - 25), max(0, nf - 11), max(0, nf - 4), nf - 1]
+                    idxs = [max(0, nf - 7), max(0, nf - 5), max(0, nf - 3), nf - 1]
                     snaps = [self._dir_frames[i].copy() for i in idxs]
                 else:
                     snaps = []
