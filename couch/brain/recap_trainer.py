@@ -391,7 +391,7 @@ class RecapTrainer:
                 running_max = np.maximum.accumulate(prog)
                 look = min(40, max(4, ep.num_ticks // 20))
                 future_prog = np.concatenate([prog[look:], np.full(look, prog[-1], dtype=np.float32)])
-                retreating = (prog < running_max - 0.04) | (future_prog < prog - 0.04)
+                retreating = (prog < running_max - 0.08) | (future_prog < prog - 0.08)
                 ids[(stagnant | retreating) & (ids == ADV_OPT)] = ADV_NEG
             ep.adv_ids = ids
             opt_cnt += int((ids == ADV_OPT).sum())

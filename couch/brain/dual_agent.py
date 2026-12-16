@@ -43,9 +43,9 @@ class DualRateAgent:
         cfg_scale: float = 1.5,
         steps_per_tick: int = 3,
         exec_steps: int = 1,
-        s2_min_interval_s: float = 0.20,
-        s2_ticks_per_query: int = 2,
-        s2_proposal_ttl_s: float = 0.35,
+        s2_min_interval_s: float = 0.10,
+        s2_ticks_per_query: int = 3,
+        s2_proposal_ttl_s: float = 0.40,
         explore_freeze_unstick: bool = False,
         episodic_notes: tuple[str, ...] = (),
     ) -> None:
@@ -80,6 +80,7 @@ class DualRateAgent:
 
         self._latest_frame: np.ndarray | None = None
         self._dir_frames: list[np.ndarray] = []
+        self._dir_pre_trans: list[np.ndarray] = []
         self._dir_tick: int = 0
         self._dir_in_fade: bool = False
         self._dir_urgent: bool = False
@@ -120,7 +121,18 @@ class DualRateAgent:
                     self._dir_urgent = False
                 just_tr = urgent or (self._dir_post_trans > 0)
                 tr_cnt = self._dir_trans_count
-                snaps = [f.copy() for f in self._dir_frames]
+                if just_tr and self._dir_pre_trans and self._dir_frames:
+                    snaps = [f.copy() for f in self._dir_pre_trans[-2:]] + [
+                        self._dir_frames[max(0, len(self._dir_frames) - 10)].copy(),
+                        self._dir_frames[-1].copy(),
+                    ]
+                elif self._dir_frames:
+                    # Multi-scale chronological context: ~12s ago, ~5s ago, ~1.5s ago, NOW (sampled every 5 ticks = 0.5s)
+                    nf = len(self._dir_frames)
+                    idxs = [max(0, nf - 25), max(0, nf - 11), max(0, nf - 4), nf - 1]
+                    snaps = [self._dir_frames[i].copy() for i in idxs]
+                else:
+                    snaps = []
                 prev_d = self._active_directive
                 cur_tick = self._dir_tick
                 notes = list(self._episodic_notes)
@@ -216,6 +228,7 @@ class DualRateAgent:
         with self._lock:
             self._latest_frame = None
             self._dir_frames.clear()
+            self._dir_pre_trans.clear()
             self._dir_tick = 0
             self._dir_in_fade = False
             self._dir_urgent = False
@@ -279,12 +292,13 @@ class DualRateAgent:
                     self._dir_urgent = True
                     self._dir_trans_count += 1
                     self._dir_post_trans = 60
-                    self._dir_frames = self._dir_frames[-2:] + [frame_rgb]
+                    self._dir_pre_trans = list(self._dir_frames[-2:])
+                    self._dir_frames.append(frame_rgb)
                 if self._dir_post_trans > 0:
                     self._dir_post_trans -= 1
-                if (self._dir_tick % 6) == 0 and luma >= 25.0:
+                if (self._dir_tick % 5) == 0 and luma >= 25.0:
                     self._dir_frames.append(frame_rgb)
-                    if len(self._dir_frames) > 4:
+                    if len(self._dir_frames) > 30:
                         self._dir_frames.pop(0)
                 self._dir_tick += 1
                 goal_emb = self._current_goal_emb

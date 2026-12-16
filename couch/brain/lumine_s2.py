@@ -522,7 +522,9 @@ class TacticalDirector:
             "- ANTI-STALL RULE: If the 4 frames show the character still facing the same locked/star door, railing, wall, "
             "moat water, or dead-end trench despite your previous directive, NEVER repeat the same direction — command a "
             "sharp turn/escape (e.g. walk away onto open higher ground or try a different unmarked door)!\n\n"
-            "Look at these 4 chronological frames (top-left -> top-right -> bottom-left -> bottom-right). "
+            "Look at these 4 chronological frames spanning the last ~12 seconds (top-left: ~12s ago -> top-right: ~5s ago -> "
+            "bottom-left: ~1.5s ago -> bottom-right: NOW). If the character has made no real forward/upward progress over 12 seconds, "
+            "immediately abandon the stuck wall/pit/path and command a decisive new escape direction! "
             "Give ONE concrete immediate movement/action directive (<=22 words) using explicit PC keys (W/S/A/D, Space/LB, mouse left/right) "
             "that advances decisively toward the next milestone without backtracking.\n"
             'Return JSON only: {"location": str, "directive": str}'
@@ -596,6 +598,7 @@ class LumineStreamingActor:
         self._prev_frame: np.ndarray | None = None
         self._frozen_ticks = 0
         self._recent_frames: list[np.ndarray] = []
+        self._pre_trans_frames: list[np.ndarray] = []
         self._active_directive: str = ""
         self._pending_directive: str = ""
         self._in_fade: bool = False
@@ -628,6 +631,7 @@ class LumineStreamingActor:
         self._prev_frame = None
         self._frozen_ticks = 0
         self._recent_frames.clear()
+        self._pre_trans_frames.clear()
         self._active_directive = ""
         self._pending_directive = ""
         self._in_fade = False
@@ -658,23 +662,34 @@ class LumineStreamingActor:
             self._transition_trigger = True
             self._transition_count += 1
             self._post_trans_ticks = 60
-            self._recent_frames = self._recent_frames[-2:] + [frame_rgb.copy()]
+            self._pre_trans_frames = list(self._recent_frames[-2:])
+            self._recent_frames.append(frame_rgb.copy())
             self._queue.clear()
 
         if self._post_trans_ticks > 0:
             self._post_trans_ticks -= 1
 
-        if (self._tick % 6) == 0 and luma >= 25.0:
+        if (self._tick % 5) == 0 and luma >= 25.0:
             self._recent_frames.append(frame_rgb.copy())
-            if len(self._recent_frames) > 4:
+            if len(self._recent_frames) > 30:
                 self._recent_frames.pop(0)
 
         need_dir = (self._tick % self.director_interval_ticks) == 0 or self._transition_trigger
         if self.director is not None and need_dir and luma >= 25.0:
             just_tr = self._transition_trigger or (self._post_trans_ticks > 0)
             self._transition_trigger = False
+            if just_tr and self._pre_trans_frames and self._recent_frames:
+                dir_snaps = list(self._pre_trans_frames[-2:]) + [
+                    self._recent_frames[max(0, len(self._recent_frames) - 10)],
+                    self._recent_frames[-1],
+                ]
+            elif self._recent_frames:
+                nf = len(self._recent_frames)
+                dir_snaps = [self._recent_frames[i] for i in (max(0, nf - 25), max(0, nf - 11), max(0, nf - 4), nf - 1)]
+            else:
+                dir_snaps = [frame_rgb]
             d = self.director.direct(
-                self._recent_frames or [frame_rgb],
+                dir_snaps,
                 self.objective,
                 self.spec.brief,
                 episodic_notes=self._episodic_notes,

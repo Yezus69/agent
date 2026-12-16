@@ -82,15 +82,17 @@ class ReinFlowStepSample:
 class ReinFlowConfig:
     ode_steps: int = 4
     clip_eps: float = 0.20
-    kl_beta: float = 0.05
+    kl_beta: float = 0.08
     ent_beta: float = 0.005
-    lr: float = 3e-5
-    noise_lr: float = 1e-4
-    ppo_epochs: int = 3
-    minibatch_size: int = 16
+    lr: float = 1.5e-5
+    noise_lr: float = 5e-5
+    ppo_epochs: int = 2
+    minibatch_size: int = 32
     grad_clip: float = 1.0
     sigma_min: float = 0.03
     sigma_max: float = 0.20
+    target_clip: float = 0.14
+    target_approx_kl: float = 0.03
 
 
 class ReinFlowPolicyOptimizer:
@@ -249,8 +251,10 @@ class ReinFlowPolicyOptimizer:
         self.s1.base.eval()
         self.noise_head.train()
         pg_losses, kl_losses, ents, clips = [], [], [], []
+        early_stopped = False
 
         for _ in range(self.cfg.ppo_epochs):
+            epoch_clips, epoch_kls = [], []
             perm = torch.randperm(n, device=self.device)
             for s in range(0, n, self.cfg.minibatch_size):
                 idx = perm[s : s + self.cfg.minibatch_size]
@@ -285,10 +289,20 @@ class ReinFlowPolicyOptimizer:
                 )
                 self.opt.step()
 
+                c_val = float(((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().item())
+                approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
                 pg_losses.append(float(pg_loss.item()))
                 kl_losses.append(float(kl_loss.item()))
                 ents.append(float(ent_mean.item()))
-                clips.append(float(((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().item()))
+                clips.append(c_val)
+                epoch_clips.append(c_val)
+                epoch_kls.append(approx_kl)
+                if approx_kl > self.cfg.target_approx_kl:
+                    early_stopped = True
+                    break
+            if early_stopped or (epoch_clips and float(np.mean(epoch_clips)) > self.cfg.target_clip):
+                early_stopped = True
+                break
 
         self.s1.eval()
         self.noise_head.eval()
@@ -297,4 +311,5 @@ class ReinFlowPolicyOptimizer:
             "kl_anchor": float(np.mean(kl_losses)) if kl_losses else 0.0,
             "entropy": float(np.mean(ents)) if ents else 0.0,
             "clip_frac": float(np.mean(clips)) if clips else 0.0,
+            "early_stopped": 1.0 if early_stopped else 0.0,
         }

@@ -510,6 +510,7 @@ def main() -> None:
                     if round_metric > best_rf_metric and ep_max >= 0.20:
                         best_rf_metric = round_metric
                         s1.save_adapter(out / "best_rf_s1.pt", meta={"round": r, "rf_stats": rf_stats, "mean_prog": float(np.mean(round_progs)), "speed_metric": round_metric})
+                        reinflow.refresh_kl_anchor()
                     torch.save(vnet.state_dict(), out / "vnet.pt")
                     _log({
                         "stage": "reinflow",
