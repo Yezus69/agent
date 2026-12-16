@@ -66,13 +66,7 @@ class DomainFleet:
             raise ValueError("n must be >= 1")
         self.domain = domain
         self.n = int(n)
-        if domain == "arm3d":
-            from couch.adapter.arm3d import Arm3dFleet
-            self._impl = Arm3dFleet(self.n, **kwargs)
-        elif domain == "panda_dyn":
-            from couch.adapter.panda_dyn import PandaDynFleet
-            self._impl = PandaDynFleet(self.n, **kwargs)
-        elif domain == "sm64":
+        if domain == "sm64":
             from couch.adapter.sm64_unified import Sm64Fleet
             self._impl = Sm64Fleet(self.n, **kwargs)
         else:
@@ -108,16 +102,6 @@ class DomainFleet:
 
 
 def make_env(domain: str, **kwargs) -> DomainEnv:
-    if domain == "arm3d":
-        from couch.adapter.arm3d import Arm3dEnv
-        return Arm3dEnv(**kwargs)
-    if domain == "panda_dyn":
-        realtime = kwargs.pop("realtime", False)
-        if realtime:
-            from couch.adapter.panda_dyn import PandaDynRealtimeEnv
-            return PandaDynRealtimeEnv(**kwargs)
-        from couch.adapter.panda_dyn import PandaDynEnv
-        return PandaDynEnv(**kwargs)
     if domain == "sm64":
         realtime = kwargs.pop("realtime", False)
         if realtime:
