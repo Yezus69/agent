@@ -189,8 +189,9 @@ def main() -> None:
         RecapConfig(
             value_steps=args.recap_value_steps,
             policy_steps=args.recap_policy_steps,
-            batch_size=16,
-            policy_lr=1.5e-4,
+            batch_size=24,
+            policy_lr=3e-4,
+            opt_sample_frac=0.50,
         ),
     )
 
@@ -341,32 +342,34 @@ def main() -> None:
                             make_contact_sheet([ep_frames[j][k] for k in s_idxs], [f"#{m+1} t={k}" for m, k in enumerate(s_idxs)], sheet, cols=4)
                             best_ref_sheet = sheet
 
-                    # Hybrid advantage: 50% dense per-step V_phi advantage + 50% group-relative (GRPO) episode return
+                    # Gate ReinFlow PPO/GRPO strictly on real progress differentiation so sandpit noise never collapses policy
                     ep_scores = np.asarray(round_progs, dtype=np.float32)
-                    ep_std = float(ep_scores.std())
-                    if ep_std > 1e-4:
+                    ep_max = float(ep_scores.max()) if ep_scores.size else 0.0
+                    ep_std = float(ep_scores.std()) if ep_scores.size else 0.0
+                    if ep_max >= 0.20 and ep_std >= 0.05:
                         grpo_ep = (ep_scores - float(ep_scores.mean())) / ep_std
                         for j in range(n):
                             adv_mat[:, j] = 0.5 * adv_mat[:, j] + 0.5 * grpo_ep[j]
 
-                    # Subsample up to 384 transitions for fast ReinFlow PPO/GRPO epoch on RTX 4090
-                    flat_n = t_len * n
-                    keep_n = min(flat_n, 384)
-                    sel = torch.randperm(flat_n)[:keep_n]
-                    chains_f = batch["chains"].reshape(flat_n, *batch["chains"].shape[2:])[sel].to(s1.device_obj)
-                    lp_f = batch["logprobs"].reshape(flat_n)[sel].to(s1.device_obj)
-                    vis_f = batch["vis_tokens"].reshape(flat_n, 256, 1024)[sel].to(device=s1.device_obj, dtype=torch.bfloat16)
-                    dz_f = batch["vis_deltas"].reshape(flat_n, 1024)[sel].to(s1.device_obj)
-                    pa_f = batch["prev_actions"].reshape(flat_n, ACTION_DIM)[sel].to(s1.device_obj)
-                    adv_f = torch.from_numpy(adv_mat.reshape(flat_n))[sel].to(s1.device_obj)
-                    g_f = goal_emb_t.unsqueeze(0).expand(keep_n, -1)
-                    m_f = batch["mask"].unsqueeze(0).expand(keep_n, -1).to(s1.device_obj)
+                        flat_n = t_len * n
+                        keep_n = min(flat_n, 384)
+                        sel = torch.randperm(flat_n)[:keep_n]
+                        chains_f = batch["chains"].reshape(flat_n, *batch["chains"].shape[2:])[sel].to(s1.device_obj)
+                        lp_f = batch["logprobs"].reshape(flat_n)[sel].to(s1.device_obj)
+                        vis_f = batch["vis_tokens"].reshape(flat_n, 256, 1024)[sel].to(device=s1.device_obj, dtype=torch.bfloat16)
+                        dz_f = batch["vis_deltas"].reshape(flat_n, 1024)[sel].to(s1.device_obj)
+                        pa_f = batch["prev_actions"].reshape(flat_n, ACTION_DIM)[sel].to(s1.device_obj)
+                        adv_f = torch.from_numpy(adv_mat.reshape(flat_n))[sel].to(s1.device_obj)
+                        g_f = goal_emb_t.unsqueeze(0).expand(keep_n, -1)
+                        m_f = batch["mask"].unsqueeze(0).expand(keep_n, -1).to(s1.device_obj)
 
-                    rf_stats = reinflow.update(chains_f, lp_f, adv_f, vis_f, g_f, m_f, vis_deltas=dz_f, prev_actions=pa_f)
-                    # Keep value critic & RECAP bank fresh alongside ReinFlow
+                        rf_stats = reinflow.update(chains_f, lp_f, adv_f, vis_f, g_f, m_f, vis_deltas=dz_f, prev_actions=pa_f)
+                    else:
+                        rf_stats = {"pg_loss": 0.0, "kl_anchor": 0.0, "entropy": 0.0, "clip_frac": 0.0, "skipped_low_signal": 1.0}
+                    # Keep value critic & stratified RECAP fresh alongside ReinFlow
                     v_r = recap.train_value_critic(bank, steps=60)
                     recap.relabel_advantages(bank)
-                    p_r = recap.train_policy_recap(bank, steps=60)
+                    p_r = recap.train_policy_recap(bank, steps=120)
                     s1.save_adapter(out / "latest_s1.pt", meta={"round": r, "rf_stats": rf_stats, "mean_prog": float(np.mean(round_progs))})
                     torch.save(vnet.state_dict(), out / "vnet.pt")
                     _log({

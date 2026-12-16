@@ -513,11 +513,12 @@ class EpisodicReflector:
         prompt = (
             "You are analyzing a chronological gameplay contact sheet from one attempt.\n"
             f"Objective: {objective}\n"
+            f"Game manual excerpt (ground truth rules — NEVER invent mechanics not in this manual):\n{brief[:1000]}\n"
             f"HUD/outcome summary: {hud_summary or 'none'}\n"
             f"Agent thoughts during attempt:\n{thoughts_txt}\n"
             f"Prior lessons:\n{chr(10).join('- ' + n for n in self.notes) or '(none)'}\n\n"
-            "Look carefully at where the agent succeeded, stalled, fell, or died in the frames. "
-            "Respond with JSON only: {\"lesson\": \"one concise actionable spatial/tactical adjustment for the next attempt (<=30 words)\", "
+            "Look carefully at where the agent succeeded, stalled, backtracked through an entrance, fell, or died. "
+            "Respond with JSON only: {\"lesson\": \"one concise actionable spatial/tactical adjustment grounded in the manual (<=30 words)\", "
             "\"next_subgoal\": \"short concrete next visual subgoal (<=15 words)\"}."
         )
         payload = {

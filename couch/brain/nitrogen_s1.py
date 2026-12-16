@@ -261,11 +261,16 @@ class ConditionedNitroGenS1(nn.Module):
 
         d = int(self.base.hidden_size)  # 1024
         self.d_model = d
-        # Zero-init residual conditioning adapters (step 0 => strictly 0 contribution => exact prior parity!)
+        # Zero-init output projections -> bit-identical step-0 NitroGen parity with full-strength gradients!
         self.goal_proj = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d * n_goal_tokens))
         self.adv_embed = nn.Embedding(4, d)
         self.vel_proj = nn.Sequential(nn.LayerNorm(d + ACTION_DIM), nn.Linear(d + ACTION_DIM, d), nn.SiLU(), nn.Linear(d, d * 2))
-        self.cond_gate = nn.Parameter(torch.zeros(1))  # 0.0 at init -> exact step-0 NitroGen parity!
+        nn.init.zeros_(self.goal_proj[-1].weight)
+        nn.init.zeros_(self.goal_proj[-1].bias)
+        nn.init.zeros_(self.adv_embed.weight)
+        nn.init.zeros_(self.vel_proj[-1].weight)
+        nn.init.zeros_(self.vel_proj[-1].bias)
+        self.cond_gate = nn.Parameter(torch.ones(1))
 
         self.goal_proj.to(self.device_obj)
         self.adv_embed.to(self.device_obj)
@@ -303,12 +308,18 @@ class ConditionedNitroGenS1(nn.Module):
         b = vis_tokens.shape[0]
         device = vis_tokens.device
         dtype = vis_tokens.dtype
-        # When cond_gate == 0 and no conditioning requested, pass exact 256 tokens (bit-identical to base NitroGen!)
+        # When conditioning projections are all strictly zero (step 0), pass exact 256 tokens for bit-identical NitroGen parity
         gate = torch.tanh(self.cond_gate)
         if goal_emb is None and adv_id is None and vis_delta is None:
             return self.base.vl_self_attention_model(vis_tokens)
-        if float(gate.detach().abs().item()) == 0.0 and not self.training:
-            return self.base.vl_self_attention_model(vis_tokens)
+        if not self.training:
+            cond_norm = (
+                float(self.goal_proj[-1].weight.detach().abs().max().item())
+                + float(self.adv_embed.weight.detach().abs().max().item())
+                + float(self.vel_proj[-1].weight.detach().abs().max().item())
+            )
+            if cond_norm == 0.0:
+                return self.base.vl_self_attention_model(vis_tokens)
 
         g = torch.zeros(b, self.d_model, device=device, dtype=torch.float32) if goal_emb is None else goal_emb.float()
         a_idx = torch.zeros(b, device=device, dtype=torch.long) if adv_id is None else adv_id.long()
@@ -396,7 +407,12 @@ class ConditionedNitroGenS1(nn.Module):
         steps = int(ode_steps or self.ode_steps)
         dt = 1.0 / float(steps)
 
-        use_cfg = (goal_emb is not None) and (cfg_scale > 1.0) and (float(self.cond_gate.detach().abs().item()) > 1e-6)
+        cond_active = (
+            float(self.goal_proj[-1].weight.detach().abs().max().item())
+            + float(self.adv_embed.weight.detach().abs().max().item())
+            + float(self.vel_proj[-1].weight.detach().abs().max().item())
+        ) > 1e-6
+        use_cfg = (goal_emb is not None) and (cfg_scale > 1.0) and cond_active
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
             if use_cfg:
                 adv_t = torch.full((b,), int(adv_id), device=device, dtype=torch.long)

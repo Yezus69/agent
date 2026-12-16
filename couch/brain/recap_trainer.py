@@ -174,13 +174,14 @@ class ExperienceBank:
 
 @dataclass
 class RecapConfig:
-    value_steps: int = 200
-    policy_steps: int = 400
+    value_steps: int = 300
+    policy_steps: int = 1800
     batch_size: int = 24
     value_lr: float = 3e-4
-    policy_lr: float = 1e-4
-    uncond_drop_prob: float = 0.20
+    policy_lr: float = 3e-4
+    uncond_drop_prob: float = 0.15
     opt_quantile: float = 0.75
+    opt_sample_frac: float = 0.50
     steps_per_tick: int = 3
     grad_clip: float = 1.0
     hist_len: int = 4
@@ -292,28 +293,45 @@ class RecapTrainer:
         n_steps = int(steps or self.cfg.policy_steps)
         rng = np.random.default_rng()
 
-        # Precompute action chunks per episode once
+        # Precompute action chunks + stratified OPT index pool so failures never drown breakthroughs
         chunks_cache = {
             ep.ep_id: build_action_chunks(ep.actions_ng, steps_per_tick=self.cfg.steps_per_tick)
             for ep in bank.episodes
         }
+        opt_pool: list[tuple[int, int]] = []
+        all_pool: list[tuple[int, int]] = []
+        for ei, ep in enumerate(bank.episodes):
+            if ep.num_ticks < 2 or ep.adv_ids is None:
+                continue
+            for t in range(ep.num_ticks):
+                all_pool.append((ei, t))
+                if int(ep.adv_ids[t]) == ADV_OPT:
+                    opt_pool.append((ei, t))
+        if not all_pool:
+            return {"recap_loss": 0.0, "cond_gate": float(torch.tanh(self.s1.cond_gate).item())}
+
         # Keep frozen backbone layers in eval mode; only adapter/LoRA layers learn
         self.s1.train()
         self.s1.base.eval()
-        # Slightly open cond_gate from 0 if untouched so conditioning gradients flow cleanly
-        if float(self.s1.cond_gate.detach().abs().item()) < 1e-6:
-            with torch.no_grad():
-                self.s1.cond_gate.fill_(0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.p_opt, T_max=max(1, n_steps), eta_min=self.cfg.policy_lr * 0.1
+        )
 
         losses: list[float] = []
+        n_opt_batch = int(round(self.cfg.batch_size * self.cfg.opt_sample_frac)) if opt_pool else 0
+        n_all_batch = self.cfg.batch_size - n_opt_batch
         for _ in range(n_steps):
-            ep_idxs = rng.integers(0, len(bank.episodes), size=self.cfg.batch_size)
+            chosen: list[tuple[int, int]] = []
+            if n_opt_batch > 0:
+                o_idx = rng.integers(0, len(opt_pool), size=n_opt_batch)
+                chosen.extend(opt_pool[int(k)] for k in o_idx)
+            if n_all_batch > 0:
+                a_idx = rng.integers(0, len(all_pool), size=n_all_batch)
+                chosen.extend(all_pool[int(k)] for k in a_idx)
+
             vis_b, dz_b, pa_b, act_b, mask_b, goal_b, adv_b, w_b = [], [], [], [], [], [], [], []
-            for ei in ep_idxs:
-                ep = bank.episodes[int(ei)]
-                if ep.num_ticks < 2 or ep.adv_ids is None:
-                    continue
-                t = int(rng.integers(0, ep.num_ticks))
+            for ei, t in chosen:
+                ep = bank.episodes[ei]
                 vis_b.append(ep.vis_tokens[t])
                 prev_t = max(0, t - 1)
                 dz_b.append(ep.vis_pooled[t].astype(np.float32) - ep.vis_pooled[prev_t].astype(np.float32))
@@ -329,7 +347,7 @@ class RecapTrainer:
                     a_id = int(ep.adv_ids[t])
                     goal_b.append(ep.goal_emb)
                     adv_b.append(a_id)
-                    w_b.append(1.5 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.7))
+                    w_b.append(1.8 if a_id == ADV_OPT else (1.0 if a_id == ADV_POS else 0.6))
             if not act_b:
                 continue
 
@@ -356,6 +374,7 @@ class RecapTrainer:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.s1.trainable_parameters(), self.cfg.grad_clip)
             self.p_opt.step()
+            sched.step()
             losses.append(float(loss.item()))
 
         self.s1.eval()
