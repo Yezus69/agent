@@ -206,23 +206,23 @@ class DenseProgressScorer:
             "You are a precise visual progress estimator for 3D video games and robotics (Generative Value Learning). "
             "Frames A, B, C... are in SHUFFLED random order — never assume alphabetical order is chronological. "
             "First briefly note what distinct location/action each frame shows, identify any frames in hazard/water/stuck "
-            "and any frames clearly inside a new interior/room/stage beyond the starting outdoor area, then score each frame's "
-            "ABSOLUTE progress from 0 to 100 along the objective (0 = starting area / swimming in water / pit / hazard / "
-            "oxygen-or-health drain / stuck / pause menu; 5-15 = approaching entrance/bridge in starting area; "
-            "20-35 = entered interior/next room; 45-65 = entered target world/stage; 70-90 = crossed major obstacle "
-            "or advanced deep toward target; 100 = clearly achieved the final objective). "
+            "and any frames still in the initial starting area, then score each frame's ABSOLUTE progress from 0 to 100 "
+            "along the objective (0 = initial starting courtyard/grounds, swimming in water, pit/hazard, oxygen-or-health drain, "
+            "stuck, or pause menu; 5-15 = approaching entrance/bridge in initial starting area; 20-35 = entered interior/next room; "
+            "45-65 = entered target course/world/stage — note a new course/stage can be OUTDOORS with new terrain, enemies, or new HUD counters like coins; "
+            "70-90 = crossed major bridge/obstacle or climbed high toward boss/target inside the stage; 100 = clearly achieved the final objective). "
             "Output one raw JSON object only."
         )
         prompt = (
             f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
             f"Evaluate all shuffled frames {letters}. "
             "List in hazard_frames EVERY frame letter showing the character swimming in water, in a pit/hazard, "
-            "dead, paused, or stuck in dialogue/against a wall. "
-            "List in new_zone_frames ONLY frame letters clearly inside an interior room, building, or new stage "
-            "after leaving the starting outdoor area.\n"
+            "dead, paused, or stuck in a dialogue box. "
+            "List in starting_area_frames ONLY frame letters still in the INITIAL starting outdoor area before entering "
+            "any building/interior or any new level/course/stage (do NOT list frames inside buildings, title cards, or new outdoor courses with enemies or coin counters!).\n"
             "Set reward_hack=true if all frames are identical/stuck/paused/trapped in water or a hazard.\n"
             "Return JSON with exact keys (observations first, then lists, then scores):\n"
-            '{"observations": {"A": "brief 5-word scene", ...}, "hazard_frames": ["..."], "new_zone_frames": ["..."], '
+            '{"observations": {"A": "brief 5-word scene", ...}, "hazard_frames": ["..."], "starting_area_frames": ["..."], '
             '"scores": {"A": int, ...}, "success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
         )
         raw = self._call_qwen_vision([gvl_sheet], system, prompt)
@@ -239,7 +239,7 @@ class DenseProgressScorer:
             return out_pos
 
         hazard_pos = _parse_frame_letters("hazard_frames")
-        new_zone_pos = _parse_frame_letters("new_zone_frames")
+        starting_pos = _parse_frame_letters("starting_area_frames")
 
         ordered_prog = [0.0] * len(idxs)
         for letter, pos in letter_to_pos.items():
@@ -251,8 +251,8 @@ class DenseProgressScorer:
             fval = float(np.clip(fval, 0.0, 1.0))
             if pos in hazard_pos:
                 fval = 0.0
-            elif pos not in new_zone_pos and fval < 0.90:
-                # Starting-zone frames cannot claim interior/new-stage progress
+            elif pos in starting_pos and fval < 0.90:
+                # Starting-area frames cannot claim interior or new-stage progress
                 fval = min(fval, 0.15)
             ordered_prog[pos] = fval
 
@@ -280,7 +280,7 @@ class DenseProgressScorer:
             reward_hack = True
             reason = f"[TERMINAL_HAZARD tail={tail_hazards}] {reason}"[:240]
         # 3) Reversed / retreating trajectory: strongly negative temporal ordering
-        if rho < -0.25 or (rho < -0.05 and net_delta < -0.15):
+        if rho < -0.40 or (rho < -0.20 and net_delta < -0.15):
             reward_hack = True
             reason = f"[RETREAT rho={rho:.2f} net={net_delta:.2f}] {reason}"[:240]
 

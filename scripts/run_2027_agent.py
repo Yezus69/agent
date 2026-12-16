@@ -159,6 +159,7 @@ def main() -> None:
     ap.add_argument("--max-debriefs", type=int, default=4)
     ap.add_argument("--resume-adapter", type=Path, default=None)
     ap.add_argument("--load-bank", type=str, default="", help="Comma-separated prior bank.pt paths to continue accumulating")
+    ap.add_argument("--rescore-loaded", action="store_true", help="Re-score loaded bank episodes with current GVL scorer")
     ap.add_argument("--no-freeze-unstick", action="store_true", help="Disable Stage-A universal frozen-screen confirm probe")
     ap.add_argument("--no-director", action="store_true", help="Disable local GPU-2 Qwen4-35B TacticalDirector")
     args = ap.parse_args()
@@ -191,11 +192,29 @@ def main() -> None:
     vnet = DistributionalValueNet().to(s1.device_obj)
     bank = ExperienceBank(max_episodes=80)
     if args.load_bank:
+        import cv2
+        with make_env("sm64", gpu=args.gpu, max_ticks=10) as _tmp_env:
+            _brief_rescore = _tmp_env.spec.brief
         for bp in [x.strip() for x in args.load_bank.split(",") if x.strip()]:
             p = Path(bp)
             if p.exists():
                 n_l = bank.load(p)
                 print(f"[BANK] Loaded {n_l} prior episodes from {p}", flush=True)
+        if args.rescore_loaded and bank.episodes:
+            from couch.brain.recap_trainer import compute_episode_returns
+            for ep in bank.episodes:
+                if ep.frames_jpg:
+                    frms = np.stack(
+                        [cv2.cvtColor(cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB) for b in ep.frames_jpg],
+                        axis=0,
+                    )
+                    gvl = scorer.score_trajectory_gvl(frms, ep.goal_text, _brief_rescore, seed=ep.seed)
+                    ep.dense_progress = scorer.interpolate_per_tick_progress(ep.num_ticks, gvl.frame_indices, gvl.frame_progress)
+                    ep.terminal_progress = float(gvl.terminal_progress)
+                    ep.gvl_spearman = float(gvl.gvl_spearman)
+                    ep.success = max(ep.success, int(gvl.success))
+                    ep.returns = compute_episode_returns(ep.hud_rewards, ep.dense_progress, ep.success, terminal_progress=ep.terminal_progress)
+                    print(f"[RESCORE ep={ep.ep_id} s={ep.seed}] gvl={ep.terminal_progress:.2f} rho={ep.gvl_spearman:.2f}", flush=True)
     recap = RecapTrainer(
         s1,
         vnet,
@@ -204,7 +223,7 @@ def main() -> None:
             policy_steps=args.recap_policy_steps,
             batch_size=24,
             policy_lr=3e-4,
-            opt_sample_frac=0.50,
+            opt_sample_frac=0.75,
         ),
     )
 

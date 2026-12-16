@@ -259,7 +259,7 @@ class RecapConfig:
     policy_lr: float = 3e-4
     uncond_drop_prob: float = 0.15
     opt_quantile: float = 0.75
-    opt_sample_frac: float = 0.50
+    opt_sample_frac: float = 0.75
     steps_per_tick: int = 3
     grad_clip: float = 1.0
     hist_len: int = 4
