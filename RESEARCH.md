@@ -1,8 +1,10 @@
 # Can our agent learn faster from its own experiments?
 
-**Research direction · 17 December 2026 · Evidence through R1144 / D120**
+**Research direction · 17 December 2026 · Evidence through R1145 / D121**
 
-[Charter](AGENTS.md) · [Current assignment](#first-assignment) · [Decision record](lab/decisions.jsonl) · [Measured failures](docs/FAILED.md)
+[Charter](AGENTS.md) · [Current assignment](#current-assignment) · [Decision record](lab/decisions.jsonl) · [Measured failures](docs/FAILED.md)
+
+**The proposed repair test stopped at measurement.** In [R1145](runs/lab/repair/20261217/ORIGIN.md) the observer recognized ten held repetitions of the earlier jump and missed all three reviewer-positive examples in the race. All three came from one approach. Even with their middle frames reversed, the ten old clips scored closer than those three examples. [See the comparison](runs/lab/repair/20261217/check/failure.jpg). We have no result on movement versus timing.
 
 **We have demonstrated reuse. We have yet to demonstrate faster acquisition of unfamiliar capabilities.** Much of the intelligence still enters between runs, when a researcher watches a failure and decides what to test.
 
@@ -86,7 +88,17 @@ For each reserved objective, fix the brief, allowed priors, starting file, horiz
 
 Pair fresh effective seeds across arms, randomize order and verify actual histories. Separate training, selection and exam groups by whole launch families, including descendants. Report counts, paired differences and uncertainty across independent files, training runs and objectives as appropriate. Frames, retries and partitions are not independent samples. Report elapsed time, simulated and real body-hours, GPU-hours, local and paid calls per body-hour, dollars, operator interventions, frame-to-pad p50/p95/max, stale frames and missed deadlines. Verify native delivery after play and reproduce decisions from pixels. Never expose hidden disturbances, native logs or seed IDs to the learner. Inspect films of successes, failures and controls before interpreting scores.
 
+## Current assignment
+
+**Can the observer recognize the same movement at a different sampling time while rejecting a different sequence with the same ending?** [D121](lab/decisions.jsonl#L121) pauses the intervention test following [D120](lab/decisions.jsonl#L120). The [four unchanged launches](runs/lab/repair/20261217/check/starts.jpg) support access to the failure. They do not show that matching the earlier movement would help. Timing alone can disrupt the measurement. Shifting the sample grid by 0.1 seconds put each of four unchanged pilots outside the A distance limit when compared with its peers. The contribution of viewpoint and the moving platform remains unknown.
+
+First compare the locked observer against one that allows ordered alignment within the same time allowance. Use existing training RGB and controls only. Fix the method before scoring. Shift the sampling grid on full-rate repeated play, hold out whole launches and require the actual sequence to beat its same-end reversal, stills, camera motion and similar-looking misses. Keep clock and final-frame controls. Check every available phase. Do not use the review as training labels or select a new threshold on the disputed clips. Treat these attempts as development evidence. No new play for this check.
+
+Require independent evidence on both effects in the changed context before ranking edits. If the platform makes the second response ambiguous, keep it unknown. An accurate ordering on the old scene alone is insufficient. Preserve the [original protocol](runs/lab/repair/20261217/design.md) and charge the four starts already spent against its cap.
+
 ## First assignment
+
+**Paused after step 2.** [Results and stop decision](runs/lab/repair/20261217/ORIGIN.md). The following is the original comparison.
 
 **Can the player restore a useful continuation when familiar behavior fails?** I predict that changing the movement will recover more subsequent behavior than a single timing correction. A different strategy might win the race without recovering the old behavior.
 

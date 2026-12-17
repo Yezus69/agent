@@ -1,3 +1,22 @@
+# A missed jump in the observer check · R1145 · 17 December 2026
+
+**No repair comparison.** The visual score would have rejected every reviewer-positive example of the first transition in the archived race attempts. Per the [protocol](../runs/lab/repair/20261217/observer.md), we stopped before testing edits. No new frozen result or change to R1144.
+
+[Aligned play](../runs/lab/repair/20261217/check/alignment.mp4) · [Failure sheet](../runs/lab/repair/20261217/check/failure.jpg) · [Blind film](../runs/lab/repair/20261217/check/blind/review.mp4) · [Review](../runs/lab/repair/20261217/check/blind/reviewer.json) · [Controls](../runs/lab/repair/20261217/check/comparison.json) · [Methods and reproduction](../runs/lab/repair/20261217/ORIGIN.md)
+
+With early.pt on the assigned earned four-star file, all four unchanged practice starts reached the comparison with the timer advancing. The longest shared run was 2,650 pads. A sustained visual break began at 125.1 seconds. The source player jumped on open ground near a wall, then made a series of jumps approaching a moving platform. The new player jumped from its metal base. All four finished with unchanged save bytes, 0/4 new and 0/4 named race awards. All 14,400 parent decisions reproduced from RGB.
+
+| Comparison | First effect A | Later effect B |
+|---|---|---|
+| Held source, ten launches | Reviewer and observer 10/10 | Both 10/10 |
+| Archived race, 18 launches | Reviewer 3/18, observer 0/18 | Reviewer 0/18 with 3 unknown, observer 0/18 |
+| New pilots used for localization | Both 0/4 | Both 0/4 |
+| Closest disjoint views, same 18 race launches | Both 0/18 | Both 0/18, final frame alone 3/18 |
+
+The clock predicted both events at every aligned attempt. Final-frame predictions missed the same three A examples as ordered matching. The three misses shared one approach. In the first export, rounding every half-stride timestamp independently duplicated frames. We corrected spacing and repeated blind review with another reviewer. Labels above use the corrected strips. [Sampling check](../runs/lab/repair/20261217/check/sensitivity.json). No training on either review.
+
+Spent [0.4 simulated body-hours](../runs/lab/repair/20261217/total_costs.json), zero real-time body-hours, approximately 0.029 GPU-hours with both offline rebuilds and zero local or paid teacher calls. No screening, omissions, selection, retention or paired exams. No basis for latency or repair claims. Test sensitivity to the sampling grid on known play before any new search. The [offline rebuild](../runs/lab/repair/20261217/recheck.sh) reproduces the locked clips, scores, sheets and comparison without another launch.
+
 # A fourth saved award and a failed attempt at a new race · R1144 · 17 December 2026
 
 **The frozen player extended a three-star file to four on 8/12 fresh starts. It earned no previously undocumented star.** The additional award was Big Bob-omb on the Summit, learned in R1093 on a different file. On the resulting type of four-star file it started Footrace with Koopa the Quick and won 0/12. No demonstrated acceleration in acquiring unfamiliar skills.
