@@ -1140,16 +1140,21 @@ def test_frontier_coach_parsing_h7_lockout_and_stratified_replay_bank(tmp_path: 
     for nw in m_neg:
         assert not (nw.t_start_s <= 5.0 <= nw.t_end_s)
 
-    # Stratified within-round sampling must give event buckets balanced share against 20:1 navigate pool
+    # Stratified within-round sampling must give event buckets boosted share against 20:1 navigate pool
+    # WITHOUT over-repeating a 1-window bucket 8x-11x (which causes LoRA KL collapse).
     sb = FrontierReplayBank(max_per_bucket=30)
     sb.add_windows(m_pos)  # 1 text_clear window in round 1
-    nav_wins = [pos[0]] * 20  # flood navigate bucket
     from dataclasses import replace as _dc_replace
 
     sb.add_windows([_dc_replace(pos[0], win_id=f"nav_{i}", event_tag="navigate", round_idx=1) for i in range(20)])
     sb_batch = sb.sample_round_batch(round_idx=1, n_samples=20, rng=random.Random(3))
     tc_hits = sum(1 for w in sb_batch if w.event_tag == "text_clear")
-    assert tc_hits >= 8, f"Event bucket drowned by navigate pool: tc_hits={tc_hits}/20"
+    assert 2 <= tc_hits <= 4, f"Expected boosted-but-capped share for 1-window bucket, got tc_hits={tc_hits}/20"
+    # Once the event bucket has 5 unique windows, it gets strong balanced share (>=30%) while keeping navigation healthy
+    sb.add_windows([_dc_replace(m_pos[0], win_id=f"tc_extra_{i}") for i in range(4)])
+    sb_batch2 = sb.sample_round_batch(round_idx=1, n_samples=20, rng=random.Random(3))
+    tc_hits2 = sum(1 for w in sb_batch2 if w.event_tag == "text_clear")
+    assert tc_hits2 >= 6, f"Multi-window event bucket drowned by navigate pool: tc_hits2={tc_hits2}/20"
 
 
 def test_lora_worker_math_kl_zero_npo_bounded_and_save_reload(tmp_path: Path) -> None:
@@ -1231,3 +1236,206 @@ def test_lora_worker_math_kl_zero_npo_bounded_and_save_reload(tmp_path: Path) ->
     wrapped["proj"].lora_b.data.zero_()
     assert load_lora_weights(wrapped, ckpt) == 1
     assert torch.equal(wrapped["proj"].merged_weight_bf16(), merged_before)
+
+    # Empty-keep NPO (all labels structural) must return valid zero scalar attached to graph without crashing backward
+    all_struct = torch.zeros(16, dtype=torch.long)
+    z_loss, z_npo, z_kl = compute_bounded_npo_loss(m.lm_head, m(x), ref_h, all_struct, exclude_token_ids=[0])
+    assert z_npo == 0.0 and z_kl == 0.0
+    opt.zero_grad()
+    z_loss.backward()
+
+
+def test_lumine_online_regression_fixes_cuts_contiguous_rescue_coach_and_bank(tmp_path: Path) -> None:
+    import random
+    from types import SimpleNamespace
+
+    from couch.brain.lumine_online import (
+        CoachEpisodeVerdict,
+        CoachWindow,
+        FrontierCoach,
+        FrontierReplayBank,
+        PixelTraceEvents,
+        TrainingWindow,
+        analyze_pixel_trace,
+        extract_windows_from_episode,
+    )
+    from couch.brain.lumine_s2 import strip_lessons_block
+
+    # 1. strip_lessons_block handles start-of-string and single-newline variants cleanly
+    assert strip_lessons_block("**Lessons from recent attempts**\n- secret\n\n**Reasoning history**\nkeep") == "**Reasoning history**\nkeep"
+    assert strip_lessons_block("Header\n**Lessons from recent attempts**\n- secret\n\n**Reasoning history**\nkeep") == "Header\n\n**Reasoning history**\nkeep"
+
+    # 2. Pure-pixel black+white fades, novel vs backtrack scene cuts, and fade-guarded text_box_clears
+    # Scene A (green) -> black fade -> Scene B (red/brown) [NOVEL] -> black fade -> Scene A (green) [BACKTRACK]
+    # -> white fade -> Scene C (blue) [NOVEL]
+    frames = np.zeros((160, 72, 128, 3), dtype=np.uint8)
+    frames[0:30] = [40, 180, 60]      # Scene A: green
+    frames[30:36] = 4                 # black fade
+    frames[36:75] = [160, 45, 30]     # Scene B: red/brown
+    frames[75:81] = 4                 # black fade
+    frames[81:115] = [40, 180, 60]    # Back to Scene A: green (BACKTRACK!)
+    frames[115:121] = 252             # white fade (e.g. portal/painting!)
+    frames[121:160] = [30, 70, 210]   # Scene C: bright blue (NOVEL!)
+    tb_mask = np.zeros(160, dtype=bool)
+    tb_mask[24:30] = True             # disappears right into black fade -> must NOT count as text_box_clear!
+    events = analyze_pixel_trace(frames, {"text_box_mask": tb_mask}, hz=10.0)
+    assert 36 in events.novel_scene_cut_ticks, f"Missed black-fade novel cut: {events.novel_scene_cut_ticks}"
+    assert 81 in events.backtrack_cut_ticks, f"Missed backtrack cut: {events.backtrack_cut_ticks}"
+    assert 121 in events.novel_scene_cut_ticks, f"Missed white-fade novel cut: {events.novel_scene_cut_ticks}"
+    assert 81 not in events.novel_scene_cut_ticks
+    assert events.text_box_clears == [], f"Fade-induced text_box_clear false positive: {events.text_box_clears}"
+    # Death-respawn fade (associated with pixel HUD death tick) must NEVER be tagged as novel_scene_cut!
+    ev_death = analyze_pixel_trace(frames, {"text_box_mask": tb_mask, "dead_ticks": [48]}, hz=10.0)
+    assert 36 not in ev_death.novel_scene_cut_ticks and 36 in ev_death.backtrack_cut_ticks
+
+    # 3. Contiguous-run splitting + backtrack-cut exclusion + non-poisoning dual-stick modal rescue
+    ep_dir = tmp_path / "ep_reg"
+    ep_dir.mkdir()
+    turns = []
+    for k in range(80):
+        t_s = round(k * 0.2, 2)
+        # Dual-stick game (cont_dim=4): p[2:4] is right analog stick, NOT action button!
+        # Only k in (58, 59, 60) press real action button (index 4).
+        is_btn = k in (58, 59, 60)
+        pad_vec = [0.0, 1.0, 0.9, 0.0, 1 if is_btn else 0, 0]
+        raw = (
+            "<|action_start|>0 0 0<|action_sep|> Space<|action_sep|><|action_sep|> Space<|action_sep|><|action_sep|><|action_sep|><|action_end|>"
+            if is_btn
+            else "<|action_start|>0 0 0<|action_sep|> A<|action_sep|> A<|action_sep|> A<|action_sep|> A<|action_sep|> A<|action_sep|> A<|action_end|>"
+        )
+        turns.append(
+            {
+                "obs_idx": k,
+                "req_tick": int(round(t_s * 10)),
+                "apply_tick": int(round(t_s * 10)),
+                "t_s": t_s,
+                "raw": raw,
+                "thought": "",
+                "has_thought": False,
+                "cont_dim": 4,
+                "has_action_btn": is_btn,
+                "pads": [pad_vec, pad_vec],
+                "image_path": str(ep_dir / f"f_{k}.jpg"),
+            }
+        )
+    (ep_dir / "turns.json").write_text(json.dumps(turns), encoding="utf-8")
+    ev_reg = PixelTraceEvents(
+        n_frames=160,
+        hz=10.0,
+        duration_s=16.0,
+        text_box_frac=0.3,
+        stall_frac=0.0,
+        fade_ticks=[],
+        scene_cut_ticks=[18, 92],
+        novel_scene_cut_ticks=[18],      # t=1.8s novel
+        backtrack_cut_ticks=[92],        # t=9.2s backtrack (must be DROPPED!)
+        text_box_starts=[100],
+        text_box_clears=[122],           # t=12.2s cleared after k=58..60 (t=11.6..12.0s)
+        hud_obj_ticks=[],
+        hud_prog_ticks=[],
+        hud_hurt_ticks=[],
+        hud_dead_ticks=[],
+        hud_summary={},
+        stall_mask=[False] * 160,
+    )
+    verdict_reg = CoachEpisodeVerdict(
+        ep_id="reg0",
+        rank=1,
+        progress_score=0.3,
+        beat_reference=False,
+        milestone_reached="m",
+        # Single good_window [0.0..10.4] with a bad_window [3.2..6.8] strictly INSIDE it!
+        good_windows=[CoachWindow(t_start_s=0.0, t_end_s=10.4, weight=1.2, reason="split_and_backtrack")],
+        bad_windows=[
+            CoachWindow(t_start_s=3.2, t_end_s=6.8, weight=1.0, reason="mid_gap"),
+            CoachWindow(t_start_s=10.5, t_end_s=15.0, weight=1.0, reason="slow_modal"),
+        ],
+    )
+    pos_w, _ = extract_windows_from_episode(ep_dir, verdict_reg, ev_reg, round_idx=1, window_frames=16, stride_frames=12)
+    # Every positive window must be strictly contiguous (no splicing across 3.2..6.8s!)
+    for w in pos_w:
+        ts_list = [int(Path(t["image_path"]).stem.split("_")[1]) for t in w.supervised_turns]
+        for a, b in zip(ts_list, ts_list[1:]):
+            assert b - a <= 2, f"Non-contiguous splice inside {w.win_id}: {ts_list}"
+        # Backtrack cut at t=9.2s must NEVER survive in positive windows!
+        assert not (w.t_start_s - 1.5 <= 9.2 <= w.t_end_s + 1.0), f"Backtrack window leaked: {w.win_id} [{w.t_start_s}..{w.t_end_s}]"
+    # Rescued modal clear window must NOT assign positive weight to wrong-key 'A' turns before t=12.2s!
+    rescued = [w for w in pos_w if w.event_tag == "text_clear"]
+    assert len(rescued) == 1
+    for t_pay in rescued[0].supervised_turns:
+        if " A<" in t_pay["reply"] and t_pay["weight"] > 0.0:
+            # Post-clear turns (t >= 12.05s) may continue moving, pre-clear wrong-key turns must be masked 0.0!
+            idx_num = int(Path(t_pay["image_path"]).stem.split("_")[1])
+            assert idx_num * 0.2 >= 12.05, f"Pre-clear wrong-key turn poisoned rescued window: idx={idx_num}, {t_pay}"
+
+    # 4. Replay bank: deduplication, per-episode diversity cap, and resume-bank (round_idx != round_idx)
+    bank = FrontierReplayBank(max_per_bucket=12)
+    dummy_sup = [{"image_path": "x.jpg", "reply": "r", "weight": 1.0}]
+    ep1_wins = [
+        TrainingWindow(f"ep1_{i}", "ep1", 5, 1, "navigate", 0.4, 1.5, 0.0, 2.0, [], [], dummy_sup)
+        for i in range(10)
+    ]
+    ep2_wins = [
+        TrainingWindow(f"ep2_{i}", "ep2", 5, 1, "navigate", 0.35, 1.2, 0.0, 2.0, [], [], dummy_sup)
+        for i in range(6)
+    ]
+    bank.add_windows(ep1_wins + ep2_wins)
+    bank.add_windows(ep1_wins[:2])  # duplicate win_ids must not duplicate
+    nav_bucket = bank.buckets["t1_navigate"]
+    assert len({w.win_id for w in nav_bucket}) == len(nav_bucket)
+    ep2_count = sum(1 for w in nav_bucket if w.ep_id == "ep2")
+    assert ep2_count >= 4, f"Single episode monopolized bucket: ep2_count={ep2_count}"
+    # Resume check: even BEFORE rebase_as_prior, windows with round_idx=5 must NOT be dropped at round_idx=1!
+    bank.add_windows([TrainingWindow("r1_new", "ep3", 1, 1, "scene_cut", 0.4, 1.5, 0.0, 2.0, [], [], dummy_sup)])
+    batch = bank.sample_round_batch(round_idx=1, n_samples=16, new_frac=0.5, rng=random.Random(1))
+    assert any(w.round_idx == 5 for w in batch), "Higher-round_idx resumed windows were silently dropped!"
+    bank.rebase_as_prior()
+    assert all(w.round_idx == 0 for lst in bank.buckets.values() for w in lst)
+
+    # 5. FrontierCoach retry call/cost accounting + fault-injected claude->codex stdin fallback
+    sheet_png = tmp_path / "sheet.png"
+    sheet_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    coach = FrontierCoach(tmp_path / "coach_fb", provider="claude", fallback_provider="codex", max_calls=4, max_usd=1.0)
+    seen_calls: list[tuple[str, list[str], str | None]] = []
+
+    def _fake_run(cmd, input=None, capture_output=True, text=True, timeout=180.0, check=False):
+        if "claude" in str(cmd[0]):
+            seen_calls.append(("claude", list(cmd), input))
+            # Return malformed JSON (0 matched episodes) while charging $0.15!
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"result": '{"episodes": []}', "total_cost_usd": 0.15}), stderr="")
+        seen_calls.append(("codex", list(cmd), input))
+        assert cmd[-1] == "-", f"codex must pass '-' stdin marker after -i flags, got {cmd}"
+        assert input and "ROUND 1 REVIEW" in input
+        out_idx = cmd.index("--output-last-message") + 1
+        Path(cmd[out_idx]).write_text(
+            json.dumps(
+                {
+                    "round_diagnosis": "codex fallback ok",
+                    "episodes": [{"ep_id": "e0", "rank": 1, "progress_score": 0.25, "milestone_reached": "ok", "good_windows": [], "bad_windows": []}],
+                    "next_hypotheses": [{"name": "h1", "notes": ["Test hypothesis."]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    import couch.brain.lumine_online as lo_mod
+
+    orig_run = lo_mod.subprocess.run
+    lo_mod.subprocess.run = _fake_run  # type: ignore[assignment]
+    try:
+        v_fb = coach.review_round(
+            1,
+            [{"ep_id": "e0", "sheet_path": str(sheet_png), "duration_s": 30.0, "pixel_events": {}, "actor_stats": {}, "thoughts_summary": []}],
+            objective="goal",
+            kbm_guide="Move: W",
+            kbm_brief="Manual",
+        )
+    finally:
+        lo_mod.subprocess.run = orig_run
+
+    assert v_fb.provider == "codex"
+    assert coach.calls_used == 3, f"All 3 attempts (2 failed claude + 1 codex) must count toward calls_used, got {coach.calls_used}"
+    assert abs(coach.total_cost_usd - 0.30) < 1e-6 and abs(v_fb.cost_usd - 0.30) < 1e-6
+    ledger_lines = [json.loads(x) for x in coach.ledger_path.read_text(encoding="utf-8").splitlines()]
+    assert len(ledger_lines) == 3 and sum(1 for r in ledger_lines if not r["ok"]) == 2 and ledger_lines[-1]["ok"] is True

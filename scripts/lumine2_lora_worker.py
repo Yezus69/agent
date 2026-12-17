@@ -163,11 +163,12 @@ def export_merged_tmpfs_checkpoint(
     save_file(override_tensors, str(override_path))
 
     base_idx_path = base_snapshot / "model.safetensors.index.json"
-    if base_idx_path.exists():
-        idx = json.loads(base_idx_path.read_text(encoding="utf-8"))
-        for k in override_tensors:
-            idx["weight_map"][k] = override_name
-        (tmpfs_dir / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
+    if not base_idx_path.exists():
+        raise FileNotFoundError(f"Expected sharded safetensors index at {base_idx_path}")
+    idx = json.loads(base_idx_path.read_text(encoding="utf-8"))
+    for k in override_tensors:
+        idx["weight_map"][k] = override_name
+    (tmpfs_dir / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
     write_s = time.perf_counter() - t_write0
     total_s = time.perf_counter() - t0
     size_mb = override_path.stat().st_size / (1024 * 1024)
@@ -205,9 +206,10 @@ def build_sash_training_batch(
     images: list[Image.Image] = []
     turn_weights: list[float] = []
     for idx, turn in enumerate(all_turns):
-        img = Image.open(turn["image_path"]).convert("RGB")
+        with Image.open(turn["image_path"]) as im:
+            img = im.convert("RGB")
         images.append(img)
-        reply = str(turn["reply"]).removesuffix("<|im_end|>")
+        reply = str(turn["reply"]).replace("<|im_start|>", "").replace("<|im_end|>", "")
         messages.append({"role": "user", "content": [{"type": "image"}]})
         messages.append({"role": "assistant", "content": reply})
         if idx < n_masked:
@@ -322,7 +324,7 @@ def compute_bounded_npo_loss(
     for tid in exclude_token_ids:
         keep &= sel_labels.ne(int(tid))
     if not bool(keep.any()):
-        zero = sel_hidden.new_zeros((), dtype=torch.float32, requires_grad=True)
+        zero = sel_hidden.sum().float() * 0.0
         return zero, 0.0, 0.0
 
     sel_h = sel_hidden[keep]
@@ -448,12 +450,12 @@ class PersistentLoRAWorker:
 
         steps = max(1, int(req.get("steps", 20)))
         grad_accum = max(1, int(req.get("grad_accum", 2)))
-        lr = float(req.get("lr", 5e-5))
-        kl_coef = float(req.get("kl_coef", 0.04))
+        lr = float(req.get("lr", 4.5e-5))
+        kl_coef = float(req.get("kl_coef", 0.05))
         neg_coef = float(req.get("neg_coef", 0.0))
         npo_beta = float(req.get("npo_beta", 0.25))
         max_grad_norm = float(req.get("max_grad_norm", 1.0))
-        max_kl_stop = float(req.get("max_kl_stop", 1.5))
+        max_kl_stop = float(req.get("max_kl_stop", 0.12))
 
         for g in self.opt.param_groups:
             g["lr"] = lr
@@ -489,9 +491,11 @@ class PersistentLoRAWorker:
                 ref_hidden: torch.Tensor | None = None
                 if kl_coef > 0.0:
                     set_lora_enabled(self.wrapped, False)
-                    with torch.no_grad():
-                        ref_hidden, _, _ = _extract_sparse_hidden(self.model, batch)
-                    set_lora_enabled(self.wrapped, True)
+                    try:
+                        with torch.no_grad():
+                            ref_hidden, _, _ = _extract_sparse_hidden(self.model, batch)
+                    finally:
+                        set_lora_enabled(self.wrapped, True)
 
                 sel_hidden, sel_labels, sel_weights = _extract_sparse_hidden(self.model, batch)
                 loss, ce_v, kl_v = compute_kl_and_ce_loss(
@@ -514,9 +518,11 @@ class PersistentLoRAWorker:
                 neg_cursor += 1
                 nbatch = build_sash_training_batch(self.processor, clean_sys, nsample, self.device)
                 set_lora_enabled(self.wrapped, False)
-                with torch.no_grad():
-                    n_ref_h, _, _ = _extract_sparse_hidden(self.model, nbatch)
-                set_lora_enabled(self.wrapped, True)
+                try:
+                    with torch.no_grad():
+                        n_ref_h, _, _ = _extract_sparse_hidden(self.model, nbatch)
+                finally:
+                    set_lora_enabled(self.wrapped, True)
                 n_sel_h, n_sel_y, _ = _extract_sparse_hidden(self.model, nbatch)
                 n_loss, npo_v, _nkl = compute_bounded_npo_loss(
                     self.model.lm_head,
@@ -527,7 +533,7 @@ class PersistentLoRAWorker:
                     beta=npo_beta,
                     kl_coef=max(kl_coef, 0.08),
                 )
-                (float(neg_coef) * n_loss).backward()
+                ((float(neg_coef) / float(grad_accum)) * n_loss).backward()
                 npo_vals.append(npo_v)
                 del nbatch, n_sel_h, n_ref_h, n_sel_y, n_loss
 

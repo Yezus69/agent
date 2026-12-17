@@ -42,6 +42,8 @@ class PixelTraceEvents:
     hud_dead_ticks: list[int]
     hud_summary: dict[str, float]
     modal_advance_ticks: list[int] = field(default_factory=list)
+    novel_scene_cut_ticks: list[int] = field(default_factory=list)
+    backtrack_cut_ticks: list[int] = field(default_factory=list)
     text_box_mask: list[bool] = field(default_factory=list)
     stall_mask: list[bool] = field(default_factory=list)
 
@@ -54,6 +56,8 @@ class PixelTraceEvents:
             "stall_frac": round(self.stall_frac, 4),
             "n_scene_cuts": len(self.scene_cut_ticks),
             "scene_cut_s": [round(t / self.hz, 1) for t in self.scene_cut_ticks[:12]],
+            "novel_scene_cut_s": [round(t / self.hz, 1) for t in self.novel_scene_cut_ticks[:12]],
+            "backtrack_cut_s": [round(t / self.hz, 1) for t in self.backtrack_cut_ticks[:12]],
             "text_box_clear_s": [round(t / self.hz, 1) for t in self.text_box_clears[:12]],
             "modal_advance_s": [round(t / self.hz, 1) for t in self.modal_advance_ticks[:16]],
             "hud_obj_s": [round(t / self.hz, 1) for t in self.hud_obj_ticks[:12]],
@@ -64,13 +68,26 @@ class PixelTraceEvents:
         }
 
 
+def _scene_hsv_sig(small_u8: np.ndarray, t_center: int, radius: int = 4) -> np.ndarray:
+    n = len(small_u8)
+    lo = max(0, int(t_center) - radius)
+    hi = min(n, int(t_center) + radius + 1)
+    hists: list[np.ndarray] = []
+    for f in small_u8[lo:hi]:
+        hsv = cv2.cvtColor(f, cv2.COLOR_RGB2HSV)
+        h = cv2.calcHist([hsv], [0, 1, 2], None, [8, 4, 4], [0, 180, 0, 256, 0, 256]).flatten()
+        h /= max(1e-6, float(h.sum()))
+        hists.append(h)
+    return np.mean(hists, axis=0) if hists else np.zeros(128, dtype=np.float32)
+
+
 def analyze_pixel_trace(
     frames_rgb: np.ndarray,
     hud_detailed: dict[str, Any] | None = None,
     *,
     hz: float = 10.0,
 ) -> PixelTraceEvents:
-    """Pure-pixel universal timeline analyzer (H1/H6 strict: fades, scene cuts, stalls, HUD transitions)."""
+    """Pure-pixel universal timeline analyzer (H1/H6 strict: black/white fades, novel vs backtrack cuts, stalls, HUD)."""
     n = int(len(frames_rgb))
     hz_f = max(1e-3, float(hz))
     if n == 0:
@@ -91,32 +108,36 @@ def analyze_pixel_trace(
             hud_summary={"objective_up": 0.0, "progress_up": 0.0, "hurt": 0.0, "deaths": 0.0},
         )
 
-    small = np.stack(
+    small_u8 = np.stack(
         [cv2.resize(np.asarray(f, dtype=np.uint8), (64, 36), interpolation=cv2.INTER_AREA) for f in frames_rgb],
         axis=0,
-    ).astype(np.float32)
+    )
+    small = small_u8.astype(np.float32)
     luma = small.mean(axis=(1, 2, 3))
-    fade_mask = luma < 14.0
+    black_fade = luma < 14.0
+    white_fade = luma > 242.0
+    fade_mask = black_fade | white_fade
     fade_ticks = [int(i) for i in np.flatnonzero(fade_mask)]
 
     scene_cut_ticks: list[int] = []
-    in_fade = False
+    fade_state = 0  # 0=none, -1=black, +1=white
     last_cut = -999
+    min_cut_gap = max(5, int(hz_f))
     for i in range(n):
-        if luma[i] < 14.0:
-            in_fade = True
-        elif in_fade and luma[i] >= 30.0:
-            in_fade = False
-            if (i - last_cut) >= max(5, int(hz_f)):
+        if black_fade[i]:
+            fade_state = -1
+        elif white_fade[i]:
+            fade_state = 1
+        elif fade_state == -1 and luma[i] >= 30.0:
+            fade_state = 0
+            if (i - last_cut) >= min_cut_gap:
                 scene_cut_ticks.append(i)
                 last_cut = i
-
-    lookback = max(2, int(round(1.5 * hz_f)))
-    stall_mask_arr = np.zeros(n, dtype=bool)
-    for i in range(lookback, n):
-        mad = float(np.abs(small[i] - small[i - lookback]).mean())
-        if mad < 3.5:
-            stall_mask_arr[i] = True
+        elif fade_state == 1 and luma[i] <= 225.0:
+            fade_state = 0
+            if (i - last_cut) >= min_cut_gap:
+                scene_cut_ticks.append(i)
+                last_cut = i
 
     if hud_detailed is not None:
         tb_mask = np.asarray(hud_detailed.get("text_box_mask", np.zeros(n, dtype=bool)), dtype=bool)
@@ -137,28 +158,119 @@ def analyze_pixel_trace(
         hud_obj, hud_prog, hud_hurt, hud_dead = [], [], [], []
         hud_sum = {"objective_up": 0.0, "progress_up": 0.0, "hurt": 0.0, "deaths": 0.0}
 
+    # Pure-pixel novel-zone vs backtrack/death-respawn cut discrimination (H1/H6 universal HSV palette + pixel HUD death).
+    novel_cuts: list[int] = []
+    backtrack_cuts: list[int] = []
+    if scene_cut_ticks:
+        first_cut = scene_cut_ticks[0]
+        init_protos: list[np.ndarray] = []
+        for s_off in (1.5, 4.0, 8.0):
+            ti = min(n - 1, max(0, int(round(s_off * hz_f))))
+            if ti < max(1, first_cut - int(round(0.5 * hz_f))) and not fade_mask[ti]:
+                init_protos.append(_scene_hsv_sig(small_u8, ti))
+        if not init_protos:
+            init_protos.append(_scene_hsv_sig(small_u8, min(n - 1, max(0, int(round(1.5 * hz_f))))))
+        scenes: list[list[np.ndarray]] = [init_protos]
+        cur_scene = 0
+        pre_off = max(4, int(round(2.0 * hz_f)))
+        post_off = max(2, int(round(1.0 * hz_f)))
+        dead_pre = int(round(5.0 * hz_f))
+        dead_post = int(round(25.0 * hz_f))
+        for c in scene_cut_ticks:
+            # A fade associated with a pure-pixel HUD death/life-loss is a respawn, NEVER a novel forward zone!
+            if any(c - dead_pre <= dt <= c + dead_post for dt in hud_dead):
+                backtrack_cuts.append(c)
+                cur_scene = 0
+                continue
+            pre_t = max(0, c - pre_off)
+            while pre_t > 0 and fade_mask[pre_t]:
+                pre_t -= 1
+            post_t = min(n - 1, c + post_off)
+            while post_t < n - 1 and fade_mask[post_t]:
+                post_t += 1
+            pre_sig = _scene_hsv_sig(small_u8, pre_t)
+            post_sig = _scene_hsv_sig(small_u8, post_t)
+            if not fade_mask[pre_t]:
+                scenes[cur_scene].append(pre_sig)
+                if len(scenes[cur_scene]) > 6:
+                    scenes[cur_scene] = scenes[cur_scene][-6:]
+            best_scene = 0
+            best_dist = 1e9
+            for s_idx, protos in enumerate(scenes):
+                d_s = min(float(0.5 * np.abs(post_sig - p).sum()) for p in protos)
+                if d_s < best_dist:
+                    best_dist = d_s
+                    best_scene = s_idx
+            if best_dist > 0.35:
+                scenes.append([post_sig])
+                cur_scene = len(scenes) - 1
+                novel_cuts.append(c)
+            else:
+                if best_scene < cur_scene:
+                    backtrack_cuts.append(c)
+                cur_scene = best_scene
+
+    lookback = max(2, int(round(1.5 * hz_f)))
+    stall_mask_arr = np.zeros(n, dtype=bool)
+    for i in range(lookback, n):
+        mad = float(np.abs(small[i] - small[i - lookback]).mean())
+        if mad < 3.5:
+            stall_mask_arr[i] = True
+
     tb_starts: list[int] = []
     tb_clears: list[int] = []
     modal_advances: list[int] = []
     run_true = 0
-    last_adv = -999
     for i in range(n):
         if tb_mask[i]:
             if run_true == 0:
                 tb_starts.append(i)
-            elif run_true >= 3 and i >= 2 and not fade_mask[i] and not fade_mask[i - 2]:
-                # Detect pure-pixel modal page/state change while modal overlay stays active
-                delta_tb = float(np.abs(small[i] - small[i - 2]).mean())
-                if delta_tb >= 3.0 and (i - last_adv) >= max(6, int(round(0.8 * hz_f))):
-                    modal_advances.append(i)
-                    last_adv = i
             run_true += 1
         else:
             if run_true >= 4:
                 end_ok = min(n, i + 3)
-                if not bool(tb_mask[i:end_ok].any()):
+                fade_near = bool(fade_mask[max(0, i - 1) : min(n, i + 4)].any())
+                if (not bool(tb_mask[i:end_ok].any())) and (not fade_near):
                     tb_clears.append(i)
             run_true = 0
+
+    # Pure-pixel static dark-overlay text-ink flip detector (H1/H6 universal: immune to 3D background motion!).
+    if bool(tb_mask.any()):
+        tb_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+        def _dark_ink(idx: int) -> tuple[np.ndarray, np.ndarray]:
+            cached = tb_cache.get(idx)
+            if cached is not None:
+                return cached
+            g = cv2.cvtColor(
+                cv2.resize(np.asarray(frames_rgb[idx], dtype=np.uint8), (160, 90), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_RGB2GRAY,
+            )
+            box_dark = cv2.blur(g, (11, 11)) < 85
+            ink = (g > 140) & box_dark
+            tb_cache[idx] = (box_dark, ink)
+            return box_dark, ink
+
+        step_back = max(2, int(round(0.3 * hz_f)))
+        min_flip_gap = max(6, int(round(0.8 * hz_f)))
+        last_adv = -999
+        for i in range(step_back, n):
+            if not (tb_mask[i] and tb_mask[i - step_back]):
+                continue
+            if fade_mask[i] or fade_mask[i - step_back]:
+                continue
+            d_prev, ink_prev = _dark_ink(i - step_back)
+            d_cur, ink_cur = _dark_ink(i)
+            common_dark = d_prev & d_cur
+            a = ink_prev & common_dark
+            b = ink_cur & common_dark
+            union = int(np.logical_or(a, b).sum())
+            if union < 40:
+                continue
+            xor = int(np.logical_xor(a, b).sum())
+            if xor >= 60 and (xor / float(union)) >= 0.50 and (i - last_adv) >= min_flip_gap:
+                modal_advances.append(i)
+                last_adv = i
 
     return PixelTraceEvents(
         n_frames=n,
@@ -176,6 +288,8 @@ def analyze_pixel_trace(
         hud_dead_ticks=hud_dead,
         hud_summary=hud_sum,
         modal_advance_ticks=modal_advances,
+        novel_scene_cut_ticks=novel_cuts,
+        backtrack_cut_ticks=backtrack_cuts,
         text_box_mask=tb_mask.tolist(),
         stall_mask=stall_mask_arr.tolist(),
     )
@@ -199,7 +313,8 @@ def select_keyframe_indices(
         # Prioritize pure-pixel structural events (never fade black frames!)
         for t in events.hud_obj_ticks[:3]:
             anchors.append(min(n_frames - 1, max(0, t)))
-        for t in events.scene_cut_ticks[:4]:
+        pri_cuts = events.novel_scene_cut_ticks or events.scene_cut_ticks
+        for t in pri_cuts[:4]:
             anchors.append(min(n_frames - 1, t + 5))
         for t in events.text_box_clears[:2]:
             anchors.append(min(n_frames - 1, t + 4))
@@ -274,12 +389,18 @@ def save_episode_trace(
         saved_turns.append(rec)
 
     k_idxs = select_keyframe_indices(n_f, events, num_frames=sheet_frames)
+    novel_set = set(events.novel_scene_cut_ticks)
+    backtrack_set = set(events.backtrack_cut_ticks)
     cut_set = set(events.scene_cut_ticks)
     hud_set = set(events.hud_obj_ticks) | set(events.hud_prog_ticks)
     labels: list[str] = []
     for k, fi in enumerate(k_idxs):
         tags: list[str] = []
-        if any(abs(fi - c) <= 8 for c in cut_set):
+        if any(abs(fi - c) <= 8 for c in novel_set):
+            tags.append("NEW_ZONE")
+        elif any(abs(fi - c) <= 8 for c in backtrack_set):
+            tags.append("BACKTRACK")
+        elif any(abs(fi - c) <= 8 for c in cut_set):
             tags.append("CUT")
         if fi < len(events.text_box_mask) and events.text_box_mask[fi]:
             tags.append("TEXT")
@@ -562,6 +683,11 @@ class FrontierCoach:
                 self.codex_bin,
                 "exec",
                 "--skip-git-repo-check",
+                "--ephemeral",
+                "-s",
+                "read-only",
+                "-c",
+                'model_reasoning_effort="medium"',
                 "--output-last-message",
                 str(out_file),
             ]
@@ -569,8 +695,16 @@ class FrontierCoach:
                 cmd += ["-m", model]
             for img in abs_imgs:
                 cmd += ["-i", img]
-            cmd.append(f"{system}\n\n{prompt}")
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout_s, check=False)
+            # Use '-' (stdin) so variadic '-i <FILE>...' never swallows the prompt argument.
+            cmd.append("-")
+            proc = subprocess.run(
+                cmd,
+                input=f"{system}\n\n{prompt}",
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_s,
+                check=False,
+            )
             dt = time.perf_counter() - t0
             if proc.returncode != 0:
                 raise RuntimeError(f"codex CLI failed ({proc.returncode}): {proc.stderr[:400]}")
@@ -621,7 +755,8 @@ class FrontierCoach:
             ep_blocks.append(
                 f"EPISODE {eid} | image={sheet_p.name} | hyp={ep.get('hypothesis_name', 'base')} | "
                 f"dur={ep.get('duration_s', 0.0)}s | text_box_frac={pe.get('text_box_frac', 0.0):.2f} | "
-                f"stall_frac={pe.get('stall_frac', 0.0):.2f} | cuts_s={pe.get('scene_cut_s', [])} | "
+                f"stall_frac={pe.get('stall_frac', 0.0):.2f} | novel_cuts_s={pe.get('novel_scene_cut_s', pe.get('scene_cut_s', []))} | "
+                f"backtrack_cuts_s={pe.get('backtrack_cut_s', [])} | "
                 f"text_clears_s={pe.get('text_box_clear_s', [])} | hud={pe.get('hud_summary', {})} | "
                 f"top_keys={st.get('top_keys', [])[:6]} | unmapped={st.get('unmapped_keys', [])[:4]}\n"
                 f"  Agent thoughts:\n{th_lines}"
@@ -654,17 +789,19 @@ class FrontierCoach:
             "or cleared initial blocker, 0.22-0.45=entered new interior/hub/prerequisite zone, 0.50-0.75=entered core "
             "stage and advancing toward goal, 0.80-0.95=engaging final target/boss, 1.0=achieved objective (HUD confirmed).\n"
             "2. For EACH episode, mark exact [t_start_s, t_end_s] good_windows where the player made GENUINE visual "
-            "progress (clean navigation toward goal, clearing a modal dialogue box with the right key, entering a new "
-            "room/stage, climbing/advancing, collecting items) and bad_windows where it stalled, pressed wrong keys "
-            "in a modal box, got trapped in hazards, or backtracked. Give higher weight (1.3-2.0) to breakthrough "
-            "moments like clearing a dialog, entering a doorway/portal, or advancing into a new zone.\n"
+            "progress (clean navigation toward goal, clearing a modal dialogue box with the right key, entering a NEW "
+            "room/stage shown in novel_cuts_s, climbing/advancing, collecting items) and bad_windows where it stalled, "
+            "pressed wrong keys in a modal box, got trapped in hazards, or walked back out an entrance/exit (ANY timestamp "
+            "in backtrack_cuts_s is a retreat and MUST be excluded from good_windows and marked bad!). Give higher weight "
+            "(1.3-2.0) to genuine forward breakthrough moments like clearing a dialog, entering a novel doorway/portal, "
+            "or advancing into a new zone.\n"
             f"3. Propose {int(num_hypotheses)} GENUINELY DIFFERENT physical/visual/control hypotheses for next round's "
-            "parallel exploration lives. IMPORTANT: Include any ALREADY-VERIFIED critical survival/control rule (such as "
-            "rapidly tapping Space or LB with brief releases to clear ANY modal dialogue box in <5s instead of waiting "
-            "or pressing literal on-screen gamepad letters like A/C, and avoiding repeating known hazards) as bullet 1 "
-            "in EVERY hypothesis, and vary the FRONTIER exploration tactic as bullet 2 across the parallel lives so all "
-            "lives clear solved early blockers quickly and explore distinct routes at the furthest frontier. "
-            "Keep each bullet <= 28 words and strictly using PC KBM key names.\n\n"
+            "parallel exploration lives. IMPORTANT: Include any ALREADY-VERIFIED critical survival/control rule discovered "
+            "in prior rounds (using the exact PC KBM bindings from the control guide above to clear modal boxes quickly "
+            "instead of pressing literal on-screen gamepad letters or waiting, and avoiding repeating known hazards or "
+            "walking back out entrance doors) as bullet 1 in EVERY hypothesis, and vary the FRONTIER exploration tactic "
+            "as bullet 2 across the parallel lives so all lives clear solved early blockers quickly and explore distinct "
+            "routes at the furthest frontier. Keep each bullet <= 28 words and strictly using PC KBM key names.\n\n"
             "Return raw JSON matching this exact schema:\n"
             "{\n"
             '  "round_diagnosis": "1-2 concise sentences",\n'
@@ -687,26 +824,63 @@ class FrontierCoach:
             attempts.append((self.fallback_provider, self.fallback_model))
 
         last_exc: Exception | None = None
+        round_cost_usd = 0.0
         for prov, mod in attempts:
+            self._guard()
+            dt_s = 0.0
+            cost_usd = 0.0
+            invoked = False
             try:
                 raw_text, dt_s, cost_usd = self._invoke_provider(prov, mod, prompt, image_paths, system)
+                invoked = True
+                self.calls_used += 1
                 self.total_cost_usd += cost_usd
+                round_cost_usd += cost_usd
                 verdict = parse_coach_verdict(raw_text, ep_durations)
                 verdict.provider = prov
                 verdict.model = mod
                 verdict.latency_s = round(dt_s, 3)
-                verdict.cost_usd = round(cost_usd, 6)
-                self.calls_used += 1
+                verdict.cost_usd = round(round_cost_usd, 6)
                 self._log_ledger(round_idx, verdict)
                 return verdict
             except Exception as exc:
                 last_exc = exc
+                if not invoked:
+                    # Failed CLI launch still counts against failure ledger for transparency
+                    self._log_ledger_error(round_idx, prov, mod, dt_s, cost_usd, str(exc))
+                else:
+                    self._log_ledger_error(round_idx, prov, mod, dt_s, cost_usd, f"parse_failed: {exc}")
         raise RuntimeError(f"All FrontierCoach providers failed: {last_exc}")
+
+    def _log_ledger_error(
+        self,
+        round_idx: int,
+        provider: str,
+        model: str,
+        latency_s: float,
+        cost_usd: float,
+        error: str,
+    ) -> None:
+        rec = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "round_idx": int(round_idx),
+            "ok": False,
+            "provider": provider,
+            "model": model,
+            "latency_s": round(float(latency_s), 3),
+            "cost_usd": round(float(cost_usd), 6),
+            "calls_used": self.calls_used,
+            "cumulative_usd": round(self.total_cost_usd, 6),
+            "error": error[:400],
+        }
+        with self.ledger_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _log_ledger(self, round_idx: int, verdict: RoundCoachVerdict) -> None:
         rec = {
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "round_idx": int(round_idx),
+            "ok": True,
             "provider": verdict.provider,
             "model": verdict.model,
             "latency_s": verdict.latency_s,
@@ -772,20 +946,39 @@ def extract_windows_from_episode(
 
     hz = max(1e-3, float(events.hz))
     tier = min(3, max(0, int(verdict.progress_score * 4.0)))
-    cut_s = [t / hz for t in events.scene_cut_ticks]
+    # Use novel_scene_cut_ticks when cut classification ran; fall back to raw scene_cut_ticks for legacy synthetic events
+    has_classified_cuts = bool(events.novel_scene_cut_ticks or events.backtrack_cut_ticks)
+    novel_cut_s = [t / hz for t in (events.novel_scene_cut_ticks if has_classified_cuts else events.scene_cut_ticks)]
+    backtrack_cut_s = [t / hz for t in events.backtrack_cut_ticks]
     clear_s = [t / hz for t in events.text_box_clears]
     modal_adv_s = [t / hz for t in events.modal_advance_ticks]
     hud_s = [t / hz for t in (events.hud_obj_ticks + events.hud_prog_ticks)]
 
     def _turn_pressed_action_btn(tr: dict[str, Any]) -> bool:
+        if "has_action_btn" in tr and tr["has_action_btn"] is not None:
+            return bool(tr["has_action_btn"])
         pads = tr.get("pads")
         if isinstance(pads, list) and pads:
+            cd = max(0, int(tr.get("cont_dim", 2)))
             for p in pads:
-                if isinstance(p, list) and len(p) > 2 and any(float(v) > 0.5 for v in p[2:5]):
+                if isinstance(p, list) and len(p) > cd and any(float(v) > 0.5 for v in p[cd : cd + 3]):
                     return True
             return False
         raw = str(tr.get("raw", "")).lower()
         return any(tok in raw for tok in ("space", "enter", " lb", " f"))
+
+    def _split_contiguous_runs(raw_idxs: list[int], max_gap_s: float = 1.5) -> list[list[int]]:
+        if not raw_idxs:
+            return []
+        runs: list[list[int]] = [[raw_idxs[0]]]
+        for k in raw_idxs[1:]:
+            prev_k = runs[-1][-1]
+            dt = float(turns[k]["t_s"]) - float(turns[prev_k]["t_s"])
+            if (k - prev_k) <= 2 and dt <= max_gap_s:
+                runs[-1].append(k)
+            else:
+                runs.append([k])
+        return runs
 
     def _turn_payload(tr: dict[str, Any], weight: float | None = None) -> dict[str, Any]:
         p: dict[str, Any] = {
@@ -821,6 +1014,7 @@ def extract_windows_from_episode(
         return out, first_idx
 
     pos_windows: list[TrainingWindow] = []
+    covered_clear_spans: list[tuple[float, float]] = []
     for w_i, gw in enumerate(verdict.good_windows):
         idxs = [
             k
@@ -831,86 +1025,134 @@ def extract_windows_from_episode(
         if len(idxs) < min_supervised_turns:
             continue
 
-        # Slice contiguous runs into fixed-budget SASH training windows
+        # Split filtered indices into true contiguous temporal runs before slicing SASH windows
+        runs = _split_contiguous_runs(idxs)
         step = max(1, int(stride_frames))
         wf = max(min_supervised_turns, int(window_frames))
-        chunk_starts = list(range(0, max(1, len(idxs) - wf + 1), step))
-        if len(idxs) > wf and chunk_starts[-1] + wf < len(idxs):
-            chunk_starts.append(len(idxs) - wf)
-
-        for c_i, cs in enumerate(chunk_starts):
-            sub_idxs = idxs[cs : cs + wf]
-            if len(sub_idxs) < min_supervised_turns:
+        c_counter = 0
+        for run_idxs in runs:
+            if len(run_idxs) < min_supervised_turns:
                 continue
-            t0 = float(turns[sub_idxs[0]]["t_s"])
-            t1 = float(turns[sub_idxs[-1]]["t_s"])
+            chunk_starts = list(range(0, max(1, len(run_idxs) - wf + 1), step))
+            if len(run_idxs) > wf and chunk_starts[-1] + wf < len(run_idxs):
+                chunk_starts.append(len(run_idxs) - wf)
 
-            has_hud = any(t0 - 1.0 <= ts <= t1 + 1.5 for ts in hud_s)
-            has_cut = any(t0 - 1.0 <= ts <= t1 + 1.5 for ts in cut_s)
-            has_clear = any(t0 - 1.0 <= ts <= t1 + 2.0 for ts in clear_s)
+            for cs in chunk_starts:
+                sub_idxs = run_idxs[cs : cs + wf]
+                if len(sub_idxs) < min_supervised_turns:
+                    continue
+                t0 = float(turns[sub_idxs[0]]["t_s"])
+                t1 = float(turns[sub_idxs[-1]]["t_s"])
 
-            # Pure-pixel frozen-stall guard: NEVER drop windows that clear a text box or cross a scene cut/HUD gain!
-            if (not has_hud) and (not has_cut) and (not has_clear) and events.stall_mask:
-                st_flags = [
-                    events.stall_mask[min(len(events.stall_mask) - 1, int(turns[k]["req_tick"]))]
-                    for k in sub_idxs
-                ]
-                if (t1 - t0) >= 12.0 and float(np.mean(st_flags)) >= 0.92:
+                # Never positively reinforce walking back out an entrance/exit into an earlier zone!
+                has_backtrack = any(t0 - 1.5 <= bt <= t1 + 1.0 for bt in backtrack_cut_s)
+                if has_backtrack:
                     continue
 
-            if has_hud:
-                etag = "hud_gain"
-                bonus = 1.4
-            elif has_cut:
-                etag = "scene_cut"
-                bonus = 1.3
-            elif has_clear:
-                etag = "text_clear"
-                bonus = 1.35
-            else:
-                etag = "navigate"
-                bonus = 1.0
+                has_hud = any(t0 - 1.0 <= ts <= t1 + 1.5 for ts in hud_s)
+                has_cut = any(t0 - 1.0 <= ts <= t1 + 1.5 for ts in novel_cut_s)
+                has_clear = any(t0 - 1.0 <= ts <= t1 + 2.0 for ts in clear_s)
 
-            w_val = float(np.clip(gw.weight * (0.75 + 0.75 * verdict.progress_score) * bonus, 0.5, 2.5))
-            lead, first_lead_idx = _lead_in(sub_idxs[0], exclude_bad=True)
-            priors = _prior_good_thoughts(first_lead_idx)
-            sup = [_turn_payload(turns[k], weight=w_val) for k in sub_idxs]
-            pos_windows.append(
-                TrainingWindow(
-                    win_id=f"{verdict.ep_id}_g{w_i}_c{c_i}",
-                    ep_id=verdict.ep_id,
-                    round_idx=int(round_idx),
-                    tier=tier,
-                    event_tag=etag,
-                    progress_score=verdict.progress_score,
-                    weight=round(w_val, 3),
-                    t_start_s=round(t0, 2),
-                    t_end_s=round(t1, 2),
-                    prior_thoughts=priors,
-                    lead_in_turns=lead,
-                    supervised_turns=sup,
-                    is_negative=False,
-                    reason=gw.reason,
+                # Pure-pixel frozen-stall guard: NEVER drop windows that clear a text box or cross a novel cut/HUD gain!
+                if (not has_hud) and (not has_cut) and (not has_clear) and events.stall_mask:
+                    st_flags = [
+                        events.stall_mask[min(len(events.stall_mask) - 1, int(turns[k]["req_tick"]))]
+                        for k in sub_idxs
+                    ]
+                    if (t1 - t0) >= 12.0 and float(np.mean(st_flags)) >= 0.92:
+                        continue
+
+                if has_hud:
+                    etag = "hud_gain"
+                    bonus = 1.4
+                elif has_cut:
+                    etag = "scene_cut"
+                    bonus = 1.3
+                elif has_clear:
+                    etag = "text_clear"
+                    bonus = 1.35
+                    covered_clear_spans.append((t0, t1))
+                else:
+                    etag = "navigate"
+                    bonus = 1.0
+
+                w_val = float(np.clip(gw.weight * (0.75 + 0.55 * verdict.progress_score) * bonus, 0.5, 1.8))
+                lead, first_lead_idx = _lead_in(sub_idxs[0], exclude_bad=True)
+                priors = _prior_good_thoughts(first_lead_idx)
+                sup = [_turn_payload(turns[k], weight=w_val) for k in sub_idxs]
+                pos_windows.append(
+                    TrainingWindow(
+                        win_id=f"{verdict.ep_id}_g{w_i}_c{c_counter}",
+                        ep_id=verdict.ep_id,
+                        round_idx=int(round_idx),
+                        tier=tier,
+                        event_tag=etag,
+                        progress_score=verdict.progress_score,
+                        weight=round(w_val, 3),
+                        t_start_s=round(t0, 2),
+                        t_end_s=round(t1, 2),
+                        prior_thoughts=priors,
+                        lead_in_turns=lead,
+                        supervised_turns=sup,
+                        is_negative=False,
+                        reason=gw.reason,
+                    )
                 )
-            )
+                c_counter += 1
 
     # Pure-pixel agent-caused modal advance/clear rescue (H1/H3/H6):
-    # Even inside slow dialogue spans marked bad by Coach, rescue the crisp 1.8s action window
-    # where the agent's own button press actually advanced or cleared the modal box.
+    # Rescue crisp action-button presses that genuinely flipped a modal page (ink-XOR verified)
+    # or cleared the modal box; mask ALL non-button idle/wrong-key turns with weight=0.0!
     rescued_spans: list[tuple[float, float]] = []
-    modal_events_s = sorted(set(round(s, 2) for s in (clear_s + modal_adv_s)))
-    for m_i, ev_s in enumerate(modal_events_s):
-        win_lo = max(0.0, ev_s - 1.8)
-        win_hi = ev_s + 0.8
-        cand_idxs = [k for k, tr in enumerate(turns) if win_lo <= float(tr["t_s"]) <= win_hi]
-        pre_idxs = [k for k in cand_idxs if float(turns[k]["t_s"]) <= ev_s + 0.1]
-        if len(cand_idxs) < min_supervised_turns or not any(_turn_pressed_action_btn(turns[k]) for k in pre_idxs):
+    last_rescued_s = -999.0
+    modal_events: list[tuple[float, bool]] = []
+    for cs in clear_s:
+        modal_events.append((round(cs, 2), True))
+    for ms in modal_adv_s:
+        if not any(abs(ms - cs) <= 1.0 for cs in clear_s):
+            modal_events.append((round(ms, 2), False))
+    modal_events.sort(key=lambda z: z[0])
+
+    for m_i, (ev_s, is_clear) in enumerate(modal_events):
+        if (ev_s - last_rescued_s) < 1.5:
             continue
-        rescued_spans.append((win_lo, win_hi))
-        lead, first_lead_idx = _lead_in(cand_idxs[0], exclude_bad=False)
+        if is_clear and any(lo - 0.5 <= ev_s <= hi + 0.5 for lo, hi in covered_clear_spans):
+            continue
+        win_lo = max(0.0, ev_s - 1.6)
+        win_hi = ev_s + (0.8 if is_clear else 0.6)
+        cand_idxs = [k for k, tr in enumerate(turns) if win_lo <= float(tr["t_s"]) <= win_hi]
+        active_pre = [
+            k for k in cand_idxs if float(turns[k]["t_s"]) <= ev_s + 0.15 and _turn_pressed_action_btn(turns[k])
+        ]
+        if len(cand_idxs) < min_supervised_turns or not active_pre:
+            continue
+        first_act_idx = active_pre[0]
+        # Keep turns before the first active clearing press as masked lead-in context only!
+        sup_idxs = [k for k in cand_idxs if k >= first_act_idx][:window_frames]
+        if len(sup_idxs) < min_supervised_turns:
+            sup_idxs = cand_idxs[-min(len(cand_idxs), min_supervised_turns) :]
+        w_val = 1.6 if is_clear else 1.4
+        sup: list[dict[str, Any]] = []
+        n_pos_sup = 0
+        for k in sup_idxs:
+            tr = turns[k]
+            t_cur = float(tr["t_s"])
+            is_active = _turn_pressed_action_btn(tr)
+            # Supervise active action-button presses + brief post-flip/clear follow-through (>= min_supervised_turns),
+            # while masking pre-event idle/wrong-key turns with weight=0.0!
+            is_keep = is_active or (t_cur >= ev_s - 0.1)
+            tw = w_val if is_keep else 0.0
+            if tw > 0.0:
+                n_pos_sup += 1
+            sup.append(_turn_payload(tr, weight=tw))
+        if n_pos_sup < 2:
+            continue
+        t_res_lo = float(turns[sup_idxs[0]]["t_s"])
+        t_res_hi = float(turns[sup_idxs[-1]]["t_s"])
+        rescued_spans.append((t_res_lo, t_res_hi))
+        last_rescued_s = ev_s
+        lead, first_lead_idx = _lead_in(sup_idxs[0], exclude_bad=False)
         priors = _prior_good_thoughts(first_lead_idx)
-        w_val = 2.0 if any(abs(ev_s - cs) <= 0.3 for cs in clear_s) else 1.75
-        sup = [_turn_payload(turns[k], weight=w_val) for k in cand_idxs[:window_frames]]
         pos_windows.append(
             TrainingWindow(
                 win_id=f"{verdict.ep_id}_m{m_i}",
@@ -920,13 +1162,13 @@ def extract_windows_from_episode(
                 event_tag="text_clear",
                 progress_score=max(verdict.progress_score, 0.15),
                 weight=round(w_val, 3),
-                t_start_s=round(float(turns[cand_idxs[0]]["t_s"]), 2),
-                t_end_s=round(float(turns[cand_idxs[min(len(cand_idxs), window_frames) - 1]]["t_s"]), 2),
+                t_start_s=round(t_res_lo, 2),
+                t_end_s=round(t_res_hi, 2),
                 prior_thoughts=priors,
                 lead_in_turns=lead,
                 supervised_turns=sup,
                 is_negative=False,
-                reason="pure_pixel_verified_modal_advance_or_clear",
+                reason="pure_pixel_verified_modal_clear" if is_clear else "pure_pixel_verified_modal_page_flip",
             )
         )
 
@@ -981,17 +1223,43 @@ class FrontierReplayBank:
         return f"t{win.tier}_{win.event_tag}"
 
     def add_windows(self, pos: Sequence[TrainingWindow], neg: Sequence[TrainingWindow] = ()) -> None:
+        max_per_ep = max(4, self.max_per_bucket // 3)
         for w in pos:
             bkey = self._bucket_key(w)
             lst = self.buckets.setdefault(bkey, [])
+            lst = [x for x in lst if x.win_id != w.win_id]
             lst.append(w)
             lst.sort(key=lambda x: (x.progress_score * x.weight, x.round_idx), reverse=True)
             if len(lst) > self.max_per_bucket:
-                del lst[self.max_per_bucket :]
+                kept: list[TrainingWindow] = []
+                overflow: list[TrainingWindow] = []
+                ep_counts: dict[str, int] = {}
+                for x in lst:
+                    c = ep_counts.get(x.ep_id, 0)
+                    if c < max_per_ep and len(kept) < self.max_per_bucket:
+                        kept.append(x)
+                        ep_counts[x.ep_id] = c + 1
+                    else:
+                        overflow.append(x)
+                if len(kept) < self.max_per_bucket:
+                    kept.extend(overflow[: self.max_per_bucket - len(kept)])
+                lst = kept
+            self.buckets[bkey] = lst
+        existing_neg = {nw.win_id for nw in self.neg_windows}
         for nw in neg:
-            self.neg_windows.append(nw)
+            if nw.win_id not in existing_neg:
+                self.neg_windows.append(nw)
+                existing_neg.add(nw.win_id)
         if len(self.neg_windows) > self.max_neg:
             self.neg_windows = self.neg_windows[-self.max_neg :]
+
+    def rebase_as_prior(self) -> None:
+        """Mark all existing windows as prior-run history (round_idx=0) when warm-starting a new run."""
+        for lst in self.buckets.values():
+            for w in lst:
+                w.round_idx = 0
+        for nw in self.neg_windows:
+            nw.round_idx = 0
 
     def maybe_update_reference(self, ep_meta: dict[str, Any], verdict: CoachEpisodeVerdict) -> bool:
         prev_score = float(self.best_reference_ep.get("progress_score", -1.0)) if self.best_reference_ep else -1.0
@@ -1029,7 +1297,7 @@ class FrontierReplayBank:
         old_buckets: dict[str, list[TrainingWindow]] = {}
         for bkey, lst in self.buckets.items():
             nw = [w for w in lst if w.round_idx == round_idx]
-            ow = [w for w in lst if w.round_idx < round_idx]
+            ow = [w for w in lst if w.round_idx != round_idx]
             if nw:
                 new_buckets[bkey] = nw
             if ow:
@@ -1056,10 +1324,13 @@ class FrontierReplayBank:
                 pool = bmap[bk]
                 max_p = max(w.progress_score for w in pool)
                 is_nav = bk.endswith("_navigate")
+                # Scale by sqrt(pool_size) so tiny 2-window buckets never suffer 11x repetition collapse,
+                # while keeping healthy navigation share (~40%+) so dry-land 3D navigation is never forgotten!
+                size_scale = min(1.0, (len(pool) / 6.0) ** 0.5)
                 if has_higher_tier and bk == "t0_navigate":
-                    bw = 0.25
+                    bw = 0.85 * size_scale
                 else:
-                    bw = (1.0 + 1.5 * max_p) * (0.85 if is_nav else 1.75)
+                    bw = (1.0 + 1.0 * max_p) * (1.25 if is_nav else 1.35) * size_scale
                 b_weights.append(max(0.1, bw))
             w_tot = sum(b_weights)
             raw_q = [k * (w / w_tot) for w in b_weights]
@@ -1069,13 +1340,47 @@ class FrontierReplayBank:
                 order = sorted(range(len(keys)), key=lambda i: raw_q[i] - counts[i], reverse=True)
                 for idx in order[:rem]:
                     counts[idx] += 1
+            # Cap single-bucket over-repetition to <= 2x pool size whenever other buckets have unused diversity
+            total_cap_2x = sum(len(bmap[bk]) * 2 for bk in keys)
+            if total_cap_2x >= k:
+                excess = 0
+                for i, bk in enumerate(keys):
+                    cap_i = max(1, len(bmap[bk]) * 2)
+                    if counts[i] > cap_i:
+                        excess += counts[i] - cap_i
+                        counts[i] = cap_i
+                while excess > 0:
+                    progressed = False
+                    for i, bk in enumerate(keys):
+                        cap_i = max(1, len(bmap[bk]) * 2)
+                        if counts[i] < cap_i and excess > 0:
+                            counts[i] += 1
+                            excess -= 1
+                            progressed = True
+                    if not progressed:
+                        break
             out: list[TrainingWindow] = []
             for bk, cnt in zip(keys, counts):
                 if cnt <= 0:
                     continue
                 pool = bmap[bk]
                 weights = [max(0.1, w.weight * (0.25 + w.progress_score)) for w in pool]
-                out.extend(r.choices(pool, weights=weights, k=cnt))
+                # Draw without replacement per pass so every unique window in the bucket is covered cleanly
+                need = cnt
+                while need > 0:
+                    if need >= len(pool):
+                        perm = list(pool)
+                        r.shuffle(perm)
+                        out.extend(perm)
+                        need -= len(pool)
+                    else:
+                        avail = list(range(len(pool)))
+                        avail_w = list(weights)
+                        for _ in range(need):
+                            pick_pos = r.choices(range(len(avail)), weights=avail_w, k=1)[0]
+                            out.append(pool[avail.pop(pick_pos)])
+                            avail_w.pop(pick_pos)
+                        need = 0
             return out
 
         chosen = _sample_stratified(new_buckets, n_new) + _sample_stratified(old_buckets, n_old)
@@ -1235,8 +1540,10 @@ class SashServerManager:
         deadline = t0 + float(timeout_s)
         while time.perf_counter() < deadline:
             if self._proc.poll() is not None:
+                rc = self._proc.returncode
+                self.stop()
                 raise RuntimeError(
-                    f"sash.server(gpu={self.gpu_id}, port={self.port}) exited early rc={self._proc.returncode}; see {stdout_path}"
+                    f"sash.server(gpu={self.gpu_id}, port={self.port}) exited early rc={rc}; see {stdout_path}"
                 )
             try:
                 r = requests.get(f"{self.base_url}/health", timeout=2.0)
@@ -1411,11 +1718,11 @@ class LumineLoRATrainerClient:
         neg_windows: Sequence[TrainingWindow] = (),
         steps: int = 20,
         grad_accum: int = 2,
-        lr: float = 5e-5,
-        kl_coef: float = 0.04,
+        lr: float = 4.5e-5,
+        kl_coef: float = 0.05,
         neg_coef: float = 0.0,
         npo_beta: float = 0.25,
-        max_kl_stop: float = 1.5,
+        max_kl_stop: float = 0.12,
     ) -> dict[str, Any]:
         stripped = strip_lessons_block(clean_system_prompt)
         if "**Lessons from recent attempts**" in stripped:

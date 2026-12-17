@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from couch.adapter.env_proto import run_realtime_episode
 from couch.adapter.sm64_unified import Sm64RealtimeEnv, Sm64UnifiedEnv
 from couch.brain.coach import make_contact_sheet, sample_episode_indices
+from couch.brain.lumine_online import parse_sash_mtp_metrics
 from couch.brain.lumine_s2 import EpisodicReflector, LumineS2Client, LumineStreamingActor
 from couch.brain.value_critic import PixelOutcomeSense
 from scripts.gate_a_nitrogen_audit import parse_seeds, summarize_sm64_eval
@@ -141,6 +142,8 @@ def main() -> None:
                 t0 = time.perf_counter()
                 notes = list(reflector.notes) if reflector is not None else []
                 actor.reset_episode(episodic_notes=notes)
+                if args.reflect_lives <= 0 and "**Lessons from recent attempts**" in actor.system_prompt:
+                    raise RuntimeError("H7 violation: sealed eval prompt must not contain Lessons block")
                 ep = run_realtime_episode(env, actor, seed=seed, max_ticks=args.max_ticks, hz=args.hz)
                 actor.stop_episode()
                 wall_s = time.perf_counter() - t0
@@ -148,7 +151,23 @@ def main() -> None:
                 infos = ep["eval_info"]
 
                 telem = _extended_sm64_reach(infos, hz=args.hz)
-                hud = hud_sense.score_episode(frames)
+                hud_det = hud_sense.score_episode_detailed(frames)
+                hud = {
+                    "objective_up": hud_det["objective_up"],
+                    "progress_up": hud_det["progress_up"],
+                    "hurt": hud_det["hurt"],
+                    "deaths": hud_det["deaths"],
+                    "text_box_frac": hud_det["text_box_frac"],
+                }
+                prog_arr = hud_det["progress_series"]
+                obj_arr = hud_det["objective_series"]
+                hud_diag = {
+                    "stage_hud_frac": round(float(np.mean(hud_det["stage_hud_mask"])), 4) if len(frames) else 0.0,
+                    "max_hud_progress_read": int(np.max(prog_arr)) if len(prog_arr) else -1,
+                    "max_hud_obj_read": int(np.max(obj_arr)) if len(obj_arr) else -1,
+                    "n_hud_prog_events": len(hud_det["prog_pos_ticks"]),
+                    "n_hud_obj_events": len(hud_det["obj_pos_ticks"]),
+                }
                 astats = actor.stats()
 
                 sheet_path = sheets_dir / f"seed_{seed}.png"
@@ -198,7 +217,8 @@ def main() -> None:
                     "frame_to_action_ms": ep["frame_to_action_ms"],
                     **astats,
                     "sample_thoughts": actor.thoughts[:15],
-                    "hud": {k: v for k, v in hud.items() if k != "rewards"},
+                    "hud": hud,
+                    "hud_diag": hud_diag,
                     "eval_only_telem": telem,
                     "lesson_after": lesson,
                     "sheet": str(sheet_path),
@@ -223,30 +243,9 @@ def main() -> None:
 
     mtp_summary: dict[str, Any] = {}
     if args.sash_log and args.sash_log.exists():
-        lines = args.sash_log.read_text(encoding="utf-8").splitlines()[sash_log_start:]
-        rates: list[float] = []
-        retries = 0
-        for ln in lines:
-            if not ln.strip():
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            if rec.get("event") == "request":
-                if "accept_rate" in rec and rec["accept_rate"] is not None:
-                    rates.append(float(rec["accept_rate"]))
-                dg = rec.get("decode_guard")
-                if isinstance(dg, dict):
-                    retries += int(dg.get("retries", 0) or 0)
-        if rates:
-            mtp_summary = {
-                "n_requests": len(rates),
-                "mtp_accept_mean": round(float(np.mean(rates)), 4),
-                "mtp_accept_p50": round(float(np.median(rates)), 4),
-                "mtp_accept_p10": round(float(np.percentile(rates, 10)), 4),
-                "decode_retries_total": retries,
-            }
+        parsed = parse_sash_mtp_metrics(args.sash_log, start_line=sash_log_start)
+        if parsed.get("n_requests", 0) > 0:
+            mtp_summary = {k: v for k, v in parsed.items() if k != "next_line"}
 
     total_ticks = sum(r["total_ticks"] for r in results)
     late_ticks = sum(r["late_ticks"] for r in results)

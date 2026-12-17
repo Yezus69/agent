@@ -139,8 +139,8 @@ def main() -> None:
     ap.add_argument("--coach-max-calls", type=int, default=10)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=float, default=32.0)
-    ap.add_argument("--lora-lr", type=float, default=5e-5)
-    ap.add_argument("--kl-coef", type=float, default=0.04)
+    ap.add_argument("--lora-lr", type=float, default=4.5e-5)
+    ap.add_argument("--kl-coef", type=float, default=0.05)
     ap.add_argument("--neg-coef", type=float, default=0.0)
     ap.add_argument("--npo-beta", type=float, default=0.25)
     ap.add_argument("--train-steps", type=int, default=20)
@@ -152,6 +152,7 @@ def main() -> None:
     ap.add_argument("--clean-probe-from-round", type=int, default=3)
     ap.add_argument("--save-videos", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--resume-lora", type=Path, default=None)
+    ap.add_argument("--resume-bank", type=Path, default=None, help="Optional saved replay_bank.json to warm-start replay")
     ap.add_argument(
         "--objective",
         default="Enter Princess Peach's Castle, enter the Bob-omb Battlefield painting, climb to the summit, and collect a Power Star.",
@@ -204,7 +205,12 @@ def main() -> None:
         max_calls=args.coach_max_calls,
         max_usd=args.coach_max_usd,
     )
-    bank = FrontierReplayBank(max_per_bucket=24, max_neg=24)
+    if args.resume_bank and args.resume_bank.exists():
+        bank = FrontierReplayBank.load(args.resume_bank)
+        bank.rebase_as_prior()
+        print(f"[Gate 1] Loaded replay bank from {args.resume_bank}: buckets={bank.bucket_counts()}", flush=True)
+    else:
+        bank = FrontierReplayBank(max_per_bucket=24, max_neg=24)
     hud_sense = PixelOutcomeSense("sm64", device=f"cuda:{args.hud_gpu}")
     hud_lock = threading.Lock()
 
@@ -362,6 +368,8 @@ def main() -> None:
                     "n_errors": astats["n_errors"],
                     "text_box_frac": round(events.text_box_frac, 4),
                     "n_scene_cuts": len(events.scene_cut_ticks),
+                    "n_novel_cuts": len(events.novel_scene_cut_ticks),
+                    "n_backtrack_cuts": len(events.backtrack_cut_ticks),
                     "hud_diag": hud_diag,
                     "eval_only_telem": telem,
                 }
@@ -372,7 +380,7 @@ def main() -> None:
                     f"  [{ep_id}] hyp={hyp.name} | levels={telem['level_names']} castle={telem['entered_castle']} "
                     f"paint={telem['entered_painting_room']} bob={telem['entered_bob']} "
                     f"mtn={telem['reached_mountain']} summit={telem['reached_summit']} stars={telem['max_stars']} "
-                    f"| tb={events.text_box_frac:.2f} cuts={len(events.scene_cut_ticks)} "
+                    f"| tb={events.text_box_frac:.2f} cuts={len(events.novel_scene_cut_ticks)}new/{len(events.backtrack_cut_ticks)}back "
                     f"late={ep['late_ticks']} infer_p50={astats['lumine_infer_ms_p50']}ms",
                     flush=True,
                 )
@@ -394,16 +402,42 @@ def main() -> None:
             print(f"[Round {r_idx}] Rollout SASH MTP:", json.dumps(rollout_mtp), flush=True)
 
             # 2. Training-only Paid Frontier Coach review (pure pixels + own thoughts + KBM manual ONLY!)
-            verdict = coach.review_round(
-                r_idx,
-                round_metas,
-                objective=args.objective,
-                kbm_guide=kbm_guide,
-                kbm_brief=kbm_brief,
-                reference_ep=bank.best_reference_ep,
-                num_hypotheses=max(3, args.episodes_per_round),
-                prior_round_diagnoses=prior_diagnoses,
-            )
+            try:
+                verdict = coach.review_round(
+                    r_idx,
+                    round_metas,
+                    objective=args.objective,
+                    kbm_guide=kbm_guide,
+                    kbm_brief=kbm_brief,
+                    reference_ep=bank.best_reference_ep,
+                    num_hypotheses=max(3, args.episodes_per_round),
+                    prior_round_diagnoses=prior_diagnoses,
+                )
+            except Exception as coach_exc:
+                print(f"[Round {r_idx}] [COACH_ERROR] {coach_exc}; saving partial summary and stopping cleanly.", flush=True)
+                round_records.append(
+                    {
+                        "round_idx": r_idx,
+                        "wall_s": round(time.perf_counter() - t_round0, 2),
+                        "coach": {
+                            "error": str(coach_exc),
+                            "cumulative_usd": round(coach.total_cost_usd, 6),
+                            "calls_used": coach.calls_used,
+                        },
+                        "rollout_mtp": rollout_mtp,
+                        "episodes_eval_only": round_eval_recs,
+                    }
+                )
+                summary = {
+                    "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                    "trainer_init": init_res,
+                    "total_coach_calls": coach.calls_used,
+                    "total_coach_usd": round(coach.total_cost_usd, 6),
+                    "latest_lora_ckpt": str(latest_lora_ckpt) if latest_lora_ckpt else None,
+                    "rounds": round_records,
+                }
+                (out / "train_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                break
             prior_diagnoses.append(verdict.round_diagnosis)
             if verdict.next_hypotheses:
                 coach_hyps = verdict.next_hypotheses
@@ -524,15 +558,17 @@ def main() -> None:
                     shutil.rmtree(prev_tmpfs_dir, ignore_errors=True)
                 prev_tmpfs_dir = new_tmpfs
 
-                # Automatic MTP safety guard
+                # Automatic MTP safety guard (checks both real rollout MTP and reload warmup smoke)
                 smokes = [r.get("warmup_smoke", {}) for r in reload_res]
-                min_mtp = min((s["mtp_accept_mean"] for s in smokes if s.get("mtp_accept_mean") is not None), default=1.0)
-                max_ret = max((int(s.get("decode_retries_total", 0)) for s in smokes), default=0)
-                if min_mtp < 0.30 or max_ret >= 4:
+                min_smoke_mtp = min((s["mtp_accept_mean"] for s in smokes if s.get("mtp_accept_mean") is not None), default=1.0)
+                max_smoke_ret = max((int(s.get("decode_retries_total", 0)) for s in smokes), default=0)
+                min_roll_mtp = min((m["mtp_accept_mean"] for m in rollout_mtp if m.get("mtp_accept_mean") is not None), default=1.0)
+                max_roll_ret = max((int(m.get("decode_retries_total", 0)) for m in rollout_mtp), default=0)
+                if min_smoke_mtp < 0.35 or max_smoke_ret >= 2 or min_roll_mtp < 0.55 or max_roll_ret >= 4:
                     current_lr = max(1e-5, current_lr * 0.5)
                     print(
-                        f"[Round {r_idx}] [MTP_WARNING] min_mtp={min_mtp:.3f}, retries={max_ret}; "
-                        f"halving lr -> {current_lr:.1e}",
+                        f"[Round {r_idx}] [MTP_WARNING] smoke_mtp={min_smoke_mtp:.3f} (ret={max_smoke_ret}), "
+                        f"rollout_mtp={min_roll_mtp:.3f} (ret={max_roll_ret}); halving lr -> {current_lr:.1e}",
                         flush=True,
                     )
 
@@ -573,8 +609,16 @@ def main() -> None:
             }
             (out / "train_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-            if coach.total_cost_usd >= args.coach_max_usd * 0.95 and r_idx < args.rounds:
-                print(f"[Gate 1] Stopping early before budget cap (${coach.total_cost_usd:.3f}/${args.coach_max_usd:.2f})", flush=True)
+            avg_call_usd = coach.total_cost_usd / max(1, coach.calls_used)
+            if r_idx < args.rounds and (
+                coach.calls_used >= args.coach_max_calls
+                or coach.total_cost_usd + avg_call_usd * 0.8 >= args.coach_max_usd
+            ):
+                print(
+                    f"[Gate 1] Stopping early before budget cap "
+                    f"(calls={coach.calls_used}/{args.coach_max_calls}, ${coach.total_cost_usd:.3f}/${args.coach_max_usd:.2f})",
+                    flush=True,
+                )
                 break
     finally:
         for mgr in sash_managers:

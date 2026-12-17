@@ -171,6 +171,8 @@ class SashTurnRecord:
     has_thought: bool
     latency_ms: float
     pads: list[list[float]]
+    cont_dim: int = 2
+    has_action_btn: bool = False
 
 
 def _split_evenly(total: int, n: int) -> list[int]:
@@ -391,7 +393,11 @@ def build_lumine_system_prompt(
 def strip_lessons_block(system_prompt: str) -> str:
     """Strip any training-only '**Lessons from recent attempts**' block for pure Context Distillation (H3/H7)."""
     return re.sub(
-        r"\n\n\*\*Lessons from recent attempts\*\*\n[\s\S]*?(?=\n\n\*\*Reasoning history\*\*|\Z)",
+        r"(?:\n\n|\n|^)\*\*Lessons from recent attempts\*\*(?:\n[\s\S]*?)?(?=\n\n\*\*Reasoning history\*\*|\Z)",
+        "",
+        system_prompt,
+    ).lstrip("\n") if system_prompt.startswith("**Lessons from recent attempts**") else re.sub(
+        r"(?:\n\n|\n)\*\*Lessons from recent attempts\*\*(?:\n[\s\S]*?)?(?=\n\n\*\*Reasoning history\*\*|\Z)",
         "",
         system_prompt,
     )
@@ -1018,6 +1024,14 @@ class LumineStreamingActor:
             self._queue = pads
             if clean_raw:
                 obs_idx = out.obs_idx if out.obs_idx >= 0 else len(self.trace_turns)
+                non_cam_idxs = [
+                    j
+                    for j, lbl in enumerate(self.mapper.btn_labels)
+                    if not (lbl.upper().startswith(("C_", "CAM")) or lbl.upper() == "R")
+                ]
+                if not non_cam_idxs:
+                    non_cam_idxs = list(range(len(self.mapper.btn_labels)))
+                has_act = any(int(b[j]) > 0 for _, b in pads for j in non_cam_idxs if j < len(b))
                 self.trace_turns.append(
                     SashTurnRecord(
                         obs_idx=int(obs_idx),
@@ -1028,6 +1042,8 @@ class LumineStreamingActor:
                         has_thought=bool(out.reasoning_emitted),
                         latency_ms=round(float(out.latency_ms), 2),
                         pads=[[round(float(x), 4) for x in c.tolist()] + [int(v) for v in b.tolist()] for c, b in pads],
+                        cont_dim=int(self.spec.cont_dim),
+                        has_action_btn=bool(has_act),
                     )
                 )
 
