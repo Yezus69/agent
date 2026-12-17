@@ -62,9 +62,17 @@ class PixelOutcomeSense:
         if self._hud is not None:
             self._hud.close()
 
-    def score_episode(self, frames_rgb: np.ndarray) -> dict[str, Any]:
+    def score_episode_detailed(self, frames_rgb: np.ndarray) -> dict[str, Any]:
         t_len = int(len(frames_rgb))
         rewards = np.zeros(max(0, t_len - 1), dtype=np.float32)
+        text_box_mask = np.zeros(t_len, dtype=bool)
+        stage_hud_mask = np.zeros(t_len, dtype=bool)
+        progress_series = np.full(t_len, -1, dtype=np.int32)
+        objective_series = np.full(t_len, -1, dtype=np.int32)
+        obj_pos_ticks: list[int] = []
+        prog_pos_ticks: list[int] = []
+        hurt_ticks: list[int] = []
+        dead_ticks: list[int] = []
         obj_events = 0.0
         prog_events = 0.0
         hurt_events = 0.0
@@ -77,6 +85,14 @@ class PixelOutcomeSense:
                 "hurt": hurt_events,
                 "deaths": death_events,
                 "text_box_frac": 0.0,
+                "text_box_mask": text_box_mask,
+                "stage_hud_mask": stage_hud_mask,
+                "progress_series": progress_series,
+                "objective_series": objective_series,
+                "obj_pos_ticks": obj_pos_ticks,
+                "prog_pos_ticks": prog_pos_ticks,
+                "hurt_ticks": hurt_ticks,
+                "dead_ticks": dead_ticks,
             }
 
         import cv2
@@ -107,11 +123,23 @@ class PixelOutcomeSense:
             out = self._hud.step(frm, gpu_t, first=first, is_fade=is_fade)
             if bool(out["text_box"][0]):
                 text_boxes += 1
+                text_box_mask[i] = True
+            stage_hud_mask[i] = bool(out["stage_hud"][0])
+            progress_series[i] = int(out["coins"][0])
+            objective_series[i] = int(out["stars"][0])
             if i > 0:
                 op = float(out["obj_pos"][0])
                 pp = float(out["prog_pos"][0])
                 ht = float(out["hurt"][0])
                 dd = 1.0 if bool(out["dead"][0]) else 0.0
+                if op > 0.0:
+                    obj_pos_ticks.append(i)
+                if pp > 0.0:
+                    prog_pos_ticks.append(i)
+                if ht > 0.0:
+                    hurt_ticks.append(i)
+                if dd > 0.0:
+                    dead_ticks.append(i)
                 obj_events += op
                 prog_events += pp
                 hurt_events += ht
@@ -129,6 +157,25 @@ class PixelOutcomeSense:
             "hurt": hurt_events,
             "deaths": death_events,
             "text_box_frac": text_boxes / max(1, t_len),
+            "text_box_mask": text_box_mask,
+            "stage_hud_mask": stage_hud_mask,
+            "progress_series": progress_series,
+            "objective_series": objective_series,
+            "obj_pos_ticks": obj_pos_ticks,
+            "prog_pos_ticks": prog_pos_ticks,
+            "hurt_ticks": hurt_ticks,
+            "dead_ticks": dead_ticks,
+        }
+
+    def score_episode(self, frames_rgb: np.ndarray) -> dict[str, Any]:
+        det = self.score_episode_detailed(frames_rgb)
+        return {
+            "rewards": det["rewards"],
+            "objective_up": det["objective_up"],
+            "progress_up": det["progress_up"],
+            "hurt": det["hurt"],
+            "deaths": det["deaths"],
+            "text_box_frac": det["text_box_frac"],
         }
 
 

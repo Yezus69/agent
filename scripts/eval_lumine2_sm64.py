@@ -3,11 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
 import imageio.v3 as iio
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from couch.adapter.env_proto import run_realtime_episode
 from couch.adapter.sm64_unified import Sm64RealtimeEnv, Sm64UnifiedEnv
@@ -81,6 +86,7 @@ def main() -> None:
     ap.add_argument("--mouse-dx-thresh", type=int, default=120)
     ap.add_argument("--mouse-dy-thresh", type=int, default=90)
     ap.add_argument("--lumine-url", default="http://127.0.0.1:8793")
+    ap.add_argument("--sash-log", type=Path, default=None, help="Optional SASH jsonl log path for MTP acceptance reporting")
     ap.add_argument("--qwen-url", default="http://127.0.0.1:8792/v1/chat/completions")
     ap.add_argument(
         "--objective",
@@ -113,6 +119,7 @@ def main() -> None:
     seeds = parse_seeds(args.seeds)
     results: list[dict[str, Any]] = []
     async_mode = (not args.sync) and (not args.lockstep)
+    sash_log_start = len(args.sash_log.read_text(encoding="utf-8").splitlines()) if (args.sash_log and args.sash_log.exists()) else 0
 
     try:
         env = (
@@ -214,6 +221,33 @@ def main() -> None:
         hud_sense.close()
         client.close()
 
+    mtp_summary: dict[str, Any] = {}
+    if args.sash_log and args.sash_log.exists():
+        lines = args.sash_log.read_text(encoding="utf-8").splitlines()[sash_log_start:]
+        rates: list[float] = []
+        retries = 0
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if rec.get("event") == "request":
+                if "accept_rate" in rec and rec["accept_rate"] is not None:
+                    rates.append(float(rec["accept_rate"]))
+                dg = rec.get("decode_guard")
+                if isinstance(dg, dict):
+                    retries += int(dg.get("retries", 0) or 0)
+        if rates:
+            mtp_summary = {
+                "n_requests": len(rates),
+                "mtp_accept_mean": round(float(np.mean(rates)), 4),
+                "mtp_accept_p50": round(float(np.median(rates)), 4),
+                "mtp_accept_p10": round(float(np.percentile(rates, 10)), 4),
+                "decode_retries_total": retries,
+            }
+
     total_ticks = sum(r["total_ticks"] for r in results)
     late_ticks = sum(r["late_ticks"] for r in results)
     n_s = max(1, len(results))
@@ -223,6 +257,7 @@ def main() -> None:
         "mouse_dx_thresh": args.mouse_dx_thresh,
         "mouse_dy_thresh": args.mouse_dy_thresh,
         "server_health": health,
+        "sash_mtp_summary": mtp_summary,
         "n_seeds": len(results),
         "castle_rate": sum(1 for r in results if r["eval_only_telem"]["entered_castle"]) / n_s,
         "painting_room_rate": sum(1 for r in results if r["eval_only_telem"]["entered_painting_room"]) / n_s,

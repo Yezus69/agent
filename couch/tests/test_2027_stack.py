@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import time
 
@@ -28,6 +29,7 @@ from couch.brain.value_critic import DistributionalValueNet, _spearman_corr
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRAIN_MODULES = (
     REPO_ROOT / "couch/brain/lumine_s2.py",
+    REPO_ROOT / "couch/brain/lumine_online.py",
     REPO_ROOT / "couch/brain/frontier_oracle.py",
     REPO_ROOT / "couch/brain/value_critic.py",
     REPO_ROOT / "couch/brain/nitrogen_s1.py",
@@ -55,6 +57,10 @@ def test_h1_h6_ast_strict_on_2027_brain_modules():
 
     eval_src = (REPO_ROOT / "scripts/eval_2027_rt.py").read_text(encoding="utf-8")
     assert "FrontierOracle" not in eval_src, "H7 violation: eval_2027_rt.py must never import FrontierOracle"
+    eval_lum_src = (REPO_ROOT / "scripts/eval_lumine2_sm64.py").read_text(encoding="utf-8")
+    assert "FrontierOracle" not in eval_lum_src and "FrontierCoach" not in eval_lum_src, (
+        "H7 violation: eval_lumine2_sm64.py must never import FrontierOracle or FrontierCoach"
+    )
 
 
 def test_lumine_parser_and_kbm_mapper():
@@ -758,3 +764,470 @@ def test_pixel_outcome_sense_16x9_hud_accuracy() -> None:
         assert int(sense._hud._c_stars[0]) == 0
     finally:
         sense.close()
+
+
+def test_lumine_online_trace_capture_prompt_strip_and_pixel_analyzer(tmp_path: Path) -> None:
+    from couch.brain.lumine_online import (
+        analyze_pixel_trace,
+        parse_sash_mtp_metrics,
+        save_episode_trace,
+        select_keyframe_indices,
+    )
+    from couch.brain.lumine_s2 import (
+        ActionSlice,
+        LumineStepOutput,
+        LumineStreamingActor,
+        build_lumine_system_prompt,
+        strip_lessons_block,
+    )
+
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief="GAME: Generic\nMOVES:\n- Jump: press A.",
+        max_ticks=60,
+    )
+    clean_p = build_lumine_system_prompt(spec, "Reach goal", episodic_notes=())
+    notes_p = build_lumine_system_prompt(
+        spec,
+        "Reach goal",
+        episodic_notes=["Tap Space cleanly to clear dialogue.", "Avoid hazards."],
+    )
+    assert "**Lessons from recent attempts**" in notes_p
+    assert "**Lessons from recent attempts**" not in clean_p
+    assert strip_lessons_block(notes_p) == clean_p, "Context distillation prompt strip must match clean base prompt exactly"
+
+    class _TraceClient:
+        reasoning_rounds = 15
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def reset(self) -> None:
+            self.n = 0
+
+        def step(self, frame_rgb: np.ndarray, system_prompt: str, *, directive: str = "") -> LumineStepOutput:
+            idx = self.n
+            self.n += 1
+            th = "Plan ahead." if idx == 0 else ""
+            raw = (
+                (f"<|thought_start|>{th}<|thought_end|>" if th else "")
+                + "<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W"
+                "<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|><|im_end|>"
+            )
+            return LumineStepOutput(
+                raw=raw,
+                thought=th,
+                slices=[ActionSlice(0, 0, 0, ("w",)) for _ in range(6)],
+                latency_ms=12.5,
+                reasoning_emitted=bool(th),
+                obs_idx=idx,
+            )
+
+    # Synthetic 80-frame episode: normal -> text box [10..24] cleared at 25 -> fade [40..44] -> scene cut at 45 -> moving
+    rng = np.random.default_rng(101)
+    frames = np.zeros((80, 360, 640, 3), dtype=np.uint8)
+    for t in range(80):
+        if 40 <= t <= 44:
+            frames[t] = 4  # dark fade
+        elif 10 <= t <= 24:
+            frames[t] = 100  # static text box
+        else:
+            frames[t] = np.clip((t * 7) % 200 + 35, 35, 240)
+            frames[t, :, :200, 0] = int((t * 19) % 255)
+    tb_mask = np.zeros(80, dtype=bool)
+    tb_mask[10:25] = True
+    hud_det = {
+        "text_box_mask": tb_mask,
+        "obj_pos_ticks": [],
+        "prog_pos_ticks": [60],
+        "hurt_ticks": [],
+        "dead_ticks": [],
+        "objective_up": 0.0,
+        "progress_up": 1.0,
+        "hurt": 0.0,
+        "deaths": 0.0,
+    }
+    events = analyze_pixel_trace(frames, hud_det, hz=10.0)
+    assert 45 in events.scene_cut_ticks, f"Missed scene cut: {events.scene_cut_ticks}"
+    assert 25 in events.text_box_clears, f"Missed text clear: {events.text_box_clears}"
+    k_idxs = select_keyframe_indices(len(frames), events, num_frames=16)
+    assert len(k_idxs) == 16 and k_idxs == sorted(k_idxs) and k_idxs[0] == 0 and k_idxs[-1] == 79
+
+    with LumineStreamingActor(_TraceClient(), spec, "Reach goal", episodic_notes=["hint"], async_mode=False) as actor:  # type: ignore[arg-type]
+        actor.reset_episode(episodic_notes=["hint"])
+        for t in range(12):
+            actor(frames[t])
+        assert len(actor.trace_turns) == 6
+        assert actor.trace_turns[0].has_thought and actor.trace_turns[0].obs_idx == 0
+        assert not actor.trace_turns[0].raw.endswith("<|im_end|>")
+        meta = save_episode_trace(
+            tmp_path / "ep0",
+            frames,
+            actor.trace_turns,
+            events,
+            ep_id="r1_e0",
+            round_idx=1,
+            seed=1,
+            hypothesis_name="h0",
+            training_notes=["hint"],
+            actor_stats=actor.stats(),
+            hz=10.0,
+        )
+        assert Path(meta["sheet_path"]).exists()
+        assert (tmp_path / "ep0" / "frames_jpg" / "obs_0000.jpg").exists()
+
+    # SASH jsonl MTP parser check
+    sash_log = tmp_path / "sash.jsonl"
+    sash_log.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "startup"}),
+                json.dumps(
+                    {
+                        "event": "request",
+                        "accept_rate": 0.75,
+                        "total_ms": 68.0,
+                        "decode_guard": {"retries": 0},
+                        "mtp_phase_metrics": {
+                            "phase_counts": {
+                                "action": {"proposed": 12, "accepted": 9},
+                                "reasoning": {"proposed": 4, "accepted": 3},
+                            }
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "request",
+                        "accept_rate": 0.50,
+                        "total_ms": 92.0,
+                        "decode_guard": {"retries": 1},
+                        "mtp_phase_metrics": {
+                            "phase_counts": {
+                                "action": {"proposed": 8, "accepted": 4},
+                                "reasoning": {"proposed": 0, "accepted": 0},
+                            }
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mtp = parse_sash_mtp_metrics(sash_log, start_line=0)
+    assert mtp["n_requests"] == 2
+    assert abs(mtp["mtp_action_accept"] - (13 / 20)) < 1e-3
+    assert abs(mtp["mtp_reasoning_accept"] - 0.75) < 1e-3
+    assert mtp["decode_retries_total"] == 1
+
+
+def test_frontier_coach_parsing_h7_lockout_and_stratified_replay_bank(tmp_path: Path) -> None:
+    import random
+
+    from couch.brain.lumine_online import (
+        FrontierCoach,
+        FrontierReplayBank,
+        PixelTraceEvents,
+        extract_windows_from_episode,
+        parse_coach_verdict,
+    )
+
+    # H7 hard lockout
+    c_test = FrontierCoach(tmp_path / "c1", test_mode=True)
+    with pytest.raises(RuntimeError, match="test_mode"):
+        c_test.review_round(1, [{"ep_id": "e0", "sheet_path": str(tmp_path / "x.png")}], objective="g", kbm_guide="g", kbm_brief="b")
+
+    c_cap = FrontierCoach(tmp_path / "c2", test_mode=False, max_calls=0)
+    with pytest.raises(RuntimeError, match="call budget"):
+        c_cap.review_round(1, [{"ep_id": "e0", "sheet_path": str(tmp_path / "x.png")}], objective="g", kbm_guide="g", kbm_brief="b")
+
+    # Strict verdict parsing with clamping, bad windows, unranked fallback, hypothesis dedup
+    raw_resp = """```json
+    {
+      "round_diagnosis": "Ep0 cleared the modal box and entered interior; ep1 stalled.",
+      "episodes": [
+        {
+          "ep_id": "r1_e0", "rank": 1, "progress_score": 1.4, "beat_reference": true,
+          "milestone_reached": "entered_interior",
+          "good_windows": [
+            {"t_start_s": -5.0, "t_end_s": 25.0, "weight": 1.5, "reason": "good nav + clear"},
+            {"t_start_s": 26.0, "t_end_s": 26.5, "weight": 1.0, "reason": "too short should drop"}
+          ],
+          "bad_windows": [
+            {"t_start_s": 18.0, "t_end_s": 40.0, "reason": "stalled"}
+          ]
+        }
+      ],
+      "next_hypotheses": [
+        {"name": "h1", "notes": ["Tap Space cleanly on modal boxes."]},
+        {"name": "h1_dup", "notes": ["Tap Space cleanly on modal boxes."]},
+        {"name": "h2", "notes": ["Explore side doorway after entering main hall."]}
+      ]
+    }
+    ```"""
+    v = parse_coach_verdict(raw_resp, {"r1_e0": 40.0, "r1_e1": 40.0})
+    assert v.episodes["r1_e0"].progress_score == 1.0  # clamped
+    assert len(v.episodes["r1_e0"].good_windows) == 1
+    assert v.episodes["r1_e0"].good_windows[0].t_start_s == 0.0
+    assert "r1_e1" in v.episodes and v.episodes["r1_e1"].progress_score == 0.0
+    assert len(v.next_hypotheses) == 2
+
+    # Build a synthetic trace dir with 80 turns (0.0s .. 39.5s @ 0.5s) and verify bad-window exclusion & prior thoughts
+    ep_dir = tmp_path / "ep_trace"
+    ep_dir.mkdir()
+    turns = []
+    for k in range(80):
+        t_s = k * 0.5
+        has_th = (k % 15 == 0)
+        raw = (
+            ("<|thought_start|>Checking ahead.<|thought_end|>" if has_th else "")
+            + "<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>"
+        )
+        turns.append(
+            {
+                "obs_idx": k,
+                "req_tick": int(t_s * 10),
+                "apply_tick": int(t_s * 10),
+                "t_s": t_s,
+                "raw": raw,
+                "thought": "Checking ahead." if has_th else "",
+                "has_thought": has_th,
+                "image_path": str(ep_dir / f"f_{k}.jpg"),
+            }
+        )
+    (ep_dir / "turns.json").write_text(json.dumps(turns), encoding="utf-8")
+    events = PixelTraceEvents(
+        n_frames=400,
+        hz=10.0,
+        duration_s=40.0,
+        text_box_frac=0.1,
+        stall_frac=0.2,
+        fade_ticks=[],
+        scene_cut_ticks=[120],
+        text_box_starts=[30],
+        text_box_clears=[60],
+        hud_obj_ticks=[],
+        hud_prog_ticks=[],
+        hud_hurt_ticks=[],
+        hud_dead_ticks=[],
+        hud_summary={},
+        stall_mask=[False] * 400,
+    )
+    pos, neg = extract_windows_from_episode(ep_dir, v.episodes["r1_e0"], events, round_idx=1, window_frames=10, stride_frames=8)
+    assert len(pos) >= 2 and len(neg) == 1
+    # Ensure NO supervised turn in any positive window fell inside bad_window [18.0, 40.0]
+    for w in pos:
+        assert w.t_end_s < 18.0, f"Bad-window turn leaked into positive window: {w.t_start_s}..{w.t_end_s}"
+    assert any(w.event_tag in ("scene_cut", "text_clear") for w in pos)
+
+    # Stratified replay bank: Round 1 (early tier) + Round 2 (higher tier) -> 60/40 mix includes BOTH rounds!
+    bank = FrontierReplayBank(max_per_bucket=8)
+    bank.add_windows(pos, neg)
+    v2 = parse_coach_verdict(
+        json.dumps(
+            {
+                "round_diagnosis": "r2",
+                "episodes": [
+                    {
+                        "ep_id": "r2_e0",
+                        "rank": 1,
+                        "progress_score": 0.4,
+                        "beat_reference": False,
+                        "milestone_reached": "stage2",
+                        "good_windows": [{"t_start_s": 0.0, "t_end_s": 16.0, "weight": 1.2, "reason": "r2"}],
+                        "bad_windows": [],
+                    }
+                ],
+                "next_hypotheses": [],
+            }
+        ),
+        {"r2_e0": 40.0},
+    )
+    pos2, _ = extract_windows_from_episode(ep_dir, v2.episodes["r2_e0"], events, round_idx=2, window_frames=10, stride_frames=8)
+    bank.add_windows(pos2)
+    batch = bank.sample_round_batch(round_idx=2, n_samples=20, new_frac=0.60, rng=random.Random(7))
+    r1_cnt = sum(1 for w in batch if w.round_idx == 1)
+    r2_cnt = sum(1 for w in batch if w.round_idx == 2)
+    assert r1_cnt > 0 and r2_cnt > 0, f"Stratified replay failed to mix rounds: r1={r1_cnt}, r2={r2_cnt}"
+    saved = bank.save(tmp_path / "bank.json")
+    bank2 = FrontierReplayBank.load(saved)
+    assert bank2.total_positive() == bank.total_positive()
+
+    # Verify dict-keyed episodes parse cleanly & 0 matched episodes raises ValueError
+    dict_verdict = parse_coach_verdict(
+        json.dumps(
+            {
+                "round_diagnosis": "dict format",
+                "episodes": {
+                    "r1_e0": {"rank": 1, "progress_score": 0.3, "milestone_reached": "ok", "good_windows": [], "bad_windows": []}
+                },
+                "next_hypotheses": [],
+            }
+        ),
+        {"r1_e0": 40.0},
+    )
+    assert dict_verdict.episodes["r1_e0"].progress_score == 0.3
+    with pytest.raises(ValueError, match="matched 0"):
+        parse_coach_verdict('{"round_diagnosis": "", "episodes": []}', {"r1_e0": 40.0})
+
+    # Pure-pixel modal-advance rescue: active button press inside a bad_window IS rescued; passive scroll is NOT
+    ep_modal = tmp_path / "ep_modal"
+    ep_modal.mkdir()
+    m_turns = []
+    for k in range(60):
+        t_s = k * 0.2
+        pressed = (20 <= k <= 26)  # button press around t=4.0..5.2s
+        raw = "<|action_start|>0 0 0<|action_sep|> Space<|action_sep|><|action_sep|> Space<|action_sep|><|action_sep|><|action_sep|><|action_end|>" if pressed else "<|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_end|>"
+        pads = [[0.0, 0.0, 1 if pressed else 0, 0, 0, 0, 0, 0, 0]] * 2
+        m_turns.append(
+            {
+                "obs_idx": k,
+                "req_tick": int(round(t_s * 10)),
+                "apply_tick": int(round(t_s * 10)),
+                "t_s": round(t_s, 2),
+                "raw": raw,
+                "thought": "",
+                "has_thought": False,
+                "pads": pads,
+                "image_path": str(ep_modal / f"f_{k}.jpg"),
+            }
+        )
+    (ep_modal / "turns.json").write_text(json.dumps(m_turns), encoding="utf-8")
+    m_events = PixelTraceEvents(
+        n_frames=120,
+        hz=10.0,
+        duration_s=12.0,
+        text_box_frac=0.8,
+        stall_frac=0.5,
+        fade_ticks=[],
+        scene_cut_ticks=[],
+        text_box_starts=[10],
+        text_box_clears=[54],  # t=5.4s (after active Space press -> SHOULD rescue)
+        modal_advance_ticks=[100],  # t=10.0s (no button pressed -> MUST NOT rescue!)
+        hud_obj_ticks=[],
+        hud_prog_ticks=[],
+        hud_hurt_ticks=[],
+        hud_dead_ticks=[],
+        hud_summary={},
+        stall_mask=[False] * 120,
+    )
+    bad_all = parse_coach_verdict(
+        json.dumps(
+            {
+                "round_diagnosis": "slow modal",
+                "episodes": [
+                    {
+                        "ep_id": "m0",
+                        "rank": 1,
+                        "progress_score": 0.1,
+                        "good_windows": [],
+                        "bad_windows": [{"t_start_s": 0.0, "t_end_s": 12.0, "reason": "slow modal"}],
+                    }
+                ],
+                "next_hypotheses": [],
+            }
+        ),
+        {"m0": 12.0},
+    ).episodes["m0"]
+    m_pos, m_neg = extract_windows_from_episode(ep_modal, bad_all, m_events, round_idx=1, window_frames=12)
+    assert len(m_pos) == 1 and m_pos[0].event_tag == "text_clear", f"Expected 1 rescued modal clear, got {m_pos}"
+    assert m_pos[0].t_start_s <= 5.4 <= m_pos[0].t_end_s + 0.5
+    # And negative window must NOT overlap the rescued active-press span!
+    for nw in m_neg:
+        assert not (nw.t_start_s <= 5.0 <= nw.t_end_s)
+
+    # Stratified within-round sampling must give event buckets balanced share against 20:1 navigate pool
+    sb = FrontierReplayBank(max_per_bucket=30)
+    sb.add_windows(m_pos)  # 1 text_clear window in round 1
+    nav_wins = [pos[0]] * 20  # flood navigate bucket
+    from dataclasses import replace as _dc_replace
+
+    sb.add_windows([_dc_replace(pos[0], win_id=f"nav_{i}", event_tag="navigate", round_idx=1) for i in range(20)])
+    sb_batch = sb.sample_round_batch(round_idx=1, n_samples=20, rng=random.Random(3))
+    tc_hits = sum(1 for w in sb_batch if w.event_tag == "text_clear")
+    assert tc_hits >= 8, f"Event bucket drowned by navigate pool: tc_hits={tc_hits}/20"
+
+
+def test_lora_worker_math_kl_zero_npo_bounded_and_save_reload(tmp_path: Path) -> None:
+    from scripts.lumine2_lora_worker import (
+        build_sash_training_batch,
+        compute_bounded_npo_loss,
+        compute_kl_and_ce_loss,
+        inject_lora,
+        load_lora_weights,
+        save_lora_weights,
+        set_lora_enabled,
+    )
+
+    # Hard context-distillation assertion on unstripped Lessons prompt
+    with pytest.raises(ValueError, match="Lessons"):
+        build_sash_training_batch(
+            None,
+            "System\n\n**Lessons from recent attempts**\n- secret hint\n\n**Reasoning history**",
+            {"supervised_turns": [{"image_path": "x.jpg", "reply": "a"}]},
+            torch.device("cpu"),
+        )
+
+    torch.manual_seed(17)
+
+    class _TinyLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(32, 32, bias=False)
+            self.lm_head = torch.nn.Linear(32, 64, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    m = _TinyLM()
+    wrapped = inject_lora(m, ("proj",), rank=4, alpha=8.0, layer_prefix="")
+    assert len(wrapped) == 1
+    x = torch.randn(16, 32)
+    labels = torch.randint(0, 64, (16,))
+    weights = torch.ones(16)
+
+    # Step-0 exact parity: enabled=False == enabled=True -> KL == 0.0
+    set_lora_enabled(wrapped, False)
+    with torch.no_grad():
+        ref_h = m(x)
+    set_lora_enabled(wrapped, True)
+    sel_h = m(x)
+    loss0, ce0, kl0 = compute_kl_and_ce_loss(m.lm_head, sel_h, ref_h, labels, weights, kl_coef=0.05)
+    assert abs(kl0) < 1e-6, f"Step-0 KL must be 0.0, got {kl0}"
+
+    # Positive gradient steps reduce CE while KL stays finite & positive
+    opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=2e-2)
+    for _ in range(15):
+        opt.zero_grad()
+        h = m(x)
+        loss, _, _ = compute_kl_and_ce_loss(m.lm_head, h, ref_h, labels, weights, kl_coef=0.05)
+        loss.backward()
+        opt.step()
+    _, ce1, kl1 = compute_kl_and_ce_loss(m.lm_head, m(x), ref_h, labels, weights, kl_coef=0.05)
+    assert ce1 < ce0 * 0.7 and np.isfinite(kl1) and kl1 > 0.0
+
+    # Bounded NPO reduces probability on bad labels cleanly without NaN and respects excluded tokens
+    bad_labels = torch.randint(0, 64, (16,))
+    bad_labels[:4] = 0  # excluded structural token
+    npo_loss, npo_v, npo_kl = compute_bounded_npo_loss(
+        m.lm_head, m(x), ref_h, bad_labels, exclude_token_ids=[0], beta=0.25, kl_coef=0.10
+    )
+    assert np.isfinite(npo_v) and np.isfinite(npo_kl)
+    opt.zero_grad()
+    npo_loss.backward()
+    opt.step()
+
+    # Save/load LoRA bit-identical roundtrip + merged weight matches forward()
+    ckpt = save_lora_weights(wrapped, tmp_path / "lora.safetensors", meta={"round": 1})
+    merged_before = wrapped["proj"].merged_weight_bf16()
+    with torch.no_grad():
+        out_lora = m.proj(x)
+        out_merged = torch.nn.functional.linear(x, merged_before.float())
+    assert float((out_lora - out_merged).abs().max().item()) < 5e-2
+    wrapped["proj"].lora_b.data.zero_()
+    assert load_lora_weights(wrapped, ckpt) == 1
+    assert torch.equal(wrapped["proj"].merged_weight_bf16(), merged_before)

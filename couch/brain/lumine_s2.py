@@ -158,6 +158,19 @@ class LumineStepOutput:
     latency_ms: float
     error: str | None = None
     reasoning_emitted: bool = False
+    obs_idx: int = -1
+
+
+@dataclass
+class SashTurnRecord:
+    obs_idx: int
+    req_tick: int
+    apply_tick: int
+    raw: str
+    thought: str
+    has_thought: bool
+    latency_ms: float
+    pads: list[list[float]]
 
 
 def _split_evenly(total: int, n: int) -> list[int]:
@@ -372,6 +385,15 @@ def build_lumine_system_prompt(
         "consecutive execution frames spaced 200 ms apart. Use the latest image to assess progress: if the plan remains "
         "applicable and is unfinished, continue executing it; if it is complete or the latest observation shows it no longer "
         "applies, replan."
+    )
+
+
+def strip_lessons_block(system_prompt: str) -> str:
+    """Strip any training-only '**Lessons from recent attempts**' block for pure Context Distillation (H3/H7)."""
+    return re.sub(
+        r"\n\n\*\*Lessons from recent attempts\*\*\n[\s\S]*?(?=\n\n\*\*Reasoning history\*\*|\Z)",
+        "",
+        system_prompt,
     )
 
 
@@ -632,6 +654,7 @@ class LumineS2Client:
                     slices=slices,
                     latency_ms=dt_ms,
                     reasoning_emitted=bool(thought) or (_THOUGHT_START in raw),
+                    obs_idx=obs_i,
                 )
             except Exception as exc:
                 dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -795,6 +818,13 @@ class LumineStreamingActor:
             mouse_dx_thresh=mouse_dx_thresh,
             mouse_dy_thresh=mouse_dy_thresh,
         )
+        self.base_system_prompt = build_lumine_system_prompt(
+            spec,
+            objective,
+            reasoning_rounds=client.reasoning_rounds,
+            episodic_notes=(),
+            bindings=bindings,
+        )
         self.system_prompt = build_lumine_system_prompt(
             spec,
             objective,
@@ -805,6 +835,7 @@ class LumineStreamingActor:
         self._queue: list[tuple[np.ndarray, np.ndarray]] = []
         self.thoughts: list[tuple[int, str]] = []
         self.raw_outputs: list[tuple[int, str]] = []
+        self.trace_turns: list[SashTurnRecord] = []
         self.tick_intents: list[str] = []
         self.latencies_ms: list[float] = []
         self.errors: list[str] = []
@@ -902,6 +933,13 @@ class LumineStreamingActor:
         self.stop_episode()
         if objective is not None:
             self.objective = objective
+            self.base_system_prompt = build_lumine_system_prompt(
+                self.spec,
+                self.objective,
+                reasoning_rounds=self.client.reasoning_rounds,
+                episodic_notes=(),
+                bindings=self.mapper.bindings,
+            )
         if episodic_notes is not None:
             self._episodic_notes = list(episodic_notes)
         if episodic_notes is not None or objective is not None:
@@ -917,6 +955,7 @@ class LumineStreamingActor:
         self._queue.clear()
         self.thoughts.clear()
         self.raw_outputs.clear()
+        self.trace_turns.clear()
         self.tick_intents.clear()
         self.latencies_ms.clear()
         self.errors.clear()
@@ -967,14 +1006,30 @@ class LumineStreamingActor:
 
     def _consume_output(self, req_tick: int, out: LumineStepOutput) -> None:
         self.latencies_ms.append(out.latency_ms)
-        if out.raw:
-            self.raw_outputs.append((req_tick, out.raw))
+        clean_raw = out.raw.removesuffix("<|im_end|>") if out.raw else ""
+        if clean_raw:
+            self.raw_outputs.append((req_tick, clean_raw))
         if out.error:
             self.errors.append(out.error)
         if out.thought:
             self.thoughts.append((req_tick, out.thought))
         if not out.error:
-            self._queue = self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query)
+            pads = self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query)
+            self._queue = pads
+            if clean_raw:
+                obs_idx = out.obs_idx if out.obs_idx >= 0 else len(self.trace_turns)
+                self.trace_turns.append(
+                    SashTurnRecord(
+                        obs_idx=int(obs_idx),
+                        req_tick=int(req_tick),
+                        apply_tick=int(self._tick),
+                        raw=clean_raw,
+                        thought=out.thought,
+                        has_thought=bool(out.reasoning_emitted),
+                        latency_ms=round(float(out.latency_ms), 2),
+                        pads=[[round(float(x), 4) for x in c.tolist()] + [int(v) for v in b.tolist()] for c, b in pads],
+                    )
+                )
 
     def _next_directive(self) -> str:
         if self.director is None:
