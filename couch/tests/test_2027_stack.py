@@ -78,16 +78,22 @@ def test_lumine_parser_and_kbm_mapper():
         brief="Generic 3D manual",
         max_ticks=100,
     )
-    mapper = KbmToPadMapper(spec)
-    pads = mapper.slices_to_pads(slices, n_ticks=2)
+    mapper_small = KbmToPadMapper(spec, mouse_dx_thresh=8)
+    pads = mapper_small.slices_to_pads(slices, n_ticks=2)
     assert len(pads) == 2
     assert pads[0][0][1] > 0.5  # forward W
     assert pads[0][1][0] == 1  # Space -> A
     assert pads[0][1][3] == 1  # dx=+18 with invert_cam_x=True pans right via C_LEFT
     assert pads[1][1][1] == 1  # LB -> B
     assert pads[1][1][2] == 1  # Ctrl -> Z
+    # Default threshold must ignore tiny 18px micro-jitter instead of firing 45-deg snaps
+    mapper_default = KbmToPadMapper(spec)
+    pads_default = mapper_default.slices_to_pads(slices, n_ticks=2)
+    assert pads_default[0][1][3] == 0 and pads_default[1][1][3] == 0
     prompt = build_lumine_system_prompt(spec, "Reach the summit", episodic_notes=["Avoid the moat"])
     assert "Avoid the moat" in prompt and "Reach the summit" in prompt
+    assert "**Instructions**" in prompt and "**Key Constraints**" in prompt
+    assert "Lmb" not in prompt
 
 
 def test_h7_frontier_oracle_hard_lockout(tmp_path: Path):
@@ -506,3 +512,78 @@ def test_vjepa_ensemble_lcb_offline_imagination() -> None:
     assert np.isfinite(st["wm_loss"]) and st["k_members"] == 3.0
     nv, ep_std, pa = ens.predict_with_uncertainty(torch.randn(4, 4, 1024), torch.randn(4, ACTION_HORIZON, ACTION_DIM), torch.randn(4, 1024))
     assert nv.shape == (4, 1024) and ep_std.shape == (4,) and float(ep_std.min().item()) >= 0.0 and pa.shape == (4,)
+
+
+def test_lumine_non_destructive_accumulator_shift_prompt_and_async_h5() -> None:
+    from couch.brain.lumine_s2 import ActionSlice, LumineStepOutput, LumineStreamingActor
+
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief=(
+            "GAME: Test Platformer (Console), a 3D platformer.\n"
+            "CONTROLS (stick, A, B, Z):\n"
+            "- A: jump\n"
+            "- B: attack\n"
+            "MOVES:\n"
+            "- Long jump: press Z, then A.\n"
+            "- Read sign: press B; A or B scrolls.\n"
+        ),
+        max_ticks=50,
+    )
+    prompt = build_lumine_system_prompt(spec, "Collect the target")
+    assert "CONTROLS (stick" not in prompt
+    assert "press Ctrl, then Space" in prompt
+    assert "press LB; Space or LB scrolls" in prompt
+    assert "Lmb" not in prompt
+
+    # Non-destructive residual accumulator: dx=300 across 2 chunks with thresh=120 fires 2 snaps & keeps +60 residual
+    mapper = KbmToPadMapper(spec, mouse_dx_thresh=120)
+    big_sweep = [ActionSlice(50, 0, 0, ("w", "shift")) for _ in range(6)]  # total dx=300, 150/tick
+    pads1 = mapper.slices_to_pads(big_sweep, n_ticks=2)
+    # Shift preserves full run speed 1.0 (not 0.5)
+    assert pads1[0][0][1] > 0.99
+    # Tick 0: +150 >= 120 -> fire C_LEFT, residual=+30, cooldown=1; Tick 1: +150 -> accum=180, cooldown->0
+    assert pads1[0][1][3] == 1 and pads1[1][1][3] == 0
+    assert abs(mapper._dx_accum - 180.0) < 1e-5
+    # Next idle chunk: Tick 0 fires second C_LEFT from preserved residual (180 >= 120 -> residual=60)
+    idle_walk = [ActionSlice(0, 0, 0, ("w", "alt")) for _ in range(6)]
+    pads2 = mapper.slices_to_pads(idle_walk, n_ticks=2)
+    assert pads2[0][1][3] == 1
+    assert abs(pads2[0][0][1] - 0.5) < 1e-4  # Alt slows walk to 0.5
+
+    # Value critic must have zero SM64 stage hardcoding (H6)
+    vc_src = (REPO_ROOT / "couch/brain/value_critic.py").read_text(encoding="utf-8").lower()
+    for banned in ("courtyard", "boss summit", "entered interior", "wooden bridge", "coin counter"):
+        assert banned not in vc_src, f"H6 stage hardcoding {banned!r} still in value_critic.py"
+
+    # H5 non-blocking async actor: slow client sleeping 0.4s must NOT stall 10 Hz __call__
+    class _SlowMockClient:
+        reasoning_rounds = 15
+
+        def reset(self) -> None:
+            pass
+
+        def step(self, frame_rgb: np.ndarray, system_prompt: str, *, directive: str = "") -> LumineStepOutput:
+            time.sleep(0.4)
+            return LumineStepOutput(
+                raw="<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>",
+                thought="",
+                slices=[ActionSlice(0, 0, 0, ("w",)) for _ in range(6)],
+                latency_ms=400.0,
+            )
+
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    with LumineStreamingActor(_SlowMockClient(), spec, "Explore", async_mode=True) as actor:  # type: ignore[arg-type]
+        actor.reset_episode()
+        t0 = time.perf_counter()
+        for _ in range(8):
+            c, b = actor(frame)
+            assert c.shape == (2,) and b.shape == (7,)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 50.0, f"H5 violation: async LumineStreamingActor blocked ({dt_ms:.1f} ms for 8 ticks)"
+        time.sleep(0.5)
+        c_after, _ = actor(frame)
+        assert c_after[1] > 0.9, "Completed async chunk was not delivered to playback queue"

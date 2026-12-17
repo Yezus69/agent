@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from dataclasses import dataclass, field
 import json
+import math
 import re
 import threading
 import time
@@ -49,13 +51,95 @@ _CANONICAL_KEYS: dict[str, str] = {
 for _ch in "abcdefghijklmnopqrstuvwxyz":
     _CANONICAL_KEYS[_ch] = _ch
 
-_VALID_KEY_PROMPT = """**Valid key names**
+_LUMINE_PREAMBLE = """You are an experienced PC gamer, highly skilled at using the keyboard and mouse. You know the game mechanics and pacing well, can quickly identify key information in live gameplay images based on the current objective, and can make precise decisions.
+
+You will receive consecutive historical images sampled at 200ms intervals and the corresponding actions that have already been executed. Use the historical images, historical actions, current image, and current objective to plan the actions for the next 200ms. The actions consist of 6 time steps spaced 33ms apart; each action starts at its corresponding time and lasts 33ms, until the next step begins.
+
+You have two operating modes:
+
+1. Instant mode
+- Always output actions only.
+- Do not output any reasoning.
+
+2. Adaptive Thinking mode
+- Output actions only by default.
+- Output reasoning only when the current situation changes significantly, the previous strategy no longer applies, or you need to reassess the objective or adjust your tactics.
+- If the previous strategy still applies to the current situation, the objective has not changed, and the image contains no significant new information, do not output reasoning; output actions directly.
+- Even when you output reasoning, you must also output actions.
+
+**Output Format**
+- In Instant mode, or when no reasoning is needed in Adaptive Thinking mode:
+<|action_start|>dx dy wheel<|action_sep|> k1 k2 k3<|action_sep|> k4 k5<|action_sep|> k6<|action_sep|> k7<|action_sep|> k8<|action_sep|> k9 k10<|action_end|>
+
+- When reasoning is necessary in Adaptive Thinking mode:
+<|thought_start|>reasoning content<|thought_end|><|action_start|>dx dy wheel<|action_sep|> k1 k2 k3<|action_sep|> k4 k5<|action_sep|> k6<|action_sep|> k7<|action_sep|> k8<|action_sep|> k9 k10<|action_end|>
+
+**Instructions**
+1. Always output keyboard and mouse actions, enclosed in the <|action_start|> and <|action_end|> tags.
+2. In Adaptive Thinking mode, output reasoning only when necessary, enclosed in the <|thought_start|> and <|thought_end|> tags.
+3. Mouse movement: first provide the relative displacement dx, dy and the scroll-wheel amount wheel.
+- dx>0 means moving the mouse to the right; dx<0 means moving it to the left.
+- dy>0 means moving the mouse down; dy<0 means moving it up.
+- wheel>0 means scrolling the wheel up; wheel<0 means scrolling it down.
+4. Key sequence: after the mouse movement, list exactly 6 groups of keys, each corresponding to 33ms.
+- Separate multiple keys in the same group with spaces.
+- Separate different groups with <|action_sep|>.
+- If a group has no keys, leave that group empty, but retain <|action_sep|>.
+5. Every key name must exactly match the spelling in the "Valid Key Names" list below.
+6. Output only a plain string in the required format, with no line breaks, explanations, or quotation marks.
+
+**Valid Key Names**
 - Mouse buttons: LB RB MB
 - Number keys: Zero One Two Three Four Five Six Seven Eight Nine
 - Letter keys: A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
 - Function keys: F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12
 - Control keys: Caps Esc Alt Ctrl Shift RAlt RCtrl RShift Space Tab Backspace Enter
-- Navigation keys: Home End PageUp PageDown Left Up Right Down"""
+- Screenshot key: PrintScreen
+- Editing keys: Insert Delete
+- Navigation keys: Home End PageUp PageDown Left Up Right Down
+- Symbol keys: ; = , - . / ` [ \\ ] '
+
+**Key Constraints**
+- Alt Ctrl Shift mean left Alt, left Ctrl, and left Shift by default; RAlt RCtrl RShift mean right Alt, right Ctrl, and right Shift, respectively.
+- Use English names for number keys: output One for 1 and Two for 2; do not output 1/2/3/4 directly.
+- Use LB/RB/MB for the left, right, and middle mouse buttons, respectively; do not output LMB/RMB/MMB.
+- Do not output any key that is not in the valid key names list."""
+
+_PROMPT_KEY_DISPLAY: dict[str, str] = {
+    "lb": "LB",
+    "lmb": "LB",
+    "rb": "RB",
+    "rmb": "RB",
+    "mb": "MB",
+    "mmb": "MB",
+    "ctrl": "Ctrl",
+    "lctrl": "Ctrl",
+    "rctrl": "RCtrl",
+    "shift": "Shift",
+    "lshift": "Shift",
+    "rshift": "RShift",
+    "alt": "Alt",
+    "lalt": "Alt",
+    "ralt": "RAlt",
+    "space": "Space",
+    "enter": "Enter",
+    "esc": "Esc",
+    "escape": "Esc",
+    "tab": "Tab",
+    "left": "Left",
+    "right": "Right",
+    "up": "Up",
+    "down": "Down",
+}
+
+
+def _display_key_name(key: str) -> str:
+    low = key.casefold()
+    if low in _PROMPT_KEY_DISPLAY:
+        return _PROMPT_KEY_DISPLAY[low]
+    if len(key) == 1:
+        return key.upper()
+    return key.title()
 
 
 @dataclass(frozen=True)
@@ -129,8 +213,8 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
         "A": ("space", "enter"),
         "B": ("lmb", "f", "e"),
         "Z": ("ctrl", "c"),
-        "C_LEFT": ("left", "q"),
-        "C_RIGHT": ("right",),
+        "C_LEFT": ("right",),
+        "C_RIGHT": ("left",),
         "C_DOWN": ("down", "v"),
         "C_UP": ("up",),
         "R": ("r",),
@@ -146,36 +230,110 @@ def default_kbm_bindings_for_spec(spec: EnvSpec) -> dict[str, tuple[str, ...]]:
     return mapping
 
 
+def _extract_game_title(spec: EnvSpec) -> str:
+    for line in spec.brief.splitlines():
+        s = line.strip()
+        if s.upper().startswith("GAME:"):
+            title = s.split(":", 1)[1].strip()
+            title = re.split(r"[,(]", title, maxsplit=1)[0].strip()
+            if title:
+                return title
+    return spec.name
+
+
+def _adapt_brief_to_kbm(brief: str, spec: EnvSpec, bindings: dict[str, tuple[str, ...]]) -> str:
+    """Adapt a raw controller manual brief to PC KBM cleanly without raw gamepad button contradictions."""
+    lines: list[str] = []
+    skip_controls = False
+    for line in brief.splitlines():
+        stripped = line.strip()
+        if re.match(r"^CONTROLS\b", stripped):
+            skip_controls = True
+            continue
+        if skip_controls:
+            if re.match(r"^[A-Z][A-Z0-9 /_-]{2,}(\s*\([^)]*\))?:", stripped):
+                skip_controls = False
+            else:
+                continue
+        lines.append(line)
+    text = "\n".join(lines).strip()
+    if not text:
+        return ""
+
+    btn_primary: dict[str, str] = {}
+    for name in spec.action_labels[spec.cont_dim :]:
+        keys = bindings.get(name, ())
+        if keys:
+            btn_primary[name.upper()] = _display_key_name(keys[0])
+
+    # Rewrite button-context references from controller button tokens to PC KBM display keys.
+    for raw_btn, pc_key in btn_primary.items():
+        if raw_btn == pc_key or not re.fullmatch(r"[A-Z][A-Z0-9_]*", raw_btn):
+            continue
+        esc = re.escape(raw_btn)
+        text = re.sub(
+            rf"\b(press|hold|tap|release|let go of|then)\s+{esc}\b",
+            rf"\1 {pc_key}",
+            text,
+        )
+        text = re.sub(
+            rf"\b{esc}\s+(starts|jumps|resumes|gets|to\s+land|in\s+the\s+air|advances|confirms|pauses)\b",
+            rf"{pc_key} \1",
+            text,
+        )
+        text = re.sub(rf"\b(with|or)\s+{esc}\b", rf"\1 {pc_key}", text)
+        text = re.sub(rf"\b{esc}\s+or\b", rf"{pc_key} or", text)
+
+    text = re.sub(r"\bstick up or\b", "W or", text)
+    text = re.sub(r"\bstick up and down\b", "W and S", text)
+    text = re.sub(r"\bpush the stick forward\b", "hold W", text)
+    text = re.sub(r"\bpush the stick up\b", "hold W", text)
+    text = re.sub(r"\bpull the stick back\b", "hold S", text)
+    text = re.sub(r"\bpull it back\b", "hold S", text)
+    text = re.sub(r"\bpush it forward\b", "hold W", text)
+    text = re.sub(r"\bpush the stick\b", "move with WASD", text)
+    text = re.sub(r"\bhold the stick down\b", "hold S", text)
+    text = re.sub(r"\bthe stick\b", "WASD", text)
+    return text
+
+
 def format_keybind_guide(spec: EnvSpec, bindings: dict[str, tuple[str, ...]] | None = None) -> str:
     bmap = bindings or default_kbm_bindings_for_spec(spec)
-    semantic_names = {
-        "A": "Jump / Confirm / Advance Text Box",
-        "B": "Attack / Grab / Throw / Interact / Skip Text",
-        "Z": "Crouch / Ground-Pound / Secondary Trigger",
-        "C_LEFT": "Camera Turn Left",
-        "C_RIGHT": "Camera Turn Right",
-        "C_DOWN": "Camera Pull Back",
-        "C_UP": "Camera Look / First-Person",
-        "R": "Toggle Camera Zoom (avoid unless stuck)",
-        "START": "Pause Menu",
-    }
+    labels = tuple(spec.action_labels[spec.cont_dim :])
+    label_set = {name.upper() for name in labels}
     lines = [
-        "STRICT PC KEYBOARD & MOUSE CONTROLS (NEVER press keyboard letter A to confirm — letter A only strafes left!):",
-        "- Move forward: W",
-        "- Move backward: S",
-        "- Strafe left: A",
-        "- Strafe right: D",
-        "- Walk slowly / tiptoe (hold): Shift",
-        "- Rotate camera left / right: move mouse left (dx<0) / right (dx>0), or Left / Right arrow keys",
-        "- Pull camera back: move mouse down (dy>0) or Down arrow key",
-        "CRITICAL DIALOGUE RULE: Text boxes NEVER auto-advance. Whenever a text box or menu prompt is on screen, "
-        "immediately tap Space or LB (release between taps) every turn until it disappears.",
-        "Actions:",
+        "Basic Movement",
+        "Move forward: W",
+        "Move backward: S",
+        "Move left: A",
+        "Move right: D",
+        "Walk slowly / tiptoe (hold): Alt",
+        "Rotate camera horizontally: Move mouse left (dx<0) or right (dx>0)",
+        "Pull camera back: Move mouse down (dy>0)",
+        "",
+        "Actions",
     ]
-    for name in spec.action_labels[spec.cont_dim :]:
-        keys = ", ".join(k.upper() if len(k) == 1 else k.title() for k in bmap.get(name, ()))
-        desc = semantic_names.get(name.upper(), name)
-        lines.append(f"- {desc}: {keys}")
+    semantic_names = {
+        "A": "Jump / Confirm / Advance dialogue (tap cleanly between presses)",
+        "B": "Attack / Grab / Throw / Interact / Advance dialogue",
+        "Z": "Crouch / Ground-pound / Slide / Crawl",
+        "R": "Toggle camera mode",
+        "START": "Pause menu",
+    }
+    skip_camera_buttons = {"C_LEFT", "C_RIGHT", "C_DOWN", "C_UP"}
+    for name in labels:
+        up = name.upper()
+        if up in skip_camera_buttons:
+            continue
+        mapped = bmap.get(name, ())
+        if not mapped:
+            continue
+        disp = [_display_key_name(k) for k in mapped]
+        key_str = " or ".join(dict.fromkeys(disp[:2]))
+        desc = semantic_names.get(up, name)
+        lines.append(f"{desc}: {key_str}")
+    if "B" in label_set and "lmb" in bmap.get("B", ()):
+        lines.append("Interact / Talk / Read sign: LB or F")
     return "\n".join(lines)
 
 
@@ -187,40 +345,33 @@ def build_lumine_system_prompt(
     episodic_notes: Sequence[str] = (),
     bindings: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
-    guide = format_keybind_guide(spec, bindings)
+    bmap = bindings or default_kbm_bindings_for_spec(spec)
+    guide = format_keybind_guide(spec, bmap)
+    game_title = _extract_game_title(spec)
+    adapted_brief = _adapt_brief_to_kbm(spec.brief, spec, bmap)
+    brief_block = f"\n\n**Game Manual Reference**\n{adapted_brief}" if adapted_brief else ""
     notes_block = ""
     if episodic_notes:
         joined = "\n".join(f"- {n.strip()}" for n in episodic_notes if n.strip())
         if joined:
-            notes_block = f"\n\n**Lessons from recent attempts (apply immediately)**\n{joined}"
+            notes_block = f"\n\n**Lessons from recent attempts**\n{joined}"
 
     return (
-        "You are an experienced PC gamer with advanced keyboard and mouse skills. "
-        "You understand 3D game mechanics and timing, quickly identify relevant information "
-        "in real-time gameplay images, and make precise decisions based on the current objective.\n\n"
-        "You receive consecutive historical images sampled at 200 ms intervals, along with their "
-        "corresponding executed actions. Use the historical images, historical actions, current "
-        "image, and current objective to plan the next 200 ms of input. Each action contains 6 "
-        "time slices spaced 33 ms apart; the input for each slice remains active for 33 ms until "
-        "the next slice begins.\n\n"
-        "You are in Adaptive Thinking mode:\n"
-        "- Output actions only by default.\n"
-        "- Output reasoning inside <|thought_start|>...<|thought_end|> only when the situation "
-        "changes significantly, you get stuck, a hazard appears, or you need to adjust tactics.\n"
-        "- Whenever you output reasoning, you must also output actions.\n\n"
-        "**Output format**\n"
-        "<|action_start|>dx dy wheel<|action_sep|> k1<|action_sep|> k2<|action_sep|> k3<|action_sep|> k4<|action_sep|> k5<|action_sep|> k6<|action_end|>\n"
-        "or with reasoning:\n"
-        "<|thought_start|>brief tactical reasoning<|thought_end|><|action_start|>dx dy wheel<|action_sep|> ...<|action_end|>\n\n"
-        f"{_VALID_KEY_PROMPT}\n\n"
-        f"**Game Manual Brief**\n{spec.brief.strip()}\n\n"
-        f"**Basic controls for the current game**\n{guide}\n\n"
+        f"{_LUMINE_PREAMBLE}\n\n"
+        f"**Current Game**\n{game_title}\n\n"
+        f"**Basic Controls for the Current Game**\n{guide}"
+        f"{brief_block}\n\n"
         "**Operating mode**\nAdaptive Thinking\n\n"
         f"**Overall objective**\n{objective.strip()}{notes_block}\n\n"
         "**Reasoning history**\n"
-        f"Up to {int(reasoning_rounds)} previous reasoning rounds follow in chronological order. "
-        "The most recent reasoning round represents the current plan; continue following it unless "
-        "the latest image shows progress is stalled or the situation changed."
+        f"Up to {int(reasoning_rounds)} previous reasoning rounds follow in chronological order, from oldest to newest. "
+        "Each round contains the images, actions, and reasoning from that time. Intermediate frames with actions only and "
+        "no reasoning are omitted, so these rounds may be separated by multiple frames and do not form a continuous history. "
+        "Their information may be outdated; use it only as a reference.\n"
+        "The most recent reasoning round represents the current plan; continue following it by default. It is followed by "
+        "consecutive execution frames spaced 200 ms apart. Use the latest image to assess progress: if the plan remains "
+        "applicable and is unfinished, continue executing it; if it is complete or the latest observation shows it no longer "
+        "applies, replan."
     )
 
 
@@ -231,22 +382,28 @@ class KbmToPadMapper:
         self,
         spec: EnvSpec,
         bindings: dict[str, tuple[str, ...]] | None = None,
-        mouse_dx_thresh: int = 8,
-        mouse_dy_thresh: int = 16,
+        mouse_dx_thresh: int = 120,
+        mouse_dy_thresh: int = 90,
         invert_cam_x: bool = True,
     ) -> None:
         self.spec = spec
         self.bindings = bindings or default_kbm_bindings_for_spec(spec)
         self.btn_labels = tuple(spec.action_labels[spec.cont_dim :])
-        self.mouse_dx_thresh = int(mouse_dx_thresh)
-        self.mouse_dy_thresh = int(mouse_dy_thresh)
+        self.mouse_dx_thresh = max(1, int(mouse_dx_thresh))
+        self.mouse_dy_thresh = max(1, int(mouse_dy_thresh))
         self.invert_cam_x = bool(invert_cam_x)
         self._btn_index = {name.upper(): i for i, name in enumerate(self.btn_labels)}
+        self._mapped_keys: set[str] = {"w", "a", "s", "d", "alt", "shift"}
+        for keys in self.bindings.values():
+            self._mapped_keys.update(keys)
         self._dx_accum = 0.0
         self._dy_accum = 0.0
         self._cam_cooldown = 0
         self._prev_btn = np.zeros(self.spec.btn_dim, dtype=np.uint8)
         self._btn_hold = np.zeros(self.spec.btn_dim, dtype=np.int32)
+        self.key_counts: Counter[str] = Counter()
+        self.unmapped_key_counts: Counter[str] = Counter()
+        self.cam_pulse_ticks: int = 0
 
     def reset(self) -> None:
         self._dx_accum = 0.0
@@ -254,6 +411,9 @@ class KbmToPadMapper:
         self._cam_cooldown = 0
         self._prev_btn.fill(0)
         self._btn_hold.fill(0)
+        self.key_counts.clear()
+        self.unmapped_key_counts.clear()
+        self.cam_pulse_ticks = 0
 
     def slices_to_pads(
         self,
@@ -279,12 +439,16 @@ class KbmToPadMapper:
             keys_union: set[str] = set()
             for s in sub:
                 kset = set(s.keys)
+                for k in kset:
+                    self.key_counts[k] += 1
+                    if k not in self._mapped_keys:
+                        self.unmapped_key_counts[k] += 1
                 keys_union.update(kset)
                 vx = float(("d" in kset) - ("a" in kset))
                 vy = float(("w" in kset) - ("s" in kset))
                 norm = (vx * vx + vy * vy) ** 0.5
                 if norm > 1e-6:
-                    scale = 0.5 if "shift" in kset else 1.0
+                    scale = 0.5 if "alt" in kset else 1.0
                     vx = (vx / norm) * scale
                     vy = (vy / norm) * scale
                 sx_acc += vx
@@ -318,9 +482,22 @@ class KbmToPadMapper:
                     else:
                         btn[idx] = 1
                         self._btn_hold[idx] += 1
-            # Rising-edge pulse accumulator for discrete camera buttons so continuous mouse sweeps rotate smoothly
-            self._dx_accum = float(np.clip(self._dx_accum * 0.6 + dx_sum, -80.0, 80.0))
-            self._dy_accum = float(np.clip(self._dy_accum * 0.6 + dy_sum, -80.0, 80.0))
+            # Non-destructive residual integrator for discrete camera buttons:
+            # preserves remaining yaw/pitch after each snap and only decays gently when mouse is idle.
+            max_dx = float(self.mouse_dx_thresh * 3)
+            max_dy = float(self.mouse_dy_thresh * 3)
+            if dx_sum == 0:
+                self._dx_accum *= 0.85
+                if abs(self._dx_accum) < 1.0:
+                    self._dx_accum = 0.0
+            else:
+                self._dx_accum = float(np.clip(self._dx_accum + dx_sum, -max_dx, max_dx))
+            if dy_sum == 0:
+                self._dy_accum *= 0.85
+                if abs(self._dy_accum) < 1.0:
+                    self._dy_accum = 0.0
+            else:
+                self._dy_accum = float(np.clip(self._dy_accum + dy_sum, -max_dy, max_dy))
             if self._cam_cooldown > 0:
                 self._cam_cooldown -= 1
             else:
@@ -328,16 +505,19 @@ class KbmToPadMapper:
                 left_pan_btn = "C_RIGHT" if self.invert_cam_x else "C_LEFT"
                 if self._dx_accum >= self.mouse_dx_thresh and right_pan_btn in self._btn_index:
                     btn[self._btn_index[right_pan_btn]] = 1
-                    self._dx_accum = 0.0
+                    self._dx_accum -= float(self.mouse_dx_thresh)
                     self._cam_cooldown = 1
+                    self.cam_pulse_ticks += 1
                 elif self._dx_accum <= -self.mouse_dx_thresh and left_pan_btn in self._btn_index:
                     btn[self._btn_index[left_pan_btn]] = 1
-                    self._dx_accum = 0.0
+                    self._dx_accum += float(self.mouse_dx_thresh)
                     self._cam_cooldown = 1
+                    self.cam_pulse_ticks += 1
                 elif self._dy_accum >= self.mouse_dy_thresh and "C_DOWN" in self._btn_index:
                     btn[self._btn_index["C_DOWN"]] = 1
-                    self._dy_accum = 0.0
+                    self._dy_accum -= float(self.mouse_dy_thresh)
                     self._cam_cooldown = 1
+                    self.cam_pulse_ticks += 1
             self._prev_btn[:] = btn
             out.append((cont, btn))
         return out
@@ -350,9 +530,9 @@ class LumineS2Client:
         self,
         base_url: str = "http://127.0.0.1:8793",
         model: str = "Lumine2",
-        max_tokens: int = 384,
+        max_tokens: int = 512,
         timeout: float = 30.0,
-        target_hw: tuple[int, int] = (480, 640),
+        target_hw: tuple[int, int] = (360, 640),
         jpeg_quality: int = 85,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -568,7 +748,7 @@ class TacticalDirector:
 
 
 class LumineStreamingActor:
-    """Real-time callable adapter wrapping LumineS2Client + KbmToPadMapper (+ optional Qwen4 TacticalDirector)."""
+    """Real-time non-blocking callable adapter wrapping LumineS2Client + KbmToPadMapper."""
 
     def __init__(
         self,
@@ -582,6 +762,9 @@ class LumineStreamingActor:
         explore_freeze_unstick: bool = False,
         director: TacticalDirector | None = None,
         director_interval_ticks: int = 30,
+        async_mode: bool = True,
+        mouse_dx_thresh: int = 120,
+        mouse_dy_thresh: int = 90,
     ) -> None:
         self.client = client
         self.spec = spec
@@ -590,8 +773,14 @@ class LumineStreamingActor:
         self.explore_freeze_unstick = bool(explore_freeze_unstick)
         self.director = director
         self.director_interval_ticks = max(6, int(director_interval_ticks))
+        self.async_mode = bool(async_mode)
         self._episodic_notes: list[str] = list(episodic_notes)
-        self.mapper = KbmToPadMapper(spec, bindings=bindings)
+        self.mapper = KbmToPadMapper(
+            spec,
+            bindings=bindings,
+            mouse_dx_thresh=mouse_dx_thresh,
+            mouse_dy_thresh=mouse_dy_thresh,
+        )
         self.system_prompt = build_lumine_system_prompt(
             spec,
             objective,
@@ -601,9 +790,12 @@ class LumineStreamingActor:
         )
         self._queue: list[tuple[np.ndarray, np.ndarray]] = []
         self.thoughts: list[tuple[int, str]] = []
+        self.raw_outputs: list[tuple[int, str]] = []
         self.tick_intents: list[str] = []
         self.latencies_ms: list[float] = []
         self.errors: list[str] = []
+        self.action_ticks: int = 0
+        self.idle_ticks: int = 0
         self._tick = 0
         self._prev_frame: np.ndarray | None = None
         self._frozen_ticks = 0
@@ -617,7 +809,77 @@ class LumineStreamingActor:
         self._post_trans_ticks: int = 0
         self._query_idx: int = 0
 
+        # Async pipelined worker state (H5 non-blocking 10 Hz playback)
+        self._state_lock = threading.Lock()
+        self._req_event = threading.Event()
+        self._done_event = threading.Event()
+        self._done_event.set()
+        self._closed = False
+        self._episode_gen = 0
+        self._inflight = False
+        self._last_submit_tick = -999
+        self._pending_req: tuple[int, int, np.ndarray, str, str] | None = None
+        self._completed: tuple[int, int, LumineStepOutput] | None = None
+        self._worker: threading.Thread | None = None
+        if self.async_mode:
+            self._worker = threading.Thread(target=self._worker_loop, name="lumine-s2-async", daemon=True)
+            self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            self._req_event.wait()
+            with self._state_lock:
+                if self._closed:
+                    self._done_event.set()
+                    return
+                req = self._pending_req
+                self._pending_req = None
+                self._req_event.clear()
+                if req is None:
+                    continue
+                gen, req_tick, frame_rgb, sys_prompt, dir_msg = req
+            try:
+                out = self.client.step(frame_rgb, sys_prompt, directive=dir_msg)
+            except Exception as exc:
+                out = LumineStepOutput(
+                    raw="",
+                    thought="",
+                    slices=[ActionSlice(0, 0, 0, ()) for _ in range(6)],
+                    latency_ms=0.0,
+                    error=str(exc),
+                )
+            with self._state_lock:
+                if gen == self._episode_gen:
+                    self._completed = (gen, req_tick, out)
+                self._inflight = False
+                self._done_event.set()
+
+    def stop_episode(self, timeout_s: float = 35.0) -> None:
+        """Invalidate and drain any in-flight async inference before episode reset or close."""
+        with self._state_lock:
+            self._episode_gen += 1
+            self._pending_req = None
+            self._completed = None
+            inflight = self._inflight
+        if self.async_mode and inflight:
+            self._done_event.wait(timeout=timeout_s)
+
+    def close(self) -> None:
+        self.stop_episode()
+        with self._state_lock:
+            self._closed = True
+            self._req_event.set()
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=5.0)
+
+    def __enter__(self) -> LumineStreamingActor:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
     def reset_episode(self, *, episodic_notes: Sequence[str] | None = None, objective: str | None = None) -> None:
+        self.stop_episode()
         if objective is not None:
             self.objective = objective
         if episodic_notes is not None:
@@ -634,9 +896,12 @@ class LumineStreamingActor:
         self.mapper.reset()
         self._queue.clear()
         self.thoughts.clear()
+        self.raw_outputs.clear()
         self.tick_intents.clear()
         self.latencies_ms.clear()
         self.errors.clear()
+        self.action_ticks = 0
+        self.idle_ticks = 0
         self._tick = 0
         self._prev_frame = None
         self._frozen_ticks = 0
@@ -649,6 +914,9 @@ class LumineStreamingActor:
         self._transition_count = 0
         self._post_trans_ticks = 0
         self._query_idx = 0
+        with self._state_lock:
+            self._last_submit_tick = -999
+            self._completed = None
 
     @property
     def latest_intent(self) -> str:
@@ -656,87 +924,143 @@ class LumineStreamingActor:
             return self._active_directive
         return self.thoughts[-1][1] if self.thoughts else self.objective
 
+    def stats(self) -> dict[str, Any]:
+        total_keys = sum(self.mapper.key_counts.values())
+        unmapped_keys = sum(self.mapper.unmapped_key_counts.values())
+        return {
+            "n_queries": len(self.latencies_ms),
+            "n_thoughts": len(self.thoughts),
+            "n_errors": len(self.errors),
+            "action_ticks": self.action_ticks,
+            "idle_ticks": self.idle_ticks,
+            "cam_pulse_ticks": self.mapper.cam_pulse_ticks,
+            "cam_pulse_rate": round(self.mapper.cam_pulse_ticks / max(1, self.action_ticks), 4),
+            "total_key_hits": total_keys,
+            "unmapped_key_hits": unmapped_keys,
+            "unmapped_key_rate": round(unmapped_keys / max(1, total_keys), 4),
+            "top_keys": self.mapper.key_counts.most_common(12),
+            "unmapped_keys": self.mapper.unmapped_key_counts.most_common(12),
+            "lumine_infer_ms_p50": round(float(np.median(self.latencies_ms)), 2) if self.latencies_ms else 0.0,
+            "lumine_infer_ms_p95": round(float(np.percentile(self.latencies_ms, 95)), 2) if self.latencies_ms else 0.0,
+            "lumine_infer_ms_max": round(float(np.max(self.latencies_ms)), 2) if self.latencies_ms else 0.0,
+        }
+
+    def _consume_output(self, req_tick: int, out: LumineStepOutput) -> None:
+        self.latencies_ms.append(out.latency_ms)
+        if out.raw:
+            self.raw_outputs.append((req_tick, out.raw))
+        if out.error:
+            self.errors.append(out.error)
+        if out.thought:
+            self.thoughts.append((req_tick, out.thought))
+        if not out.error:
+            self._queue = self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query)
+
+    def _next_directive(self) -> str:
+        if self.director is None:
+            return ""
+        dir_msg = self._pending_directive or (self._active_directive if (self._query_idx % 3) == 0 else "")
+        self._pending_directive = ""
+        return dir_msg
+
     def __call__(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         luma = float(frame_rgb.mean())
-        mad = 0.0
-        if self._prev_frame is not None:
-            mad = float(np.abs(frame_rgb.astype(np.int16) - self._prev_frame.astype(np.int16)).mean())
-            self._frozen_ticks = (self._frozen_ticks + 1) if mad < 5.0 else 0
-        self._prev_frame = frame_rgb.copy()
+        if self.explore_freeze_unstick or self.director is not None:
+            if self._prev_frame is not None:
+                mad = float(np.abs(frame_rgb.astype(np.int16) - self._prev_frame.astype(np.int16)).mean())
+                self._frozen_ticks = (self._frozen_ticks + 1) if mad < 5.0 else 0
+            self._prev_frame = frame_rgb.copy()
 
-        # Universal fade/scene-transition detector (H1/H6): KEEP pre-transition frames for continuity, re-query Director!
-        if luma < 22.0:
-            self._in_fade = True
-        elif self._in_fade and luma >= 35.0:
-            self._in_fade = False
-            self._transition_trigger = True
-            self._transition_count += 1
-            self._post_trans_ticks = 60
-            self._pre_trans_frames = list(self._recent_frames[-2:])
-            self._recent_frames.append(frame_rgb.copy())
-            self._queue.clear()
+        if self.director is not None:
+            if luma < 22.0:
+                self._in_fade = True
+            elif self._in_fade and luma >= 35.0:
+                self._in_fade = False
+                self._transition_trigger = True
+                self._transition_count += 1
+                self._post_trans_ticks = 60
+                self._pre_trans_frames = list(self._recent_frames[-2:])
+                self._recent_frames.append(frame_rgb.copy())
+                self._queue.clear()
+            if self._post_trans_ticks > 0:
+                self._post_trans_ticks -= 1
+            if (self._tick % 5) == 0 and luma >= 25.0:
+                self._recent_frames.append(frame_rgb.copy())
+                if len(self._recent_frames) > 30:
+                    self._recent_frames.pop(0)
+            need_dir = (self._tick % self.director_interval_ticks) == 0 or self._transition_trigger
+            if need_dir and luma >= 25.0:
+                just_tr = self._transition_trigger or (self._post_trans_ticks > 0)
+                self._transition_trigger = False
+                if just_tr and self._pre_trans_frames and self._recent_frames:
+                    dir_snaps = list(self._pre_trans_frames[-2:]) + [
+                        self._recent_frames[max(0, len(self._recent_frames) - 10)],
+                        self._recent_frames[-1],
+                    ]
+                elif self._recent_frames:
+                    nf = len(self._recent_frames)
+                    dir_snaps = [self._recent_frames[i] for i in (max(0, nf - 7), max(0, nf - 5), max(0, nf - 3), nf - 1)]
+                else:
+                    dir_snaps = [frame_rgb]
+                d = self.director.direct(
+                    dir_snaps,
+                    self.objective,
+                    self.spec.brief,
+                    episodic_notes=self._episodic_notes,
+                    prev_directive=self._active_directive,
+                    just_transitioned=just_tr,
+                    transition_count=self._transition_count,
+                )
+                if d:
+                    self._active_directive = d
+                    self._pending_directive = d
+                    self.thoughts.append((self._tick, f"[DIR] {d}"))
 
-        if self._post_trans_ticks > 0:
-            self._post_trans_ticks -= 1
+        if self.async_mode:
+            completed = None
+            with self._state_lock:
+                if self._completed is not None:
+                    completed = self._completed
+                    self._completed = None
+            if completed is not None:
+                gen, req_tick, out = completed
+                if gen == self._episode_gen:
+                    self._consume_output(req_tick, out)
 
-        if (self._tick % 5) == 0 and luma >= 25.0:
-            self._recent_frames.append(frame_rgb.copy())
-            if len(self._recent_frames) > 30:
-                self._recent_frames.pop(0)
+            with self._state_lock:
+                can_submit = (
+                    (not self._inflight)
+                    and (not self._closed)
+                    and ((self._tick - self._last_submit_tick) >= self.ticks_per_query)
+                )
+                if can_submit:
+                    dir_msg = self._next_directive()
+                    self._query_idx += 1
+                    self._inflight = True
+                    self._last_submit_tick = self._tick
+                    self._done_event.clear()
+                    self._pending_req = (self._episode_gen, self._tick, frame_rgb.copy(), self.system_prompt, dir_msg)
+                    self._req_event.set()
+        else:
+            if not self._queue:
+                dir_msg = self._next_directive()
+                self._query_idx += 1
+                out = self.client.step(frame_rgb, self.system_prompt, directive=dir_msg)
+                self._consume_output(self._tick, out)
 
-        need_dir = (self._tick % self.director_interval_ticks) == 0 or self._transition_trigger
-        if self.director is not None and need_dir and luma >= 25.0:
-            just_tr = self._transition_trigger or (self._post_trans_ticks > 0)
-            self._transition_trigger = False
-            if just_tr and self._pre_trans_frames and self._recent_frames:
-                dir_snaps = list(self._pre_trans_frames[-2:]) + [
-                    self._recent_frames[max(0, len(self._recent_frames) - 10)],
-                    self._recent_frames[-1],
-                ]
-            elif self._recent_frames:
-                nf = len(self._recent_frames)
-                dir_snaps = [self._recent_frames[i] for i in (max(0, nf - 7), max(0, nf - 5), max(0, nf - 3), nf - 1)]
-            else:
-                dir_snaps = [frame_rgb]
-            d = self.director.direct(
-                dir_snaps,
-                self.objective,
-                self.spec.brief,
-                episodic_notes=self._episodic_notes,
-                prev_directive=self._active_directive,
-                just_transitioned=just_tr,
-                transition_count=self._transition_count,
-            )
-            if d:
-                self._active_directive = d
-                self._pending_directive = d
-                self.thoughts.append((self._tick, f"[DIR] {d}"))
-
-        if not self._queue:
-            # Refresh active directive every 3 queries (0.6s) + immediately on new directives so Lumine 2 stays locked on target
-            dir_msg = self._pending_directive or (self._active_directive if (self._query_idx % 3) == 0 else "")
-            self._pending_directive = ""
-            self._query_idx += 1
-            out = self.client.step(frame_rgb, self.system_prompt, directive=dir_msg)
-            self.latencies_ms.append(out.latency_ms)
-            if out.error:
-                self.errors.append(out.error)
-            if out.thought:
-                self.thoughts.append((self._tick, out.thought))
-            self._queue.extend(self.mapper.slices_to_pads(out.slices, n_ticks=self.ticks_per_query))
         self.tick_intents.append(self.latest_intent)
         self._tick += 1
-        cont, btn = self._queue.pop(0)
+        if self._queue:
+            cont, btn = self._queue.pop(0)
+            self.action_ticks += 1
+        else:
+            cont = np.zeros(self.spec.cont_dim, dtype=np.float32)
+            btn = np.zeros(self.spec.btn_dim, dtype=np.uint8)
+            self.idle_ticks += 1
 
-        # Training-only universal frozen-screen exploration probe (H1/H3/H6): when raw pixels stay near-static >=1.0s
-        # (including bobbing animated dialogue boxes / blinking cursors, mad < 5.0), pulse primary confirm cleanly.
         if self.explore_freeze_unstick and self._frozen_ticks >= 10 and self.spec.btn_dim > 0:
-            if (self._frozen_ticks % 2) == 0:
-                btn = btn.copy()
-                btn[0] = 1
-            else:
-                btn = btn.copy()
-                btn[0] = 0
+            btn = btn.copy()
+            btn[0] = 1 if (self._frozen_ticks % 2) == 0 else 0
         return cont, btn
 
 

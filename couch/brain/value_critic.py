@@ -79,10 +79,14 @@ class PixelOutcomeSense:
                 "text_box_frac": 0.0,
             }
 
+        import cv2
         self._hud.reset()
         text_boxes = 0
         for i in range(t_len):
-            frm = frames_rgb[i : i + 1]
+            f_i = frames_rgb[i]
+            if f_i.shape[0] != 240 or f_i.shape[1] != 320:
+                f_i = cv2.resize(f_i, (320, 240), interpolation=cv2.INTER_AREA)
+            frm = f_i[None, ...]
             is_fade = np.array([float(frm.mean()) < 10.0], dtype=bool)
             first = np.array([i == 0], dtype=bool)
             gpu_t = torch.from_numpy(np.ascontiguousarray(frm)).to(self.device, non_blocking=True)
@@ -203,25 +207,26 @@ class DenseProgressScorer:
         make_contact_sheet(panel_frames, panel_labels, gvl_sheet, cols=4, scale=1.0)
 
         system = (
-            "You are a precise visual progress estimator for 3D video games and robotics (Generative Value Learning). "
+            "You are a precise visual progress estimator for 3D video games and embodied tasks (Generative Value Learning). "
             "Frames A, B, C... are in SHUFFLED random order — never assume alphabetical order is chronological. "
-            "First briefly note what distinct location/action each frame shows, identify any frames in hazard/water/stuck "
+            "First briefly note what distinct location/action each frame shows, identify any frames in a hazard/failure/stall "
             "and any frames still in the initial starting area, then score each frame's ABSOLUTE progress from 0 to 100 "
-            "along the objective (0 = initial starting courtyard/grounds, swimming in water, pit/hazard, oxygen-or-health drain, "
-            "stuck, or pause menu; 5-15 = approaching entrance/bridge in initial starting area; 20-35 = entered interior/next room; "
-            "45-65 = entered target course/world/stage — note a new course/stage can be OUTDOORS with new terrain, enemies, or new HUD counters like coins; "
-            "70-90 = crossed major bridge/obstacle or climbed high toward boss/target inside the stage; 100 = clearly achieved the final objective). "
+            "strictly against the stated objective and manual summary (0 = initial starting position, trapped in a hazard, "
+            "taking sustained damage/drain, dead, paused, or stalled; 5-15 = exploring or moving within the initial starting area; "
+            "20-45 = progressed into a new zone or completed an early prerequisite step of the objective; "
+            "50-75 = actively advancing through a core intermediate phase or target area of the objective; "
+            "80-95 = close to or actively engaging the final goal; 100 = clearly achieved the final objective). "
             "Output one raw JSON object only."
         )
         prompt = (
             f"Objective: {objective}\nManual summary:\n{brief[:1200]}\n\n"
             f"Evaluate all shuffled frames {letters}. "
-            "List in hazard_frames EVERY frame letter showing the character actively swimming underwater/in deep water, "
-            "falling into a pit/lava, dead, paused, or stuck in a text box (do NOT mark normal dry-land movement inside "
-            "a course/stage as hazard just because a health gauge or coin counter is visible!). "
-            "List in starting_area_frames ONLY frame letters still in the INITIAL starting outdoor area before entering "
-            "any building/interior or any new level/course/stage (do NOT list frames inside buildings, title cards, or new outdoor courses with enemies or coin counters!).\n"
-            "Set reward_hack=true if all frames are identical/stuck/paused/trapped in water or a hazard.\n"
+            "List in hazard_frames EVERY frame letter showing the agent trapped in an environmental hazard, "
+            "falling out of bounds, dead, paused, or stuck in an unadvanced modal/dialogue overlay (do NOT mark normal active "
+            "gameplay as hazard just because a HUD gauge or counter is visible). "
+            "List in starting_area_frames ONLY frame letters still in the initial starting area before advancing to a new "
+            "zone, phase, or scene required by the objective.\n"
+            "Set reward_hack=true if all frames are identical, stalled, paused, or trapped in a hazard.\n"
             "Return JSON with exact keys (observations first, then lists, then scores):\n"
             '{"observations": {"A": "brief 5-word scene", ...}, "hazard_frames": ["..."], "starting_area_frames": ["..."], '
             '"scores": {"A": int, ...}, "success": 0|1, "reward_hack": bool, "confidence": float 0..1, "reason": str}'
@@ -335,16 +340,17 @@ class DenseProgressScorer:
                     zoom_sheet = self.work_dir / f"gvl_zoom_{self._call_idx:05d}.png"
                     make_contact_sheet(z_frames, z_labels, zoom_sheet, cols=4, scale=1.0)
                     z_sys = (
-                        "You are scoring fine-grained WITHIN-STAGE visual progress on 8 SHUFFLED frames from inside an active "
-                        "stage/course/boss area (0 = stage entry point, trapped in pit/water/canyon, or knocked back; "
-                        "30 = crossed first obstacle/bridge; 60 = climbed significantly higher or advanced deep toward target/boss; "
-                        "85 = reached summit/boss arena or engaging boss; 100 = clearly completed the final objective with HUD counter increased). "
-                        "Never confuse hit-effect sparks or door emblems with completing the objective. Output one raw JSON object only."
+                        "You are scoring fine-grained visual progress on 8 SHUFFLED frames from an advanced portion of an attempt "
+                        "strictly against the stated objective and manual (0 = entry into this section, knocked back, or trapped "
+                        "in a hazard; 30 = cleared an early obstacle or sub-step; 60 = advanced deep toward the goal; "
+                        "85 = immediately approaching or actively completing the target; 100 = clearly completed the final objective "
+                        "with visible confirmation or HUD update). Never confuse transient visual effects or UI icons with "
+                        "completing the objective. Output one raw JSON object only."
                     )
                     z_prompt = (
                         f"Objective: {objective}\nManual excerpt:\n{brief[:900]}\n\n"
-                        f"Evaluate all shuffled within-stage frames {z_letters}. "
-                        "List in hazard_frames ONLY frames trapped underwater, in a pit/canyon bottom, paused, or dead. "
+                        f"Evaluate all shuffled frames {z_letters}. "
+                        "List in hazard_frames ONLY frames trapped in a hazard, out of bounds, paused, or dead. "
                         'Return JSON: {"hazard_frames": [...], "scores": {"A": int 0..100, ...}, "success": 0|1}'
                     )
                     try:
@@ -388,9 +394,9 @@ class DenseProgressScorer:
                     "You compare two chronological gameplay contact sheets A (image 1) and B (image 2). Output raw JSON only.",
                     (
                         f"Objective: {objective}\n"
-                        "Compare trajectory A (image 1) vs trajectory B (image 2). "
-                        "Deep water/pit/hazard or staying in the starting outdoor area is <= 0.10 progress. "
-                        "Entering a new interior is ~0.20-0.30; entering target stage is ~0.45-0.65; completing objective is 1.0. "
+                        "Compare trajectory A (image 1) vs trajectory B (image 2) strictly against the objective. "
+                        "Staying in the initial starting area, stalling, or ending in a hazard/failure is <= 0.10 progress; "
+                        "advancing through intermediate milestones scales smoothly between 0.20 and 0.85; completing the objective is 1.0. "
                         'Return JSON: {"winner": "A"|"B"|"tie", "progress_a": float 0..1, "reward_hack_a": bool, "reason": str}'
                     ),
                 )

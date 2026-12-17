@@ -107,11 +107,13 @@ class Sm64UnifiedEnv(DomainEnv):
         prefix: tuple[int, int] | None = DEFAULT_PREFIX,
         max_ticks: int = DEFAULT_MAX_TICKS,
         executable: Path = STRICT_EXE,
+        framebuffer: tuple[int, int] = (320, 240),
     ) -> None:
         self.spec = make_spec(max_ticks)
         self._gpu = gpu
         self._prefix = prefix
         self._exe = Path(executable)
+        self._framebuffer = (int(framebuffer[0]), int(framebuffer[1]))
         self._tmp = tempfile.TemporaryDirectory(prefix="sm64_unified_") if run_dir is None else None
         self._root = Path(self._tmp.name) if self._tmp is not None else Path(run_dir)
         self._sim: Sm64 | None = None
@@ -133,7 +135,7 @@ class Sm64UnifiedEnv(DomainEnv):
             inst_dir,
             s32,
             executable=self._exe,
-            framebuffer=(320, 240),
+            framebuffer=self._framebuffer,
             tick_hz=10,
             visible=False,
             exclusive=False,
@@ -179,11 +181,13 @@ class Sm64RealtimeEnv(DomainEnv):
         prefix: tuple[int, int] | None = DEFAULT_PREFIX,
         max_ticks: int = DEFAULT_MAX_TICKS,
         executable: Path = STRICT_EXE,
+        framebuffer: tuple[int, int] = (320, 240),
     ) -> None:
         self.spec = make_spec(max_ticks)
         self._gpu = int(gpu)
         self._prefix = prefix
         self._exe = Path(executable)
+        self._framebuffer = (int(framebuffer[0]), int(framebuffer[1]))
         self._tmp = tempfile.TemporaryDirectory(prefix="sm64_rt_") if run_dir is None else None
         self._root = Path(self._tmp.name) if self._tmp is not None else Path(run_dir)
         self._game: RtGame | None = None
@@ -204,7 +208,7 @@ class Sm64RealtimeEnv(DomainEnv):
         self._game = RtGame(
             inst_dir,
             s32,
-            framebuffer=(320, 240),
+            framebuffer=self._framebuffer,
             prefix=self._prefix,
             buttons=SM64_ACTION_BUTTONS,
             gpu=self._gpu,
@@ -259,12 +263,14 @@ class Sm64Fleet:
         prefix: tuple[int, int] | None = DEFAULT_PREFIX,
         max_ticks: int = DEFAULT_MAX_TICKS,
         executable: Path = STRICT_EXE,
+        framebuffer: tuple[int, int] = (320, 240),
     ) -> None:
         self.n = int(n)
         self.spec = make_spec(max_ticks)
         self._gpus = tuple(gpus)
         self._prefix = prefix
         self._exe = Path(executable)
+        self._framebuffer = (int(framebuffer[0]), int(framebuffer[1]))
         self._tmp = tempfile.TemporaryDirectory(prefix="sm64_fleet_") if run_dir is None else None
         self._root = Path(self._tmp.name) if self._tmp is not None else Path(run_dir)
         self._fleet: Fleet | None = None
@@ -286,7 +292,7 @@ class Sm64Fleet:
             self.n,
             ep_dir,
             None,
-            framebuffer=(320, 240),
+            framebuffer=self._framebuffer,
             gpus=self._gpus,
             exe=self._exe,
             legacy_boot=self._prefix is not None,
