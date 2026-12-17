@@ -1,3 +1,42 @@
+# Can practicing corrections repair a visually guided action? · R1140 · 17 December 2026
+
+**Zero stars.** The learned correction could recover part of an existing approach after an unexpected turn. No evidence that selecting the best response per deviation beats selecting good clips overall. No new goal was acquired.
+
+[Three simultaneous games from the same start](../runs/lab/revision/20261217/delay/three-players.mp4) · [Protocol](../runs/lab/revision/20261217/plan.md) · [Practice and reproduction](../runs/lab/revision/20261217/ORIGIN.md) · [Native pad audit](../runs/lab/revision/20261217/native.json)
+
+We recovered the [S9 visual policy](../couch/brain/landmark.py) from 097dd7be. It learned its opening and its three behaviors in earlier work. A [new learner](../scripts/practice_revision.py) varied an initial movement and the subsequent steering on separate full launches. It tried shorter and longer versions of promising changes, ranking the resulting video against its own ordinary continuation. It had no telemetry or teacher. Each intervention used a distinct seed. Within a steering group, starts were similar but differed slightly. The [shared correction network](../couch/brain/revision.py) sees the current and previous image and the initial requested stick. It can leave the current policy alone or change the stick at each tick. The underlying policy retains separate goal heads.
+
+Practice covered the sign and castle only. Collection cost 255 launches and 5.30 body-hours, or 291 launches and 6.21 body-hours with pilots and checks, excluding S9. No new LLM calls in training or evaluation. All comparisons used frozen weights at 10 Hz from blank power-on. The evaluator rotated live stick requests at movement onset. Training held a rotated initial direction for five ticks. These differ if the policy changes its request during the disturbance.
+
+| Nonzero turns in first comparison | Parent | Best per deviation | Best clips overall |
+|---|---:|---:|---:|
+| [Castle, five ticks](../runs/lab/revision/20261217/castle5/end.jpg) | 0/8 | 4/8 | 5/8 |
+| [Castle, four ticks](../runs/lab/revision/20261217/castle4/end.jpg) | 0/8 | 6/8 | 6/8 |
+| [Sign message, five ticks](../runs/lab/revision/20261217/sign_restart/end.jpg) | 5/8 | 7/8 | 7/8 |
+| [Tree hold, five ticks](../runs/lab/revision/20261217/tree5/end.jpg) | 4/8 | 2/8 | 2/8 |
+
+Each arm retained all six ordinary castle and sign starts. Tree retention was 2/2, 1/2 and 1/2 respectively. The original tree block includes a clock anomaly before movement, with the correction network's maximum submission age 219 ms. A partial sign block ended before movement and was repeated on fresh seeds. Both selection methods shared 15 of 18 training clips. Both used the same search. This comparison isolates coverage, not the value of paired search.
+
+In a [follow-up with delays](../runs/lab/revision/20261217/delay/end.jpg), the per-deviation learner entered the castle on 5/10 turned starts against 0/10 parent and 0/10 exchanging correction logits between games. Zero-turn results were 2/2, 2/2 and 0/2. Sending the wrong correction can hurt. The two successful unperturbed policies, the narrow starting distribution and repeated headings limit conclusions about transfer.
+
+### Negative transfer and correction
+
+The first held-out tree test uncovered a defect. Intent uses an embedding of the first requested direction. Some inputs activated random untrained rows. The [support mask](../couch/brain/revision.py) now leaves the parent in control on unseen inputs. Both refits reproduced every trained tensor exactly. [On fresh starts](../runs/lab/revision/20261217/guard/end.jpg) the guarded, original parent and unguarded models held a tree above ground on 9/12, 8/12 and 7/12 turned games and all 4/4 ordinary games each. This is a retention check. The two goals can still start with the same action. The model cannot tell their intentions apart in that case.
+
+**Final [supported weights](../runs/lab/revision/20261217/supported.pt), unseen six-tick disturbance.** [End frames](../runs/lab/revision/20261217/final/end.jpg) · [Outcomes](../runs/lab/revision/20261217/final/outcomes.json) · [Native audit](../runs/lab/revision/20261217/final/native.json)
+
+| Goal | S9 turned | Revised turned | Ordinary per arm | Revised frame to submission p50 / p95 | Revised frame to native use p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Castle entry by 115 s | 0/8 | 4/8 | 2/2 | 21.95 / 29.78 ms | 32.24 / 32.70 ms |
+| Sign dialogue by 72 s | 5/8 | 5/8 | 2/2 | 20.30 / 27.60 ms | 31.08 / 32.50 ms |
+| Sustained tree hold by 72 s | 3/8 | 5/8 | 2/2 | 18.87 / 25.12 ms | 28.60 / 32.62 ms |
+
+All 69,000 requests arrived with zero missed controller deadlines and zero native pad mismatches. Some commands lasted fewer than three native frames during the opening at ticks 12 and 81. One revised sign observation reached native use at 120.81 ms. Three of the ten castle pairs and four of the ten tree pairs began moving one or two ticks apart. Repeated headings, a nearly fixed viewpoint, the small sample and this timing variation limit generalization claims.
+
+Replaying recorded pixels reproduced [every requested pad](../runs/lab/revision/20261217/final/replay.json). In all four additional castle entries, both players began moving on the same tick. The first different request was a learned steering change. The sign comparison gained one and lost one. Both extra tree holds involved a correction, but only one had matched movement onset. The first tree block regressed. These results support local steering recovery. They do not establish positive transfer or faster acquisition.
+
+To reproduce, run `bash runs/lab/revision/20261217/reproduce.sh <fresh-directory>` from the project root. Use [final.sh](../runs/lab/revision/20261217/final.sh) with fresh output, matching checkpoint and unused seeds for evaluation. Only the final checkpoint includes the support mask. The earlier implementation and commands are archived in the experiment directory.
+
 # 2027 3-GPU Dual-Rate Stack: `54 Hz` (`18.5 ms`) LoRA-Merged S1, Pure-Solo Mountain-Archway Frontier, & Brittle Gate Removal · R1139 · December 16, 2026
 
 **Still `0` Power Stars (and `0/12` sealed 900t `BoB L9`) — total `A27-v14..v16` paid training oracle spend `$8.22` (`23` calls, `$0.00` test cost, `93 passed, 2 skipped`, all SM64 prompt crutches stripped under `H1`–`H7`). Three verified gains and five clean falsifications (with brittle cosine-threshold hard-switching deleted):**
