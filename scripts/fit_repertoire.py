@@ -33,10 +33,15 @@ def fit_motor(root, bank, field, device):
         cmd = read_commands(root, row[field])
         if cmd is not None:
             a[i, : len(cmd)] = cmd
-    target = torch.as_tensor(a, device=device)
-    net = Motor(len(bank), ticks, len(BUTTONS)).to(device)
+    return compile_commands(a, device, field), ticks
+
+
+def compile_commands(a, device, field):
+    groups, ticks, controls = a.shape
+    target = torch.as_tensor(a, device=device, dtype=torch.long)
+    net = Motor(groups, ticks, controls - 1).to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=0.01)
-    g = torch.arange(len(bank), device=device)[:, None]
+    g = torch.arange(groups, device=device)[:, None]
     t = torch.arange(ticks, device=device)
     for step in range(1000):
         logits = net(g, t)
@@ -47,7 +52,7 @@ def fit_motor(root, bank, field, device):
             wrong = (stick.argmax(-1) != target[..., 0]) | ((buttons > 0) != target[..., 1:]).any(-1)
             if not wrong.any():
                 print(field, step, "entire command set reproduced")
-                return net.cpu().state_dict(), ticks
+                return net.cpu().state_dict()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()

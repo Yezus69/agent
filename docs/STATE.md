@@ -1,3 +1,67 @@
+# A fourth saved award and a failed attempt at a new race · R1144 · 17 December 2026
+
+**The frozen player extended a three-star file to four on 8/12 fresh starts. It earned no previously undocumented star.** The additional award was Big Bob-omb on the Summit, learned in R1093 on a different file. On the resulting type of four-star file it started Footrace with Koopa the Quick and won 0/12. No demonstrated acceleration in acquiring unfamiliar skills.
+
+[Fourth-star film](../runs/lab/explain/20261217/real/audit/trained-clips.mp4) · [Race comparison](../runs/lab/explain/20261217/real/audit/next-objective.mp4) · [Full audit](../runs/lab/explain/20261217/real/audit/report.json) · [Checkpoint](../runs/lab/explain/20261217/early.pt) · [One earned file](../runs/lab/explain/20261217/real/trained/sims/sim0/sm64_save_file.bin) · [Methods and reproducibility](../runs/lab/explain/20261217/ORIGIN.md)
+
+One unchanged instruction, “Earn new objectives”, at 10 Hz, 360 seconds per power-on. Both starting conditions used the same 12 matched seed assignments. The four-star cohort began on a private copy of the first earned training file showing the increase. These are separate continuations. No four-star campaign from blank was tested.
+
+| Starting progress | Player | Additional saves | Frame to submission p50 / p95 |
+|---|---|---:|---:|
+| Three | Revised transfer | 8/12 | 39.79 / 42.43 ms |
+| Three | S7 | 0/12 | 38.10 / 40.78 ms |
+| Three | Transfer without timing repair | 0/12 | 35.70 / 39.11 ms |
+| Four | Revised transfer | 0/12 | 35.19 / 38.38 ms |
+| Four | S7 | 0/12 | 34.28 / 37.29 ms |
+| Four | Transfer without extra response | 0/12 | 32.42 / 35.72 ms |
+
+All eight pickups happened at tick 3269. All 12 revised players on the three-star file submitted the same sequence, including the four that lost. The timing repair changed the sequence that followed a missing interaction. The two settings differed in both action content and duration. This supports transfer of a practiced sequence to a changed situation. There was no evidence of continuous steering or recovery during the transferred movement.
+
+On the four-star file, both transfer policies saw the [race question](../runs/lab/explain/20261217/real/audit/question921.jpg) in all 12 attempts. The [timer at 110 seconds](../runs/lab/explain/20261217/real/audit/question1100.jpg) was visible in 12/12 for each transfer policy and 0/12 for S7. The three groups appear in that order, four bodies per row. Later commands also answered the question in the control. The extra response shifted movement by 12 ticks. [All 12 revised players](../runs/lab/explain/20261217/real/audit/contrast.json) made the same choice, so a fixed extra response could explain this behavior.
+
+All 259,200 scheduled submissions matched native records and replay from pixels. None missed a deadline. At tick 13 all 72 players submitted from a frame older than 100 ms. Maximum age was 142.54 ms at submission, 199.77 ms at first use. Median / p95 to native use was 65.76 / 66.04 ms for the revised three-star player and 64.37 / 65.86 ms on four. The burst occurred before any new decision. Every earlier award remained on its file.
+
+### Retention
+
+Separate 330-second starts compared to S7 on the same four seeds per condition. The new component [deferred to the original player throughout](../runs/lab/explain/20261217/retention/audit/gates.json). From blank, both saved Gate 0/4. From the earlier one-star Summit file the revised player saved [Chip](../runs/lab/explain/20261217/retention/audit/boot0/trained_1_02.jpg) 2/4 vs 1/4. From the two-star Gate and Chip file both saved [Tower](../runs/lab/explain/20261217/retention/audit/boot0/trained_2_03.jpg) 1/4. The differences provide no reliable evidence of changed competence. The revised player's median / p95 frame-to-pad times were 24.43 / 25.09, 23.55 / 24.31 and 21.47 / 23.53 ms. [All 79,200 submissions](../runs/lab/explain/20261217/retention/audit/report.json) matched native logs and replay, with no missed deadline.
+
+### How the agent changed its explanation
+
+The earlier three-star campaign repeated a previously successful movement even as the objective displayed by the game changed. We tested two explanations. If the player was only failing to execute, successful contact should still increase the objective display. If the reward was exhausted, even successful contact could leave the display unchanged. The investigation extracted three earlier gains from matched play, removed failed approaches by aligning the actor's own clocks and replayed the resulting controls on separate power-ons. It learned a pair of persistent display patterns from earlier and current observations under the same controls. These are only two known symbols. An unrecognized display requires independent review.
+
+In the [independent comparison](../runs/lab/explain/20261217/pair/README.md), the earlier file reached the pickup 5/32 times and its counter increased on all five. The current file reached it 3/32 times and never gained. [Two matched pairs](../runs/lab/explain/20261217/pair/matched.jpg) reached it in both games. The named result and the save prompt were **pixel-identical** between cohorts at two sampled times in each pair. The different later counters distinguish them. Execution failure alone cannot account for this outcome. This comparison is unpaced training evidence, separate from the live games.
+
+The local model then generated mutually inconsistent hypotheses about objects on the screen. It misidentified scenery and even reported the wrong button. Matching the hypotheses to recorded controls and testing alternatives exposed [a previously unread message](../runs/lab/explain/20261217/discovered.jpg). It concerned a sleeping character. The content led the local model to seek a different mechanism. The alternatives after [27 other attempts](../runs/lab/explain/20261217/counter/views9.jpg) included an enemy that the model thought might yield a reward. A [paired test](../runs/lab/explain/20261217/operation/changes9.jpg) showed a loss in one encounter. That result cannot establish that the enemy is invulnerable.
+
+### Can a learner choose a revealing test?
+
+The [rule learner](../couch/brain/rivals.py) generated 5,880 competing explanations around one successful response using five factors of the player's own actions. Each rule allows a different range of variation in approach duration, direction, duration of the next movement, waiting and pressing. It favors rules consistent with the observed effects, then proposes actions that divide the remaining predictions. The next tests in a batch account for what the earlier tests can already distinguish. The family of explanations and available interventions were supplied by the investigator. No one supplied the successful gesture.
+
+| On the first interaction | Earlier data only | Chosen by disagreement | Uniform choice |
+|---|---:|---:|---:|
+| Additional training responses | — | 10/16 | 11/16 |
+| Mean squared error on 14 held combinations | 0.215 | 0.054 | 0.075 |
+| Top-ranked held trial succeeded | Yes | Yes | Yes |
+
+The active and uniform arms shared 10 of 16 edits. One held case accounted for most of the forecast difference. Both learners gave about 97% support to the response when the pulse was removed. [The omission failed](../runs/lab/explain/20261217/causal/hold/response.jpg). Changing the duration of an action that always occurs cannot establish whether it is necessary. The model also confused shortening the initial motion with extending it. Its uniform mismatch-rate prior gives a rule and its exact inverse equal likelihood. The estimates are votes over hypotheses, with no demonstrated calibration or acquisition-speed advantage. [Exact reproduction and limits](../runs/lab/explain/20261217/causal/verification.md).
+
+On [a different encounter](../runs/lab/explain/20261217/omit/end.jpg), all 14 nonzero pulses worked and all three omissions failed on one seed. Treating omission separately changed score error only from 0.647 to 0.643. The new encounter tolerated delays the model incorrectly ruled out. During the subsequent race investigation a different pattern emerged. [The character spoke without the initial action](../runs/lab/explain/20261217/toggle/controls.jpg). The earlier action advanced the message, so withholding it left one more response to give. A single rule for all three encounters would fail.
+
+### From a message to a different assignment
+
+The agent tried alternatives earlier and earlier in its own play. Retrieving [a familiar visual interaction](../runs/lab/explain/20261217/rank.jpg) after the semantic model missed it led to [a five-page conversation](../runs/lab/explain/20261217/pages.jpg). Its own in-game hint suggested another painting. The agent matched it to a prior experience, tried 17 ways of resuming earlier controls, and reached that course in [six attempts](../runs/lab/explain/20261217/attempts.jpg). It read a visible objective whose text matched a stored goal. Seven earlier positive responses from four prior networks shared the same actions.
+
+The naive transfer earned no visible gain in 16 further games. [The earlier interaction was absent on the current file](../runs/lab/explain/20261217/align.jpg). Estimating the first sustained visual mismatch suggested a 152-tick skip. Two rounds of candidate timing changes improved short-horizon alignment but the 16 and 24 longer attempts produced no gains. [A second mismatch](../runs/lab/explain/20261217/fine.jpg) led to experiments with the location and duration of a neutral interval. The best measured alternative on a single training seed stopped the old commands earlier, held neutral for 20 ticks and skipped 152 ticks. The training readout suggested nine gains in 20 attempts, five on 16 new training seeds. The reproducible claim is the separate frozen test above.
+
+On [another ordinary power-on](../runs/lab/explain/20261217/future/changes.jpg) the new assignment was visible. The change between paired films led to 64 interventions. One produced [a conversation about the race](../runs/lab/explain/20261217/replies.jpg). The agent used the new information and tried to rejoin the earlier successful movement. All [18 extended training attempts](../runs/lab/explain/20261217/task/all.jpg) ended without a gain. Matching a view of the same course proved insufficient to finish the new task.
+### Limits and cost
+
+The [deployed player](../couch/brain/reconsider.py) has two scheduled visual decisions over compiled movements. It learns an initial choice from five observations of earlier and current cohorts, and a possible revision from two views before the response. R1144's experiment design, model comparisons and local language calls happened during training. The investigator chose which kinds of explanation to test and how to stage the investigations after inspecting play. The system did not autonomously invent this complete procedure. Prior skills had training assistance. This is a limited result about reuse on a changing game file.
+
+[Additional training and diagnosis](../runs/lab/explain/20261217/costs.json) cost 1,267 complete power-ons and 42.35 simulated body-hours, including the earlier-file tests, repeated seeds, failed ideas and two pilot checks. The local model received 78 requests including retries, 1.84 per body-hour. No new paid calls. Frozen play used no language model, search, action recording, or training notes. Costs exclude acquiring the earlier skills and the research session itself.
+
+---
+
 # Can a player learn which experiment to try next? · R1143 · 17 December 2026
 
 **Zero new stars.** Changing the evidence changed what the player did on later visits. Learning which experiment to perform did not improve progression over trying the action with the best predicted immediate outcome. No checkpoint promotion.
