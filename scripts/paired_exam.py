@@ -32,6 +32,13 @@ def run(args, live=None):
     goals = args.goal or [None]
     specs = [("trained", args.arm, args.trained), ("start", getattr(args, "start_arm", None) or args.arm, args.start)]
     sticky = getattr(args, "sticky_at", None)
+    withheld = getattr(args, "withhold", None)
+    if withheld is not None:
+        if len(withheld) != b or min(withheld) < 0 or args.shuffle:
+            raise ValueError("provide one nonnegative withholding duration per body, without shuffle")
+        if sticky or getattr(args, "probe_ticks", 0):
+            raise ValueError("withholding requires a separate comparison")
+        withheld = np.asarray(withheld)
     probe_ticks = getattr(args, "probe_ticks", 0)
     if not 0 <= probe_ticks < ticks:
         raise ValueError("the movement probe must leave time for play")
@@ -65,7 +72,7 @@ def run(args, live=None):
     delay = getattr(args, "move_delay_max", 0)
     challenge = None
     if turns or duration or delay:
-        if sticky or probe_ticks:
+        if sticky or probe_ticks or withheld is not None:
             raise ValueError("run motion challenges separately from fixed-time probes")
         challenge = MotionChallenge(args.seed, b, len(names), turns, duration, delay)
     ready = np.zeros((ticks, n), dtype=bool) if challenge else None
@@ -114,6 +121,8 @@ def run(args, live=None):
             arm.reset(b)
             if challenge is not None and not hasattr(arm, "motion_ready"):
                 raise ValueError(f"{spec} must expose a motion_ready mask for the motion challenge")
+            if withheld is not None and not hasattr(arm, "start_tick"):
+                raise ValueError(f"{spec} does not report continuation start ticks")
         arms.append(arm)
         write(d / "config.json", dict(
             arm=spec or "shifted_trained_pads", seed=args.seed, envs=b, ticks=ticks, rt=True, frozen=True,
@@ -128,12 +137,13 @@ def run(args, live=None):
             play_ticks=play_ticks, probe_sticks=probe[:, 0].tolist() if probe_ticks else None,
             gpus=args.gpus, device=args.device, video_start=group * b, live_history=False,
             sticky_at=sticky[goal_id] if sticky else None, sticky_ticks=lags.tolist() if sticky else None,
+            withheld=withheld.tolist() if withheld is not None else None,
         ))
     # Fault in the recording buffer before the real-time clock starts. Write it after play.
     video = np.empty((ticks, n, 240, 320, 3), dtype=np.uint8)
     video.fill(0)
     pads = np.zeros((ticks, n, 1 + len(BUTTONS)), np.uint8)
-    requested = np.empty_like(pads) if sticky or probe_ticks or challenge else None
+    requested = np.empty_like(pads) if sticky or probe_ticks or challenge or withheld is not None else None
     submitted = np.empty_like(pads)
     latency = np.empty((ticks, n), np.float32)
     late = np.empty((ticks, n), bool)
@@ -172,6 +182,10 @@ def run(args, live=None):
                 requested[t] = pads[t]
             if challenge:
                 challenge.apply(t, pads[t], ready[t])
+            elif withheld is not None:
+                for sl, arm in zip(cohort, arms, strict=True):
+                    affected = (arm.start_tick >= 0) & (t - arm.start_tick < withheld)
+                    pads[t, sl][affected] = neutral[0]
             elif t >= play_ticks:
                 for sl in cohort:
                     pads[t, sl] = probe
@@ -219,8 +233,10 @@ def run(args, live=None):
                 if f.is_file() and f not in previous:
                     shutil.copyfile(f, dst / f.name)
     np.savez(root / "timing.npz", observed=observed, inferred=inferred, sent=wall)
-    for name, sl in zip(names, cohort, strict=True):
+    for name, sl, arm in zip(names, cohort, arms, strict=True):
         d = root / name
+        if hasattr(arm, "start_tick"):
+            np.save(d / "onset.npy", arm.start_tick)
         data = np.stack(telemetry)[:, sl]
         pos = np.stack([data[k] for k in "xyz"], axis=-1)
         np.savez_compressed(d / "telem/t00000000.npz", level=data["level"], action=data["action"],
@@ -278,7 +294,7 @@ if __name__ == "__main__":
     p.add_argument("--control-arm", help="additional control, defaults to the trained weights")
     p.add_argument("--control-checkpoint", type=Path, help="separate weights for the additional control")
     p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
-    p.add_argument("--compress-frames", action="store_true", help="write lossless frames.npy.zst after the last decision")
+    p.add_argument("--compress-frames", action="store_true", help="save lossless frames.npy.zst after play")
     p.add_argument("--cross-goals", action="store_true", help="rotate the tasks of a second copy of the trained arm")
     p.add_argument("--turn-degrees", type=float, nargs="+", help="balanced rotations of each requested stick direction")
     p.add_argument("--turn-ticks", type=int, default=0, help="length of rotation after movement begins")
@@ -286,6 +302,7 @@ if __name__ == "__main__":
     p.add_argument("--sticky-at", action="append", type=int,
                    help="repeat the previous pad at this tick, neutral at tick zero, once per goal")
     p.add_argument("--sticky-max", type=int, default=0, help="maximum disturbance in controller ticks")
+    p.add_argument("--withhold", type=int, nargs="+", help="neutral ticks at each body's continuation onset")
     p.add_argument("--probe-ticks", type=int, default=0,
                    help="reserve the final ticks for an external matched stick probe after play")
     p.add_argument("--trained", type=Path, required=True)

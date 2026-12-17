@@ -1,3 +1,36 @@
+# One player, 31 requests and a continuous sequence test · R1142 · 17 December 2026
+
+**Zero stars and zero playable course entries.** Practice improved requested movements. The local judge still mistook related movements and door messages for success.
+
+[Side-by-side movement films](../runs/lab/wide/20261217/movements.mp4) · [Character interaction](../runs/lab/wide/20261217/interaction.mp4) · [Selected checkpoint](../runs/lab/wide/20261217/models/selected.pt) · [Protocol and costs](../runs/lab/wide/20261217/ORIGIN.md)
+
+| Frozen comparison | First proposal | Practiced, fixed timing | Practiced, visual start |
+|---|---:|---:|---:|
+| 16 movement requests, ordinary starts | 6/16 | 11/16 | 11/16 |
+| Same requests with the first 3 or 7 commands withheld | 16/32 | 16/32 | 22/32 |
+| 12 requests in other settings, ordinary starts | 6/12 | 8/12 | 8/12 |
+| Same requests with the first 3 or 7 commands withheld | 12/24 | 11/24 | 16/24 |
+
+The initial interpretation came from a local model reading the manual. It also reviewed the agent's own films, proposed revisions to coordination and compared actual trials. The first review hid the controls. Later reviews included the controls and can reward intent when execution fails. The [training driver](../scripts/learn_repertoire.py) uses no environment state. The [compiled actor](../couch/brain/repertoire.py) receives a named goal and two consecutive images at movement onset. It can repeat the first command if the movement appears delayed. After that it advances by time. It does not continuously correct the trajectory. This limitation matters especially on the longer castle attempts.
+
+For each of 11 goals the trained player succeeded on all three starts. It missed all attempts at the double jump, triple jump, ground pound, handstand and handstand leap. Practice lost two ground pounds that the first proposal happened to perform. The punch score covers a family of punch animations. The sign and indoor comparisons requested the same gestures after different interactions with zero additional training there. The player retained access through the sign or castle message on all 36 of those starts. Different trials within a goal share most of their opening. Each block pairs three seeds with three disturbance levels. These are small, correlated samples.
+
+After the learned opening, the player explored continuations from inside the castle. A proposed conversation was tested by replaying fresh games with just the last interaction button burst removed. The final policy opened an actual conversation on 2/3 starts, compared with 2/3 with fixed timing and 1/3 without the burst. It reached the connected checkered hall on 2/3 requests for an unexplored room. We give no credit for entering a distinct new room. The proposed course attempt failed its own independent visual review and was retained as a failed candidate. None of three starts reached a playable course. [Matched frames](../runs/lab/wide/20261217/frontier/board.jpg)
+
+### Continuous play
+
+[One uninterrupted sequence](../runs/lab/wide/20261217/continuous.mp4) · [First comparison](../runs/lab/wide/20261217/series/scores.json) · [Timing replication](../runs/lab/wide/20261217/repeat/scores.json)
+
+Two random orders of 13 external movement requests, each given to six players per policy through a continuous game with no repositioning, yielded 156 requests per arm. The same six seeds were used in both orders. Half had a hidden delay on every request. The first comparison scored 103/156 after practice with visual initiation, 93/156 with fixed timing and 72/156 using the original proposals. All three used the same earlier S9 opening. Only 94/1,872 other movement labels matched the visual player's recordings. That is a cross-check for accidentally matching unrelated requests, not a run with a different policy.
+
+The apparent advantage of visual timing was concentrated in one order (53 vs 42, then 50 vs 51). The visual onset detector recovered the exact delay in 43/48 isolated practice-setting starts including ordinary ones. During continuous play it recovered the exact delay on just 9/78 disturbed requests, all within the first two requests. An early correction changes later starting positions. The difference in aggregate scores cannot be attributed to reliable feedback throughout play. Transfer of timing across previously unseen situations remains unproven.
+
+The [fresh replication](../runs/lab/wide/20261217/repeat/native.json) scored **106/156** compared with **92/156** for fixed timing and **72/156** for first proposals. Undisturbed windows were 57/78 for both practiced policies and 30/78 initially. The exact-delay finding repeated at 9/78. The trained checkpoint preserved a small set of working gestures across the two different orders. It did not learn to decide which gesture a game situation requires.
+
+**Costs and timing.** Across 618 training launches, 17.36 simulated body-hours were spent, including 4.11 for motor practice and response calibration. The local model received 185 calls (10.65 per body-hour including retries). Zero paid calls and no teacher in frozen play. These costs exclude earlier S9 and R1141 training. The six scored independent blocks had 279 full starts across three arms. The two continuous tests added 72 starts. All 362,520 submitted pads matched native records with no missed controller deadlines. Replaying the trained arm from its recorded images reproduced all 120,840 requested pads. The trained frame-to-submission median/p95 was 20.76/39.58 ms for the independent blocks and 20.95/24.74 ms in replication. The original continuous run had a stale frame during play (189.14 ms to submission, 263.78 ms to native use). The maximum ages in the repeat were 92.00 and 121.09 ms. No claim of uniformly fresh observations. One block was replaced before scoring for an effective seed collision and one attempted replication was interrupted during startup. [Details](../runs/lab/wide/20261217/amendments.md)
+
+The next question is whether varied prior movement can teach the detector to distinguish the player's response to a command from ongoing motion. Keep the fixed timing control. Test interruptions after the movement has started and measure completion of unfamiliar multi-step interactions. More tasks completed at one budget does not establish faster acquisition of the next task.
+
 # A transferable stopping decision from one extra launch · R1141 · 17 December 2026
 
 **Zero stars. One indoor experience was sufficient for a narrow new skill.** S9 could already open the outdoor sign and enter the castle. It left both messages open. A new [controller](../couch/brain/agency.py) learned a visual stopping rule after a single indoor action. It cleared the outdoor sign on 12/12 fresh starts, against 0/12 for the same procedure trained on one outdoor action and 2/12 with the indoor controller receiving a neighboring game's images during the new skill.
