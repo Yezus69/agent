@@ -1,3 +1,36 @@
+# A transferable stopping decision from one extra launch · R1141 · 17 December 2026
+
+**Zero stars. One indoor experience was sufficient for a narrow new skill.** S9 could already open the outdoor sign and enter the castle. It left both messages open. A new [controller](../couch/brain/agency.py) learned a visual stopping rule after a single indoor action. It cleared the outdoor sign on 12/12 fresh starts, against 0/12 for the same procedure trained on one outdoor action and 2/12 with the indoor controller receiving a neighboring game's images during the new skill.
+
+[Matched replay](../runs/lab/agency/20261217/one-attempt.mp4) · [All endings before movement probes](../runs/lab/agency/20261217/unit/before.jpg) · [Frozen checkpoint](../runs/lab/agency/20261217/solo/policy.pt) · [Research record](../runs/lab/agency/20261217/ORIGIN.md)
+
+## What was acquired
+
+The investigator selected two S9 goals and asked for voluntary movement to be restored afterward. The [training process](../scripts/probe_control.py) tried interventions after the learned approach. All starts used ordinary blank power-on. No game state, restored state, action labels from a person or new language teacher was used. The first experiment varied all eight available buttons and repetition rates. It then tested longer prefixes of an action that changed the effect of later independent commands. At the sign, one and two presses advanced pages, three cleared the text and four reopened it. Indoors, one sufficed. [Sign trials](../runs/lab/agency/20261217/read/attempts/view.jpg) · [Interior trials](../runs/lab/agency/20261217/enter/attempts/view.jpg)
+
+We froze the decision to press again or stop in a shared visual classifier. On new games with zero, one or two initial attempts suppressed, it cleared the sign 6/6 and the castle message 6/6 versus 0/6 each for S9 and 2/6 each for a fixed sequence using the successful counts. Both fixed-sequence wins per goal were ordinary starts. The first implementation inherited unwanted held buttons from S9 after release. These results are the corrected replication. [Replay](../runs/lab/agency/20261217/retry.mp4) · [Sign](../runs/lab/agency/20261217/sign_release/result.json) · [Castle](../runs/lab/agency/20261217/interior_release/result.json)
+
+## What transferred and what did not
+
+A second learner compared the change in frozen DINOv3 features with the change observed on a previous interaction. We chose this representation after examining both training contexts. Its anchor is a live observation in the current game. It has no stored route or transcript of the experiment. It makes one decision every two seconds using S9's existing press span and sends a pad at 10 Hz throughout.
+
+| Frozen continuation | Just one target experiment | Opposite context only | Both |
+|---|---:|---:|---:|
+| [Sign](../runs/lab/agency/20261217/read_transfer/result.json) | 0/6 | 6/6 | 6/6 |
+| [Castle](../runs/lab/agency/20261217/enter_transfer/result.json) | 6/6 | 6/6 | 6/6 |
+
+One target experiment here used four launches, crossing a press and passive observation with two subsequent direction checks. The action came from the most frequent button of the existing skill. The indoor task was already easy with that prior. Extra target data did not improve the source-only score. This demonstrates close transfer within the same game. It provides no evidence of a steeper learning curve.
+
+### Reducing the experiment further
+
+A single candidate with a detectable response always won the four-launch comparison against inaction. Removing the probe entirely left a useful alternative. The agent pressed the button it already used most in the approach, compared its pre- and post-action image, and kept two scalar distances and the button identity. The indoor trial took 107.2 game seconds from boot. It measured a 0.4505 change in normalized features after a genuine release. One outdoor trial took 67.7 seconds and measured 0.1731 after only a page turn. The latter taught premature stopping. The acquisition unit here is one additional launch on top of prior learning, with unequal game time. The full investigation used 210 training launches and 5.35 simulated body-hours, excluding historical S9 training. Zero additional teacher calls, zero API cost.
+
+The same single indoor checkpoint cleared both messages on 6/6 each in [a longer run](../runs/lab/agency/20261217/small/before.jpg). The player sat down after clearing the sign. A standing-only counter scored those six as zero. The recorded screen and subsequent movement check show that control was restored. We retained that discrepancy and repeated the sign test with the original standing criterion at 81 seconds. All 12 successful controllers sent three distinct presses even when the first two opportunities were blocked. Twelve fresh launches cover four repeats per suppression level. The first stage stayed intact throughout. No tree retention test was performed in this experiment.
+
+The [12-start comparison](../runs/lab/agency/20261217/unit/result.json) used 29,880 pads across three arms, zero late or mismatched submissions. The indoor-trained policy's capture-to-submit p50/p95 was 18.94/20.94 ms, capture-to-first-use 31.58/32.67 ms, maximum native age 88.00 ms. Some pads lasted two or four native frames. [Native audit](../runs/lab/agency/20261217/unit/audit.json) · [Exact pixel replay of 29,160 non-probe decisions](../runs/lab/agency/20261217/unit/replay.json)
+
+This procedure assumes someone has already identified a relevant interaction. It inherits S9's goal names and approach horizon, a button prior and a fixed decision cadence. The two interactions use the same button. An unrelated camera change could look like completion. The broad search was unnecessary for this result. A stronger test would require the agent to locate the failed decision itself and choose between actions that work in different circumstances, comparing cost against this simple prior.
+
 # Can practicing corrections repair a visually guided action? · R1140 · 17 December 2026
 
 **Zero stars.** The learned correction could recover part of an existing approach after an unexpected turn. No evidence that selecting the best response per deviation beats selecting good clips overall. No new goal was acquired.
