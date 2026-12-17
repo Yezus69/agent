@@ -57,6 +57,8 @@ def run(args, live=None):
         specs.append(("control", args.control_arm, control or args.trained))
     elif control:
         raise ValueError("specify --control-arm for the additional control checkpoint")
+    if getattr(args, "ablation_arm", None):
+        specs.append(("ablation", args.ablation_arm, args.trained))
     if getattr(args, "cross_goals", False):
         if len(goals) < 2 or len(set(goals)) != len(goals):
             raise ValueError("crossing requires at least two distinct goals")
@@ -293,6 +295,7 @@ if __name__ == "__main__":
     p.add_argument("--start-arm", help="optional separate implementation for the frozen baseline")
     p.add_argument("--control-arm", help="additional control, defaults to the trained weights")
     p.add_argument("--control-checkpoint", type=Path, help="separate weights for the additional control")
+    p.add_argument("--ablation-arm", help="extra comparison using the trained weights on the same starts")
     p.add_argument("--shuffle", action="store_true", help="also send each trained pad to a different matched game")
     p.add_argument("--compress-frames", action="store_true", help="save lossless frames.npy.zst after play")
     p.add_argument("--cross-goals", action="store_true", help="rotate the tasks of a second copy of the trained arm")

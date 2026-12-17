@@ -1,3 +1,64 @@
+# Can a player learn which experiment to try next? · R1143 · 17 December 2026
+
+**Zero new stars.** Changing the evidence changed what the player did on later visits. Learning which experiment to perform did not improve progression over trying the action with the best predicted immediate outcome. No checkpoint promotion.
+
+[Watch three players retry the same decision](../runs/lab/inquiry/20261217/corrected/visits.mp4) · [Frozen checkpoint](../runs/lab/inquiry/20261217/frozen.pt) · [Saved awards and native audit](../runs/lab/inquiry/20261217/corrected/evaluation/report.json) · [Methods and reproduction](../runs/lab/inquiry/20261217/ORIGIN.md)
+
+From the earned three-star R1102 save, each frozen player had 330 seconds in one uninterrupted game on each of the same 12 new seeds. All had one instruction, “Earn new objectives”. No one selected a route or objective for the player during play.
+
+| Player | New saves | Earlier awards intact | Visits reaching experiment / follow-up | Frame to submission p50 / p95 |
+|---|---:|---:|---:|---:|
+| Learned experiment choice | 0/12 | 12/12 | 10/12 and 10/12 | 30.10 / 31.60 ms |
+| S7 parent | 0/12 | 12/12 | No experiment mechanism | 27.81 / 29.67 ms |
+| Greedy experiment choice | 0/12 | 12/12 | 9/12 and 7/12 | 26.01 / 28.55 ms |
+| Earlier outcomes reassigned | 0/12 | 12/12 | 5/12 and 5/12 | 24.25 / 26.94 ms |
+
+The [matched audit](../runs/lab/inquiry/20261217/corrected/matched.json) found seven active vs greedy pairs with identical earlier commands, reported outcomes, decision times and last 19 images at visit three. All seven chose different experiments. On visit four the active and exchanged players reached four such matched decisions. **All four changed their choice when the same past outcomes were assigned to different actions.** In two the informed player reached the next visual failure cue sooner and in two at the same time. In the film, the active and exchanged players reach tick 2333 after the same three attempts. Assigning the durations differently changes the chosen intervention from 1 to 9. Both fall. Different numbers of opportunities across arms reflect divergent gameplay even before learning can matter. Do not interpret them as a gain.
+
+Each arm emitted 39,600 pads at 10 Hz. Zero missed submissions, native mismatches or [replay disagreements](../runs/lab/inquiry/20261217/corrected/reproduced.json) across 158,400 pads. All 762 decisions in the six-tick intervention windows matched their candidate, including unmodified controls. Active capture to first native use p50 / p95 / max was 32.27 / 32.57 / 99.36 ms. No teacher, API or training history in frozen play. Arm ordering and capture timing can affect latency.
+
+### Earlier competence
+
+In a separate [retention check](../runs/lab/inquiry/20261217/retention/evaluation/report.json) from blank, one-star and two-star files the player and parent each saved [Gate](../runs/lab/inquiry/20261217/retention/evaluation/trained_01.jpg) on 3/4, [Chip](../runs/lab/inquiry/20261217/retention/evaluation/trained_1_00.jpg) on 1/4 and Tower on 0/4. The same four seeds were used across file conditions. These were individual power-ons. The new component abstained on all earlier files, so this only checks that the old policy was left in control. It supplies no evidence of shared skill improvement or reliable Tower retention. All 79,200 pad decisions replayed without mismatches or missed deadlines. The player's per-condition frame to submission p50 / p95 ranged from 21.94 / 24.24 to 25.08 / 25.65 ms.
+
+### What was already happening
+
+In R1102 S7 reused the same behavior after the third award. In these new ordinary power-ons the game itself highlighted a new assignment. Comparing the last two file cohorts under matching controls isolated [the changed screen](../runs/lab/inquiry/20261217/page421.png). The local model read “Shoot into the Wild Blue” from the player's screen. On broad films it had misidentified the course twice. The same motor choice can lead to a new task without interpreting it.
+
+The [first 24 interventions](../runs/lab/inquiry/20261217/survey_0.jpg) were made at a decision selected by local Qwen4-35B from the player's own attempts. Within each of three matched groups of eight, pre-action images were identical. In [one group](../runs/lab/inquiry/20261217/survey_2.jpg) every alternative led to the fall. The software detected an earlier divergence across games and requested a revision. A wider collection tested 16 actions at each of 16 decision points, each from a separate launch. These nearby decisions share one approach. The model saw cannons and poles where the films showed no supporting evidence. It even [called a defeat transition an award](../runs/lab/inquiry/20261217/panels/g09/review/answer.json). Its subsequent proposed interaction produced no confirmed activation in 16 pairs of fresh games, [first eight](../runs/lab/inquiry/20261217/check/conditions0.jpg) and [second eight](../runs/lab/inquiry/20261217/check/conditions8.jpg).
+
+### Two different decisions
+
+The [learner](../couch/brain/inquiry.py) trained on 18 groups from R1142, with only three broad approach families. It uses distances between controller sequences and the outcomes of earlier attempts. The first network predicts the value of an untried action by weighting previously observed effects. To train the second, hide the outcomes of eight possible final actions, reveal two initial results and consider six experiments. For each possible experiment, reveal its recorded outcome to the first network. Measure the change in the **actual** outcome of the final action the network then picks compared to the one it would have picked without the evidence. Train the selector to predict relative gains before seeing those experiment outcomes. All alternatives came from real launches. Each decision uses a different subset of the panel. This is an offline design with repeated seeds and no emulator restoration.
+
+[Held-out effects](../runs/lab/inquiry/20261217/test.json) on 256 additional launches in the course, averaged over 2,048 random partitions per decision and then equally over the 16 decisions. Utility here was visual novelty relative to earlier play, measured by DINOv3 over the following clip. Standardized scores use the eight final alternatives as the comparison set. Neither score is an award rate.
+
+| Information for the final choice | Mean novelty | Standardized score |
+|---|---:|---:|
+| Uniform final action | 0.0663 | 0.000 |
+| Two earlier trials only | 0.0727 | 0.206 |
+| Add one uniformly selected experiment | 0.0759 | 0.317 |
+| Select the most dissimilar experiment | 0.0760 | 0.334 |
+| Select the highest predicted immediate value | 0.0765 | 0.334 |
+| Select for predicted subsequent benefit | 0.0757 | 0.324 |
+| Exchange initial outcomes at both decisions | 0.0683 | 0.064 |
+
+The active and greedy policies chose different experiments on 98.4% of partitions, changing the ultimate choice on 59.7%. The active rule beat the greedy rule in 6/16 groups. The [post hoc ablation](../runs/lab/inquiry/20261217/sham.json) isolates the information path. Hiding the two outcomes only at experiment selection gave 0.326. Swapping them there gave 0.327. Swapping them only for the final choice reduced performance to 0.062. The positive signal came from using experience at the later choice. There is no demonstrated benefit of learning which experiment to perform. These are correlated partitions, and different scenes include both interesting encounters and views during falls. [Examples](../runs/lab/inquiry/20261217/top.jpg)
+
+### What the player could learn during a game
+
+The [frozen player](../couch/brain/retry.py) kept the [S7 inference path](../couch/brain/campaign.py) and learned a linear image discriminator between current and earlier training cohorts. This supplies cohort supervision and cannot establish general task recognition. The training point with most variation in the parent's visual loss signal determined when to experiment. One decision per approach could change six controller ticks. The player used its own visual return to recognize another attempt. It kept the original behavior on visit one, varied it on visit two, picked an experiment on visit three, tried a previously untested alternative on visit four and reused the longest earlier attempt on visit five. The first two outcomes reduce to their rank. Reversing their order changed the learned probe on **0/12** assigned candidate partitions, versus **12/12** for greedy selection. It changed the learned probe on [2,217/45,045 possible partitions](../runs/lab/inquiry/20261217/information.log) with S7 first. Experiment choice depended mainly on action geometry.
+
+This is a transfer test. The selector trained on visual novelty, while the live feedback was elapsed time until a visually detected interruption. In [one unpaced pilot](../runs/lab/inquiry/20261217/pilot2/1.jpg), the longest interval included a long detour back to the starting area. An unfinished visit yields no duration to learn from. The trial does not distinguish bad feedback, poor intervention coverage and inadequate control after the edit.
+
+The first run held the initial button state of every alternative for its full duration. This differed from training on two of the six ticks. All arms saved zero new awards in that [diagnostic](../runs/lab/inquiry/20261217/primary/evaluation/report.json). The repaired actor applies the trained keep-or-invert operation to each current button state. [Offline checks](../runs/lab/inquiry/20261217/check_edits.log) reproduced all 96 pad vectors and 256 pairwise distances. A fresh seed group tested this correction with identical weights.
+
+**Cost and scope.** 324 new completed unpaced training and diagnostic launches, 283,698 decisions, 7.8805 simulated body-hours, 26 completed local teacher calls (3.30 per body-hour, 155,624 reported tokens) and one connection refusal. A four-player pilot stopped before its first action. No new paid model calls. These costs exclude inherited experience and the cost of earlier assistance. The two four-arm tests and separate retention check used 11 additional real-time body-hours. The controller depends on a prior campaign, a clock, one learned visual gate and a small set of fixed edits. No evidence of lower objective acquisition cost, independent strategic discovery, or transfer to another game. The earlier unpaced intervention comparisons remain diagnostics.
+
+[Rebuild the selector](../scripts/fit_inquiry.py) · [Rebuild the player](../scripts/fit_retry.py) · [Checks and reproduction steps](../runs/lab/inquiry/20261217/ORIGIN.md) · [Campaign play](../runs/lab/inquiry/20261217/corrected/evaluation/trained_00.jpg) · [Matched parent](../runs/lab/inquiry/20261217/corrected/evaluation/start_00.jpg)
+
+---
+
 # One player, 31 requests and a continuous sequence test · R1142 · 17 December 2026
 
 **Zero stars and zero playable course entries.** Practice improved requested movements. The local judge still mistook related movements and door messages for success.
