@@ -173,7 +173,7 @@ def main() -> None:
                 )
 
                 lesson = ""
-                if reflector is not None and (idx + 1) < len(seeds):
+                if reflector is not None and (idx + 1) < len(seeds) and idx < args.reflect_lives:
                     hud_str = f"stars+={hud['objective_up']:.0f}, coins+={hud['progress_up']:.0f}, hurt={hud['hurt']:.0f}, deaths={hud['deaths']:.0f}"
                     lesson = reflector.reflect_on_sheet(
                         str(sheet_path),

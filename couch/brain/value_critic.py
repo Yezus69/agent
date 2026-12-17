@@ -80,12 +80,26 @@ class PixelOutcomeSense:
             }
 
         import cv2
+
+        def _project_for_hud(frame: np.ndarray) -> np.ndarray:
+            h, w = frame.shape[:2]
+            if h == 240 and w == 320:
+                return frame
+            w240 = int(round(w * (240.0 / max(1, h))))
+            if w240 > 320:
+                # Preserve aspect ratio (circular meters/fonts) and edge-anchored top-left/top-right HUD counters.
+                rs = cv2.resize(frame, (w240, 240), interpolation=cv2.INTER_AREA)
+                x0 = (w240 - 320) // 2
+                proj = rs[:, x0 : x0 + 320].copy()
+                proj[:48, :84] = rs[:48, :84]
+                proj[:48, -84:] = rs[:48, -84:]
+                return proj
+            return cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
+
         self._hud.reset()
         text_boxes = 0
         for i in range(t_len):
-            f_i = frames_rgb[i]
-            if f_i.shape[0] != 240 or f_i.shape[1] != 320:
-                f_i = cv2.resize(f_i, (320, 240), interpolation=cv2.INTER_AREA)
+            f_i = _project_for_hud(frames_rgb[i])
             frm = f_i[None, ...]
             is_fade = np.array([float(frm.mean()) < 10.0], dtype=bool)
             first = np.array([i == 0], dtype=bool)

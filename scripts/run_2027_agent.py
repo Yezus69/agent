@@ -308,6 +308,7 @@ def main() -> None:
                             explore_freeze_unstick=not args.no_freeze_unstick,
                             director=director,
                             director_interval_ticks=30,
+                            async_mode=False,
                         )
                     btn_labels = tuple(env.spec.action_labels[env.spec.cont_dim :])
                     for i in range(args.s2_episodes):

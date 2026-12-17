@@ -587,3 +587,174 @@ def test_lumine_non_destructive_accumulator_shift_prompt_and_async_h5() -> None:
         time.sleep(0.5)
         c_after, _ = actor(frame)
         assert c_after[1] > 0.9, "Completed async chunk was not delivered to playback queue"
+
+
+def test_lumine_async_stop_race_jitter_pipeline_and_client_resilience() -> None:
+    from couch.brain.lumine_s2 import (
+        ActionSlice,
+        LumineS2Client,
+        LumineStepOutput,
+        LumineStreamingActor,
+        TacticalDirector,
+    )
+
+    spec = EnvSpec(
+        name="generic3d",
+        cont_dim=2,
+        btn_dim=7,
+        action_labels=("sx", "sy", "A", "B", "Z", "C_LEFT", "C_RIGHT", "C_DOWN", "R"),
+        brief="GAME: Generic",
+        max_ticks=50,
+    )
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+
+    # 1) H5 guard: async_mode=True must reject synchronous TacticalDirector
+    class _FastClient:
+        reasoning_rounds = 15
+
+        def reset(self) -> None:
+            pass
+
+        def step(self, frame_rgb: np.ndarray, system_prompt: str, *, directive: str = "") -> LumineStepOutput:
+            return LumineStepOutput(
+                raw="<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>",
+                thought="",
+                slices=[ActionSlice(0, 0, 0, ("w",)) for _ in range(6)],
+                latency_ms=5.0,
+            )
+
+    with pytest.raises(ValueError, match="H5"):
+        LumineStreamingActor(_FastClient(), spec, "Explore", async_mode=True, director=TacticalDirector())  # type: ignore[arg-type]
+
+    # 2) stop_episode() race cancellation: immediate stop after submit must never deadlock or wedge _inflight
+    with LumineStreamingActor(_FastClient(), spec, "Explore", async_mode=True) as actor:  # type: ignore[arg-type]
+        for _ in range(50):
+            actor.reset_episode()
+            actor(frame)
+            t0 = time.perf_counter()
+            actor.stop_episode(timeout_s=0.5)
+            assert (time.perf_counter() - t0) < 0.25, "stop_episode() deadlocked on unstarted pending request"
+            assert not actor._inflight
+        # Actor must remain fully alive for subsequent episodes
+        actor.reset_episode()
+        actor(frame)
+        time.sleep(0.05)
+        c, _ = actor(frame)
+        assert c[1] > 0.9
+
+    # 3) Async pipeline under 60ms/120ms jitter (<200ms period): zero dropped ticks and minimal startup-only idle
+    class _JitterClient:
+        reasoning_rounds = 15
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def reset(self) -> None:
+            self.calls = 0
+
+        def step(self, frame_rgb: np.ndarray, system_prompt: str, *, directive: str = "") -> LumineStepOutput:
+            self.calls += 1
+            lat = 0.06 if (self.calls % 2 == 1) else 0.12
+            time.sleep(lat)
+            return LumineStepOutput(
+                raw="<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>",
+                thought="",
+                slices=[ActionSlice(0, 0, 0, ("w",)) for _ in range(6)],
+                latency_ms=lat * 1000.0,
+            )
+
+    with LumineStreamingActor(_JitterClient(), spec, "Explore", ticks_per_query=2, async_mode=True) as act_j:  # type: ignore[arg-type]
+        act_j.reset_episode()
+        for _ in range(24):
+            t0 = time.perf_counter()
+            act_j(frame)
+            rem = 0.10 - (time.perf_counter() - t0)
+            if rem > 0:
+                time.sleep(rem)
+        act_j.stop_episode()
+        st = act_j.stats()
+        dropped = st["n_queries"] * 2 - st["action_ticks"] - len(act_j._queue)
+        assert dropped == 0, f"Async pipeline dropped {dropped} action ticks"
+        assert st["idle_ticks"] <= 3, f"Spurious jitter idle ticks: {st['idle_ticks']}"
+
+    # 4) KbmToPadMapper cooldown vs idle decay: dx=246 (>2x thresh=120) must fire BOTH snaps
+    mapper = KbmToPadMapper(spec, mouse_dx_thresh=120)
+    sweep = [ActionSlice(41, 0, 0, ("w",)) for _ in range(6)]  # total dx=246
+    p1 = mapper.slices_to_pads(sweep, n_ticks=2)
+    idle = [ActionSlice(0, 0, 0, ("w",)) for _ in range(6)]
+    p2 = mapper.slices_to_pads(idle, n_ticks=2)
+    assert int(p1[0][1][3]) + int(p1[1][1][3]) + int(p2[0][1][3]) + int(p2[1][1][3]) == 2
+
+    # 5) LumineS2Client: reset retries transient HTTP 409, and failed step preserves _obs_idx
+    class _FakeResp:
+        def __init__(self, code: int, payload: dict | None = None) -> None:
+            self.status_code = code
+            self._payload = payload or {}
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+            self.step_calls = 0
+
+        def post(self, url: str, **kwargs):
+            if url.endswith("/reset"):
+                self.reset_calls += 1
+                return _FakeResp(409 if self.reset_calls < 3 else 200)
+            self.step_calls += 1
+            if self.step_calls == 1:
+                return _FakeResp(500)
+            return _FakeResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "<|action_start|>0 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>"
+                            }
+                        }
+                    ]
+                },
+            )
+
+        def close(self) -> None:
+            pass
+
+    client = LumineS2Client()
+    client._session.close()
+    client._session = _FakeSession()  # type: ignore[assignment]
+    client.reset(retries=5, retry_delay_s=0.01)
+    assert client._session.reset_calls == 3  # type: ignore[attr-defined]
+    assert client._obs_idx == 0
+    out_err = client.step(frame, "sys")
+    assert out_err.error is not None and client._obs_idx == 0
+    out_ok = client.step(frame, "sys")
+    assert out_ok.error is None and client._obs_idx == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU HUD test")
+def test_pixel_outcome_sense_16x9_hud_accuracy() -> None:
+    from couch.adapter.sm64_unified import Sm64UnifiedEnv
+    from couch.brain.value_critic import PixelOutcomeSense
+
+    with Sm64UnifiedEnv(gpu=0, max_ticks=15, framebuffer=(640, 360)) as env:
+        frames = [env.reset(3001)]
+        for _ in range(10):
+            f, _, _ = env.step(np.array([0.0, 1.0], dtype=np.float32), np.zeros(7, dtype=np.uint8))
+            frames.append(f)
+    arr = np.stack(frames, axis=0)
+    sense = PixelOutcomeSense("sm64", device="cuda:0")
+    try:
+        res = sense.score_episode(arr)
+        assert res["rewards"].shape == (len(arr) - 1,)
+        assert sense._hud is not None
+        # Verify final frame decoded stars=0 cleanly under 16:9 HUD projection (naive resize failed to -1)
+        assert int(sense._hud._c_stars[0]) == 0
+    finally:
+        sense.close()

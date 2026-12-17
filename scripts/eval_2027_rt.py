@@ -98,27 +98,28 @@ def main() -> None:
         with Sm64RealtimeEnv(gpu=args.gpu, max_ticks=args.max_ticks) as env:
             if args.mode == "s2_only":
                 assert s2_client is not None
-                actor = LumineStreamingActor(s2_client, env.spec, args.objective, ticks_per_query=2)
-                for seed in seeds:
-                    actor.reset_episode()
-                    ep = run_realtime_episode(env, actor, seed=seed, max_ticks=args.max_ticks, hz=args.hz)
-                    frames = ep["frames"]
-                    telem = summarize_sm64_eval(ep["eval_info"], hz=args.hz)
-                    hud = hud_sense.score_episode(frames)
-                    sheet = sheets_dir / f"seed_{seed}.png"
-                    s_idxs = sample_episode_indices(len(frames), num_frames=16)
-                    make_contact_sheet([frames[i] for i in s_idxs], [f"#{k+1} t={i}" for k, i in enumerate(s_idxs)], sheet, cols=4)
-                    vid = _write_mp4(videos_dir / f"seed_{seed}.mp4", frames, hz=args.hz)
-                    episodes.append({
-                        "seed": seed,
-                        "total_ticks": ep["total_ticks"],
-                        "late_ticks": ep["late_ticks"],
-                        "frame_to_action_ms": ep["frame_to_action_ms"],
-                        "hud": {k: v for k, v in hud.items() if k != "rewards"},
-                        "eval_only_telem": telem,
-                        "sheet": str(sheet),
-                        "video": str(vid),
-                    })
+                with LumineStreamingActor(s2_client, env.spec, args.objective, ticks_per_query=2) as actor:
+                    for seed in seeds:
+                        actor.reset_episode()
+                        ep = run_realtime_episode(env, actor, seed=seed, max_ticks=args.max_ticks, hz=args.hz)
+                        actor.stop_episode()
+                        frames = ep["frames"]
+                        telem = summarize_sm64_eval(ep["eval_info"], hz=args.hz)
+                        hud = hud_sense.score_episode(frames)
+                        sheet = sheets_dir / f"seed_{seed}.png"
+                        s_idxs = sample_episode_indices(len(frames), num_frames=16)
+                        make_contact_sheet([frames[i] for i in s_idxs], [f"#{k+1} t={i}" for k, i in enumerate(s_idxs)], sheet, cols=4)
+                        vid = _write_mp4(videos_dir / f"seed_{seed}.mp4", frames, hz=args.hz)
+                        episodes.append({
+                            "seed": seed,
+                            "total_ticks": ep["total_ticks"],
+                            "late_ticks": ep["late_ticks"],
+                            "frame_to_action_ms": ep["frame_to_action_ms"],
+                            "hud": {k: v for k, v in hud.items() if k != "rewards"},
+                            "eval_only_telem": telem,
+                            "sheet": str(sheet),
+                            "video": str(vid),
+                        })
             else:
                 assert s1_model is not None and goal_enc is not None
                 director = None if (args.no_director or args.mode == "s1_only") else TacticalDirector(qwen_url=args.qwen_url)

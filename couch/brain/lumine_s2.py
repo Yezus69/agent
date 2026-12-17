@@ -483,20 +483,12 @@ class KbmToPadMapper:
                         btn[idx] = 1
                         self._btn_hold[idx] += 1
             # Non-destructive residual integrator for discrete camera buttons:
-            # preserves remaining yaw/pitch after each snap and only decays gently when mouse is idle.
+            # preserves remaining yaw/pitch after each snap; idle decay only bleeds sub-threshold jitter.
             max_dx = float(self.mouse_dx_thresh * 3)
             max_dy = float(self.mouse_dy_thresh * 3)
-            if dx_sum == 0:
-                self._dx_accum *= 0.85
-                if abs(self._dx_accum) < 1.0:
-                    self._dx_accum = 0.0
-            else:
+            if dx_sum != 0:
                 self._dx_accum = float(np.clip(self._dx_accum + dx_sum, -max_dx, max_dx))
-            if dy_sum == 0:
-                self._dy_accum *= 0.85
-                if abs(self._dy_accum) < 1.0:
-                    self._dy_accum = 0.0
-            else:
+            if dy_sum != 0:
                 self._dy_accum = float(np.clip(self._dy_accum + dy_sum, -max_dy, max_dy))
             if self._cam_cooldown > 0:
                 self._cam_cooldown -= 1
@@ -518,6 +510,14 @@ class KbmToPadMapper:
                     self._dy_accum -= float(self.mouse_dy_thresh)
                     self._cam_cooldown = 1
                     self.cam_pulse_ticks += 1
+            if dx_sum == 0 and abs(self._dx_accum) < self.mouse_dx_thresh:
+                self._dx_accum *= 0.85
+                if abs(self._dx_accum) < 1.0:
+                    self._dx_accum = 0.0
+            if dy_sum == 0 and abs(self._dy_accum) < self.mouse_dy_thresh:
+                self._dy_accum *= 0.85
+                if abs(self._dy_accum) < 1.0:
+                    self._dy_accum = 0.0
             self._prev_btn[:] = btn
             out.append((cont, btn))
         return out
@@ -561,11 +561,20 @@ class LumineS2Client:
                 self.reasoning_rounds = int(data["reasoning_history_rounds"])
         return data
 
-    def reset(self) -> None:
+    def reset(self, *, retries: int = 10, retry_delay_s: float = 0.2) -> None:
         with self._lock:
             self._obs_idx = 0
-            r = self._session.post(f"{self.base_url}/reset", timeout=min(10.0, self.timeout))
-            r.raise_for_status()
+            last_resp = None
+            for attempt in range(max(1, int(retries))):
+                r = self._session.post(f"{self.base_url}/reset", timeout=min(10.0, self.timeout))
+                last_resp = r
+                if r.status_code == 409 and (attempt + 1) < max(1, int(retries)):
+                    time.sleep(float(retry_delay_s))
+                    continue
+                r.raise_for_status()
+                return
+            assert last_resp is not None
+            last_resp.raise_for_status()
 
     def encode_frame_b64(self, frame_rgb: np.ndarray) -> str:
         arr = np.asarray(frame_rgb, dtype=np.uint8)
@@ -583,7 +592,6 @@ class LumineS2Client:
         b64 = self.encode_frame_b64(frame_rgb)
         with self._lock:
             obs_i = self._obs_idx
-            self._obs_idx += 1
             user_content: list[dict[str, Any]] = [
                 {"type": "image_url", "image_url": f"data:image/jpeg;base64,{b64}"}
             ]
@@ -611,6 +619,7 @@ class LumineS2Client:
                     timeout=self.timeout,
                 )
                 resp.raise_for_status()
+                self._obs_idx += 1
                 body = resp.json()
                 raw = body["choices"][0]["message"]["content"]
                 if isinstance(raw, list):
@@ -774,6 +783,11 @@ class LumineStreamingActor:
         self.director = director
         self.director_interval_ticks = max(6, int(director_interval_ticks))
         self.async_mode = bool(async_mode)
+        if self.async_mode and self.director is not None:
+            raise ValueError(
+                "LumineStreamingActor(async_mode=True) does not allow synchronous TacticalDirector (H5); "
+                "use async_mode=False for lockstep collection or DualRateAgent for async RT."
+            )
         self._episodic_notes: list[str] = list(episodic_notes)
         self.mapper = KbmToPadMapper(
             spec,
@@ -830,6 +844,7 @@ class LumineStreamingActor:
             self._req_event.wait()
             with self._state_lock:
                 if self._closed:
+                    self._inflight = False
                     self._done_event.set()
                     return
                 req = self._pending_req
@@ -858,7 +873,12 @@ class LumineStreamingActor:
         """Invalidate and drain any in-flight async inference before episode reset or close."""
         with self._state_lock:
             self._episode_gen += 1
-            self._pending_req = None
+            if self._pending_req is not None:
+                # Worker has not dequeued this request yet; cancel atomically to avoid deadlocking on _done_event.
+                self._pending_req = None
+                self._req_event.clear()
+                self._inflight = False
+                self._done_event.set()
             self._completed = None
             inflight = self._inflight
         if self.async_mode and inflight:
@@ -1017,19 +1037,21 @@ class LumineStreamingActor:
                     self.thoughts.append((self._tick, f"[DIR] {d}"))
 
         if self.async_mode:
-            completed = None
-            with self._state_lock:
-                if self._completed is not None:
-                    completed = self._completed
-                    self._completed = None
-            if completed is not None:
-                gen, req_tick, out = completed
-                if gen == self._episode_gen:
-                    self._consume_output(req_tick, out)
+            if not self._queue:
+                completed = None
+                with self._state_lock:
+                    if self._completed is not None:
+                        completed = self._completed
+                        self._completed = None
+                if completed is not None:
+                    gen, req_tick, out = completed
+                    if gen == self._episode_gen:
+                        self._consume_output(req_tick, out)
 
             with self._state_lock:
                 can_submit = (
                     (not self._inflight)
+                    and (self._completed is None)
                     and (not self._closed)
                     and ((self._tick - self._last_submit_tick) >= self.ticks_per_query)
                 )

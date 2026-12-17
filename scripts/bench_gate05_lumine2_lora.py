@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 import requests
+from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
 import torch.nn as nn
@@ -150,6 +151,8 @@ def sparse_supervised_loss(model: nn.Module, batch: dict[str, torch.Tensor]) -> 
     hidden = out.last_hidden_state[:, :-1, :]
     shift_labels = labels[:, 1:]
     mask = shift_labels.ne(-100)
+    if not bool(mask.any()):
+        raise ValueError("No supervised tokens in batch")
     sel_hidden = hidden[mask]
     sel_labels = shift_labels[mask]
     logits = model.lm_head(sel_hidden).float()
@@ -230,6 +233,7 @@ def bench_sash_cold_load(
         }
     )
     log_file = log_file.resolve()
+    prev_log_lines = len(log_file.read_text(encoding="utf-8").splitlines()) if log_file.exists() else 0
     stdout_path = log_file.with_suffix(".stdout.log")
     t0 = time.perf_counter()
     with stdout_path.open("w", encoding="utf-8") as fout:
@@ -297,12 +301,25 @@ def bench_sash_cold_load(
                 resp.raise_for_status()
                 turn_ms.append(round((time.perf_counter() - ts) * 1000.0, 2))
                 replies.append(resp.json()["choices"][0]["message"]["content"])
+            # Read MTP acceptance rates emitted into sash_reload.jsonl by this run
+            mtp_accept_rates: list[float] = []
+            if log_file.exists():
+                for line in log_file.read_text(encoding="utf-8").splitlines()[prev_log_lines:]:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if rec.get("event") == "request" and "accept_rate" in rec:
+                        mtp_accept_rates.append(round(float(rec["accept_rate"]), 4))
             return {
                 "gpu_id": gpu_id,
                 "port": port,
                 "cold_load_and_warmup_s": round(ready_s, 2),
                 "first_turn_ms": turn_ms[0],
                 "second_turn_ms": turn_ms[1],
+                "turn_mtp_accept_rates": mtp_accept_rates,
                 "sample_reply_1": replies[1][:160],
                 "health_gpu": health.get("gpu") if isinstance(health, dict) else None,
                 "health_force_thinking": health.get("force_thinking_steps") if isinstance(health, dict) else None,
@@ -327,7 +344,7 @@ def main() -> None:
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--frames", default="16,32,60", help="Comma-separated multi-frame SASH window sizes to benchmark")
     ap.add_argument("--steps", type=int, default=3)
-    ap.add_argument("--include-mlp", action="store_true", default=True)
+    ap.add_argument("--include-mlp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--frame-path", type=Path, default=REPO_ROOT / "runs/lab/gate0_lumine2/res_check/sm64_640x360.png")
     ap.add_argument("--out", type=Path, default=REPO_ROOT / "runs/lab/gate05_lumine2_lora")
     args = ap.parse_args()
@@ -472,21 +489,32 @@ def main() -> None:
         export_stats = export_merged_tmpfs_checkpoint(snap, wrapped, tmpfs_dir)
         print("[Gate 0.5] Exported tmpfs checkpoint:", json.dumps(export_stats), flush=True)
 
-        # Verify SASH _Checkpoint override semantics & MTP preservation
-        os.environ["MODEL_PATH"] = str(tmpfs_dir)
-        sys.path.insert(0, str(REPO_ROOT / "extern" / "Lumine2" / "server"))
-        from sash.engine import _Checkpoint
-
-        ck = _Checkpoint(tmpfs_dir)
+        # Verify exact SASH _Checkpoint lexicographical shard-override semantics across ALL wrapped tensors + MTP
+        # without importing sash.engine into the training process (which would initialize cuda:0).
+        shard_handles: dict[str, Any] = {}
+        key_owner: dict[str, str] = {}
+        for shard in sorted(tmpfs_dir.glob("*.safetensors")):
+            h = safe_open(shard, framework="pt", device="cpu")
+            shard_handles[shard.name] = h
+            for k in h.keys():
+                key_owner[k] = shard.name
+        max_diff = 0.0
+        bad_owners = 0
+        for full_name, lora in wrapped.items():
+            wkey = f"{full_name}.weight"
+            if key_owner.get(wkey) != "z_lora_override.safetensors":
+                bad_owners += 1
+            loaded_w = shard_handles[key_owner[wkey]].get_tensor(wkey)
+            expected_w = lora.merged_weight_bf16().cpu()
+            diff = float((loaded_w.float() - expected_w.float()).abs().max().item())
+            if diff > max_diff:
+                max_diff = diff
         sample_key = next(iter(wrapped)) + ".weight"
-        expected_w = wrapped[next(iter(wrapped))].merged_weight_bf16().cpu()
-        loaded_w = ck[sample_key]
-        max_diff = float((loaded_w.float() - expected_w.float()).abs().max().item())
-        has_mtp = "mtp.layers.0.self_attn.q_proj.weight" in ck
-        override_owner = ck.owner.get(sample_key)
-        ck.close()
-        assert max_diff == 0.0 and has_mtp and override_owner == "z_lora_override.safetensors", (
-            f"Checkpoint verify failed: max_diff={max_diff}, has_mtp={has_mtp}, owner={override_owner}"
+        override_owner = key_owner.get(sample_key)
+        has_mtp = "mtp.layers.0.self_attn.q_proj.weight" in key_owner
+        shard_handles.clear()
+        assert max_diff == 0.0 and bad_owners == 0 and has_mtp and override_owner == "z_lora_override.safetensors", (
+            f"Checkpoint verify failed: max_diff={max_diff}, bad_owners={bad_owners}, has_mtp={has_mtp}, owner={override_owner}"
         )
 
         # Free GPU 2 training model cleanly before timing GPU 1 cold-load
@@ -522,6 +550,7 @@ def main() -> None:
         "windows": window_results,
         "tmpfs_export": export_stats,
         "checkpoint_verify": {
+            "n_verified_keys": n_wrapped,
             "sample_key": sample_key,
             "owner_shard": override_owner,
             "max_abs_diff": max_diff,
