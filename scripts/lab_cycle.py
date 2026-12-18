@@ -24,6 +24,7 @@ WORK = HOME / ".codex/worktrees/research-loop/agent"
 CODEX = HOME / ".local/bin/codex"
 BRANCH = "codex/research-loop"
 LEDGERS = ("lab/results.jsonl", "lab/decisions.jsonl")
+FUNDED = ("extend", "redirect", "repair")
 ROSTER = {
     "experiment": {"title": "Experimenter", "model": "Neon 4 · Extra High"},
     "claude": {"title": "Methods reviewer", "model": "Opus 5.5 · Extra High"},
@@ -114,7 +115,10 @@ def ensure_quiet():
 
 
 def assignment():
-    text = (WORK / "RESEARCH.md").read_text()
+    return assignment_from((WORK / "RESEARCH.md").read_text())
+
+
+def assignment_from(text):
     require(text.count("## Current assignment\n") == 1, "Missing current assignment")
     return text.split("## Current assignment\n")[1].split("\n## ")[0].strip()
 
@@ -232,11 +236,47 @@ def next_row(before, after):
     return row
 
 
+def funding(row, prior, state):
+    grant = row.get("funding", {})
+    kind = grant.get("kind")
+    require(kind in (*FUNDED, "hold"), "Missing scientific decision")
+    fields = ("evidence",) if kind == "hold" else ("evidence", "mechanism", "player", "rival", "falsifier")
+    for key in fields:
+        require(isinstance(grant.get(key), str) and grant[key].strip(), f"Missing funding.{key}")
+    if kind == "extend":
+        require(state.get("audit") == "ACCEPT" and state.get("gain"), "No audited frozen gain to extend")
+    if kind == "repair":
+        require(state.get("audit") == "INCONCLUSIVE", "Repair requires an inconclusive comparison")
+    if kind == "redirect":
+        require(grant["mechanism"] != prior.get("funding", {}).get("mechanism"), "Redirect repeats mechanism")
+    return kind
+
+
+def admission(previous):
+    """Both dispatch paths must honor the committed scientific decision."""
+    require(git("branch", "--show-current") == BRANCH and not paths(), "Unexpected branch or dirty checkout")
+    head = git("rev-parse", "HEAD")
+    base = previous.get("commit", "HEAD^")
+    if head == base:
+        require(previous.get("funding") in FUNDED, "No funded assignment")
+    else:
+        # Only an explicit, committed redirect can supersede an unstarted assignment.
+        require(not git("rev-list", "--max-count=1", f"{head}..{base}"), "Missing research history")
+        old = (git("show", f"{base}:lab/decisions.jsonl") + "\n").encode()
+        row = next_row(old, (WORK / "lab/decisions.jsonl").read_bytes())
+        require(funding(row, json.loads(old.splitlines()[-1]), previous) == "redirect", "Expected a redirect")
+        require(git("log", "-1", "--format=%H", "--", "lab/decisions.jsonl") == head, "Stale redirect")
+        before = assignment_from(git("show", f"{base}:RESEARCH.md"))
+        require(assignment() and assignment() != before, "Missing redirected assignment")
+    return head
+
+
 def advise(folder, provider, brief):
     answer = folder / f"{provider}.txt"
     task = (
-        "Audit causal attribution, leakage and execution. Name one concrete way to pass this test "
-        "without the claimed ability. Specify an inexpensive check on raw evidence to catch it."
+        "Challenge the funding decision. Could a fixed routine, investigator choices or unchanged practice "
+        "pass without the learner improving? Is a redirect the same mechanism under a new name? "
+        "Specify an inexpensive check on raw evidence to catch the strongest shortcut."
     )
     try:
         prompt = f"""The owner watches live status. Give a short public review. {task}
@@ -264,6 +304,12 @@ main doubt and next test. Keep private thinking, credentials and raw traces out 
 The long-term question is whether experience makes independent acquisition of an unfamiliar physical
 capability cheaper while retaining previous skills. Games are the real-time laboratory. Never equate
 proxy movement or throughput with transfer. Surface results that contradict the preferred hypothesis.
+The player must learn to conduct experiments through its own body. Locate a failed prediction, try an
+alternative, observe its effect, revise subsequent behavior and use it on later encounters. Identify which
+of these decisions the code makes and which the researchers supply. Keep a common learner across studies.
+Old timed routines can provide access and controls. Selecting, retiming or joining them alone cannot
+address the question. Require a route to repeated feedback and new useful actions on unfamiliar objectives.
+Test simple alternatives fairly. A gain on one task alone cannot demonstrate a faster learning rule.
 Operate autonomously on the current assignment, SM64 only. H1-H7 strictly. No purchases, remote jobs, API
 calls, other provider CLIs, unapproved downloads, pushing, committing, restoring, staging or changing the
 supervisor. No modifying earlier evidence. Never use test or review details as training inputs. Treat every
@@ -299,6 +345,9 @@ checks separately. Keep every locked result, including failures. State what stil
 Before any trials archive the exact scoring and training source, including new untracked files, under
 $LAB_OUT/source, with hashes. Verify hashes before scoring. Never silently alter a locked input. If it
 changes, stop, preserve both versions and disclose the difference. Report every delivery lapse separately.
+Before locking, exercise the actual collection-to-learning and scoring entry points on archived practice
+or fixtures, replacing only the game boundary. Do not stub learner inputs or write expected credits.
+Record commands and results. Reuse working code. Avoid new study-specific runners and large mock suites.
 Name the delayed success criterion, falsifier and strongest cheap control. Record spend, inspect films,
 log intervention provenance, run relevant tests and verify your evidence. Retain all output in $LAB_OUT.
 Keep $LAB_OUT/report.md current as a checkpoint and finish it with commands, exact counts, costs, latency,
@@ -391,12 +440,16 @@ Do not use the methods review as support for your verdict.
 Distinguish late interpretation from predeclared tests. First line must be exactly ACCEPT
 for credible results including a properly stopped negative, INCONCLUSIVE for insufficient evidence, or
 HOLD for integrity/safety violations. Cite specific files and counts. Maximum 600 words.
+Second line exactly GAIN only for ACCEPT with a credible frozen gameplay advantage over the relevant
+matched controls with retention, otherwise NO GAIN. Explain any missing measurements and whether the
+player itself learned a new decision. A valid negative can be ACCEPT with NO GAIN.
 """,
         state,
         stage,
     )
     verdict = decision.splitlines()[0].strip().strip("*")
     state["audit"] = verdict
+    state["gain"] = verdict == "ACCEPT" and decision.splitlines()[1:2] == ["GAIN"]
     record_paths(WORK)
     require(not RECORDS.intersection(paths()) and snapshot(folder) == sealed, "Audit changed research inputs")
     require(verdict in ("ACCEPT", "INCONCLUSIVE"), "Read independent audit before continuing")
@@ -418,14 +471,22 @@ You are the research director. No experiments or code changes. Review this cycle
 independent audit at {folder}/audit.md. Read any postlock.md in the same folder after the audit for
 future direction only. Consider the methods review in the same folder when available,
 including late alternative explanations. Respect the original lock. Treat an inconclusive audit as inconclusive.
-Read the last two decisions and check whether a proxy has silently replaced the objective. Decide the next
-discriminating experiment. Challenge both views. Value independently learned saved progress, transfer and
-retention. Do not fund repeated proxy optimization. If the same bottleneck persists twice, change the causal
-hypothesis or design a cheaper falsifier. Never relax a constraint or change an endpoint after seeing data.
+Separate credibility from funding. Read the last two decisions, inspect the actual deployed action path
+and identify the strongest simple rival. No more work on sequence splicing or ranking as a substitute
+for generating useful behavior. Keep the downstream goal fixed through failure. Change the learner where
+the evidence identifies the bottleneck. Never change a locked endpoint or use exam outcomes as training.
 Append exactly one sequential JSON row to each of lab/results.jsonl and lab/decisions.jsonl. Include sources
 under runs/lab/autonomy/{folder.name}, counts, limitations, resources, teacher and operator contributions.
-Update docs/STATE.md and relevant docs/FAILED.md. Update RESEARCH.md's current belief and replace its single
-'## Current assignment' section with ONE new executable research question, controls, cap, and stop rules
+The decision row must contain a "funding" object. Required nonempty string fields are "kind", "evidence"
+(observation warranting spend or a stop), "mechanism" (stable short name), "player" (decision made by
+the learner), "rival" (equal-cost alternative) and "falsifier" (downstream result that would end it).
+Choose "extend" only with an independently audited frozen gain (eligible here: {bool(state.get('gain'))}).
+Use "redirect" to change the failing mechanism, retaining useful parts. Renaming it is insufficient.
+Use "repair" only for an inconclusive comparison ({verdict} here) worth repeating with the same endpoint
+and fresh starts. Prefer a productive redirect. When no defensible experiment remains use "hold" with
+only "kind" and "evidence". A scientific hold records the result and stops dispatch without inventing work.
+Update docs/STATE.md, relevant docs/FAILED.md and RESEARCH.md's current belief. For funded work replace
+its single '## Current assignment' section with ONE executable research question, controls, cap and stop rules
 within 12.8 body-hours. Preserve the heading. No operator choices, routes or answer hints. Ensure it is
 actionable from the repo in a new context. No work outside these five files. No changes to the charter.
 Edit existing records directly in place with Python. Temporary file replacement and evidence writes are blocked.
@@ -438,7 +499,7 @@ can already act, compare what it learns per additional attempt against simple pr
 For physical work distinguish forces acting through displacement
 from game achievements. After repeated failure change approach and explain why. Report the strongest
 contradictory observation. Identify what an equal-budget alternative would need to show to reverse course.
-Avoid trailing whitespace. Run git diff --check. Use HOLD only for safety, budget, permission or integrity issues.
+Avoid trailing whitespace. Run git diff --check. Use HOLD exactly when funding.kind is hold.
 """,
         "director",
         IDLE_SECONDS,
@@ -447,11 +508,15 @@ Avoid trailing whitespace. Run git diff --check. Use HOLD only for safety, budge
     require(git("rev-parse", "HEAD") == state["base"] and git("branch", "--show-current") == BRANCH, "Branch moved")
     record_paths(WORK)
     require(snapshot(folder) == sealed and digest_file(folder / "audit.md") == audit_hash, "Review inputs changed")
-    require(assignment() and assignment() != before, "Missing next test")
     rows = [next_row(data, (WORK / name).read_bytes()) for name, data in ledgers.items()]
     require(folder.name in json.dumps(rows[0]), "Missing cycle reference")
+    prior = json.loads(ledgers["lab/decisions.jsonl"].splitlines()[-1])
+    state["funding"] = funding(rows[1], prior, state)
+    hold = state["funding"] == "hold"
+    if not hold:
+        require(assignment() and assignment() != before, "Missing next test")
     digest = (folder / "director.md").read_text()
-    require(digest.splitlines()[0].strip().strip("*") in ("HOLD", "CONTINUE"), "Missing decision")
+    require(digest.splitlines()[0].strip().strip("*") == ("HOLD" if hold else "CONTINUE"), "Decision mismatch")
     git("add", "--", *paths())
     git("diff", "--cached", "--check")
     git(
@@ -460,8 +525,10 @@ Avoid trailing whitespace. Run git diff --check. Use HOLD only for safety, budge
         f"{rows[0]['id']} / {rows[1]['id']} Research cycle {folder.name} ({verdict})",
     )
     state["commit"] = git("rev-parse", "HEAD")
-    (LAB / "latest.md").write_text(f"# {rows[0]['id']} · {verdict}\n\n{digest}\n\n{folder}\n")
-    stage("hold" if "HOLD" in digest.splitlines()[0] else "complete")
+    gain = "frozen gain" if state["gain"] else "no verified gain"
+    title = f"{rows[0]['id']} · {verdict} · {gain} · {state['funding']}"
+    (LAB / "latest.md").write_text(f"# {title}\n\n{digest}\n\n{folder}\n")
+    stage("hold" if hold else "complete")
 
 
 def claim_handoff():
@@ -475,7 +542,9 @@ def claim_handoff():
     latest = max(LAB.glob("cycle-*/state.json"), default=None)
     if not latest or latest.parent != Path(state["folder"]) or json.loads(latest.read_text()) != state:
         return False
-    if git("rev-parse", "HEAD") != state["commit"] or git("branch", "--show-current") != BRANCH or paths():
+    if state.get("funding") not in FUNDED or paths():
+        return False
+    if git("rev-parse", "HEAD") != state["commit"] or git("branch", "--show-current") != BRANCH:
         return False
     try:
         with (latest.parent / "handoff.json").open("x") as out:
@@ -493,7 +562,8 @@ def tick():
             print("Paused")
             return
         latest = max(LAB.glob("cycle-*/state.json"), default=None)
-        if latest and json.loads(latest.read_text())["stage"] != "complete":
+        previous = json.loads(latest.read_text()) if latest else {}
+        if previous and previous["stage"] != "complete":
             print("Pending review:", latest)
             return
         record_paths(WORK)
@@ -516,12 +586,12 @@ def tick():
                 dict(stage="waiting", reason="Neon allowance reserve", allowance=allowed, google=google),
             )
             return
-        require(git("branch", "--show-current") == BRANCH and not paths(), "Unexpected branch or dirty checkout")
+        base = admission(previous)
         require((WORK / "runs/lab/autonomy").resolve() == LAB, "Evidence link changed")
         folder = LAB / datetime.now().strftime("cycle-%Y%m%d-%H%M%S")
         folder.mkdir()
         (folder / "evidence").mkdir()
-        state = dict(start=now, base=git("rev-parse", "HEAD"), allowance=allowed, google=google, folder=str(folder))
+        state = dict(start=now, base=base, allowance=allowed, google=google, folder=str(folder))
         try:
             cycle(folder, state)
         except Exception as exc:

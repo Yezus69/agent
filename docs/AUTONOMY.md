@@ -32,13 +32,25 @@ The live roster is recorded per cycle. Earlier cycles retain their original assi
 | Experimenter | Gemini 4 Neon Extra High | Sole code writer. Inspect real play, lock the experiment, collect data, learn, run frozen comparisons, preserve evidence and report misses. |
 | Methods reviewer | Claude Opus 5.5 Extra High | One short critique of the plan and the last result. No tools. Runs concurrently with implementation. |
 | Evidence auditor | Claude Opus 5.5 Extra High | Fresh, read-only session. Reconstruct results and inspect actual gameplay before reading the experimenter's interpretation or the initial review. |
-| Research director | GPT-6.3 Astra Ultra | Decide what the evidence supports, update the five research records and specify one falsifiable next study. No experiment code. |
+| Research director | GPT-6.3 Astra Ultra | Decide what the evidence supports, update the five research records and fund one study or close the line. No experiment code. |
 
 Before locking, the implementer checks for the methods critique and records how it affects the design. Late objections can affect interpretation only. Any extra guidance in a cycle’s postlock.md is visible on the dashboard. Reviews cannot change a locked endpoint.
 
 Astra is the backup read-only auditor when an Opus audit cannot be obtained. The supervisor preserves the incomplete artifacts and records the switch in the roster. A completed negative, inconclusive or hold verdict never triggers rejudgment. There is no Astra implementation fallback. Fable is reserved for exceptional, separately considered scientific questions. No routine Fable calls.
 
 The supervisor checks the branch, files, code hashes and append-only ledger changes before committing locally. A clean negative is a valid result. A safety or integrity hold requires investigation. No automatic model promotion or push.
+
+### What warrants more play
+
+Starting with D142, the audit records credibility on its first line. Only an explicit `GAIN` on line two of an `ACCEPT` audit credits an advantage in frozen gameplay with matched controls and retention. Missing proof defaults to no verified gain. The result, gain flag and funding decision are separate in the cycle state and digest. None measures learning speed by itself.
+
+The director appends a `funding` object to the decision row. Include `kind`, `evidence`, `mechanism`, `player` (what the player learns to decide), `rival` and `falsifier`. Use `extend` after a verified gain, `repair` for a worthwhile inconclusive comparison or `redirect` to change the mechanism that failed. A `hold` needs only `kind` and `evidence`. It commits the result without requiring a replacement assignment and blocks the handoff and timer. A review of a failed study can justify stopping the line. The supervisor checks eligibility and rejects a redirect with the same mechanism name. The reviewer and director must judge whether the proposed change is substantive.
+
+For a deliberate redirect between cycles, pause dispatch, verify the lease is free and the research checkout clean, then replace the assignment and append one sequential decision with `funding.kind` set to `redirect` in the same research commit. Leave the prior cycle intact. A held cycle also requires the recovery review above. Keep its original decision commit as the base for the redirect. From the supervisor checkout verify the exact base and question before resuming.
+
+```sh
+PYTHONPATH=scripts python3 -B -c 'import json, lab_cycle as l; print(l.admission(json.loads(max(l.LAB.glob("cycle-*/state.json")).read_text())), l.assignment().splitlines()[0])'
+```
 
 A clean service exit emits an `OnSuccess` event. The handoff unit checks for a completed decision, matching commit, clean research checkout, enabled timer and no pause. It claims the decision once via the cycle's `handoff.json`, then dispatches the next eligibility check. If a cycle failed or was held there is no immediate rerun. The timer remains a fallback after ten minutes of inactivity for resource limits, missed dispatch or restart. A waiting check cannot trigger another check by itself. Use `journalctl --user -u agent-research-handoff.service` to verify dispatch. Install the service, handoff service and timer from `scripts/systemd/` together.
 

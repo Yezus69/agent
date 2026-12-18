@@ -1,5 +1,7 @@
 # Can our agent learn faster from its own experiments?
 
+**This checkout runs the supervisor.** Read the [live research direction and assignment](/home/yezus/.codex/worktrees/research-loop/agent/RESEARCH.md) on `codex/research-loop` and the [operating instructions](docs/AUTONOMY.md) before starting work. The assignment below is historical.
+
 **Research direction · 17 December 2026 · Evidence through R1146 / D122**
 
 [Charter](AGENTS.md) · [Current assignment](#current-assignment) · [Decision record](lab/decisions.jsonl) · [Measured failures](docs/FAILED.md)

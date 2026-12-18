@@ -54,7 +54,8 @@ def test_completed_cycles_do_not_block_admission(monkeypatch, tmp_path, count):
     for index in range(count):
         folder = data / f"cycle-{index:03d}"
         folder.mkdir()
-        (folder / "state.json").write_text(json.dumps(dict(start=last - count + index, stage="complete")))
+        state = dict(start=last - count + index, stage="complete", commit="abc", funding="redirect")
+        (folder / "state.json").write_text(json.dumps(state))
     monkeypatch.setattr(lab, "LAB", data)
     monkeypatch.setattr(lab, "WORK", tmp_path)
     monkeypatch.setattr(lab, "record_paths", lambda _: [])
@@ -116,7 +117,10 @@ def test_event_error(tmp_path):
     "verdict",
     [
         "ACCEPT",
+        "gain",
         "INCONCLUSIVE",
+        "scientific hold",
+        "unearned extension",
         "HOLD",
         "changed code",
         "changed protocol",
@@ -144,9 +148,21 @@ def test_cycle(tmp_path, monkeypatch, verdict):
     for name in lab.RECORDS:
         p = work / name
         p.parent.mkdir(exist_ok=True)
-        p.write_text(' {"id":"D122"}\n' if name.endswith("jsonl") else "## Current assignment\nOriginal\n")
+        p.write_text('{"id":"D121"}\n' if name.endswith("jsonl") else "## Current assignment\nPrior\n")
     lab.git("add", ".")
     lab.git("commit", "-m", "Fixture")
+    grant = dict(
+        kind="redirect",
+        evidence="no new skill",
+        mechanism="feedback",
+        player="retry",
+        rival="direct practice",
+        falsifier="no saved gain",
+    )
+    with (work / "lab/decisions.jsonl").open("a") as f:
+        f.write(json.dumps(dict(id="D122", funding=grant)) + "\n")
+    (work / "RESEARCH.md").write_text("## Current assignment\nOriginal\n")
+    lab.git("commit", "-am", "Redirect")
     base = lab.git("rev-parse", "HEAD")
     roles = []
 
@@ -167,6 +183,7 @@ def test_cycle(tmp_path, monkeypatch, verdict):
             if verdict == "changed protocol":
                 (evidence / "protocol.md").write_text("altered")
             result = verdict if verdict in ("INCONCLUSIVE", "HOLD") else "ACCEPT"
+            result += "\nGAIN" if verdict == "gain" else "\nNO GAIN"
             (folder / "audit.md").write_text(result)
             return result
         else:
@@ -179,11 +196,21 @@ def test_cycle(tmp_path, monkeypatch, verdict):
                 (folder / "audit.md").write_text("altered")
             if verdict == "new evidence":
                 (evidence / "new.npy").write_bytes(b"x")
-            (work / "RESEARCH.md").write_text("## Current assignment\nNext\n")
-            for path in ("lab/results.jsonl", "lab/decisions.jsonl"):
-                with (work / path).open("a") as f:
-                    f.write(json.dumps(dict(id="D123", trial=folder.name)) + "\n")
-            (folder / "director.md").write_text("CONTINUE\nNext")
+            hold = verdict == "scientific hold"
+            if not hold:
+                (work / "RESEARCH.md").write_text("## Current assignment\nNext\n")
+            kind = {
+                "INCONCLUSIVE": "repair",
+                "unearned extension": "extend",
+                "gain": "extend",
+                "scientific hold": "hold",
+            }
+            proposal = dict(grant, kind=kind.get(verdict, "redirect"), mechanism="goal conditioning")
+            with (work / "lab/results.jsonl").open("a") as f:
+                f.write(json.dumps(dict(id="D122", trial=folder.name)) + "\n")
+            with (work / "lab/decisions.jsonl").open("a") as f:
+                f.write(json.dumps(dict(id="D123", funding=proposal)) + "\n")
+            (folder / "director.md").write_text("HOLD" if hold else "CONTINUE\nNext")
 
     monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
 
@@ -206,7 +233,12 @@ def test_cycle(tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(lab, "advise", lambda folder, peer, *_: "completed" if peer == "google" else "skipped")
     monkeypatch.setattr(lab, "quota", lambda: dict(used=29))
     monkeypatch.setattr(lab.shutil, "disk_usage", lambda p: lab.shutil._ntuple_diskusage(10**12, 0, 10**12))
-    if verdict not in ("ACCEPT", "INCONCLUSIVE"):
+    if verdict == "scientific hold":
+        lab.tick()
+        lab.tick()
+        assert lab.git("rev-parse", "HEAD") != base and lab.assignment() == "Original"
+        assert not lab.claim_handoff() and roles.count("experiment") == 1
+    elif verdict not in ("ACCEPT", "INCONCLUSIVE", "gain"):
         with pytest.raises(RuntimeError):
             lab.tick()
         lab.tick()
