@@ -23,7 +23,6 @@ WORK = HOME / ".codex/worktrees/research-loop/agent"
 CODEX = HOME / ".local/bin/codex"
 BRANCH = "codex/research-loop"
 LEDGERS = ("lab/results.jsonl", "lab/decisions.jsonl")
-DAY = 86400
 ROSTER = {
     "experiment": {"title": "Experimenter", "model": "Neon 4 · Extra High"},
     "claude": {"title": "Methods reviewer", "model": "Opus 5.5 · Extra High"},
@@ -99,16 +98,11 @@ def quota():
     return json.loads(subprocess.check_output(cmd, text=True, timeout=25))
 
 
-def wait_reason(history, now, free_gb, used):
-    if history and history[-1]["stage"] != "complete":
-        return "Unfinished cycle, check its status before new work"
+def wait_reason(free_gb, used):
     if used >= 75:
-        return "Weekly allowance reserve"
+        return "OpenAI weekly allowance reserve"
     if free_gb < 400:
         return "Preserve evidence, under 400 GB free"
-    for span, limit in [(DAY, 6), (7 * DAY, 28)]:
-        if sum(now - s["start"] < span for s in history) >= limit:
-            return "Rolling start cap"
     return ""
 
 
@@ -295,6 +289,9 @@ a concise protocol at $LAB_OUT/protocol.md before trials. Save its SHA-256 in $L
 Use the assigned decision rule as written. Do not add a veto, detector or stricter threshold. If a genuine
 dependency is missing, identify and justify it before collecting any data. Report optional sensitivity
 checks separately. Keep every locked result, including failures. State what still runs if a proxy fails.
+Before any trials archive the exact scoring and training source, including new untracked files, under
+$LAB_OUT/source, with hashes. Verify hashes before scoring. Never silently alter a locked input. If it
+changes, stop, preserve both versions and disclose the difference. Report every delivery lapse separately.
 Name the delayed success criterion, falsifier and strongest cheap control. Record spend, inspect films,
 log intervention provenance, run relevant tests and verify your evidence. Retain all output in $LAB_OUT.
 Keep $LAB_OUT/report.md current as a checkpoint and finish it with commands, exact counts, costs, latency,
@@ -479,15 +476,14 @@ def tick():
         if (LAB / "PAUSE").exists():
             print("Paused")
             return
-        attempts = sorted(LAB.glob("cycle-*/state.json"))
-        history = [json.loads(p.read_text()) for p in attempts]
-        if history and history[-1]["stage"] != "complete":
-            print("Pending review:", attempts[-1])
+        latest = max(LAB.glob("cycle-*/state.json"), default=None)
+        if latest and json.loads(latest.read_text())["stage"] != "complete":
+            print("Pending review:", latest)
             return
         record_paths(WORK)
         allowed = quota()
         now = time.time()
-        reason = wait_reason(history, now, shutil.disk_usage(ROOT).free / 1e9, allowed["used"])
+        reason = wait_reason(shutil.disk_usage(ROOT).free / 1e9, allowed["used"])
         if not reason and not ensure_quiet():
             reason = "Waiting for idle workstation"
         if reason:

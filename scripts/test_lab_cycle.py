@@ -5,17 +5,36 @@ import lab_tools
 import pytest
 
 
-def test_caps():
-    for stage, count, age, space, used in (
-        ("hold", 1, 0, 500, 25),
-        ("complete", 6, 0, 500, 33),
-        ("complete", 28, 2, 500, 30),
-        ("complete", 1, 0, 399, 10),
-        ("complete", 1, 0, 500, 75),
-    ):
-        history = [dict(start=-age * lab.DAY, stage=stage)] * count
-        assert lab.wait_reason(history, 0, space, used)
-    assert not lab.wait_reason([dict(start=0, stage="complete")] * 28, 8 * lab.DAY, 500, 74)
+def test_resource_reserves():
+    assert lab.wait_reason(399, 10)
+    assert lab.wait_reason(500, 75)
+    assert not lab.wait_reason(400, 74)
+
+
+@pytest.mark.parametrize("count", [6, 28])
+def test_completed_cycles_do_not_block_admission(monkeypatch, tmp_path, count):
+    import time
+
+    data = tmp_path / "runs/lab/autonomy"
+    data.mkdir(parents=True)
+    last = time.time()
+    for index in range(count):
+        folder = data / f"cycle-{index:03d}"
+        folder.mkdir()
+        (folder / "state.json").write_text(json.dumps(dict(start=last - count + index, stage="complete")))
+    monkeypatch.setattr(lab, "LAB", data)
+    monkeypatch.setattr(lab, "WORK", tmp_path)
+    monkeypatch.setattr(lab, "record_paths", lambda _: [])
+    monkeypatch.setattr(lab, "quota", lambda: dict(used=42))
+    monkeypatch.setattr(lab.lab_neon, "quota", lambda: {"weekly": 0.85, "5h": 1.0})
+    monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda p: lab.shutil._ntuple_diskusage(10**12, 0, 10**12))
+    monkeypatch.setattr(lab, "git", lambda *args: lab.BRANCH if args[0] == "branch" else "abc")
+    monkeypatch.setattr(lab, "paths", lambda: [])
+    starts = []
+    monkeypatch.setattr(lab, "cycle", lambda folder, state: starts.append(state))
+    lab.tick()
+    assert len(starts) == 1 and starts[0]["base"] == "abc"
 
 
 def test_ledger():
