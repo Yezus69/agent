@@ -1,3 +1,15 @@
+# R1146 · What followed the jump
+
+**Independent review, 17 December 2026. No new play.** Preserve the R1145 stop. Replace the old movement criterion. [Four attempts side by side](../runs/lab/review/20261217/continuations.mp4) · [All 18](../runs/lab/review/20261217/all.jpg) · [Methods, limitations and reproduction](../runs/lab/review/20261217/README.md) · [Numerical audit](../runs/lab/review/20261217/numbers.json).
+
+I followed the archived race attempts past the [shuffled review windows](../runs/lab/repair/20261217/check/blind/review.mp4). At 141.9 and 146.7 s, six rows from two of six approaches were on an upper path by the fence. All six were negative for both earlier visual events. They were back below by 153.1 s. The three rows judged positive for A and uncertain for B stayed below during the comparison. These times and the example were identified after viewing. The outcome of the race does not improve in these films. Different prefixes, timing and seeds prevent attributing the difference to any one action.
+
+The three A examples were the closest of 18 by both sequence and final image alone. Their best strictly ordered six-of-eight matches scored .1703–.1725 using the cached features, worse than all ten held source interior reversals under the original scoring (.1455–.1608). Even the single closest frame pair per example exceeded .0782. A separate check on ten R1144 blank practice rows with matching commands, only four distinct seeds, shifted the grid by 0.2 s without changing play. Detections fell from 8/10 to 0/10 for A and 10/10 to 0/10 for B. Matching sampling phase in the additional reference helped but did not reach the original A cutoff. This is post hoc and only two phases are available on that footage.
+
+No model fitting, new teacher/API calls, gameplay, retention or frozen results. Existing frozen visual inference only. [D122](../lab/decisions.jsonl#L122) supersedes D121's immediate priority. [Next experiment](../RESEARCH.md#current-assignment).
+
+---
+
 # A missed jump in the observer check · R1145 · 17 December 2026
 
 **No repair comparison.** The visual score would have rejected every reviewer-positive example of the first transition in the archived race attempts. Per the [protocol](../runs/lab/repair/20261217/observer.md), we stopped before testing edits. No new frozen result or change to R1144.
