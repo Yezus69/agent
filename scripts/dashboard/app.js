@@ -157,7 +157,7 @@ function summary(){
     pair('Protocol',...auth[state.protocol]),
     pair('Independent audit',state.audit==='ACCEPT'?'Record accepted':state.audit||'Pending',state.audit&&state.audit!=='ACCEPT'?'warn':''),
     pair('Research commit',state.commit?.slice(0,8)||'Pending'),
-    pair('Next check',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':next?date(next):state.service.timer==='running'?'After decision':'Check timer')
+    pair('Next dispatch',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':state.active?'On completion':next?date(next):'Check timer')
   ];
   if(state.judge){
     const judge=el('button','rowScore');
