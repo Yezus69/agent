@@ -330,6 +330,10 @@ def run_experiment(folder, role, prompt, timeout):
 
 
 def experiment(folder):
+    notes = folder / "prelock.md"
+    recovery = ""
+    if notes.exists():
+        recovery = "\nSupervising review of the unfinished draft before any game.\n" + notes.read_text()
     invoke(
         run_experiment,
         folder,
@@ -365,8 +369,9 @@ Budget wall time separately from body-hours. There is no total session deadline.
 within the lab tool limit and checkpoint completion and cost after every batch. Before play, verify that
 each control can actually be executed. Disclose identical policies and any comparison that cannot identify
 the proposed effect. Do not change a locked plan. Use mcp_lab_progress at each milestone.
-Before finishing, check git status and prove required files exist.
-""",
+Before finishing, check git status and prove required files exist. Preserve every rehearsal in its own
+directory. Never remove earlier attempts, even while fixing code before lock.
+""" + recovery,
         IDLE_SECONDS,
     )
 
@@ -388,14 +393,17 @@ def cycle(folder, state):
         before,
     ])
     state["roster"] = ROSTER.copy()
-    stage("peer review")
     with ThreadPoolExecutor(1) as pool:
-        critique = pool.submit(invoke, advise, folder, "claude", context)
+        if state.get("stage") == "resume preparation":
+            critique = None
+        else:
+            stage("peer review")
+            critique = pool.submit(invoke, advise, folder, "claude", context)
         stage("experiment")
         require(ensure_quiet(), "Hardware became busy")
         experiment(folder)
         sealed, verdict, audit_hash = audit(folder, state, stage)
-        state["peers"] = {"claude": critique.result()}
+        state["peers"] = {"claude": critique.result() if critique else "completed"}
     direct(folder, state, stage, before, ledgers, sealed, verdict, audit_hash)
 
 
@@ -554,6 +562,21 @@ def claim_handoff():
     return True
 
 
+def verify_preparation(folder, state):
+    """Resume an explicitly reviewed, game-free draft with its original methods critique."""
+    review = state["recovery"]
+    require(state["folder"] == str(folder) and review["starts"] == 0, "Invalid preparation record")
+    require(git("branch", "--show-current") == BRANCH and git("rev-parse", "HEAD") == state["base"], "Branch moved")
+    require(not RECORDS.intersection(paths()) and source() == review["source"], "Draft changed")
+    draft = folder / "interrupted" / "evidence"
+    require(draft.is_dir() and not (draft / "protocol.sha256").exists(), "Cannot resume a locked study")
+    require(not (draft / "source").exists() and not (folder / "integrity.json").exists(), "Prior study sealed")
+    require(not any((folder / "evidence").iterdir()), "Expected empty new evidence directory")
+    require(not any(folder.glob("experiment.*")) and not any(folder.glob("audit.*")), "Prior role still present")
+    for name in ("prelock.md", "claude.txt", "claude.usage.json"):
+        require(digest_file(folder / name) == review[name], "Preparation review changed")
+
+
 def tick():
     LAB.mkdir(parents=True, exist_ok=True)
     with (LAB / "lease").open("a") as lock:
@@ -563,7 +586,8 @@ def tick():
             return
         latest = max(LAB.glob("cycle-*/state.json"), default=None)
         previous = json.loads(latest.read_text()) if latest else {}
-        if previous and previous["stage"] != "complete":
+        resume = previous.get("stage") == "resume preparation"
+        if previous and not resume and previous["stage"] != "complete":
             print("Pending review:", latest)
             return
         record_paths(WORK)
@@ -586,12 +610,17 @@ def tick():
                 dict(stage="waiting", reason="Neon allowance reserve", allowance=allowed, google=google),
             )
             return
-        base = admission(previous)
         require((WORK / "runs/lab/autonomy").resolve() == LAB, "Evidence link changed")
-        folder = LAB / datetime.now().strftime("cycle-%Y%m%d-%H%M%S")
-        folder.mkdir()
-        (folder / "evidence").mkdir()
-        state = dict(start=now, base=base, allowance=allowed, google=google, folder=str(folder))
+        if resume:
+            folder, state = latest.parent, previous
+            verify_preparation(folder, state)
+            state["recovery"].update(resumed=now, allowance=allowed, google=google)
+        else:
+            base = admission(previous)
+            folder = LAB / datetime.now().strftime("cycle-%Y%m%d-%H%M%S")
+            folder.mkdir()
+            (folder / "evidence").mkdir()
+            state = dict(start=now, base=base, allowance=allowed, google=google, folder=str(folder))
         try:
             cycle(folder, state)
         except Exception as exc:

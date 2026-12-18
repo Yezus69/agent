@@ -25,6 +25,8 @@ From `~/agent` use `python3 scripts/lab_cycle.py status`. The [status](../runs/l
 
 ## How work advances
 
+An interrupted preparation can continue in the same cycle only after manual review confirms zero game launches, no lock, no sealed source, no active worker and a complete methods review. Preserve the original inputs, partial drafts, CLI logs, state and entire evidence directory under `interrupted/` in that cycle. Leave the original methods critique in place and provide the correction in `prelock.md`. Record the reason, zero starts, current draft and review hashes in the cycle state's `recovery` record. The explicit `resume preparation` stage invokes the eligibility checks and [verification](../scripts/lab_cycle.py) before a fresh implementation session on the same draft with empty evidence storage. It never occurs automatically on failure. Preserve and report both sessions and all costs. Once locked or launched, a study is ineligible.
+
 The live roster is recorded per cycle. Earlier cycles retain their original assignments. Starting with D128 the routine allocation is one Google implementation session, two separate Claude sessions and one OpenAI session.
 
 | Role | Provider | Responsibility |
