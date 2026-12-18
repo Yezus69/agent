@@ -98,3 +98,4 @@ def test_core_usage_counts_threads_once():
     assert dashboard.utilization(before, after, [64]) == 100
     assert dashboard.utilization(before, after, [0]) == 0
     assert dashboard.utilization(before, before, [0]) is None
+    assert dashboard.utilization({0: (0, 0)}, {0: (25600, 25599)}, [0]) == 0.0039

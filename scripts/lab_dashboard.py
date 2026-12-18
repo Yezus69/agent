@@ -217,7 +217,17 @@ def utilization(before, after, threads):
         if duration > 0:
             total += duration
             busy += max(0, min(duration, duration - idle))
-    return round(100 * busy / total, 1) if total else None
+    return round(100 * busy / total, 4) if total else None
+
+
+def service_cpu():
+    group = Path("/sys/fs/cgroup/user.slice") / f"user-{os.getuid()}.slice" / f"user@{os.getuid()}.service"
+    record = group / "runs.slice/agent-research.service/cpu.stat"
+    try:
+        values = dict(line.split() for line in record.read_text().splitlines())
+        return (record.stat().st_ino, int(values["usage_usec"]) / 1e6)
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 class Host:
@@ -225,12 +235,13 @@ class Host:
         self.lock = threading.Lock()
         self.last = 0
         self.previous = {}
+        self.previous_service = None
         self.result = {}
 
     def sample(self):
         with self.lock:
             current = time.monotonic()
-            if current - self.last < 1 and self.result:
+            if current - self.last < 0.8 and self.result:
                 return self.result
             counter = {}
             with open("/proc/stat") as f:
@@ -248,7 +259,17 @@ class Host:
                     if key in {"MemTotal:", "MemAvailable:"}:
                         ram[key] = int(amount) * 1024
             groups = [ids for ids in topology() if any(i in counter for i in ids)]
+            service = service_cpu()
+            active = None
+            if service and self.previous_service and service[0] == self.previous_service[0]:
+                delta = service[1] - self.previous_service[1]
+                if delta >= 0:
+                    active = round(delta / (current - self.last), 4)
+            self.previous_service = service
             self.result = dict(
+                cpu_seconds=round(service[1], 3) if service else None,
+                research_cpus=active,
+                sampled=time.time(),
                 total=ram["MemTotal:"],
                 available=ram["MemAvailable:"],
                 cpu=utilization(self.previous, counter, counter),
@@ -313,7 +334,7 @@ def gallery(evidence):
             items.append(
                 dict(name=rel, id=ident, time=st.st_mtime, size=st.st_size, video=p.suffix.lower() in {".mp4", ".webm"})
             )
-    return sorted(items, key=lambda m: -m["time"])[:150]
+    return sorted(items, key=lambda m: -m["time"])[:500]
 
 
 def protocol_status(path):
@@ -479,6 +500,7 @@ def snapshot(which=None):
         allowance=state.get("after_audit", state.get("after_experiment", state.get("allowance", {}))),
         plan=public(read(evidence / "protocol.md")),
         report=public(read(report)),
+        supplemental=public(read(folder / "postlock.md")),
         report_time=stamp(report),
         metrics=metrics,
         judge=judge_counts(evidence),

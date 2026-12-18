@@ -60,3 +60,10 @@ def test_local_records_ignore_links(tmp_path):
     assert m["local_calls"] == 2 and m["local_answers"] == 1
     assert "private" not in json.dumps(m)
     assert read_metrics(tmp_path / "alias")["local_calls"] is None
+
+
+def test_recorded_zero_is_distinct_from_unknown(tmp_path):
+    assert read_metrics(tmp_path)["body_hours"] is None
+    put(tmp_path / "verified.json", starts=0, simulated_body_hours=0, paced_body_hours=0, archived=20)
+    metrics = read_metrics(tmp_path)
+    assert metrics["body_hours"] == 0 and metrics["archive_only"] == 20

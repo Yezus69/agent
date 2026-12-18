@@ -37,6 +37,7 @@ def _walk(root):
 def read_metrics(evidence: Path) -> dict:
     rows = {k: dict(planned=None, launched=None, completed=None, body_hours=None, sources=[]) for k in STAGES}
     warnings, sources = [], []
+    offline = None
     calls = answers = 0
     for base, dirs, names, fd in _walk(evidence):
         rel = Path(base).relative_to(evidence)
@@ -50,6 +51,17 @@ def read_metrics(evidence: Path) -> dict:
                 data[name] = _read(fd, name)
             except (OSError, ValueError, RecursionError):
                 warnings.append(f"Unreadable {rel / name}")
+
+        if not rel.parts and "verified.json" in names:
+            try:
+                v = _read(fd, "verified.json")
+                if all(
+                    _count(v.get(k)) and v[k] == 0 for k in ("starts", "simulated_body_hours", "paced_body_hours")
+                ) and _count(v.get("archived")):
+                    offline = v["archived"]
+                    sources.append("verified.json")
+            except (OSError, ValueError, RecursionError):
+                warnings.append("Unreadable verified.json")
 
         if data.get("load.json", {}).get("model"):
             for name in sorted(names):
@@ -113,7 +125,8 @@ def read_metrics(evidence: Path) -> dict:
     hours = [s["body_hours"] for s in rows.values() if s["body_hours"] is not None]
     return dict(
         **rows,
-        body_hours=sum(hours) if hours else None,
+        archive_only=offline if not hours else None,
+        body_hours=sum(hours) if hours else 0 if offline is not None else None,
         local_calls=calls or None,
         local_answers=answers or None,
         sources=sources,

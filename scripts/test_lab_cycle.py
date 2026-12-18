@@ -143,6 +143,7 @@ def test_cycle(tmp_path, monkeypatch, verdict):
             lab.tick()
         lab.tick()
         assert roles.count("experiment") == 1 and lab.git("rev-parse", "HEAD") == base
+        assert not lab.claim_handoff()
         if verdict == "changed protocol":
             assert roles == ["experiment", "audit"]
         if verdict.startswith("linked"):
@@ -150,6 +151,11 @@ def test_cycle(tmp_path, monkeypatch, verdict):
     else:
         lab.tick()
         assert roles == ["experiment", "audit", "director"]
+        (lab.LAB / "PAUSE").touch()
+        assert not lab.claim_handoff()
+        (lab.LAB / "PAUSE").unlink()
+        assert lab.claim_handoff()
+        assert not lab.claim_handoff()
         assert lab.git("rev-parse", "HEAD") != base and not lab.paths()
         assert json.loads((data / "status.json").read_text())["stage"] == "complete"
         cycle = next(data.glob("cycle-*"))
@@ -162,3 +168,41 @@ def test_cycle(tmp_path, monkeypatch, verdict):
         for role in ["google", "claude", *roles]:
             statuses = [row["status"] for row in events if row["role"] == role]
             assert statuses == ["running", "skipped" if role == "claude" else "completed"]
+
+
+def test_slow_review_is_not_a_barrier(monkeypatch, tmp_path):
+    from threading import Event
+
+    folder = tmp_path / "study"
+    folder.mkdir()
+    for name in lab.LEDGERS:
+        path = folder / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('{"id":"R01"}\n')
+    started = Event()
+    worker = Event()
+
+    def peer(path, role, *_):
+        if role == "google":
+            started.set()
+            assert worker.wait(3)
+        return "completed"
+
+    def implement(_):
+        assert started.wait(1)
+        worker.set()
+
+    def finish(*_):
+        assert worker.is_set()
+
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    monkeypatch.setattr(lab, "WORK", folder)
+    monkeypatch.setattr(lab, "assignment", lambda: "Test")
+    monkeypatch.setattr(lab, "advise", peer)
+    monkeypatch.setattr(lab, "experiment", implement)
+    monkeypatch.setattr(lab, "audit", lambda *_: (None, "ACCEPT", None))
+    monkeypatch.setattr(lab, "direct", finish)
+    monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
+    state = {}
+    lab.cycle(folder, state, False)
+    assert worker.is_set() and state["peers"]["google"] == "completed"

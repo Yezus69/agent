@@ -147,6 +147,7 @@ function summary(){
     const r=m[k];
     return pair(title,r.completed!=null?r.completed+' / '+r.planned:r.planned!=null?r.planned+' planned':'Unreported',r.completed>0?'ok':'')
   });
+  if(m.archive_only!=null){rows.splice(0,rows.length,pair('Archived attempts',m.archive_only),pair('New launches','0'));}
   rows.push(pair('Body-hours',m.body_hours==null?'Unreported':m.body_hours.toFixed(2)+' / 12.8'),
     pair('Local model calls',m.local_calls??'Unreported'));
   $('counts').replaceChildren(...rows);
@@ -156,7 +157,7 @@ function summary(){
     pair('Protocol',...auth[state.protocol]),
     pair('Independent audit',state.audit==='ACCEPT'?'Record accepted':state.audit||'Pending',state.audit&&state.audit!=='ACCEPT'?'warn':''),
     pair('Research commit',state.commit?.slice(0,8)||'Pending'),
-    pair('Next check',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':next?date(next):state.service.timer==='running'?'Timer armed':'Check timer')
+    pair('Next check',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':next?date(next):state.service.timer==='running'?'After decision':'Check timer')
   ];
   if(state.judge){
     const judge=el('button','rowScore');
@@ -207,12 +208,14 @@ document.addEventListener('keydown',e=>{
   }
 });
 function records(){
+  const peer=id=>state.roles[id].output||(state.roles[id].status==='skipped'?'No completed review before the experiment. '+state.roles[id].note:'');
   const docs=[
     ['Assignment',state.brief],['Locked protocol',state.plan],
     ['Experiment report',state.report],['Independent audit',state.roles.audit.output],
-    ['Director’s decision',state.roles.director.output],['Neon critique',state.roles.google.output],['Opus critique',state.roles.claude.output]
+    ['Director’s decision',state.roles.director.output],['Neon critique',peer('google')],['Opus critique',peer('claude')]
   ];
   if(state.finding?.summary)docs.unshift(['Recorded result · '+state.finding.id,state.finding.summary]);
+  if(state.supplemental)docs.push(['Late peer review',state.supplemental]);
   if(state.next_brief)docs.push(['Next assignment',state.next_brief]);
   if(state.judge)docs.splice(2,0,['Local judge · training only','Arrival judgments: '+state.judge.arrived+' of '+state.judge.n+'. Positive screen scores: '+state.judge.positive+' of '+state.judge.n+'. These are automatic labels. Compare with the full frames and independent audit before drawing a conclusion.']);
   $('docs').replaceChildren(...docs.map(([title,t])=>{
@@ -265,8 +268,9 @@ function render(){
   text('schedule',running?'Started '+date(state.start):date(state.start,true));
   const phase=stages.indexOf(state.stage);
   $('steps').replaceChildren(...labels.map((title,i)=>{
-    const cls=state.stage==='hold'?'warn':i<phase?'done':i===phase&&running?'now':'';
-    const node=el('div','step '+cls);node.append(el('span','num',i<phase?'✓':pad(i+1)),el('span','',title));return node;
+    const peerActive=i===0&&['claude','google'].some(key=>state.roles[key].status==='running');
+    const cls=state.stage==='hold'?'warn':peerActive?'now':i<phase?'done':i===phase&&running?'now':'';
+    const node=el('div','step '+cls);node.append(el('span','num',cls==='done'?'✓':pad(i+1)),el('span','',title));return node;
   }));
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
@@ -347,7 +351,7 @@ Test whether game experience reduces the cost of learning a new physical task, w
 changeTab(tab);load();
 setInterval(clock,1000);
 setInterval(()=>{if(!document.hidden&&!busy)load()},8000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy)load()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy){load();host()}});
 let pollingHost=false, chosenCore=null;
 async function host(){
   if(pollingHost||document.hidden)return;
@@ -356,7 +360,7 @@ async function host(){
     const response=await fetch('/host',{cache:'no-store',signal:AbortSignal.timeout(5000)});
     if(!response.ok)throw new Error('host offline');
     const data=await response.json(),root=$('host');
-    const percent=n=>n==null?'Sampling…':n.toFixed(1)+'%';
+    const percent=n=>n==null?'Sampling…':n===0?'0%':n<0.001?'<0.001%':n.toFixed(n<0.1?3:n<1?2:1)+'%';
     const gib=b=>(b/1073741824).toFixed(1);
     const memory=data.total-data.available;
     const coreCount=data.cores.length;
@@ -376,12 +380,13 @@ async function host(){
     root.liveData=data;
     function show(i){
       const d=root.liveData,c=d.cores[i];
-      text('coreInfo',c?'Core '+i+' · CPUs '+c.ids.join(', ')+' · '+percent(c.load):d.cores.length+' cores · '+d.threads+' threads');
+      const peak=Math.max(...d.cores.map(core=>core.load??0));
+      text('coreInfo',c?'Core '+i+' · CPUs '+c.ids.join(', ')+' · '+percent(c.load):d.cores.length+' cores · '+d.threads+' threads · peak '+percent(peak));
     }
     function update(){
       root.querySelectorAll('.core').forEach((b,i)=>{
         const core=root.liveData.cores[i];
-        b.className='core level'+(core.load==null?0:Math.round(core.load/20));
+        b.className='core level'+[0,1,10,35,70].filter(t=>core.load>t).length;
         b.setAttribute('aria-label','Core '+i+' · '+percent(core.load));
         b.setAttribute('aria-pressed',chosenCore===i);
       });
@@ -389,7 +394,16 @@ async function host(){
       show(over?Array.from(root.querySelectorAll('.core')).indexOf(over):chosenCore);
     }
     const meter=el('meter');meter.value=memory/data.total;meter.setAttribute('aria-label','RAM used');
-    $('cpuInfo').replaceChildren(pair('CPU',percent(data.cpu)));
+    const sample=el('span','small',new Date(data.sampled*1000).toLocaleTimeString('en-GB',{timeZone:'America/Chicago'})+' CT');
+    const header=pair('CPU',percent(data.cpu));
+    header.firstChild.append('  ',sample);
+    $('cpuInfo').replaceChildren(header);
+    if(data.cpu_seconds!=null){
+      const load=data.research_cpus==null?'Sampling…':data.research_cpus.toFixed(3)+' CPUs';
+      const line=pair('Research',load+' · '+data.cpu_seconds.toFixed(2)+' s');
+      line.title='Logical CPUs used during the sample and cumulative CPU time for the current service invocation';
+      $('cpuInfo').append(line);
+    }
     $('ramInfo').replaceChildren(pair('RAM',gib(memory)+' / '+gib(data.total)+' GiB'),meter);
     update();
   }catch{

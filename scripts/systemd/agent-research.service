@@ -1,5 +1,6 @@
 [Unit]
 Description=One bounded embodied learning experiment, audit and decision
+OnSuccess=agent-research-handoff.service
 ConditionPathExists=!%h/agent/runs/lab/autonomy/PAUSE
 
 [Service]

@@ -385,6 +385,11 @@ def call(params, paths, env):
 def main():
     if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write", "director"):
         raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write|director")
+    if sys.argv[4] == "director" and (Path(sys.argv[3]).parent / "postlock.md").is_file():
+        TOOLS[0]["description"] += (
+            " A public peer review is available at $LAB_OUT/../postlock.md. Consider it after the independent "
+            "audit as optional input for future work only. It cannot change the study or its outcome."
+        )
     checked(LIB.prctl(36, 1, 0, 0, 0))  # PR_SET_CHILD_SUBREAPER
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with tempfile.TemporaryDirectory(prefix="lab-tools-", dir="/tmp") as temp:

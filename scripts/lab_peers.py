@@ -48,8 +48,11 @@ def _review(provider, prompt, directory):
             timeout=deadline - time.monotonic(),
         )
         if proc.returncode:
-            reason = "review failed or quota exhausted" if "--print" in args else "sign-in or usage check failed"
-            raise RuntimeError(f"{provider} {reason}")
+            if not claude and ("print timeout" in proc.stderr.lower() or "DEADLINE_EXCEEDED" in proc.stderr):
+                raise RuntimeError("google review timed out")
+            if "--print" in args:
+                raise RuntimeError(f"{provider} review exited {proc.returncode}")
+            raise RuntimeError(f"{provider} sign-in or usage check failed")
         return proc.stdout
 
     if claude:
@@ -103,7 +106,7 @@ def _review(provider, prompt, directory):
             "--model",
             model,
             "--print-timeout",
-            "5m",
+            "9m",
             "--output-format",
             "stream-json",
             "--print",
