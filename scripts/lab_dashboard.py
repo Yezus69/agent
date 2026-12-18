@@ -75,7 +75,7 @@ class Feed:
     def __init__(self):
         self.offset = 0
         self.messages = deque(maxlen=60)
-        self.images = 0
+        self.images = set()
         self.pending = set()
 
     def poll(self, path):
@@ -108,10 +108,10 @@ class Feed:
                 if it.get("type") == "agent_message" and done and it.get("phase") == "commentary":
                     self.messages.append(public(it["text"][:1600]))
                 if it.get("type") == "mcp_tool_call" and it.get("server") == "lab":
-                    if done:
+                    if it.get("tool") == "image":
+                        self.images.add(it["id"])
+                    elif done:
                         self.pending.discard(it["id"])
-                    elif it.get("tool") == "image":
-                        self.images += 1
                     elif it.get("tool") == "command":
                         self.pending.add(it["id"])
 
@@ -163,7 +163,7 @@ def progress(folder, state, running):
             updates=list(log.messages),
             last=max(stamp(trace), stamp(path), event.get("at", 0)),
             commands=len(log.pending) if phase == "running" else 0,
-            images=log.images,
+            images=len(log.images),
             usage=data(folder / f"{name}.usage.json").get("output_tokens"),
         )
         if roster is not None:
@@ -359,9 +359,8 @@ def index():
             continue
         s = data(d / "state.json")
         if s.get("start"):
-            result.append(
-                dict(id=d.name, **{k: s.get(k) for k in ("start", "stage", "assignment", "audit", "commit", "updated")})
-            )
+            keys = ("start", "stage", "assignment", "audit", "gain", "funding", "commit", "updated")
+            result.append(dict(id=d.name, **{k: s.get(k) for k in keys}))
     return result
 
 
@@ -504,6 +503,8 @@ def snapshot(which=None):
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),
+        gain=state.get("gain"),
+        funding=state.get("funding"),
         commit=state.get("commit"),
         base=state.get("base"),
         gemini=state.get("google", {}),
@@ -516,7 +517,7 @@ def snapshot(which=None):
         judge=judge_counts(evidence),
         finding=result_at(state.get("commit")),
         next_brief=public(base_assignment(state["commit"]))
-        if state.get("commit") and re.fullmatch("[0-9a-f]{40}", state["commit"])
+        if state["stage"] == "complete" and re.fullmatch("[0-9a-f]{40}", state.get("commit") or "")
         else "",
         alerts=warnings,
         media=gallery(evidence),

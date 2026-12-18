@@ -144,6 +144,10 @@ function feed(){
 function pair(key,value,cls=''){
   const line=el('div','pair');line.append(el('span','',key),el('span',cls,value));return line;
 }
+function gameplayGain(c){
+  if(c.gain==null)return c.audit?'Unclassified':'Pending';
+  return c.gain?'Verified':'None verified';
+}
 function summary(){
   const m=state.metrics;
   const items=[['screen','Screening'],['omission','Omission'],['frozen','Frozen exams'],['retention','Retention']];
@@ -160,8 +164,10 @@ function summary(){
   const checks=[
     pair('Protocol',...auth[state.protocol]),
     pair('Independent audit',state.audit==='ACCEPT'?'Record accepted':state.audit||'Pending',state.audit&&state.audit!=='ACCEPT'?'warn':''),
+    pair('Frozen gameplay gain',gameplayGain(state),state.gain?'ok':''),
+    pair('Funding decision',state.funding||(state.commit?'See record':'Pending')),
     pair('Research commit',state.commit?.slice(0,8)||'Pending'),
-    pair('Next dispatch',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':state.active?'On completion':next?date(next):'Check timer')
+    pair('Next dispatch',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':state.active?'If funded':next?date(next):'Check timer')
   ];
   if(state.judge){
     const judge=el('button','rowScore');
@@ -250,6 +256,7 @@ function history(){
     const b=btn('historyrow','',()=>selectCycle(c.id));
     const context=el('div');
     context.append(el('div','',plain(c.assignment).match(/^[^?]+\?/)?.[0]||plain(c.assignment).split('\n')[0]));
+    if(c.gain!=null)context.append(el('div','prior','Frozen gameplay gain · '+gameplayGain(c)+(c.funding?' · '+c.funding:'')));
     if(c.outcome)context.append(el('div','prior',c.outcome));
     b.append(label(date(c.start,true)),context,
       el('span','tag '+(c.stage==='complete'?'completed':c.stage==='hold'?'failed':'running'),c.stage),
@@ -288,7 +295,7 @@ function render(){
   const latest=state.finding?.summary||state.roles.audit?.output||state.roles.experiment?.output;
   if(latest){
     const heading=state.finding?.summary?state.finding.id+' · Recorded result':state.roles.audit?.output?byline('audit'):byline('experiment')+' · awaiting audit';
-    const summary=plain(latest).trim().replace(/^(ACCEPT|INCONCLUSIVE|HOLD)\s+/,'').split(/\n\n/)[0];
+    const summary=plain(latest).trim().replace(/^(ACCEPT|INCONCLUSIVE|HOLD)\s+((NO )?GAIN\s+)?/,'').split(/\n\n/)[0];
     banner.hidden=false;
     banner.replaceChildren(el('strong','',heading),el('span','',summary.length>250?summary.slice(0,250).replace(/\s+\S*$/,'')+'…':summary),btn('link','Read full text ↗',()=>article(heading,latest)));
   }
