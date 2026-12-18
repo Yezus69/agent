@@ -131,7 +131,10 @@ def progress(folder, state, running):
             continue
     roles = {}
     current = state.get("stage")
-    for name in ROLES:
+    roster = state.get("roster")
+    for name in ROLES if roster is None else roster:
+        if name not in ROLES:
+            continue
         peer = name in ROLES[:2]
         trace = folder / f"{name}.jsonl"
         log = feed(trace)
@@ -163,6 +166,9 @@ def progress(folder, state, running):
             images=log.images,
             usage=data(folder / f"{name}.usage.json").get("output_tokens"),
         )
+        if roster is not None:
+            for key in ("title", "model"):
+                roles[name][key] = public(str(roster[name][key]))[:160]
     return roles
 
 
@@ -454,7 +460,10 @@ def snapshot(which=None):
         warnings.append("Recorded trial time exceeds the 12.8 body-hour ceiling.")
     if state["stage"] == "complete" and not state.get("commit"):
         warnings.append("The cycle has no recorded commit.")
-    if state.get("audit") and not roles["audit"]["output"]:
+    if state.get("audit_fallback"):
+        reason = public(str(state["audit_fallback"]))[:320]
+        warnings.append(f"Astra took over the independent audit. {reason}")
+    if state.get("audit") and not roles.get("audit", {}).get("output"):
         warnings.append("No independent review document found.")
     if state.get("stage") in ("audit", "director", "validation", "complete") and protocol == "missing":
         warnings.append("Missing protocol at review.")
@@ -497,6 +506,7 @@ def snapshot(which=None):
         audit=state.get("audit"),
         commit=state.get("commit"),
         base=state.get("base"),
+        gemini=state.get("google", {}),
         allowance=state.get("after_audit", state.get("after_experiment", state.get("allowance", {}))),
         plan=public(read(evidence / "protocol.md")),
         report=public(read(report)),

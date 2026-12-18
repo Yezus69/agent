@@ -52,6 +52,46 @@ def test_dashboard_integrity(study):
     assert dashboard.snapshot()["roles"]["experiment"]["status"] == "failed"
 
 
+def test_roster_tracks_assigned_models_and_public_fallback(study):
+    path = study / "state.json"
+    state = json.loads(path.read_text())
+    state["roster"] = {
+        "experiment": {"title": "Scientist", "model": "Research model"},
+        "claude": {"title": "Critic", "model": "Review model"},
+        "audit": {"title": "Evidence audit", "model": "Audit model"},
+        "director": {"title": "Director", "model": "Direction model"},
+    }
+    state.update(stage="audit", peers={"claude": "completed"})
+    path.write_text(json.dumps(state))
+    (study / "google.txt").write_text("unassigned")
+    (study / "claude.txt").write_text("public critique")
+    first = dashboard.snapshot()
+    assert list(first["roles"]) == list(state["roster"])
+    assert "unassigned" not in str(first)
+    assert first["roles"]["claude"]["output"] == "public critique"
+    assert first["roles"]["audit"]["status"] == "running"
+    for name, assigned in state["roster"].items():
+        assert assigned.items() <= first["roles"][name].items()
+
+    state["audit_fallback"] = "No quota. token=private-value"
+    state["roster"]["audit"]["model"] = "Astra"
+    path.write_text(json.dumps(state))
+    (study / "audit.md").write_text("INCONCLUSIVE")
+    second = dashboard.snapshot()
+    assert second["roles"]["audit"]["model"] == "Astra"
+    assert second["roles"]["audit"]["output"] == "INCONCLUSIVE"
+    assert any("Astra" in msg and "No quota" in msg for msg in second["alerts"])
+    assert "private-value" not in str(second)
+
+
+def test_archive_keeps_historical_role_defaults(study):
+    (study / "google.txt").write_text("original peer review")
+    roles = dashboard.snapshot()["roles"]
+    assert set(roles) == {"experiment", "google", "claude", "audit", "director"}
+    assert roles["google"]["output"] == "original peer review"
+    assert all("title" not in role and "model" not in role for role in roles.values())
+
+
 def test_gallery_is_readonly_and_range_safe(study):
     root = study / "evidence"
     file = root / "demo.mp4"

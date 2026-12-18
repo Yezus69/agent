@@ -134,7 +134,23 @@ def test_cycle(tmp_path, monkeypatch, verdict):
             (folder / "director.md").write_text("CONTINUE\nNext")
 
     monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
-    monkeypatch.setattr(lab, "codex", stub)
+
+    def director(*args):
+        assert args[1] == "director"
+        return stub(*args)
+
+    monkeypatch.setattr(lab, "codex", director)
+    monkeypatch.setattr(lab.lab_neon, "quota", lambda: {"weekly": 0.8, "5h": 0.7})
+    monkeypatch.setattr(
+        lab.lab_neon,
+        "run",
+        lambda folder, prompt, work, root, timeout: stub(folder, "experiment", prompt, "write", timeout),
+    )
+    monkeypatch.setattr(
+        lab.lab_opus,
+        "audit",
+        lambda folder, prompt, work, root, timeout: stub(folder, "audit", prompt, "read", timeout),
+    )
     monkeypatch.setattr(lab, "advise", lambda folder, peer, *_: "completed" if peer == "google" else "skipped")
     monkeypatch.setattr(lab, "quota", lambda: dict(used=29))
     monkeypatch.setattr(lab.shutil, "disk_usage", lambda p: lab.shutil._ntuple_diskusage(10**12, 0, 10**12))
@@ -164,8 +180,8 @@ def test_cycle(tmp_path, monkeypatch, verdict):
         assert list(sealed["source"]) == ["scripts/experiment.py"]
         events = [json.loads(line) for line in (cycle / "events.jsonl").read_text().splitlines()]
         assert all(set(row) == {"at", "role", "status"} and row["at"] > 0 for row in events)
-        assert len(events) == 10
-        for role in ["google", "claude", *roles]:
+        assert len(events) == 8
+        for role in ["claude", *roles]:
             statuses = [row["status"] for row in events if row["role"] == role]
             assert statuses == ["running", "skipped" if role == "claude" else "completed"]
 
@@ -183,7 +199,7 @@ def test_slow_review_is_not_a_barrier(monkeypatch, tmp_path):
     worker = Event()
 
     def peer(path, role, *_):
-        if role == "google":
+        if role == "claude":
             started.set()
             assert worker.wait(3)
         return "completed"
@@ -204,5 +220,52 @@ def test_slow_review_is_not_a_barrier(monkeypatch, tmp_path):
     monkeypatch.setattr(lab, "direct", finish)
     monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
     state = {}
-    lab.cycle(folder, state, False)
-    assert worker.is_set() and state["peers"]["google"] == "completed"
+    lab.cycle(folder, state)
+    assert worker.is_set() and state["peers"]["claude"] == "completed"
+
+
+def test_permissions_and_fallback(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="not an experimenter"):
+        lab.codex(tmp_path, "experiment", "", "write", 0)
+
+    def failure(*args):
+        (tmp_path / "audit.jsonl").write_text("partial")
+        raise RuntimeError("Opus subscription login required")
+
+    monkeypatch.setattr(lab.lab_opus, "audit", failure)
+    state = dict(roster=lab.ROSTER.copy())
+
+    def second(folder, role, prompt, mode, timeout):
+        assert role == "audit" and mode == "read"
+        assert state["roster"]["audit"]["model"] == lab.ROSTER["director"]["model"]
+        assert not (folder / "audit.jsonl").exists()
+        return "HOLD"
+
+    monkeypatch.setattr(lab, "codex", second)
+    assert lab.run_audit(tmp_path, "audit", "", state, lambda *_: None) == "HOLD"
+    assert (tmp_path / "opus-incomplete/audit.jsonl").read_text() == "partial"
+    assert state["audit_fallback"] == "Opus subscription login required"
+    assert lab.ROSTER["audit"]["model"].startswith("Opus")
+
+
+def test_no_rejudging_completed_verdict(monkeypatch, tmp_path):
+    def failure(*args):
+        (tmp_path / "audit.md").write_text("HOLD")
+        raise RuntimeError("Opus after response")
+
+    monkeypatch.setattr(lab.lab_opus, "audit", failure)
+    with pytest.raises(RuntimeError, match="after response"):
+        lab.run_audit(tmp_path, "audit", "", {}, None)
+    assert (tmp_path / "audit.md").read_text() == "HOLD"
+
+
+def test_google_reserve_skips_entire_cycle(monkeypatch, tmp_path):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    monkeypatch.setattr(lab, "record_paths", lambda _: [])
+    monkeypatch.setattr(lab, "quota", lambda: dict(used=30))
+    monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda p: lab.shutil._ntuple_diskusage(10**12, 0, 10**12))
+    monkeypatch.setattr(lab.lab_neon, "quota", lambda: {"weekly": 0.84, "5h": 0.2})
+    lab.tick()
+    assert json.loads((tmp_path / "status.json").read_text())["reason"] == "Neon allowance reserve"
+    assert not list(tmp_path.glob("cycle-*"))

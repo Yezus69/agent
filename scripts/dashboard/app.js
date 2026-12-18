@@ -28,6 +28,9 @@ const roles={
   audit:['Evidence auditor','Astra 6.3 · Ultra','M18 10a8 8 0 1 1-16 0a8 8 0 0 1 16 0 M16 16l6 6 M6 10l3 3 5-6'],
   director:['Research director','Astra 6.3 · Ultra','M22 12a10 10 0 1 1-20 0a10 10 0 0 1 20 0 M16 8l-3 5-5 3 3-5z']
 };
+const titleOf=id=>state.roles[id].title??roles[id][0];
+const modelOf=id=>state.roles[id].model??roles[id][1];
+const byline=id=>titleOf(id)+' · '+modelOf(id);
 const stages=['peer review','experiment','audit','director','validation','complete'];
 const labels=['Peer review','Experiment','Audit','Direction','Commit'];
 let state=null, tab='activity', selected='', received=0, serial=0, lastMedia='', mediaIndex=0;
@@ -79,8 +82,8 @@ function paragraph(root,t){
 }
 function article(title,t){paragraph(popup(title),t||'No record yet.')}
 function roleInfo(id){
-  const agent=state.roles[id], root=popup(roles[id][0]);
-  root.append(el('h3','',roles[id][1]+' · '+agent.status));
+  const agent=state.roles[id], root=popup(titleOf(id));
+  root.append(el('h3','',modelOf(id)+' · '+agent.status));
   if(agent.note)root.append(el('p','muted',agent.note==='bootstrap'?'Review completed in the setup session.':agent.note));
   if(agent.commands)root.append(el('p','muted','A supervised command is running.'));
   if(agent.images)root.append(el('p','muted',agent.images+' image inspection requests'));
@@ -103,12 +106,12 @@ function avatar(id){
   svg.appendChild(path);root.appendChild(svg);return root;
 }
 function team(){
-  const list=Object.keys(roles);
+  const list=Object.keys(roles).filter(id=>state.roles[id]);
   const working=list.filter(k=>state.roles[k].status==='running');
   text('activecount',working.length+' active');
   $('team').replaceChildren(...list.map(id=>{
     const agent=state.roles[id], b=btn('row'+(working.includes(id)?' current':''),'',()=>roleInfo(id));
-    const txt=el('div');txt.append(el('div','name',roles[id][0]),el('div','model',roles[id][1]));
+    const txt=el('div');txt.append(el('div','name',titleOf(id)),el('div','model',modelOf(id)));
     const name={completed:'Done',running:'Active',failed:'Failed',skipped:'Skipped',interrupted:'Stopped',queued:'Queued'};
     b.append(avatar(id),txt,el('span','tag '+agent.status,name[agent.status]||agent.status));
     return b;
@@ -116,9 +119,10 @@ function team(){
 }
 function feed(){
   const log=[];
-  if(state.finding?.summary)log.push(['director',state.finding.summary,state.finding.id]);
+  if(state.roles.director&&state.finding?.summary)log.push(['director',state.finding.summary,state.finding.id]);
   for(const id of ['director','audit','experiment','claude','google']){
     const a=state.roles[id];
+    if(!a)continue;
     if(a.output)log.push([id,a.output.replace(/^(CONTINUE|HOLD|ACCEPT|INCONCLUSIVE)\s*\n/,''),'Record']);
     for(const msg of [...a.updates].reverse())log.push([id,msg,'Update']);
   }
@@ -127,11 +131,11 @@ function feed(){
   list.replaceChildren(...log.map(([id,msg,kind],i)=>{
     const row=el('div','update');
     const who=el('div','identity');
-    who.append(btn('',''+roles[id][0],()=>roleInfo(id)),el('span','eyebrow',i===0&&!kind.startsWith('R')?'Latest':kind));
+    who.append(btn('',titleOf(id),()=>roleInfo(id)),el('span','eyebrow',i===0&&!kind.startsWith('R')?'Latest':kind));
     const compact=plain(msg).trim().replace(/^#+ /gm,'');
     const p=el('p','',compact.length>350?compact.slice(0,350).replace(/\s+\S*$/,'')+'…':compact);
     row.append(who,p);
-    if(compact.length>350) row.append(btn('link','Full update ↗',()=>article(roles[id][0]+' · '+kind,msg)));
+    if(compact.length>350) row.append(btn('link','Full update ↗',()=>article(byline(id)+' · '+kind,msg)));
     return row;
   }));
   if(!log.length)list.append(el('div','quiet','Awaiting the first public update.'));
@@ -161,7 +165,7 @@ function summary(){
   ];
   if(state.judge){
     const judge=el('button','rowScore');
-    judge.onclick=()=>article('Model labels · training only','The training judge labeled '+state.judge.arrived+' of '+state.judge.n+' arrivals positive and marked '+state.judge.positive+' as successful. These are predictions, not verified gameplay.\n\n'+(state.roles.audit.output||'Independent review pending.'));
+    judge.onclick=()=>article('Model labels · training only','The training judge labeled '+state.judge.arrived+' of '+state.judge.n+' arrivals positive and marked '+state.judge.positive+' as successful. These are predictions, not verified gameplay.\n\n'+(state.roles.audit?.output||'Independent review pending.'));
     judge.append(pair('Judge · arrivals ↗',state.judge.arrived+' / '+state.judge.n+' · training','warn'));
     checks.splice(1,0,judge);
   }
@@ -208,12 +212,17 @@ document.addEventListener('keydown',e=>{
   }
 });
 function records(){
-  const peer=id=>state.roles[id].output||(state.roles[id].status==='skipped'?'No completed review before the experiment. '+state.roles[id].note:'');
   const docs=[
     ['Assignment',state.brief],['Locked protocol',state.plan],
-    ['Experiment report',state.report],['Independent audit',state.roles.audit.output],
-    ['Director’s decision',state.roles.director.output],['Neon critique',peer('google')],['Opus critique',peer('claude')]
+    ['Experiment report',state.report]
   ];
+  const legacy={audit:'Independent audit',director:'Director’s decision',google:'Neon critique',claude:'Opus critique'};
+  for(const id of ['experiment','audit','director','google','claude']){
+    const a=state.roles[id];
+    if(!a)continue;
+    const title=a.title?byline(id):legacy[id];
+    if(title)docs.push([title,a.output||(a.status==='skipped'?'Review skipped. '+a.note:'')]);
+  }
   if(state.finding?.summary)docs.unshift(['Recorded result · '+state.finding.id,state.finding.summary]);
   if(state.supplemental)docs.push(['Late peer review',state.supplemental]);
   if(state.next_brief)docs.push(['Next assignment',state.next_brief]);
@@ -268,7 +277,7 @@ function render(){
   text('schedule',running?'Started '+date(state.start):date(state.start,true));
   const phase=stages.indexOf(state.stage);
   $('steps').replaceChildren(...labels.map((title,i)=>{
-    const peerActive=i===0&&['claude','google'].some(key=>state.roles[key].status==='running');
+    const peerActive=i===0&&['claude','google'].some(key=>state.roles[key]?.status==='running');
     const cls=state.stage==='hold'?'warn':peerActive?'now':i<phase?'done':i===phase&&running?'now':'';
     const node=el('div','step '+cls);node.append(el('span','num',cls==='done'?'✓':pad(i+1)),el('span','',title));return node;
   }));
@@ -276,9 +285,9 @@ function render(){
   if(state.current&&state.service.reason)flags.push(state.service.reason);
   const banner=$('outcome');
   banner.hidden=true;
-  const latest=state.finding?.summary||state.roles.audit.output||state.roles.experiment.output;
+  const latest=state.finding?.summary||state.roles.audit?.output||state.roles.experiment?.output;
   if(latest){
-    const heading=state.finding?.summary?state.finding.id+' · Recorded result':state.roles.audit.output?'Independent review':'Worker report · awaiting audit';
+    const heading=state.finding?.summary?state.finding.id+' · Recorded result':state.roles.audit?.output?byline('audit'):byline('experiment')+' · awaiting audit';
     const summary=plain(latest).trim().replace(/^(ACCEPT|INCONCLUSIVE|HOLD)\s+/,'').split(/\n\n/)[0];
     banner.hidden=false;
     banner.replaceChildren(el('strong','',heading),el('span','',summary.length>250?summary.slice(0,250).replace(/\s+\S*$/,'')+'…':summary),btn('link','Read full text ↗',()=>article(heading,latest)));
@@ -335,7 +344,9 @@ $('review').onclick=()=>changeTab('evidence');
 $('costs').onclick=()=>article('Recorded trial sources',[
   'Only completed launch records contribute to body-hours. Unreported does not mean zero. The per-cycle ceiling is 12.8 body-hours.',
   ...Object.values(state.metrics).flatMap(v=>v?.sources||[]),...state.metrics.sources,
-  'OpenAI weekly allowance used at the latest cycle check · '+(state.allowance.used??'unknown')+'%'
+  'OpenAI weekly allowance used at the latest cycle check · '+(state.allowance.used??'unknown')+'%',
+  ...(state.gemini?.weekly!=null ? ['Gemini allowance remaining at start · '+Math.round(100*state.gemini.weekly)+'% weekly, '+Math.round(100*state.gemini['5h'])+'% five-hour'] : []),
+  ...Object.entries(state.roles).filter(([,role])=>role.usage).map(([id,role])=>titleOf(id)+' · '+modelOf(id)+' · '+role.usage.toLocaleString()+' reported output tokens')
 ].filter((t,i,a)=>a.indexOf(t)===i).join('\n\n'));
 $('mission').onclick=()=>article('What would count as progress?',`# Learn through the body
 

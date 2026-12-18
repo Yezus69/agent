@@ -383,8 +383,22 @@ def call(params, paths, env):
 
 
 def main():
-    if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write", "director"):
-        raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write|director")
+    if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write", "director", "neon"):
+        raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write|director|neon")
+    previews = None
+    if sys.argv[4] == "neon":
+        # The Google CLI offloads MCP image content. Let its read_file see only copies in the empty CLI workspace.
+        previews = Path.cwd() / "previews"
+        previews.mkdir(exist_ok=True)
+        TOOLS[1]["description"] += " Returns a private preview path. Open it with read_file."
+        TOOLS.append(
+            schema(
+                "progress",
+                "Send a brief public progress update to the owner dashboard.",
+                dict(message=dict(type="string", maxLength=1200)),
+                "message",
+            )
+        )
     if sys.argv[4] == "director" and (Path(sys.argv[3]).parent / "postlock.md").is_file():
         TOOLS[0]["description"] += (
             " A public peer review is available at $LAB_OUT/../postlock.md. Consider it after the independent "
@@ -393,7 +407,8 @@ def main():
     checked(LIB.prctl(36, 1, 0, 0, 0))  # PR_SET_CHILD_SUBREAPER
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with tempfile.TemporaryDirectory(prefix="lab-tools-", dir="/tmp") as temp:
-        paths, env = policy(*(Path(x).resolve(strict=True) for x in sys.argv[1:4]), sys.argv[4], temp)
+        mode = "write" if previews else sys.argv[4]
+        paths, env = policy(*(Path(x).resolve(strict=True) for x in sys.argv[1:4]), mode, temp)
         for line in sys.stdin.buffer:
             req = json.loads(line)
             if "id" not in req:
@@ -410,7 +425,17 @@ def main():
                     case "tools/list":
                         result = dict(tools=TOOLS)
                     case "tools/call":
-                        result = call(req["params"], paths, env)
+                        params = req["params"]
+                        if previews and params["name"] == "progress":
+                            result = dict(content=[dict(type="text", text="Update received.")])
+                        else:
+                            result = call(params, paths, env)
+                        if previews and params["name"] == "image":
+                            picture = result["content"][0]
+                            ext = picture["mimeType"].split("/")[-1]
+                            with tempfile.NamedTemporaryFile(dir=previews, suffix="." + ext, delete=False) as f:
+                                f.write(base64.b64decode(picture["data"]))
+                            result = dict(content=[dict(type="text", text=f.name)])
                     case "ping":
                         result = {}
                     case _:
