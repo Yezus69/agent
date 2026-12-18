@@ -229,9 +229,16 @@ def advise(folder, provider, brief, first):
     if first and cached.is_file():
         answer.write_text(cached.read_text())
         return "bootstrap"
-    specialty = "ML/RL mechanism and strongest simple rival" if provider == "google" else "causal validity and controls"
+    task = (
+        "Challenge the ML mechanism. Identify the cheapest distinct explanation and a prediction that "
+        "separates it from real reuse. What should transfer to a different body if the hypothesis is true?"
+        if provider == "google"
+        else "Audit causal attribution, leakage and execution. Name one concrete way to pass this test "
+        "without the claimed ability. Specify an inexpensive check on raw evidence to catch it."
+    )
     try:
-        prompt = f"""The owner watches live status. Give a short public review as a {specialty} specialist.
+        prompt = f"""The owner watches live status. Give a short public review. {task}
+Goal: reduce the cost of independently acquiring unfamiliar skills from the learner's own play.
 State the goal, progress, central doubt and test. Never include private reasoning or raw traces. In under 220 words give
 one consequential failure mode, a decisive low-cost comparison and what would change your view.
 The learner gets pixels, its controller, own practice and a manual. No developer routes, game-specific
@@ -274,9 +281,11 @@ def cycle(folder, state, first):
     before = assignment()
     ledgers = {name: (WORK / name).read_bytes() for name in LEDGERS}
     state["assignment"] = before[:250]
+    prior = json.loads(ledgers[LEDGERS[0]].splitlines()[-1])
+    context = "Previous finding: " + str(prior.get("result", prior.get("claim", "")))[:1200] + "\n" + before
     stage("peer review")
     with ThreadPoolExecutor(2) as pool:
-        jobs = {p: pool.submit(invoke, advise, folder, p, before, first) for p in ("google", "claude")}
+        jobs = {p: pool.submit(invoke, advise, folder, p, context, first) for p in ("google", "claude")}
         state["peers"] = {p: f.result() for p, f in jobs.items()}
     stage("experiment")
     require(ensure_quiet(), "Hardware became busy")
@@ -297,10 +306,10 @@ retention, film paths and limitations. Include negative or blocked findings. Nev
 Only edit necessary Python under scripts/ or couch/ plus new evidence. The director owns all ledger and
 documentation edits. No changes to scripts/lab_*.py. Finish with a short research handoff.
 Check new Python files for trailing whitespace and blank lines at EOF. git diff --check skips untracked files.
-Address the peer objections before locking your protocol. Within the stated design, include one
-duration-matched opportunity-blind active movement among the proposed alternatives when applicable.
-If the common follow-up favors a particular end pose, limit the conclusion to that follow-up. Do not
-reinterpret a timed replay as learning to recognize opportunities.
+Before locking the protocol state in it which test each peer objection changes or why you rejected it.
+Respect the assigned budget and controls. Predict what the simplest alternative would achieve and what
+observation would make you abandon the proposal. Check evidence on hand before paying for new starts.
+Do not reinterpret timed replay as learning to recognize opportunities.
 Peer comments to consider critically, subordinate to the assignment and any locked protocol:
 """
         + peers,
@@ -323,7 +332,8 @@ Peer comments to consider critically, subordinate to the assignment and any lock
 You are a fresh independent auditor. Read the protocol, raw evidence and source changes. Inspect gameplay
 or contact sheets with image before reading the implementer's verdict. Recompute key numbers and inspect
 seed separation, feedback leakage, latency and costs. No runs, training or edits. Compare against the
-locked design. Give your own conclusion and strongest alternative. First line must be exactly ACCEPT
+locked design. Give your own conclusion and strongest alternative. Check the response to peer objections
+and whether the evidence actually distinguishes the proposed mechanism. First line must be exactly ACCEPT
 for credible results including a properly stopped negative, INCONCLUSIVE for insufficient evidence, or
 HOLD for integrity/safety violations. Cite specific files and counts. Maximum 600 words.
 """,
@@ -360,7 +370,11 @@ actionable from the repo in a new context. No work outside these five files. No 
 Edit existing records directly in place with Python. Temporary file replacement and evidence writes are blocked.
 First line exactly CONTINUE or HOLD. In a brief public digest separate actual gameplay results from diagnostics.
 Explain how the evidence changed your belief, and how the next hypothesis tests cumulative learning efficiency
-and could transfer to a physical body. For physical work distinguish forces acting through displacement
+and could transfer to a physical body. Report the last concrete change in frozen play and how much practice
+has elapsed since. If there is none, say so. Reject follow-ups that improve only a proxy without a specific
+downstream test. Prefer a reusable decision tested in two contexts over adding a special case. If the system
+can already act, compare what it learns per additional attempt against simple practice before expanding it.
+For physical work distinguish forces acting through displacement
 from game achievements. After repeated failure change approach and explain why. Report the strongest
 contradictory observation. Identify what an equal-budget alternative would need to show to reverse course.
 Avoid trailing whitespace. Run git diff --check. Use HOLD only for safety, budget, permission or integrity issues.

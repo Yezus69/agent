@@ -348,3 +348,52 @@ changeTab(tab);load();
 setInterval(clock,1000);
 setInterval(()=>{if(!document.hidden&&!busy)load()},8000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy)load()});
+let pollingHost=false, chosenCore=null;
+async function host(){
+  if(pollingHost||document.hidden)return;
+  pollingHost=true;
+  try{
+    const response=await fetch('/host',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+    if(!response.ok)throw new Error('host offline');
+    const data=await response.json(),root=$('host');
+    const percent=n=>n==null?'Sampling…':n.toFixed(1)+'%';
+    const gib=b=>(b/1073741824).toFixed(1);
+    const memory=data.total-data.available;
+    const coreCount=data.cores.length;
+    if(root.querySelectorAll('.core').length!==coreCount||!$('cpuInfo')){
+      const grid=el('div','cores'),cpu=el('div'),ram=el('div'),detail=el('div','small');
+      cpu.id='cpuInfo';ram.id='ramInfo';detail.id='coreInfo';
+      data.cores.forEach((core,i)=>{
+        const b=btn('core','',()=>{chosenCore=chosenCore===i?null:i;update()});
+        b.onmouseenter=()=>show(i);
+        b.onmouseleave=()=>show(chosenCore);
+        b.onfocus=()=>show(i);
+        b.onblur=()=>show(chosenCore);
+        grid.append(b);
+      });
+      root.replaceChildren(cpu,grid,detail,ram);
+    }
+    root.liveData=data;
+    function show(i){
+      const d=root.liveData,c=d.cores[i];
+      text('coreInfo',c?'Core '+i+' · CPUs '+c.ids.join(', ')+' · '+percent(c.load):d.cores.length+' cores · '+d.threads+' threads');
+    }
+    function update(){
+      root.querySelectorAll('.core').forEach((b,i)=>{
+        const core=root.liveData.cores[i];
+        b.className='core level'+(core.load==null?0:Math.round(core.load/20));
+        b.setAttribute('aria-label','Core '+i+' · '+percent(core.load));
+        b.setAttribute('aria-pressed',chosenCore===i);
+      });
+      const over=root.querySelector('.core:hover');
+      show(over?Array.from(root.querySelectorAll('.core')).indexOf(over):chosenCore);
+    }
+    const meter=el('meter');meter.value=memory/data.total;meter.setAttribute('aria-label','RAM used');
+    $('cpuInfo').replaceChildren(pair('CPU',percent(data.cpu)));
+    $('ramInfo').replaceChildren(pair('RAM',gib(memory)+' / '+gib(data.total)+' GiB'),meter);
+    update();
+  }catch{
+    $('host').replaceChildren(el('div','quiet','CPU and memory unavailable'));
+  }finally{pollingHost=false}
+}
+host();setInterval(host,2000);

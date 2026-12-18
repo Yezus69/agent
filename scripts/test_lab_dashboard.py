@@ -89,3 +89,12 @@ def test_gallery_is_readonly_and_range_safe(study):
         finally:
             server.shutdown()
             thread.join(timeout=2)
+
+
+def test_core_usage_counts_threads_once():
+    before = {0: (101, 50), 64: (210, 73)}
+    after = {0: (201, 150), 64: (310, 73)}
+    assert dashboard.utilization(before, after, [0, 64]) == 50
+    assert dashboard.utilization(before, after, [64]) == 100
+    assert dashboard.utilization(before, after, [0]) == 0
+    assert dashboard.utilization(before, before, [0]) is None

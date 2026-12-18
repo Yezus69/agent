@@ -196,6 +196,74 @@ def service():
 
 
 @lru_cache(maxsize=1)
+def topology():
+    cores = {}
+    for path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology")):
+        package = read(path / "physical_package_id")
+        core = read(path / "core_id")
+        cpu = int(path.parent.name[3:])
+        key = (int(package), int(core)) if package and core else (0, cpu)
+        cores.setdefault(key, []).append(cpu)
+    return [sorted(cores[key]) for key in sorted(cores)]
+
+
+def utilization(before, after, threads):
+    busy, total = 0, 0
+    for cpu in threads:
+        if cpu not in before or cpu not in after:
+            continue
+        duration = after[cpu][0] - before[cpu][0]
+        idle = after[cpu][1] - before[cpu][1]
+        if duration > 0:
+            total += duration
+            busy += max(0, min(duration, duration - idle))
+    return round(100 * busy / total, 1) if total else None
+
+
+class Host:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last = 0
+        self.previous = {}
+        self.result = {}
+
+    def sample(self):
+        with self.lock:
+            current = time.monotonic()
+            if current - self.last < 1 and self.result:
+                return self.result
+            counter = {}
+            with open("/proc/stat") as f:
+                for line in f:
+                    if not line.startswith("cpu"):
+                        break
+                    name, *fields = line.split()
+                    if name != "cpu":
+                        times = list(map(int, fields[:8]))
+                        counter[int(name[3:])] = (sum(times), times[3] + times[4])
+            ram = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    key, amount, *_ = line.split()
+                    if key in {"MemTotal:", "MemAvailable:"}:
+                        ram[key] = int(amount) * 1024
+            groups = [ids for ids in topology() if any(i in counter for i in ids)]
+            self.result = dict(
+                total=ram["MemTotal:"],
+                available=ram["MemAvailable:"],
+                cpu=utilization(self.previous, counter, counter),
+                threads=len(counter),
+                cores=[dict(ids=ids, load=utilization(self.previous, counter, ids)) for ids in groups],
+            )
+            self.previous = counter
+            self.last = current
+            return self.result
+
+
+HOST = Host()
+
+
+@lru_cache(maxsize=1)
 def devices(period):
     lines = external(
         [
@@ -549,6 +617,9 @@ class Handler(BaseHTTPRequestHandler):
                 p = WEB / ("index.html" if path == "/" else path[1:])
                 body = p.read_bytes()
                 mime = mimetypes.guess_type(p.name)[0] + "; charset=utf-8"
+            elif path == "/host":
+                body = json.dumps(HOST.sample()).encode()
+                mime = "application/json"
             elif path == "/api" or path.startswith("/api/"):
                 with LOCK:
                     body = json.dumps(snapshot(path[5:] or None), allow_nan=False).encode()
@@ -567,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    HOST.sample()
     loopback = LocalHTTP(("127.0.0.1", PORT), Handler)
     if "--tailnet" in sys.argv:
         ip, peers = tailnet(int(time.time() // 60))
