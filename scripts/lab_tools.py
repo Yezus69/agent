@@ -21,6 +21,7 @@ from select import POLLIN, poll
 HOME = Path.home()
 GPU = HOME / "venvs/gpu"
 HUB = HOME / ".cache/huggingface/hub"
+RECORDS = {"lab/decisions.jsonl", "lab/results.jsonl", "docs/STATE.md", "docs/FAILED.md", "RESEARCH.md"}
 LIB = c.CDLL(None, use_errno=True)
 SC = c.CDLL("libseccomp.so.2")
 SC.seccomp_init.restype = c.c_void_p
@@ -278,7 +279,14 @@ def run(args, seconds, limit, paths, env):
         cleanup()
 
 
-def policy(repo, work, out, write, temp):
+def record_paths(work):
+    files = [work / name for name in sorted(RECORDS)]
+    if not all(p.is_file() and p.resolve() == p and p.stat().st_nlink == 1 for p in files):
+        raise RuntimeError("Unexpected research record path")
+    return files
+
+
+def policy(repo, work, out, mode, temp):
     if (
         not out.is_relative_to(repo / "runs")
         or out == repo / "runs"
@@ -302,8 +310,10 @@ def policy(repo, work, out, write, temp):
             paths.append((dev, 32774))
     for path in (GPU, HUB, repo / ".git", repo / "runs", repo / "binaries", work, out):
         paths.append((path, 13))
-    for path in [work, out, temp] if write else [temp]:
+    for path in [work, out, temp] if mode == "write" else [temp]:
         paths.append((path, 0x77BF))  # regular files, directories, pipes, links and sockets
+    if mode == "director":
+        paths.extend((path, 2 | 16384) for path in record_paths(work))  # write and truncate in place only
     # multiprocessing.heap otherwise writes to the host-wide /dev/shm even with TMPDIR set.
     (Path(temp) / "sitecustomize.py").write_text("import multiprocessing.heap as h\nh.Arena._dir_candidates = []\n")
     nitrogen = repo / "extern/NitroGen"
@@ -339,7 +349,8 @@ def schema(name, description, fields, required):
 TOOLS = [
     schema(
         "command",
-        "Run Bash here. Use python (GPU venv). Evidence goes to $LAB_OUT. No background tasks.",
+        "Run Bash here. Use python (GPU venv). Evidence goes to $LAB_OUT. No background tasks. "
+        "The owner monitors public progress on a live dashboard. Report meaningful checkpoints and uncertainties.",
         dict(cmd=dict(type="string"), timeout_seconds=dict(type="integer", minimum=1, maximum=1500)),
         "cmd",
     ),
@@ -372,12 +383,12 @@ def call(params, paths, env):
 
 
 def main():
-    if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write"):
-        raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write")
+    if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write", "director"):
+        raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write|director")
     checked(LIB.prctl(36, 1, 0, 0, 0))  # PR_SET_CHILD_SUBREAPER
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with tempfile.TemporaryDirectory(prefix="lab-tools-", dir="/tmp") as temp:
-        paths, env = policy(*(Path(x).resolve(strict=True) for x in sys.argv[1:4]), sys.argv[4] == "write", temp)
+        paths, env = policy(*(Path(x).resolve(strict=True) for x in sys.argv[1:4]), sys.argv[4], temp)
         for line in sys.stdin.buffer:
             req = json.loads(line)
             if "id" not in req:

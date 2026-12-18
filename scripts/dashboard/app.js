@@ -1,0 +1,350 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const el = (tag,cls,text) => {
+  const node=document.createElement(tag);
+  if(cls) node.className=cls;
+  if(text!==undefined) node.textContent=text;
+  return node;
+};
+const btn=(cls,text,action)=>{
+  const b=el('button',cls,text);
+  b.onclick=action;
+  return b;
+};
+const text=(id,value)=>$(id).textContent=value;
+const plain=t=>String(t||'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\*\*|`/g,'');
+const label=t=>el('span','small',t);
+const pad=n=>String(n).padStart(2,'0');
+const duration=sec=>[Math.floor(sec/3600),Math.floor(sec/60)%60,sec%60].map(pad).join(':');
+const date=(ts,day=false)=>new Date(ts*1000).toLocaleString('en-US',{timeZone:'America/Chicago',hourCycle:'h23',...(day?{month:'short',day:'numeric'}:{}),hour:'2-digit',minute:'2-digit',second:'2-digit'})+' CT';
+const since=t=>{
+  const n=Math.max(0,Math.round(now()-t));
+  return n<60?'Just now':n<3600?Math.floor(n/60)+' min ago':date(t,true);
+};
+const roles={
+  experiment:['Experimenter','Astra 6.3 · Ultra','M9 3h6 M10 3v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3 M7 15h10'],
+  google:['ML reviewer','Neon 4 · Extra High','M12 2Q12 12 22 12Q12 12 12 22Q12 12 2 12Q12 12 12 2Z'],
+  claude:['Methods reviewer','Opus 5.5 · Extra High','M12 2v20 M2 12h20 M5 5l14 14 M5 19L19 5 M8 3l8 18 M3 8l18 8 M3 16l18-8 M8 21l8-18'],
+  audit:['Evidence auditor','Astra 6.3 · Ultra','M18 10a8 8 0 1 1-16 0a8 8 0 0 1 16 0 M16 16l6 6 M6 10l3 3 5-6'],
+  director:['Research director','Astra 6.3 · Ultra','M22 12a10 10 0 1 1-20 0a10 10 0 0 1 20 0 M16 8l-3 5-5 3 3-5z']
+};
+const stages=['peer review','experiment','audit','director','validation','complete'];
+const labels=['Peer review','Experiment','Audit','Direction','Commit'];
+let state=null, tab='activity', selected='', received=0, serial=0, lastMedia='', mediaIndex=0;
+const now=()=>state?state.now+(Date.now()-received)/1000:Date.now()/1000;
+const modal=$('detail');
+function close(){modal.close();$('content').replaceChildren()}
+modal.querySelector('.close').onclick=close;
+modal.addEventListener('click',e=>{if(e.target===modal)close()});
+modal.onclose=()=>{if(!modal.open)$('content').replaceChildren()};
+function popup(title,wide=false){
+  modal.classList.toggle('wide',wide);
+  text('subject',title);
+  $('content').replaceChildren();
+  if(!modal.open)modal.showModal();
+  modal.scrollTop=0;modal.scrollLeft=0;
+  return $('content');
+}
+function richText(root,t){
+  const links=/\[([^\]]+)\]\(([^)]+)\)/g;
+  let start=0;
+  for(const match of t.matchAll(links)){
+    root.append(plain(t.slice(start,match.index)));
+    const link=match[2].replace(/^\.\//,'');
+    const index=state.media.findIndex(m=>link===m.name||link.endsWith('/evidence/'+m.name));
+    if(index<0)root.append(match[1]);
+    else root.append(btn('link',match[1]+' ↗',()=>openMedia(index)));
+    start=match.index+match[0].length;
+  }
+  root.append(plain(t.slice(start)));
+}
+function paragraph(root,t){
+  for(const block of t.trim().split(/\n\n+/)){
+    const lines=block.split('\n');
+    if(lines.length>2&&lines.every(s=>s.startsWith('|'))&&/^\|[-: |]+\|$/.test(lines[1])){
+      const scroller=el('div','tableScroll'),table=el('table');
+      for(const [i,line] of lines.entries()){
+        if(i===1)continue;
+        const tr=el('tr');
+        for(const cell of line.trim().slice(1,-1).split('|'))tr.append(el(i?'td':'th','',plain(cell.trim())));
+        table.append(tr);
+      }
+      scroller.append(table);root.append(scroller);
+    }else{
+      const node=el(/^#+ /.test(block)&&lines.length===1?'h3':'p');
+      richText(node,block.replace(/^#+ /,''));
+      root.append(node);
+    }
+  }
+}
+function article(title,t){paragraph(popup(title),t||'No record yet.')}
+function roleInfo(id){
+  const agent=state.roles[id], root=popup(roles[id][0]);
+  root.append(el('h3','',roles[id][1]+' · '+agent.status));
+  if(agent.note)root.append(el('p','muted',agent.note==='bootstrap'?'Review completed in the setup session.':agent.note));
+  if(agent.commands)root.append(el('p','muted','A supervised command is running.'));
+  if(agent.images)root.append(el('p','muted',agent.images+' image inspection requests'));
+  if(agent.last)root.append(el('p','muted','Latest record · '+date(agent.last,true)));
+  if(agent.output)paragraph(root,agent.output);
+  if(agent.updates.length){
+    root.append(el('h3','','Progress updates · newest first'));
+    for(const msg of [...agent.updates].reverse()) paragraph(root,msg);
+  }
+  if(!agent.output&&!agent.updates.length)paragraph(root,agent.status==='queued'?'This role starts after the preceding stage.':'No public update recorded yet.');
+  if(agent.usage)root.append(el('p','muted',agent.usage.toLocaleString()+' output tokens reported'));
+}
+function avatar(id){
+  const root=el('span','avatar '+id);
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  const path=document.createElementNS(svg.namespaceURI,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('fill','none');
+  svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width','1.65');
+  svg.setAttribute('stroke-linecap','round');path.setAttribute('d',roles[id][2]);
+  svg.appendChild(path);root.appendChild(svg);return root;
+}
+function team(){
+  const list=Object.keys(roles);
+  const working=list.filter(k=>state.roles[k].status==='running');
+  text('activecount',working.length+' active');
+  $('team').replaceChildren(...list.map(id=>{
+    const agent=state.roles[id], b=btn('row'+(working.includes(id)?' current':''),'',()=>roleInfo(id));
+    const txt=el('div');txt.append(el('div','name',roles[id][0]),el('div','model',roles[id][1]));
+    const name={completed:'Done',running:'Active',failed:'Failed',skipped:'Skipped',interrupted:'Stopped',queued:'Queued'};
+    b.append(avatar(id),txt,el('span','tag '+agent.status,name[agent.status]||agent.status));
+    return b;
+  }));
+}
+function feed(){
+  const log=[];
+  if(state.finding?.summary)log.push(['director',state.finding.summary,state.finding.id]);
+  for(const id of ['director','audit','experiment','claude','google']){
+    const a=state.roles[id];
+    if(a.output)log.push([id,a.output.replace(/^(CONTINUE|HOLD|ACCEPT|INCONCLUSIVE)\s*\n/,''),'Record']);
+    for(const msg of [...a.updates].reverse())log.push([id,msg,'Update']);
+  }
+  const list=$('feed');
+  const offset=list.scrollTop;
+  list.replaceChildren(...log.map(([id,msg,kind],i)=>{
+    const row=el('div','update');
+    const who=el('div','identity');
+    who.append(btn('',''+roles[id][0],()=>roleInfo(id)),el('span','eyebrow',i===0&&!kind.startsWith('R')?'Latest':kind));
+    const compact=plain(msg).trim().replace(/^#+ /gm,'');
+    const p=el('p','',compact.length>350?compact.slice(0,350).replace(/\s+\S*$/,'')+'…':compact);
+    row.append(who,p);
+    if(compact.length>350) row.append(btn('link','Full update ↗',()=>article(roles[id][0]+' · '+kind,msg)));
+    return row;
+  }));
+  if(!log.length)list.append(el('div','quiet','Awaiting the first public update.'));
+  list.scrollTop=offset;
+}
+function pair(key,value,cls=''){
+  const line=el('div','pair');line.append(el('span','',key),el('span',cls,value));return line;
+}
+function summary(){
+  const m=state.metrics;
+  const items=[['screen','Screening'],['omission','Omission'],['frozen','Frozen exams'],['retention','Retention']];
+  const rows=items.map(([k,title])=>{
+    const r=m[k];
+    return pair(title,r.completed!=null?r.completed+' / '+r.planned:r.planned!=null?r.planned+' planned':'Unreported',r.completed>0?'ok':'')
+  });
+  rows.push(pair('Body-hours',m.body_hours==null?'Unreported':m.body_hours.toFixed(2)+' / 12.8'),
+    pair('Local model calls',m.local_calls??'Unreported'));
+  $('counts').replaceChildren(...rows);
+  const auth={matched:['Hash verified','ok'],missing:['Not filed',''],changed:['Changed','warn'],unverified:['Unverified','']};
+  const next=state.service.next_check;
+  const checks=[
+    pair('Protocol',...auth[state.protocol]),
+    pair('Independent audit',state.audit==='ACCEPT'?'Record accepted':state.audit||'Pending',state.audit&&state.audit!=='ACCEPT'?'warn':''),
+    pair('Research commit',state.commit?.slice(0,8)||'Pending'),
+    pair('Next check',!state.current?'See history':state.service.paused?'Paused':state.stage==='hold'?'On hold':next?date(next):state.service.timer==='running'?'Timer armed':'Check timer')
+  ];
+  if(state.judge){
+    const judge=el('button','rowScore');
+    judge.onclick=()=>article('Model labels · training only','The training judge labeled '+state.judge.arrived+' of '+state.judge.n+' arrivals positive and marked '+state.judge.positive+' as successful. These are predictions, not verified gameplay.\n\n'+(state.roles.audit.output||'Independent review pending.'));
+    judge.append(pair('Judge · arrivals ↗',state.judge.arrived+' / '+state.judge.n+' · training','warn'));
+    checks.splice(1,0,judge);
+  }
+  $('checks').replaceChildren(...checks);
+  text('disk',state.free.toLocaleString()+' GB free');
+  const gpus=state.gpus.map(g=>{
+    const box=el('div','gpu'), title=el('div');
+    title.append(el('span','',g.name),el('span','',g.load+'%'));
+    const bar=el('meter');bar.max=100;bar.value=g.load;
+    bar.setAttribute('aria-label',g.name+' device '+g.index+' utilization');
+    box.title='GPU '+g.index+' · '+(g.used/1024).toFixed(1)+' / '+Math.round(g.total/1024)+' GB VRAM';
+    box.append(title,bar);return box;
+  });
+  $('resources').replaceChildren(...gpus);
+  if(!gpus.length)$('resources').append(el('span','muted','No current GPU reading.'));
+}
+function url(m){return '/media/'+state.id+'/'+m.id}
+function file(m,i){
+  const b=btn('file','',()=>openMedia(i)),img=el(m.video?'video':'img');
+  if(m.video){img.preload='metadata';img.muted=true}else{img.loading='lazy';img.alt=m.name}
+  img.src=url(m);
+  const tag=el('div','tilelabel');
+  tag.append(el('span','',(m.video?'▶ ':'')+m.name),el('span','open','View ↗'));
+  b.append(img,tag);return b;
+}
+let mediaItems=[];
+function openMedia(i,keep=false){
+  if(!keep)mediaItems=state.media.map(m=>({...m,link:url(m)}));
+  mediaIndex=(i+mediaItems.length)%mediaItems.length;
+  const m=mediaItems[mediaIndex],root=popup(m.name,true);
+  const viewer=el(m.video?'video':'img');
+  if(m.video){viewer.controls=true;viewer.autoplay=true;viewer.playsInline=true}else{
+    viewer.alt=m.name;viewer.onclick=()=>viewer.classList.toggle('zoom')
+  }
+  viewer.src=m.link;
+  const arrows=el('div','actions');
+  arrows.append(btn('link','← Previous',()=>openMedia(mediaIndex-1,true)),label((mediaIndex+1)+' / '+mediaItems.length+'  ·  '+date(m.time)),btn('link','Next →',()=>openMedia(mediaIndex+1,true)));
+  root.append(arrows,viewer);
+}
+document.addEventListener('keydown',e=>{
+  if(modal.open&&modal.classList.contains('wide')&&e.target.tagName!=='VIDEO'){
+    if(e.key==='ArrowRight')openMedia(mediaIndex+1,true);
+    if(e.key==='ArrowLeft')openMedia(mediaIndex-1,true);
+  }
+});
+function records(){
+  const docs=[
+    ['Assignment',state.brief],['Locked protocol',state.plan],
+    ['Experiment report',state.report],['Independent audit',state.roles.audit.output],
+    ['Director’s decision',state.roles.director.output],['Neon critique',state.roles.google.output],['Opus critique',state.roles.claude.output]
+  ];
+  if(state.finding?.summary)docs.unshift(['Recorded result · '+state.finding.id,state.finding.summary]);
+  if(state.next_brief)docs.push(['Next assignment',state.next_brief]);
+  if(state.judge)docs.splice(2,0,['Local judge · training only','Arrival judgments: '+state.judge.arrived+' of '+state.judge.n+'. Positive screen scores: '+state.judge.positive+' of '+state.judge.n+'. These are automatic labels. Compare with the full frames and independent audit before drawing a conclusion.']);
+  $('docs').replaceChildren(...docs.map(([title,t])=>{
+    const b=btn('doc',title,()=>article(title,t));b.disabled=!t;b.append(label(t?'Open ↗':'Pending'));return b;
+  }));
+  const key=state.id+state.media.map(m=>m.id).join();
+  if(key===lastMedia)return;
+  lastMedia=key;
+  const m=state.media;
+  $('preview').replaceChildren(m.length?file(m[0],0):el('div','quiet','No play images published yet.'));
+  text('allfiles','All '+m.length+' ↗');
+  text('filecount',m.length+' recent files');
+  gallery();
+
+}
+function gallery(){
+  $('gallery').replaceChildren(...state.media.flatMap((m,i)=>m.video||!$('films').checked?[file(m,i)]:[]));
+  if(!$('gallery').childElementCount)$('gallery').append(el('div','quiet','No matching evidence yet.'));
+}
+$('films').onchange=gallery;
+function history(){
+  $('cycles').replaceChildren(...state.history.map(c=>{
+    const b=btn('historyrow','',()=>selectCycle(c.id));
+    const context=el('div');
+    context.append(el('div','',plain(c.assignment).match(/^[^?]+\?/)?.[0]||plain(c.assignment).split('\n')[0]));
+    if(c.outcome)context.append(el('div','prior',c.outcome));
+    b.append(label(date(c.start,true)),context,
+      el('span','tag '+(c.stage==='complete'?'completed':c.stage==='hold'?'failed':'running'),c.stage),
+      label(c.commit?.slice(0,8)||'Uncommitted'));
+    return b;
+  }));
+}
+function clock(){
+  text('clock',date(now()));
+  if(!state?.id||!$('offline').hidden)return;
+  text('elapsed',duration(Math.max(0,Math.floor((state.active?now():state.updated)-state.start))));
+  text('freshness',since(state.last));
+}
+function render(){
+  $('empty').hidden=!!state.id;
+  $('main').hidden=!state.id;
+  if(!state.id){text('empty','No research cycles on record.');return}
+  const running=state.active;
+  text('cycle','Cycle '+pad(state.history.length-state.history.findIndex(c=>c.id===state.id)));
+  text('decision',state.decision||'Research');
+  $('back').hidden=!selected;
+  const question=plain(state.brief).split('\n')[0];
+  text('title',question.includes('?')?question.slice(0,question.indexOf('?')+1):question.slice(0,205));
+  text('elapsedText',running?'Elapsed':'Cycle time');
+  text('schedule',running?'Started '+date(state.start):date(state.start,true));
+  const phase=stages.indexOf(state.stage);
+  $('steps').replaceChildren(...labels.map((title,i)=>{
+    const cls=state.stage==='hold'?'warn':i<phase?'done':i===phase&&running?'now':'';
+    const node=el('div','step '+cls);node.append(el('span','num',i<phase?'✓':pad(i+1)),el('span','',title));return node;
+  }));
+  const flags=[...state.alerts];
+  if(state.current&&state.service.reason)flags.push(state.service.reason);
+  const banner=$('outcome');
+  banner.hidden=true;
+  const latest=state.finding?.summary||state.roles.audit.output||state.roles.experiment.output;
+  if(latest){
+    const heading=state.finding?.summary?state.finding.id+' · Recorded result':state.roles.audit.output?'Independent review':'Worker report · awaiting audit';
+    const summary=plain(latest).trim().replace(/^(ACCEPT|INCONCLUSIVE|HOLD)\s+/,'').split(/\n\n/)[0];
+    banner.hidden=false;
+    banner.replaceChildren(el('strong','',heading),el('span','',summary.length>250?summary.slice(0,250).replace(/\s+\S*$/,'')+'…':summary),btn('link','Read full text ↗',()=>article(heading,latest)));
+  }
+  $('signals').replaceChildren(...flags.map(t=>el('div','signal',t)));
+  team();feed();summary();records();history();clock();
+  if(state.current&&state.stage==='complete'&&state.next_brief){
+    text('brief','Read next assignment ↗');
+    $('brief').onclick=()=>article('Next assignment',state.next_brief);
+  }else{
+    text('brief','Read assignment ↗');
+    $('brief').onclick=()=>article('Assignment · '+state.decision,state.brief);
+  }
+}
+function changeTab(name){
+  tab=name;
+  for(const t of ['activity','evidence','history'])$(t).hidden=t!==tab;
+  document.querySelectorAll('nav button').forEach(b=>{b.classList.toggle('on',b.dataset.tab===tab);b.setAttribute('aria-pressed',b.dataset.tab===tab)});
+}
+let busy=false;
+async function load(){
+  busy=true;
+  const id=++serial;
+  try {
+    const response=await fetch('/api'+(selected?'/'+selected:''),{cache:'no-store',signal:AbortSignal.timeout(15000)});
+    if(!response.ok)throw new Error('Status unavailable');
+    const next=await response.json();if(id!==serial)return;
+    received=Date.now();
+    if(state?.id&&state.id!==next.id){
+      if(modal.open)close();
+      $('feed').scrollTop=0;
+    }
+    state=next;render();
+    $('offline').hidden=true;const held=state.stage==='hold'||state.service.paused||state.service.active==='failed';
+    text('live',state.current===false?'Archive':held?'Attention':state.active?'Live':state.stage==='complete'?'Between cycles':'Connected');
+    $('live').className=held?'':'ok';
+  }catch(e){
+    if(id!==serial)return;
+    text('live','Offline');$('live').className='';$('offline').hidden=false;
+    text('offline','Cannot refresh the research record. '+(received?'Last connection at '+date(state.now)+'.':'Retrying automatically.'));
+    console.error(e);
+  }finally{if(id===serial)busy=false}
+}
+function selectCycle(id){
+  selected=id===state.history[0].id?'':id;
+  changeTab('activity');load();window.scrollTo(0,0);
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>changeTab(b.dataset.tab));
+$('refresh').onclick=load;
+$('back').onclick=()=>selectCycle(state.history[0].id);
+$('brief').onclick=()=>article('Assignment · '+state.decision,state.brief);
+$('allfiles').onclick=()=>changeTab('evidence');
+$('review').onclick=()=>changeTab('evidence');
+$('costs').onclick=()=>article('Recorded trial sources',[
+  'Only completed launch records contribute to body-hours. Unreported does not mean zero. The per-cycle ceiling is 12.8 body-hours.',
+  ...Object.values(state.metrics).flatMap(v=>v?.sources||[]),...state.metrics.sources,
+  'OpenAI weekly allowance used at the latest cycle check · '+(state.allowance.used??'unknown')+'%'
+].filter((t,i,a)=>a.indexOf(t)===i).join('\n\n'));
+$('mission').onclick=()=>article('What would count as progress?',`# Learn through the body
+
+From pixels, controls and a manual, can one learner design a test, recover from failure and reuse the result on unfamiliar objectives? Compare frozen performance at equal additional practice budgets, including failed returns. Track earlier skills retained.
+
+# Evidence in games
+
+Check real-time play at 10 Hz or faster with fresh starts, a frozen baseline and meaningful controls. Distinguish a stronger start, easier access and faster acquisition. A completed cycle or an accepted negative result does not establish a gain.
+
+# Transfer to physical work
+
+Test whether game experience reduces the cost of learning a new physical task, with the same robot priors, task and safety limits. Physical work is force integrated along displacement. Measure task-relevant work, success, energy, time, recovery and interventions separately. Transfer to a real humanoid remains unproven.`);
+changeTab(tab);load();
+setInterval(clock,1000);
+setInterval(()=>{if(!document.hidden&&!busy)load()},8000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy)load()});

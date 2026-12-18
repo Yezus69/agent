@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Couch · Live research</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><svg width="33" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><path d="M29 7H14L4 17l10 10h15M29 12H16l-5 5 5 5h13M29 17H18" stroke="currentColor" stroke-width="3.1" stroke-linejoin="round"/></svg>Couch<span>Research</span></div>
+  <nav aria-label="Dashboard"><button data-tab="activity">Activity</button><button data-tab="evidence">Evidence</button><button data-tab="history">History</button></nav>
+  <div class="sync"><span id="live" role="status">Connecting</span><time id="clock"></time><button id="refresh" title="Refresh now" aria-label="Refresh now">↻</button></div>
+</div></header>
+<main class="wrap">
+  <div id="offline" role="alert" hidden></div>
+  <section id="empty">Connecting to the research supervisor…</section>
+  <section id="main" hidden>
+    <div class="heading">
+      <div><div class="kicker"><span id="cycle"></span><b>/</b><span id="decision"></span><b>/</b>SM64<button id="back" hidden>Return to latest ↗</button></div>
+      <h1 id="title"></h1>
+      <button id="brief" class="link">Read assignment <span>↗</span></button></div>
+      <div class="timebox"><div class="eyebrow" id="elapsedText">Cycle time</div><div class="timer" id="elapsed"></div><div class="muted" id="schedule"></div></div>
+    </div>
+    <div id="steps" aria-label="Research stages"></div>
+    <div id="signals" role="status"></div>
+    <section id="activity">
+      <div id="outcome" hidden></div>
+      <div class="layout">
+        <div class="stack">
+          <section class="panel"><div class="panelhead"><h2>Research team</h2><span class="small" id="activecount"></span></div><div id="team"></div></section>
+          <section class="panel"><div class="panelhead"><h2>Workstation</h2><span id="disk" class="small"></span></div><div id="resources"></div></section>
+        </div>
+        <div class="stack">
+          <section class="panel focus">
+            <div class="panelhead"><h2 id="feedhead">Lab updates</h2><span id="freshness" class="small"></span></div>
+            <div id="feed"></div>
+          </section>
+          <section class="panel" id="checksbox"><div class="panelhead"><h2>Research checks</h2><button class="link" id="review">Review ↗</button></div><div id="checks"></div></section>
+        </div>
+        <div class="stack">
+          <section class="panel"><div class="panelhead"><h2>Play evidence</h2><button data-tab="evidence" class="link" id="allfiles">All ↗</button></div>
+            <div id="preview"></div>
+          </section>
+          <section class="panel"><div class="panelhead"><h2>Recorded trials</h2><button id="costs" class="link">Sources ↗</button></div>
+            <div id="counts"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+    <section id="evidence" hidden>
+      <div class="records"><section class="panel"><div class="panelhead"><h2>Scientific record</h2></div><div id="docs"></div></section>
+      <section class="panel"><div class="panelhead"><h2>Captured play</h2><span id="filecount" class="small"></span><label class="filter"><input type="checkbox" id="films"> Videos only</label></div><div id="gallery"></div></section></div>
+    </section>
+    <section id="history" hidden><div class="panel"><div class="panelhead"><h2>Research cycles</h2><span class="small">Newest first · workstation time</span></div><div id="cycles"></div></div></section>
+    <aside class="mission"><strong>Long-term test</strong><span>Does experience reduce the cost of learning an unfamiliar task while preserving earlier skills?</span><button class="link" id="mission">Research goals ↗</button></aside>
+  </section>
+</main>
+<dialog id="detail"><div class="modalhead"><h2 id="subject"></h2><button class="close" aria-label="Close">×</button></div><div id="content"></div></dialog>
+</body>
+</html>

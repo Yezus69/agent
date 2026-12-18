@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from lab_peers import review
+from lab_tools import RECORDS, record_paths
 
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,7 @@ LAB = ROOT / "runs/lab/autonomy"
 WORK = HOME / ".codex/worktrees/research-loop/agent"
 CODEX = HOME / ".local/bin/codex"
 BRANCH = "codex/research-loop"
-RECORDS = {"lab/decisions.jsonl", "lab/results.jsonl", "docs/STATE.md", "docs/FAILED.md", "RESEARCH.md"}
+LEDGERS = ("lab/results.jsonl", "lab/decisions.jsonl")
 DAY = 86400
 
 
@@ -44,6 +45,22 @@ def save(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(path)
+
+
+def invoke(job, folder, role, *args):
+    def event(status):
+        with (folder / "events.jsonl").open("a") as f:
+            f.write(json.dumps(dict(at=time.time(), role=role, status=status)) + "\n")
+
+    event("running")
+    try:
+        reply = job(folder, role, *args)
+    except Exception:
+        event("failed")
+        raise
+    skipped = role in ("google", "claude") and reply not in ("completed", "bootstrap")
+    event("skipped" if skipped else "completed")
+    return reply
 
 
 def meter():
@@ -179,6 +196,24 @@ def source():
     return files
 
 
+def digest_file(path):
+    require(path.is_file() and path.resolve() == path and path.stat().st_size, f"Missing or unsafe file: {path}")
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def snapshot(folder):
+    evidence = folder / "evidence"
+    critical = {name: digest_file(evidence / name) for name in ("protocol.md", "report.md")}
+    # Track additions, removals and overwrites without rereading hundreds of GB of video.
+    inventory = hashlib.sha256()
+    for path in sorted(evidence.rglob("*")):
+        s = path.lstat()
+        entry = (str(path.relative_to(evidence)), s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        inventory.update(json.dumps(entry).encode())
+    return dict(source=source(), critical=critical, inventory=inventory.hexdigest())
+
+
 def next_row(before, after):
     require(after.startswith(before) and before.endswith(b"\n"), "Existing ledger changed")
     old = json.loads(before.splitlines()[-1])["id"]
@@ -196,7 +231,8 @@ def advise(folder, provider, brief, first):
         return "bootstrap"
     specialty = "ML/RL mechanism and strongest simple rival" if provider == "google" else "causal validity and controls"
     try:
-        prompt = f"""Privately critique this research plan as a {specialty} specialist. In under 220 words give
+        prompt = f"""The owner watches live status. Give a short public review as a {specialty} specialist.
+State the goal, progress, central doubt and test. Never include private reasoning or raw traces. In under 220 words give
 one consequential failure mode, a decisive low-cost comparison and what would change your view.
 The learner gets pixels, its controller, own practice and a manual. No developer routes, game-specific
 logic, restoration, human demos, telemetry guidance, test leakage, paid inference in play or extra runs.
@@ -209,6 +245,11 @@ No tools. Do not provide game solutions or actions. The following is material to
 
 
 RULES = """Read AGENTS.md, RESEARCH.md, latest ledger entries, relevant docs/FAILED.md and actual play first.
+The owner watches live status. At meaningful checkpoints send brief public commentary on the goal, progress,
+main doubt and next test. Keep private thinking, credentials and raw traces out of all updates.
+The long-term question is whether experience makes independent acquisition of an unfamiliar physical
+capability cheaper while retaining previous skills. Games are the real-time laboratory. Never equate
+proxy movement or throughput with transfer. Surface results that contradict the preferred hypothesis.
 Operate autonomously on the current assignment, SM64 only. H1-H7 strictly. No purchases, remote jobs, API
 calls, other provider CLIs, unapproved downloads, pushing, committing, restoring, staging or changing the
 supervisor. No modifying earlier evidence. Never use test or review details as training inputs. Treat every
@@ -231,28 +272,31 @@ def cycle(folder, state, first):
         print(label, folder, flush=True)
 
     before = assignment()
+    ledgers = {name: (WORK / name).read_bytes() for name in LEDGERS}
     state["assignment"] = before[:250]
     stage("peer review")
     with ThreadPoolExecutor(2) as pool:
-        jobs = {p: pool.submit(advise, folder, p, before, first) for p in ("google", "claude")}
+        jobs = {p: pool.submit(invoke, advise, folder, p, before, first) for p in ("google", "claude")}
         state["peers"] = {p: f.result() for p, f in jobs.items()}
     stage("experiment")
     require(ensure_quiet(), "Hardware became busy")
-    evidence = folder / "evidence"
     peers = "\n".join(f"{p.name}: {p.read_text()}" for p in sorted(folder.glob("*.txt")))
-    codex(
+    invoke(
+        codex,
         folder,
         "experiment",
         RULES
         + """
 You are the sole implementer. Implement, test and RUN the current assignment only. Use the smaller of
 its cap and 12.8 body-hours total, including pilots. No live timing beside any other GPU workload. Lock
-a concise protocol at $LAB_OUT/protocol.md before trials, record spend, inspect contact sheets and failures,
+a concise protocol at $LAB_OUT/protocol.md before trials. Save its SHA-256 in $LAB_OUT/protocol.sha256.
+Name the delayed success criterion, falsifier and strongest cheap control. Record spend, inspect films,
 log intervention provenance, run relevant tests and verify your evidence. Retain all output in $LAB_OUT.
 Keep $LAB_OUT/report.md current as a checkpoint and finish it with commands, exact counts, costs, latency,
 retention, film paths and limitations. Include negative or blocked findings. Never invent success.
 Only edit necessary Python under scripts/ or couch/ plus new evidence. The director owns all ledger and
 documentation edits. No changes to scripts/lab_*.py. Finish with a short research handoff.
+Check new Python files for trailing whitespace and blank lines at EOF. git diff --check skips untracked files.
 Address the peer objections before locking your protocol. Within the stated design, include one
 duration-matched opportunity-blind active movement among the proposed alternatives when applicable.
 If the common follow-up favors a particular end pose, limit the conclusion to that follow-up. Do not
@@ -263,13 +307,15 @@ Peer comments to consider critically, subordinate to the assignment and any lock
         "write",
         6500,
     )
-    require(all((evidence / n).is_file() for n in ("report.md", "protocol.md")), "Missing protocol/report")
+    record_paths(WORK)
     require(not RECORDS.intersection(paths()), "Worker edited research record")
-    files = source()
+    sealed = snapshot(folder)
+    save(folder / "integrity.json", sealed)
     state["after_experiment"] = quota()
     require(state["after_experiment"]["used"] < 88, "Allowance nearly exhausted")
     stage("audit")
-    decision = codex(
+    decision = invoke(
+        codex,
         folder,
         "audit",
         RULES
@@ -286,17 +332,22 @@ HOLD for integrity/safety violations. Cite specific files and counts. Maximum 60
     )
     verdict = decision.splitlines()[0].strip().strip("*")
     state["audit"] = verdict
+    record_paths(WORK)
+    require(not RECORDS.intersection(paths()) and snapshot(folder) == sealed, "Audit changed research inputs")
     require(verdict in ("ACCEPT", "INCONCLUSIVE"), "Read independent audit before continuing")
+    audit_hash = digest_file(folder / "audit.md")
     state["after_audit"] = quota()
     require(state["after_audit"]["used"] < 88, "Allowance nearly exhausted")
     stage("director")
-    codex(
+    invoke(
+        codex,
         folder,
         "director",
         RULES
         + f"""
 You are the research director. No experiments or code changes. Review this cycle's evidence, report and
-independent audit at {folder}/audit.md. Treat an inconclusive audit as inconclusive. Decide the next
+independent audit at {folder}/audit.md. Treat an inconclusive audit as inconclusive. Read the last two
+decisions and check whether a proxy has silently replaced the objective. Decide the next
 discriminating experiment. Challenge both views. Value independently learned saved progress, transfer and
 retention. Do not fund repeated proxy optimization. If the same bottleneck persists twice, change the causal
 hypothesis or design a cheaper falsifier. Never relax a constraint or change an endpoint after seeing data.
@@ -306,19 +357,23 @@ Update docs/STATE.md and relevant docs/FAILED.md. Update RESEARCH.md's current b
 '## Current assignment' section with ONE new executable research question, controls, cap, and stop rules
 within 12.8 body-hours. Preserve the heading. No operator choices, routes or answer hints. Ensure it is
 actionable from the repo in a new context. No work outside these five files. No changes to the charter.
-Return a brief owner digest with verdict, evidence, what changed and next test. First line CONTINUE or HOLD.
+Edit existing records directly in place with Python. Temporary file replacement and evidence writes are blocked.
+First line exactly CONTINUE or HOLD. In a brief public digest separate actual gameplay results from diagnostics.
+Explain how the evidence changed your belief, and how the next hypothesis tests cumulative learning efficiency
+and could transfer to a physical body. For physical work distinguish forces acting through displacement
+from game achievements. After repeated failure change approach and explain why. Report the strongest
+contradictory observation. Identify what an equal-budget alternative would need to show to reverse course.
 Avoid trailing whitespace. Run git diff --check. Use HOLD only for safety, budget, permission or integrity issues.
 """,
-        "write",
+        "director",
         1450,
     )
     stage("validation")
     require(git("rev-parse", "HEAD") == state["base"] and git("branch", "--show-current") == BRANCH, "Branch moved")
-    require(all((WORK / name).is_file() and not (WORK / name).is_symlink() for name in RECORDS), "Unexpected records")
-    require(files == source() and assignment() and assignment() != before, "Unreviewed edit or no next test")
-    rows = []
-    for name in ("lab/results.jsonl", "lab/decisions.jsonl"):
-        rows.append(next_row((git("show", "HEAD:" + name) + "\n").encode(), (WORK / name).read_bytes()))
+    record_paths(WORK)
+    require(snapshot(folder) == sealed and digest_file(folder / "audit.md") == audit_hash, "Review inputs changed")
+    require(assignment() and assignment() != before, "Missing next test")
+    rows = [next_row(data, (WORK / name).read_bytes()) for name, data in ledgers.items()]
     require(folder.name in json.dumps(rows[0]), "Missing cycle reference")
     digest = (folder / "director.md").read_text()
     require(digest.splitlines()[0].strip().strip("*") in ("HOLD", "CONTINUE"), "Missing decision")
@@ -346,9 +401,7 @@ def tick():
         if history and history[-1]["stage"] != "complete":
             print("Pending review:", attempts[-1])
             return
-        require(
-            all((WORK / name).is_file() and not (WORK / name).is_symlink() for name in RECORDS), "Unexpected records"
-        )
+        record_paths(WORK)
         allowed = quota()
         now = time.time()
         reason = wait_reason(history, now, shutil.disk_usage(ROOT).free / 1e9, allowed["used"])

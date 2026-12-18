@@ -1,0 +1,577 @@
+"""Read-only view of the local research supervisor and its public evidence."""
+
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from lab_metrics import read_metrics
+
+ROOT = Path(__file__).resolve().parents[1]
+LAB = ROOT / "runs/lab/autonomy"
+WORK = Path.home() / ".codex/worktrees/research-loop/agent"
+WEB = ROOT / "scripts/dashboard"
+PORT = 8765
+ID = re.compile(r"cycle-\d{8}-\d{6}")
+ROLES = ("google", "claude", "experiment", "audit", "director")
+MEDIA = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".webm"}
+LOCK = threading.Lock()
+
+
+def read(path, size=60000):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return ""
+        with path.open("rb") as f:
+            return f.read(size).decode("utf8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def data(path):
+    try:
+        obj = json.loads(read(path))
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def stamp(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def external(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=-3, timeout=4).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def public(text):
+    text = re.sub(r"(?i)(bearer\s+|(?:token|secret|password|api[_-]?key)\s*[=:]\s*)\S+", r"\1[redacted]", text)
+    text = re.sub(r"\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{18,}", "[redacted]", text)
+    return text.replace(str(WORK) + "/", "").replace(str(ROOT) + "/", "")
+
+
+class Feed:
+    """Index new public messages, ignoring tool arguments, outputs and all reasoning."""
+
+    def __init__(self):
+        self.offset = 0
+        self.messages = deque(maxlen=60)
+        self.images = 0
+        self.pending = set()
+
+    def poll(self, path):
+        if not path.is_file() or path.is_symlink():
+            return
+        with path.open("rb") as f:
+            if os.fstat(f.fileno()).st_size < self.offset:
+                self.__init__()
+            f.seek(self.offset)
+            while True:
+                line = f.readline(65536)
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    while len(line) == 65536 and not line.endswith(b"\n"):
+                        line = f.readline(65536)
+                    if not line.endswith(b"\n"):
+                        break
+                    self.offset = f.tell()
+                    continue
+                self.offset = f.tell()
+                if b"item." not in line[:100]:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                it = e.get("item", {})
+                done = e.get("type") == "item.completed"
+                if it.get("type") == "agent_message" and done and it.get("phase") == "commentary":
+                    self.messages.append(public(it["text"][:1600]))
+                if it.get("type") == "mcp_tool_call" and it.get("server") == "lab":
+                    if done:
+                        self.pending.discard(it["id"])
+                    elif it.get("tool") == "image":
+                        self.images += 1
+                    elif it.get("tool") == "command":
+                        self.pending.add(it["id"])
+
+
+@lru_cache(maxsize=24)
+def feed(path):
+    return Feed()
+
+
+def progress(folder, state, running):
+    events = {}
+    for line in read(folder / "events.jsonl", 16000).splitlines():
+        try:
+            item = json.loads(line)
+            events[item["role"]] = item
+        except (KeyError, ValueError, TypeError):
+            continue
+    roles = {}
+    current = state.get("stage")
+    for name in ROLES:
+        peer = name in ROLES[:2]
+        trace = folder / f"{name}.jsonl"
+        log = feed(trace)
+        log.poll(trace)
+        path = folder / (name + (".txt" if peer else ".md"))
+        output = public(read(path, 20000))
+        event = events.get(name, {})
+        phase = event.get("status", "queued")
+        note = state.get("peers", {}).get(name, "")
+        if event.get("status") == "failed":
+            phase = "failed"
+        elif note.startswith("skipped"):
+            phase = "skipped"
+        elif output:
+            phase = "completed"
+        elif running and (name == current or (peer and current == "peer review" and not event)):
+            phase = "running"
+        if phase == "queued" and current == "hold" and name == state.get("failed_at"):
+            phase = "interrupted"
+        if phase == "running" and not running:
+            phase = "interrupted"
+        roles[name] = dict(
+            status=phase,
+            note=note,
+            output=output,
+            updates=list(log.messages),
+            last=max(stamp(trace), stamp(path), event.get("at", 0)),
+            commands=len(log.pending) if phase == "running" else 0,
+            images=log.images,
+            usage=data(folder / f"{name}.usage.json").get("output_tokens"),
+        )
+    return roles
+
+
+def service():
+    params = ["ActiveState", "SubState", "Result", "NextElapseUSecMonotonic", "MainPID", "LastTriggerUSec"]
+    raw = external(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "agent-research.service",
+            "agent-research.timer",
+            "--property=" + ",".join(params),
+        ]
+    )
+    parts = [dict(x.split("=", 1) for x in p.splitlines() if "=" in x) for p in raw.split("\n\n")]
+    srv, timer = parts[0], parts[-1] if len(parts) > 1 else {}
+    schedule = external(["systemctl", "--user", "list-timers", "agent-research.timer", "--output=json"])
+    try:
+        next_at = json.loads(schedule)[0]["next"] / 1e6
+    except (TypeError, ValueError, IndexError, KeyError):
+        next_at = None
+    return dict(
+        next_check=next_at,
+        active=srv.get("SubState", "unknown"),
+        timer=timer.get("SubState", "unknown"),
+        result=srv.get("Result", "unknown"),
+        pid=srv.get("MainPID"),
+        trigger=timer.get("LastTriggerUSec"),
+    )
+
+
+@lru_cache(maxsize=1)
+def devices(period):
+    lines = external(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,memory.used,memory.total,utilization.gpu",
+            "--format=csv,nounits,noheader",
+        ]
+    )
+    results = []
+    for line in lines.splitlines():
+        try:
+            i, name, used, total, load = line.split(", ")
+            results.append(
+                dict(
+                    index=int(i),
+                    name=name.removeprefix("NVIDIA ").removesuffix(" Blackwell"),
+                    used=int(used),
+                    total=int(total),
+                    load=int(load),
+                )
+            )
+        except ValueError:
+            continue
+    return results
+
+
+def gallery(evidence):
+    items = []
+    if not evidence.is_dir() or evidence.is_symlink():
+        return items
+    for parent, dirs, files in os.walk(evidence, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in {"sims", "__pycache__", ".git"}]
+        for f in files:
+            p = Path(parent) / f
+            if p.suffix.lower() not in MEDIA:
+                continue
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not st.st_size:
+                continue
+            rel = p.relative_to(evidence).as_posix()
+            if not re.fullmatch(r"[a-zA-Z0-9_. /+-]+", rel):
+                continue
+            ident = hashlib.sha256(f"{rel}-{st.st_mtime_ns}".encode()).hexdigest()[:20]
+            items.append(
+                dict(name=rel, id=ident, time=st.st_mtime, size=st.st_size, video=p.suffix.lower() in {".mp4", ".webm"})
+            )
+    return sorted(items, key=lambda m: -m["time"])[:150]
+
+
+def protocol_status(path):
+    lock = read(path.parent / "protocol.sha256", 4096).split()
+    if path.is_symlink() or not path.is_file():
+        return "missing"
+    if not lock or not re.fullmatch("[a-f0-9]{64}", lock[0]) or path.stat().st_size > 1_000_000:
+        return "unverified"
+    return "matched" if hashlib.sha256(path.read_bytes()).hexdigest() == lock[0] else "changed"
+
+
+def index():
+    result = []
+    for d in sorted(LAB.glob("cycle-*"), reverse=True):
+        if not ID.fullmatch(d.name) or d.is_symlink():
+            continue
+        s = data(d / "state.json")
+        if s.get("start"):
+            result.append(
+                dict(id=d.name, **{k: s.get(k) for k in ("start", "stage", "assignment", "audit", "commit", "updated")})
+            )
+    return result
+
+
+def original(state):
+    rev = state.get("base", "")
+    if re.fullmatch("[0-9a-f]{40}", rev):
+        return base_assignment(rev)
+    return ""
+
+
+@lru_cache(maxsize=80)
+def base_assignment(rev):
+    text = external(["git", "-C", str(WORK), "show", rev + ":RESEARCH.md"])
+    return text.partition("## Current assignment\n")[2].split("\n## ")[0].strip()[:14000]
+
+
+@lru_cache(maxsize=80)
+def decision_id(rev):
+    if not re.fullmatch("[0-9a-f]{40}", rev):
+        return ""
+    result = external(["git", "-C", str(WORK), "show", rev + ":lab/decisions.jsonl"])
+    try:
+        return json.loads(result.splitlines()[-1])["id"]
+    except (ValueError, KeyError, IndexError):
+        return ""
+
+
+def judge_counts(evidence):
+    path = evidence / "screen/blind/scores.json"
+    if path.resolve() != path:
+        return None
+    try:
+        rows = json.loads(read(path, 256000))
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not all(isinstance(r, dict) and "arrived" in r and "success" in r for r in rows)
+        ):
+            return None
+        return dict(
+            n=len(rows),
+            arrived=sum(r["arrived"] == "yes" for r in rows),
+            positive=sum(r["success"] is True for r in rows),
+        )
+    except (ValueError, OSError):
+        return None
+
+
+@lru_cache(maxsize=80)
+def result_at(rev):
+    if not rev or not re.fullmatch("[0-9a-f]{40}", rev):
+        return {}
+    items = external(["git", "-C", str(WORK), "show", rev + ":lab/results.jsonl"]).splitlines()
+    try:
+        record = json.loads(items[-1])
+        return {"id": record["id"], "summary": public(str(record.get("result", record.get("claim", "")))[:5000])}
+    except (IndexError, KeyError, ValueError):
+        return {}
+
+
+def snapshot(which=None):
+    cycles = index()
+    for c in cycles[:30]:
+        entry = result_at(c.get("commit"))
+        if entry:
+            c["outcome"] = entry["id"] + " · " + entry["summary"][:240]
+    live = data(LAB / "status.json")
+    system = service()
+    system["paused"] = (LAB / "PAUSE").exists()
+    system["reason"] = live.get("reason", "")
+    common = dict(
+        history=cycles,
+        service=system,
+        now=time.time(),
+        free=round(shutil.disk_usage(ROOT).free / 1e9),
+        gpus=devices(int(time.time() // 24)),
+    )
+    if not cycles:
+        return common
+    selected = which or cycles[0]["id"]
+    if selected not in {t["id"] for t in cycles}:
+        raise KeyError
+    folder = LAB / selected
+    current = selected == cycles[0]["id"]
+    state = data(folder / "state.json")
+    active = current and system["active"] == "running" and state.get("stage") not in {"complete", "hold"}
+    evidence = folder / "evidence"
+    if evidence.is_symlink():
+        raise KeyError
+    roles = progress(folder, state, active)
+    protocol = protocol_status(evidence / "protocol.md")
+    report = evidence / "report.md"
+    metrics = read_metrics(evidence)
+    warnings = list(metrics.get("warnings", []))
+    if (metrics["body_hours"] or 0) > 12.800001:
+        warnings.append("Recorded trial time exceeds the 12.8 body-hour ceiling.")
+    if state["stage"] == "complete" and not state.get("commit"):
+        warnings.append("The cycle has no recorded commit.")
+    if state.get("audit") and not roles["audit"]["output"]:
+        warnings.append("No independent review document found.")
+    if state.get("stage") in ("audit", "director", "validation", "complete") and protocol == "missing":
+        warnings.append("Missing protocol at review.")
+    if current and system["result"] not in ("success", "unknown"):
+        warnings.append("Supervisor service reports " + system["result"] + ".")
+    if current and system["active"] == "running" and state.get("stage") != "complete":
+        question = original(state)[:250]
+        if question and question != state.get("assignment"):
+            warnings.append("The assignment differs from the base revision. Check the decision lineage.")
+    last = max([x["last"] for x in roles.values()] + [stamp(report), state["updated"]])
+    if protocol == "changed":
+        warnings.append("Protocol differs from its recorded hash. Check the lock before interpreting results.")
+    if state.get("stage") == "hold":
+        warnings.append("Supervisor hold. " + public(str(state.get("error", "Review the director's decision.")))[:320])
+    if current and not active and state["stage"] not in {"complete", "hold"}:
+        warnings.append("The service is not running and this cycle has no final decision.")
+    if active and time.time() - last > 900:
+        warnings.append("No new activity in 15 minutes. Check for a long-running comparison or a stalled worker.")
+    if active and state["stage"] in {"audit", "director", "validation"} and not read(report):
+        warnings.append("Review started without a readable experiment report.")
+    if active and state["stage"] == "experiment" and time.time() - state["updated"] > 900 and protocol == "missing":
+        warnings.append("Experiment active for more than 15 minutes without a visible protocol.")
+    if current and (system["timer"] not in ("waiting", "running") or system["paused"]):
+        warnings.append("New automatic starts are paused or the timer is unavailable.")
+    if state.get("audit") in ("HOLD", "INCONCLUSIVE"):
+        warnings.append("Independent review returned " + state["audit"] + ". Do not count this as a demonstrated gain.")
+    brief = original(state) or state.get("assignment", "")
+    return common | dict(
+        id=selected,
+        decision=decision_id(state.get("base", "")),
+        current=current,
+        active=active,
+        stage=state["stage"],
+        start=state["start"],
+        updated=state.get("updated"),
+        last=last,
+        roles=roles,
+        protocol=protocol,
+        brief=public(brief),
+        audit=state.get("audit"),
+        commit=state.get("commit"),
+        base=state.get("base"),
+        allowance=state.get("after_audit", state.get("after_experiment", state.get("allowance", {}))),
+        plan=public(read(evidence / "protocol.md")),
+        report=public(read(report)),
+        report_time=stamp(report),
+        metrics=metrics,
+        judge=judge_counts(evidence),
+        finding=result_at(state.get("commit")),
+        next_brief=public(base_assignment(state["commit"]))
+        if state.get("commit") and re.fullmatch("[0-9a-f]{40}", state["commit"])
+        else "",
+        alerts=warnings,
+        media=gallery(evidence),
+    )
+
+
+def media_file(folder, item):
+    root = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        *dirs, file = Path(item["name"]).parts
+        for name in dirs:
+            new = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=root)
+            os.close(root)
+            root = new
+        fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    finally:
+        os.close(root)
+    f = os.fdopen(fd, "rb")
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != item["size"]:
+        f.close()
+        raise OSError
+    return f
+
+
+@lru_cache(maxsize=1)
+def tailnet(period):
+    result = external(["tailscale", "status", "--json"])
+    if not result:
+        return None, set()
+    meta = json.loads(result)
+    me = meta["Self"]
+    ip = next((s for s in me.get("TailscaleIPs", []) if "." in s), None)
+    peers = {
+        ip
+        for p in meta.get("Peer", {}).values()
+        if p.get("UserID") == me.get("UserID") and me.get("UserID") and not p.get("Tags")
+        for ip in p.get("TailscaleIPs", [])
+    }
+    return ip, peers
+
+
+class LocalHTTP(ThreadingHTTPServer):
+    def server_bind(self):
+        host = self.server_address[0]
+        if host != "127.0.0.1":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tailscale0\0")
+        super().server_bind()
+
+    def verify_request(self, request, client_address):
+        request.settimeout(12)
+        if self.server_address[0] == "127.0.0.1":
+            return client_address[0] == "127.0.0.1"
+        try:
+            return client_address[0] in tailnet(int(time.time() // 60))[1]
+        except (ValueError, TypeError, KeyError):
+            return False
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def headers_for(self, mime, length, partial=None):
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(length))
+        self.send_header(
+            "Cache-Control", "private, max-age=300" if mime.startswith(("image/", "video/")) else "private, no-store"
+        )
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+        )
+        self.send_header("Accept-Ranges", "bytes" if partial or mime.startswith("video/") else "none")
+        if partial:
+            self.send_header("Content-Range", partial)
+        self.end_headers()
+
+    def media(self, name, ident):
+        folder = LAB / name
+        if folder.is_symlink() or (folder / "evidence").is_symlink():
+            raise KeyError
+        evidence = folder / "evidence"
+        match = next((x for x in gallery(evidence) if x["id"] == ident), None)
+        if not match:
+            raise KeyError
+        size = match["size"]
+        with media_file(evidence, match) as f:
+            length = size
+            partial = None
+            region = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            if region:
+                start = int(region[1])
+                end = min(int(region[2]) if region[2] else size - 1, size - 1)
+                if start > end:
+                    return self.send_error(416)
+                f.seek(start)
+                length = end - start + 1
+                partial = f"bytes {start}-{end}/{size}"
+            self.headers_for(mimetypes.guess_type(match["name"])[0], length, partial)
+            if self.command == "HEAD":
+                return
+            while length:
+                buf = f.read(min(128 * 1024, length))
+                if not buf:
+                    break
+                self.wfile.write(buf)
+                length -= len(buf)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        base, port = self.server.server_address
+        hosts = [f"{base}:{port}"]
+        if base == "127.0.0.1":
+            hosts.append(f"localhost:{port}")
+        if (
+            self.headers.get("Host") not in hosts
+            or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+            and self.headers.get("Sec-Fetch-Mode") != "navigate"
+        ):
+            return self.send_error(403)
+        try:
+            path = urlsplit(self.path).path
+            if path in {"/", "/style.css", "/app.js"}:
+                p = WEB / ("index.html" if path == "/" else path[1:])
+                body = p.read_bytes()
+                mime = mimetypes.guess_type(p.name)[0] + "; charset=utf-8"
+            elif path == "/api" or path.startswith("/api/"):
+                with LOCK:
+                    body = json.dumps(snapshot(path[5:] or None), allow_nan=False).encode()
+                mime = "application/json"
+            elif m := re.fullmatch(r"/media/(cycle-[0-9]{8}-[0-9]{6})/([0-9a-f]{20})", path):
+                return self.media(*m.groups())
+            else:
+                return self.send_error(404)
+            self.headers_for(mime, len(body))
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (ConnectionError, TimeoutError):
+            return
+        except (OSError, ValueError, KeyError):
+            self.send_error(404)
+
+
+if __name__ == "__main__":
+    loopback = LocalHTTP(("127.0.0.1", PORT), Handler)
+    if "--tailnet" in sys.argv:
+        ip, peers = tailnet(int(time.time() // 60))
+        if not ip:
+            sys.exit("Waiting for Tailscale")
+        owner = LocalHTTP((ip, PORT), Handler)
+        threading.Thread(target=owner.serve_forever, daemon=True).start()
+    loopback.serve_forever()

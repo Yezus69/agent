@@ -2,6 +2,18 @@
 
 The research line lives in `~/.codex/worktrees/research-loop/agent`, branch `codex/research-loop`. The supervisor runs from `~/agent`. Only the research branch advances. The owner decides when to integrate and push. Keep the main checkout on a revision with the reviewed supervisor. Do not edit the research worktree or run a competing game or timing test during a cycle.
 
+## Live dashboard
+
+Open [Couch Research on the workstation](http://100.126.86.116:8765/) from a Tailscale device on the same account, or [localhost](http://127.0.0.1:8765/) on the workstation. The read-only service listens on loopback and the workstation’s Tailscale interface. It checks the tailnet user and source address. It has no public listener, write route or job controls. Keep the laptop connected to Tailscale. The service runs independently of the research timer. Check it with `systemctl --user status agent-dashboard.service` and stop it with `systemctl --user disable --now agent-dashboard.service`.
+
+- **Activity** follows the newest cycle, including the active role, public updates and case for the current test. Open a role for its full report. The owner can see progress. Every new research session is told to report its objective, uncertainty, observations and next test. Model deliberation and raw tool input and output stay off the dashboard.
+- **Evidence** opens the original assignment at the base commit, protocol, latest written report, films, contact sheets, critiques and independent audit. Arrows browse the gallery and clicking an image zooms. A local judge score is provisional. The independent audit and committed record determine how to interpret it.
+- **History** opens earlier cycles. Use **Return to latest** to resume live tracking. The assignment and recorded result come from the corresponding commits. Workstation resources always describe the present machine.
+
+Visible pages refresh every eight seconds. Counts are derived from supported launch and completion records, never from video length or planned assignments. Unknown means no recognized measurement. Body-hours can be partial until the record closes. See **Sources** for coverage. A timer check is an opportunity to run, subject to the lease and resource guards. The dashboard flags missing or changed protocols, inconclusive audits, budget overruns, stalled reporting, stopped services and holds. It cannot infer that a hypothesis is true or detect every form of drift.
+
+For a new installation, place the dashboard unit in `~/.config/systemd/user/`, reload the user manager and enable it. On a machine without Tailscale, omit `--tailnet` from the dashboard command to use loopback only.
+
 ## See or interrupt work
 
 From `~/agent` use `python3 scripts/lab_cycle.py status`. The [status](../runs/lab/autonomy/status.json) points to the current folder. The [latest digest](../runs/lab/autonomy/latest.md) appears after the first completed decision. Each folder keeps the assignment, peer advice, stage logs and usage, evidence, audit and director's summary. The current scientific question is in the research worktree's RESEARCH.md.
@@ -21,8 +33,14 @@ The timer checks again ten minutes after the service exits. The initial policy a
 
 The service has a three-hour wall cap and 88 GB memory ceiling under runs.slice. Each experiment gets the smaller of its own budget and 12.8 simulated plus real body-hours, including pilots. The implementer and auditor account for body-hours from evidence. This is a protocol limit, not a kernel-enforced meter. The lease serializes this service only. No cleanup of existing evidence is automatic. Colab is outside this loop. Preserve controlled real-time evaluation on the workstation.
 
-The local command tools use Landlock and seccomp on this Linux workstation. Generic Codex shell access is disabled. A worker can access the dedicated workspace, existing run evidence and installed dependencies. Writes are limited to its worktree, fresh evidence, private scratch and required device access. The auditor has scratch only. The sandbox permits the game and controller to communicate over local sockets. It is a guard against accidental damage, not a hostile-code security boundary. Keep untrusted repositories and downloads out. Real-time reports must include any timing cost of the supervised environment.
+The local command tools use Landlock and seccomp on this Linux workstation. Generic Codex shell access is disabled. A worker can access the dedicated workspace, existing run evidence and installed dependencies. Writes are limited to its worktree, fresh evidence, private scratch and required device access. The auditor has scratch only. The director can update only the five existing research records and scratch. The supervisor compares source, protocol and report hashes, the audit digest and evidence file metadata before allowing a local commit. Metadata checks on large files do not verify their contents. The sandbox permits the game and controller to communicate over local sockets. It is a guard against accidental damage, not a hostile-code security boundary. Keep untrusted repositories and downloads out. Real-time reports must include any timing cost of the supervised environment.
 
 ## Research throughput
 
 Optimize for independent, interpretable decisions that improve the learner. Track frozen saved awards, retention, body-hours to competence, failed hypotheses retired, cost per decision and how often a human supplied a missing choice. Never claim progress from agent count, code volume, quota consumption or a larger number of trials. A stopped measurement must explain what observation changes the next design.
+
+## What would transfer
+
+The scientific test is a reduction in the cost of acquiring an unfamiliar task through own experience, with earlier capabilities retained. Compare the same objective, match starting skills, count failed returns and show the advantage survives removing the teacher. Explicitly separate approach, intervention, follow-up and saved outcome. If two consecutive decisions hit the same obstacle, the director must justify a different mechanism or cheaper falsifier.
+
+Games can test perception, prediction, experimentation, memory and recovery. They cannot establish physical transfer. In a later robot study, define useful work at the task boundary and measure force along displacement, for example lifting a known mass through a measured height. Record work in joules, total energy used, success, acquisition time and human interventions separately. Motion alone, holding a load still, and energy expenditure are different measurements. Do not reward the agent for doing more unnecessary work.
