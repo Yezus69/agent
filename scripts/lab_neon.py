@@ -5,7 +5,8 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from threading import Timer
+
+from lab_stream import watch_stream
 
 MODEL = "gemini-4-neon-xhigh"
 AGENT = "lab-worker"
@@ -171,22 +172,16 @@ verify gameplay visually. Give public updates with mcp_lab_progress(message). Ne
             "--model",
             model,
             "--print-timeout",
-            f"{timeout - 15}s",
+            "0s",
             "--output-format",
             "stream-json",
             "--print",
             text,
         ]
         with subprocess.Popen(cmd, cwd=temp, env=environment(), stdin=-3, stdout=-1, stderr=-3) as proc:
-            timer = Timer(timeout, proc.kill)
-            timer.start()
-            try:
-                reply, usage = consume(proc.stdout, log, temp, model)
+            with watch_stream(proc, timeout) as lines:
+                reply, usage = consume(lines, log, temp, model)
                 require(proc.wait() == 0, "Neon CLI failed")
-            finally:
-                timer.cancel()
-                if proc.poll() is None:
-                    proc.kill()
     (folder / "experiment.usage.json").write_text(json.dumps(usage, indent=2))
     (folder / "experiment.md").write_text(reply)
     return reply

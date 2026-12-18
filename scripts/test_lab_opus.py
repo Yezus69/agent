@@ -89,6 +89,19 @@ def test_subscription_and_output(cli, tmp_path, verdict):
     assert all("private" not in p.read_text() for p in tmp_path.glob("audit.*"))
 
 
+def test_plain_text_command_result(cli, tmp_path):
+    cli.events[4]["message"]["content"][0]["content"] = "private" * 9000
+    assert cli.audit() == cli.result["result"]
+    assert "private" not in (tmp_path / "audit.jsonl").read_text()
+
+
+@pytest.mark.parametrize("event, content", [(4, "  "), (6, "not an image")])
+def test_missing_evidence(cli, event, content):
+    cli.events[event]["message"]["content"][0]["content"] = content
+    with pytest.raises(RuntimeError, match="No evidence returned"):
+        cli.audit()
+
+
 @pytest.mark.parametrize("key", ["loggedIn", "authMethod", "apiProvider", "subscriptionType"])
 def test_login_fails_before_invocation(cli, key):
     cli.auth.pop(key)

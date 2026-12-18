@@ -3,8 +3,9 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+
+from lab_stream import IDLE_SECONDS
 
 MODEL = "claude-opus-5-5"
 
@@ -28,7 +29,6 @@ def _review(provider, prompt, directory, usage):
     binary = Path.home() / ".local/bin/claude"
     env = {k: os.environ[k] for k in ("HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
     env.update(PATH=f"{binary.parent}:/usr/bin:/bin", LANG="C.UTF-8")
-    deadline = time.monotonic() + 600
 
     def run(*args, data=""):
         proc = subprocess.run(
@@ -38,7 +38,7 @@ def _review(provider, prompt, directory, usage):
             input=data,
             capture_output=True,
             encoding="utf-8",
-            timeout=deadline - time.monotonic(),
+            timeout=IDLE_SECONDS if "--print" in args else 20,
         )
         if proc.returncode:
             if "--print" in args:
@@ -91,8 +91,8 @@ def _review(provider, prompt, directory, usage):
             for key in ("status", "isUsingOverage", "utilization", "rateLimitType", "overageStatus", "resetsAt"):
                 if key in limit:
                     info[key] = limit[key]
-            if limit.get("isUsingOverage"):
-                raise RuntimeError("Claude reports overage usage")
+            if limit.get("isUsingOverage") is not False or limit.get("overageStatus") != "rejected":
+                raise RuntimeError("Claude overage protection unverified")
         if kind in ("tool_use", "tool_call", "tool_result", "error"):
             raise RuntimeError(f"{provider} tool request or error")
         if kind == "assistant" and event.get("message", {}).get("model") != model:

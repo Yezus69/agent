@@ -11,6 +11,39 @@ def test_resource_reserves():
     assert not lab.wait_reason(400, 74)
 
 
+def test_methods_review_gets_end_of_long_assignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(lab, "WORK", tmp_path)
+    (tmp_path / "AGENTS.md").write_text("full charter")
+    prompts = []
+    monkeypatch.setattr(lab, "review", lambda provider, prompt, usage: prompts.append(prompt) or "ok")
+    brief = "a" * 15000 + " final execution constraints"
+    assert lab.advise(tmp_path, "claude", brief) == "completed"
+    assert "full charter" in prompts[0] and brief in prompts[0]
+
+
+def test_director_stream_and_prompt(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(lab, "WORK", tmp_path)
+    proc = MagicMock()
+    proc.__enter__.return_value = proc
+    proc.wait.return_value = proc.poll.return_value = 0
+    raw = b'{"type":"turn.completed","usage":{"output_tokens":7}}\n'
+    proc.stdout = io.BytesIO(raw)
+
+    def launch(cmd, **kw):
+        assert "audit evidence" in kw["stdin"].read().decode()
+        (tmp_path / "director.md").write_text("CONTINUE")
+        return proc
+
+    monkeypatch.setattr(lab.subprocess, "Popen", launch)
+    assert lab.codex(tmp_path, "director", "audit evidence", "director", 60) == "CONTINUE"
+    assert (tmp_path / "director.jsonl").read_bytes() == raw
+    assert json.loads((tmp_path / "director.usage.json").read_text()) == {"output_tokens": 7}
+    proc.kill.assert_not_called()
+
+
 @pytest.mark.parametrize("count", [6, 28])
 def test_completed_cycles_do_not_block_admission(monkeypatch, tmp_path, count):
     import time

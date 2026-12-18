@@ -49,6 +49,53 @@ def test_report_only_public_progress(tmp_path):
     assert all(x not in data for x in ("private", "secret", "undisclosed"))
 
 
+def test_run_has_no_elapsed_deadline(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    def launch(cmd, **kw):
+        assert cmd[cmd.index("--print-timeout") + 1] == "0s"
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = map(json.dumps, trace(kw["cwd"]))
+        proc.wait.return_value = proc.poll.return_value = 0
+        return proc
+
+    monkeypatch.setattr(neon.subprocess, "Popen", launch)
+    assert neon.run(tmp_path, "study", tmp_path, tmp_path, 60) == "Complete"
+
+
+def test_silent_process_is_stopped():
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    stopped = Event()
+    proc = MagicMock()
+    proc.poll.side_effect = lambda: 1 if stopped.is_set() else None
+    proc.kill.side_effect = stopped.set
+    with pytest.raises(RuntimeError, match="stream idle"):
+        with neon.watch_stream(proc, 0.01):
+            assert stopped.wait(3)
+    proc.kill.assert_called_once()
+
+
+def test_stream_renews_on_each_event():
+    import time
+    from unittest.mock import MagicMock
+
+    def steady_progress():
+        for n in range(8):
+            time.sleep(0.1)
+            yield n
+
+    proc = MagicMock()
+    proc.stdout = steady_progress()
+    proc.poll.return_value = None
+    with neon.watch_stream(proc, 0.5) as lines:
+        assert list(lines) == list(range(8))
+        proc.poll.return_value = 0
+    proc.kill.assert_not_called()
+
+
 @pytest.mark.parametrize("fault", ["auth", "other", "read", "failed", "incomplete"])
 def test_fail_closed(tmp_path, fault):
     lines = list(trace(tmp_path))
