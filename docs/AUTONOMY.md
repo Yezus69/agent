@@ -40,6 +40,10 @@ Before locking, the implementer checks for the methods critique and records how 
 
 Astra is the backup read-only auditor when an Opus audit cannot be obtained. The supervisor preserves the incomplete artifacts and records the switch in the roster. A completed negative, inconclusive or hold verdict never triggers rejudgment. There is no Astra implementation fallback. Fable is reserved for exceptional, separately considered scientific questions. No routine Fable calls.
 
+If Claude's subscription protection cannot be verified, the supervisor records the incident in `runs/lab/autonomy/CLAUDE_HOLD`. While present, it skips the optional methods critique and uses the signed-in read-only Astra auditor. No Claude retry or paid fallback occurs. Archive that marker only after verifying subscription coverage and disabled overage. A quota reset alone cannot verify protection.
+
+For an older cycle held during an incomplete Opus audit, preserve the held state and inspect the branch, source, evidence seal and role files under the lease. Only if the original seal matches, no verdict or usage record exists and Claude is held, set the interrupted cycle's stage to `resume audit` in its state and status files. Keep its original base, error and failed stage. The supervisor verifies the seal again, archives the incomplete audit, and starts the read-only fallback and director. It skips implementation, gameplay and the methods review. A failed fallback, changed evidence or recorded verdict requires review.
+
 The supervisor checks the branch, files, code hashes and append-only ledger changes before committing locally. A clean negative is a valid result. A safety or integrity hold requires investigation. No automatic model promotion or push.
 
 ### What warrants more play

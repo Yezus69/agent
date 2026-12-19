@@ -74,6 +74,7 @@ class Feed:
 
     def __init__(self):
         self.offset = 0
+        self.inode = None
         self.messages = deque(maxlen=60)
         self.images = set()
         self.pending = set()
@@ -82,8 +83,10 @@ class Feed:
         if not path.is_file() or path.is_symlink():
             return
         with path.open("rb") as f:
-            if os.fstat(f.fileno()).st_size < self.offset:
+            stat = os.fstat(f.fileno())
+            if self.inode != stat.st_ino or stat.st_size < self.offset:
                 self.__init__()
+                self.inode = stat.st_ino
             f.seek(self.offset)
             while True:
                 line = f.readline(65536)

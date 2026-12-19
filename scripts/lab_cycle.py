@@ -271,7 +271,19 @@ def admission(previous):
     return head
 
 
+def claude_unavailable(folder, error):
+    if "overage" in error.lower() or "usage confirmation" in error or "usage could not be verified" in error:
+        # Stop further requests to this provider. A quota reset cannot verify billing settings.
+        try:
+            with (LAB / "CLAUDE_HOLD").open("x") as f:
+                print(folder.name, error[:140], file=f)
+        except FileExistsError:
+            pass
+
+
 def advise(folder, provider, brief):
+    if (LAB / "CLAUDE_HOLD").exists():
+        return "skipped: Claude subscription protection awaiting verification"
     answer = folder / f"{provider}.txt"
     task = (
         "Challenge the funding decision. Could a fixed routine, investigator choices or unchanged practice "
@@ -295,6 +307,7 @@ No tools. Do not provide game solutions or actions. The following is material to
         temp.replace(answer)
         return "completed"
     except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        claude_unavailable(folder, str(exc))
         return f"skipped: {str(exc)[:140]}"
 
 
@@ -392,6 +405,10 @@ def cycle(folder, state):
         "Current assignment",
         before,
     ])
+    if state.get("stage") == "resume audit":
+        sealed, verdict, audit_hash = audit(folder, state, stage)
+        direct(folder, state, stage, before, ledgers, sealed, verdict, audit_hash)
+        return
     state["roster"] = ROSTER.copy()
     with ThreadPoolExecutor(1) as pool:
         if state.get("stage") == "resume preparation":
@@ -409,29 +426,42 @@ def cycle(folder, state):
 
 def run_audit(folder, role, prompt, state, stage):
     require(role == "audit", "Invalid audit role")
+    if (LAB / "CLAUDE_HOLD").exists():
+        return fallback_audit(folder, prompt, state, stage, "Claude subscription protection awaiting verification")
     try:
         return lab_opus.audit(folder, prompt, WORK, ROOT, IDLE_SECONDS)
     except RuntimeError as exc:
-        # A completed judgment is final, even if a later transport check fails.
-        if (folder / "audit.md").exists() or "overage" in str(exc).lower():
+        claude_unavailable(folder, str(exc))
+        if (folder / "audit.md").exists():
             raise
+        return fallback_audit(folder, prompt, state, stage, str(exc))
+
+
+def fallback_audit(folder, prompt, state, stage, reason):
+    require(not (folder / "audit.md").exists() and not (folder / "audit.usage.json").exists(), "Audit already recorded")
+    if any(folder.glob("audit.*")):
         fallback = folder / "opus-incomplete"
         fallback.mkdir()
         for path in folder.glob("audit.*"):
             path.rename(fallback / path.name)
-        state["audit_fallback"] = str(exc)[:140]
-        state["roster"]["audit"] = dict(ROSTER["audit"], model=ROSTER["director"]["model"])
-        stage("audit")
-        return codex(folder, role, prompt, "read", IDLE_SECONDS)
+    state["audit_fallback"] = reason[:140]
+    roster = state.setdefault("roster", ROSTER.copy())
+    roster["audit"] = dict(ROSTER["audit"], model=ROSTER["director"]["model"])
+    stage("audit")
+    return codex(folder, "audit", prompt, "read", IDLE_SECONDS)
 
 
 def audit(folder, state, stage):
     record_paths(WORK)
     require(not RECORDS.intersection(paths()), "Worker edited research record")
     sealed = snapshot(folder)
-    save(folder / "integrity.json", sealed)
-    state["after_experiment"] = quota()
-    require(state["after_experiment"]["used"] < 88, "Allowance nearly exhausted")
+    if state.get("stage") == "resume audit":
+        require(sealed == json.loads((folder / "integrity.json").read_text()), "Sealed evidence or source changed")
+        require((LAB / "CLAUDE_HOLD").exists(), "Expected a provider hold for recovery")
+    else:
+        save(folder / "integrity.json", sealed)
+        state["after_experiment"] = quota()
+        require(state["after_experiment"]["used"] < 88, "Allowance nearly exhausted")
     stage("audit")
     decision = invoke(
         run_audit,
@@ -587,7 +617,8 @@ def tick():
         latest = max(LAB.glob("cycle-*/state.json"), default=None)
         previous = json.loads(latest.read_text()) if latest else {}
         resume = previous.get("stage") == "resume preparation"
-        if previous and not resume and previous["stage"] != "complete":
+        resume_audit = previous.get("stage") == "resume audit"
+        if previous and not resume and not resume_audit and previous["stage"] != "complete":
             print("Pending review:", latest)
             return
         record_paths(WORK)
@@ -599,19 +630,28 @@ def tick():
         if reason:
             save(LAB / "status.json", dict(stage="waiting", reason=reason, allowance=allowed))
             return
-        try:
-            google = lab_neon.quota()
-        except RuntimeError as exc:
-            save(LAB / "status.json", dict(stage="waiting", reason=str(exc), allowance=allowed))
-            return
-        if min(google.values()) < 0.25:
-            save(
-                LAB / "status.json",
-                dict(stage="waiting", reason="Neon allowance reserve", allowance=allowed, google=google),
-            )
-            return
+        if not resume_audit:
+            try:
+                google = lab_neon.quota()
+            except RuntimeError as exc:
+                save(LAB / "status.json", dict(stage="waiting", reason=str(exc), allowance=allowed))
+                return
+            if min(google.values()) < 0.25:
+                save(
+                    LAB / "status.json",
+                    dict(stage="waiting", reason="Neon allowance reserve", allowance=allowed, google=google),
+                )
+                return
         require((WORK / "runs/lab/autonomy").resolve() == LAB, "Evidence link changed")
-        if resume:
+        if resume_audit:
+            folder, state = latest.parent, previous
+            require(state["folder"] == str(folder) and state.get("failed_at") == "audit", "Not an interrupted audit")
+            require(not state.get("audit") and not state.get("audit_fallback"), "No second audit")
+            require(git("branch", "--show-current") == BRANCH, "Branch changed")
+            require(git("rev-parse", "HEAD") == state["base"], "Branch moved")
+            state["audit_recovery"] = dict(at=now, allowance=allowed, reason=state.pop("error"))
+            del state["failed_at"]
+        elif resume:
             folder, state = latest.parent, previous
             verify_preparation(folder, state)
             state["recovery"].update(resumed=now, allowance=allowed, google=google)

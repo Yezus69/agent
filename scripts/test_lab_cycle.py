@@ -12,6 +12,7 @@ def test_resource_reserves():
 
 
 def test_methods_review_gets_end_of_long_assignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
     monkeypatch.setattr(lab, "WORK", tmp_path)
     (tmp_path / "AGENTS.md").write_text("full charter")
     prompts = []
@@ -120,6 +121,8 @@ def test_event_error(tmp_path):
         "gain",
         "INCONCLUSIVE",
         "scientific hold",
+        "resume audit",
+        "changed after interruption",
         "unearned extension",
         "HOLD",
         "changed code",
@@ -215,7 +218,7 @@ def test_cycle(tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(lab, "ensure_quiet", lambda: True)
 
     def director(*args):
-        assert args[1] == "director"
+        assert args[1] == "director" or (verdict == "resume audit" and args[1] == "audit")
         return stub(*args)
 
     monkeypatch.setattr(lab, "codex", director)
@@ -233,7 +236,32 @@ def test_cycle(tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(lab, "advise", lambda folder, peer, *_: "completed" if peer == "google" else "skipped")
     monkeypatch.setattr(lab, "quota", lambda: dict(used=29))
     monkeypatch.setattr(lab.shutil, "disk_usage", lambda p: lab.shutil._ntuple_diskusage(10**12, 0, 10**12))
-    if verdict == "scientific hold":
+    if verdict in ("resume audit", "changed after interruption"):
+        folder = data / "cycle-1"
+        (folder / "evidence").mkdir(parents=True)
+        stub(folder, "experiment", "", "write", 1)
+        lab.save(folder / "integrity.json", lab.snapshot(folder))
+        lab.save(
+            folder / "state.json",
+            dict(
+                folder=str(folder),
+                base=base,
+                stage="resume audit",
+                failed_at="audit",
+                error="billing unavailable",
+            ),
+        )
+        (data / "CLAUDE_HOLD").touch()
+        monkeypatch.setattr(lab.lab_neon, "quota", lambda: pytest.fail("Requested a new experiment"))
+        if verdict == "changed after interruption":
+            (folder / "evidence/report.md").write_text("altered")
+            with pytest.raises(RuntimeError, match="Sealed evidence"):
+                lab.tick()
+            assert roles == ["experiment"] and not lab.claim_handoff()
+        else:
+            lab.tick()
+            assert roles == ["experiment", "audit", "director"] and lab.claim_handoff()
+    elif verdict == "scientific hold":
         lab.tick()
         lab.tick()
         assert lab.git("rev-parse", "HEAD") != base and lab.assignment() == "Original"
@@ -308,13 +336,15 @@ def test_slow_review_is_not_a_barrier(monkeypatch, tmp_path):
     assert worker.is_set() and state["peers"]["claude"] == "completed"
 
 
-def test_permissions_and_fallback(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reason", ["Opus subscription login required", "Opus overage protection unverified"])
+def test_permissions_and_fallback(monkeypatch, tmp_path, reason):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
     with pytest.raises(RuntimeError, match="not an experimenter"):
         lab.codex(tmp_path, "experiment", "", "write", 0)
 
     def failure(*args):
         (tmp_path / "audit.jsonl").write_text("partial")
-        raise RuntimeError("Opus subscription login required")
+        raise RuntimeError(reason)
 
     monkeypatch.setattr(lab.lab_opus, "audit", failure)
     state = dict(roster=lab.ROSTER.copy())
@@ -328,11 +358,18 @@ def test_permissions_and_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(lab, "codex", second)
     assert lab.run_audit(tmp_path, "audit", "", state, lambda *_: None) == "HOLD"
     assert (tmp_path / "opus-incomplete/audit.jsonl").read_text() == "partial"
-    assert state["audit_fallback"] == "Opus subscription login required"
+    assert state["audit_fallback"] == reason
+    if "overage" in reason:
+        assert (tmp_path / "CLAUDE_HOLD").exists()
+        assert lab.advise(tmp_path, "claude", "").startswith("skipped")
+        monkeypatch.setattr(lab.lab_opus, "audit", lambda *_: pytest.fail("Retried Claude"))
+        assert lab.run_audit(tmp_path, "audit", "", state, lambda *_: None) == "HOLD"
     assert lab.ROSTER["audit"]["model"].startswith("Opus")
 
 
 def test_no_rejudging_completed_verdict(monkeypatch, tmp_path):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+
     def failure(*args):
         (tmp_path / "audit.md").write_text("HOLD")
         raise RuntimeError("Opus after response")
