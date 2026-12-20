@@ -6,7 +6,7 @@ from pathlib import Path
 
 from lab_neon import BINARY, environment, require
 
-MODELS = {"google": "gemini-4-hydrogen-high"}
+MODELS = {"google": "gemini-4-neon-high"}
 AGENT = """---
 name: scientist
 description: Independent research reviewer

@@ -32,10 +32,12 @@ The live roster is recorded per cycle. Earlier cycles retain their original assi
 | Role | Provider | Responsibility |
 |---|---|---|
 | Experimenter | Gemini 4 Neon Extra High | Sole code writer. Inspect real play, lock the experiment, collect data, learn, run frozen comparisons, preserve evidence and report misses. |
-| Alternative hypothesis | Gemini 4 Hydrogen High | Reframe the question, propose a rival and give a different measurable prediction. Separate tool-free Antigravity session with credit fallback disabled. |
+| Alternative hypothesis | Gemini 4 Neon High | Reframe the question, propose a rival and give a different measurable prediction. Separate tool-free Antigravity session with credit fallback disabled. |
 | Methods reviewer | Claude Opus 5.5 via Claude Code | One short critique of the plan and the last result. No tools. Runs concurrently with implementation. |
 | Evidence auditor | Claude Opus 5.5 Extra High | Fresh, read-only session. Reconstruct results and inspect actual gameplay before reading the experimenter's interpretation or the initial review. |
 | Research director | GPT-6.3 Astra Ultra | Decide what the evidence supports, update the five research records and fund one study or close the line. No experiment code. |
+
+The D157 rival review had already completed on Hydrogen when the owner specified Neon for all Google research roles. Its original attribution is preserved. Future Google research calls use separate Neon sessions with different questions. Reserve Hydrogen for potential player-side work during training. Such work requires a declared experiment with costs, a comparison without its help and a frozen test without paid calls. No remote model controls evaluated play.
 
 Before locking, the implementer checks for both critiques and records how they affect the design. The director compares their predictions to the evidence and preserves unresolved alternatives for the next cycle. Late objections can affect interpretation only. Any extra guidance in a cycle’s postlock.md is visible on the dashboard. Reviews cannot change a locked endpoint.
 

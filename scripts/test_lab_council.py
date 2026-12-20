@@ -23,7 +23,7 @@ def response(*events):
 
 
 BEFORE = {"gemini-weekly": 0.25, "gemini-5h": 0.6}
-INIT = dict(event="init", init=dict(model="gemini-4-hydrogen-high", agent="scientist", permission_mode="strict"))
+INIT = dict(event="init", init=dict(model="gemini-4-neon-high", agent="scientist", permission_mode="strict"))
 DONE = dict(
     event="result", result=dict(status="SUCCESS", response=" Memo ", usage=dict(output_tokens=5, raw="private"))
 )
@@ -144,3 +144,12 @@ def test_claude_one_turn_uses_subscription_only(tmp_path, monkeypatch, meter):
     else:
         with pytest.raises(RuntimeError):
             lab_peers._review("claude-plan", "study", tmp_path, {})
+
+
+def test_google_research_uses_only_neon():
+    import lab_cycle
+    import lab_neon
+
+    assert lab_neon.MODEL == "gemini-4-neon-xhigh"
+    assert council.MODELS == {"google": "gemini-4-neon-high"}
+    assert all("Neon" in lab_cycle.ROSTER[role]["model"] for role in ("experiment", "google"))

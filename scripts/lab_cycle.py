@@ -27,7 +27,7 @@ BRANCH = "codex/research-loop"
 LEDGERS = ("lab/results.jsonl", "lab/decisions.jsonl")
 FUNDED = ("extend", "redirect", "repair")
 ROSTER = {
-    "google": {"title": "Alternative hypothesis", "model": "Gemini 4 Hydrogen · High"},
+    "google": {"title": "Alternative hypothesis", "model": "Gemini 4 Neon · High"},
     "experiment": {"title": "Experimenter", "model": "Neon 4 · Extra High"},
     "claude": {"title": "Methods reviewer", "model": "Opus 5.5 · Extra High"},
     "audit": {"title": "Evidence auditor", "model": "Opus 5.5 · Extra High"},
