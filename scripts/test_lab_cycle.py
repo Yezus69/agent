@@ -292,8 +292,8 @@ def test_cycle(tmp_path, monkeypatch, verdict):
         assert list(sealed["source"]) == ["scripts/experiment.py"]
         events = [json.loads(line) for line in (cycle / "events.jsonl").read_text().splitlines()]
         assert all(set(row) == {"at", "role", "status"} and row["at"] > 0 for row in events)
-        assert len(events) == 8
-        for role in ["claude", *roles]:
+        assert len(events) == 10
+        for role in ["claude", "google", *roles]:
             statuses = [row["status"] for row in events if row["role"] == role]
             assert statuses == ["running", "skipped" if role == "claude" else "completed"]
 
@@ -390,3 +390,59 @@ def test_google_reserve_skips_entire_cycle(monkeypatch, tmp_path):
     lab.tick()
     assert json.loads((tmp_path / "status.json").read_text())["reason"] == "Neon allowance reserve"
     assert not list(tmp_path.glob("cycle-*"))
+
+
+def test_redirect_binds_exact_hold_and_new_question(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    folder = tmp_path / "cycle-test"
+    folder.mkdir()
+    latest = folder / "state.json"
+    old = dict(stage="hold", commit="old", folder=str(folder))
+    lab.save(latest, old)
+    (folder / "audit.md").write_text("HOLD")
+    assert lab.reviewed_redirect(latest, old) is None
+    (tmp_path / "redirects").mkdir()
+    record = tmp_path / "redirects/cycle-test.json"
+    lab.save(
+        record,
+        dict(
+            state=lab.digest_file(latest),
+            audit=lab.digest_file(folder / "audit.md"),
+            integration="base",
+            redirect="new",
+            reason="audited distinct question",
+        ),
+    )
+    monkeypatch.setattr(lab, "git", lambda *a: {"HEAD": "new", "HEAD^": "base", "old": "old"}[a[-1]])
+
+    def check(state):
+        assert state["commit"] == "base" and state["stage"] == "hold"
+        return "new"
+
+    monkeypatch.setattr(lab, "admission", check)
+    assert lab.reviewed_redirect(latest, old) == "new"
+    assert json.loads(latest.read_text()) == old
+    (folder / "audit.md").write_text("changed")
+    with pytest.raises(RuntimeError, match="audit changed"):
+        lab.reviewed_redirect(latest, old)
+    latest.write_text("{}")
+    with pytest.raises(RuntimeError, match="review mismatch"):
+        lab.reviewed_redirect(latest, old)
+
+
+def test_plan_request_never_releases_long_audit_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    monkeypatch.setattr(lab, "WORK", tmp_path)
+    (tmp_path / "AGENTS.md").write_text("brief")
+    (tmp_path / "CLAUDE_HOLD").touch()
+    (tmp_path / "CLAUDE_PLAN_REVIEW").touch()
+
+    def failure(provider, prompt, usage):
+        assert provider == "claude-plan"
+        raise RuntimeError("Claude overage protection unverified")
+
+    monkeypatch.setattr(lab, "review", failure)
+    assert lab.advise(tmp_path, "claude", "memo").startswith("skipped")
+    assert (tmp_path / "CLAUDE_REVIEW_HOLD").exists() and (tmp_path / "CLAUDE_HOLD").exists()
+    monkeypatch.setattr(lab, "review", lambda *_: pytest.fail("retried after billing signal"))
+    assert lab.advise(tmp_path, "claude", "memo").startswith("skipped")

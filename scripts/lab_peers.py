@@ -1,8 +1,10 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from lab_stream import IDLE_SECONDS
@@ -10,8 +12,76 @@ from lab_stream import IDLE_SECONDS
 MODEL = "claude-opus-5-5"
 
 
+def reserve(screen):
+    text = re.sub(r"\x1b\[[?\d;:]*[a-zA-Z]", "", screen)
+    rates = {}
+    for period, label in (("week", r"week \(all models\)"), ("session", "session")):
+        header = rf"Current {label}\s+"
+        if period == "session" and not re.search(header, text, re.I):
+            continue
+        matches = re.findall(header + r"(\d+)% used\s+Resets", text, re.I)
+        if not matches:
+            raise RuntimeError("Claude usage window unavailable")
+        rates[period] = max(map(int, matches))
+    if (
+        "Usage tab" not in text
+        or "Usage credits" not in text
+        or re.search(r"now using credits|using extra usage|failed to (load|refresh)|usage limit reached", text, re.I)
+    ):
+        raise RuntimeError("Claude usage screen unavailable")
+    if max(rates.values()) >= 75:
+        raise RuntimeError("Claude subscription reserve")
+    return rates
+
+
+def allowance(binary, env):
+    # /usage is a local CLI command. Never persist the surrounding terminal contents.
+    try:
+        import pexpect
+
+        cli = pexpect.spawn(
+            str(binary),
+            [
+                "--safe-mode",
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--permission-mode",
+                "dontAsk",
+                "--permission-prompts",
+                "none",
+                "--ax-screen-reader",
+                "--model",
+                MODEL,
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=dict(env, TERM="xterm-256color"),
+            encoding="utf-8",
+            dimensions=(80, 132),
+            timeout=15,
+        )
+        try:
+            cli.expect("don.t ask on")
+            time.sleep(0.5)
+            cli.send("/usage\r")
+            screen = ""
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                try:
+                    screen += cli.read_nonblocking(8192, timeout=1)
+                except pexpect.TIMEOUT:
+                    if "Usage credits" in screen:
+                        break
+        finally:
+            cli.close(force=True)
+    except Exception:
+        raise RuntimeError("Claude subscription preflight unavailable") from None
+    return reserve(screen)
+
+
 def review(provider: str, prompt: str, usage: dict) -> str:
-    if provider != "claude" or not prompt.strip():
+    if provider not in ("claude", "claude-plan") or not prompt.strip():
         raise RuntimeError("Invalid reviewer or empty prompt")
     try:
         with tempfile.TemporaryDirectory() as directory:
@@ -28,7 +98,13 @@ def _review(provider, prompt, directory, usage):
     model = MODEL
     binary = Path.home() / ".local/bin/claude"
     env = {k: os.environ[k] for k in ("HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
-    env.update(PATH=f"{binary.parent}:/usr/bin:/bin", LANG="C.UTF-8")
+    env.update(
+        PATH=f"{binary.parent}:/usr/bin:/bin",
+        LANG="C.UTF-8",
+        CLAUDE_CODE_DISABLE_FAST_MODE="1",
+        DISABLE_AUTOUPDATER="1",
+        DISABLE_TELEMETRY="1",
+    )
 
     def run(*args, data=""):
         proc = subprocess.run(
@@ -55,6 +131,10 @@ def _review(provider, prompt, directory, usage):
         and auth.get("subscriptionType") in ("max", "ultra")
     ):
         raise RuntimeError("Claude Max subscription login required")
+    guarded = provider == "claude-plan"
+    info = {"provider": provider, "model": model, "subscription": auth["subscriptionType"]}
+    if guarded:
+        info["used_percent"] = allowance(binary, env)
     raw = run(
         *flags,
         "--strict-mcp-config",
@@ -69,7 +149,7 @@ def _review(provider, prompt, directory, usage):
         "--model",
         model,
         "--effort",
-        "xhigh",
+        "high" if guarded else "xhigh",
         "--max-turns",
         "1",
         "--max-budget-usd",
@@ -82,7 +162,6 @@ def _review(provider, prompt, directory, usage):
     )
 
     result = {}
-    info = {"provider": provider, "model": model}
     for line in raw.splitlines():
         event = json.loads(line)
         kind = event.get("type")
@@ -91,7 +170,12 @@ def _review(provider, prompt, directory, usage):
             for key in ("status", "isUsingOverage", "utilization", "rateLimitType", "overageStatus", "resetsAt"):
                 if key in limit:
                     info[key] = limit[key]
-            if limit.get("isUsingOverage") is not False or limit.get("overageStatus") != "rejected":
+            if limit.get("isUsingOverage") is not False:
+                raise RuntimeError("Claude overage protection unverified")
+            if guarded:
+                if limit.get("status") != "allowed" or limit.get("rateLimitType") not in ("seven_day", "five_hour"):
+                    raise RuntimeError("Claude usage could not be verified")
+            elif limit.get("overageStatus") != "rejected":
                 raise RuntimeError("Claude overage protection unverified")
         if kind in ("tool_use", "tool_call", "tool_result", "error"):
             raise RuntimeError(f"{provider} tool request or error")
@@ -104,6 +188,8 @@ def _review(provider, prompt, directory, usage):
     if not success or result.get("is_error") or not isinstance(reply, str) or not reply.strip():
         raise RuntimeError(f"{provider} did not complete review")
     if info.get("isUsingOverage") is not False or result.get("num_turns") != 1:
+        raise RuntimeError("Claude usage could not be verified")
+    if guarded and set(result.get("modelUsage", {})) != {model}:
         raise RuntimeError("Claude usage could not be verified")
     info.update({k: v for k, v in result.get("usage", {}).items() if k.endswith("_tokens") and type(v) is int})
     usage.update(info)
