@@ -364,6 +364,37 @@ def briefing():
     return [] if root.is_symlink() else gallery(root / "evidence")
 
 
+@lru_cache(maxsize=1)
+def research_teams(period):
+    import lab_shift as shift
+
+    if not (LAB / "briefing/teams").is_file() or shift.BASE.resolve() != shift.BASE:
+        return None
+    teams = shift.roster()
+    reviews = []
+    for i in range(7):
+        folder = shift.BASE / (f"check{i}" if i else "kickoff")
+        if folder.is_symlink():
+            continue
+        note = public(read(folder / "review.md", 2500))
+        if note:
+            reviews.append(
+                dict(
+                    number=i,
+                    body=note,
+                    model=data(folder / "lead.usage.json").get("model", ""),
+                    time=stamp(folder / "review.md"),
+                )
+            )
+    next_at = next((t for t in shift.SLOTS if t > time.time()), None)
+    if (
+        external(["systemctl", "--user", "is-active", "agent-family-review.timer"]) != "active"
+        or (shift.BASE / "STOP").exists()
+    ):
+        next_at = None
+    return dict(teams=teams, reviews=reviews, next=next_at)
+
+
 def practice_status():
     """Read only counts from the explicitly selected independent training run."""
     board = LAB / "briefing"
@@ -593,6 +624,7 @@ def snapshot(which=None):
         program_time=stamp(LAB / "program.md") if current else 0,
         briefing=briefing() if current else [],
         practice=practice_status() if current else None,
+        research=research_teams(int(time.time() // 15)) if current else None,
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),

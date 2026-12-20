@@ -234,6 +234,25 @@ function openBriefing(index){
   mediaItems=state.briefing.map(m=>({...m,link:'/briefing/'+m.id}));
   openMedia(index,true);
 }
+function research(){
+  const r=state.research;
+  $('research').hidden=!r;
+  if(!r)return;
+  text('researchTime',r.next?'Next lead check · '+date(r.next,true):'No further checks scheduled');
+  $('researchTeams').replaceChildren(...r.teams.map(t=>{
+    const title=t.title+' · Neon';
+    const review=btn('workgroup','',()=>article(title,t.finding||t.update));
+    const top=el('div','identity');
+    top.append(el('strong','',t.title),el('span','tag '+(t.status==='running'?'running':t.status==='finished'?'completed':'failed'),t.status));
+    review.append(top,label('Neon · '+t.commands+' commands · '+t.images+' image checks'),
+      el('p','',plain(t.finding||t.update||'Opening the experiment.')));
+    return review;
+  }));
+  $('researchReviews').replaceChildren(...r.reviews.slice().reverse().map(t=>{
+    const title=(t.number?'Check '+t.number+' of 6':'Kickoff')+' · '+(t.model||'Lead')+' · '+date(t.time,true);
+    return btn('link',title+' ↗',()=>article(title,t.body));
+  }));
+}
 function practice(){
   const p=state.practice;
   $('practice').hidden=!p;
@@ -356,6 +375,7 @@ function render(){
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
   const program=$('program');
+  research();
   practice();
   highlights();
   program.hidden=!state.program;

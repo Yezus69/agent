@@ -138,3 +138,12 @@ th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:
 #practiceNote{border-top:1px solid var(--line);padding:10px 19px}
 #main>.heading{padding-top:22px}
 #main>#program:first-of-type{margin-top:15px}
+#research{margin-top:22px}
+#research .panelhead,#researchReviews{display:flex;flex-wrap:wrap;gap:10px}
+#researchTeams{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,315px),1fr))}
+.workgroup{border:1px solid var(--line);padding:14px 18px;min-width:0}
+.workgroup:hover{background:var(--soft)}
+.workgroup .identity{gap:10px;flex-wrap:wrap}
+.workgroup p{font-size:13px;line-height:1.5;height:3em;margin-top:8px;color:var(--muted);overflow:hidden;overflow-wrap:anywhere}
+#researchReviews{padding:12px 18px}
+#researchReviews button{white-space:normal}
