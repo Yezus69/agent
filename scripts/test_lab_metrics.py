@@ -67,3 +67,109 @@ def test_recorded_zero_is_distinct_from_unknown(tmp_path):
     put(tmp_path / "verified.json", starts=0, simulated_body_hours=0, paced_body_hours=0, archived=20)
     metrics = read_metrics(tmp_path)
     assert metrics["body_hours"] == 0 and metrics["archive_only"] == 20
+
+
+def practice(path, n=6):
+    put(path / "config.json", stage=path.name, paced=False, seeds=list(range(n)), ticks=3600)
+    put(path / "costs.json", stage=path.name, paced=False, starts=n, launched=n, booted=n, completed=3600, hours=n / 10)
+
+
+def paired(path, n=6, done=3600, requests=3600):
+    put(path / "config.json", seeds=list(range(n)), ticks=3600, live_history=False)
+    put(path / "fleet.json", tick_hz=10, decisions=n * requests, late_decisions=int(done < requests))
+    put(
+        path / "costs.json",
+        starts=n,
+        completed=done,
+        hours=n * done / 36000,
+        reply_ticks=done,
+        reply_frames=n * done,
+        requested_ticks=requests,
+        requested_pads=n * requests,
+        sent_ticks=requests,
+        sent_pads=n * requests,
+    )
+
+
+def test_activity_replay_and_trial_integrity_are_separate(tmp_path):
+    for i in range(12):
+        path = tmp_path / f"practice_b{i + 1:02}"
+        practice(path)
+        put(
+            path / "verified.json",
+            stage=path.name,
+            replay_mismatches=0,
+            wire_mismatches=0,
+            checked_sends=21600,
+            checked_replies=21600,
+        )
+    for stage in ("exam_target", "exam_ret"):
+        for i in range(4):
+            path = tmp_path / f"{stage}_{i}"
+            paired(path)
+            put(path / "verified.json", stage=path.name, replay_mismatches=0, ticks=3600, slots=6)
+    for name in ("rehearsals/attempt_001", "fixture_run", "source", "archive"):
+        paired(tmp_path / name / "exam_target_0")
+        practice(tmp_path / name / "practice_b01")
+    put(tmp_path / "score/results.json", clauses={"integrity_clean": False})
+    m = read_metrics(tmp_path)
+    for stage, n in (("screen", 72), ("frozen", 24), ("retention", 24)):
+        r = m[stage]
+        assert r["planned"] == r["launched"] == r["completed"] == r["verified"] == n
+    assert m["body_hours"] == 12
+    assert any("integrity" in s for s in m["warnings"])
+    assert sum(s.endswith("costs.json") for s in m["sources"]) == 20
+
+
+def test_interrupted_paired_exam_and_unlaunched_locked_blocks(tmp_path):
+    import hashlib
+
+    stages = {"round_1_W": 4, "exam_target_0": 7, "exam_target_1": 7, "exam_ret_blank": 9}
+    put(
+        tmp_path / "blocks.json",
+        blocks={name: [dict(stage=name, seed_id=i) for i in range(n)] for name, n in stages.items()},
+    )
+    fingerprint = hashlib.sha256((tmp_path / "blocks.json").read_bytes()).hexdigest()
+    put(tmp_path / "inputs.sha256", **{"blocks.json": {"sha256": fingerprint}})
+    practice(tmp_path / "round_1_W", n=4)
+    paired(tmp_path / "exam_target_0", n=7, done=278, requests=279)
+    put(tmp_path / "exam_target_1/config.json", seeds=list(range(7)), ticks=3600, live_history=False)
+    m = read_metrics(tmp_path)
+    assert m["body_hours"] == pytest.approx(0.4 + 7 * 278 / 36000)
+    assert m["screen"]["verified"] is None
+    assert m["frozen"]["planned"] == 14 and m["frozen"]["launched"] == 7
+    assert m["frozen"]["completed"] == 0
+    assert m["retention"]["planned"] == 9 and m["retention"]["launched"] is None
+    assert any("Incomplete" in w for w in m["warnings"])
+    put(tmp_path / "inputs.sha256", **{"blocks.json": {"sha256": "bad"}})
+    assert read_metrics(tmp_path)["retention"]["planned"] is None
+
+
+def test_no_double_count_or_synthetic_activity(tmp_path):
+    practice(tmp_path / "calib", n=4)
+    put(tmp_path / "calib/costs.json", starts=4, completed=0, hours=0, launch=1797599933.2)
+    paired(tmp_path / "exam_0")
+    put(tmp_path / "exam_0/fleet.json", decisions=100, tick_hz=10)
+    practice(tmp_path / "practice_b02")
+    put(tmp_path / "practice_b02/verified.json", replay_mismatches=1, slots=6, ticks=3600)
+    m = read_metrics(tmp_path)
+    assert m["screen"]["launched"] == 10 and m["screen"]["completed"] == 6
+    assert m["screen"]["verified"] is None
+    assert m["frozen"]["launched"] is None
+    assert m["body_hours"] == 0.6 and m["warnings"]
+
+
+def test_local_vlm_logs_and_symlinked_ancestors(tmp_path):
+    root = tmp_path / "run/evidence"
+    for path in (root / "learner_state/vlm_logs/practice_b01", root / "rehearsals/vlm_logs/practice_b01"):
+        put(path / "call.request.json", call_name="call", model="local", snapshot="private", device="cpu")
+        put(path / "call.answer.json", call_name="call", model="local", text="private")
+    practice(root / "practice_b01")
+    (root / "practice_b02").symlink_to(root / "practice_b01")
+    (root / "practice_b01/verified.json").symlink_to(root / "practice_b01/costs.json")
+    (tmp_path / "alias").symlink_to(tmp_path / "run")
+    m = read_metrics(root)
+    assert m["local_calls"] == m["local_answers"] == 1
+    assert m["body_hours"] == 0.6
+    assert "private" not in json.dumps(m)
+    assert read_metrics(tmp_path / "alias/evidence")["body_hours"] is None

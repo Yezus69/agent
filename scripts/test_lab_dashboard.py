@@ -139,3 +139,33 @@ def test_core_usage_counts_threads_once():
     assert dashboard.utilization(before, after, [0]) == 0
     assert dashboard.utilization(before, before, [0]) is None
     assert dashboard.utilization({0: (0, 0)}, {0: (25600, 25599)}, [0]) == 0.0039
+
+
+def test_review_progress_is_safe_and_condensed(study):
+    (study / "review-02.md").write_text("Count misses too. token=internal")
+    (study / "prelock.md").write_text("Reviewed draft")
+    (study / "review-01.md").symlink_to(study / "state.json")
+    (study / "review-copy.md").write_text("unpublished")
+    command = {"id": 1, "type": "mcp_tool_call", "server": "lab", "tool": "command", "arguments": "unpublished"}
+    trace = study / "experiment.jsonl"
+    trace.write_text(json.dumps({"item": command, "type": "item.started"}) + "\n")
+    assert dashboard.snapshot()["roles"]["experiment"]["commands"] == 1
+    with trace.open("a") as output:
+        for _ in range(2):
+            print(json.dumps({"item": command, "type": "item.completed"}), file=output)
+    status = dashboard.snapshot()
+    role = status["roles"]["experiment"]
+    assert role["completed_commands"] == 1 and role["commands"] == 0
+    assert {r["name"] for r in status["lead_reviews"]} == {"prelock.md", "review-02.md"}
+    assert "unpublished" not in str(status) and "internal" not in str(status)
+    times = [r["time"] for r in status["lead_reviews"]]
+    assert times == sorted(times)
+
+
+def test_hold_shows_last_activity_time(study):
+    path = study / "state.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"stage": "hold"}))
+    events = study / "events.jsonl"
+    events.write_text('{"role":"experiment","status":"failed","at":45}\n')
+    status = dashboard.snapshot()
+    assert status["updated"] == status["history"][0]["updated"] == events.stat().st_mtime

@@ -33,7 +33,7 @@ const modelOf=id=>state.roles[id].model??roles[id][1];
 const byline=id=>titleOf(id)+' · '+modelOf(id);
 const stages=['peer review','experiment','audit','director','validation','complete'];
 const labels=['Peer review','Experiment','Audit','Direction','Commit'];
-let state=null, tab='activity', selected='', received=0, serial=0, lastMedia='', mediaIndex=0;
+let state=null, tab='activity', selected='', received=0, lastMedia='', mediaIndex=0;
 const now=()=>state?state.now+(Date.now()-received)/1000:Date.now()/1000;
 const modal=$('detail');
 function close(){modal.close();$('content').replaceChildren()}
@@ -41,6 +41,7 @@ modal.querySelector('.close').onclick=close;
 modal.addEventListener('click',e=>{if(e.target===modal)close()});
 modal.onclose=()=>{if(!modal.open)$('content').replaceChildren()};
 function popup(title,wide=false){
+  delete modal.dataset.role;
   modal.classList.toggle('wide',wide);
   text('subject',title);
   $('content').replaceChildren();
@@ -81,12 +82,20 @@ function paragraph(root,t){
   }
 }
 function article(title,t){paragraph(popup(title),t||'No record yet.')}
+function workCounts(a){
+  const completed=a.completed_commands||0;
+  return [
+    completed&&completed+' command'+(completed===1?'':'s')+' completed',
+    a.commands&&a.commands+' command'+(a.commands===1?'':'s')+' running',
+    a.images&&a.images+' image request'+(a.images===1?'':'s')
+  ].filter(Boolean).join(' · ');
+}
 function roleInfo(id){
   const agent=state.roles[id], root=popup(titleOf(id));
+  modal.dataset.role=id;
   root.append(el('h3','',modelOf(id)+' · '+agent.status));
   if(agent.note)root.append(el('p','muted',agent.note==='bootstrap'?'Review completed in the setup session.':agent.note));
-  if(agent.commands)root.append(el('p','muted','A supervised command is running.'));
-  if(agent.images)root.append(el('p','muted',agent.images+' image inspection requests'));
+  if(workCounts(agent))root.append(el('p','muted',workCounts(agent)));
   if(agent.last)root.append(el('p','muted','Latest record · '+date(agent.last,true)));
   if(agent.output)paragraph(root,agent.output);
   if(agent.updates.length){
@@ -117,25 +126,35 @@ function team(){
     return b;
   }));
 }
+function excerpt(msg,limit){
+  const t=plain(msg).trim().replace(/^#+ /gm,'');
+  return t.length>limit?t.slice(0,limit).replace(/\s+\S*$/,'')+'…':t;
+}
+function reviewTitle(note){
+  return 'Research lead · '+note.name.replace(/\.md$/,'').replace(/^prelock$/,'Before protocol lock').replace(/^review-/,'Review ');
+}
 function feed(){
-  const log=[];
-  if(state.roles.director&&state.finding?.summary)log.push(['director',state.finding.summary,state.finding.id]);
-  for(const id of ['director','audit','experiment','claude','google']){
-    const a=state.roles[id];
-    if(!a)continue;
-    if(a.output)log.push([id,a.output.replace(/^(CONTINUE|HOLD|ACCEPT|INCONCLUSIVE)\s*\n/,''),'Record']);
-    for(const msg of [...a.updates].reverse())log.push([id,msg,'Update']);
+  const notes=state.lead_reviews||[],note=notes[notes.length-1],lead=$('lead');
+  lead.hidden=!note;
+  if(note){
+    lead.replaceChildren(label('Research lead · '+date(note.time,true)+' ↗'),el('span','',excerpt(note.body,180)));
+    lead.onclick=()=>article(reviewTitle(note),note.body);
   }
+  const log=Object.entries(state.roles).filter(([,a])=>a.last||a.output||a.updates.length||a.status==='running');
+  log.sort(([,a],[,b])=>b.last-a.last);
   const list=$('feed');
   const offset=list.scrollTop;
-  list.replaceChildren(...log.map(([id,msg,kind],i)=>{
+  list.replaceChildren(...log.map(([id,a])=>{
     const row=el('div','update');
     const who=el('div','identity');
-    who.append(btn('',titleOf(id),()=>roleInfo(id)),el('span','eyebrow',i===0&&!kind.startsWith('R')?'Latest':kind));
-    const compact=plain(msg).trim().replace(/^#+ /gm,'');
-    const p=el('p','',compact.length>350?compact.slice(0,350).replace(/\s+\S*$/,'')+'…':compact);
-    row.append(who,p);
-    if(compact.length>350) row.append(btn('link','Full update ↗',()=>article(byline(id)+' · '+kind,msg)));
+    who.append(btn('',titleOf(id)+' ↗',()=>roleInfo(id)),label(a.last?date(a.last):a.status));
+    row.append(who);
+    const counts=workCounts(a);
+    if(counts)row.append(el('div','work',counts));
+    const msg=a.output||a.updates[a.updates.length-1];
+    if(msg)row.append(el('p','',excerpt(msg,350)));
+    else row.append(el('p','muted',a.status==='running'?'Active · Awaiting a public update':a.note||a.status));
+    if(a.updates.length>1||a.output||msg?.length>350)row.append(btn('link','All updates ↗',()=>roleInfo(id)));
     return row;
   }));
   if(!log.length)list.append(el('div','quiet','Awaiting the first public update.'));
@@ -150,10 +169,16 @@ function gameplayGain(c){
 }
 function summary(){
   const m=state.metrics;
-  const items=[['screen','Screening'],['omission','Omission'],['frozen','Frozen exams'],['retention','Retention']];
+  const items=[['screen','Practice / screening'],['omission','Omission'],['frozen','Frozen exams'],['retention','Retention']];
+  const preparing=state.active&&['peer review','experiment'].includes(state.stage)&&m.body_hours==null
+    && !items.some(([k])=>m[k]?.launched);
+  $('phase').hidden=!preparing;
+  if(preparing)text('phase',state.protocol==='missing'?'Preparing the study · No launches recorded':
+    state.protocol==='matched'?'Protocol verified · No launches recorded':'No launches recorded');
   const rows=items.map(([k,title])=>{
     const r=m[k];
-    return pair(title,r.completed!=null?r.completed+' / '+r.planned:r.planned!=null?r.planned+' planned':'Unreported',r.completed>0?'ok':'')
+    const amount=r.completed!=null?r.completed+' / '+(r.planned??'—'):r.planned!=null?r.planned+' planned':'Unreported';
+    return pair(title,amount+(r.verified!=null?' · '+r.verified+' replay checked':''),r.completed>0?'ok':'');
   });
   if(m.archive_only!=null){rows.splice(0,rows.length,pair('Archived attempts',m.archive_only),pair('New launches','0'));}
   rows.push(pair('Body-hours',m.body_hours==null?'Unreported':m.body_hours.toFixed(2)+' / 12.8'),
@@ -190,12 +215,14 @@ function summary(){
 }
 function url(m){return '/media/'+state.id+'/'+m.id}
 function file(m,i){
-  const b=btn('file','',()=>openMedia(i)),img=el(m.video?'video':'img');
-  if(m.video){img.preload='metadata';img.muted=true}else{img.loading='lazy';img.alt=m.name}
-  img.src=url(m);
+  const b=btn('file','',()=>openMedia(i));
+  if(m.video)b.append(el('span','film','▶  Play video · '+(m.size/1048576).toFixed(1)+' MB'));
+  else{
+    const img=el('img');img.loading='lazy';img.alt=m.name;img.src=url(m);b.append(img);
+  }
   const tag=el('div','tilelabel');
-  tag.append(el('span','',(m.video?'▶ ':'')+m.name),el('span','open','View ↗'));
-  b.append(img,tag);return b;
+  tag.append(el('span','',m.name),el('span','open','View ↗'));
+  b.append(tag);return b;
 }
 let mediaItems=[];
 function openMedia(i,keep=false){
@@ -219,7 +246,8 @@ document.addEventListener('keydown',e=>{
 });
 function records(){
   const docs=[
-    ['Assignment',state.brief],['Locked protocol',state.plan],
+    ['Assignment',state.brief],...(state.lead_reviews||[]).map(note=>[reviewTitle(note),note.body]),
+    ['Locked protocol',state.plan],
     ['Experiment report',state.report]
   ];
   const legacy={audit:'Independent audit',director:'Director’s decision',google:'Neon critique',claude:'Opus critique'};
@@ -247,6 +275,7 @@ function records(){
 
 }
 function gallery(){
+  if(tab!=='evidence'||!state?.id){$('gallery').replaceChildren();return}
   $('gallery').replaceChildren(...state.media.flatMap((m,i)=>m.video||!$('films').checked?[file(m,i)]:[]));
   if(!$('gallery').childElementCount)$('gallery').append(el('div','quiet','No matching evidence yet.'));
 }
@@ -267,7 +296,8 @@ function history(){
 function clock(){
   text('clock',date(now()));
   if(!state?.id||!$('offline').hidden)return;
-  text('elapsed',duration(Math.max(0,Math.floor((state.active?now():state.updated)-state.start))));
+  const end=state.stage==='hold'?Math.max(state.updated,state.last):state.updated;
+  text('elapsed',duration(Math.max(0,Math.floor((state.active?now():end)-state.start))));
   text('freshness',since(state.last));
 }
 function render(){
@@ -290,6 +320,13 @@ function render(){
   }));
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
+  const program=$('program');
+  program.hidden=!state.program;
+  if(state.program){
+    const title=state.program.split('\n')[0].replace(/^#+ /,'');
+    program.replaceChildren(el('strong','',title),label('Research lead · '+date(state.program_time,true)+' ↗'));
+    program.onclick=()=>article('Research program',state.program);
+  }
   const banner=$('outcome');
   banner.hidden=true;
   const latest=state.finding?.summary||state.roles.audit?.output||state.roles.experiment?.output;
@@ -312,44 +349,51 @@ function render(){
 function changeTab(name){
   tab=name;
   for(const t of ['activity','evidence','history'])$(t).hidden=t!==tab;
+  gallery();
   document.querySelectorAll('nav button').forEach(b=>{b.classList.toggle('on',b.dataset.tab===tab);b.setAttribute('aria-pressed',b.dataset.tab===tab)});
 }
-let busy=false;
+let latestRequest,hostRequest;
 async function load(){
-  busy=true;
-  const id=++serial;
+  latestRequest?.abort();
+  const request=latestRequest=new AbortController();
+  const timer=setTimeout(()=>request.abort(),15000);
   try {
-    const response=await fetch('/api'+(selected?'/'+selected:''),{cache:'no-store',signal:AbortSignal.timeout(15000)});
+    const response=await fetch('/api'+(selected?'/'+selected:''),{cache:'no-store',signal:request.signal});
     if(!response.ok)throw new Error('Status unavailable');
-    const next=await response.json();if(id!==serial)return;
+    const next=await response.json();if(request!==latestRequest)return;
     received=Date.now();
     if(state?.id&&state.id!==next.id){
       if(modal.open)close();
       $('feed').scrollTop=0;
+    }
+    const role=modal.dataset.role;
+    if(modal.open&&role&&next.roles?.[role]&&JSON.stringify(state.roles[role])!==JSON.stringify(next.roles[role])){
+      const offset=modal.scrollTop;
+      state=next;roleInfo(role);modal.scrollTop=offset;
     }
     state=next;render();
     $('offline').hidden=true;const held=state.stage==='hold'||state.service.paused||state.service.active==='failed';
     text('live',state.current===false?'Archive':held?'Attention':state.active?'Live':state.stage==='complete'?'Between cycles':'Connected');
     $('live').className=held?'':'ok';
   }catch(e){
-    if(id!==serial)return;
+    if(request!==latestRequest)return;
     text('live','Offline');$('live').className='';$('offline').hidden=false;
     text('offline','Cannot refresh the research record. '+(received?'Last connection at '+date(state.now)+'.':'Retrying automatically.'));
     console.error(e);
-  }finally{if(id===serial)busy=false}
+  }finally{clearTimeout(timer);if(request===latestRequest)latestRequest=null}
 }
 function selectCycle(id){
   selected=id===state.history[0].id?'':id;
   changeTab('activity');load();window.scrollTo(0,0);
 }
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>changeTab(b.dataset.tab));
-$('refresh').onclick=load;
+$('refresh').onclick=refresh;
 $('back').onclick=()=>selectCycle(state.history[0].id);
 $('brief').onclick=()=>article('Assignment · '+state.decision,state.brief);
 $('allfiles').onclick=()=>changeTab('evidence');
 $('review').onclick=()=>changeTab('evidence');
 $('costs').onclick=()=>article('Recorded trial sources',[
-  'Only completed launch records contribute to body-hours. Unreported does not mean zero. The per-cycle ceiling is 12.8 body-hours.',
+  'Body-hours include recorded partial attempts. Unreported counts are unknown. The runner checks delivery. Independent audit and gameplay gains are separate. The per-cycle ceiling is 12.8 body-hours.',
   ...Object.values(state.metrics).flatMap(v=>v?.sources||[]),...state.metrics.sources,
   'OpenAI weekly allowance used at the latest cycle check · '+(state.allowance.used??'unknown')+'%',
   ...(state.gemini?.weekly!=null ? ['Gemini allowance remaining at start · '+Math.round(100*state.gemini.weekly)+'% weekly, '+Math.round(100*state.gemini['5h'])+'% five-hour'] : []),
@@ -366,18 +410,17 @@ Check real-time play at 10 Hz or faster with fresh starts, a frozen baseline and
 # Transfer to physical work
 
 Test whether game experience reduces the cost of learning a new physical task, with the same robot priors, task and safety limits. Physical work is force integrated along displacement. Measure task-relevant work, success, energy, time, recovery and interventions separately. Transfer to a real humanoid remains unproven.`);
-changeTab(tab);load();
-setInterval(clock,1000);
-setInterval(()=>{if(!document.hidden&&!busy)load()},8000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy){load();host()}});
-let pollingHost=false, chosenCore=null;
+let chosenCore=null;
 async function host(){
-  if(pollingHost||document.hidden)return;
-  pollingHost=true;
+  if(document.hidden||tab!=='activity')return;
+  hostRequest?.abort();
+  const request=hostRequest=new AbortController();
+  const timer=setTimeout(()=>request.abort(),5000);
   try{
-    const response=await fetch('/host',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+    const response=await fetch('/host',{cache:'no-store',signal:request.signal});
     if(!response.ok)throw new Error('host offline');
     const data=await response.json(),root=$('host');
+    if(request!==hostRequest)return;
     const percent=n=>n==null?'Sampling…':n===0?'0%':n<0.001?'<0.001%':n.toFixed(n<0.1?3:n<1?2:1)+'%';
     const gib=b=>(b/1073741824).toFixed(1);
     const memory=data.total-data.available;
@@ -425,7 +468,18 @@ async function host(){
     $('ramInfo').replaceChildren(pair('RAM',gib(memory)+' / '+gib(data.total)+' GiB'),meter);
     update();
   }catch{
-    $('host').replaceChildren(el('div','quiet','CPU and memory unavailable'));
-  }finally{pollingHost=false}
+    if(request===hostRequest)$('host').replaceChildren(el('div','quiet','CPU and memory unavailable'));
+  }finally{clearTimeout(timer);if(request===hostRequest)hostRequest=null}
 }
-host();setInterval(host,2000);
+function refresh(){
+  if(document.hidden)return;
+  load();host();
+}
+changeTab(tab);refresh();
+setInterval(clock,1000);
+setInterval(()=>{if(!document.hidden&&!latestRequest)load()},8000);
+setInterval(()=>{if(!hostRequest)host()},2000);
+document.addEventListener('visibilitychange',refresh);
+window.addEventListener('online',refresh);
+window.addEventListener('pageshow',e=>{if(e.persisted)refresh()});
+window.addEventListener('focus',()=>{if(Date.now()-received>15000)refresh()});

@@ -78,6 +78,7 @@ class Feed:
         self.messages = deque(maxlen=60)
         self.images = set()
         self.pending = set()
+        self.completed = set()
 
     def poll(self, path):
         if not path.is_file() or path.is_symlink():
@@ -100,7 +101,7 @@ class Feed:
                     self.offset = f.tell()
                     continue
                 self.offset = f.tell()
-                if b"item." not in line[:100]:
+                if b"item." not in line:
                     continue
                 try:
                     e = json.loads(line)
@@ -113,10 +114,12 @@ class Feed:
                 if it.get("type") == "mcp_tool_call" and it.get("server") == "lab":
                     if it.get("tool") == "image":
                         self.images.add(it["id"])
-                    elif done:
-                        self.pending.discard(it["id"])
                     elif it.get("tool") == "command":
-                        self.pending.add(it["id"])
+                        if done:
+                            self.pending.discard(it["id"])
+                            self.completed.add(it["id"])
+                        else:
+                            self.pending.add(it["id"])
 
 
 @lru_cache(maxsize=24)
@@ -166,6 +169,7 @@ def progress(folder, state, running):
             updates=list(log.messages),
             last=max(stamp(trace), stamp(path), event.get("at", 0)),
             commands=len(log.pending) if phase == "running" else 0,
+            completed_commands=len(log.completed),
             images=len(log.images),
             usage=data(folder / f"{name}.usage.json").get("output_tokens"),
         )
@@ -173,6 +177,15 @@ def progress(folder, state, running):
             for key in ("title", "model"):
                 roles[name][key] = public(str(roster[name][key]))[:160]
     return roles
+
+
+def lead_reviews(folder):
+    notes = []
+    for p in [folder / "prelock.md", *folder.glob("review-[0-9][0-9].md")]:
+        body = public(read(p, 8000))
+        if body:
+            notes.append(dict(name=p.name, body=body, time=stamp(p)))
+    return sorted(notes, key=lambda x: (x["time"], x["name"]))
 
 
 def service():
@@ -363,6 +376,8 @@ def index():
         s = data(d / "state.json")
         if s.get("start"):
             keys = ("start", "stage", "assignment", "audit", "gain", "funding", "commit", "updated")
+            if s.get("stage") == "hold":
+                s["updated"] = max(s.get("updated", s["start"]), stamp(d / "events.jsonl"))
             result.append(dict(id=d.name, **{k: s.get(k) for k in keys}))
     return result
 
@@ -454,6 +469,9 @@ def snapshot(which=None):
     if evidence.is_symlink():
         raise KeyError
     roles = progress(folder, state, active)
+    notes = lead_reviews(folder)
+    if state["stage"] == "hold":
+        state["updated"] = max(state.get("updated", state["start"]), stamp(folder / "events.jsonl"))
     protocol = protocol_status(evidence / "protocol.md")
     report = evidence / "report.md"
     metrics = read_metrics(evidence)
@@ -503,6 +521,9 @@ def snapshot(which=None):
         updated=state.get("updated"),
         last=last,
         roles=roles,
+        lead_reviews=notes,
+        program=public(read(LAB / "program.md", 8000)) if current else "",
+        program_time=stamp(LAB / "program.md") if current else 0,
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),
