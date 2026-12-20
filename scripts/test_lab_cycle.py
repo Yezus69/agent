@@ -446,3 +446,20 @@ def test_plan_request_never_releases_long_audit_hold(tmp_path, monkeypatch):
     assert (tmp_path / "CLAUDE_REVIEW_HOLD").exists() and (tmp_path / "CLAUDE_HOLD").exists()
     monkeypatch.setattr(lab, "review", lambda *_: pytest.fail("retried after billing signal"))
     assert lab.advise(tmp_path, "claude", "memo").startswith("skipped")
+
+
+def test_worker_gets_review_notice_only_before_lock(tmp_path):
+    out = tmp_path / "evidence"
+    out.mkdir()
+    seen = set()
+    assert not lab_tools.review_notice(out, seen)
+    (tmp_path / "review-01.md").write_text("check feedback")
+    (tmp_path / "review-02.md").symlink_to(tmp_path / "review-01.md")
+    (tmp_path / "review-03.md").write_text("recheck")
+    notices = lab_tools.review_notice(out, seen)
+    assert len(notices) == 2 and "review-01.md" in notices[0]["text"]
+    assert "check feedback" not in str(notices)
+    assert not lab_tools.review_notice(out, seen)
+    (out / "protocol.sha256").touch()
+    (tmp_path / "review-04.md").write_text("post-lock")
+    assert not lab_tools.review_notice(out, seen)

@@ -382,10 +382,29 @@ def call(params, paths, env):
     raise ValueError("unknown tool")
 
 
+def review_notice(out, seen):
+    """Point the implementer at a new, supervisor-owned comment before the lock."""
+    if (out / "protocol.sha256").exists():
+        return []
+    result = []
+    for note in sorted(out.parent.glob("review-[0-9][0-9].md")):
+        if note.name not in seen and note.is_file() and not note.is_symlink():
+            seen.add(note.name)
+            result.append(
+                dict(
+                    type="text",
+                    text=f"New pre-lock review at $LAB_OUT/../{note.name}. "
+                    "Read before locking. Advisory only. Do not change a locked experiment.",
+                )
+            )
+    return result
+
+
 def main():
     if len(sys.argv) != 5 or sys.argv[4] not in ("read", "write", "director", "neon"):
         raise SystemExit("usage: lab_tools.py REPO WORKSPACE OUTPUT read|write|director|neon")
     previews = None
+    seen_reviews = set()
     if sys.argv[4] == "neon":
         # The Google CLI offloads MCP image content. Let its read_file see only copies in the empty CLI workspace.
         previews = Path.cwd() / "previews"
@@ -436,6 +455,8 @@ def main():
                             with tempfile.NamedTemporaryFile(dir=previews, suffix="." + ext, delete=False) as f:
                                 f.write(base64.b64decode(picture["data"]))
                             result = dict(content=[dict(type="text", text=f.name)])
+                        elif previews:
+                            result["content"].extend(review_notice(Path(sys.argv[3]), seen_reviews))
                     case "ping":
                         result = {}
                     case _:
