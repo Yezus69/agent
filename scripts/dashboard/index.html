@@ -19,6 +19,16 @@
   <div id="offline" role="alert" hidden></div>
   <section id="empty">Connecting to the research supervisor…</section>
   <section id="main" hidden>
+    <section class="panel" id="practice" hidden>
+      <div class="panelhead"><h2>Autonomous practice · SM64</h2><span class="tag" id="practiceStatus"></span></div>
+      <div id="practiceStats"></div>
+      <div class="small" id="practiceNote"></div>
+    </section>
+    <button id="program" hidden></button>
+    <details id="highlights" hidden>
+      <summary id="highlightsLabel">Selected gameplay</summary>
+      <div id="highlightsList"></div>
+    </details>
     <div class="heading">
       <div><div class="kicker"><span id="cycle"></span><b>/</b><span id="decision"></span><b>/</b>SM64<button id="back" hidden>Return to latest ↗</button></div>
       <h1 id="title"></h1>
@@ -28,11 +38,6 @@
     <div id="steps" aria-label="Research stages"></div>
     <div id="signals" role="status"></div>
     <section id="activity">
-      <button id="program" hidden></button>
-      <details id="highlights" hidden>
-        <summary id="highlightsLabel">Selected gameplay</summary>
-        <div id="highlightsList"></div>
-      </details>
       <div id="outcome" hidden></div>
       <div class="layout">
         <div class="stack">

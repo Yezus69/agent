@@ -234,6 +234,20 @@ function openBriefing(index){
   mediaItems=state.briefing.map(m=>({...m,link:'/briefing/'+m.id}));
   openMedia(index,true);
 }
+function practice(){
+  const p=state.practice;
+  $('practice').hidden=!p;
+  if(!p)return;
+  text('practiceStatus',p.status);
+  $('practiceStatus').className='tag '+(p.status==='Stopped'?'failed':p.status==='Run ended'?'completed':'running');
+  const counts=[['Recorded starts',p.starts],['Verified starts',p.verified],['Body-hours',(p.ticks/36000).toFixed(2)],
+    ['Learning rounds',p.rounds],['Player reviews',p.calls],['Opportunities',p.nominations],['Possible gains',p.candidates]];
+  $('practiceStats').replaceChildren(...counts.map(([name,value])=>{
+    const pair=el('div');
+    pair.append(label(name),el('strong','',value));return pair;
+  }));
+  text('practiceNote','Last record '+date(p.last,true)+' · This training run is separate from the supervised cycle below. Possible gains require verification in frozen play.');
+}
 function highlights(){
   const list=$('highlightsList'), items=state.briefing||[], key=items.map(m=>m.id).join();
   $('highlights').hidden=!items.length;
@@ -342,6 +356,7 @@ function render(){
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
   const program=$('program');
+  practice();
   highlights();
   program.hidden=!state.program;
   if(state.program){

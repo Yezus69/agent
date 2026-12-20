@@ -364,6 +364,68 @@ def briefing():
     return [] if root.is_symlink() else gallery(root / "evidence")
 
 
+def practice_status():
+    """Read only counts from the explicitly selected independent training run."""
+    board = LAB / "briefing"
+    if board.is_symlink():
+        return None
+    meta = data(board / "study.json")
+    path = str(meta.get("run", ""))
+    unit = str(meta.get("unit", ""))
+    if not (re.fullmatch(r"situated/[0-9]{8}/[a-z0-9-]+", path) and re.fullmatch(r"sm64-[a-z0-9-]+\.service", unit)):
+        return None
+    root = LAB.parent / path
+    if root.resolve() != root or not root.is_dir():
+        return None
+    active = external(["systemctl", "--user", "is-active", unit]) == "active"
+    stop = data(root / "stop.json")
+    starts = ticks = verified = gains = rounds = calls = nominations = 0
+    last = stamp(root / "initial.json")
+    for folder in root.glob("episode[0-9][0-9][0-9]"):
+        if folder.is_symlink():
+            continue
+        evidence = data(folder / "evidence.json")
+        audit = data(folder / "verification.json")
+        run = data(folder / "run.json")
+        n, t = run.get("starts"), run.get("ticks")
+        if type(n) is int and type(t) is int and min(n, t) >= 0:
+            starts += n
+            ticks += n * t
+            if audit.get("verified") is True and audit.get("policy_pads") == n * t:
+                verified += n
+        if isinstance(evidence.get("gains"), list):
+            gains += len(evidence["gains"])
+        last = max(last, stamp(folder / "run.json"), stamp(folder / "evidence.json"))
+    for folder in root.glob("round[0-9][0-9]"):
+        review = folder / "review"
+        if folder.is_symlink() or review.is_symlink():
+            continue
+        rounds += bool(data(folder / "result.json"))
+        calls += bool(data(review / "attempt.json"))
+        choices = data(review / "hypotheses.json").get("candidates")
+        if isinstance(choices, list):
+            nominations += len(choices)
+        last = max(last, stamp(folder / "result.json"), stamp(review / "attempt.json"))
+    status = "Training" if active else "Stopped"
+    if stop.get("reason") == "candidate":
+        status = "Candidate under review"
+    elif stop:
+        status = "Run ended"
+    elif active and calls > rounds:
+        status = "Reviewing play and updating weights"
+    return dict(
+        status=status,
+        starts=starts,
+        ticks=ticks,
+        verified=verified,
+        rounds=rounds,
+        calls=calls,
+        nominations=nominations,
+        candidates=gains,
+        last=max(last, stamp(root / "stop.json")),
+    )
+
+
 def protocol_status(path):
     lock = read(path.parent / "protocol.sha256", 4096).split()
     if path.is_symlink() or not path.is_file():
@@ -530,6 +592,7 @@ def snapshot(which=None):
         program=public(read(LAB / "program.md", 8000)) if current else "",
         program_time=stamp(LAB / "program.md") if current else 0,
         briefing=briefing() if current else [],
+        practice=practice_status() if current else None,
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),

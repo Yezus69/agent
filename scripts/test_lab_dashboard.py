@@ -187,3 +187,37 @@ def test_hold_shows_last_activity_time(study):
     events.write_text('{"role":"experiment","status":"failed","at":45}\n')
     status = dashboard.snapshot()
     assert status["updated"] == status["history"][0]["updated"] == events.stat().st_mtime
+
+
+def test_separate_practice_is_opt_in_read_only_and_counts_confirmed_delivery(study, monkeypatch):
+    work = study.parent.parent / "situated" / "20261220" / "acquire"
+    episode = work / "episode000"
+    episode.mkdir(parents=True)
+    board = study.parent / "briefing"
+    board.mkdir()
+    monkeypatch.setattr(dashboard, "external", lambda command: "active")
+    assert dashboard.practice_status() is None
+    path = board / "study.json"
+    path.write_text(json.dumps(dict(unit="sm64-trial.service", run="../secret")))
+    assert dashboard.practice_status() is None
+    path.write_text(json.dumps(dict(unit="sm64-trial.service", run="situated/20261220/acquire")))
+    (episode / "run.json").write_text(json.dumps(dict(starts=24, ticks=120)))
+    (episode / "verification.json").write_text(json.dumps(dict(verified=True, policy_pads=42)))
+    (episode / "evidence.json").write_text(json.dumps(dict(gains=[{"secret": "hidden"}])))
+    review = work / "round00" / "review"
+    review.mkdir(parents=True)
+    (review / "attempt.json").write_text('{"model":"test"}')
+    (review / "hypotheses.json").write_text(json.dumps(dict(candidates=["private item"])))
+    first = dashboard.practice_status()
+    assert first["status"].startswith("Reviewing") and first["verified"] == 0
+    assert first["starts"] == 24 and first["ticks"] == 2880
+    assert first["calls"] == first["candidates"] == first["nominations"] == 1
+    assert "private item" not in str(first) and "hidden" not in str(first)
+    (episode / "verification.json").write_text(json.dumps(dict(verified=True, policy_pads=2880)))
+    (review.parent / "result.json").write_text('{"status":"ok"}')
+    assert dashboard.practice_status()["verified"] == 24
+    assert dashboard.practice_status()["rounds"] == 1
+    (work / "stop.json").write_text('{"reason":"candidate"}')
+    assert dashboard.practice_status()["status"] == "Candidate under review"
+    path.write_text(json.dumps(dict(unit="--all", run="situated/20261220/acquire")))
+    assert dashboard.practice_status() is None

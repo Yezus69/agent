@@ -131,3 +131,10 @@ th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:
 #highlights{padding:0 16px;margin:-4px 0 18px}
 #highlights summary{font-size:14px;color:var(--blue);cursor:pointer}
 #highlightsList{margin-top:8px}
+#practice{margin:22px 0 12px}
+#practice .panelhead{flex-wrap:wrap}
+#practiceStats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;padding:16px 19px}
+#practiceStats strong{display:block;font:21px var(--mono);margin-top:3px}
+#practiceNote{border-top:1px solid var(--line);padding:10px 19px}
+#main>.heading{padding-top:22px}
+#main>#program:first-of-type{margin-top:15px}
