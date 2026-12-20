@@ -275,6 +275,39 @@ def admission(previous):
     return head
 
 
+def held_archive(folder, previous, review):
+    """An audit can halt the cycle before its result is committed."""
+    if previous.get("commit"):
+        return previous["commit"]
+    require(
+        previous.get("failed_at") == "audit" and previous.get("audit") == "HOLD" and previous.get("gain") is False,
+        "Missing held result",
+    )
+    archived = review.get("archive", "")
+    prior = previous["base"]
+    require(
+        isinstance(archived, str)
+        and len(archived) == 40
+        and set(archived) <= set("0123456789abcdef")
+        and git("rev-parse", archived + "^") == prior,
+        "Wrong archive parent",
+    )
+
+    def committed_bytes(rev, name):
+        return subprocess.check_output(["git", "show", f"{rev}:{name}"], cwd=WORK, timeout=30)
+
+    result, decision = [next_row(committed_bytes(prior, name), committed_bytes(archived, name)) for name in LEDGERS]
+    require(folder.name in json.dumps(result) and funding(decision, {}, previous) == "hold", "Missing archive hold")
+    seal = folder / "integrity.json"
+    require(digest_file(seal) == review.get("integrity"), "Changed archive seal")
+    saved = json.loads(seal.read_text())
+    now = snapshot(folder)
+    require(all(saved[k] == now[k] for k in ("critical", "inventory")), "Held evidence changed")
+    for name, digest in saved["source"].items():
+        require(hashlib.sha256(committed_bytes(archived, name)).hexdigest() == digest, "Archived source changed")
+    return archived
+
+
 def reviewed_redirect(latest, previous):
     """Admit a separate research question without changing a held study's disposition."""
     record = LAB / "redirects" / (latest.parent.name + ".json")
@@ -287,7 +320,8 @@ def reviewed_redirect(latest, previous):
     base = review["integration"]
     head = git("rev-parse", "HEAD")
     require(head == review["redirect"] and git("rev-parse", "HEAD^") == base, "Unreviewed redirect")
-    require(git("merge-base", base, previous["commit"]) == previous["commit"], "Missing held history")
+    archive = held_archive(latest.parent, previous, review)
+    require(git("merge-base", base, archive) == archive, "Missing held history")
     require(admission(dict(previous, commit=base)) == head, "Redirect denied")
     return head
 

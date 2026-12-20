@@ -463,3 +463,48 @@ def test_worker_gets_review_notice_only_before_lock(tmp_path):
     (out / "protocol.sha256").touch()
     (tmp_path / "review-04.md").write_text("post-lock")
     assert not lab_tools.review_notice(out, seen)
+
+
+def test_audit_stop_needs_manual_hold_record_and_unchanged_seal(tmp_path, monkeypatch):
+    state = dict(stage="hold", failed_at="audit", audit="HOLD", gain=False, base="old")
+    new = "a" * 40
+    record = dict(archive=new)
+    seal = tmp_path / "integrity.json"
+    info = dict(
+        critical={"report.md": "original"},
+        inventory="sealed",
+        source={"couch/test.py": lab.hashlib.sha256(b"original").hexdigest()},
+    )
+    lab.save(seal, info)
+    record["integrity"] = lab.digest_file(seal)
+    monkeypatch.setattr(lab, "git", lambda *args: "old" if args[-1] == new + "^" else "")
+    monkeypatch.setattr(lab, "snapshot", lambda directory: info)
+    after = dict(id="R2", evidence=tmp_path.name)
+    grant = dict(id="D2", funding=dict(kind="hold", evidence="Archive only"))
+    files = {"couch/test.py": b"original"}
+
+    def committed(args, **kwargs):
+        revision, path = args[-1].split(":")
+        if path in files:
+            return files[path]
+        row = after if path == lab.LEDGERS[0] else grant
+        first = json.dumps({"id": row["id"][0] + "1"}) + "\n"
+        return (first + (json.dumps(row) + "\n" if revision == new else "")).encode()
+
+    monkeypatch.setattr(lab.subprocess, "check_output", committed)
+    assert lab.held_archive(tmp_path, state, record) == new
+    with pytest.raises(RuntimeError, match="Missing held"):
+        lab.held_archive(tmp_path, dict(state, failed_at="experiment"), record)
+    with pytest.raises(RuntimeError, match="Wrong archive"):
+        lab.held_archive(tmp_path, state, dict(record, archive="b" * 40))
+    with pytest.raises(RuntimeError, match="Changed archive seal"):
+        lab.held_archive(tmp_path, state, dict(record, integrity="changed"))
+    files["couch/test.py"] = b"edited"
+    with pytest.raises(RuntimeError, match="Archived source changed"):
+        lab.held_archive(tmp_path, state, record)
+    info["inventory"] = "changed"
+    with pytest.raises(RuntimeError, match="Held evidence changed"):
+        lab.held_archive(tmp_path, state, record)
+    grant["funding"]["kind"] = "extend"
+    with pytest.raises(RuntimeError, match="Missing funding"):
+        lab.held_archive(tmp_path, state, record)
