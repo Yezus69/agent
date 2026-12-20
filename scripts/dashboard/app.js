@@ -56,7 +56,9 @@ function richText(root,t){
     root.append(plain(t.slice(start,match.index)));
     const link=match[2].replace(/^\.\//,'');
     const index=state.media.findIndex(m=>link===m.name||link.endsWith('/evidence/'+m.name));
-    if(index<0)root.append(match[1]);
+    const shared=(state.briefing||[]).findIndex(m=>link==='briefing/'+m.name);
+    if(shared>=0)root.append(btn('link',match[1]+' ↗',()=>openBriefing(shared)));
+    else if(index<0)root.append(match[1]);
     else root.append(btn('link',match[1]+' ↗',()=>openMedia(index)));
     start=match.index+match[0].length;
   }
@@ -228,6 +230,22 @@ function file(m,i){
   b.append(tag);return b;
 }
 let mediaItems=[];
+function openBriefing(index){
+  mediaItems=state.briefing.map(m=>({...m,link:'/briefing/'+m.id}));
+  openMedia(index,true);
+}
+function highlights(){
+  const list=$('highlightsList'), items=state.briefing||[], key=items.map(m=>m.id).join();
+  $('highlights').hidden=!items.length;
+  if(list.dataset.key===key)return;
+  list.dataset.key=key;
+  text('highlightsLabel','Selected gameplay across studies · '+items.length+' files');
+  list.replaceChildren(...items.map((m,i)=>{
+    const row=btn('doc',m.name.replace(/\.[^.]+$/,''),()=>openBriefing(i));
+    row.append(label((m.video?'Play':'View')+' · '+(m.size/1048576).toFixed(1)+' MB'));
+    return row;
+  }));
+}
 function openMedia(i,keep=false){
   if(!keep)mediaItems=state.media.map(m=>({...m,link:url(m)}));
   mediaIndex=(i+mediaItems.length)%mediaItems.length;
@@ -324,6 +342,7 @@ function render(){
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
   const program=$('program');
+  highlights();
   program.hidden=!state.program;
   if(state.program){
     const title=state.program.split('\n')[0].replace(/^#+ /,'');

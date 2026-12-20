@@ -123,6 +123,24 @@ def test_gallery_is_readonly_and_range_safe(study):
             assert request("/api", "POST")[0] == 501
             assert request("/api/../secret")[0] == 404
             assert request("/media/" + study.name + "/../secret")[0] == 404
+            shared = study.parent / "briefing" / "evidence"
+            shared.mkdir(parents=True)
+            (shared / "Selected play.mp4").write_bytes(b"abcdefghij")
+            (shared / "outside.mp4").symlink_to(file)
+            (shared / "secret.json").write_text("private")
+            current = json.loads(request("/api")[1])
+            assert current["media"] == [media]
+            (item,) = current["briefing"]
+            assert item["name"] == "Selected play.mp4"
+            clip = "/briefing/" + item["id"]
+            assert request(clip, Range="bytes=2-4") == (206, b"cde")
+            assert request(clip, "HEAD") == (200, b"")
+            assert request("/briefing/" + media["id"])[0] == 404
+            assert request("/briefing/../secret")[0] == 404
+            assert request(clip, Host="unknown.test")[0] == 403
+            (shared / "Selected play.mp4").unlink()
+            (shared / "Selected play.mp4").symlink_to(file)
+            assert request(clip)[0] == 404
             file.unlink()
             file.symlink_to(study / "secret")
             assert request(url)[0] == 404

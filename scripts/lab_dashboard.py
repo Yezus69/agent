@@ -359,6 +359,11 @@ def gallery(evidence):
     return sorted(items, key=lambda m: -m["time"])[:500]
 
 
+def briefing():
+    root = LAB / "briefing"
+    return [] if root.is_symlink() else gallery(root / "evidence")
+
+
 def protocol_status(path):
     lock = read(path.parent / "protocol.sha256", 4096).split()
     if path.is_symlink() or not path.is_file():
@@ -524,6 +529,7 @@ def snapshot(which=None):
         lead_reviews=notes,
         program=public(read(LAB / "program.md", 8000)) if current else "",
         program_time=stamp(LAB / "program.md") if current else 0,
+        briefing=briefing() if current else [],
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),
@@ -683,6 +689,8 @@ class Handler(BaseHTTPRequestHandler):
                 mime = "application/json"
             elif m := re.fullmatch(r"/media/(cycle-[0-9]{8}-[0-9]{6})/([0-9a-f]{20})", path):
                 return self.media(*m.groups())
+            elif m := re.fullmatch(r"/briefing/([0-9a-f]{20})", path):
+                return self.media("briefing", m[1])
             else:
                 return self.send_error(404)
             self.headers_for(mime, len(body))
