@@ -173,3 +173,66 @@ def test_local_vlm_logs_and_symlinked_ancestors(tmp_path):
     assert m["body_hours"] == 0.6
     assert "private" not in json.dumps(m)
     assert read_metrics(tmp_path / "alias/evidence")["body_hours"] is None
+
+
+def phase_run(p):
+    p.mkdir(parents=True)
+    (p / "actions.npz").touch()
+    put(p / "run.json", streaming_start=True, starts=24, ticks=600, seconds=30, body_hours=0.4)
+
+
+def spend(path, stage, n=24, ticks=600):
+    entry = dict(stage=stage, starts=n, ticks=ticks, realtime=stage.startswith("exam_"), body_hours=n * ticks / 36000)
+    with (path / "spend.jsonl").open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def test_phased_practice_and_spend_are_counted_once(tmp_path):
+    for folder, stage in (
+        ("phase1/explore_b0", "phase1a_explore_b0"),
+        ("phase1/counterfactual_rank1", "phase1b_cf_rank1"),
+        ("phase2/r1_branch_c1", "phase2_r1_branch_c1"),
+        ("phase2/val_dist_live", "phase2_val_dist_live"),
+    ):
+        phase_run(tmp_path / folder)
+        spend(tmp_path, stage)
+    phase_run(tmp_path / "rehearsal_archived_v2/phase1/explore_b0")
+    put(tmp_path / "phase2/topup/run.json", starts=24, ticks=600)
+    spend(tmp_path, "phase2_topup")
+    m = read_metrics(tmp_path)
+    assert m["screen"]["completed"] == m["screen"]["launched"] == 96
+    assert m["screen"]["verified"] is None
+    assert m["body_hours"] == 1.6
+    assert any("lack matching" in w for w in m["warnings"])
+
+
+def test_early_stop_does_not_claim_completion(tmp_path):
+    path = tmp_path / "phase1/explore_b0"
+    phase_run(path)
+    put(path / "run.json", streaming_start=True, starts=24, ticks=30, seconds=5, body_hours=0.02)
+    m = read_metrics(tmp_path)
+    assert m["screen"]["completed"] is None
+    assert m["screen"]["launched"] == 24 and m["body_hours"] == 0.02
+    assert any("without matching spend" in w for w in m["warnings"])
+    spend(tmp_path, "phase1a_explore_b0", ticks=30)
+    spend(tmp_path, "phase1a_explore_b0", ticks=30)
+    assert read_metrics(tmp_path)["screen"]["completed"] is None
+
+
+def test_paired_native_check_is_not_replay(tmp_path):
+    path = tmp_path / "exam/retention"
+    paired(path)
+    spend(tmp_path, "exam_retention", n=6, ticks=3600)
+    put(
+        path / "verify_summary.json",
+        qualified=True,
+        starts=6,
+        ticks=3600,
+        late_decisions=0,
+        held_intervals=0,
+        rows=[dict(slot=k, seed=k, native_verified=True) for k in range(6)],
+    )
+    m = read_metrics(tmp_path)
+    assert not m["warnings"]
+    assert m["retention"]["native_verified"] == 6 and m["body_hours"] == 0.6
+    assert m["retention"]["verified"] is None

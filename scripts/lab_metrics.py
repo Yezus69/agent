@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -212,6 +213,66 @@ def _paired(cost, fleet, n, done, ticks):
     )
 
 
+def _usage(record):
+    n, ticks, hours = (record.get(k) for k in ("starts", "ticks", "body_hours"))
+    if not (_count(n) and n and _count(ticks) and ticks):
+        return None
+    if type(hours) in (float, int) and 0 < hours <= 10**9 and math.isclose(hours, n * ticks / 36000):
+        return n, ticks
+    return None
+
+
+def _spend(fd, warnings):
+    ledger = {}
+    try:
+        for line in _raw(fd, "spend.jsonl").splitlines():
+            entry = _object(line)
+            key = entry.get("stage")
+            if not isinstance(key, str) or not key.startswith(("phase", "exam_")):
+                continue
+            usage = _usage(entry)
+            if key in ledger or not usage or entry.get("realtime") is not key.startswith("exam_"):
+                warnings.append("Duplicate or inconsistent spend entry")
+                ledger[key] = None
+            else:
+                ledger[key] = usage
+    except BAD:
+        warnings.append("Incomplete or unreadable spend.jsonl")
+    return ledger
+
+
+def _practice_key(rel):
+    if len(rel.parts) != 2:
+        return None
+    phase, name = rel.parts
+    if phase == "phase1" and re.fullmatch(r"explore_b\d+", name):
+        return "phase1a_" + name
+    if phase == "phase1" and re.fullmatch(r"counterfactual_rank\d+", name):
+        return "phase1b_cf_" + name.removeprefix("counterfactual_")
+    if phase == "phase2" and re.fullmatch(r"topup|val_\w+|r\d+_(pert|branch)_c\d+", name):
+        return "phase2_" + name
+    return None
+
+
+def _native(summary, seeds, ticks):
+    records = summary.get("rows")
+    return (
+        summary.get("qualified") is True
+        and summary.get("starts") == len(seeds)
+        and summary.get("ticks") == ticks
+        and summary.get("late_decisions") == summary.get("held_intervals") == 0
+        and isinstance(records, list)
+        and len(records) == len(seeds)
+        and all(
+            isinstance(r, dict)
+            and r.get("slot") == i
+            and r.get("seed") == seeds[i]
+            and r.get("native_verified") is True
+            for i, r in enumerate(records)
+        )
+    )
+
+
 def read_metrics(evidence: Path) -> dict:
     rows = {
         k: dict(planned=None, launched=None, completed=None, verified=None, body_hours=None, sources=[]) for k in STAGES
@@ -221,6 +282,8 @@ def read_metrics(evidence: Path) -> dict:
     offline = None
     calls = answers = 0
     planned = {}
+    ledger = {}
+    spending = False
     for rel, names, fd in _walk(evidence):
         data = {}
         for name in sorted(FILES.intersection(names)):
@@ -229,6 +292,10 @@ def read_metrics(evidence: Path) -> dict:
             except BAD:
                 warnings.append(f"Unreadable {rel / name}")
         if not rel.parts:
+            spending = "spend.jsonl" in names
+            if spending:
+                ledger = _spend(fd, warnings)
+                sources.append("spend.jsonl")
             v = data.get("verified.json", {})
             if all(
                 _count(v.get(k)) and v[k] == 0 for k in ("starts", "simulated_body_hours", "paced_body_hours")
@@ -267,6 +334,29 @@ def read_metrics(evidence: Path) -> dict:
                 answers += name.endswith(".answer.json")
                 sources.append(str(rel / name))
 
+        key = _practice_key(rel)
+        if key and "run.json" in names:
+            try:
+                run = _object(_raw(fd, "run.json"))
+            except BAD:
+                run = {}
+            usage = _usage(run)
+            if not usage or run.get("streaming_start") is not True or "actions.npz" not in names:
+                warnings.append(f"Unconfirmed practice activity in {rel}")
+                continue
+            n, done = usage
+            row = rows["screen"]
+            row["launched"] = (row["launched"] or 0) + n
+            ticks_by_stage["screen"] = ticks_by_stage.get("screen", 0) + n * done
+            sources.append(str(rel / "run.json"))
+            row["sources"].append(str(rel / "run.json"))
+            if ledger.pop(key, None) == usage:
+                row["completed"] = (row["completed"] or 0) + n
+            else:
+                warnings.append(
+                    f"{rel} recorded {n} starts at {done} ticks without matching spend. Completion unknown."
+                )
+            continue
         if not rel.parts or not names.intersection(("starts.json", "config.json", "costs.json", "meta.json")):
             continue
         if len(rel.parts) > 1 and (rel.parts[0] not in (*STAGES, "real", "exam", "practice") and rel.name != "batch"):
@@ -320,6 +410,18 @@ def read_metrics(evidence: Path) -> dict:
             evidence_files.append(str(rel / "fleet.json"))
             if fleet.get("late_decisions") or fleet.get("held_intervals"):
                 warnings.append(f"Late or held intervals in {rel}")
+            if spending and rel.parent == Path("exam") and ledger.pop("exam_" + rel.name, None) != (n, done):
+                warnings.append(f"Missing or inconsistent spend in {rel}")
+            if "verify_summary.json" in names and isinstance(seeds, list) and len(seeds) == n:
+                try:
+                    summary = _object(_raw(fd, "verify_summary.json"))
+                except BAD:
+                    summary = {}
+                if done == ticks and _native(summary, seeds, ticks):
+                    row["native_verified"] = row.get("native_verified", 0) + n
+                    evidence_files.append(str(rel / "verify_summary.json"))
+                else:
+                    warnings.append(f"Native delivery not confirmed in {rel}")
         row["launched"] = (row["launched"] or 0) + n
         row["completed"] = (row["completed"] or 0) + (n if done == ticks else 0)
         ticks_by_stage[stage] = ticks_by_stage.get(stage, 0) + n * done
@@ -332,6 +434,8 @@ def read_metrics(evidence: Path) -> dict:
             warnings.append(f"Replay not confirmed in {rel}")
         row["sources"].extend(evidence_files)
         sources.extend([str(rel / start), *evidence_files])
+    if ledger:
+        warnings.append(f"{len(ledger)} spend entries lack matching run records and are excluded from totals.")
     for stage, n in planned.values():
         row = rows[stage]
         row["planned"] = (row["planned"] or 0) + n

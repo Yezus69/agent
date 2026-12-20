@@ -177,8 +177,11 @@ function summary(){
     state.protocol==='matched'?'Protocol verified · No launches recorded':'No launches recorded');
   const rows=items.map(([k,title])=>{
     const r=m[k];
-    const amount=r.completed!=null?r.completed+' / '+(r.planned??'—'):r.planned!=null?r.planned+' planned':'Unreported';
-    return pair(title,amount+(r.verified!=null?' · '+r.verified+' replay checked':''),r.completed>0?'ok':'');
+    const amount=r.completed!=null
+      ? r.planned!=null?r.completed+' / '+r.planned:r.completed+' completed'
+      : r.launched!=null?r.launched+' launched':r.planned!=null?r.planned+' planned':'Unreported';
+    const detail=[r.verified!=null?r.verified+' replay checked':'',r.native_verified!=null?r.native_verified+' native checked':''].filter(Boolean);
+    return pair(title,[amount,...detail].join(' · '),r.completed>0?'ok':'');
   });
   if(m.archive_only!=null){rows.splice(0,rows.length,pair('Archived attempts',m.archive_only),pair('New launches','0'));}
   rows.push(pair('Body-hours',m.body_hours==null?'Unreported':m.body_hours.toFixed(2)+' / 12.8'),
