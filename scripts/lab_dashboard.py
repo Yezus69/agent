@@ -371,6 +371,7 @@ def research_teams(period):
     if not (LAB / "briefing/teams").is_file() or shift.BASE.resolve() != shift.BASE:
         return None
     teams = shift.roster()
+    teams.sort(key=lambda r: (r["status"] != "running", -r["last"]))
     reviews = []
     for i in range(7):
         folder = shift.BASE / (f"check{i}" if i else "kickoff")
@@ -378,6 +379,13 @@ def research_teams(period):
             continue
         note = public(read(folder / "review.md", 2500))
         if note:
+            routes = data(folder / "routes.json")
+            for request, delivery in zip(routes.get("requested", []), routes.get("deliveries", []), strict=False):
+                via = ", ".join(request["read"]) or "independent first judgment"
+                note += public(
+                    f"\n\n### {delivery['recipient']} · {delivery['status']}\n\n{request['question']}\n\n"
+                    f"{request['test']}\n\nInitial context · {via}"
+                )
             reviews.append(
                 dict(
                     number=i,

@@ -221,3 +221,31 @@ def test_separate_practice_is_opt_in_read_only_and_counts_confirmed_delivery(stu
     assert dashboard.practice_status()["status"] == "Candidate under review"
     path.write_text(json.dumps(dict(unit="--all", run="situated/20261220/acquire")))
     assert dashboard.practice_status() is None
+
+
+def test_public_review_shows_evidence_routes_not_internal_packets(study, monkeypatch):
+    import lab_shift as shift
+
+    base = study.parent / "research"
+    review = base / "check3"
+    review.mkdir(parents=True)
+    monkeypatch.setattr(shift, "BASE", base)
+    monkeypatch.setattr(shift, "roster", lambda: [])
+    marker = study.parent / "briefing/teams"
+    marker.parent.mkdir()
+    marker.touch()
+    (review / "review.md").write_text("Investigate")
+    (review / "input.txt").write_text("private context")
+    (review / "routes.json").write_text(
+        json.dumps(
+            dict(
+                requested=[dict(read=["belief"], question="Which file?", test="Compare", destination="rival")],
+                deliveries=[dict(recipient="rival3", status="dispatched")],
+            )
+        )
+    )
+    dashboard.research_teams.cache_clear()
+    output = dashboard.research_teams(123)
+    assert "Which file?" in output["reviews"][0]["body"]
+    assert "private context" not in str(output)
+    assert "rival3" in str(output) and "belief" in str(output)

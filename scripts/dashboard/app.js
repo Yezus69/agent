@@ -240,11 +240,12 @@ function research(){
   if(!r)return;
   text('researchTime',r.next?'Next lead check · '+date(r.next,true):'No further checks scheduled');
   $('researchTeams').replaceChildren(...r.teams.map(t=>{
-    const title=t.title+' · Neon';
-    const review=btn('workgroup','',()=>article(title,t.finding||t.update));
+    const title=t.title+' · '+t.name+' · Neon';
+    const detail=[t.finding||t.update,t.request&&'### Open question\n\n'+t.request].filter(Boolean).join('\n\n');
+    const review=btn('workgroup','',()=>article(title,detail));
     const top=el('div','identity');
     top.append(el('strong','',t.title),el('span','tag '+(t.status==='running'?'running':t.status==='finished'?'completed':'failed'),t.status));
-    review.append(top,label('Neon · '+t.commands+' commands · '+t.images+' image checks'),
+    review.append(top,label('Neon · '+t.name+' · '+t.commands+' commands · '+t.images+' image checks'),
       el('p','',plain(t.finding||t.update||'Opening the experiment.')));
     return review;
   }));
