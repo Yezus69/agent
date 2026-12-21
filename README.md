@@ -1,16 +1,21 @@
-# Couch: General Embodied Learning from Pixels and Controls
+# Couch
 
-The goal is one general learning agent that plays any 3D video game or controls any physical body from raw pixels, continuous/discrete controls, and a manual-style text brief — and surpasses both its teacher and humans given experience. See [AGENTS.md](AGENTS.md) for the charter and hard constraints (`H1`–`H7`).
+Build one agent that learns from pixels, controls and a manual. SM64 is the current test.
+From a blank save, can the player discover a skill, correct a mistake and reuse the skill to earn
+a first star? Each later objective tests how much the player retained and how quickly it learns.
 
-## Repository status
+The same learning problem arises in an unfamiliar kitchen. A robot asked for French omelettes
+must discover the available ingredients and equipment, test its assumptions and recover when
+something goes wrong. The game lets us investigate parts of that problem cheaply.
 
-The Gate 0–5 2.5D SLAM/Dijkstra/candidate-dot navigation stack was retired (`D107`, preserved at git commit `8d8a3c31`; all evidence remains in `runs/`, `docs/`, `lab/`).
+## Start here
 
-We are testing one universal, navigation-free embodied learning loop across two completely different 3D domains using the **exact same brain code** (`H6`):
-1. **3D MuJoCo extreme-sparse-reward physics manipulation** (`arm3d`: barrier pick-and-place from raw monocular RGB pixels)
-2. **Super Mario 64** (`sm64`: real-time 3D platforming/interaction from blank power-on)
-
-Core architecture: frozen general vision/physics priors (`TriEye`: `DINOv3-B/16` + `Depth-Anything-V2-Small` + optional `V-JEPA 2`) + a single universal continuous action-chunk visuomotor policy & Twin-Q critic + latent world-model imagination + a frontier cognitive coach used sparingly during training (`H7`: zero paid calls at test time).
+1. Read the [charter](AGENTS.md) for the evidence rules, allowed priors and limits on assistance.
+2. Check [failed approaches](docs/FAILED.md) and [recorded results](lab/results.jsonl) before investing compute.
+3. Review the [independent player](docs/INDEPENDENT_LEARNING.md) and [paired blank-save trials](docs/BLANK_SKILLS.md).
+   Inspect actual play alongside the reported measurements.
+4. See [research teams](docs/RESEARCH_TEAMS.md) for the current organization. The [research history](docs/STATE.md)
+   includes retired architectures and earlier protocols.
 
 ## Tests
 

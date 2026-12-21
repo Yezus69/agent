@@ -1,21 +1,24 @@
+"""Contact sheets for recorded experiments and optional paid visual diagnostics."""
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
 import threading
 import time
-from typing import Any, Sequence
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 DEFAULT_CLAUDE_BIN = "/home/yezus/.local/bin/claude"
 VALID_MODELS = ("sonnet", "haiku")
-VALID_KINDS = ("servo", "judge", "calibrate", "diagnose", "milestone")
+VALID_KINDS = ("judge", "calibrate", "diagnose")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _FONT_CANDIDATES = (
@@ -23,16 +26,6 @@ _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
-
-_SERVO_SYSTEM = (
-    "You are a visual-motor controller operating an embodied agent in a 3D environment "
-    "from raw RGB frames and a manual-style brief. Always inspect every referenced image "
-    "with the Read tool before acting. Ground actuator effects strictly from the motor-effect "
-    "sheet (if given) and observed pixel changes after your previous actions; never assume "
-    "sign conventions without visual confirmation. If the previous action failed to move as "
-    "intended, adjust direction, magnitude, buttons, or duration immediately. "
-    "Reply ONLY with one valid raw JSON object matching the requested schema."
-)
 
 _JUDGE_SYSTEM = (
     "You are a strict, skeptical visual evaluator judging an episode purely from its "
@@ -57,20 +50,6 @@ _DIAGNOSE_SYSTEM = (
     "in a 3D environment against a manual-style brief. Always inspect every referenced image "
     "with the Read tool first. Identify the primary visible physical cause of failure and give "
     "one concise, actionable strategy adjustment for the next attempt. "
-    "Reply ONLY with one valid raw JSON object matching the requested schema."
-)
-
-_MILESTONE_SYSTEM = (
-    "You are a curriculum planner proposing the single next visually verifiable milestone "
-    "for an embodied agent operating from raw RGB frames and a manual-style brief. "
-    "Always inspect every referenced frontier contact sheet with the Read tool first. "
-    "Compare what the agent currently sees and reaches at its frontier against the ultimate "
-    "objective in the brief and any already-completed milestones. "
-    "If the ultimate objective is directly achievable from the current frontier within one "
-    "short episode (~15-35 seconds), set is_final_goal=true; otherwise propose the single "
-    "next concrete, binary sub-milestone reachable within one short episode (is_final_goal=false). "
-    "Write strict visual success_criteria verifiable solely from a chronological contact sheet, "
-    "distinguishing genuine completion from partial approaches, stalls, or near-misses. "
     "Reply ONLY with one valid raw JSON object matching the requested schema."
 )
 
@@ -170,7 +149,7 @@ def make_contact_sheet(
     canvas_h = nrows * cell_h + (nrows + 1) * gap
     canvas = Image.new("RGB", (canvas_w, canvas_h), (28, 28, 28))
 
-    for idx, (frame, label) in enumerate(zip(frames, labels)):
+    for idx, (frame, label) in enumerate(zip(frames, labels, strict=True)):
         r, c = divmod(idx, ncols)
         highlight = "CURRENT" in label.upper()
         panel = _render_panel(frame, label, pw, ph, banner_h, font, highlight=highlight)
@@ -322,52 +301,6 @@ def _to_btn(val: Any) -> int:
     return 0
 
 
-def _to_bool(val: Any, default: bool = False) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def sanitize_directive(raw: dict[str, Any], cont_dim: int, btn_dim: int) -> dict[str, Any]:
-    raw_cont = raw.get("cont", [])
-    if isinstance(raw_cont, (int, float)):
-        raw_cont = [raw_cont]
-    elif not isinstance(raw_cont, (list, tuple)):
-        raw_cont = []
-    cont = [max(-1.0, min(1.0, _to_float(v, 0.0))) for v in raw_cont[:cont_dim]]
-    if len(cont) < cont_dim:
-        cont.extend([0.0] * (cont_dim - len(cont)))
-
-    raw_btn = raw.get("btn", [])
-    if isinstance(raw_btn, (int, float, bool)):
-        raw_btn = [raw_btn]
-    elif not isinstance(raw_btn, (list, tuple)):
-        raw_btn = []
-    btn = [_to_btn(v) for v in raw_btn[:btn_dim]]
-    if len(btn) < btn_dim:
-        btn.extend([0] * (btn_dim - len(btn)))
-
-    ticks_f = _to_float(raw.get("ticks", 4), 4.0)
-    ticks = max(1, min(12, int(round(ticks_f))))
-
-    return {
-        "obs": str(raw.get("obs", "")).strip(),
-        "plan": str(raw.get("plan", "")).strip(),
-        "cont": cont,
-        "btn": btn,
-        "ticks": ticks,
-        "done_claim": _to_bool(raw.get("done_claim", False), False),
-    }
-
-
 def sanitize_judgment(raw: dict[str, Any], num_panels: int) -> dict[str, Any]:
     success = _to_btn(raw.get("success", 0))
     sf_raw = raw.get("success_frame")
@@ -386,46 +319,6 @@ def sanitize_judgment(raw: dict[str, Any], num_panels: int) -> dict[str, Any]:
         "milestone": str(raw.get("milestone", "")).strip(),
         "reason": str(raw.get("reason", "")).strip(),
     }
-
-
-def sanitize_milestone(raw: dict[str, Any], fallback_brief: str = "") -> dict[str, Any]:
-    is_final_goal = _to_bool(raw.get("is_final_goal", False), False)
-    raw_name = "" if raw.get("name") is None else str(raw.get("name"))
-    name = re.sub(r"[^a-z0-9]+", "_", raw_name.strip().lower()).strip("_")[:64].strip("_")
-    if not name:
-        name = "final_goal" if is_final_goal else "milestone"
-
-    raw_obj = "" if raw.get("objective") is None else str(raw.get("objective"))
-    objective = raw_obj.strip() or fallback_brief.strip() or "Achieve the objective described in the brief."
-
-    raw_sc = "" if raw.get("success_criteria") is None else str(raw.get("success_criteria"))
-    success_criteria = raw_sc.strip() or (
-        f"Clear chronological visual confirmation that this objective is completed: {objective}"
-    )
-
-    raw_reason = "" if raw.get("reason") is None else str(raw.get("reason"))
-    reason = raw_reason.strip()
-
-    return {
-        "name": name,
-        "objective": objective,
-        "success_criteria": success_criteria,
-        "is_final_goal": is_final_goal,
-        "reason": reason,
-    }
-
-
-def format_milestone_brief(base_brief: str, milestone: dict[str, Any]) -> str:
-    m = sanitize_milestone(milestone, fallback_brief=base_brief)
-    header = "FINAL GOAL" if m["is_final_goal"] else "ACTIVE MILESTONE"
-    parts = [
-        f"{header} ({m['name']}):\n{m['objective']}",
-        f"SUCCESS CRITERIA:\n{m['success_criteria']}",
-    ]
-    manual = base_brief.strip()
-    if manual:
-        parts.append(f"MANUAL CONTEXT (controls, rules, and ultimate goal):\n{manual}")
-    return "\n\n".join(parts)
 
 
 def _slug(val: Any) -> str:
@@ -467,7 +360,6 @@ class FrontierCoach:
 
         self._lock = threading.Lock()
         self._records: list[dict[str, Any]] = []
-        self._session_cost: dict[str, float] = {}
         self._seq = 0
 
     def _next_seq(self) -> int:
@@ -482,12 +374,10 @@ class FrontierCoach:
         system_prompt: str,
         kind: str,
         model: str,
-        stateless: bool,
-        session_id: str | None,
         domain: str,
         episode_id: int | str,
         step_id: int,
-    ) -> tuple[str, str, dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any]]:
         if model not in VALID_MODELS:
             raise ValueError(f"model must be one of {VALID_MODELS}, got {model!r}")
         if kind not in VALID_KINDS:
@@ -506,11 +396,7 @@ class FrontierCoach:
         ]
         if self.effort:
             cmd.extend(["--effort", self.effort])
-        if session_id:
-            cmd.extend(["--resume", session_id])
-        elif stateless:
-            cmd.append("--no-session-persistence")
-        cmd.append(prompt)
+        cmd.extend(["--no-session-persistence", prompt])
 
         t0 = time.perf_counter()
         proc = subprocess.run(
@@ -533,30 +419,18 @@ class FrontierCoach:
                 except ValueError:
                     envelope = {}
 
-        returned_sid = str(envelope.get("session_id") or session_id or "")
-        raw_cost = _to_float(envelope.get("total_cost_usd"), 0.0)
         usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
         input_tokens = int(usage.get("input_tokens") or 0)
         cache_read = int(usage.get("cache_read_input_tokens") or 0)
         cache_create = int(usage.get("cache_creation_input_tokens") or 0)
         output_tokens = int(usage.get("output_tokens") or 0)
 
-        with self._lock:
-            if session_id and returned_sid and returned_sid in self._session_cost:
-                prev_cum = self._session_cost[returned_sid]
-                cost_usd = (raw_cost - prev_cum) if raw_cost >= prev_cum else raw_cost
-                self._session_cost[returned_sid] = max(prev_cum, raw_cost)
-            else:
-                cost_usd = raw_cost
-                if returned_sid and not stateless:
-                    self._session_cost[returned_sid] = raw_cost
-
         record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "kind": kind,
             "model": model,
             "latency_s": round(latency_s, 4),
-            "cost_usd": round(cost_usd, 8),
+            "cost_usd": round(_to_float(envelope.get("total_cost_usd")), 8),
             "input_tokens": input_tokens,
             "cache_read": cache_read,
             "cache_create": cache_create,
@@ -564,8 +438,8 @@ class FrontierCoach:
             "domain": domain,
             "episode_id": episode_id,
             "step_id": step_id,
-            "session_id": returned_sid,
-            "resumed": bool(session_id),
+            "session_id": str(envelope.get("session_id") or ""),
+            "resumed": False,
             "ok": True,
             "summary": "",
         }
@@ -582,7 +456,7 @@ class FrontierCoach:
             self._append_record(record)
             raise RuntimeError(f"claude CLI failed (rc={proc.returncode}): {err}")
 
-        return str(envelope.get("result") or ""), returned_sid, record
+        return str(envelope.get("result") or ""), record
 
     def _append_record(self, record: dict[str, Any]) -> None:
         with self._lock:
@@ -597,25 +471,20 @@ class FrontierCoach:
         system_prompt: str,
         kind: str,
         model: str,
-        stateless: bool,
-        session_id: str | None,
         domain: str,
         episode_id: int | str,
         step_id: int,
         summary_fn: Any,
-    ) -> tuple[dict[str, Any], str]:
+    ) -> dict[str, Any]:
         cur_prompt = prompt
-        cur_sid = session_id
         last_err: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
-            text, returned_sid, record = self._run_cli(
+            text, record = self._run_cli(
                 prompt=cur_prompt,
                 system_prompt=system_prompt,
                 kind=kind,
                 model=model,
-                stateless=stateless,
-                session_id=cur_sid,
                 domain=domain,
                 episode_id=episode_id,
                 step_id=step_id,
@@ -624,25 +493,16 @@ class FrontierCoach:
                 parsed = extract_json(text)
                 record["summary"] = str(summary_fn(parsed))[:200]
                 self._append_record(record)
-                return parsed, returned_sid
+                return parsed
             except ValueError as exc:
                 last_err = exc
                 record["ok"] = False
                 record["summary"] = f"malformed_json_attempt_{attempt + 1}"
                 self._append_record(record)
-                if attempt < self.max_retries:
-                    if not stateless and returned_sid:
-                        cur_sid = returned_sid
-                        cur_prompt = (
-                            "Your previous reply was not valid JSON. Reply ONLY with one "
-                            "valid raw JSON object matching the exact requested schema."
-                        )
-                    else:
-                        cur_prompt = (
-                            prompt
-                            + "\nIMPORTANT: Reply ONLY with one valid raw JSON object matching the schema. "
-                            "No prose or extra text."
-                        )
+                cur_prompt = (
+                    prompt + "\nIMPORTANT: Reply ONLY with one valid raw JSON object matching the schema. "
+                    "No prose or extra text."
+                )
 
         raise ValueError(f"Coach failed to return valid JSON after {self.max_retries + 1} attempts: {last_err}")
 
@@ -690,13 +550,11 @@ class FrontierCoach:
             + (f"Brief:\n{brief.strip()}\n" if brief.strip() else "")
             + 'Reply ONLY with JSON: {"actuators": {"<label>": "concise visual effect"}, "notes": "short summary"}.'
         )
-        parsed, _ = self._call_json(
+        parsed = self._call_json(
             prompt=prompt,
             system_prompt=_CALIBRATE_SYSTEM,
             kind="calibrate",
             model=model or self.model,
-            stateless=True,
-            session_id=None,
             domain=domain or self.domain,
             episode_id=episode_id,
             step_id=0,
@@ -707,108 +565,6 @@ class FrontierCoach:
             "actuators": {str(k): str(v) for k, v in actuators.items()} if isinstance(actuators, dict) else {},
             "notes": str(parsed.get("notes", "")).strip(),
         }
-
-    def plan_step(
-        self,
-        frames_recent: Sequence[np.ndarray],
-        prev_action_str: str,
-        brief: str,
-        cont_dim: int,
-        btn_dim: int,
-        action_labels: Sequence[str],
-        motor_sheet_path: Path | str | None = None,
-        step_idx: int = 0,
-        max_ticks: int = 180,
-        tick: int = 0,
-        strategy_note: str = "",
-        session_id: str | None = None,
-        *,
-        episode_id: int | str = 0,
-        domain: str | None = None,
-        hz: float = 10.0,
-        model: str | None = None,
-    ) -> tuple[dict[str, Any], str]:
-        if len(frames_recent) == 0:
-            raise ValueError("frames_recent must be non-empty")
-
-        t_s = tick / max(hz, 1e-6)
-        n = len(frames_recent)
-        if n == 1:
-            sel = [frames_recent[0]]
-            labels = [f"CURRENT (t={t_s:.1f}s)"]
-            cols = 1
-        elif n == 2:
-            sel = [frames_recent[0], frames_recent[1]]
-            labels = ["#1 PREV", f"#2 CURRENT (t={t_s:.1f}s)"]
-            cols = 2
-        elif n == 3:
-            sel = [frames_recent[0], frames_recent[1], frames_recent[2]]
-            labels = ["#1", "#2", f"#3 CURRENT (t={t_s:.1f}s)"]
-            cols = 3
-        else:
-            idxs = [0, n // 3, (2 * n) // 3, n - 1]
-            sel = [frames_recent[i] for i in idxs]
-            labels = ["#1", "#2", "#3", f"#4 CURRENT (t={t_s:.1f}s)"]
-            cols = 2
-
-        sheet_path = self.io_dir / f"servo_ep{_slug(episode_id)}_s{step_idx:03d}_t{tick:04d}.png"
-        make_contact_sheet(sel, labels, sheet_path, cols=cols, scale=1)
-
-        cont_labels = list(action_labels[:cont_dim])
-        btn_labels = list(action_labels[cont_dim : cont_dim + btn_dim])
-        schema_str = (
-            '{"obs": "short visual state", "plan": "immediate next physical intent", '
-            f'"cont": [<{cont_dim} floats in -1..1>], "btn": [<{btn_dim} ints 0 or 1>], '
-            '"ticks": <int 1..10>, "done_claim": <bool>}'
-        )
-
-        is_first = step_idx == 0 or not session_id
-        if is_first:
-            parts = [
-                f"Brief:\n{brief.strip()}",
-                f"Controller schema: cont_dim={cont_dim} {cont_labels}; btn_dim={btn_dim} {btn_labels}.",
-            ]
-            if motor_sheet_path is not None:
-                mpath = Path(motor_sheet_path).resolve()
-                if not mpath.is_file():
-                    raise FileNotFoundError(f"motor_sheet_path not found: {mpath}")
-                parts.append(
-                    f"First inspect the motor-effect calibration sheet with Read: {mpath} "
-                    "(each row shows BEFORE | AFTER | DIFF for one actuator probe)."
-                )
-            if strategy_note.strip():
-                parts.append(f"Strategy note from prior attempts:\n{strategy_note.strip()}")
-            parts.append(
-                f"Inspect the recent observation strip with Read: {sheet_path}\n"
-                f"Step {step_idx} | tick {tick}/{max_ticks} | previous action: {prev_action_str}.\n"
-                f"Reply ONLY with JSON: {schema_str}"
-            )
-            prompt = "\n\n".join(parts)
-            use_sid = None
-        else:
-            extra = f" Strategy note: {strategy_note.strip()}." if strategy_note.strip() else ""
-            prompt = (
-                f"Step {step_idx} | tick {tick}/{max_ticks} | previous action: {prev_action_str}.{extra}\n"
-                f"Inspect the new observation strip with Read: {sheet_path}\n"
-                f"Verify how the scene responded to your last action and issue the next command.\n"
-                f"Reply ONLY with JSON: {schema_str}"
-            )
-            use_sid = session_id
-
-        parsed, returned_sid = self._call_json(
-            prompt=prompt,
-            system_prompt=_SERVO_SYSTEM,
-            kind="servo",
-            model=model or self.model,
-            stateless=False,
-            session_id=use_sid,
-            domain=domain or self.domain,
-            episode_id=episode_id,
-            step_id=step_idx,
-            summary_fn=lambda d: f"{d.get('plan', '')} cont={d.get('cont')} btn={d.get('btn')} ticks={d.get('ticks')}",
-        )
-        directive = sanitize_directive(parsed, cont_dim=cont_dim, btn_dim=btn_dim)
-        return directive, returned_sid
 
     def judge_episode(
         self,
@@ -854,17 +610,17 @@ class FrontierCoach:
             '"progress": <float 0.0..1.0>, "milestone": "short label", '
             '"reason": "short factual visual evidence"}.'
         )
-        parsed, _ = self._call_json(
+        parsed = self._call_json(
             prompt=prompt,
             system_prompt=_JUDGE_SYSTEM,
             kind="judge",
             model=model or self.judge_model,
-            stateless=True,
-            session_id=None,
             domain=domain or self.domain,
             episode_id=episode_id,
             step_id=len(frames) - 1,
-            summary_fn=lambda d: f"success={d.get('success')} progress={d.get('progress')} milestone={d.get('milestone', '')}",
+            summary_fn=lambda d: (
+                f"success={d.get('success')} progress={d.get('progress')} milestone={d.get('milestone', '')}"
+            ),
         )
         return sanitize_judgment(parsed, num_panels=len(sel))
 
@@ -968,13 +724,11 @@ class FrontierCoach:
         )
         prompt = "\n".join(lines)
 
-        parsed, _ = self._call_json(
+        parsed = self._call_json(
             prompt=prompt,
             system_prompt=_DIAGNOSE_SYSTEM,
             kind="diagnose",
             model=model or self.model,
-            stateless=True,
-            session_id=None,
             domain=domain or self.domain,
             episode_id=episode_id,
             step_id=0,
@@ -982,88 +736,6 @@ class FrontierCoach:
         )
         strategy = str(parsed.get("strategy", "")).strip()
         return strategy or str(parsed.get("diagnosis", "")).strip()
-
-    def propose_milestone(
-        self,
-        brief: str,
-        frontier_sheets: Sequence[Path | str],
-        completed_milestones: Sequence[dict[str, Any]] = (),
-        *,
-        episode_id: int | str = 0,
-        domain: str | None = None,
-        model: str | None = None,
-    ) -> dict[str, Any]:
-        if isinstance(frontier_sheets, (str, Path)):
-            sheet_inputs: Sequence[Path | str] = [frontier_sheets] if str(frontier_sheets).strip() else []
-        else:
-            sheet_inputs = frontier_sheets
-        if not sheet_inputs:
-            raise ValueError("frontier_sheets must be non-empty")
-
-        resolved_sheets: list[Path] = []
-        for raw_path in sheet_inputs:
-            sheet = Path(raw_path).resolve()
-            if not sheet.is_file():
-                raise FileNotFoundError(f"frontier sheet not found: {sheet}")
-            resolved_sheets.append(sheet)
-
-        sections = [f"Brief:\n{brief.strip()}"]
-        if completed_milestones:
-            done_lines = ["Completed milestones already mastered (in order):"]
-            for idx, item in enumerate(completed_milestones, start=1):
-                if isinstance(item, dict):
-                    m_name = str(item.get("name") or f"milestone_{idx}").strip()
-                    m_obj = str(item.get("objective") or "").strip()
-                    entry = f"{m_name}: {m_obj}" if m_obj else m_name
-                else:
-                    entry = str(item).strip()
-                done_lines.append(f"{idx}. {entry}")
-            sections.append("\n".join(done_lines))
-        else:
-            sections.append("Completed milestones already mastered: none yet.")
-
-        sheet_lines = [
-            "Inspect these frontier contact sheets using Read "
-            "(showing what the agent currently sees and reaches at its frontier):"
-        ]
-        for idx, sheet in enumerate(resolved_sheets, start=1):
-            sheet_lines.append(f"- Frontier sheet {idx}: {sheet}")
-        sections.append("\n".join(sheet_lines))
-
-        sections.append(
-            "Decide the single next milestone from the current frontier:\n"
-            '- If the full ultimate objective in the brief is directly achievable from the current frontier '
-            'within one short episode (~15-35 seconds), set "is_final_goal": true and return a crisp '
-            "operational objective plus strict visual success criteria for it.\n"
-            "- Otherwise (if the ultimate objective requires multiple stages), propose the single next "
-            "DURABLE, unmistakable binary state-transition milestone reachable from the current frontier "
-            "within one episode (~15-35 seconds) — such as entering a new interior/room/zone/level, "
-            "completing a distinct physical sub-task, or triggering a persistent HUD/world state change. "
-            "NEVER choose a transient mid-walk waypoint that the agent immediately walks past (and never "
-            'fail episodes that progress past the milestone into a further valid state). Set "is_final_goal": false.\n'
-            "Reply ONLY with JSON: "
-            '{"name": "short_snake_slug", '
-            '"objective": "concise operational steering objective from the current frontier", '
-            '"success_criteria": "strict observable visual confirmation in a chronological contact sheet", '
-            '"is_final_goal": false, "reason": "1-sentence justification"}.'
-        )
-        prompt = "\n\n".join(sections)
-
-        parsed, _ = self._call_json(
-            prompt=prompt,
-            system_prompt=_MILESTONE_SYSTEM,
-            kind="milestone",
-            model=model or self.model,
-            stateless=True,
-            session_id=None,
-            domain=domain or self.domain,
-            episode_id=episode_id,
-            step_id=0,
-            summary_fn=lambda d: (
-                f"{d.get('name', '')} final={d.get('is_final_goal', False)}: {d.get('objective', '')}"
-            ),
-        )
-        return sanitize_milestone(parsed, fallback_brief=brief)
 
 
 Coach = FrontierCoach
