@@ -12,6 +12,37 @@ from lab_stream import IDLE_SECONDS
 MODEL = "claude-opus-5-5"
 
 
+def failure_receipt(stream):
+    """Record only allowlisted operational fields, never raw CLI output or credentials."""
+    details = {}
+    for line in stream.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "rate_limit_event":
+            info = event.get("rate_limit_info")
+            if isinstance(info, dict) and type(info.get("isUsingOverage")) is bool:
+                details["isUsingOverage"] = details.get("isUsingOverage", False) or info["isUsingOverage"]
+        if event.get("type") == "result":
+            subtype = event.get("subtype")
+            if subtype in (
+                "error_max_budget_usd",
+                "error_max_turns",
+                "error_during_execution",
+                "error_max_structured_output_retries",
+            ):
+                details["subtype"] = subtype
+            counts = event.get("usage")
+            if isinstance(counts, dict):
+                for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                    if type(counts.get(key)) is int:
+                        details[key] = counts[key]
+    return details
+
+
 def reserve(screen):
     text = re.sub(r"\x1b\[[?\d;:]*[a-zA-Z]", "", screen)
     rates = {}
@@ -118,7 +149,10 @@ def _review(provider, prompt, directory, usage):
         )
         if proc.returncode:
             if "--print" in args:
-                raise RuntimeError(f"{provider} review exited {proc.returncode}")
+                receipt = failure_receipt(proc.stdout)
+                usage.update(info, **receipt, exit_code=proc.returncode)
+                reason = receipt.get("subtype", "no verified result")
+                raise RuntimeError(f"{provider} review exited {proc.returncode} ({reason})")
             raise RuntimeError(f"{provider} sign-in or usage check failed")
         return proc.stdout
 

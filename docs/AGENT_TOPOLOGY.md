@@ -46,3 +46,26 @@ On [the twelve paired forecasts](../runs/lab/situated/20261220/travel/panel/READ
 The shared error was more valuable than the votes. Both models slightly favored shorter memory for the amount of motion using ordinary sampling. At identical inputs and identical random draws, the short memory produced more noncenter requests on average. When the policies acted, the full memory produced more on 9/13 starts. The [follow-up](../runs/lab/situated/20261220/travel/context/path_check.json) reconstructs each actual stick draw and compares both memory variants on both sets of observed histories. The average fixed-history difference was 348 requests in favor of shorter memory, while whole-game behavior differed by 138 in favor of full memory. The observed histories accounted for the reversal in this decomposition. It does not establish why they diverged or a gain in the game.
 
 The lead now asks for the observation that could overturn shared assumptions. A researcher predicting the next action and one predicting its further consequences can be useful even with identical raw evidence. A second vote about the same next action bought little here.
+
+## What changed after the separate reviews
+
+The [methods analyst](../runs/lab/situated/20261220/travel/rival4/evidence/findings.md) recorded a prediction before seeing [Opus’s critique](../runs/lab/situated/20261220/travel/council/methods.md). The analyst adopted a common starting point for credit. Compare both trajectories starting at the same observed difficulty, including the cases where the player never escapes. The analyst also tested the reviewer’s assumptions. All 13 disturbed pairs had matching visual inputs and sent controls through that point. One proposed success criterion credited a coin even though the player died inside the same 30 seconds.
+
+In the retrospective comparison, 26 pairs reused 13 seeds. The two players never differed on the 30-second progress indicator across the 16 pairs with a spatial trigger. Of 122 interventions in the recovery arm, 121 were confirmation taps. The sole directional escape ended in a fall. This gives little information about whether a competent spatial correction would help. See the [recorded cases](../runs/lab/situated/20261220/travel/rival4/evidence/audit_key_cases.jpg). No new star was demonstrated.
+
+A second check used the [sealed detector on earlier gameplay](../runs/lab/situated/20261220/travel/incident/replay4/controls.json). The initial validator had read zero events. Replaying the 130 starts through the deployed detection code gave the following results. Each column uses identical time windows across rows.
+
+| Recorded input changed | Interruptions with any activation, out of 40 | Activation on 36,156 interruption ticks | Activation on 104,677 moving ticks |
+| --- | --- | --- | --- |
+| None | 39 | 91.36% | 0.10% |
+| Replace images with black | 14 | 28.36% | 65.38% |
+| Substitute images from the next seed | 33 | 46.78% | 30.73% |
+| Substitute controls from the next seed | 39 | 89.14% | 0.095% |
+
+The movement comparison selects frames with both view motion and stick activity. It misses prolonged inactivity. The detector also fired on 111,370 of 163,495 [other passive stall ticks](../runs/lab/situated/20261220/travel/incident/replay4/coverage.json). Substituting controls barely changed the rates. These diagnostics support dependence on the current image stream, with little evidence that the detector identifies what action failed. The agent did not act on the altered histories. Establishing that it corrects an error requires a separate closed-loop comparison.
+
+## First round with the shared interaction handler
+
+The [new practice ledger](../runs/lab/situated/20261220/travel/joint4/evidence/ledger.json) recorded 0 sustained sixth stars and 0 post-escape progress events for each player over 13 starts each. Both players received the same sequence of images up to and including the first different command in every pair. The [first trigger images](../runs/lab/situated/20261220/travel/incident/replay4/inputs-at-trigger.png) show three title screens and a pause screen. The recovery system could still affect menu use. The earliest change was 17.3 seconds into the second start.
+
+[Checking the visible star counts](../runs/lab/situated/20261220/travel/incident/replay4/counts.png) found zero stars in start 11 on both sides and in start 6 for recovery. Two of those starts passed the automatic check, which relies on HUD visibility or progress. Keep all 26 starts. Conditioning on successful file selection could hide a failure caused by the intervention. These observations concern the first training round only.

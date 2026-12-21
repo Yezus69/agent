@@ -240,13 +240,18 @@ function research(){
   if(!r)return;
   text('researchTime',r.next?'Next lead check · '+date(r.next,true):'No further checks scheduled');
   $('researchTeams').replaceChildren(...r.teams.map(t=>{
-    const title=t.title+' · '+t.name+' · Neon';
-    const detail=[t.finding||t.update,t.request&&'### Open question\n\n'+t.request].filter(Boolean).join('\n\n');
+    const partner=t.consultation;
+    const title=t.title+' · '+t.name+' · Neon'+(partner?' + '+partner.model:'');
+    const detail=[t.play,t.finding||t.update,t.request&&'### Open question\n\n'+t.request,
+      t.prediction&&'### Neon prediction',t.prediction,
+      partner&&'### '+partner.model+' · '+partner.status,partner?.body].filter(Boolean).join('\n\n');
     const review=btn('workgroup','',()=>article(title,detail));
     const top=el('div','identity');
     top.append(el('strong','',t.title),el('span','tag '+(t.status==='running'?'running':t.status==='finished'?'completed':'failed'),t.status));
-    review.append(top,label('Neon · '+t.name+' · '+t.commands+' commands · '+t.images+' image checks'),
-      el('p','',plain(t.finding||t.update||'Opening the experiment.')));
+    review.append(top,label('Neon · '+t.name+' · '+t.commands+' commands · '+t.images+' image checks'));
+    if(t.play)review.append(el('div','small',t.play));
+    if(partner)review.append(el('div','small',partner.model+' · '+partner.status));
+    review.append(el('p','',plain(t.finding||t.update||'Opening the experiment.')));
     return review;
   }));
   $('researchReviews').replaceChildren(...r.reviews.slice().reverse().map(t=>{
@@ -258,6 +263,7 @@ function practice(){
   const p=state.practice;
   $('practice').hidden=!p;
   if(!p)return;
+  $('practice').querySelector('h2').textContent=p.status==='Run ended'?'Earlier SM64 practice':'Autonomous practice · SM64';
   text('practiceStatus',p.status);
   $('practiceStatus').className='tag '+(p.status==='Stopped'?'failed':p.status==='Run ended'?'completed':'running');
   const counts=[['Recorded starts',p.starts],['Verified starts',p.verified],['Body-hours',(p.ticks/36000).toFixed(2)],

@@ -153,3 +153,25 @@ def test_google_research_uses_only_neon():
     assert lab_neon.MODEL == "gemini-4-neon-xhigh"
     assert council.MODELS == {"google": "gemini-4-neon-high"}
     assert all("Neon" in lab_cycle.ROSTER[role]["model"] for role in ("experiment", "google"))
+
+
+def test_failed_review_preserves_counts_without_raw_content():
+    import lab_peers
+
+    raw = "\n".join(
+        [
+            "not json",
+            "[]",
+            json.dumps(dict(type="rate_limit_event", rate_limit_info={"isUsingOverage": True})),
+            json.dumps(dict(type="rate_limit_event", rate_limit_info={"isUsingOverage": False})),
+            json.dumps(
+                dict(
+                    type="result",
+                    subtype="error_max_budget_usd",
+                    result="private",
+                    usage=dict(input_tokens=421, secret="text"),
+                )
+            ),
+        ]
+    )
+    assert lab_peers.failure_receipt(raw) == dict(isUsingOverage=True, subtype="error_max_budget_usd", input_tokens=421)

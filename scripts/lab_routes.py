@@ -3,7 +3,7 @@
 import json
 
 # Separate writable worktrees. These are capabilities, not scientific roles.
-SEATS = {"joint": "field", "rival": "crosscheck", "peer": "motor", "study": "belief"}
+SEATS = {"joint": "field", "rival": "crosscheck", "peer": "motor", "study": "belief", "effect": "effect"}
 QUESTION = """Choose the information flow for this decision. Costs: a game trial occupies the only
 live seat. Analysis seats can work independently. Use a single investigator for a narrow question.
 If independent explanations predict different results, specify the observation that distinguishes
@@ -90,6 +90,12 @@ def packet(route, rows):
         parts.append(
             "Relevant report from " + i + " (" + r["status"] + "):\n" + (r.get("finding") or r.get("update", ""))[:2000]
         )
+        opinion = r.get("consultation")
+        if opinion and opinion["body"]:
+            parts.append(
+                f"Separate hypothesis from {opinion['model']} for {i}. Check it against the evidence.\n"
+                + opinion["body"]
+            )
     return "\n\n".join(parts)
 
 

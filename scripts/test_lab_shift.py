@@ -158,3 +158,105 @@ def test_low_disk_preserves_every_unique_recording(board):
     assert not temp.exists() and saved.read_bytes() == b"movie"
     temp.symlink_to(saved)
     assert ls.reclaim_copies(0, board) == [] and temp.is_symlink()
+
+
+def test_consultations_are_verified_and_routed_only_to_their_question(board):
+    pool = board / "council"
+    pool.mkdir()
+    for name in ("peer4", "rival4"):
+        (board / name).mkdir()
+    (pool / "acquisition.request").write_text("private request")
+    (pool / "acquisition.log").write_text("private log")
+    (pool / "acquisition.md").write_text("public specialist result")
+    assert ls.consultation("peer4")["body"] == ""
+    assert ls.consultation("rival4") is None
+    assert ls.consultation("peer5") is None
+    receipt = pool / "acquisition.usage.json"
+    info = dict(model="claude-fable-5-2", subscription="max", status="allowed", isUsingOverage=False)
+    for invalid in [dict(isUsingOverage=True), dict(subscription="none"), dict(model="fake"), dict(status="failed")]:
+        receipt.write_text(json.dumps({**info, **invalid}))
+        assert not ls.consultation("peer4")["body"]
+    receipt.write_text(json.dumps(info))
+    report = ls.consultation("peer4")
+    assert report["status"] == "review ready" and report["body"] == "public specialist result"
+    (board / "peer4/review-41.md").write_text("other note about /council/transfer.md")
+    assert ls.consultation("peer4")["status"] == "review ready"
+    (board / "peer4/review-42.md").write_text("read $LAB_OUT/../../council/acquisition.md")
+    rows = ls.roster()
+    assert "private" not in str(rows)
+    assert next(r for r in rows if r["name"] == "peer4")["consultation"]["status"] == "review posted"
+    request = dict(question="x", test="y", read=["peer4"])
+    assert "public specialist result" in ls.routing.packet(request, rows)
+    assert "public specialist result" not in ls.routing.packet(dict(request, read=["rival4"]), rows)
+
+
+def test_blinded_prediction_lock_prevents_advice(board):
+    (board / "lock_sha256.txt").write_text("prediction and study design")
+    assert ls.locked(board)
+
+
+def test_dashboard_practice_uses_only_consistent_ledger_totals(board):
+    d = board / "joint4/evidence"
+    d.mkdir(parents=True)
+    row = dict(starts=13, ticks=46800, all_start_sustained_6th_stars=0, run_dir="private path")
+    for count in (12, 13):
+        (d / "ledger.json").write_text(json.dumps(dict(total_starts=count, total_ticks=46800, runs=[row])))
+        play = ls.brief("joint4")["play"]
+        if count == 12:
+            assert not play
+        else:
+            assert "13 starts" in play and "1.30 body-hours" in play and "private path" not in play
+
+
+def test_later_dispatches_reach_next_decision_once(board):
+    (board / "check4").mkdir()
+    (board / "check4/routes.json").write_text(json.dumps(dict(deliveries=[dict(recipient="joint4")])))
+    for name in ("joint4", "peer4", "rival4", "study4", "effect4", "study3"):
+        (board / name).mkdir()
+        (board / name / "assignment.md").write_text("task for " + name)
+    text = ls.prior_tasks(board / "check5")
+    assert "task for joint4" not in text and "task for study3" not in text
+    for name in ("peer4", "rival4", "study4", "effect4"):
+        assert text.count("task for " + name) == 1
+
+
+def test_effect_worker_uses_its_own_seat_and_discloses_only_public_prediction(board):
+    folder = board / "effect4"
+    evidence = folder / "evidence"
+    evidence.mkdir(parents=True)
+    (evidence / "prediction.md").write_text("too few matched returns")
+    (folder / "experiment.prompt").write_text("private input")
+    rows = ls.roster()
+    assert "private input" not in str(rows)
+    effect = next(r for r in rows if r["name"] == "effect4")
+    assert effect["prediction"] == "too few matched returns"
+    assert "effect" not in ls.routing.seats(rows, False, True)[0]
+    effect["status"] = "finished"
+    assert "effect" in ls.routing.seats(rows, False, True)[0]
+
+
+def test_consultation_avoids_symlinked_report(board):
+    pool = board / "council"
+    pool.mkdir()
+    (pool / "methods.request").write_text("input")
+    (pool / "methods.usage.json").write_text(
+        json.dumps(dict(model="claude-opus-5-5", subscription="max", status="allowed", isUsingOverage=False))
+    )
+    (pool / "methods.md").symlink_to(pool / "methods.request")
+    assert ls.consultation("rival4")["body"] == ""
+
+
+def test_large_neon_fallback_keeps_every_team_and_its_request():
+    rows = [
+        dict(
+            id=i, finding="start " + "π" * 16000 + " end", request=f"question {i}", prediction="", expert="", update=""
+        )
+        for i in range(8)
+    ]
+    prompt = ls.neon_packet("brief\n", rows)
+    assert len(prompt.encode()) < 131072 and prompt.startswith("brief\n")
+    sent = json.loads(prompt.split("\n", 1)[1])
+    assert [r["request"] for r in sent] == [r["request"] for r in rows]
+    assert all(r["finding"].startswith("start ") and r["finding"].endswith(" end") for r in sent)
+    assert all("excerpt" not in r["finding"] for r in rows)
+    assert json.loads(ls.neon_packet("", rows[:1])) == rows[:1]
